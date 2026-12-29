@@ -16,10 +16,6 @@ package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
-import com.starrocks.catalog.Function;
-import com.starrocks.catalog.FunctionSet;
-import com.starrocks.sql.analyzer.DecimalV3FunctionAnalyzer;
-import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -30,14 +26,12 @@ import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.sql.optimizer.rule.RuleType;
-import com.starrocks.type.Type;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-
-import static com.starrocks.catalog.Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF;
 
 public class SplitTwoPhaseAggRule extends SplitAggregateRule {
 
@@ -87,7 +81,7 @@ public class SplitTwoPhaseAggRule extends SplitAggregateRule {
         for (Map.Entry<ColumnRefOperator, CallOperator> entry : aggOp.getAggregations().entrySet()) {
             CallOperator aggregation = entry.getValue();
             if (aggregation.isDistinct()) {
-                CallOperator call = rewriteDistinctAggFn(aggregation);
+                CallOperator call = AggregateDistinctUtils.rewriteTwoPhaseAggregate(aggregation);
                 if (call == null) {
                     return List.of();
                 }
@@ -95,15 +89,19 @@ public class SplitTwoPhaseAggRule extends SplitAggregateRule {
             }
         }
 
+        AggregationStages stages = prepareAggregationStages(newAggMap);
         long localAggLimit = Operator.DEFAULT_LIMIT;
         boolean isOnlyGroupBy = aggOp.getAggregations().isEmpty();
-        if (isOnlyGroupBy && aggOp.getLimit() < context.getSessionVariable().cboPushDownDistinctLimit()) {
+        // A HAVING predicate stays on the global aggregation, so the first groups a local aggregation emits may all
+        // be filtered out there: stopping the local aggregation after LIMIT groups would lose the groups that pass
+        if (isOnlyGroupBy && aggOp.getPredicate() == null &&
+                aggOp.getLimit() < context.getSessionVariable().cboPushDownDistinctLimit()) {
             localAggLimit = aggOp.getLimit();
         }
 
         LogicalAggregationOperator local = new LogicalAggregationOperator.Builder().withOperator(aggOp)
                 .setType(AggType.LOCAL)
-                .setAggregations(createNormalAgg(AggType.LOCAL, newAggMap))
+                .setAggregations(stages.updateAggregations())
                 .setSplit()
                 .setPredicate(null)
                 .setLocalLimit(localAggLimit)
@@ -114,53 +112,11 @@ public class SplitTwoPhaseAggRule extends SplitAggregateRule {
 
         LogicalAggregationOperator global = new LogicalAggregationOperator.Builder().withOperator(aggOp)
                 .setType(AggType.GLOBAL)
-                .setAggregations(createNormalAgg(AggType.GLOBAL, newAggMap))
+                .setAggregations(stages.mergeAggregations())
                 .setSplit()
                 .build();
         OptExpression globalOptExpression = OptExpression.create(global, localOptExpression);
 
         return Lists.newArrayList(globalOptExpression);
-    }
-
-    private CallOperator rewriteDistinctAggFn(CallOperator fnCall) {
-        final String functionName = fnCall.getFnName();
-        if (functionName.equalsIgnoreCase(FunctionSet.COUNT)) {
-            return new CallOperator(FunctionSet.MULTI_DISTINCT_COUNT, fnCall.getType(), fnCall.getChildren(),
-                    ExprUtils.getBuiltinFunction(FunctionSet.MULTI_DISTINCT_COUNT, new Type[] {fnCall.getChild(0).getType()},
-                            IS_NONSTRICT_SUPERTYPE_OF), false);
-        } else if (functionName.equalsIgnoreCase(FunctionSet.SUM)) {
-            Function multiDistinctSumFn = DecimalV3FunctionAnalyzer.convertSumToMultiDistinctSum(
-                    fnCall.getFunction(), fnCall.getChild(0).getType());
-            return new CallOperator(
-                    FunctionSet.MULTI_DISTINCT_SUM, fnCall.getType(), fnCall.getChildren(), multiDistinctSumFn, false);
-        } else if (functionName.equalsIgnoreCase(FunctionSet.ARRAY_AGG)) {
-            if (fnCall.getUsedColumns().isEmpty() && fnCall.getChild(0).getType().isDecimalOfAnyVersion()) {
-                return fnCall;
-            }
-            Type argType = fnCall.getChild(0).getType();
-            Function arrayAggDistinctFn = ExprUtils.getArrayAggDistinctFunction(new Type[] {argType});
-            if (arrayAggDistinctFn == null) {
-                if (argType.isScalarType() || fnCall.getUsedColumns().isEmpty()) {
-                    // e.g. VARIANT, VARBINARY, or a constant like map(2, 3): the one-phase path rejects them too and
-                    // a constant has no column to split by, so fail with a clear message instead of leaving the
-                    // optimizer without a plan
-                    throw new StarRocksPlannerException(ErrorType.UNSUPPORTED,
-                            "array_agg(distinct) does not support type %s", argType);
-                }
-                // no array_agg_distinct overload for this complex type column, so it can't be split this way
-                return null;
-            }
-            return new CallOperator(FunctionSet.ARRAY_AGG_DISTINCT, fnCall.getType(), fnCall.getChildren(),
-                    arrayAggDistinctFn, false);
-
-        } else if (functionName.equals(FunctionSet.GROUP_CONCAT)) {
-            // all children of group_concat are constant
-            return fnCall;
-        } else if (functionName.equals(FunctionSet.AVG)) {
-            // all children of avg are constant
-            return new CallOperator(FunctionSet.AVG, fnCall.getType(), fnCall.getChildren(), fnCall.getFunction(), false);
-        }
-        throw new StarRocksPlannerException(ErrorType.INTERNAL_ERROR, "unsupported distinct agg functions: %s in two phase agg",
-                fnCall);
     }
 }

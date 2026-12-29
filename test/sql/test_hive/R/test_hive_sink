@@ -1,12 +1,14 @@
 -- name: test_hive_sink
-create external catalog hive_sink_test_${uuid0} PROPERTIES ("type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
+function: create_catalog("hive_sink_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog hive_sink_test_${uuid0};
 -- result:
 -- !result
-create database hive_db_${uuid0};
+function: create_hive_database("hive_db_${uuid0}")
 -- result:
+None
 -- !result
 use hive_db_${uuid0};
 -- result:
@@ -40,6 +42,13 @@ outputs array<struct<`index` bigint(20), value double>> NULL COMMENT ""
 );
 -- result:
 -- !result
+desc struct_index;
+-- result:
+date	VARCHAR(1073741824)	Yes	false	None		None
+hash	VARCHAR(1073741824)	Yes	false	None		None
+input	struct<`index` bigint(20), `value` double>	Yes	false	None		None
+outputs	ARRAY<struct<`index` bigint(20), `value` double>>	Yes	false	None		None
+-- !result
 insert into struct_index values ('20210101', '123', row(1,1.1), [row(1,1.1)]);
 -- result:
 -- !result
@@ -47,15 +56,10 @@ select /*+ set_var(enable_prune_complex_types = false) */ outputs[1].`index`, in
 -- result:
 1	1
 -- !result
-drop table struct_index force;
--- result:
--- !result
-drop database hive_db_${uuid0};
--- result:
--- !result
-drop catalog hive_sink_test_${uuid0};
--- result:
--- !result
+CLEANUP {
 set catalog default_catalog;
--- result:
--- !result
+drop table if exists hive_sink_test_${uuid0}.hive_db_${uuid0}.t1 force;
+drop table if exists hive_sink_test_${uuid0}.hive_db_${uuid0}.struct_index force;
+drop database if exists hive_sink_test_${uuid0}.hive_db_${uuid0} force;
+drop catalog if exists hive_sink_test_${uuid0};
+} END CLEANUP

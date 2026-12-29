@@ -16,7 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "column/array_column.h"
@@ -56,7 +59,7 @@ TEST(GeoColumnTest, RawBytesAndDistinctSemantics) {
         EXPECT_FALSE(column->is_binary());
         auto info = column->inspect_wkb(0);
         ASSERT_TRUE(info.ok());
-        EXPECT_EQ(1, info->geometry_type);
+        EXPECT_EQ(WkbGeometryType::POINT, info->geometry_type);
         EXPECT_FALSE(info->empty);
     }
 }
@@ -147,7 +150,7 @@ TEST(GeoColumnTest, InspectionCloneAndBufferLifetime) {
     column->reset_column();
     EXPECT_EQ(point(), copy->get(0).get_slice().to_string());
     copy.reset();
-    EXPECT_EQ(1, info->geometry_type); // no borrowed WKB pointers
+    EXPECT_EQ(WkbGeometryType::POINT, info->geometry_type); // no borrowed WKB pointers
 }
 
 TEST(GeoColumnTest, InspectionAndDescriptorAfterMutations) {
@@ -350,6 +353,49 @@ TEST(GeoColumnTest, InspectionChecksRowBytes) {
     EXPECT_EQ("invalid", column->get_wkb(0).to_string());
 }
 
+TEST(GeoColumnTest, ValidationMatchesInspection) {
+    const auto bytes = [](std::initializer_list<unsigned char> values) {
+        return std::string(values.begin(), values.end());
+    };
+    const std::string big_endian_point =
+            bytes({0, 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0});
+    std::string empty_point = point();
+    std::fill(empty_point.begin() + 5, empty_point.end(), char(0xff)); // Quiet NaN in both coordinates.
+    std::string point_z = point() + std::string(8, '\0');
+    point_z[1] = char(0xe9); // 1001 = POINT Z.
+    point_z[2] = char(0x03);
+    std::string bad_order = point();
+    bad_order[0] = 2;
+    std::string linestring_header = point();
+    linestring_header[1] = 2; // A POINT-sized LINESTRING EMPTY followed by trailing bytes.
+    const std::vector<std::pair<std::string, bool>> cases = {
+            {point(), true},
+            {big_endian_point, true},
+            {empty_point, true},
+            {point_z, true},
+            {empty_collection(), true},
+            {point().substr(0, 20), false},
+            {point() + std::string(1, '\0'), false},
+            {bad_order, false},
+            {linestring_header, false},
+            {"", false},
+    };
+    auto column = GeoColumn::create(descriptor());
+    for (const auto& [wkb, valid] : cases) {
+        column->append_wkb(Slice(wkb));
+    }
+    for (size_t row = 0; row < cases.size(); ++row) {
+        SCOPED_TRACE(row);
+        const Status validated = column->validate_wkb(row);
+        const auto inspected = column->inspect_wkb(row);
+        EXPECT_EQ(cases[row].second, validated.ok());
+        EXPECT_EQ(inspected.ok(), validated.ok());
+        if (!validated.ok()) {
+            EXPECT_EQ(inspected.status().message(), validated.message());
+        }
+    }
+}
+
 TEST(GeoColumnTest, UnsupportedPathsDoNotFallBackToBinary) {
     auto column = GeoColumn::create(descriptor());
     column->append_wkb(Slice(point()));
@@ -357,8 +403,6 @@ TEST(GeoColumnTest, UnsupportedPathsDoNotFallBackToBinary) {
     ColumnVisitorMutable mutable_visitor;
     EXPECT_THROW(column->accept(&visitor), std::runtime_error);
     EXPECT_THROW(column->accept_mutable(&mutable_visitor), std::runtime_error);
-    EXPECT_THROW(column->immutable_data(), std::runtime_error);
-    EXPECT_THROW(column->debug_item(0), std::runtime_error);
     EXPECT_THROW(RunTimeTypeLimits<TYPE_GEOGRAPHY>::min_value(), std::runtime_error);
     EXPECT_THROW(RunTimeTypeLimits<TYPE_GEOGRAPHY>::max_value(), std::runtime_error);
     EXPECT_THROW(RunTimeTypeLimits<TYPE_GEOMETRY>::min_value(), std::runtime_error);
@@ -370,6 +414,34 @@ TEST(GeoColumnTest, UnsupportedPathsDoNotFallBackToBinary) {
     EXPECT_THROW(geometry->put_mysql_row_buffer(nullptr, 0), std::runtime_error);
     auto untyped = GeoColumn::create();
     EXPECT_THROW(untyped->put_mysql_row_buffer(nullptr, 0), std::runtime_error);
+}
+
+TEST(GeoColumnTest, DebugItemRendersWkbAsHex) {
+    for (auto kind : {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_LOGICAL_TYPE_GEOMETRY}) {
+        auto column = NullableColumn::create(GeoColumn::create(descriptor(kind)), NullColumn::create());
+        auto* geo = down_cast<GeoColumn*>(column->data_column_raw_ptr());
+        geo->append_wkb(Slice(point()));
+        geo->append_wkb(Slice(empty_collection()));
+        column->null_column_data().resize(2, 0);
+        ASSERT_TRUE(column->append_nulls(1));
+        EXPECT_EQ("0101000000000000000000f03f0000000000000040", column->debug_item(0));
+        EXPECT_EQ("010700000000000000", column->debug_item(1));
+        EXPECT_EQ("NULL", column->debug_item(2));
+        // The placeholder under a NULL has no bytes.
+        EXPECT_EQ("", geo->debug_item(2));
+    }
+}
+
+TEST(GeoColumnTest, ImmutableDataViewsRowWkb) {
+    auto column = GeoColumn::create(descriptor());
+    EXPECT_EQ(0, column->immutable_data().size());
+    column->append_wkb(Slice(point()));
+    column->append_wkb(Slice(empty_collection()));
+    const auto data = column->immutable_data();
+    ASSERT_EQ(2, data.size());
+    EXPECT_EQ(point(), data[0].to_string());
+    EXPECT_EQ(empty_collection(), data[1].to_string());
+    EXPECT_EQ(column->get_wkb(1).data, data[1].data);
 }
 
 TEST(GeoColumnTest, AppendStringsTakesRawWkb) {
@@ -506,19 +578,48 @@ TEST(GeoColumnTest, GenericCreationPreservesTypedPayload) {
 }
 
 template <LogicalType Type>
-void check_unsupported_scalar_viewers() {
-    ColumnPtr plain = GeoColumn::create(1);
-    ColumnPtr constant = ConstColumn::create(GeoColumn::create(1), 3);
-    ColumnPtr nullable = NullableColumn::create(GeoColumn::create(1), NullColumn::create(1, 0));
-    ColumnPtr nulls = ColumnHelper::create_const_null_column(3);
-    for (const auto& column : {plain, constant, nullable, nulls}) {
-        EXPECT_THROW((ColumnViewer<Type>(column)), std::runtime_error);
+void check_scalar_viewers(GeoLogicalTypePB kind) {
+    auto two_rows = [kind] {
+        auto column = GeoColumn::create(descriptor(kind));
+        column->append_wkb(Slice(point()));
+        column->append_wkb(Slice(empty_collection()));
+        return column;
+    };
+    {
+        ColumnPtr plain = two_rows();
+        ColumnViewer<Type> viewer(plain);
+        EXPECT_EQ(point(), viewer.value(0).to_string());
+        EXPECT_EQ(empty_collection(), viewer.value(1).to_string());
+        EXPECT_FALSE(viewer.is_null(0));
+        EXPECT_FALSE(viewer.is_null(1));
+    }
+    {
+        auto data = GeoColumn::create(descriptor(kind));
+        data->append_wkb(Slice(point()));
+        ColumnPtr constant = ConstColumn::create(std::move(data), 3);
+        ColumnViewer<Type> viewer(constant);
+        EXPECT_EQ(point(), viewer.value(2).to_string());
+        EXPECT_FALSE(viewer.is_null(2));
+    }
+    {
+        auto nulls = NullColumn::create(2, 0);
+        nulls->get_data()[1] = 1;
+        ColumnPtr nullable = NullableColumn::create(two_rows(), std::move(nulls));
+        ColumnViewer<Type> viewer(nullable);
+        EXPECT_EQ(point(), viewer.value(0).to_string());
+        EXPECT_FALSE(viewer.is_null(0));
+        EXPECT_TRUE(viewer.is_null(1));
+    }
+    {
+        ColumnPtr nulls = ColumnHelper::create_const_null_column(3);
+        ColumnViewer<Type> viewer(nulls);
+        EXPECT_TRUE(viewer.is_null(2));
     }
 }
 
-TEST(GeoColumnTest, GenericScalarViewersFailInsideGeoColumn) {
-    check_unsupported_scalar_viewers<TYPE_GEOGRAPHY>();
-    check_unsupported_scalar_viewers<TYPE_GEOMETRY>();
+TEST(GeoColumnTest, GenericScalarViewersReadRowWkb) {
+    check_scalar_viewers<TYPE_GEOGRAPHY>(GEO_LOGICAL_TYPE_GEOGRAPHY);
+    check_scalar_viewers<TYPE_GEOMETRY>(GEO_LOGICAL_TYPE_GEOMETRY);
 }
 
 TEST(GeoColumnTest, HashVisitorsCannotIgnoreUnsupportedGeo) {

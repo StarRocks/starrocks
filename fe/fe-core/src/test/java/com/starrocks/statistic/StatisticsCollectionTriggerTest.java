@@ -21,8 +21,13 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.load.EtlStatus;
+import com.starrocks.load.loadv2.JobState;
+import com.starrocks.load.loadv2.LoadJobFinalOperation;
+import com.starrocks.metric.TableMetricsEntity;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DmlType;
 import com.starrocks.server.GlobalStateMgr;
@@ -36,6 +41,7 @@ import com.starrocks.transaction.TableCommitInfo;
 import com.starrocks.transaction.TransactionState;
 import mockit.Mock;
 import mockit.MockUp;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -49,10 +55,12 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class StatisticsCollectionTriggerTest extends PlanTestBase {
 
@@ -114,23 +122,147 @@ public class StatisticsCollectionTriggerTest extends PlanTestBase {
                             DmlType.INSERT_INTO);
             Assertions.assertNull(trigger.getAnalyzeType());
         }
+        AtomicReference<CompletableFuture<List<Long>>> capturedScope = new AtomicReference<>();
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public AnalyzeStatus collectStatistics(ConnectContext ctx, StatisticsCollectJob job,
+                                                   AnalyzeStatus status, boolean refreshAsync, boolean resetWarehouse) {
+                CompletableFuture<List<Long>> future = capturedScope.get();
+                if (future != null) {
+                    future.complete(job.getFirstLoadRowCountPartitions());
+                }
+                return status;
+            }
+        };
+
         {
+            CompletableFuture<List<Long>> scope = new CompletableFuture<>();
+            capturedScope.set(scope);
             InsertTxnCommitAttachment attachment = new InsertTxnCommitAttachment(1000, 5);
             transactionState.setTxnCommitAttachment(attachment);
             StatisticsCollectionTrigger trigger =
                     StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
                             DmlType.INSERT_INTO);
             Assertions.assertEquals(StatsConstants.AnalyzeType.FULL, trigger.getAnalyzeType());
+            Assertions.assertEquals(List.of(partition.getId()), scope.get(5, TimeUnit.SECONDS));
         }
 
         {
-            InsertTxnCommitAttachment attachment = new InsertTxnCommitAttachment(1000000, 5);
-            transactionState.setTxnCommitAttachment(attachment);
-            StatisticsCollectionTrigger trigger =
-                    StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
-                            DmlType.INSERT_INTO);
-            Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+            CompletableFuture<List<Long>> scope = new CompletableFuture<>();
+            capturedScope.set(scope);
+            boolean originalUseMeta = Config.statistic_use_meta_statistics;
+            try {
+                Config.statistic_use_meta_statistics = true;
+                InsertTxnCommitAttachment attachment = new InsertTxnCommitAttachment(1000000, 5);
+                transactionState.setTxnCommitAttachment(attachment);
+                StatisticsCollectionTrigger trigger =
+                        StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
+                                DmlType.INSERT_INTO);
+                Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+                Assertions.assertEquals(List.of(partition.getId()), scope.get(5, TimeUnit.SECONDS));
+            } finally {
+                Config.statistic_use_meta_statistics = originalUseMeta;
+            }
         }
+
+        {
+            CompletableFuture<List<Long>> scope = new CompletableFuture<>();
+            capturedScope.set(scope);
+            boolean originalUseMeta = Config.statistic_use_meta_statistics;
+            try {
+                Config.statistic_use_meta_statistics = false;
+                InsertTxnCommitAttachment attachment = new InsertTxnCommitAttachment(1000000, 5);
+                transactionState.setTxnCommitAttachment(attachment);
+                StatisticsCollectionTrigger trigger =
+                        StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
+                                DmlType.INSERT_INTO);
+                Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+                Assertions.assertNull(scope.get(5, TimeUnit.SECONDS));
+            } finally {
+                Config.statistic_use_meta_statistics = originalUseMeta;
+            }
+        }
+    }
+
+    private TransactionState preSplitLoadTransaction(Table table, PhysicalPartition partition) {
+        TransactionState txn = new TransactionState();
+        TableCommitInfo tableCommit = new TableCommitInfo(table.getId());
+        // Pre-split consumed version 2 without writing data.
+        PartitionCommitInfo commit = new PartitionCommitInfo(partition.getId(), 3, 1);
+        commit.setDataVersion(2);
+        tableCommit.addPartitionCommitInfo(commit);
+        txn.putIdToTableCommitInfo(table.getId(), tableCommit);
+        return txn;
+    }
+
+    @Test
+    public void triggerOnFirstLoadAfterPreSplit() throws Exception {
+        final String dbName = "test_statistics";
+        final String tableName = "t_first_load_after_pre_split";
+        starRocksAssert.withDatabase(dbName).useDatabase(dbName);
+        createPartitionedTable(tableName, "");
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbName);
+        OlapTable table = (OlapTable) db.getTable(tableName);
+        PhysicalPartition partition = table.getPartition("p1").getDefaultPhysicalPartition();
+        // A later load may already be visible when the first load's callback runs.
+        partition.updateVisibleVersion(4);
+        partition.setDataVersion(3);
+
+        // INSERT from a table and from FILES() share the same attachment.
+        TransactionState txn = preSplitLoadTransaction(table, partition);
+        txn.setTxnCommitAttachment(new InsertTxnCommitAttachment(Config.statistic_sample_collect_rows + 1));
+        StatisticsCollectionTrigger trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(
+                txn, db, table, true, true, DmlType.INSERT_INTO);
+        Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+
+        // Version 3 without a pre-split is a second load, even if FE row counts are still zero.
+        txn.getTableCommitInfo(table.getId()).getPartitionCommitInfo(partition.getId()).setDataVersion(3);
+        trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(txn, db, table, true, true, DmlType.INSERT_INTO);
+        Assertions.assertNull(trigger.getAnalyzeType());
+    }
+
+    @Test
+    public void brokerLoadCollectsAfterPreSplitDataBecomesVisible() throws Exception {
+        final String dbName = "test_statistics";
+        final String tableName = "t_broker_load_after_pre_split";
+        starRocksAssert.withDatabase(dbName).useDatabase(dbName);
+        createPartitionedTable(tableName, "");
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbName);
+        OlapTable table = (OlapTable) db.getTable(tableName);
+        PhysicalPartition partition = table.getPartition("p1").getDefaultPhysicalPartition();
+        partition.updateVisibleVersion(2);
+        TransactionState txn = preSplitLoadTransaction(table, partition);
+        EtlStatus loadingStatus = new EtlStatus();
+        loadingStatus.increaseTableCounter(table.getId(), TableMetricsEntity.TABLE_LOAD_ROWS,
+                Config.statistic_sample_collect_rows + 1);
+        txn.setTxnCommitAttachment(new LoadJobFinalOperation(1, loadingStatus, 100, 0, 1, JobState.FINISHED, null));
+
+        CompletableFuture<Long> sampledVersion = new CompletableFuture<>();
+        AtomicBoolean collectionCanWrite = new AtomicBoolean();
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public AnalyzeStatus collectStatistics(ConnectContext context, StatisticsCollectJob job,
+                                                    AnalyzeStatus status, boolean refreshAsync, boolean resetWarehouse) {
+                long dataVersion = partition.getDataVersion();
+                collectionCanWrite.set(tryTableWriteLock(db, table));
+                sampledVersion.complete(dataVersion);
+                return status;
+            }
+        };
+        // Broker Load's afterVisible callback runs under the publisher's WRITE lock, before catalog apply.
+        try (AutoCloseableLock ignored = new AutoCloseableLock(db.getId(), table.getId(), LockType.WRITE)) {
+            StatisticsCollectionTrigger trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(
+                    txn, db, table, false, false, DmlType.INSERT_INTO);
+            Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> sampledVersion.isDone() ||
+                    GlobalStateMgr.getCurrentState().getLockManager().dumpLockManager().stream()
+                            .anyMatch(info -> info.getRid() == table.getId() && !info.getWaiters().isEmpty()));
+            partition.updateVisibleVersion(3);
+            partition.setDataVersion(2);
+        }
+        Assertions.assertEquals(2L, sampledVersion.get(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(collectionCanWrite.get(), "collection must run outside the table lock");
     }
 
     @Test
@@ -555,11 +687,22 @@ public class StatisticsCollectionTriggerTest extends PlanTestBase {
 
         // case: overwrite a lot of data, need to re-collect statistics
         {
+            long selectedId = table.getPartition("p2").getId();
+            CompletableFuture<List<Long>> scope = new CompletableFuture<>();
+            new MockUp<StatisticExecutor>() {
+                @Mock
+                public AnalyzeStatus collectStatistics(ConnectContext ctx, StatisticsCollectJob job,
+                                                       AnalyzeStatus status, boolean refreshAsync, boolean resetWarehouse) {
+                    scope.complete(job.getFirstLoadRowCountPartitions());
+                    return status;
+                }
+            };
             InsertOverwriteJobStats stats = new InsertOverwriteJobStats(
-                    List.of(sourceId), List.of(targetId), 1000, 50000);
+                    List.of(sourceId), List.of(selectedId), 1000, 50000);
             StatisticsCollectionTrigger trigger =
                     StatisticsCollectionTrigger.triggerOnInsertOverwrite(stats, db, table, true, true);
             Assertions.assertEquals(StatsConstants.AnalyzeType.FULL, trigger.getAnalyzeType());
+            Assertions.assertEquals(List.of(selectedId), scope.get(5, TimeUnit.SECONDS));
         }
 
         // case: overwrite a lot of data, need to re-collect statistics
@@ -602,15 +745,53 @@ public class StatisticsCollectionTriggerTest extends PlanTestBase {
                         DmlType.UPDATE);
         Assertions.assertNull(trigger.getAnalyzeType());
 
+        AtomicReference<CompletableFuture<List<Long>>> updateScope = new AtomicReference<>();
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public AnalyzeStatus collectStatistics(ConnectContext ctx, StatisticsCollectJob job,
+                                                   AnalyzeStatus status, boolean refreshAsync, boolean resetWarehouse) {
+                CompletableFuture<List<Long>> future = updateScope.get();
+                if (future != null) {
+                    future.complete(job.getFirstLoadRowCountPartitions());
+                }
+                return status;
+            }
+        };
+
+        CompletableFuture<List<Long>> updateFullScope = new CompletableFuture<>();
+        updateScope.set(updateFullScope);
         transactionState.setTxnCommitAttachment(new InsertTxnCommitAttachment(500));
         trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
                 DmlType.UPDATE);
         Assertions.assertEquals(StatsConstants.AnalyzeType.FULL, trigger.getAnalyzeType());
+        Assertions.assertEquals(List.of(partition.getId()), updateFullScope.get(5, TimeUnit.SECONDS));
 
-        transactionState.setTxnCommitAttachment(new InsertTxnCommitAttachment(500000));
-        trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
-                DmlType.UPDATE);
-        Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+        CompletableFuture<List<Long>> updateSampleScope = new CompletableFuture<>();
+        updateScope.set(updateSampleScope);
+        boolean originalUseMeta = Config.statistic_use_meta_statistics;
+        try {
+            Config.statistic_use_meta_statistics = true;
+            transactionState.setTxnCommitAttachment(new InsertTxnCommitAttachment(500000));
+            trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
+                    DmlType.UPDATE);
+            Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+            Assertions.assertEquals(List.of(partition.getId()), updateSampleScope.get(5, TimeUnit.SECONDS));
+        } finally {
+            Config.statistic_use_meta_statistics = originalUseMeta;
+        }
+
+        CompletableFuture<List<Long>> updateLegacySampleScope = new CompletableFuture<>();
+        updateScope.set(updateLegacySampleScope);
+        try {
+            Config.statistic_use_meta_statistics = false;
+            transactionState.setTxnCommitAttachment(new InsertTxnCommitAttachment(500000));
+            trigger = StatisticsCollectionTrigger.triggerOnFirstLoad(transactionState, db, table, true, true,
+                    DmlType.UPDATE);
+            Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, trigger.getAnalyzeType());
+            Assertions.assertNull(updateLegacySampleScope.get(5, TimeUnit.SECONDS));
+        } finally {
+            Config.statistic_use_meta_statistics = originalUseMeta;
+        }
     }
 
     @Test

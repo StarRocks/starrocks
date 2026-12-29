@@ -479,6 +479,9 @@ Status OlapTablePartitionParam::_create_partition_keys(const std::vector<TExprNo
             column->get_data().emplace_back(val);
             break;
         }
+        // A CHAR partition value is a string literal too. It is stored as sent, like a VARCHAR one: routing compares
+        // it with the row value before OlapTableSink pads CHAR slots.
+        case TYPE_CHAR:
         case TYPE_VARCHAR: {
             int len = t_expr.string_literal.value.size();
             const char* str_val = t_expr.string_literal.value.c_str();

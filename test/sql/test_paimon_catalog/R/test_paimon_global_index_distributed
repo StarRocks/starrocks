@@ -239,6 +239,46 @@ function: assert_paimon_readers("select part, id, tag, amount from paimon_gi_${u
 -- result:
 None
 -- !result
+set scan_lake_partition_num_limit = 0;
+-- result:
+
+-- !result
+set paimon_global_index_mode = 'off';
+-- result:
+
+-- !result
+[ORDER]select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id in (2, 14) and part = 'p1' order by part, id, amount;
+-- result:
+p1	14	y	50
+-- !result
+[ORDER]select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id in (2, 14) and part not in ('p0', 'p2') order by part, id, amount;
+-- result:
+p1	14	y	50
+-- !result
+set paimon_global_index_mode = 'distributed';
+-- result:
+
+-- !result
+function: assert_explain_verbose_contains("select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id in (2, 14) order by part, id, amount", "path=distributed, result=applied", "shards=3/3, candidate_row_ids=3")
+-- result:
+None
+-- !result
+function: assert_explain_verbose_contains("select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id in (2, 14) and part = 'p1' order by part, id, amount", "path=distributed, result=applied", "shards=1/1, candidate_row_ids=1")
+-- result:
+None
+-- !result
+[ORDER]select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id in (2, 14) and part = 'p1' order by part, id, amount;
+-- result:
+p1	14	y	50
+-- !result
+function: assert_explain_verbose_contains("select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id in (2, 14) and part not in ('p0', 'p2') order by part, id, amount", "path=distributed, result=applied", "shards=1/1, candidate_row_ids=1")
+-- result:
+None
+-- !result
+[ORDER]select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id in (2, 14) and part not in ('p0', 'p2') order by part, id, amount;
+-- result:
+p1	14	y	50
+-- !result
 CLEANUP {
   set scan_lake_partition_num_limit = '${saved_scan_lake_partition_num_limit}';
   set paimon_force_jni_reader = '${saved_paimon_force_jni_reader}';

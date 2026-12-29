@@ -23,9 +23,9 @@ SHOW FRONTENDS
 ## Return
 
 ```sql
-+------+------------------------------+-----------+-------------+----------+-----------+---------+--------+-----------+------+-------+-------------------+---------------------+----------+--------+---------------------+---------------+
-| Id   | Name                         | IP        | EditLogPort | HttpPort | QueryPort | RpcPort | Role   | ClusterId | Join | Alive | ReplayedJournalId | LastHeartbeat       | IsHelper | ErrMsg | StartTime           | Version       |
-+------+------------------------------+-----------+-------------+----------+-----------+---------+--------+-----------+------+-------+-------------------+---------------------+----------+--------+---------------------+---------------+
++------+------------------------------+-----------+-------------+----------+-----------+---------+--------+-----------+------+-------+-------------------+---------------------+----------+--------+---------------------+---------------+-----------------+
+| Id   | Name                         | IP        | EditLogPort | HttpPort | QueryPort | RpcPort | Role   | ClusterId | Join | Alive | ReplayedJournalId | LastHeartbeat       | IsHelper | ErrMsg | StartTime           | Version       | HeapMemoryRatio |
++------+------------------------------+-----------+-------------+----------+-----------+---------+--------+-----------+------+-------+-------------------+---------------------+----------+--------+---------------------+---------------+-----------------+
 ```
 
 The following table describes the parameters returned by this statement.
@@ -49,6 +49,7 @@ The following table describes the parameters returned by this statement.
 | ErrMsg               | Error message displayed if the heartbeat fails                    |
 | StartTime            | The time when this FE process was started.                        |
 | Version              | The StarRocks version running on this FE node.                    |
+| HeapMemoryRatio      | The `heap_memory_ratio` metric of this FE node, that is, the memory that the old generation of the FE JVM still held after its last garbage collection, as a percentage of the maximum heap size. The Leader FE obtains it through its heartbeats to the FE nodes. `NULL` is returned if the node is not alive or does not report the value, for example, a node that still runs an earlier version during a rolling upgrade. |
 
 ## Example
 
@@ -74,5 +75,6 @@ ReplayedJournalId: 59720
            ErrMsg:
         StartTime: 2026-01-20 12:58:48
           Version: 4.0.2-1f1aa9c
+  HeapMemoryRatio: 7.34 %
 1 row in set (0.01 sec)
 ```

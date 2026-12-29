@@ -14,11 +14,14 @@
 
 package com.starrocks.type;
 
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.starrocks.catalog.Column;
 import com.starrocks.persist.gson.GsonUtils;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.List;
 
@@ -26,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class GeoTypeGsonTest {
@@ -81,6 +85,76 @@ public class GeoTypeGsonTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "GEOGRAPHY, geo, missing",
+            "GEOMETRY, geo, null",
+            "GEOGRAPHY, logicalType, missing",
+            "GEOMETRY, logicalType, GEOGRAPHY",
+            "GEOGRAPHY, edgeAlgorithm, null",
+            "GEOGRAPHY, edgeAlgorithm, NOT_AN_EDGE",
+            "GEOGRAPHY, edgeAlgorithm, PLANAR",
+            "GEOMETRY, edgeAlgorithm, SPHERICAL",
+            "GEOMETRY, crs, missing",
+            "GEOGRAPHY, crs, ''",
+            "GEOGRAPHY, srid, 3857",
+            "GEOMETRY, srid, 4326"
+    })
+    public void testInvalidDescriptorFallsBackToScalarType(PrimitiveType primitive, String field, String value) {
+        GeoType valid = primitive == PrimitiveType.GEOGRAPHY
+                ? GeoType.createGeographyType("OGC:CRS84") : GeoType.createGeometryType("EPSG:3857");
+        JsonObject type = GsonUtils.GSON.toJsonTree(valid, Type.class).getAsJsonObject();
+        JsonObject target = field.equals("geo") ? type : type.getAsJsonObject("geo");
+        switch (value) {
+            case "missing" -> target.remove(field);
+            case "null" -> target.add(field, JsonNull.INSTANCE);
+            default -> target.addProperty(field, value);
+        }
+
+        for (Class<? extends Type> declared : List.of(Type.class, ScalarType.class)) {
+            assertScalarFallback(primitive, GsonUtils.GSON.fromJson(type.deepCopy(), declared));
+        }
+
+        JsonObject column = GsonUtils.GSON.toJsonTree(new Column("shapes", new ArrayType(valid))).getAsJsonObject();
+        column.getAsJsonObject("type").add("itemType", type);
+        Column restored = GsonUtils.GSON.fromJson(column, Column.class);
+        assertScalarFallback(primitive, ((ArrayType) restored.getType()).getItemType());
+    }
+
+    @Test
+    public void testInvalidPrimitiveFallsBackToScalarType() {
+        JsonObject type = GsonUtils.GSON.toJsonTree(GeoType.createGeometryType("EPSG:3857"), Type.class).getAsJsonObject();
+        type.addProperty("type", "INT");
+        assertScalarFallback(PrimitiveType.INT, GsonUtils.GSON.fromJson(type.deepCopy(), Type.class));
+        type.addProperty("type", "NOT_EXIST");
+        assertScalarFallback(PrimitiveType.INVALID_TYPE, GsonUtils.GSON.fromJson(type.deepCopy(), Type.class));
+        type.remove("type");
+        assertScalarFallback(PrimitiveType.INVALID_TYPE, GsonUtils.GSON.fromJson(type.deepCopy(), Type.class));
+    }
+
+    @Test
+    public void testMalformedDescriptorIsRejected() {
+        for (String geo : List.of("[]", "\"EPSG:3857\"")) {
+            assertThrows(JsonParseException.class, () -> GsonUtils.GSON.fromJson(json("GEOMETRY", geo), Type.class));
+        }
+    }
+
+    @Test
+    public void testStoredCrsIsCanonicalized() {
+        String descriptor = "{\"logicalType\":\"GEOMETRY\",\"edgeAlgorithm\":\"PLANAR\",\"crs\":\"ePsG:03857\"";
+        GeoType absent = (GeoType) GsonUtils.GSON.fromJson(json("GEOMETRY", descriptor + "}"), Type.class);
+        assertEquals("EPSG:03857", absent.getGeoDescriptor().crs());
+        assertNull(absent.getGeoDescriptor().srid());
+
+        Type matching = GsonUtils.GSON.fromJson(json("GEOMETRY", descriptor + ",\"srid\":3857}"), Type.class);
+        assertEquals(GeoType.createGeometryType("EPSG:03857"), matching);
+        assertEquals(matching, roundTrip(matching));
+
+        // The conflict is visible only after the CRS is canonicalized.
+        assertScalarFallback(PrimitiveType.GEOMETRY,
+                GsonUtils.GSON.fromJson(json("GEOMETRY", descriptor + ",\"srid\":4326}"), Type.class));
+    }
+
     @Test
     public void testLegacyMissingDescriptorRemainsMissing() {
         // The former writer persisted only these annotated ScalarType fields, including for VIEW columns.
@@ -133,6 +207,13 @@ public class GeoTypeGsonTest {
         return new GeoType(primitive, new GeoTypeDescriptor(
                 geography ? GeoTypeDescriptor.LogicalType.GEOGRAPHY : GeoTypeDescriptor.LogicalType.GEOMETRY,
                 edge, crs, srid));
+    }
+
+    private static void assertScalarFallback(PrimitiveType primitive, Type restored) {
+        assertSame(ScalarType.class, restored.getClass());
+        assertEquals(primitive, restored.getPrimitiveType());
+        assertNull(((ScalarType) restored).getGeoDescriptor());
+        assertEquals(restored, roundTrip(restored));
     }
 
     private static void assertScalarRoundTrip(ScalarType type) {

@@ -1,0 +1,15 @@
+-- name: test_list_partition_varchar_nul
+CREATE DATABASE db_list_vc_nul_${uuid0};
+USE db_list_vc_nul_${uuid0};
+CREATE TABLE t_list (k INT NOT NULL, v VARCHAR(20) NOT NULL) DUPLICATE KEY(k) PARTITION BY LIST(v) (PARTITION p1 VALUES IN ('a'), PARTITION p2 VALUES IN ('a\0'), PARTITION p3 VALUES IN ('a\0b'), PARTITION p4 VALUES IN ('b')) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_list VALUES (1, 'a'), (2, 'a\0'), (3, 'a\0b'), (4, 'b');
+SELECT k FROM t_list WHERE v > 'a' ORDER BY k;
+SELECT k FROM t_list WHERE v < 'a\0b' ORDER BY k;
+SELECT k FROM t_list WHERE v >= 'a\0' AND v <= 'a\0b' ORDER BY k;
+SELECT k FROM t_list WHERE v = 'a\0b' ORDER BY k;
+CREATE TABLE t_bucket (v VARCHAR(20) NOT NULL, k INT NOT NULL) DUPLICATE KEY(v) DISTRIBUTED BY HASH(v) BUCKETS 16 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_bucket VALUES ('a', 1), ('a\0', 2), ('a\0b', 3), ('a\0c', 4), ('b', 5);
+SELECT k FROM t_bucket WHERE v >= 'a' AND v <= 'a\0b' ORDER BY k;
+CLEANUP {
+drop database if exists db_list_vc_nul_${uuid0} force;
+} END CLEANUP

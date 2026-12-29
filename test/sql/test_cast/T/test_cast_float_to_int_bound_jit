@@ -1,0 +1,15 @@
+-- name: test_cast_float_to_int_bound_jit
+-- A float-to-integer cast compiled by JIT compared with the integer max rounded to floating point (2^n), so exactly
+-- 2^n (e.g. CAST(BIGINT_MAX AS DOUBLE)) was not NULL and wrapped to the integer min. JIT and interpreted casts agree
+-- now.
+create database db_${uuid0};
+use db_${uuid0};
+create table t_jitcast (id int, b bigint, f float) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t_jitcast values (1, 9223372036854775807, 2147483648), (2, 100, 100), (3, -9223372036854775808, -2147483648);
+set jit_level = 0;
+select id, cast(cast(b as double) as bigint), cast(f as int) from t_jitcast order by id;
+set jit_level = 4;
+select id, cast(cast(b as double) as bigint), cast(f as int) from t_jitcast order by id;
+select count(case when v is null then 1 end) from (select cast(cast(b as double) as bigint) as v from t_jitcast) s;
+set jit_level = 1;
+drop database db_${uuid0} force;

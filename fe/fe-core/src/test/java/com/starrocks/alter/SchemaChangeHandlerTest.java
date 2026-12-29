@@ -704,6 +704,62 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testUpdateFlatJsonConfigMetaZeroNullSlots() throws Exception {
+        String createTableStmt = "CREATE TABLE test.flat_json_zero_null_slots (\n" +
+                "id INT NOT NULL,\n" +
+                "data JSON\n" +
+                ") DUPLICATE KEY(id)\n" +
+                "DISTRIBUTED BY HASH(id) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1');";
+        createTable(createTableStmt);
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) db.getTable("flat_json_zero_null_slots");
+        Assertions.assertNotNull(table);
+        SchemaChangeHandler handler = new SchemaChangeHandler();
+
+        // Not before flat JSON is enabled on the table.
+        Map<String, String> beforeEnable = new HashMap<>();
+        beforeEnable.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, "true");
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class,
+                () -> handler.updateFlatJsonConfigMeta(db, table.getId(), beforeEnable,
+                        TTabletMetaType.FLAT_JSON_CONFIG));
+        Assertions.assertTrue(e.getMessage().contains("flat JSON configuration must be set after enabling flat JSON"));
+
+        Map<String, String> enable = new HashMap<>();
+        enable.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE, "true");
+        Assertions.assertTrue(handler.updateFlatJsonConfigMeta(db, table.getId(), enable,
+                TTabletMetaType.FLAT_JSON_CONFIG));
+        Assertions.assertFalse(table.getFlatJsonConfig().getZeroNullSlots());
+        long enabledVersion = table.getFlatJsonConfig().getVersion();
+
+        // Turning it on is a config change: a new version, the property in SHOW CREATE TABLE.
+        Map<String, String> on = new HashMap<>();
+        on.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, "true");
+        Assertions.assertTrue(handler.updateFlatJsonConfigMeta(db, table.getId(), on,
+                TTabletMetaType.FLAT_JSON_CONFIG));
+        Assertions.assertTrue(table.getFlatJsonConfig().getZeroNullSlots());
+        Assertions.assertTrue(table.getFlatJsonConfig().getVersion() > enabledVersion);
+        Assertions.assertEquals("true",
+                table.getUniqueProperties().get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS));
+
+        // Setting the same value again changes nothing.
+        long onVersion = table.getFlatJsonConfig().getVersion();
+        Assertions.assertTrue(handler.updateFlatJsonConfigMeta(db, table.getId(), on,
+                TTabletMetaType.FLAT_JSON_CONFIG));
+        Assertions.assertEquals(onVersion, table.getFlatJsonConfig().getVersion());
+
+        // Back off: the default again, which SHOW CREATE TABLE leaves out.
+        Map<String, String> off = new HashMap<>();
+        off.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, "false");
+        Assertions.assertTrue(handler.updateFlatJsonConfigMeta(db, table.getId(), off,
+                TTabletMetaType.FLAT_JSON_CONFIG));
+        Assertions.assertFalse(table.getFlatJsonConfig().getZeroNullSlots());
+        Assertions.assertTrue(table.getFlatJsonConfig().getVersion() > onVersion);
+        Assertions.assertFalse(
+                table.getUniqueProperties().containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS));
+    }
+
+    @Test
     public void testUpdateFlatJsonConfigMetaWithNoChange() throws Exception {
         // Create a test table
         String createTableStmt = "CREATE TABLE test.flat_json_no_change (\n" +

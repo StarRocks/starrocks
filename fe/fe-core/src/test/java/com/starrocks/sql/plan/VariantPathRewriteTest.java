@@ -17,6 +17,7 @@ package com.starrocks.sql.plan;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnAccessPath;
 import com.starrocks.catalog.Table;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
@@ -109,6 +110,26 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
 
         String verbose = getVerboseExplain(sql);
         assertContains(verbose, "ExtendedColumnAccessPath: [/v(bigint(20))/profile(bigint(20))/rank(bigint(20))]");
+    }
+
+    @Test
+    public void testCastVariantQueryNotRewrittenWhenAllowThrowException() throws Exception {
+        connectContext.getSessionVariable().setEnableVariantPathRewrite(true);
+        long prevSqlMode = connectContext.getSessionVariable().getSqlMode();
+        connectContext.getSessionVariable().setSqlMode(prevSqlMode | SqlModeHelper.MODE_ALLOW_THROW_EXCEPTION);
+        try {
+            // A virtual column converts leniently, so a strict CAST stays an expression that can raise.
+            String sql = "select cast(variant_query(v, '$.profile.rank') as int) from " + VARIANT_TABLE;
+            String verbose = getVerboseExplain(sql);
+            assertContains(verbose, "variant_query");
+            assertNotContains(verbose, "ExtendedColumnAccessPath");
+
+            // get_variant_* returns NULL on a failed conversion in either mode, so it is still rewritten.
+            verbose = getVerboseExplain("select get_variant_int(v, '$.a.b') from " + VARIANT_TABLE);
+            assertContains(verbose, "ExtendedColumnAccessPath: [/v(bigint(20))/a(bigint(20))/b(bigint(20))]");
+        } finally {
+            connectContext.getSessionVariable().setSqlMode(prevSqlMode);
+        }
     }
 
     @Test

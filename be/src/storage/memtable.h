@@ -15,8 +15,11 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <ostream>
+#include <vector>
 
+#include "column/schema.h"
 #include "column/sorting/sort_permute.h"
 #include "column/vectorized_fwd.h"
 #include "common/storage_define.h"
@@ -121,9 +124,34 @@ public:
 
     const MemtableStats& get_stat() const { return _stats; }
 
+    // Flexible partial update: the columns a memtable holds when it holds only some of the fields of the schema
+    // of its FlexibleRowMerger (see widen()).
+    struct FlexibleColumns {
+        // The fields of the merger's schema the memtable holds, ascending.
+        std::vector<uint32_t> fields;
+        std::unique_ptr<Schema> schema;
+        // The load slot of each of those fields.
+        std::vector<SlotDescriptor*> slots;
+        // The schema of the segments the memtable flushes, or nullptr when they have the columns of the sink's
+        // writer.
+        TabletSchemaCSPtr segment_schema;
+    };
+
     // Flexible partial update: the rows of a repeated key are merged column by column instead of the last
-    // row replacing the others. `merger` must outlive the memtable.
-    void set_flexible_row_merger(FlexibleRowMerger* merger) { _flexible_row_merger = merger; }
+    // row replacing the others. `merger` must outlive the memtable. `columns` are the columns the memtable holds,
+    // when it holds only some of the fields of the merger's schema, or nullptr; the memtable is made with their
+    // schema and slots, and keeps them until it is destroyed.
+    void set_flexible_row_merger(FlexibleRowMerger* merger, std::shared_ptr<const FlexibleColumns> columns = nullptr) {
+        DCHECK(columns == nullptr || (_vectorized_schema == columns->schema.get() && _slot_descs == &columns->slots));
+        _flexible_row_merger = merger;
+        _flexible_columns = std::move(columns);
+    }
+
+    // Flexible partial update: makes the memtable hold `wider`, which keep every column it holds, in the same
+    // order, and add some, and releases the columns it held. The rows inserted so far take the default value in
+    // the added columns: none of them declares those columns, so neither the merge nor the publish reads the
+    // value.
+    Status widen(std::shared_ptr<const FlexibleColumns> wider);
 
 private:
     Status _merge();
@@ -144,6 +172,11 @@ private:
     std::vector<uint32_t> _selective_values;
 
     int64_t _tablet_id;
+
+    // Flexible partial update: the columns the memtable holds when it holds only some (see widen()), or nullptr.
+    // _vectorized_schema, _slot_descs and _aggregator point into them, so this member comes before those and is
+    // destroyed after them.
+    std::shared_ptr<const FlexibleColumns> _flexible_columns;
 
     const Schema* _vectorized_schema;
     // the slot in _slot_descs are in order of tablet's schema

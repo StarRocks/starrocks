@@ -1,0 +1,13 @@
+-- name: test_split_topn_agg_offset
+set enable_split_topn_agg = true;
+create table t_stn (
+    v1 bigint NULL,
+    v2 bigint NULL,
+    v3 bigint NULL
+) DUPLICATE KEY(v1) DISTRIBUTED BY HASH(v1) BUCKETS 3 PROPERTIES('replication_num' = '1');
+insert into t_stn select g, g % 3, g from table(generate_series(1, 2000)) t(g);
+insert into t_stn select g, g % 5, g from table(generate_series(1, 2000)) t(g);
+insert into t_stn select g, g % 7, g from table(generate_series(1, 2000)) t(g);
+select v1, count(distinct v2), count(*) from t_stn group by v1 order by 1, 2 limit 5 offset 10;
+select v1, count(distinct v2), count(*) from t_stn group by v1 order by 2, 1 limit 4 offset 20;
+select v1, count(distinct v2), sum(v3) from t_stn group by v1 order by 2 desc, 1 desc limit 3 offset 6;

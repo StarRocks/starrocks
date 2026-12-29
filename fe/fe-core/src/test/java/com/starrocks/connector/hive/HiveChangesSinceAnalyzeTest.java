@@ -21,6 +21,7 @@ import com.starrocks.connector.ConnectorType;
 import com.starrocks.connector.HdfsEnvironment;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.TableChangesSince;
+import com.starrocks.statistic.StatisticUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -51,6 +52,8 @@ public class HiveChangesSinceAnalyzeTest {
         Mockito.when(table.getCatalogTableName()).thenReturn("tbl");
         Mockito.when(table.getName()).thenReturn("tbl");
         Mockito.when(table.isUnPartitioned()).thenReturn(false);
+        Mockito.when(table.getPartitionColumnNames()).thenReturn(List.of("dt"));
+        Mockito.when(table.partitionNullValues()).thenCallRealMethod();
         Mockito.when(hmsOps.getPartitionByNames(Mockito.eq(table), Mockito.anyList())).thenReturn(partitions);
     }
 
@@ -92,6 +95,16 @@ public class HiveChangesSinceAnalyzeTest {
         partition("dt=3", ANALYZED_AT / 1000 + 10, 30);
         Assertions.assertEquals(30, since(List.of("dt=1", "dt=__HIVE_DEFAULT_PARTITION__", "dt=3"),
                 "dt=1", "dt=NULL").appendedRows());
+        Mockito.verify(hmsOps).getPartitionByNames(table, List.of("dt=3"));
+    }
+
+    // ANALYZE writes a long name hashed
+    @Test
+    public void testLongPartitionNames() {
+        String longName = "dt=" + "x".repeat(60);
+        partition("dt=3", ANALYZED_AT / 1000 + 10, 30);
+        Assertions.assertEquals(30, since(List.of(longName, "dt=3"),
+                StatisticUtils.toStoredPartitionName(longName)).appendedRows());
         Mockito.verify(hmsOps).getPartitionByNames(table, List.of("dt=3"));
     }
 

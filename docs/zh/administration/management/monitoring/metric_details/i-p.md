@@ -404,6 +404,18 @@ products: [oss, enterprise, cloud, anywhere]
 - 描述：在存算分离模式下，统计索引增量组（Index Delta Group，IDG）`.idx` 初始化期间因文件缺失而降级的次数，以及每个位图索引迭代器首次在延迟页面读取时遇到文件缺失的次数。布隆过滤器页的延迟读取失败不计入。重新打开同一缺失文件可以再次计数，因此该指标不是缺失文件的去重数量。指标增长表示索引过滤能力下降，例如 Vacuum 与查询并发，或降级后再次升级时可能出现这种情况。
 - 引入版本：v4.2.1
 
+## `lake_metadata_cache_hit_minute`
+
+- 单位：次数
+- 类型：Gauge
+- 描述：存算分离集群下，过去 60 秒内 tablet 元数据缓存查找命中的次数。仅用于判断某个版本的 tablet 元数据是否已存在的查找不计入，例如 publish 生成新版本之前的检查。启用 `dump_metrics_with_bvar` 后，通过 `/metrics` 导出。
+
+## `lake_metadata_cache_miss_minute`
+
+- 单位：次数
+- 类型：Gauge
+- 描述：存算分离集群下，过去 60 秒内 tablet 元数据缓存查找未命中的次数。不计入的查找与 `lake_metadata_cache_hit_minute` 相同。如果负载平稳时未命中率持续偏高，说明缓存容量可能不足（参见 BE 配置项 `lake_tablet_metadata_cache_limit_percent`）。启用 `dump_metrics_with_bvar` 后，通过 `/metrics` 导出。
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - 单位：字节
@@ -438,7 +450,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 单位：计数
 - 类型：累积
-- 描述：仅存算分离模式。Publish 时被丢弃、未生效的主键索引 Compaction 结果数（包括并行 Compaction 中的 SST 部分）。丢弃的条件是：这次 Compaction 输入的各组 SST 文件，在 tablet 的主键索引中一组都找不到了。正常情况下，这是因为 Compaction 任务开始后发生了下列情况之一：跨集群数据迁移工具从存算一体集群全量复制了该 tablet；主键索引被重建，例如 `DROP PERSISTENT INDEX` 触发的重建；更早的一次 Compaction 已经替换了同一批 SST 文件，或者对它们重新分了组。被丢弃的结果写出的 SST 文件留给 Vacuum 清理。每丢弃一个结果计一次，一次 Publish 可能丢弃多个。Publish 重试时，重放中丢弃的每个结果都会再计一次，即使之前的尝试已经计过。如果该值的增长无法用上述原因解释，就需要排查，因为主键索引可能丢失了 SST 文件。可以在 BE 日志中查找对应的 WARNING `Drop index compaction whose input sstables were all replaced`，其中记录了 tablet 和事务。
+- 描述：仅存算分离模式。Publish 时被丢弃、未生效的主键索引 Compaction 结果数（包括并行 Compaction 中的 SST 部分）。丢弃的条件是：这次 Compaction 输入的各组 SST 文件，在 tablet 的主键索引中一组都找不到了。正常情况下，这是因为 Compaction 任务开始后发生了下列情况之一：跨集群数据迁移工具从存算一体集群全量复制了该 tablet；主键索引被重建，例如 `DROP PERSISTENT INDEX` 触发的重建；更早的一次 Compaction 已经替换了同一批 SST 文件，或者对它们重新分了组。被丢弃的结果写出的 SST 文件留给 Vacuum 清理。如果这次 Compaction 还合并了 rowset，且不是并行 Compaction，写出的数据文件会一并丢弃，由后续 Compaction 重新合并。每丢弃一个结果计一次，一次 Publish 可能丢弃多个。Publish 重试时，重放中丢弃的每个结果都会再计一次，即使之前的尝试已经计过。如果该值的增长无法用上述原因解释，就需要排查，因为主键索引可能丢失了 SST 文件。可以在 BE 日志中查找对应的 WARNING `Drop index compaction whose input sstables were all replaced`，其中记录了 tablet 和事务。
 
 ## `lake_pk_index_load_duration_us`
 
@@ -761,6 +773,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_sync_inactive_count`
+
+- 单位：计数
+- 类型：Gauge
+- 描述：集群中当前失效的同步物化视图数量（即 SHOW MATERIALIZED VIEWS 中 `is_active` 为 `false` 的同步物化视图），按标签 `state` 区分：`definition_changed`（需删除并重新创建物化视图）和 `unresolvable`（删除物化视图之前，导入基表会失败）。两个标签值始终输出，没有对应状态的物化视图时值为 `0`。详细信息请参见 [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md)。
+
 ## `network_receive_bytes`
 
 - 单位：字节
@@ -816,10 +834,45 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 描述：存储页缓存的容量。
 
+## `page_cache_data_bytes`
+
+- 单位：字节
+- 描述：存储页缓存中列数据页占用的内存，包括 Parquet 数据页。
+
+## `page_cache_data_hit_count`
+
+- 单位：计数
+- 描述：读取列数据页时命中存储页缓存的次数。
+
+## `page_cache_data_lookup_count`
+
+- 单位：计数
+- 描述：读取列数据页时查找存储页缓存的次数。
+
+## `page_cache_evict_unused_count`
+
+- 单位：计数
+- 描述：自写入存储页缓存后从未命中就被淘汰的条目数。该值占 `page_cache_insert_count` 的比例较高，说明大部分缓存内容没有被复用。
+
 ## `page_cache_hit_count`
 
 - 单位：计数
 - 描述：存储页缓存中的总命中数。
+
+## `page_cache_index_bytes`
+
+- 单位：字节
+- 描述：存储页缓存中索引页和字典页占用的内存，不包括 Parquet Footer。
+
+## `page_cache_index_hit_count`
+
+- 单位：计数
+- 描述：读取索引页和字典页时命中存储页缓存的次数。
+
+## `page_cache_index_lookup_count`
+
+- 单位：计数
+- 描述：读取索引页和字典页时查找存储页缓存的次数。
 
 ## `page_cache_insert_count`
 
@@ -955,6 +1008,25 @@ products: [oss, enterprise, cloud, anywhere]
 - 描述：此进程使用的内存。
 
 此指标包含 `passthrough_mem_bytes` 统计的本机 pass-through 缓冲内存。pass-through 指标是进程总量的组成部分，而非额外内存；计算总用量时不要将两个指标相加。此记账指标不等同于容器 RSS。
+
+## `process_memory_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 描述：FE 进程的常驻内存（RSS），取自 `/proc/self/status` 中的 `VmRSS`。它包含 Java 堆中已经使用过的部分，以及堆以外的全部内存，例如 direct buffer、Metaspace 和线程栈。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_process_memory_bytes`；在 `information_schema.fe_metrics` 中，名为 `process_memory_bytes`。
+  - 无法读取 RSS 时（例如在非 Linux 操作系统上），该值为 `-1`。
+
+## `process_memory_ratio`
+
+- 单位：百分比
+- 类型：瞬时值
+- 描述：`process_memory_bytes` 占 FE 进程内存上限的百分比，取值范围为 0～100，保留两位小数。如果 FE 进程所在的 cgroup 设置了内存上限（例如容器的内存限制）且该上限小于机器的物理内存，内存上限取该 cgroup 上限，否则取机器的物理内存。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_process_memory_ratio`；在 `information_schema.fe_metrics` 中，名为 `process_memory_ratio`。
+  - 与 `heap_memory_ratio` 不同，该指标也反映 Java 堆以外的内存。但堆被整体使用过之后，它不再反映堆内的占用情况。
+  - 内存上限只在 FE 启动时读取一次。FE 运行期间修改了内存上限的，需要重启 FE 后该指标才会按新的上限计算。
+  - 只设置在上级 cgroup 上、而没有设置在 FE 进程自身所在 cgroup 上的内存上限，不会被识别。
+  - 无法读取 RSS 或内存上限时（例如在非 Linux 操作系统上），该值为 `-1`。
 
 ## `process_thread_num`
 

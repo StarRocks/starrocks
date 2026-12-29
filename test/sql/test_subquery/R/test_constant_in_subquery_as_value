@@ -1,0 +1,53 @@
+-- name: test_constant_in_subquery_as_value
+CREATE DATABASE test_constant_in_subquery_as_value_${uuid0};
+-- result:
+-- !result
+USE test_constant_in_subquery_as_value_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_dim (dim_id INT NOT NULL, dim_name VARCHAR(50) NULL) DUPLICATE KEY(dim_id) DISTRIBUTED BY HASH(dim_id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t_empty (k INT NOT NULL, s VARCHAR(50) NULL) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_dim VALUES (1, 'grp0'), (2, 'grp1'), (3, NULL);
+-- result:
+-- !result
+SELECT 'grp0' IN (SELECT dim_name FROM t_dim);
+-- result:
+1
+-- !result
+SELECT 'grp0' NOT IN (SELECT dim_name FROM t_dim);
+-- result:
+0
+-- !result
+SELECT 'zzz' IN (SELECT dim_name FROM t_dim);
+-- result:
+None
+-- !result
+SELECT 'zzz' IN (SELECT dim_name FROM t_dim WHERE dim_name IS NOT NULL);
+-- result:
+0
+-- !result
+SELECT 'grp0' IN (SELECT s FROM t_empty), 'grp0' NOT IN (SELECT s FROM t_empty);
+-- result:
+0	1
+-- !result
+SELECT NULL IN (SELECT dim_name FROM t_dim);
+-- result:
+None
+-- !result
+SELECT count(*) FROM t_dim GROUP BY ALL HAVING CASE WHEN 1 = 1 THEN 'grp0' IN (SELECT dim_name FROM t_dim) END;
+-- result:
+3
+-- !result
+SELECT t.dim_id, 'grp0' IN (SELECT u.dim_name FROM t_dim u WHERE u.dim_id = t.dim_id) FROM t_dim t ORDER BY t.dim_id;
+-- result:
+1	1
+2	0
+3	None
+-- !result
+DROP DATABASE test_constant_in_subquery_as_value_${uuid0} FORCE;
+-- result:
+-- !result

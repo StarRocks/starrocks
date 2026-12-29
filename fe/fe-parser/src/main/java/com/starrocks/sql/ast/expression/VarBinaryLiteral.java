@@ -19,8 +19,10 @@ import com.google.common.io.BaseEncoding;
 import com.starrocks.sql.ast.AstVisitor;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.ParsingException;
+import com.starrocks.type.Type;
 import com.starrocks.type.VarbinaryType;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import javax.validation.constraints.NotNull;
@@ -131,6 +133,12 @@ public class VarBinaryLiteral extends LiteralExpr {
     @Override
     public String getStringValue() {
         return BaseEncoding.base16().encode(value);
+    }
+
+    // The BE buckets a VARBINARY row by the CRC32 of its raw bytes, so hash the bytes, not their hex text.
+    @Override
+    public ByteBuffer getHashValue(Type type) {
+        return ByteBuffer.wrap(value);
     }
 
     @Override

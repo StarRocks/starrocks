@@ -237,6 +237,63 @@ public class AnalyzeAlterTableStatementTest {
     }
 
     @Test
+    public void testAddColumnIfNotExistsAnalyzesAllDefinitions() {
+        // Existence is checked under the execution lock. Even existing columns must be analyzed here.
+        for (String columnName : List.of("v1", "new_column")) {
+            AlterTableStmt single = (AlterTableStmt) analyzeSuccess(
+                    "alter table t0 add column if not exists " + columnName + " varbinary");
+            AddColumnClause singleClause = (AddColumnClause) single.getAlterClauseList().get(0);
+            Assertions.assertTrue(singleClause.isIfNotExists());
+            Assertions.assertEquals(TypeFactory.getOlapMaxVarcharLength(),
+                    ((ScalarType) singleClause.getColumnDef().getType()).getLength());
+
+            AlterTableStmt multiple = (AlterTableStmt) analyzeSuccess(
+                    "alter table t0 add column if not exists (" + columnName + " varbinary, another_column int)");
+            AddColumnsClause multipleClause = (AddColumnsClause) multiple.getAlterClauseList().get(0);
+            Assertions.assertTrue(multipleClause.isIfNotExists());
+            Assertions.assertEquals(2, multipleClause.getColumnDefs().size());
+            Assertions.assertEquals(TypeFactory.getOlapMaxVarcharLength(),
+                    ((ScalarType) multipleClause.getColumnDefs().get(0).getType()).getLength());
+        }
+
+        AlterTableStmt statement = (AlterTableStmt) analyzeSuccess(
+                "alter table t0 add column if not exists v1 int default '7' after v2, " +
+                        "add column if not exists new_column int default '9'");
+        Assertions.assertEquals(2, statement.getAlterClauseList().size());
+        AddColumnClause clause = (AddColumnClause) statement.getAlterClauseList().get(0);
+        Assertions.assertEquals("v2", clause.getColPos().getLastCol());
+        Assertions.assertEquals("7", clause.getColumnDef().getDefaultValue());
+    }
+
+    @Test
+    public void testAddColumnIfNotExistsPreservesDefinitionErrors() {
+        for (String columnName : List.of("v1", "new_column")) {
+            for (boolean multiple : List.of(false, true)) {
+                String prefix = "alter table t0 add column if not exists " + (multiple ? "(" : "");
+                String suffix = multiple ? ", another_column int)" : "";
+                analyzeFail(prefix + columnName + " int not null" + suffix, "have a default value");
+                analyzeFail(prefix + columnName + " int default 'not-a-number'" + suffix, "Invalid default value");
+                analyzeFail(prefix + columnName + " bigint as (sum(v2))" +
+                                (multiple ? ")" : ""),
+                        "Generated Column don't support aggregation function");
+            }
+            analyzeFail("alter table t0 add column if not exists " + columnName + " TIME",
+                    "Unsupported data type: TIME");
+        }
+        // A no-op clause must not hide an invalid sibling clause.
+        analyzeFail("alter table t0 add column if not exists v1 int, add column new_column int not null",
+                "have a default value");
+    }
+
+    @Test
+    public void testAddColumnIfNotExistsPreservesTableLookupErrors() {
+        analyzeFail("alter table missing_add_column_db.t0 add column if not exists v1 int",
+                "Database default_catalog.missing_add_column_db is not found");
+        analyzeFail("alter table test.missing_add_column_table add column if not exists (v1 int)",
+                "Table missing_add_column_table is not found");
+    }
+
+    @Test
     public void testAddBitmapColumnWithoutDefault() throws Exception {
         AnalyzeTestUtil.getStarRocksAssert().withTable("CREATE TABLE test.pk_bitmap_base (\n" +
                 "  k1 INT NOT NULL,\n" +

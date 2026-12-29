@@ -89,6 +89,10 @@ useSSL=true
 verifyServerCertificate=false
 ```
 
+## Configure TLS key exchange
+
+You can limit the key exchange groups that the FE accepts on TLS connections with the FE parameter `ssl_named_groups`. To remove weak algorithms on the FE, see [Harden TLS on FE Nodes](./tls_hardening.md).
+
 ## Disable SSL authentication
 
 To disable SSL authentication, follow these steps:

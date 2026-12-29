@@ -303,11 +303,9 @@ public class SkewJoinV2Test extends PlanTestBase {
     public void testSkewJoinV2KeepsDerivedDictExprs() throws Exception {
         boolean oldMockDictManager = FeConstants.USE_MOCK_DICT_MANAGER;
         boolean oldLowCardinality = connectContext.getSessionVariable().isEnableLowCardinalityOptimize();
-        boolean oldV2 = connectContext.getSessionVariable().isUseLowCardinalityOptimizeV2();
         try {
             FeConstants.USE_MOCK_DICT_MANAGER = true;
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
 
             // t1.u is a DERIVED dict (upper over S_ADDRESS) defined below the shuffle that the skew
             // rewrite replaces with split produce/consume; the fragments above must still receive its
@@ -333,7 +331,6 @@ public class SkewJoinV2Test extends PlanTestBase {
         } finally {
             FeConstants.USE_MOCK_DICT_MANAGER = oldMockDictManager;
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(oldLowCardinality);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(oldV2);
         }
     }
 

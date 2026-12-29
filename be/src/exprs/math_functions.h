@@ -24,6 +24,7 @@
 #include "exprs/decimal_binary_function.h"
 #include "exprs/function_context.h"
 #include "exprs/function_helper.h"
+#include "exprs/int_div_by_const.h"
 #include "exprs/unary_function.h"
 
 namespace starrocks {
@@ -206,6 +207,12 @@ public:
     DEFINE_VECTORIZED_FN(round_decimal128);
 
     /**
+    * @param columns: [DecimalV3Column<int256_t>]
+    * @return DecimalV3Column<int256_t>
+    */
+    DEFINE_VECTORIZED_FN(round_decimal256);
+
+    /**
     * @param: [DoubleColumn, IntColumn]
     * @return: DoubleColumn
     */
@@ -218,6 +225,12 @@ public:
     DEFINE_VECTORIZED_FN(round_up_to_decimal128);
 
     /**
+    * @param: [DecimalV3Column<int256_t>, IntColumn]
+    * @return: DecimalV3Column<int256_t>
+    */
+    DEFINE_VECTORIZED_FN(round_up_to_decimal256);
+
+    /**
      * @param: [DoubleColumn, IntColumn]
      * @return: DoubleColumn
      */
@@ -228,6 +241,12 @@ public:
      * @return: DecimalV3Column<int128_t>
      */
     DEFINE_VECTORIZED_FN(truncate_decimal128);
+
+    /**
+     * @param: [DecimalV3Column<int256_t>, IntColumn]
+     * @return: DecimalV3Column<int256_t>
+     */
+    DEFINE_VECTORIZED_FN(truncate_decimal256);
 
     DEFINE_VECTORIZED_FN_TEMPLATE(iceberg_truncate_decimal);
     DEFINE_VECTORIZED_FN_TEMPLATE(iceberg_truncate_int);
@@ -413,6 +432,9 @@ public:
                 return VectorizedDiv::template evaluate<Type>(l, r);
             }
         } else {
+            if (auto remainder = int_div_mod_by_const<Type, true>(l, r); remainder != nullptr) {
+                return remainder;
+            }
             return VectorizedUnstrictBinaryFunction<RValueCheckZeroImpl, modImpl>::evaluate<Type>(l, r);
         }
     }
@@ -527,7 +549,7 @@ public:
         return result.build(ColumnHelper::is_all_const(columns));
     }
 
-    template <DecimalRoundRule rule>
+    template <LogicalType Type, DecimalRoundRule rule>
     static StatusOr<ColumnPtr> decimal_round(FunctionContext* context, const Columns& columns);
 
     // Specifically, keep_scale means whether to keep the original scale of lv
@@ -543,8 +565,8 @@ public:
     //      with_compensate = without_compensate * 10^(4 - col)
     //      1.2340          = 0.1234             * 10
     //      1.2000          = 0.0012             * 1000
-    template <DecimalRoundRule rule, bool keep_scale>
-    static void decimal_round(const int128_t& lv, const int32_t& l_scale, const int32_t& rv, int128_t* res,
+    template <DecimalRoundRule rule, bool keep_scale, typename CppType>
+    static void decimal_round(const CppType& lv, const int32_t& l_scale, const int32_t& rv, CppType* res,
                               bool* is_over_flow);
     static double double_round(double value, int64_t dec, bool dec_unsigned, bool truncate);
     static bool decimal_in_base_to_decimal(int64_t src_num, int8_t src_base, int64_t* result);

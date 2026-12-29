@@ -24,14 +24,18 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <map>
 #include <random>
 #include <set>
 
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
+#include "cache/datacache.h"
 #include "cache/disk_cache/block_cache.h"
 #include "cache/disk_cache/starcache_engine.h"
 #include "cache/disk_cache/test_cache_utils.h"
 #include "cache/mem_cache/lrucache_engine.h"
+#include "cache/mem_cache/page_cache.h"
 #include "cache/scan/shared_buffered_input_stream.h"
 #include "column/array_column.h"
 #include "column/column_access_path.h"
@@ -3302,11 +3306,16 @@ TEST_F(FileReaderTest, StructSubfieldStringBloomFilter) {
     Utils::SlotDesc slot_descs[] = {{"c0", TYPE_INT_DESC}, {"c_struct", type_struct}, {""}};
 
     auto scan = [&](const std::string& value, size_t* total_rows, int* bloom_filtered_row_groups) {
-        auto* ctx = _create_scan_context(slot_descs, file_path);
-        auto& conjunct_ctxs = ctx->format_scan_context.conjunct_ctxs_by_slot[1];
-        _create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode::EQ, 1, type_struct, {"c1"}, value, &conjunct_ctxs);
+        // ObjectPool destroys objects in reverse insertion order, so register the TupleDescriptor and expression
+        // tree in _pool before ctx to ensure they outlive ColumnExprPredicate teardown (including on early ASSERT_*
+        // exits and across both scan() calls).
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
+        std::vector<ExprContext*> conjunct_ctxs;
+        _create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode::EQ, 1, type_struct, {"c1"}, value, &conjunct_ctxs);
+        auto* ctx = _create_scan_context(slot_descs, file_path);
+        ctx->format_scan_context.conjunct_ctxs_by_slot[1] = std::move(conjunct_ctxs);
+        ParquetUTBase::setup_conjuncts_manager(ctx->format_scan_context.conjunct_ctxs_by_slot[1], nullptr, tuple_desc,
+                                               _runtime_state, ctx);
         FormatScannerStats stats;
         ctx->format_scan_context.stats = &stats;
 
@@ -5780,6 +5789,58 @@ void write_string_variant_file(const std::string& path, const std::vector<std::s
     check(sink->Close());
 }
 
+// Writes a file with one column `data`, a shredded variant whose object has one shredded INT64 field a:
+//   row 0: a = 1     typed_value
+//   row 1: a = 2     typed_value
+//   row 2: a = "x"   does not fit INT64, so it is kept in the field's own `value` column (the fallback)
+// Reading only the path a takes the typed-only fast path for rows 0 and 1, but row 2 has a fallback value, so the
+// batch is read again together with the base payload.
+void write_field_fallback_variant_file(const std::string& path) {
+    const auto check = [](const ::arrow::Status& status) { CHECK(status.ok()) << status.ToString(); };
+    const auto leaf_type = ::arrow::struct_(
+            {::arrow::field("value", ::arrow::binary(), true), ::arrow::field("typed_value", ::arrow::int64(), true)});
+    const auto typed_type = ::arrow::struct_({::arrow::field("a", leaf_type, true)});
+    const auto variant_type = ::arrow::struct_({::arrow::field("metadata", ::arrow::binary(), false),
+                                                ::arrow::field("value", ::arrow::binary(), true),
+                                                ::arrow::field("typed_value", typed_type, true)});
+    auto* pool = ::arrow::default_memory_pool();
+    auto a_value = std::make_shared<::arrow::BinaryBuilder>();
+    auto a_typed = std::make_shared<::arrow::Int64Builder>();
+    auto a = std::make_shared<::arrow::StructBuilder>(
+            leaf_type, pool, std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{a_value, a_typed});
+    auto typed = std::make_shared<::arrow::StructBuilder>(typed_type, pool,
+                                                          std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{a});
+    auto metadata = std::make_shared<::arrow::BinaryBuilder>();
+    auto value = std::make_shared<::arrow::BinaryBuilder>();
+    ::arrow::StructBuilder data(variant_type, pool,
+                                std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{metadata, value, typed});
+
+    constexpr std::string_view kEmptyMetadata("\x01\x00\x00", 3); // version 1, empty dictionary
+    constexpr std::string_view kShortStringX("\x05x", 2);         // variant short string of length 1
+    for (int64_t i = 0; i < 3; ++i) {
+        check(data.Append());
+        check(metadata->Append(kEmptyMetadata));
+        check(value->AppendNull());
+        check(typed->Append());
+        check(a->Append());
+        if (i < 2) {
+            check(a_value->AppendNull());
+            check(a_typed->Append(i + 1));
+        } else {
+            check(a_value->Append(kShortStringX));
+            check(a_typed->AppendNull());
+        }
+    }
+    std::shared_ptr<::arrow::Array> array;
+    check(data.Finish(&array));
+    const auto table = ::arrow::Table::Make(::arrow::schema({::arrow::field("data", variant_type, true)}), {array});
+    auto sink = ::arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ::parquet::WriterProperties::Builder props;
+    props.compression(::parquet::Compression::UNCOMPRESSED);
+    check(::parquet::arrow::WriteTable(*table, pool, sink, 3, props.build()));
+    check(sink->Close());
+}
+
 // A file in the temp directory that is removed with the object.
 class ScopedShreddedVariantFile {
 public:
@@ -5794,6 +5855,52 @@ public:
 private:
     std::string _path;
 };
+
+constexpr int64_t kLookupFileRows = 16000;
+constexpr int64_t kLookupFileFirstRowId = 1000000;
+
+// The _row_id stored in the file, or -1 for a NULL that inherits first_row_id + position.
+int64_t lookup_file_stored_row_id(int64_t pos) {
+    return pos == 5 || pos == 9001 ? -1 : pos * 7919 % kLookupFileRows;
+}
+
+std::string lookup_file_wide_value(int64_t pos) {
+    return "wide-value-of-row-" + std::to_string(pos);
+}
+
+// Two row groups with small pages and a page index. `low` is dictionary encoded in every page. The dictionary of `wide`
+// fills up in the first pages, so its later pages are plain encoded.
+void write_lookup_file(const std::string& path, bool with_row_id, ::parquet::Compression::type codec,
+                       ::parquet::ParquetDataPageVersion page_version) {
+    const auto check = [](const ::arrow::Status& status) { CHECK(status.ok()) << status.ToString(); };
+    ::arrow::StringBuilder low;
+    ::arrow::StringBuilder wide;
+    ::arrow::Int64Builder row_id;
+    for (int64_t i = 0; i < kLookupFileRows; ++i) {
+        check(low.Append("low-" + std::to_string(i % 7)));
+        check(wide.Append(lookup_file_wide_value(i)));
+        const int64_t id = lookup_file_stored_row_id(i);
+        check(id < 0 ? row_id.AppendNull() : row_id.Append(id));
+    }
+    std::vector<std::shared_ptr<::arrow::Array>> arrays{low.Finish().ValueOrDie(), wide.Finish().ValueOrDie()};
+    ::arrow::FieldVector fields{::arrow::field("low", ::arrow::utf8()), ::arrow::field("wide", ::arrow::utf8())};
+    if (with_row_id) {
+        arrays.emplace_back(row_id.Finish().ValueOrDie());
+        fields.emplace_back(::arrow::field("_row_id", ::arrow::int64()));
+    }
+    auto sink = ::arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ::parquet::WriterProperties::Builder props;
+    props.compression(codec)
+            ->data_page_version(page_version)
+            ->dictionary_pagesize_limit(16 * 1024)
+            ->write_batch_size(100)
+            ->max_rows_per_page(200)
+            ->enable_statistics()
+            ->enable_write_page_index();
+    check(::parquet::arrow::WriteTable(*::arrow::Table::Make(::arrow::schema(fields), arrays),
+                                       ::arrow::default_memory_pool(), sink, kLookupFileRows / 2, props.build()));
+    check(sink->Close());
+}
 
 } // namespace
 
@@ -6303,6 +6410,173 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_like_prefix_skips_row_gr
                 EXPECT_EQ(c.expected_rows, actual.size());
             }
         }
+    }
+}
+
+// The ParquetVariant* scan counters count the rows of a VARIANT column by read path: the typed-only fast path (only the
+// requested shredded leaves are read), a fast path that found a fallback value in a leaf (the batch is read again with
+// the base payload), and a read of the whole variant (metadata and base payload).
+TEST_F(FileReaderTest, test_read_variant_counts_rows_by_read_path) {
+    struct RowCounts {
+        int64_t typed_only = 0;
+        int64_t fast_path_fallback = 0;
+        int64_t base_payload = 0;
+    };
+    // Reads one file with the given top-level field paths requested (none: the whole variant) and returns the change of
+    // the counters. g_hdfs_stats is shared by the tests of this file, so only the difference is meaningful.
+    auto read_counts = [&](const std::string& file, const std::vector<std::string>& fields, size_t expected_rows,
+                           RowCounts* counts) {
+        const RowCounts before{g_hdfs_stats.parquet_variant_typed_only_rows,
+                               g_hdfs_stats.parquet_variant_fast_path_fallback_rows,
+                               g_hdfs_stats.parquet_variant_base_payload_rows};
+        const std::string& variant_file_path = file;
+        auto file_reader = _create_file_reader(variant_file_path);
+        TypeDescriptor variant_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_VARIANT);
+        Utils::SlotDesc slot_descs[] = {{"data", variant_type}, {""}};
+        auto ctx = _create_scan_context(slot_descs, variant_file_path);
+        if (!fields.empty()) {
+            auto root_or = ColumnAccessPath::create(TAccessPathType::ROOT, "data", 0);
+            ASSERT_TRUE(root_or.ok()) << root_or.status().to_string();
+            auto root = std::move(root_or).value();
+            for (const auto& field : fields) {
+                auto field_or = ColumnAccessPath::create(TAccessPathType::FIELD, field, 0, root->absolute_path());
+                ASSERT_TRUE(field_or.ok()) << field_or.status().to_string();
+                root->children().emplace_back(std::move(field_or).value());
+            }
+            ctx->format_scan_context.column_access_paths.emplace_back(std::move(root));
+        }
+        Status status = file_reader->init(&ctx->format_scan_context);
+        ASSERT_TRUE(status.ok()) << status.message();
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(ColumnHelper::create_column(variant_type, true), chunk->num_columns());
+        status = file_reader->get_next(&chunk);
+        ASSERT_TRUE(status.ok()) << status.message();
+        ASSERT_EQ(expected_rows, chunk->num_rows());
+        counts->typed_only = g_hdfs_stats.parquet_variant_typed_only_rows - before.typed_only;
+        counts->fast_path_fallback = g_hdfs_stats.parquet_variant_fast_path_fallback_rows - before.fast_path_fallback;
+        counts->base_payload = g_hdfs_stats.parquet_variant_base_payload_rows - before.base_payload;
+    };
+
+    const std::string test_data = "./be/test/formats/parquet/test_data/";
+    RowCounts counts;
+    read_counts(test_data + "variant_shredding_sparse.parquet", {"id"}, 5, &counts);
+    EXPECT_EQ(5, counts.typed_only);
+    EXPECT_EQ(0, counts.fast_path_fallback);
+    EXPECT_EQ(0, counts.base_payload);
+
+    read_counts(test_data + "variant_shredding_sparse.parquet", {}, 5, &counts);
+    EXPECT_EQ(0, counts.typed_only);
+    EXPECT_EQ(0, counts.fast_path_fallback);
+    EXPECT_EQ(5, counts.base_payload);
+
+    ScopedShreddedVariantFile fallback_file("variant_shredding_field_fallback_ut.parquet");
+    write_field_fallback_variant_file(fallback_file.path());
+    read_counts(fallback_file.path(), {"a"}, 3, &counts);
+    EXPECT_EQ(0, counts.typed_only);
+    EXPECT_EQ(3, counts.fast_path_fallback);
+    EXPECT_EQ(0, counts.base_payload);
+}
+
+// A global late materialization lookup reads exactly the requested rows, whether _row_id is stored in the file (in any
+// order, with NULLs that inherit the position based id) or fully inherited.
+TEST_F(FileReaderTest, test_lookup_row_ids_reads_only_requested_rows) {
+    auto page_cache_engine = std::make_shared<LRUCacheEngine>();
+    ASSERT_OK(page_cache_engine->init(MemCacheOptions{.mem_space_size = 100 * 1024 * 1024}));
+    auto* data_cache = DataCache::GetInstance();
+    auto old_page_cache = data_cache->page_cache_ptr();
+    data_cache->set_page_cache(std::make_shared<StoragePageCache>(page_cache_engine.get()));
+    DeferOp restore_page_cache([&] { data_cache->set_page_cache(old_page_cache); });
+
+    struct Param {
+        bool with_row_id;
+        ::parquet::Compression::type codec;
+        ::parquet::ParquetDataPageVersion page_version;
+        bool use_page_cache;
+    };
+    constexpr auto kPlain = ::parquet::Compression::UNCOMPRESSED;
+    constexpr auto kSnappy = ::parquet::Compression::SNAPPY;
+    constexpr auto kV1 = ::parquet::ParquetDataPageVersion::V1;
+    constexpr auto kV2 = ::parquet::ParquetDataPageVersion::V2;
+    const std::vector<Param> params = {{true, kPlain, kV1, false},  {false, kPlain, kV1, false},
+                                       {true, kSnappy, kV1, false}, {true, kSnappy, kV2, false},
+                                       {true, kPlain, kV1, true},   {true, kSnappy, kV1, true}};
+    for (size_t p = 0; p < params.size(); ++p) {
+        const auto& param = params[p];
+        const bool with_row_id = param.with_row_id;
+        SCOPED_TRACE("param " + std::to_string(p));
+        // One file name per param: it is a part of the page cache key.
+        ScopedShreddedVariantFile file("lookup_row_id_ut_" + std::to_string(p) + ".parquet");
+        write_lookup_file(file.path(), with_row_id, param.codec, param.page_version);
+        const int64_t cache_hits_before = g_hdfs_stats.page_cache_read_counter;
+        auto row_id_at = [&](int64_t pos) {
+            const int64_t stored = with_row_id ? lookup_file_stored_row_id(pos) : -1;
+            return stored >= 0 ? stored : kLookupFileFirstRowId + pos;
+        };
+
+        const std::vector<std::vector<int64_t>> cases = {
+                {5, 6, 7, 3333, 7999, 8000, 9001, 15999}, // both row groups, NULL ids included
+                {7900},                                   // one late page: plain in `wide`, dictionary in `low`
+                {100, 7900},                              // the dictionary page of `wide` is needed first
+                {8000, 12000, 12001},                     // nothing in the first row group
+                {},                                       // nothing at all
+                {7900},                                   // again: from the page cache when it is on
+        };
+        for (const auto& positions : cases) {
+            SCOPED_TRACE(positions.size());
+            std::map<int64_t, int64_t> expected; // _row_id -> position
+            for (int64_t pos : positions) {
+                expected.emplace(row_id_at(pos), pos);
+            }
+            SparseRange<int64_t> wanted;
+            for (const auto& [id, _] : expected) {
+                wanted.add(Range<int64_t>(id, id + 1));
+            }
+            // An id that no row has.
+            wanted.add(Range<int64_t>(5000000, 5000001));
+
+            const size_t file_size = std::filesystem::file_size(file.path());
+            auto raw_file = _create_file(file.path());
+            auto sb_stream =
+                    std::make_shared<SharedBufferedInputStream>(raw_file->stream(), raw_file->filename(), file_size);
+            sb_stream->set_coalesce_options({.max_dist_size = 1024, .max_buffer_size = 1024 * 1024});
+            auto wrap_file = std::make_unique<RandomAccessFile>(sb_stream, raw_file->filename());
+            auto file_reader = std::make_shared<FileReader>(config::vector_chunk_size, wrap_file.get(), file_size,
+                                                            DataCacheOptions(), sb_stream.get());
+
+            Utils::SlotDesc slot_descs[] = {{"low", TYPE_VARCHAR_DESC, 0}, {"wide", TYPE_VARCHAR_DESC, 1}, {""}};
+            auto* ctx = _create_scan_context(slot_descs, file.path());
+            ctx->format_scan_context.reserved_field_slots.push_back(
+                    _pool.add(new SlotDescriptor(100, "_row_id", TYPE_BIGINT_DESC)));
+            ctx->format_scan_context.first_row_id = kLookupFileFirstRowId;
+            ctx->format_scan_context.lookup_row_id_ranges = &wanted;
+            ctx->format_scan_context.options.use_file_pagecache = param.use_page_cache;
+            const int64_t raw_rows_before = g_hdfs_stats.raw_rows_read;
+            ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+
+            std::map<int64_t, int64_t> actual;
+            Status status;
+            while (!status.is_end_of_file()) {
+                auto chunk = std::make_shared<Chunk>();
+                chunk->append_column(ColumnHelper::create_column(TYPE_VARCHAR_DESC, true), 0);
+                chunk->append_column(ColumnHelper::create_column(TYPE_VARCHAR_DESC, true), 1);
+                chunk->append_column(ColumnHelper::create_column(TYPE_BIGINT_DESC, true), 100);
+                status = file_reader->get_next(&chunk);
+                ASSERT_TRUE(status.ok() || status.is_end_of_file()) << status;
+                for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                    const int64_t id = chunk->get_column_by_slot_id(100)->get(i).get_int64();
+                    ASSERT_TRUE(expected.contains(id)) << id;
+                    const int64_t pos = expected.at(id);
+                    EXPECT_EQ("low-" + std::to_string(pos % 7),
+                              chunk->get_column_by_slot_id(0)->get(i).get_slice().to_string());
+                    EXPECT_EQ(lookup_file_wide_value(pos),
+                              chunk->get_column_by_slot_id(1)->get(i).get_slice().to_string());
+                    ASSERT_TRUE(actual.emplace(id, pos).second) << id;
+                }
+            }
+            EXPECT_EQ(expected, actual);
+            EXPECT_EQ(static_cast<int64_t>(positions.size()), g_hdfs_stats.raw_rows_read - raw_rows_before);
+        }
+        EXPECT_EQ(param.use_page_cache, g_hdfs_stats.page_cache_read_counter > cache_hits_before);
     }
 }
 

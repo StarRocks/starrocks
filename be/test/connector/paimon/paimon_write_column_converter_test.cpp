@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/decimal_types.h"
 #include "column/array_column.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
@@ -143,12 +144,105 @@ TEST_F(PaimonWriteColumnConverterTest, DecimalPrecisionScaleAndOverflow) {
     const auto& array = static_cast<const arrow::Decimal128Array&>(*(*batch)->column(0));
     EXPECT_EQ(array.FormatValue(0), "-12.3456");
     EXPECT_FALSE(convert_one(decimal, type, arrow::field("wrong_scale", arrow::decimal128(18, 2))).ok());
-    EXPECT_FALSE(convert_one(decimal, type, arrow::field("wrong_precision", arrow::decimal128(17, 4))).ok());
+
+    // Same-scale DecimalV3 narrowing (e.g. DECIMAL(12,2) + 10.00 -> DECIMAL(13,2) into DECIMAL(12,2))
+    // succeeds when the runtime value fits in target precision and fails on overflow.
+    auto narrowed = convert_one(decimal, type, arrow::field("narrowed_fit", arrow::decimal128(17, 4), false));
+    ASSERT_TRUE(narrowed.ok()) << narrowed.status().to_string();
+    EXPECT_EQ(static_cast<const arrow::Decimal128Array&>(*(*narrowed)->column(0)).FormatValue(0), "-12.3456");
+
+    auto narrow_overflow = Decimal64Column::create(13, 2);
+    narrow_overflow->append(1000000000900LL); // 10000000009.00 (13 digits, exceeds DECIMAL(12,2))
+    const auto narrow_overflow_status =
+            convert_one(narrow_overflow, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 13, 2),
+                        arrow::field("narrow_overflow", arrow::decimal128(12, 2), false));
+    EXPECT_FALSE(narrow_overflow_status.ok());
+    EXPECT_NE(narrow_overflow_status.status().message().find("overflow"), std::string::npos);
+
+    // Same-scale DecimalV3 widening (e.g. DECIMAL(14,2) literal into DECIMAL(18,2)) succeeds.
+    auto widened_src = Decimal64Column::create(14, 2);
+    widened_src->append(99999999999999LL); // 999999999999.99
+    auto widened = convert_one(widened_src, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 14, 2),
+                               arrow::field("widened", arrow::decimal128(18, 2), false));
+    ASSERT_TRUE(widened.ok()) << widened.status().to_string();
+    EXPECT_EQ(static_cast<const arrow::Decimal128Array&>(*(*widened)->column(0)).FormatValue(0), "999999999999.99");
+
     auto overflow = Decimal32Column::create(3, 0);
     overflow->append(1000);
     EXPECT_FALSE(convert_one(overflow, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0),
                              arrow::field("overflow", arrow::decimal128(3, 0)))
                          .ok());
+
+    // BE decimal arithmetic creates a physical column with storage-width precision (e.g. Decimal64Column(18, 2))
+    // even when FE declares a narrower precision (e.g. DECIMAL64(13, 2) for amount + 10.00).
+    auto arith_dec64 = Decimal64Column::create(18, 2);
+    arith_dec64->append(11050); // 110.50
+    auto arith_batch = convert_one(arith_dec64, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 13, 2),
+                                   arrow::field("arith_dec64", arrow::decimal128(12, 2), false));
+    ASSERT_TRUE(arith_batch.ok()) << arith_batch.status().to_string();
+    EXPECT_EQ(static_cast<const arrow::Decimal128Array&>(*(*arith_batch)->column(0)).FormatValue(0), "110.50");
+
+    auto arith_dec32 = Decimal32Column::create(9, 2);
+    arith_dec32->append(12345); // 123.45
+    auto arith_dec32_batch = convert_one(arith_dec32, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 6, 2),
+                                         arrow::field("arith_dec32", arrow::decimal128(5, 2), false));
+    ASSERT_TRUE(arith_dec32_batch.ok()) << arith_dec32_batch.status().to_string();
+    EXPECT_EQ(static_cast<const arrow::Decimal128Array&>(*(*arith_dec32_batch)->column(0)).FormatValue(0), "123.45");
+
+    auto arith_dec128 = Decimal128Column::create(38, 2);
+    arith_dec128->append(int128_t{1234567890123456789LL});
+    auto arith_dec128_batch = convert_one(arith_dec128, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 20, 2),
+                                          arrow::field("arith_dec128", arrow::decimal128(19, 2), false));
+    ASSERT_TRUE(arith_dec128_batch.ok()) << arith_dec128_batch.status().to_string();
+    EXPECT_EQ(static_cast<const arrow::Decimal128Array&>(*(*arith_dec128_batch)->column(0)).FormatValue(0),
+              "12345678901234567.89");
+
+    // Physical scale mismatch is still rejected.
+    auto wrong_phys_scale = Decimal64Column::create(18, 3);
+    wrong_phys_scale->append(11050);
+    EXPECT_FALSE(convert_one(wrong_phys_scale, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 13, 2),
+                             arrow::field("wrong_phys_scale", arrow::decimal128(12, 2), false))
+                         .ok());
+
+    // INT128_MIN (-2^127) must be rejected for any DECIMAL(p, s) precision (Arrow's FitsInPrecision overflows on it).
+    const int128_t int128_min = std::numeric_limits<int128_t>::min();
+    auto min_dec128 = Decimal128Column::create(38, 0);
+    min_dec128->append(int128_min);
+    for (int target_precision : {37, 38}) {
+        const auto min_status = convert_one(min_dec128, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 38, 0),
+                                            arrow::field("min_dec128", arrow::decimal128(target_precision, 0), false));
+        EXPECT_FALSE(min_status.ok()) << "target_precision=" << target_precision;
+        EXPECT_NE(min_status.status().message().find("overflow"), std::string::npos);
+    }
+
+    auto min_largeint = Int128Column::create();
+    min_largeint->append(int128_min);
+    const auto min_largeint_status = convert_one(min_largeint, TypeDescriptor(TYPE_LARGEINT),
+                                                 arrow::field("min_largeint", arrow::decimal128(38, 0), false));
+    EXPECT_FALSE(min_largeint_status.ok());
+    EXPECT_NE(min_largeint_status.status().message().find("overflow"), std::string::npos);
+
+    // Exact positive/negative boundaries for DECIMAL(37, 0) pass, while +/- 10^37 fail.
+    const int128_t max_dec37 = get_max_decimal<int128_t>(37);
+    auto boundary_fit = Decimal128Column::create(38, 0);
+    boundary_fit->append(max_dec37);
+    boundary_fit->append(-max_dec37);
+    auto boundary_batch = convert_one(boundary_fit, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 38, 0),
+                                      arrow::field("boundary_fit", arrow::decimal128(37, 0), false));
+    ASSERT_TRUE(boundary_batch.ok()) << boundary_batch.status().to_string();
+    const auto& boundary_arr = static_cast<const arrow::Decimal128Array&>(*(*boundary_batch)->column(0));
+    EXPECT_EQ(boundary_arr.FormatValue(0), std::string(37, '9'));
+    EXPECT_EQ(boundary_arr.FormatValue(1), "-" + std::string(37, '9'));
+
+    for (const int128_t out_of_range : {max_dec37 + 1, -max_dec37 - 1}) {
+        auto boundary_overflow = Decimal128Column::create(38, 0);
+        boundary_overflow->append(out_of_range);
+        const auto status =
+                convert_one(boundary_overflow, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 38, 0),
+                            arrow::field("boundary_overflow", arrow::decimal128(37, 0), false));
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(status.status().message().find("overflow"), std::string::npos);
+    }
 }
 
 TEST_F(PaimonWriteColumnConverterTest, CharacterBinaryBoundsEmbeddedNulsAndUtf8) {
@@ -218,6 +312,25 @@ TEST_F(PaimonWriteColumnConverterTest, NativeVarcharCharacterBoundOverridesSourc
     auto batch = convert_one(text, TypeDescriptor::create_varchar_type(1), field);
     ASSERT_TRUE(batch.ok()) << batch.status().to_string();
     EXPECT_EQ(static_cast<const arrow::StringArray&>(*(*batch)->column(0)).GetString(0), "中文");
+}
+
+TEST_F(PaimonWriteColumnConverterTest, NativeCharCharacterBoundsSupportMultibyteUtf8) {
+    const auto field =
+            arrow::field("c", arrow::utf8(), false, arrow::key_value_metadata({"starrocks.paimon.length"}, {"1"}));
+    auto valid = BinaryColumn::create();
+    valid->append(Slice("中"));
+    valid->append(Slice("😀"));
+    auto batch = convert_one(valid, TypeDescriptor::create_char_type(1), field);
+    ASSERT_TRUE(batch.ok()) << batch.status().to_string();
+    const auto& out = static_cast<const arrow::StringArray&>(*(*batch)->column(0));
+    EXPECT_EQ(out.GetString(0), "中");
+    EXPECT_EQ(out.GetString(1), "😀");
+
+    auto oversized = BinaryColumn::create();
+    oversized->append(Slice("中文"));
+    auto result = convert_one(oversized, TypeDescriptor::create_char_type(1), field);
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("character length exceeded"), std::string::npos);
 }
 
 TEST_F(PaimonWriteColumnConverterTest, BinaryBoundsRemainByteBased) {

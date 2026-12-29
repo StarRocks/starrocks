@@ -17,6 +17,7 @@
 #include <butil/time.h>
 #include <gtest/gtest.h>
 
+#include "base/string/faststring.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
 #include "base/uid_util.h"
@@ -299,6 +300,49 @@ TEST_F(LoadChannelTestForLakeTablet, open_advertises_the_supported_chunk_encode_
         ASSERT_TRUE(open_response.has_supported_chunk_encode_level());
         EXPECT_EQ(0, open_response.supported_chunk_encode_level());
     }
+}
+
+// Flexible partial update: each chunk holds its own subset of the load's columns
+// (PTabletWriterAddChunkRequest.flexible_column_subset) and is read with the meta it carries, not with the meta of the
+// channel's first chunk.
+TEST_F(LoadChannelTestForLakeTablet, column_subset_chunks_are_read_with_their_own_meta) {
+    PTabletWriterOpenRequest open_request = _open_request;
+    PTabletWriterOpenResult open_response;
+    open_request.set_num_senders(1);
+    _load_channel->open(create_open_context(&open_request, &open_response));
+    ASSERT_EQ(TStatusCode::OK, open_response.status().status_code());
+
+    const auto request_of = [](SlotId slot_id, const std::vector<int32_t>& values) {
+        auto column = Int32Column::create();
+        for (const int32_t v : values) {
+            column->append(v);
+        }
+        Chunk::SlotHashMap slot_map;
+        slot_map[slot_id] = 0;
+        Columns columns;
+        columns.emplace_back(std::move(column));
+        Chunk chunk(std::move(columns), slot_map);
+        auto chunk_pb = serde::ProtobufChunkSerde::serialize(chunk);
+        CHECK(chunk_pb.ok()) << chunk_pb.status();
+        PTabletWriterAddChunkRequest request;
+        request.mutable_chunk()->Swap(&chunk_pb.value());
+        request.set_flexible_column_subset(true);
+        return request;
+    };
+
+    faststring buffer;
+    // c1 alone, then c0 alone: a different subset in each chunk of one channel.
+    for (const SlotId slot_id : {1, 0}) {
+        Chunk chunk;
+        ASSERT_OK(_load_channel->_deserialize_request_chunk(request_of(slot_id, {7, 8}), chunk, &buffer));
+        ASSERT_EQ(1, chunk.num_columns());
+        ASSERT_TRUE(chunk.is_slot_exist(slot_id));
+        EXPECT_EQ(7, chunk.get_column_by_slot_id(slot_id)->get(0).get_int32());
+        EXPECT_EQ(8, chunk.get_column_by_slot_id(slot_id)->get(1).get_int32());
+    }
+    // A slot the load does not have.
+    Chunk chunk;
+    ASSERT_FALSE(_load_channel->_deserialize_request_chunk(request_of(5, {1}), chunk, &buffer).ok());
 }
 
 TEST_F(LoadChannelTestForLakeTablet, test_simple_write) {

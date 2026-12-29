@@ -177,17 +177,14 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
         // do not apply to them.
         pushDownRuntimeFiltersSideways(descTbl, execGroupSets);
 
+        // A partitioned join always plans its global runtime filters: the BE enforces
+        // global_runtime_filter_build_max_size on the actual build rows, and keeps only min/max beyond it. When the
+        // estimate is unknown or above the limit, tell the BE to give the bloom filter up before building it.
+        boolean buildSizeUncertain = false;
         if (distrMode.equals(DistributionMode.PARTITIONED) || distrMode.equals(DistributionMode.SHUFFLE_HASH_BUCKET)) {
-            // If it's partitioned join, and we can not get correct ndv
-            // then it's hard to estimate right bloom filter size, or it's too big.
-            // so we'd better to skip this global runtime filter.
-            // If buildMaxSize == 0, the filter must be used
-            // Otherwise would decide based on cardinality
             long card = inner.getCardinality();
             long buildMaxSize = sessionVariable.getGlobalRuntimeFilterBuildMaxSize();
-            if (buildMaxSize > 0 && (card <= 0 || card > buildMaxSize)) {
-                return;
-            }
+            buildSizeUncertain = buildMaxSize > 0 && (card <= 0 || card > buildMaxSize);
         }
 
         // if this is skew join's broadcast join and corresponding shuffle join decide not to generate grf
@@ -217,6 +214,7 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
             rf.setJoinMode(distrMode);
             rf.setEqualCount(eqJoinConjuncts.size());
             rf.setBuildCardinality(inner.getCardinality());
+            rf.setBuildSizeUncertain(buildSizeUncertain);
             rf.setEqualForNull(BinaryPredicate.IS_EQ_NULL_PREDICATE.apply(joinConjunct));
 
             Expr left = joinConjunct.getChild(0);
@@ -377,9 +375,18 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
     public boolean pushDownRuntimeFiltersForChild(RuntimeFilterPushDownContext context,
                                                   Expr probeExpr,
                                                   List<Expr> partitionByExprs, int childIdx) {
-        return pushdownRuntimeFilterForChildOrAccept(context, probeExpr,
-                candidatesOfSlotExprForChild(probeExpr, childIdx),
-                partitionByExprs, candidatesOfSlotExprsForChild(partitionByExprs, childIdx), childIdx, false);
+        if (childIdx == 1) {
+            context.enterJoinBuildSide();
+        }
+        try {
+            return pushdownRuntimeFilterForChildOrAccept(context, probeExpr,
+                    candidatesOfSlotExprForChild(probeExpr, childIdx),
+                    partitionByExprs, candidatesOfSlotExprsForChild(partitionByExprs, childIdx), childIdx, false);
+        } finally {
+            if (childIdx == 1) {
+                context.exitJoinBuildSide();
+            }
+        }
     }
 
     private Optional<Boolean> pushDownRuntimeFilterBilaterally(RuntimeFilterPushDownContext context,
@@ -403,6 +410,14 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
             return Optional.empty();
         }
 
+        // An outer join outputs a null for the probe column of its null-supplying side on every preserved row without
+        // a match. When the filter keeps such a row above this join, pushing it into an input is wrong: it would test
+        // the preserved row's own key instead, or drop the partner of a matched row and turn that row into a
+        // null-extended one the filter keeps.
+        if (keepsNullProbeRows(context.getDescription()) && isNullSuppliedSlot(probeExpr)) {
+            return Optional.empty();
+        }
+
         // for join types except null-aware-left-anti-join and cross join
         // runtime-filer probe expr uses join column, it can always be push down to both side of the join.
         boolean hasPushedDown = pushDownRuntimeFiltersForChild(context, probeExpr, partitionByExprs, 0);
@@ -410,6 +425,24 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
         return Optional.of(hasPushedDown);
     }
 
+    // Whether rows with a null probe value may be needed above the builder of the filter: a null-safe join filter
+    // matches them, and a TopN or aggregation filter of a NULLS FIRST order puts them ahead of every value (an
+    // aggregation IN filter has no order, and the groups it keeps may include the null one).
+    private static boolean keepsNullProbeRows(RuntimeFilterDescription description) {
+        if (description.getEqualForNull()) {
+            return true;
+        }
+        RuntimeFilterDescription.RuntimeFilterType type = description.runtimeFilterType();
+        return (type.isTopNFilter() || type.isAggInFilter()) && description.isNullsFirst();
+    }
+
+    // whether the outer join outputs expr as null for the preserved rows that find no match
+    private boolean isNullSuppliedSlot(Expr expr) {
+        return (joinOp.isAnyLeftOuterJoin() || joinOp.isFullOuterJoin())
+                && ExprUtils.isBoundByTupleIds(expr, getChild(1).getTupleIds())
+                || (joinOp.isRightOuterJoin() || joinOp.isFullOuterJoin())
+                && ExprUtils.isBoundByTupleIds(expr, getChild(0).getTupleIds());
+    }
 
     // A filter from an ancestor join may also reach the delete side of an Iceberg equality-delete anti join through a
     // `<=>` on an identity partition column. Dropping the deletes of a rejected partition lets its data rows through
@@ -476,6 +509,9 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
         }
         List<List<Expr>> candidatePartitionByExprs = optCandidatePartitionByExprs.get();
         for (Integer side : sides) {
+            if (side == 1) {
+                context.enterJoinBuildSide();
+            }
             if (candidatePartitionByExprs.isEmpty()) {
                 result = getChild(side).pushDownRuntimeFilters(context, probeExpr, Lists.newArrayList());
             } else {
@@ -485,6 +521,9 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
                         break;
                     }
                 }
+            }
+            if (side == 1) {
+                context.exitJoinBuildSide();
             }
             if (result) {
                 break;

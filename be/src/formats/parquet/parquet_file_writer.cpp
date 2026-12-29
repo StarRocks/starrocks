@@ -28,11 +28,15 @@
 #include <parquet/statistics.h>
 #include <runtime/current_thread.h>
 
+#include <algorithm>
 #include <charconv>
 #include <future>
+#include <limits>
 #include <ostream>
+#include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/failpoint/fail_point.h"
@@ -48,6 +52,7 @@
 #include "formats/utils.h"
 #include "fs/fs.h"
 #include "runtime/runtime_state.h"
+#include "types/logical_type.h"
 
 namespace starrocks {
 class Chunk;
@@ -71,6 +76,186 @@ bool contains_boolean(const TypeDescriptor& type) {
         }
     }
     return false;
+}
+
+StatusOr<TCompressionType::type> parse_parquet_codec_name(const std::string& name) {
+    if (boost::iequals(name, "snappy")) {
+        return TCompressionType::SNAPPY;
+    }
+    if (boost::iequals(name, "gzip")) {
+        return TCompressionType::GZIP;
+    }
+    if (boost::iequals(name, "brotli")) {
+        return TCompressionType::BROTLI;
+    }
+    if (boost::iequals(name, "zstd")) {
+        return TCompressionType::ZSTD;
+    }
+    if (boost::iequals(name, "lz4")) {
+        return TCompressionType::LZ4;
+    }
+    if (boost::iequals(name, "uncompressed") || boost::iequals(name, "none")) {
+        return TCompressionType::NO_COMPRESSION;
+    }
+    if (boost::iequals(name, "zlib")) {
+        return TCompressionType::ZLIB;
+    }
+    return Status::InvalidArgument(fmt::format("unsupported parquet compression codec: {}", name));
+}
+
+Status parse_column_compression_options(const std::map<std::string, std::string>& options,
+                                        ParquetWriterOptions* parsed) {
+    for (const auto& [key, value] : options) {
+        if (key.rfind(ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX, 0) == 0) {
+            std::string column = key.substr(ParquetWriterOptions::COLUMN_COMPRESSION_CODEC_PREFIX.size());
+            if (column.empty()) {
+                continue;
+            }
+            ASSIGN_OR_RETURN(auto codec, parse_parquet_codec_name(value));
+            parsed->column_compression_codec[std::move(column)] = codec;
+        } else if (key.rfind(ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX, 0) == 0) {
+            std::string column = key.substr(ParquetWriterOptions::COLUMN_COMPRESSION_LEVEL_PREFIX.size());
+            if (column.empty()) {
+                continue;
+            }
+            int level = 0;
+            auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), level);
+            if (error != std::errc{} || end != value.data() + value.size()) {
+                return Status::InvalidArgument(
+                        fmt::format("invalid parquet compression level for column {}: {}", column, value));
+            }
+            parsed->column_compression_level[std::move(column)] = level;
+        }
+    }
+    return Status::OK();
+}
+
+StatusOr<::parquet::Encoding::type> parquet_value_encoding_from_name(const std::string& name) {
+    if (boost::iequals(name, "PLAIN")) {
+        return ::parquet::Encoding::PLAIN;
+    }
+    if (boost::iequals(name, "DELTA_BINARY_PACKED")) {
+        return ::parquet::Encoding::DELTA_BINARY_PACKED;
+    }
+    if (boost::iequals(name, "DELTA_LENGTH_BYTE_ARRAY")) {
+        return ::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+    }
+    if (boost::iequals(name, "DELTA_BYTE_ARRAY")) {
+        return ::parquet::Encoding::DELTA_BYTE_ARRAY;
+    }
+    if (boost::iequals(name, "BYTE_STREAM_SPLIT")) {
+        return ::parquet::Encoding::BYTE_STREAM_SPLIT;
+    }
+    return Status::InvalidArgument(
+            fmt::format("write.parquet.encoding.column must be PLAIN, DELTA_BINARY_PACKED, "
+                        "DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, or BYTE_STREAM_SPLIT: {}",
+                        name));
+}
+
+bool encoding_supported_for_type(::parquet::Encoding::type encoding, LogicalType type) {
+    switch (encoding) {
+    case ::parquet::Encoding::PLAIN:
+        return true;
+    case ::parquet::Encoding::DELTA_BINARY_PACKED:
+        return type == TYPE_TINYINT || type == TYPE_SMALLINT || type == TYPE_INT || type == TYPE_BIGINT ||
+               type == TYPE_DATE || type == TYPE_DATETIME || type == TYPE_TIME || type == TYPE_DECIMAL32 ||
+               type == TYPE_DECIMAL64;
+    case ::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY:
+    case ::parquet::Encoding::DELTA_BYTE_ARRAY:
+        return type == TYPE_CHAR || type == TYPE_VARCHAR || type == TYPE_BINARY || type == TYPE_VARBINARY;
+    case ::parquet::Encoding::BYTE_STREAM_SPLIT:
+        return type == TYPE_FLOAT || type == TYPE_DOUBLE;
+    default:
+        return false;
+    }
+}
+
+StatusOr<LogicalType> parquet_path_leaf_type(const std::vector<std::string>& column_names,
+                                             const std::vector<TypeDescriptor>& types, const std::string& path) {
+    std::string_view rest = path;
+    auto take = [&]() {
+        auto dot = rest.find('.');
+        std::string_view part = rest.substr(0, dot);
+        rest = dot == std::string_view::npos ? std::string_view{} : rest.substr(dot + 1);
+        return part;
+    };
+    std::string top(take());
+    auto it = std::find(column_names.begin(), column_names.end(), top);
+    if (it == column_names.end()) {
+        return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+    }
+    size_t idx = static_cast<size_t>(std::distance(column_names.begin(), it));
+    if (idx >= types.size()) {
+        return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+    }
+    TypeDescriptor current = types[idx];
+    while (!rest.empty()) {
+        std::string_view part = take();
+        if (current.type == TYPE_ARRAY) {
+            if (part == "list") {
+                continue;
+            }
+            if (current.children.empty()) {
+                return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+            }
+            current = current.children[0];
+        } else if (current.type == TYPE_MAP) {
+            if (part == "key_value") {
+                continue;
+            }
+            if (part == "key" && !current.children.empty()) {
+                current = current.children[0];
+            } else if (part == "value" && current.children.size() > 1) {
+                current = current.children[1];
+            } else {
+                return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+            }
+        } else if (current.type == TYPE_STRUCT) {
+            bool found = false;
+            for (size_t i = 0; i < current.field_names.size() && i < current.children.size(); ++i) {
+                if (current.field_names[i] == part) {
+                    current = current.children[i];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+            }
+        } else {
+            return Status::InvalidArgument(fmt::format("unknown column: {}", path));
+        }
+    }
+    return current.type;
+}
+
+Status require_parquet_column_path(const std::vector<std::string>& column_names,
+                                   const std::vector<TypeDescriptor>& types, const std::string& col_name,
+                                   const char* prefix) {
+    auto leaf = parquet_path_leaf_type(column_names, types, col_name);
+    if (!leaf.ok()) {
+        return Status::InvalidArgument(fmt::format("{}{} refers to unknown column: {}", prefix, col_name, col_name));
+    }
+    return Status::OK();
+}
+
+Status check_column_encodings(const std::vector<std::string>& column_names, const std::vector<TypeDescriptor>& types,
+                              const std::unordered_map<std::string, std::string>& encodings,
+                              const std::unordered_map<std::string, bool>& dictionary_enabled) {
+    for (const auto& [col_name, _] : dictionary_enabled) {
+        RETURN_IF_ERROR(require_parquet_column_path(column_names, types, col_name,
+                                                    "write.parquet.dict-encoding-enabled.column."));
+    }
+    for (const auto& [col_name, encoding_name] : encodings) {
+        RETURN_IF_ERROR(require_parquet_column_path(column_names, types, col_name, "write.parquet.encoding.column."));
+        ASSIGN_OR_RETURN(auto encoding, parquet_value_encoding_from_name(encoding_name));
+        ASSIGN_OR_RETURN(auto leaf_type, parquet_path_leaf_type(column_names, types, col_name));
+        if (!encoding_supported_for_type(encoding, leaf_type)) {
+            return Status::InvalidArgument(fmt::format("write.parquet.encoding.column.{}={} is not valid for type {}",
+                                                       col_name, encoding_name, type_to_string(leaf_type)));
+        }
+    }
+    return Status::OK();
 }
 
 // StarRocks' native Parquet reader cannot decode RLE-encoded BOOLEAN values
@@ -152,7 +337,8 @@ FileCommitResult ParquetFileWriter::close() {
     }
 
     if (result.io_status.ok()) {
-        result.file_statistics = _statistics(_writer->metadata().get(), _writer_options->column_ids.has_value());
+        result.file_statistics = _statistics(_writer->metadata().get(), _writer_options->column_ids.has_value(),
+                                             _writer_options->collect_column_statistics_by_name);
         result.file_statistics.file_size = _output_stream->Tell().MoveValueUnsafe();
         // Hand the per-file encryption material to the sink so FE can build the
         // Iceberg key_metadata. Only set when the file was written encrypted.
@@ -175,7 +361,7 @@ int64_t ParquetFileWriter::get_written_bytes() {
 }
 
 int64_t ParquetFileWriter::get_allocated_bytes() {
-    return _memory_pool.bytes_allocated();
+    return _memory_pool->bytes_allocated();
 }
 
 int64_t ParquetFileWriter::get_flush_batch_size() {
@@ -226,71 +412,84 @@ void merge_stats(const std::shared_ptr<::parquet::Statistics>& left,
     }
 }
 
-FileStatistics ParquetFileWriter::_statistics(const ::parquet::FileMetaData* meta_data, bool has_field_id) {
+FileColumnStatistics ParquetFileWriter::_column_statistics(const ::parquet::FileMetaData* meta_data, int col_idx) {
+    const auto* descr = meta_data->schema()->Column(col_idx);
+    FileColumnStatistics column_stat;
+    int64_t value_count = 0;
+    int64_t null_count = 0;
+    bool counts_valid = true;
+    // Arrow has no INT96 statistics to merge into.
+    bool bounds_valid = descr->physical_type() != ::parquet::Type::INT96;
+    // Merged into a fresh object: the statistics in the file metadata stay unchanged.
+    std::shared_ptr<::parquet::Statistics> merged;
+    for (int rg_idx = 0; rg_idx < meta_data->num_row_groups(); rg_idx++) {
+        auto chunk = meta_data->RowGroup(rg_idx)->ColumnChunk(col_idx);
+        column_stat.column_size += chunk->total_compressed_size();
+        auto stat = chunk->is_stats_set() ? chunk->statistics() : nullptr;
+        if (stat == nullptr || !stat->HasNullCount()) {
+            counts_valid = false;
+            bounds_valid = false;
+            continue;
+        }
+        value_count += stat->num_values() + stat->null_count();
+        null_count += stat->null_count();
+        if (!stat->HasMinMax()) {
+            // A row group with values but no bounds (e.g. a value over the size limit) voids the merged bounds.
+            bounds_valid &= stat->num_values() == 0;
+        } else if (bounds_valid) {
+            if (merged == nullptr) {
+                merged = ::parquet::Statistics::Make(descr);
+            }
+            merge_stats(merged, stat);
+        }
+    }
+    if (counts_valid) {
+        column_stat.value_count = value_count;
+        column_stat.null_count = null_count;
+    }
+    if (bounds_valid && merged != nullptr) {
+        column_stat.min_value = merged->EncodeMin();
+        column_stat.max_value = merged->EncodeMax();
+    }
+    return column_stat;
+}
+
+FileStatistics ParquetFileWriter::_statistics(const ::parquet::FileMetaData* meta_data, bool has_field_id,
+                                              bool by_name) {
     DCHECK(meta_data != nullptr);
     FileStatistics file_statistics;
     file_statistics.record_count = meta_data->num_rows();
-
-    if (!has_field_id) {
+    if (!has_field_id && !by_name) {
         return file_statistics;
     }
-
-    // rowgroup split offsets
-    file_statistics.split_offsets = parquet::ParquetUtils::collect_split_offsets(*meta_data);
-
-    // field_id -> column_stat
-    std::map<int32_t, std::shared_ptr<::parquet::Statistics>> column_stats;
-    std::map<int32_t, int64_t> column_sizes;
-    std::map<int32_t, int64_t> value_counts;
-    std::map<int32_t, int64_t> null_value_counts;
-    std::map<int32_t, std::string> lower_bounds;
-    std::map<int32_t, std::string> upper_bounds;
-    bool has_null_count = false;
-    bool has_min_max = false;
-
-    // traverse stat of column chunk in each row group
+    if (has_field_id) {
+        file_statistics.split_offsets = parquet::ParquetUtils::collect_split_offsets(*meta_data);
+        file_statistics.column_statistics_by_id.emplace();
+    }
+    if (by_name) {
+        file_statistics.column_statistics_by_name.emplace();
+    }
+    // A column "a.b" and the field b of a struct a share a path. Neither is reported by name.
+    std::set<std::string> seen;
+    std::set<std::string> ambiguous;
     for (int col_idx = 0; col_idx < meta_data->num_columns(); col_idx++) {
-        auto field_id = meta_data->schema()->Column(col_idx)->schema_node()->field_id();
-
-        for (int rg_idx = 0; rg_idx < meta_data->num_row_groups(); rg_idx++) {
-            auto column_chunk_meta = meta_data->RowGroup(rg_idx)->ColumnChunk(col_idx);
-            column_sizes[field_id] += column_chunk_meta->total_compressed_size();
-
-            if (column_chunk_meta->is_stats_set()) {
-                auto column_stat = column_chunk_meta->statistics();
-                if (!column_stats.count(field_id)) {
-                    column_stats[field_id] = column_stat;
-                } else {
-                    merge_stats(column_stats[field_id], column_stat);
-                }
+        const auto* descr = meta_data->schema()->Column(col_idx);
+        auto column_stat = _column_statistics(meta_data, col_idx);
+        if (has_field_id) {
+            file_statistics.column_statistics_by_id->emplace(descr->schema_node()->field_id(), column_stat);
+        }
+        if (by_name) {
+            std::string path = descr->path()->ToDotString();
+            if (!seen.insert(path).second) {
+                ambiguous.insert(std::move(path));
+            } else if (column_stat.null_count.has_value()) {
+                file_statistics.column_statistics_by_name->emplace(std::move(path), std::move(column_stat));
             }
         }
     }
-
-    for (auto& [field_id, column_stat] : column_stats) {
-        value_counts[field_id] = column_stat->num_values();
-        if (column_stat->HasNullCount()) {
-            has_null_count = true;
-            null_value_counts[field_id] = column_stat->null_count();
-            value_counts[field_id] += column_stat->null_count();
-        }
-        if (column_stat->HasMinMax()) {
-            has_min_max = true;
-            lower_bounds[field_id] = column_stat->EncodeMin();
-            upper_bounds[field_id] = column_stat->EncodeMax();
-        }
+    for (const auto& path : ambiguous) {
+        file_statistics.column_statistics_by_name->erase(path);
     }
-
-    file_statistics.column_sizes = std::move(column_sizes);
-    file_statistics.value_counts = std::move(value_counts);
-    if (has_null_count) {
-        file_statistics.null_value_counts = std::move(null_value_counts);
-    }
-    if (has_min_max) {
-        file_statistics.lower_bounds = std::move(lower_bounds);
-        file_statistics.upper_bounds = std::move(upper_bounds);
-    }
-
     return file_statistics;
 }
 
@@ -308,7 +507,11 @@ ParquetFileWriter::ParquetFileWriter(std::string location, std::shared_ptr<arrow
           _compression_type(compression_type),
           _writer_options(std::move(writer_options)),
           _nullable(std::move(nullable)),
-          _rollback_action(std::move(rollback_action)) {}
+          _rollback_action(std::move(rollback_action)) {
+    if (auto* async_out = dynamic_cast<parquet::AsyncParquetOutputStream*>(_output_stream.get())) {
+        async_out->set_memory_pool(_memory_pool);
+    }
+}
 
 arrow::Result<std::shared_ptr<::parquet::schema::GroupNode>> ParquetFileWriter::_make_schema(
         const std::vector<std::string>& column_names, const std::vector<TypeDescriptor>& type_descs,
@@ -353,6 +556,8 @@ Status ParquetFileWriter::init() {
     }
 
     RETURN_IF_ERROR(check_data_page_version(_writer_options->data_page_version, _type_descs));
+    RETURN_IF_ERROR(check_column_encodings(_column_names, _type_descs, _writer_options->column_encoding,
+                                           _writer_options->column_dictionary_enabled));
 
     ASSIGN_OR_RETURN(auto compression, parquet::ParquetBuildHelper::convert_compression_type(_compression_type));
 
@@ -416,18 +621,45 @@ Status ParquetFileWriter::init() {
             ->dictionary_pagesize_limit(_writer_options->dictionary_pagesize)
             ->compression(compression)
             ->created_by(fmt::format("{} starrocks-{}", CREATED_BY_VERSION, get_short_version()))
-            ->memory_pool(&_memory_pool);
+            ->memory_pool(_memory_pool.get());
     if (_writer_options->compression_level.has_value()) {
         builder.compression_level(*_writer_options->compression_level);
     }
+    if (_writer_options->max_rows_per_page.has_value()) {
+        builder.max_rows_per_page(*_writer_options->max_rows_per_page);
+    }
 
+    for (const auto& [col_name, codec_type] : _writer_options->column_compression_codec) {
+        ASSIGN_OR_RETURN(auto col_codec, parquet::ParquetBuildHelper::convert_compression_type(codec_type));
+        builder.compression(col_name, col_codec);
+        if (!_writer_options->column_compression_level.contains(col_name)) {
+            // Arrow copies the table-wide level onto a newly configured column path.
+            // Iceberg's fallback uses the overriding codec's default unless the codecs match.
+            builder.compression_level(col_name, std::numeric_limits<int>::min());
+        }
+    }
+    for (const auto& [col_name, level] : _writer_options->column_compression_level) {
+        builder.compression_level(col_name, level);
+    }
+
+    // A chosen encoding applies only when the dictionary is off, so encoding wins.
+    for (const auto& [col_name, _] : _writer_options->column_encoding) {
+        builder.disable_dictionary(col_name);
+    }
     // Apply column-level dictionary encoding configuration
     for (const auto& [col_name, enabled] : _writer_options->column_dictionary_enabled) {
+        if (_writer_options->column_encoding.contains(col_name)) {
+            continue;
+        }
         if (enabled) {
             builder.enable_dictionary(col_name);
         } else {
             builder.disable_dictionary(col_name);
         }
+    }
+    for (const auto& [col_name, encoding_name] : _writer_options->column_encoding) {
+        ASSIGN_OR_RETURN(auto encoding, parquet_value_encoding_from_name(encoding_name));
+        builder.encoding(col_name, encoding);
     }
 
     // Parquet Modular Encryption is configured on the writer properties, not passed to
@@ -506,6 +738,7 @@ Status ParquetFileWriterFactory::init() {
         }
         _parsed_options->compression_level = level;
     }
+    RETURN_IF_ERROR(parse_column_compression_options(_options, _parsed_options.get()));
     if (auto it = _options.find(ParquetWriterOptions::DATA_PAGE_VERSION); it != _options.end()) {
         if (boost::iequals(it->second, "v1")) {
             _parsed_options->data_page_version = ::parquet::ParquetDataPageVersion::V1;
@@ -515,6 +748,16 @@ Status ParquetFileWriterFactory::init() {
             return Status::InvalidArgument(fmt::format("write.parquet.page-version must be v1 or v2: {}", it->second));
         }
     }
+    if (auto it = _options.find(ParquetWriterOptions::PAGE_ROW_LIMIT); it != _options.end()) {
+        int value = 0;
+        const auto& rows = it->second;
+        auto [end, error] = std::from_chars(rows.data(), rows.data() + rows.size(), value);
+        if (error != std::errc{} || end != rows.data() + rows.size() || value <= 0) {
+            return Status::InvalidArgument(
+                    fmt::format("write.parquet.page-row-limit must be a positive 32-bit row count: {}", rows));
+        }
+        _parsed_options->max_rows_per_page = value;
+    }
     if (_options.contains(ParquetWriterOptions::USE_LEGACY_DECIMAL_ENCODING)) {
         _parsed_options->use_legacy_decimal_encoding =
                 boost::iequals(_options[ParquetWriterOptions::USE_LEGACY_DECIMAL_ENCODING], "true");
@@ -522,6 +765,10 @@ Status ParquetFileWriterFactory::init() {
     if (_options.contains(ParquetWriterOptions::USE_INT96_TIMESTAMP_ENCODING)) {
         _parsed_options->use_int96_timestamp_encoding =
                 boost::iequals(_options[ParquetWriterOptions::USE_INT96_TIMESTAMP_ENCODING], "true");
+    }
+    if (_options.contains(ParquetWriterOptions::COLLECT_COLUMN_STATISTICS_BY_NAME)) {
+        _parsed_options->collect_column_statistics_by_name =
+                boost::iequals(_options[ParquetWriterOptions::COLLECT_COLUMN_STATISTICS_BY_NAME], "true");
     }
     if (_options.contains(ParquetWriterOptions::VERSION)) {
         const std::string& version = _options[ParquetWriterOptions::VERSION];
@@ -538,8 +785,9 @@ Status ParquetFileWriterFactory::init() {
 #ifndef BE_TEST
     _parsed_options->time_zone = _runtime_state->timezone();
 #endif
-    // Apply column-level dictionary encoding configuration set via setter
+    // Apply column-level dictionary and value encoding configuration set via setters
     _parsed_options->column_dictionary_enabled = std::move(_column_dictionary_enabled);
+    _parsed_options->column_encoding = std::move(_column_encoding);
     if (_options.contains("encryption_enabled") && boost::iequals(_options.at("encryption_enabled"), "true")) {
         _parsed_options->encryption_enabled = true;
         if (_options.contains("encryption_algorithm")) {
@@ -557,6 +805,8 @@ StatusOr<WriterAndStream> ParquetFileWriterFactory::create(const std::string& pa
     // Reject an unsupported schema before the file exists: a writer that fails init() is never committed, so
     // its rollback action would not run and the empty file would be left behind.
     RETURN_IF_ERROR(check_data_page_version(_parsed_options->data_page_version, types));
+    RETURN_IF_ERROR(check_column_encodings(_column_names, types, _parsed_options->column_encoding,
+                                           _parsed_options->column_dictionary_enabled));
     auto mode = overwrite_existing() ? FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE : FileSystem::MUST_CREATE;
     ASSIGN_OR_RETURN(auto file, _fs->new_writable_file(WritableFileOptions{.direct_write = true,
                                                                            .mode = mode,

@@ -36,6 +36,10 @@
 
 #include <gtest/gtest.h>
 
+#include "base/testutil/assert.h"
+#include "column/binary_column.h"
+#include "column/chunk.h"
+#include "column/fixed_length_column.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
 #include "testutil/exprs_test_helper.h"
@@ -351,6 +355,84 @@ TEST_F(OlapTablePartitionParamTest, removePartition) {
     ASSERT_TRUE(part.test_add_partitions(&partition2).ok());
     ASSERT_TRUE(part.test_add_partitions(&partition3).ok());
     ASSERT_TRUE(part.remove_partitions({11, 12}).ok());
+}
+
+// LIST partition keys of a CHAR(5) partition column, sent as string literals of the given type: FE sends VARCHAR, and
+// a CHAR literal is accepted the same way.
+static void check_char_list_partition_keys(LogicalType key_type) {
+    TOlapTableSchemaParam t_schema;
+    t_schema.db_id = 1;
+    t_schema.table_id = 2;
+    t_schema.version = 0;
+    TDescriptorTableBuilder dtb;
+    TTupleDescriptorBuilder tuple_builder;
+    tuple_builder.add_slot(
+            TSlotDescriptorBuilder().type(TYPE_INT).nullable(false).column_name("c1").column_pos(1).build());
+    tuple_builder.add_slot(
+            TSlotDescriptorBuilder().type(TYPE_CHAR).length(5).nullable(false).column_name("c2").column_pos(2).build());
+    tuple_builder.build(&dtb);
+    TDescriptorTable t_desc_tbl = dtb.desc_tbl();
+    t_schema.slot_descs = t_desc_tbl.slotDescriptors;
+    t_schema.tuple_desc = t_desc_tbl.tupleDescriptors[0];
+    t_schema.indexes.resize(1);
+    t_schema.indexes[0].id = 4;
+    t_schema.indexes[0].columns = {"c1", "c2"};
+    auto schema = std::make_shared<OlapTableSchemaParam>();
+    ASSERT_OK(schema->init(t_schema));
+    SlotId c1_slot = 0;
+    SlotId c2_slot = 0;
+    for (auto* slot : schema->tuple_desc()->slots()) {
+        (slot->col_name() == "c1" ? c1_slot : c2_slot) = slot->id();
+    }
+
+    TOlapTablePartitionParam t_param;
+    t_param.db_id = 1;
+    t_param.table_id = 2;
+    t_param.version = 0;
+    t_param.__set_partition_columns({"c2"});
+    t_param.partitions.resize(2);
+    const std::vector<std::string> values = {"a", "b"};
+    for (int i = 0; i < 2; ++i) {
+        auto& part = t_param.partitions[i];
+        part.id = 10 + i;
+        part.indexes.resize(1);
+        part.indexes[0].index_id = 4;
+        part.indexes[0].tablet_ids = {21 + i};
+        TExprNode key;
+        key.node_type = TExprNodeType::STRING_LITERAL;
+        TypeDescriptor key_type_desc(key_type);
+        key_type_desc.len = 5;
+        key.type = key_type_desc.to_thrift();
+        key.num_children = 0;
+        key.__set_string_literal(TStringLiteral());
+        key.string_literal.value = values[i];
+        part.__set_in_keys({{key}});
+    }
+    OlapTablePartitionParam param(schema, t_param);
+    ASSERT_OK(param.init(nullptr));
+
+    auto c1 = Int32Column::create();
+    auto c2 = BinaryColumn::create();
+    for (const char* v : {"a", "b", "c"}) {
+        c1->append(static_cast<int32_t>(c1->size()));
+        c2->append(Slice(v));
+    }
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(std::move(c1), c1_slot);
+    chunk->append_column(std::move(c2), c2_slot);
+    std::vector<OlapTablePartition*> partitions;
+    std::vector<uint32_t> hashes;
+    std::vector<uint8_t> selection(chunk->num_rows(), 1);
+    std::vector<int> invalid_row_indexs;
+    ASSERT_OK(param.find_tablets(chunk.get(), &partitions, &hashes, &selection, &invalid_row_indexs, 0, nullptr));
+    ASSERT_EQ(10, partitions[0]->id);
+    ASSERT_EQ(11, partitions[1]->id);
+    ASSERT_EQ(std::vector<int>{2}, invalid_row_indexs);
+}
+
+TEST_F(OlapTablePartitionParamTest, list_partition_char_keys) {
+    check_char_list_partition_keys(TYPE_VARCHAR);
+    check_char_list_partition_keys(TYPE_CHAR);
 }
 
 } // namespace starrocks

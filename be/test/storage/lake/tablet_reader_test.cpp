@@ -40,11 +40,13 @@
 #include "cache/datacache.h"
 #include "cache/mem_cache/lrucache_engine.h"
 #include "cache/mem_cache/page_cache.h"
+#include "column/array_column.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/datum_tuple.h"
 #include "column/fixed_length_column.h"
+#include "column/nullable_column.h"
 #include "column/schema.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_ingest_fwd.h"
@@ -883,6 +885,8 @@ protected:
 
     // lake_scan_warm_index: checks the warmed ranges of a bundled (and optionally encrypted) segment.
     void check_warm_ranges_of_bundled_segment(bool encrypted);
+    void write_single_segment(Chunk& chunk);
+    void check_gin_equality_warm(bool tokenized);
 
     constexpr static const char* const kTestDirectory = "test_tablet_reader_split";
 
@@ -4230,6 +4234,117 @@ TEST_F(LakeTabletReaderSpit, test_index_warm_includes_bitmap_index_roots) {
     EXPECT_TRUE(covered(roots.bitmap_ordinal));
 }
 
+void LakeTabletReaderSpit::write_single_segment(Chunk& chunk) {
+    VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
+    ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
+    ASSERT_OK(writer->open());
+    ASSERT_OK(writer->write(chunk));
+    ASSERT_OK(writer->finish());
+    ASSERT_EQ(1, writer->segments().size());
+    auto* rowset = _tablet_metadata->add_rowsets();
+    rowset->set_overlapped(false);
+    rowset->set_id(1);
+    rowset->set_num_rows(chunk.num_rows());
+    auto* segment_meta = rowset->add_segment_metas();
+    segment_meta->set_filename(writer->segments()[0].path);
+    segment_meta->set_size(writer->segments()[0].size.value());
+    writer->close();
+    _tablet_metadata->set_version(2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+}
+
+#ifdef USE_STAROS
+TEST_F(LakeTabletReaderSpit, test_index_warm_defers_gin_when_bloom_filter_can_prune) {
+    check_gin_equality_warm(/*tokenized=*/false);
+}
+
+TEST_F(LakeTabletReaderSpit, test_equality_skips_tokenized_gin) {
+    check_gin_equality_warm(/*tokenized=*/true);
+}
+
+void LakeTabletReaderSpit::check_gin_equality_warm(bool tokenized) {
+    auto* schema = _tablet_metadata->mutable_schema();
+    schema->mutable_column(0)->set_is_bf_column(true);
+    auto* c1 = schema->mutable_column(1);
+    c1->set_type("VARCHAR");
+    c1->set_length(64);
+    auto* index = schema->add_table_indices();
+    index->set_index_id(100);
+    index->set_index_name("gin_c1");
+    index->set_index_type(GIN);
+    index->add_col_unique_id(c1->unique_id());
+    index->set_index_properties(
+            tokenized ? R"({"common_properties":{"imp_lib":"builtin"},"index_properties":{"parser":"english"}})"
+                      : R"({"common_properties":{"imp_lib":"builtin"}})");
+    _tablet_schema = TabletSchema::create(*schema);
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+    auto keys = Int32Column::create();
+    auto strings = BinaryColumn::create();
+    for (int i = 0; i < 4; ++i) {
+        keys->append(2 * i);
+        // Equality must exclude the row where "hello" is only one token of a longer value.
+        strings->append(Slice(i == 1 ? "hello" : "hello world"));
+    }
+    Chunk chunk({std::move(keys), std::move(strings)}, _schema);
+    ASSERT_NO_FATAL_FAILURE(write_single_segment(chunk));
+    auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), _tablet_metadata);
+    ASSIGN_OR_ABORT(auto segments, rowsets.at(0)->segments(true));
+    ASSERT_EQ(1, segments.size());
+    ASSERT_GT(segments[0]->column(0)->index_root_pages().bloom_filter.size, 0);
+    const auto gin = segments[0]->column(1)->index_root_pages().gin_dict_value;
+    ASSERT_GT(gin.size, 0);
+
+    // Isolate individual pages even in this tiny segment.
+    ConfigResetGuard<int32_t> block_guard(&config::starlet_star_cache_block_size_bytes, 1);
+    ConfigResetGuard<bool> warm_guard(&config::lake_scan_warm_index, true);
+    ConfigResetGuard<bool> bloom_guard(&config::enable_index_bloom_filter, true);
+    const bool old_scheduler = g_remote_io_scheduler_enabled.exchange(true);
+    auto* sync = SyncPoint::GetInstance();
+    sync->EnableProcessing();
+    DeferOp cleanup([&] {
+        sync->ClearAllCallBacks();
+        sync->DisableProcessing();
+        g_remote_io_scheduler_enabled.store(old_scheduler);
+    });
+    bool warmed = false;
+    sync->SetCallBack("TabletReader::warm_prepared_indexes::warm", [&](void* arg) {
+        auto& [offset, length, handle] = *static_cast<IndexWarmCall*>(arg);
+        warmed |= offset <= static_cast<int64_t>(gin.offset) && gin.offset + gin.size <= offset + length;
+        *handle = std::make_shared<FakeIndexWarmHandle>();
+    });
+    std::unique_ptr<ColumnPredicate> term(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 1, "hello"));
+    std::unique_ptr<ColumnPredicate> key(new_column_eq_predicate(get_type_info(TYPE_INT), 0, "2"));
+    auto check = [&](bool with_key, bool expect_warm) {
+        warmed = false;
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema);
+        ASSERT_OK(reader->prepare());
+        TabletReaderParams params;
+        params.reader_type = READER_QUERY;
+        params.enable_gin_filter = true;
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode(term.get()));
+        if (with_key) {
+            root.add_child(PredicateColumnNode(key.get()));
+        }
+        params.pred_tree = PredicateTree::create(std::move(root));
+        ASSERT_OK(reader->open(params));
+        EXPECT_EQ(expect_warm, warmed);
+        auto out = ChunkFactory::new_chunk(*_schema, 1024);
+        ASSERT_OK(reader->get_next(out.get()));
+        ASSERT_EQ(1, out->num_rows());
+        EXPECT_EQ(2, out->get(0)[0].get_int32());
+        out->reset();
+        EXPECT_TRUE(reader->get_next(out.get()).is_end_of_file());
+        EXPECT_EQ(!tokenized, segments[0]->column(1)->has_loaded_inverted_index());
+        reader->close();
+    };
+    check(true, false);
+    check(false, !tokenized);
+    config::enable_index_bloom_filter = false;
+    check(true, !tokenized);
+}
+#endif
+
 // A bitmap index or bloom filter added by ADD INDEX through the IDG fast path lives in a .idx file, and the segment
 // footer has no roots for it: the warm starts filling the tail of the .idx file, where its footer is, then reads that
 // footer and warms the index roots it points to, for the indexes a predicate can use. A missing .idx file is skipped,
@@ -5780,22 +5895,7 @@ TEST_F(LakeTabletReaderSpit, test_index_warm_includes_dict_pages) {
         strings->append(Slice(values[rng() % values.size()]));
     }
     Chunk chunk({std::move(keys), std::move(strings)}, _schema);
-    VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
-    ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
-    ASSERT_OK(writer->open());
-    ASSERT_OK(writer->write(chunk));
-    ASSERT_OK(writer->finish());
-    ASSERT_EQ(1, writer->segments().size());
-    auto* rowset = _tablet_metadata->add_rowsets();
-    rowset->set_overlapped(false);
-    rowset->set_id(1);
-    rowset->set_num_rows(kRows);
-    auto* segment_meta = rowset->add_segment_metas();
-    segment_meta->set_filename(writer->segments()[0].path);
-    segment_meta->set_size(writer->segments()[0].size.value());
-    writer->close();
-    _tablet_metadata->set_version(2);
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    ASSERT_NO_FATAL_FAILURE(write_single_segment(chunk));
 
     constexpr int32_t kBlockSize = 4096;
 #ifdef USE_STAROS
@@ -5856,6 +5956,194 @@ TEST_F(LakeTabletReaderSpit, test_index_warm_includes_dict_pages) {
     EXPECT_TRUE(std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
         return range.first <= static_cast<int64_t>(dict.offset) &&
                static_cast<int64_t>(dict.offset + dict.size) <= range.first + static_cast<int64_t>(range.second);
+    }));
+}
+
+// The row lookups of a global late materialization warm the data pages that hold the looked-up rows of every read
+// column, and the dictionary pages of the dict-encoded ones, but not the pages of the other rows.
+TEST_F(LakeTabletReaderSpit, test_warm_column_row_pages) {
+    auto* c1 = _tablet_metadata->mutable_schema()->mutable_column(1);
+    c1->set_type("VARCHAR");
+    c1->set_length(64);
+    _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+
+    // 16 distinct values in random order: dictionary-encoded, over several data pages.
+    constexpr int kRows = 100000;
+    std::mt19937 rng(20261211);
+    std::vector<std::string> values;
+    for (int i = 0; i < 16; ++i) {
+        values.push_back("value-" + std::to_string(i));
+    }
+    auto keys = Int32Column::create();
+    auto strings = BinaryColumn::create();
+    for (int i = 0; i < kRows; ++i) {
+        keys->append(i);
+        strings->append(Slice(values[rng() % values.size()]));
+    }
+    Chunk chunk({std::move(keys), std::move(strings)}, _schema);
+    VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
+    ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
+    ASSERT_OK(writer->open());
+    ASSERT_OK(writer->write(chunk));
+    ASSERT_OK(writer->finish());
+    ASSERT_EQ(1, writer->segments().size());
+    auto* rowset = _tablet_metadata->add_rowsets();
+    rowset->set_overlapped(false);
+    rowset->set_id(1);
+    rowset->set_num_rows(kRows);
+    auto* segment_meta = rowset->add_segment_metas();
+    segment_meta->set_filename(writer->segments()[0].path);
+    segment_meta->set_size(writer->segments()[0].size.value());
+    writer->close();
+    _tablet_metadata->set_version(2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+
+#ifdef USE_STAROS
+    ConfigResetGuard<int32_t> block_guard(&config::starlet_star_cache_block_size_bytes, 4096);
+#endif
+    ConfigResetGuard<bool> warm_guard(&config::lake_scan_warm_index, true);
+    const bool old_scheduler = g_remote_io_scheduler_enabled.exchange(true);
+    auto* sync = SyncPoint::GetInstance();
+    sync->EnableProcessing();
+    DeferOp cleanup([&] {
+        sync->ClearAllCallBacks();
+        sync->DisableProcessing();
+        g_remote_io_scheduler_enabled.store(old_scheduler);
+    });
+    std::vector<std::pair<int64_t, size_t>> ranges;
+    sync->SetCallBack("lake::warm_column_row_pages::warm", [&](void* arg) {
+        auto* call = static_cast<IndexWarmCall*>(arg);
+        ranges.emplace_back(std::get<0>(*call), std::get<1>(*call));
+        *std::get<2>(*call) = std::make_shared<FakeIndexWarmHandle>();
+    });
+
+    _tablet_mgr->metacache()->prune();
+    auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), _tablet_metadata);
+    ASSERT_EQ(1, rowsets.size());
+    ASSIGN_OR_ABORT(auto segments, rowsets[0]->segments(false));
+    ASSERT_EQ(1, segments.size());
+    const auto& segment = segments[0];
+
+    constexpr rowid_t kFirst = 60000;
+    SparseRange<> rows(kFirst, kFirst + 10);
+    LakeIOOptions io_opts;
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> handles;
+    warm_column_row_pages(segment, *_tablet_schema, {0, 1}, rows, io_opts, &handles);
+    ASSERT_FALSE(ranges.empty());
+    EXPECT_EQ(ranges.size(), handles.size());
+    auto covered = [&](const PagePointer& pp) {
+        return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+            return range.first <= static_cast<int64_t>(pp.offset) &&
+                   static_cast<int64_t>(pp.offset + pp.size) <= range.first + static_cast<int64_t>(range.second);
+        });
+    };
+    auto* column = const_cast<ColumnReader*>(segment->column(1));
+    ASSERT_TRUE(column->all_dict_encoded());
+    const PagePointer dict = column->get_dict_page_pointer();
+    ASSERT_GT(dict.size, 0);
+    EXPECT_TRUE(covered(dict));
+    for (ColumnId cid : {0, 1}) {
+        auto* reader = const_cast<ColumnReader*>(segment->column(cid));
+        OrdinalPageIndexIterator it;
+        ASSERT_OK(reader->seek_at_or_before(kFirst, &it));
+        ASSERT_TRUE(it.valid());
+        ASSERT_GT(it.first_ordinal(), 0) << "the rows must not be in the first page";
+        EXPECT_TRUE(covered(it.page())) << cid;
+        // The first data page holds none of the rows and is not warmed.
+        ASSERT_OK(reader->seek_at_or_before(0, &it));
+        EXPECT_FALSE(covered(it.page())) << cid;
+    }
+
+    // Nothing is warmed while lake_scan_warm_index is off.
+    ranges.clear();
+    handles.clear();
+    config::lake_scan_warm_index = false;
+    warm_column_row_pages(segment, *_tablet_schema, {0, 1}, rows, io_opts, &handles);
+    EXPECT_TRUE(ranges.empty());
+    EXPECT_TRUE(handles.empty());
+}
+
+// The top-level reader of an ARRAY column has no ordinal index of its own: warm_column_row_pages skips it instead of
+// seeking it, and still warms the pages of the other read columns.
+TEST_F(LakeTabletReaderSpit, test_warm_column_row_pages_skips_array_column) {
+    auto* c1 = _tablet_metadata->mutable_schema()->mutable_column(1);
+    c1->set_type("ARRAY");
+    c1->set_is_nullable(false);
+    auto* element = c1->add_children_columns();
+    element->set_unique_id(next_id());
+    element->set_name("element");
+    element->set_type("INT");
+    element->set_is_nullable(true);
+    _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+
+    constexpr int kRows = 10000;
+    auto keys = Int32Column::create();
+    auto elements = Int32Column::create();
+    auto element_nulls = NullColumn::create();
+    auto offsets = UInt32Column::create();
+    offsets->append(0);
+    for (int i = 0; i < kRows; ++i) {
+        keys->append(i);
+        elements->append(i);
+        element_nulls->append(0);
+        offsets->append(static_cast<uint32_t>(elements->size()));
+    }
+    auto arrays = ArrayColumn::create(NullableColumn::create(std::move(elements), std::move(element_nulls)),
+                                      std::move(offsets));
+    Chunk chunk({std::move(keys), std::move(arrays)}, _schema);
+    VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
+    ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
+    ASSERT_OK(writer->open());
+    ASSERT_OK(writer->write(chunk));
+    ASSERT_OK(writer->finish());
+    ASSERT_EQ(1, writer->segments().size());
+    auto* rowset = _tablet_metadata->add_rowsets();
+    rowset->set_overlapped(false);
+    rowset->set_id(1);
+    rowset->set_num_rows(kRows);
+    auto* segment_meta = rowset->add_segment_metas();
+    segment_meta->set_filename(writer->segments()[0].path);
+    segment_meta->set_size(writer->segments()[0].size.value());
+    writer->close();
+    _tablet_metadata->set_version(2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+
+    ConfigResetGuard<bool> warm_guard(&config::lake_scan_warm_index, true);
+    const bool old_scheduler = g_remote_io_scheduler_enabled.exchange(true);
+    auto* sync = SyncPoint::GetInstance();
+    sync->EnableProcessing();
+    DeferOp cleanup([&] {
+        sync->ClearAllCallBacks();
+        sync->DisableProcessing();
+        g_remote_io_scheduler_enabled.store(old_scheduler);
+    });
+    std::vector<std::pair<int64_t, size_t>> ranges;
+    sync->SetCallBack("lake::warm_column_row_pages::warm", [&](void* arg) {
+        auto* call = static_cast<IndexWarmCall*>(arg);
+        ranges.emplace_back(std::get<0>(*call), std::get<1>(*call));
+        *std::get<2>(*call) = std::make_shared<FakeIndexWarmHandle>();
+    });
+
+    _tablet_mgr->metacache()->prune();
+    auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), _tablet_metadata);
+    ASSERT_EQ(1, rowsets.size());
+    ASSIGN_OR_ABORT(auto segments, rowsets[0]->segments(false));
+    ASSERT_EQ(1, segments.size());
+    ASSERT_EQ(0, segments[0]->column(1)->num_data_pages());
+
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> handles;
+    warm_column_row_pages(segments[0], *_tablet_schema, {0, 1}, SparseRange<>(100, 110), LakeIOOptions(), &handles);
+    // Column 0's page is still warmed.
+    ASSERT_FALSE(ranges.empty());
+    auto* key_reader = const_cast<ColumnReader*>(segments[0]->column(0));
+    OrdinalPageIndexIterator it;
+    ASSERT_OK(key_reader->seek_at_or_before(100, &it));
+    const PagePointer page = it.page();
+    EXPECT_TRUE(std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+        return range.first <= static_cast<int64_t>(page.offset) &&
+               static_cast<int64_t>(page.offset + page.size) <= range.first + static_cast<int64_t>(range.second);
     }));
 }
 

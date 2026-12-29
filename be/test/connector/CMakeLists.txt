@@ -253,3 +253,48 @@ if (WITH_CONNECTOR_ELASTICSEARCH)
     target_link_libraries(connector_elasticsearch_test ${CONNECTOR_ELASTICSEARCH_TEST_LINK_LIBS} gtest_main)
     set_target_properties(connector_elasticsearch_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
 endif()
+
+set(CONNECTOR_DELTA_LAKE_TEST_LINK_LIBS
+    ConnectorDeltaLake
+    ${CONNECTOR_COMMON_TEST_DEPENDENCIES}
+    ${STARROCKS_STATIC_LINK_LIBS}
+    ${WL_LINK_DYNAMIC} ${STARROCKS_SYSTEM_LINK_LIBS} ${WRAP_LINKER_FLAGS}
+    ${WL_START_GROUP}
+    gmock
+    gtest
+    ${WL_END_GROUP}
+)
+
+add_executable(connector_delta_lake_test
+        ${BE_TEST_MACOS_LINK_STUBS}
+        ${BE_TEST_JNI_ENV_STUB}
+        delta_lake/delta_lake_test_main.cpp
+        delta_lake/delta_lake_chunk_sink_test.cpp
+)
+target_link_libraries(connector_delta_lake_test ${CONNECTOR_DELTA_LAKE_TEST_LINK_LIBS})
+set_target_properties(connector_delta_lake_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
+
+if (WITH_CONNECTOR_LANCE)
+    add_executable(connector_lance_test
+            ${BE_TEST_JNI_ENV_STUB}
+            hive/hive_test_main.cpp
+            lance/lance_connector_test.cpp
+    )
+    get_target_property(LANCE_TEST_DATASET lance_rust STARROCKS_LANCE_TEST_DATASET)
+    if (NOT EXISTS "${LANCE_TEST_DATASET}/_versions")
+        message(FATAL_ERROR "Missing Lance test fixture; install with thirdparty/build-thirdparty.sh lance")
+    endif()
+    target_compile_definitions(connector_lance_test PRIVATE
+            LANCE_TEST_DATASET="${LANCE_TEST_DATASET}")
+    # Keep the native reader's BE dependency closure ahead of thirdparty archives.
+    # CMake otherwise appends transitive archives after their static providers.
+    target_link_libraries(connector_lance_test
+            ConnectorLance FormatOrc FormatCore ComputeEnv Cache StoragePrimitive
+            ExecPrimitive Expr Geo Runtime Platform FileSystem IO ColumnSortCore
+            ChunkCore ColumnCore Types Common Base Gutil StarRocksGen
+            ${CONNECTOR_COMMON_TEST_DEPENDENCIES}
+            ${STARROCKS_STATIC_LINK_LIBS}
+            ${WL_LINK_DYNAMIC} ${STARROCKS_SYSTEM_LINK_LIBS} ${WRAP_LINKER_FLAGS}
+            ${WL_START_GROUP} gmock gtest ${WL_END_GROUP} jvm)
+    set_target_properties(connector_lance_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
+endif()

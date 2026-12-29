@@ -1,0 +1,45 @@
+-- name: test_native_geo_insert_select
+CREATE DATABASE native_geo_insert_select_${uuid0};
+USE native_geo_insert_select_${uuid0};
+CREATE TABLE src (
+    id BIGINT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('epsg:03857') NULL, l GEOMETRY('Local:City') NULL,
+    w VARCHAR(100), b VARBINARY
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+CREATE TABLE dst (
+    id BIGINT NOT NULL, g GEOGRAPHY NULL DEFAULT NULL, p GEOMETRY('EPSG:03857') NULL, l GEOMETRY('LOCAL:CITY') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO src VALUES
+    (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (7 8)','epsg:03857'),
+        ST_GeomFromText('POINT (9 10)','local:city'), 'POINT (3 4)', X'00000000013FF00000000000004000000000000000'),
+    (2, ST_GeogFromText('LINESTRING (1 2, 3 4)'), ST_GeomFromText('LINESTRING EMPTY','EPSG:03857'),
+        NULL, NULL, NULL),
+    (3, ST_GeogFromText('POINT EMPTY'), NULL, NULL, 'bad WKT', X'0101000000'),
+    (4, NULL, NULL, NULL, NULL, NULL);
+
+INSERT INTO dst SELECT id,g,p,l FROM src WHERE id < 4;
+INSERT INTO dst (p,id,g)
+    SELECT p,id+10,g FROM src WHERE id = 1
+    UNION ALL SELECT p,id+10,CAST(NULL AS GEOGRAPHY) FROM src WHERE id IN (2,4);
+INSERT INTO dst (id,g,p,l)
+    SELECT id+20,ST_GeogFromText(w),ST_GeomFromWKB(b,'EpSg:03857'),ST_GeomFromText(w,'Local:City') FROM src WHERE id < 4;
+INSERT INTO dst SELECT id,g,p,l FROM src WHERE id < 0;
+
+function: assert_query_error_contains("INSERT INTO dst (id,p) SELECT id,g FROM src", "native geo assignments require identical types")
+function: assert_query_error_contains("INSERT INTO dst (id,g) SELECT id,p FROM src", "native geo assignments require identical types")
+function: assert_query_error_contains("INSERT INTO dst (id,l) SELECT id,ST_GeomFromText(w,'LOCAL:OTHER') FROM src", "native geo assignments require identical types")
+function: assert_query_error_contains("INSERT INTO dst (id,p) SELECT id,ST_GeomFromText(w,'EPSG:3857') FROM src", "Cannot assign GEOMETRY('EPSG:3857') to column 'p' of type GEOMETRY('EPSG:03857')")
+function: assert_query_error_contains("INSERT INTO dst (id,g) SELECT id,w FROM src", "native geo assignments require identical types")
+function: assert_query_error_contains("INSERT INTO dst (id,p) SELECT id,b FROM src", "native geo assignments require identical types")
+
+-- ST_X succeeds on the POINT in row 1 and raises an execution error on the LINESTRING in row 2.
+function: assert_query_error_contains("INSERT INTO dst (id,g) SELECT id+30,ST_GeogFromText(CONCAT('POINT (',ST_X(g),' 2)')) FROM src WHERE id IN (1,2)", "ST_X requires a non-empty POINT GEOGRAPHY")
+INSERT INTO dst (id,g,p) SELECT id+40,ST_GeogFromWKB(b),ST_GeomFromText(w,'epsg:03857') FROM src WHERE id = 1;
+
+[ORDER]SELECT column_name,column_type,is_nullable FROM information_schema.columns
+    WHERE table_schema = DATABASE() AND table_name = 'dst' ORDER BY ordinal_position;
+[ORDER]SELECT id,ST_AsText(g),g IS NULL,HEX(ST_AsBinary(g)),ST_AsText(p),p IS NULL,HEX(ST_AsBinary(p)),ST_SRID(p),
+    l IS NULL,HEX(ST_AsBinary(l)),ST_SRID(l) FROM dst ORDER BY id;
+
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.native_geo_insert_select_${uuid0} FORCE;
+} END CLEANUP

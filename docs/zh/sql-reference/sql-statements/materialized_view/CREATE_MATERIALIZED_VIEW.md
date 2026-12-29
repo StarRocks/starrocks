@@ -76,7 +76,7 @@ SELECT select_expr[, select_expr ...]
   > - 同步物化视图不支持 JOIN、以及 GROUP BY 的 HAVING 子句。
   > - 从 v3.1 开始，每个同步物化视图支持为基表的每一列使用多个聚合函数，支持形如 `select b, sum(a), min(a) from table group by b` 形式的查询语句。
   > - 从 v3.1 开始，同步物化视图支持 SELECT 和聚合函数的复杂表达式，即形如 `select b, sum(a + 1) as sum_a1, min(cast (a as bigint)) as min_a from table group by b` 或 `select abs(b) as col1, a + 1 as col2, cast(a as bigint) as col3 from table` 的查询语句。同步物化视图的复杂表达式有以下限制：
-  >   - 每个复杂表达式必须有一个列名，并且基表所有同步物化视图中的不同复杂表达式的别名必须不同。例如，查询语句 `select b, sum(a + 1) as sum_a from table group by b` 和`select b, sum(a) as sum_a from table group by b` 不能同时用于为相同的基表创建同步物化视图，你可以为同一复杂表达式设置多个不同别名。
+  >   - 每个复杂表达式必须有一个列名，并且基表所有同步物化视图中的不同复杂表达式的别名必须不同。例如，查询语句 `select b, sum(a + 1) as sum_a from table group by b` 和`select b, sum(a) as sum_a from table group by b` 不能同时用于为相同的基表创建同步物化视图，你可以为同一复杂表达式设置多个不同别名。STRUCT 的子字段（例如 `st.a`）也属于复杂表达式。
   >   - 您可以通过执行 `EXPLAIN <sql_statement>` 来查看您的查询是否被使用复杂表达式创建的同步物化视图改写。更多信息请参见[查询分析](../../../best_practices/query_tuning/query_planning.md)。
   > - 同步物化视图可以在表达式中使用 `GEOGRAPHY` 和 `GEOMETRY` 值，包括嵌套在容器中的值。同步物化视图的每个输出列的类型既不能是 `GEOGRAPHY` 或 `GEOMETRY`，也不能包含这两种类型中的任何一种。例如，可以使用 `length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))`。
 
@@ -98,6 +98,21 @@ SELECT select_expr[, select_expr ...]
   
     - 如果物化视图是聚合类型，则所有的分组列自动补充为排序列。
     - 如果物化视图是非聚合类型，则系统根据前缀列自动选择排序列。
+
+### 定义的解析规则
+
+StarRocks 按以下固定规则解析同步物化视图的查询语句，与执行 CREATE MATERIALIZED VIEW 的会话设置无关。此后每次重新解析该定义（例如 FE 重启后，或从备份恢复物化视图后）都沿用同样的规则，因此定义的含义保持不变：
+
+- 除当前 Catalog 和 `sql_mode` 外，会话变量一律取默认值。执行 CREATE MATERIALIZED VIEW 时生效的 `sql_mode` 随物化视图一同记录，此后始终按该值解析。
+- 以基表所在的数据库作为当前数据库。未指定数据库的函数名（例如 UDF）在该数据库中查找。
+- 带数据库名限定的列名，按 FROM 子句中写明的数据库解析；FROM 子句没有写数据库时，按基表所在数据库的当前名称解析。因此，如果列名带了数据库名，FROM 子句中也要写明数据库，否则数据库改名后该物化视图将不可用。
+
+查询语句中不能使用以下内容：
+
+- 子查询。
+- 用户变量（`@var`）和系统变量（`@@var`）。
+- 读取 FE 元数据的函数（例如 `inspect_table_partition_info`）以及 URL 预签名函数（例如 `get_presigned_url`）。
+- 自动生成的列名与基表列同名的表达式。例如，基表已有名为 `mv_sum_v` 的列时，不能使用 `SUM(v)`。
 
 ### 在存算分离 Range 分布表上创建
 
@@ -183,6 +198,36 @@ SELECT
 FROM t1
 GROUP BY dt;
 ```
+
+### Schema 变更与可用性 \{#schema-changes-and-availability}
+
+同步物化视图存在期间，基表上的以下 schema 变更会被拒绝，报错信息会提示先删除该物化视图：
+
+- 导致表达式列（物化视图中由表达式计算得出的列）的类型发生变化，例如修改表达式所引用基表列的类型。
+- 导致物化视图的表达式或 WHERE 子句改为引用其他基表列，例如新增或重命名列后，定义中的列名指向了另一列。
+- 导致定义无法再解析，例如删除定义引用的列。
+- 新增与表达式列同名的基表列。
+- 重命名物化视图使用的列。
+- 物化视图无法解析或定义已变化（见下文）期间的任何 schema 变更。
+
+FE 重启等情况下，StarRocks 会按基表当前的表结构重新解析每个同步物化视图的定义。如果定义已无法解析，或解析结果与物化视图不再一致，该物化视图即失效：[SHOW MATERIALIZED VIEWS](SHOW_MATERIALIZED_VIEW.md) 和 [`information_schema.materialized_views`](../../information_schema/materialized_views.md) 中的 `is_active` 为 `false`，`inactive_reason` 给出原因。失效的同步物化视图不再用于查询改写，通过 `[_SYNC_MV_]` 直接查询会报以下错误：
+
+```Plain
+Synchronous materialized view <mv_name> is not available; see SHOW MATERIALIZED VIEWS
+```
+
+同步物化视图在以下两种情况下失效：
+
+- 定义已变化：定义仍可解析，但某个表达式列的类型与创建时不同；或者有基表列与表达式列同名；或者该物化视图由早期版本创建，为查询改写保存的定义文本已与它不一致。导入基表时仍会写入该物化视图，但在删除并重新创建该物化视图之前，基表上的 schema 变更都会被拒绝。
+- 无法解析：按基表当前的表结构已无法解析该定义，例如定义调用的函数已被删除。在删除该物化视图之前，导入基表都会失败并报以下错误。DROP MATERIALIZED VIEW 仍可正常执行。
+
+```Plain
+Cannot load into table <table_name>: synchronous materialized view <mv_name> is unresolvable: <reason>. Drop the materialized view to resume loading.
+```
+
+FE 监控指标 [`mv_sync_inactive_count`](../../../administration/management/monitoring/metrics-materialized_view.md#mv_sync_inactive_count) 按上述两种情况分别统计失效的同步物化视图数量，标签 `state` 的取值为 `definition_changed` 或 `unresolvable`。
+
+以上规则仅适用于通过 CREATE MATERIALIZED VIEW 创建的物化视图，不影响通过 CREATE TABLE 的 ROLLUP 子句或 `ALTER TABLE ... ADD ROLLUP` 创建的 Rollup。
 
 ## 异步物化视图
 

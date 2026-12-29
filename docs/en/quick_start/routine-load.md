@@ -363,22 +363,25 @@ http://localhost:8080/overview
 From a command shell in the `routineload/` folder run this command to generate data:
 
 ```python
-python gen.py 5
+python3 -m venv ./.venv
+source ./.venv/bin/activate
+python3 -m pip install kafka-python
+python3 gen.py 5
 ```
 
 :::tip
 
-On your system, you might need to use `python3` in place of `python` in the command.
+On your system, you might need to use `python` in place of `python3` in the command.
 
 If you are missing `kafka-python` try:
 
 ```
-pip install kafka-python
+python3 -m pip install kafka-python
 ```
  or
 
 ```
-pip3 install kafka-python
+python -m pip install kafka-python
 ```
 
 :::
@@ -530,7 +533,7 @@ SELECT * FROM site_clicks;
 Running `gen.py` again will publish another five records to Redpanda.
 
 ```bash
-python gen.py 5
+python3 gen.py 5
 ```
 
 ### Verify that data is added

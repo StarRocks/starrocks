@@ -970,4 +970,96 @@ PARALLEL_TEST(MapFunctionsTest, test_map_entries_nested_types) {
     EXPECT_EQ(0, value_array2_0.size());
 }
 
+static TypeDescriptor entries_type(LogicalType key, LogicalType value) {
+    return TypeDescriptor::create_array_type(TypeDescriptor::create_struct_type(
+            {"k", "v"}, {TypeDescriptor::from_logical_type(key), TypeDescriptor::from_logical_type(value)}));
+}
+
+static Datum entry(Datum key, Datum value) {
+    return DatumStruct{std::move(key), std::move(value)};
+}
+
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries) {
+    MutableColumnPtr column = ColumnHelper::create_column(entries_type(TYPE_INT, TYPE_VARCHAR), true);
+    column->append_datum(DatumArray{entry((int32_t)1, Slice("a")), entry((int32_t)2, Slice("b"))});
+    // a duplicated key keeps its last value, as in map_from_arrays
+    column->append_datum(DatumArray{entry((int32_t)1, Slice("a")), entry((int32_t)1, Slice("b"))});
+    column->append_datum(DatumArray{});
+    column->append_default(); // NULL array
+    // a NULL key and a NULL value are kept
+    column->append_datum(DatumArray{entry(Datum(), Slice("x")), entry((int32_t)3, Datum())});
+    column->append_default(); // NULL array
+    column->append_datum(DatumArray{entry((int32_t)4, Slice("d"))});
+
+    auto result = MapFunctions::map_from_entries(nullptr, {column}).value();
+    ASSERT_EQ(7, result->size());
+    ASSERT_TRUE(result->is_nullable());
+    EXPECT_EQ("{1:'a',2:'b'}", result->debug_item(0));
+    EXPECT_EQ("{1:'b'}", result->debug_item(1));
+    EXPECT_EQ("{}", result->debug_item(2));
+    EXPECT_TRUE(result->is_null(3));
+    EXPECT_EQ("{NULL:'x',3:NULL}", result->debug_item(4));
+    EXPECT_TRUE(result->is_null(5));
+    EXPECT_EQ("{4:'d'}", result->debug_item(6));
+}
+
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries_not_nullable) {
+    MutableColumnPtr column = ColumnHelper::create_column(entries_type(TYPE_INT, TYPE_INT), false);
+    column->append_datum(DatumArray{entry((int32_t)1, (int32_t)10), entry((int32_t)2, (int32_t)20)});
+    column->append_datum(DatumArray{entry((int32_t)3, (int32_t)30)});
+
+    auto result = MapFunctions::map_from_entries(nullptr, {column}).value();
+    ASSERT_EQ(2, result->size());
+    EXPECT_FALSE(result->is_nullable());
+    EXPECT_EQ("{1:10,2:20}", result->debug_item(0));
+    EXPECT_EQ("{3:30}", result->debug_item(1));
+}
+
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries_null_entry) {
+    MutableColumnPtr column = ColumnHelper::create_column(entries_type(TYPE_INT, TYPE_INT), true);
+    column->append_datum(DatumArray{entry((int32_t)1, (int32_t)10)});
+    column->append_datum(DatumArray{entry((int32_t)2, (int32_t)20), Datum()});
+
+    auto result = MapFunctions::map_from_entries(nullptr, {column});
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().is_invalid_argument()) << result.status();
+}
+
+// An array of the NULL type, such as map_from_entries([]), reaches the BE with BOOLEAN elements instead of entries.
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries_null_typed_array) {
+    MutableColumnPtr column = ColumnHelper::create_column(
+            TypeDescriptor::create_array_type(TypeDescriptor::from_logical_type(TYPE_BOOLEAN)), true);
+    column->append_datum(DatumArray{});
+    column->append_default();
+    column->append_datum(DatumArray{});
+
+    auto result = MapFunctions::map_from_entries(nullptr, {column}).value();
+    ASSERT_EQ(3, result->size());
+    EXPECT_EQ("{}", result->debug_item(0));
+    EXPECT_TRUE(result->is_null(1));
+    EXPECT_EQ("{}", result->debug_item(2));
+
+    MutableColumnPtr null_entries = ColumnHelper::create_column(
+            TypeDescriptor::create_array_type(TypeDescriptor::from_logical_type(TYPE_BOOLEAN)), true);
+    null_entries->append_datum(DatumArray{Datum()});
+    EXPECT_FALSE(MapFunctions::map_from_entries(nullptr, {null_entries}).ok());
+}
+
+PARALLEL_TEST(MapFunctionsTest, test_map_from_entries_const_and_only_null) {
+    MutableColumnPtr data = ColumnHelper::create_column(entries_type(TYPE_INT, TYPE_INT), false);
+    data->append_datum(DatumArray{entry((int32_t)1, (int32_t)10), entry((int32_t)1, (int32_t)11)});
+    ColumnPtr const_column = ConstColumn::create(std::move(data), 3);
+
+    auto result = MapFunctions::map_from_entries(nullptr, {const_column}).value();
+    ASSERT_EQ(3, result->size());
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ("{1:11}", result->debug_item(i));
+    }
+
+    ColumnPtr only_null = ColumnHelper::create_const_null_column(4);
+    auto null_result = MapFunctions::map_from_entries(nullptr, {only_null}).value();
+    EXPECT_EQ(4, null_result->size());
+    EXPECT_TRUE(null_result->only_null());
+}
+
 } // namespace starrocks

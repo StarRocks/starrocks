@@ -14,8 +14,10 @@
 
 #include "base/simd/expand.h"
 
+#include <array>
 #include <cstring>
 
+#include "base/logging.h"
 #include "base/simd/multi_version.h"
 #include "base/simd/simd.h"
 
@@ -29,14 +31,9 @@
 
 namespace SIMD::Expand {
 
-#if defined(__x86_64__)
-// Lookup table for AVX2 expand: for each 8-bit mask, stores the permutation
-// indices needed to scatter `popcount(mask)` valid elements into their final
-// positions. Initialised at startup.
-alignas(32) static uint32_t kExpandPermuteLUT[256][8];
-
+#if defined(__x86_64__) || (defined(__ARM_NEON) && defined(__aarch64__))
 // popcount(mask) for each 8-bit mask, used to advance the source cursor.
-static const uint8_t kExpandCountLUT[256] = {
+inline constexpr std::array<uint8_t, 256> kExpandCountLUT = {
         0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5, 1, 2, 2, 3, 2,
         3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6, 1, 2, 2, 3, 2, 3, 3, 4, 2, 3,
         3, 4, 3, 4, 4, 5, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6, 2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5,
@@ -46,248 +43,617 @@ static const uint8_t kExpandCountLUT[256] = {
         6, 7, 3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7, 4, 5, 5, 6, 5, 6, 6, 7, 5, 6, 6, 7, 6, 7, 7, 8,
 };
 
-// popcount for each 4-bit mask, used by the 64-bit AVX2 path.
-static const uint8_t kExpandCountLUT64[16] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
+// popcount for each 4-bit mask.
+inline constexpr std::array<uint8_t, 16> kExpandCountLUT64 = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
 
-struct ExpandLUTInitializer {
-    ExpandLUTInitializer() {
-        for (uint32_t mask = 0; mask < 256; ++mask) {
-            uint32_t src_idx = 0;
-            for (uint32_t dst_idx = 0; dst_idx < 8; ++dst_idx) {
-                if (mask & (1u << dst_idx)) {
-                    kExpandPermuteLUT[mask][dst_idx] = src_idx++;
-                } else {
-                    kExpandPermuteLUT[mask][dst_idx] = 0;
-                }
+// 8-bit mask -> packed 8 x uint8 byte shuffle indices for 1-byte elements.
+// Two 8-byte entries (low 8 rows and high 8 rows, with the high half offset by
+// popcount(mask_lo) * 0x0101010101010101ULL) form a 16-byte shuffle control
+// vector for _mm_shuffle_epi8 (AVX2) or vqtbl1q_u8 (ARM64 NEON).
+constexpr auto make_expand_permute_lut8() {
+    std::array<uint64_t, 256> table{};
+    for (uint32_t mask = 0; mask < 256; ++mask) {
+        uint64_t word = 0;
+        uint64_t src_idx = 0;
+        for (uint32_t dst_idx = 0; dst_idx < 8; ++dst_idx) {
+            uint64_t idx = (mask & (1u << dst_idx)) ? src_idx++ : 0;
+            word |= (idx << (dst_idx * 8));
+        }
+        table[mask] = word;
+    }
+    return table;
+}
+
+alignas(64) inline constexpr auto kExpandPermuteLUT8 = make_expand_permute_lut8();
+
+// 4-bit mask -> packed 8 x uint8 byte shuffle indices for 4 x 2-byte elements.
+// Two 8-byte entries (low 4 lanes and high 4 lanes, with the high half offset
+// by (2 * popcount(mask_lo)) * 0x0101010101010101ULL) form a 16-byte shuffle
+// control vector for 8 x int16_t elements.
+constexpr auto make_expand_permute_lut16() {
+    std::array<uint64_t, 16> table{};
+    for (uint32_t mask = 0; mask < 16; ++mask) {
+        uint64_t word = 0;
+        uint64_t src_idx = 0;
+        for (uint32_t dst_idx = 0; dst_idx < 4; ++dst_idx) {
+            uint64_t base = (mask & (1u << dst_idx)) ? (src_idx++ * 2) : 0;
+            word |= (base << (dst_idx * 16)) | ((base + 1) << (dst_idx * 16 + 8));
+        }
+        table[mask] = word;
+    }
+    return table;
+}
+
+alignas(64) inline constexpr auto kExpandPermuteLUT16 = make_expand_permute_lut16();
+#endif // __x86_64__ || (__ARM_NEON && __aarch64__)
+
+#if defined(__x86_64__)
+// Lookup table for AVX2 32-bit expand: for each 8-bit mask, stores the
+// permutation indices needed to scatter `popcount(mask)` valid elements into
+// their final positions.
+constexpr auto make_expand_permute_lut32() {
+    std::array<std::array<uint32_t, 8>, 256> table{};
+    for (uint32_t mask = 0; mask < 256; ++mask) {
+        uint32_t src_idx = 0;
+        for (uint32_t dst_idx = 0; dst_idx < 8; ++dst_idx) {
+            if (mask & (1u << dst_idx)) {
+                table[mask][dst_idx] = src_idx++;
+            } else {
+                table[mask][dst_idx] = 0;
             }
         }
     }
-};
-static ExpandLUTInitializer g_expand_lut_init;
+    return table;
+}
+
+alignas(64) inline constexpr auto kExpandPermuteLUT = make_expand_permute_lut32();
+
+// 4-bit mask -> 8 x int32 permutation indices that treat the 256-bit register
+// as four 64-bit lanes. The permute is done via _mm256_permutevar8x32_epi32
+// because there is no native epi64 permute on AVX2.
+constexpr auto make_expand_permute_lut64() {
+    std::array<std::array<int32_t, 8>, 16> table{};
+    for (uint32_t mask = 0; mask < 16; ++mask) {
+        int32_t src_idx = 0;
+        for (uint32_t dst_idx = 0; dst_idx < 4; ++dst_idx) {
+            int32_t base = 0;
+            if (mask & (1u << dst_idx)) {
+                base = src_idx * 2;
+                ++src_idx;
+            }
+            table[mask][dst_idx * 2] = base;
+            table[mask][dst_idx * 2 + 1] = base + 1;
+        }
+    }
+    return table;
+}
+
+alignas(64) inline constexpr auto kPerm64LUT = make_expand_permute_lut64();
 #endif // __x86_64__
 
-MFV_DEFAULT(void expand_load_selection_i32(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls,
-                                           size_t count) { expand_load_branchless(dst_data, src_data, nulls, count); });
+#if defined(__ARM_NEON) && defined(__aarch64__)
+constexpr auto make_neon_expand_permute_lut32() {
+    std::array<std::array<uint8_t, 16>, 16> table{};
+    for (uint32_t mask = 0; mask < 16; ++mask) {
+        uint8_t src_idx = 0;
+        for (uint32_t dst_idx = 0; dst_idx < 4; ++dst_idx) {
+            uint8_t base = 0;
+            if (mask & (1u << dst_idx)) {
+                base = static_cast<uint8_t>(src_idx * 4);
+                ++src_idx;
+            }
+            for (uint8_t b = 0; b < 4; ++b) {
+                table[mask][dst_idx * 4 + b] = static_cast<uint8_t>(base + b);
+            }
+        }
+    }
+    return table;
+}
 
-MFV_AVX2(void expand_load_selection_i32(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls,
-                                        size_t count) {
-    // Pre-calculate total valid elements to avoid reading past src_data.
-    // nulls[i] == 0 means "valid", so count_zero gives total_valid.
-    size_t total_valid = SIMD::count_zero(nulls, count);
+alignas(16) constexpr std::array<std::array<uint8_t, 16>, 16> kNeonExpandPermuteLUT32 =
+        make_neon_expand_permute_lut32();
 
+inline constexpr std::array<uint8_t, 16> kNeonCountLUT32 = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
+inline constexpr uint64_t kNeonAllValidNibbles = 0xffff'ffff'ffff'ffffull;
+
+// Extract 4-bit mask for sub-group k in {0..3} (4 lanes of 4B each) from 64-bit nibble_mask.
+constexpr uint32_t extract_neon_mask4(uint64_t nibble_mask, int k) noexcept {
+    uint32_t c = static_cast<uint32_t>(nibble_mask >> (k * 16 + 3)) & 0x1111u;
+    return ((c * 0x1248u) >> 12) & 0xFu;
+}
+
+// Extract 2-bit mask for sub-group k in {0..7} (2 lanes of 8B each) from 64-bit nibble_mask.
+constexpr uint32_t extract_neon_mask2(uint64_t nibble_mask, int k) noexcept {
+    uint32_t pair_bits = static_cast<uint32_t>(nibble_mask >> (k * 8 + 3)) & 0x11u;
+    return (pair_bits | (pair_bits >> 3)) & 0x3u;
+}
+#endif // __ARM_NEON && __aarch64__
+
+MFV_DEFAULT(void expand_load_selection_i8(int8_t* dst_data, const int8_t* src_data, const uint8_t* nulls, size_t count,
+                                          size_t total_valid) {
+    expand_load_branchless(dst_data, src_data, nulls, count, total_valid);
+});
+
+MFV_AVX2(void expand_load_selection_i8(int8_t* dst_data, const int8_t* src_data, const uint8_t* nulls, size_t count,
+                                       size_t total_valid) {
     size_t cnt = 0;
     size_t i = 0;
-    // Process 8 elements per iteration using AVX2 permute + LUT.
-    // Only enter SIMD path while we have >= 8 valid elements remaining so the
-    // wide load never reads past the source buffer.
-    for (; i + 8 <= count && cnt + 8 <= total_valid; i += 8) {
+    const __m128i zero16 = _mm_setzero_si128();
+    for (; i + 16 <= count && cnt < total_valid; i += 16) {
+        __m128i null_vec = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&nulls[i]));
+        uint32_t mask16 = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(null_vec, zero16)));
+        if (mask16 == 0) {
+            continue;
+        }
+        if (mask16 == 0xFFFFu) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_data + i),
+                             _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_data + cnt)));
+            cnt += 16;
+            continue;
+        }
+        if (cnt + 16 <= total_valid) {
+            uint32_t mask_lo = mask16 & 0xFFu;
+            uint32_t mask_hi = (mask16 >> 8) & 0xFFu;
+            uint8_t pop_lo = kExpandCountLUT[mask_lo];
+            uint64_t idx_lo = kExpandPermuteLUT8[mask_lo];
+            uint64_t idx_hi = kExpandPermuteLUT8[mask_hi] + static_cast<uint64_t>(pop_lo) * 0x0101010101010101ULL;
+            __m128i src_vec = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_data + cnt));
+            __m128i shuf = _mm_set_epi64x(static_cast<int64_t>(idx_hi), static_cast<int64_t>(idx_lo));
+            __m128i dst_vec = _mm_shuffle_epi8(src_vec, shuf);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_data + i), dst_vec);
+            cnt += pop_lo + kExpandCountLUT[mask_hi];
+        } else {
+            for (size_t j = 0; j < 16 && cnt < total_valid; ++j) {
+                dst_data[i + j] = src_data[cnt];
+                cnt += (mask16 >> j) & 1u;
+            }
+        }
+    }
+    for (; i < count && cnt < total_valid; ++i) {
+        dst_data[i] = src_data[cnt];
+        cnt += !nulls[i];
+    }
+});
+
+MFV_DEFAULT(void expand_load_selection_i16(int16_t* dst_data, const int16_t* src_data, const uint8_t* nulls,
+                                           size_t count, size_t total_valid) {
+    expand_load_branchless(dst_data, src_data, nulls, count, total_valid);
+});
+
+MFV_AVX2(void expand_load_selection_i16(int16_t* dst_data, const int16_t* src_data, const uint8_t* nulls, size_t count,
+                                        size_t total_valid) {
+    size_t cnt = 0;
+    size_t i = 0;
+    const __m128i zero16 = _mm_setzero_si128();
+    for (; i + 8 <= count && cnt < total_valid; i += 8) {
         __m128i null_vec = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&nulls[i]));
-        __m128i cmp = _mm_cmpeq_epi8(null_vec, _mm_setzero_si128());
-        uint32_t mask8 = _mm_movemask_epi8(cmp) & 0xFF;
+        uint32_t mask8 = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(null_vec, zero16))) & 0xFFu;
+        if (mask8 == 0) {
+            continue;
+        }
+        if (mask8 == 0xFFu) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_data + i),
+                             _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_data + cnt)));
+            cnt += 8;
+            continue;
+        }
+        if (cnt + 8 <= total_valid) {
+            uint32_t mask_lo = mask8 & 0x0Fu;
+            uint32_t mask_hi = (mask8 >> 4) & 0x0Fu;
+            uint8_t pop_lo = kExpandCountLUT64[mask_lo];
+            uint64_t idx_lo = kExpandPermuteLUT16[mask_lo];
+            uint64_t idx_hi = kExpandPermuteLUT16[mask_hi] + static_cast<uint64_t>(2u * pop_lo) * 0x0101010101010101ULL;
+            __m128i src_vec = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_data + cnt));
+            __m128i shuf = _mm_set_epi64x(static_cast<int64_t>(idx_hi), static_cast<int64_t>(idx_lo));
+            __m128i dst_vec = _mm_shuffle_epi8(src_vec, shuf);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_data + i), dst_vec);
+            cnt += pop_lo + kExpandCountLUT64[mask_hi];
+        } else {
+            for (size_t j = 0; j < 8 && cnt < total_valid; ++j) {
+                dst_data[i + j] = starrocks::unaligned_load<int16_t>(src_data + cnt);
+                cnt += (mask8 >> j) & 1u;
+            }
+        }
+    }
+    for (; i < count && cnt < total_valid; ++i) {
+        dst_data[i] = starrocks::unaligned_load<int16_t>(src_data + cnt);
+        cnt += !nulls[i];
+    }
+});
 
-        __m256i src_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt));
-        __m256i perm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kExpandPermuteLUT[mask8]));
-        __m256i dst_vec = _mm256_permutevar8x32_epi32(src_vec, perm);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i), dst_vec);
+MFV_DEFAULT(void expand_load_selection_i32(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls,
+                                           size_t count, size_t total_valid) {
+    expand_load_branchless(dst_data, src_data, nulls, count, total_valid);
+});
 
-        cnt += kExpandCountLUT[mask8];
+MFV_AVX2(void expand_load_selection_i32(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls, size_t count,
+                                        size_t total_valid) {
+    size_t cnt = 0;
+    size_t i = 0;
+    const __m128i zero16 = _mm_setzero_si128();
+    // Process 8 elements per iteration using AVX2 permute + LUT.
+    // Keep scanning in SIMD while any valid elements remain so all-null blocks
+    // are skipped even in sparse tails; guard the wide load by cnt + 8 <= total_valid.
+    for (; i + 8 <= count && cnt < total_valid; i += 8) {
+        __m128i null_vec = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&nulls[i]));
+        __m128i cmp = _mm_cmpeq_epi8(null_vec, zero16);
+        uint32_t mask8 = static_cast<uint32_t>(_mm_movemask_epi8(cmp)) & 0xFFu;
+        if (mask8 == 0) {
+            continue;
+        }
+        if (mask8 == 0xFFu) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i),
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt)));
+            cnt += 8;
+            continue;
+        }
+        if (cnt + 8 <= total_valid) {
+            __m256i src_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt));
+            __m256i perm = _mm256_load_si256(reinterpret_cast<const __m256i*>(kExpandPermuteLUT[mask8].data()));
+            __m256i dst_vec = _mm256_permutevar8x32_epi32(src_vec, perm);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i), dst_vec);
+            cnt += kExpandCountLUT[mask8];
+        } else {
+            for (size_t j = 0; j < 8 && cnt < total_valid; ++j) {
+                dst_data[i + j] = starrocks::unaligned_load<int32_t>(src_data + cnt);
+                cnt += (mask8 >> j) & 1u;
+            }
+        }
     }
     // Scalar tail
-    for (; i < count; ++i) {
+    for (; i < count && cnt < total_valid; ++i) {
         dst_data[i] = starrocks::unaligned_load<int32_t>(src_data + cnt);
         cnt += !nulls[i];
     }
 });
 
 MFV_AVX512VLBW(void expand_load_selection_i32(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls,
-                                              size_t count) {
+                                              size_t count, size_t total_valid) {
     size_t cnt = 0;
     size_t i = 0;
-    for (; i + 16 <= count; i += 16) {
-        __mmask16 null_mask;
+    for (; i + 16 <= count && cnt < total_valid; i += 16) {
         __m128i mask = _mm_loadu_epi8(&nulls[i]);
-        null_mask = _mm_cmp_epi8_mask(mask, _mm_setzero_si128(), _MM_CMPINT_EQ);
+        __mmask16 null_mask = _mm_cmp_epi8_mask(mask, _mm_setzero_si128(), _MM_CMPINT_EQ);
+        if (null_mask == 0) {
+            continue;
+        }
         __m512i loaded = _mm512_maskz_expandloadu_epi32(null_mask, &src_data[cnt]);
         cnt += _mm_popcnt_u32(null_mask);
         _mm512_storeu_epi32(&dst_data[i], loaded);
     }
-    for (; i < count; ++i) {
+    for (; i < count && cnt < total_valid; ++i) {
         dst_data[i] = starrocks::unaligned_load<int32_t>(src_data + cnt);
         cnt += !nulls[i];
     }
 });
 
 MFV_DEFAULT(void expand_load_selection_i64(int64_t* dst_data, const int64_t* src_data, const uint8_t* nulls,
-                                           size_t count) { expand_load_branchless(dst_data, src_data, nulls, count); });
+                                           size_t count, size_t total_valid) {
+    expand_load_branchless(dst_data, src_data, nulls, count, total_valid);
+});
 
-MFV_AVX2(void expand_load_selection_i64(int64_t* dst_data, const int64_t* src_data, const uint8_t* nulls,
-                                        size_t count) {
-    // 4-bit mask -> 8 x int32 permutation indices that treat the 256-bit
-    // register as four 64-bit lanes. NB: the permute is done via
-    // _mm256_permutevar8x32_epi32 because there is no native epi64 permute on AVX2.
-    static const int32_t kPerm64LUT[16][8] = {
-            {0, 1, 0, 1, 0, 1, 0, 1}, // 0b0000
-            {0, 1, 0, 1, 0, 1, 0, 1}, // 0b0001
-            {0, 1, 0, 1, 0, 1, 0, 1}, // 0b0010
-            {0, 1, 2, 3, 0, 1, 0, 1}, // 0b0011
-            {0, 1, 0, 1, 0, 1, 0, 1}, // 0b0100
-            {0, 1, 0, 1, 2, 3, 0, 1}, // 0b0101
-            {0, 1, 0, 1, 2, 3, 0, 1}, // 0b0110
-            {0, 1, 2, 3, 4, 5, 0, 1}, // 0b0111
-            {0, 1, 0, 1, 0, 1, 0, 1}, // 0b1000
-            {0, 1, 0, 1, 0, 1, 2, 3}, // 0b1001
-            {0, 1, 0, 1, 0, 1, 2, 3}, // 0b1010
-            {0, 1, 2, 3, 0, 1, 4, 5}, // 0b1011
-            {0, 1, 0, 1, 0, 1, 2, 3}, // 0b1100
-            {0, 1, 0, 1, 2, 3, 4, 5}, // 0b1101
-            {0, 1, 0, 1, 2, 3, 4, 5}, // 0b1110
-            {0, 1, 2, 3, 4, 5, 6, 7}, // 0b1111
-    };
-
-    size_t total_valid = SIMD::count_zero(nulls, count);
-
+MFV_AVX2(void expand_load_selection_i64(int64_t* dst_data, const int64_t* src_data, const uint8_t* nulls, size_t count,
+                                        size_t total_valid) {
     size_t cnt = 0;
     size_t i = 0;
-    // Process 4 x int64 (256 bits) per iteration with the same safe-load guard
-    // as the 32-bit path.
-    for (; i + 4 <= count && cnt + 4 <= total_valid; i += 4) {
+    const __m128i zero16 = _mm_setzero_si128();
+    // Process 4 x int64 (256 bits) per iteration, skipping all-null blocks even
+    // when fewer than 4 valid elements remain and guarding the wide load.
+    for (; i + 4 <= count && cnt < total_valid; i += 4) {
         // Bit-cast 4 null bytes into an int via memcpy to avoid a strict-aliasing
         // violation from reinterpret_cast<const uint32_t*>(uint8_t*).
         uint32_t nulls_packed;
         std::memcpy(&nulls_packed, &nulls[i], sizeof(nulls_packed));
         __m128i null_vec = _mm_cvtsi32_si128(static_cast<int>(nulls_packed));
-        __m128i cmp = _mm_cmpeq_epi8(null_vec, _mm_setzero_si128());
-        uint32_t mask4 = _mm_movemask_epi8(cmp) & 0xF;
-
-        __m256i src_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt));
-        __m256i perm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kPerm64LUT[mask4]));
-        __m256i dst_vec = _mm256_permutevar8x32_epi32(src_vec, perm);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i), dst_vec);
-
-        cnt += kExpandCountLUT64[mask4];
+        __m128i cmp = _mm_cmpeq_epi8(null_vec, zero16);
+        uint32_t mask4 = static_cast<uint32_t>(_mm_movemask_epi8(cmp)) & 0x0Fu;
+        if (mask4 == 0) {
+            continue;
+        }
+        if (mask4 == 0x0Fu) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i),
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt)));
+            cnt += 4;
+            continue;
+        }
+        if (cnt + 4 <= total_valid) {
+            __m256i src_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt));
+            __m256i perm = _mm256_load_si256(reinterpret_cast<const __m256i*>(kPerm64LUT[mask4].data()));
+            __m256i dst_vec = _mm256_permutevar8x32_epi32(src_vec, perm);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i), dst_vec);
+            cnt += kExpandCountLUT64[mask4];
+        } else {
+            for (size_t j = 0; j < 4 && cnt < total_valid; ++j) {
+                dst_data[i + j] = starrocks::unaligned_load<int64_t>(src_data + cnt);
+                cnt += (mask4 >> j) & 1u;
+            }
+        }
     }
-    for (; i < count; ++i) {
+    for (; i < count && cnt < total_valid; ++i) {
         dst_data[i] = starrocks::unaligned_load<int64_t>(src_data + cnt);
         cnt += !nulls[i];
     }
 });
 
 MFV_AVX512VLBW(void expand_load_selection_i64(int64_t* dst_data, const int64_t* src_data, const uint8_t* nulls,
-                                              size_t count) {
+                                              size_t count, size_t total_valid) {
     size_t cnt = 0;
     size_t i = 0;
-    for (; i + 16 <= count; i += 16) {
+    for (; i + 16 <= count && cnt < total_valid; i += 16) {
         __m128i mask = _mm_loadu_epi8(&nulls[i]);
         __mmask16 null_mask = _mm_cmp_epi8_mask(mask, _mm_setzero_si128(), _MM_CMPINT_EQ);
+        if (null_mask == 0) {
+            continue;
+        }
 
         __m512i loaded;
 
         // process low mask
         __mmask8 mask_lo = null_mask;
-        loaded = _mm512_maskz_expandloadu_epi64(mask_lo, &src_data[cnt]);
-        _mm512_storeu_epi64(&dst_data[i], loaded);
-        cnt += _mm_popcnt_u32(mask_lo);
+        if (mask_lo != 0) {
+            loaded = _mm512_maskz_expandloadu_epi64(mask_lo, &src_data[cnt]);
+            _mm512_storeu_epi64(&dst_data[i], loaded);
+            cnt += _mm_popcnt_u32(mask_lo);
+        }
 
         __mmask8 mask_hi = null_mask >> 8;
-        loaded = _mm512_maskz_expandloadu_epi64(mask_hi, &src_data[cnt]);
-        _mm512_storeu_epi64(&dst_data[i + 8], loaded);
-        cnt += _mm_popcnt_u32(mask_hi);
+        if (mask_hi != 0) {
+            loaded = _mm512_maskz_expandloadu_epi64(mask_hi, &src_data[cnt]);
+            _mm512_storeu_epi64(&dst_data[i + 8], loaded);
+            cnt += _mm_popcnt_u32(mask_hi);
+        }
     }
-    for (; i < count; ++i) {
+    for (; i < count && cnt < total_valid; ++i) {
         dst_data[i] = starrocks::unaligned_load<int64_t>(src_data + cnt);
         cnt += !nulls[i];
     }
 })
 
-void expand_load_simd(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls, size_t count) {
+void expand_load_simd(int8_t* dst_data, const int8_t* src_data, const uint8_t* nulls, size_t count,
+                      size_t total_valid) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
+        return;
+    }
+    if (total_valid == count) {
+        std::memcpy(dst_data, src_data, count * sizeof(int8_t));
+        return;
+    }
 #if defined(__ARM_NEON) && defined(__aarch64__)
-    // NEON 4-element expand using TBL permutation. Function multi-versioning is
-    // x86-only, so dispatch directly here on aarch64.
-    static const uint8_t kNeonExpandLUT[16][4] = {
-            {0, 0, 0, 0},  // 0b0000
-            {0, 0, 0, 0},  // 0b0001
-            {0, 0, 0, 0},  // 0b0010
-            {0, 4, 0, 0},  // 0b0011
-            {0, 0, 0, 0},  // 0b0100
-            {0, 0, 4, 0},  // 0b0101
-            {0, 0, 4, 0},  // 0b0110
-            {0, 4, 8, 0},  // 0b0111
-            {0, 0, 0, 0},  // 0b1000
-            {0, 0, 0, 4},  // 0b1001
-            {0, 0, 0, 4},  // 0b1010
-            {0, 4, 0, 8},  // 0b1011
-            {0, 0, 0, 4},  // 0b1100
-            {0, 0, 4, 8},  // 0b1101
-            {0, 0, 4, 8},  // 0b1110
-            {0, 4, 8, 12}, // 0b1111
-    };
-    static const uint8_t kNeonCountLUT[16] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
-
-    size_t total_valid = SIMD::count_zero(nulls, count);
-
     size_t cnt = 0;
     size_t i = 0;
-    for (; i + 4 <= count && cnt + 4 <= total_valid; i += 4) {
-        uint32_t mask4 = ((nulls[i] == 0) ? 1u : 0u) | ((nulls[i + 1] == 0) ? 2u : 0u) |
-                         ((nulls[i + 2] == 0) ? 4u : 0u) | ((nulls[i + 3] == 0) ? 8u : 0u);
-
-        uint32x4_t src_vec = vld1q_u32(reinterpret_cast<const uint32_t*>(src_data + cnt));
-
-        uint8_t b0 = kNeonExpandLUT[mask4][0];
-        uint8_t b1 = kNeonExpandLUT[mask4][1];
-        uint8_t b2 = kNeonExpandLUT[mask4][2];
-        uint8_t b3 = kNeonExpandLUT[mask4][3];
-        uint8x16_t idx = {b0, static_cast<uint8_t>(b0 + 1), static_cast<uint8_t>(b0 + 2), static_cast<uint8_t>(b0 + 3),
-                          b1, static_cast<uint8_t>(b1 + 1), static_cast<uint8_t>(b1 + 2), static_cast<uint8_t>(b1 + 3),
-                          b2, static_cast<uint8_t>(b2 + 1), static_cast<uint8_t>(b2 + 2), static_cast<uint8_t>(b2 + 3),
-                          b3, static_cast<uint8_t>(b3 + 1), static_cast<uint8_t>(b3 + 2), static_cast<uint8_t>(b3 + 3)};
-
-        uint8x16_t src_bytes = vreinterpretq_u8_u32(src_vec);
-        uint8x16_t dst_bytes = vqtbl1q_u8(src_bytes, idx);
-        uint32x4_t dst_vec = vreinterpretq_u32_u8(dst_bytes);
-        vst1q_u32(reinterpret_cast<uint32_t*>(dst_data + i), dst_vec);
-
-        cnt += kNeonCountLUT[mask4];
+    const uint8x16_t zero16 = vdupq_n_u8(0);
+    for (; i + 16 <= count && cnt < total_valid; i += 16) {
+        uint64_t valid_nibble = SIMD::get_nibble_mask(vceqq_u8(vld1q_u8(nulls + i), zero16));
+        if (valid_nibble == 0) {
+            continue;
+        }
+        if (valid_nibble == kNeonAllValidNibbles) {
+            std::memcpy(dst_data + i, src_data + cnt, 16 * sizeof(int8_t));
+            cnt += 16;
+            continue;
+        }
+        uint32_t mask_lo = extract_neon_mask4(valid_nibble, 0) | (extract_neon_mask4(valid_nibble, 1) << 4);
+        uint32_t mask_hi = extract_neon_mask4(valid_nibble, 2) | (extract_neon_mask4(valid_nibble, 3) << 4);
+        if (cnt + 16 <= total_valid) {
+            uint8_t pop_lo = kExpandCountLUT[mask_lo];
+            uint64_t idx_lo = kExpandPermuteLUT8[mask_lo];
+            uint64_t idx_hi = kExpandPermuteLUT8[mask_hi] + static_cast<uint64_t>(pop_lo) * 0x0101010101010101ULL;
+            uint8x16_t src_bytes = vld1q_u8(reinterpret_cast<const uint8_t*>(src_data + cnt));
+            uint8x16_t idx = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(idx_lo), vcreate_u64(idx_hi)));
+            uint8x16_t dst_bytes = vqtbl1q_u8(src_bytes, idx);
+            vst1q_u8(reinterpret_cast<uint8_t*>(dst_data + i), dst_bytes);
+            cnt += pop_lo + kExpandCountLUT[mask_hi];
+        } else {
+            uint32_t mask16 = mask_lo | (mask_hi << 8);
+            for (size_t j = 0; j < 16 && cnt < total_valid; ++j) {
+                dst_data[i + j] = src_data[cnt];
+                cnt += (mask16 >> j) & 1u;
+            }
+        }
     }
-    for (; i < count; ++i) {
+    for (; i < count && cnt < total_valid; ++i) {
+        dst_data[i] = src_data[cnt];
+        cnt += !nulls[i];
+    }
+#else
+    expand_load_selection_i8(dst_data, src_data, nulls, count, total_valid);
+#endif
+}
+
+void expand_load_simd(int8_t* dst_data, const int8_t* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
+    expand_load_simd(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
+}
+
+void expand_load_simd(int16_t* dst_data, const int16_t* src_data, const uint8_t* nulls, size_t count,
+                      size_t total_valid) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
+        return;
+    }
+    if (total_valid == count) {
+        std::memcpy(dst_data, src_data, count * sizeof(int16_t));
+        return;
+    }
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    size_t cnt = 0;
+    size_t i = 0;
+    const uint8x16_t zero16 = vdupq_n_u8(0);
+    for (; i + 16 <= count && cnt < total_valid; i += 16) {
+        uint64_t valid_nibble = SIMD::get_nibble_mask(vceqq_u8(vld1q_u8(nulls + i), zero16));
+        if (valid_nibble == 0) {
+            continue;
+        }
+        if (valid_nibble == kNeonAllValidNibbles) {
+            std::memcpy(dst_data + i, src_data + cnt, 16 * sizeof(int16_t));
+            cnt += 16;
+            continue;
+        }
+        for (int half = 0; half < 2; ++half) {
+            uint32_t mask_lo = extract_neon_mask4(valid_nibble, half * 2);
+            uint32_t mask_hi = extract_neon_mask4(valid_nibble, half * 2 + 1);
+            uint32_t mask8 = mask_lo | (mask_hi << 4);
+            if (mask8 == 0) {
+                continue;
+            }
+            size_t sub_i = i + static_cast<size_t>(half) * 8;
+            if (mask8 == 0xFFu) {
+                std::memcpy(dst_data + sub_i, src_data + cnt, 8 * sizeof(int16_t));
+                cnt += 8;
+            } else if (cnt + 8 <= total_valid) {
+                uint8_t pop_lo = kExpandCountLUT64[mask_lo];
+                uint64_t idx_lo = kExpandPermuteLUT16[mask_lo];
+                uint64_t idx_hi =
+                        kExpandPermuteLUT16[mask_hi] + static_cast<uint64_t>(2u * pop_lo) * 0x0101010101010101ULL;
+                uint8x16_t src_bytes = vld1q_u8(reinterpret_cast<const uint8_t*>(src_data + cnt));
+                uint8x16_t idx = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(idx_lo), vcreate_u64(idx_hi)));
+                uint8x16_t dst_bytes = vqtbl1q_u8(src_bytes, idx);
+                vst1q_u8(reinterpret_cast<uint8_t*>(dst_data + sub_i), dst_bytes);
+                cnt += pop_lo + kExpandCountLUT64[mask_hi];
+            } else {
+                for (size_t j = 0; j < 8 && cnt < total_valid; ++j) {
+                    dst_data[sub_i + j] = starrocks::unaligned_load<int16_t>(src_data + cnt);
+                    cnt += (mask8 >> j) & 1u;
+                }
+            }
+        }
+    }
+    for (; i < count && cnt < total_valid; ++i) {
+        dst_data[i] = starrocks::unaligned_load<int16_t>(src_data + cnt);
+        cnt += !nulls[i];
+    }
+#else
+    expand_load_selection_i16(dst_data, src_data, nulls, count, total_valid);
+#endif
+}
+
+void expand_load_simd(int16_t* dst_data, const int16_t* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
+    expand_load_simd(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
+}
+
+void expand_load_simd(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls, size_t count,
+                      size_t total_valid) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
+        return;
+    }
+    if (total_valid == count) {
+        std::memcpy(dst_data, src_data, count * sizeof(int32_t));
+        return;
+    }
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    size_t cnt = 0;
+    size_t i = 0;
+    const uint8x16_t zero16 = vdupq_n_u8(0);
+    for (; i + 16 <= count && cnt < total_valid; i += 16) {
+        uint64_t valid_nibble = SIMD::get_nibble_mask(vceqq_u8(vld1q_u8(nulls + i), zero16));
+        if (valid_nibble == 0) {
+            continue;
+        }
+        if (valid_nibble == kNeonAllValidNibbles) {
+            std::memcpy(dst_data + i, src_data + cnt, 16 * sizeof(int32_t));
+            cnt += 16;
+            continue;
+        }
+        for (int k = 0; k < 4; ++k) {
+            uint32_t mask4 = extract_neon_mask4(valid_nibble, k);
+            if (mask4 == 0) {
+                continue;
+            }
+            size_t sub_i = i + static_cast<size_t>(k) * 4;
+            if (mask4 == 0xFu) {
+                std::memcpy(dst_data + sub_i, src_data + cnt, 4 * sizeof(int32_t));
+                cnt += 4;
+            } else if (cnt + 4 <= total_valid) {
+                uint8x16_t src_bytes = vld1q_u8(reinterpret_cast<const uint8_t*>(src_data + cnt));
+                uint8x16_t idx = vld1q_u8(kNeonExpandPermuteLUT32[mask4].data());
+                uint8x16_t dst_bytes = vqtbl1q_u8(src_bytes, idx);
+                vst1q_u8(reinterpret_cast<uint8_t*>(dst_data + sub_i), dst_bytes);
+                cnt += kNeonCountLUT32[mask4];
+            } else {
+                for (size_t j = 0; j < 4 && cnt < total_valid; ++j) {
+                    dst_data[sub_i + j] = starrocks::unaligned_load<int32_t>(src_data + cnt);
+                    cnt += (mask4 >> j) & 1u;
+                }
+            }
+        }
+    }
+    for (; i < count && cnt < total_valid; ++i) {
         dst_data[i] = starrocks::unaligned_load<int32_t>(src_data + cnt);
         cnt += !nulls[i];
     }
 #else
-    expand_load_selection_i32(dst_data, src_data, nulls, count);
+    expand_load_selection_i32(dst_data, src_data, nulls, count, total_valid);
 #endif
 }
 
-void expand_load_simd(int64_t* dst_data, const int64_t* src_data, const uint8_t* nulls, size_t count) {
+void expand_load_simd(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
+    expand_load_simd(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
+}
+
+void expand_load_simd(int64_t* dst_data, const int64_t* src_data, const uint8_t* nulls, size_t count,
+                      size_t total_valid) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
+        return;
+    }
+    if (total_valid == count) {
+        std::memcpy(dst_data, src_data, count * sizeof(int64_t));
+        return;
+    }
 #if defined(__ARM_NEON) && defined(__aarch64__)
-    static const uint8_t kNeonCountLUT[4] = {0, 1, 1, 2};
-
-    size_t total_valid = SIMD::count_zero(nulls, count);
-
     size_t cnt = 0;
     size_t i = 0;
-    for (; i + 2 <= count && cnt + 2 <= total_valid; i += 2) {
-        uint8_t n0 = nulls[i];
-        uint8_t n1 = nulls[i + 1];
-        uint32_t mask2 = (n0 == 0 ? 1u : 0u) | (n1 == 0 ? 2u : 0u);
-
-        uint64x2_t src_vec = vld1q_u64(reinterpret_cast<const uint64_t*>(src_data + cnt));
-
-        // For 2 x int64 the only non-identity permutation we need is
-        // "broadcast src[0] to lane 1" (mask 0b10: lane 0 is null, lane 1 valid -> dst[1]=src[0]).
-        uint64x2_t dst_vec = (mask2 == 2) ? vdupq_laneq_u64(src_vec, 0) : src_vec;
-
-        vst1q_u64(reinterpret_cast<uint64_t*>(dst_data + i), dst_vec);
-
-        cnt += kNeonCountLUT[mask2];
+    const uint8x16_t zero16 = vdupq_n_u8(0);
+    for (; i + 16 <= count && cnt < total_valid; i += 16) {
+        uint64_t valid_nibble = SIMD::get_nibble_mask(vceqq_u8(vld1q_u8(nulls + i), zero16));
+        if (valid_nibble == 0) {
+            continue;
+        }
+        if (valid_nibble == kNeonAllValidNibbles) {
+            std::memcpy(dst_data + i, src_data + cnt, 16 * sizeof(int64_t));
+            cnt += 16;
+            continue;
+        }
+        for (int k = 0; k < 8; ++k) {
+            uint32_t mask2 = extract_neon_mask2(valid_nibble, k);
+            if (mask2 == 0) {
+                continue;
+            }
+            size_t sub_i = i + static_cast<size_t>(k) * 2;
+            if (mask2 == 0x3u) {
+                std::memcpy(dst_data + sub_i, src_data + cnt, 2 * sizeof(int64_t));
+                cnt += 2;
+            } else {
+                // mask2 is guaranteed to be 1 (lane 0 valid) or 2 (lane 1 valid).
+                dst_data[sub_i + (mask2 >> 1)] = starrocks::unaligned_load<int64_t>(src_data + cnt);
+                ++cnt;
+            }
+        }
     }
-    for (; i < count; ++i) {
+    for (; i < count && cnt < total_valid; ++i) {
         dst_data[i] = starrocks::unaligned_load<int64_t>(src_data + cnt);
         cnt += !nulls[i];
     }
 #else
-    expand_load_selection_i64(dst_data, src_data, nulls, count);
+    expand_load_selection_i64(dst_data, src_data, nulls, count, total_valid);
 #endif
+}
+
+void expand_load_simd(int64_t* dst_data, const int64_t* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
+    expand_load_simd(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
 }
 
 } // namespace SIMD::Expand

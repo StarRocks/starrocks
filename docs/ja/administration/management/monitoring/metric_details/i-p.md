@@ -404,6 +404,18 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 説明: 共有データモードで、Index Delta Group（IDG）の `.idx` 初期化時のファイル欠落によるフォールバックと、各ビットマップインデックスイテレータが遅延ページ読み取りで最初に検出したファイル欠落を計上します。ブルームフィルタページの遅延読み取り失敗は含みません。同じ欠落ファイルを再度開くと再計上されるため、ファイルの重複を除いた件数ではありません。値の増加はインデックスによる絞り込みの低下を示し、例えば Vacuum とクエリの競合や、ダウングレード後の再アップグレードで発生することがあります。
 - 導入バージョン: v4.2.1
 
+## `lake_metadata_cache_hit_minute`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: 共有データクラスタにおける、直近 60 秒間の tablet メタデータキャッシュのルックアップヒット数。publish が新しいバージョンを作成する前に行う確認のように、あるバージョンの tablet メタデータがすでに存在するかどうかを調べるだけのルックアップは含まれません。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+
+## `lake_metadata_cache_miss_minute`
+
+- 単位: 件数
+- タイプ: Gauge
+- 説明: 共有データクラスタにおける、直近 60 秒間の tablet メタデータキャッシュのルックアップで、対象の tablet メタデータが見つからなかった回数。`lake_metadata_cache_hit_minute` と同じルックアップが除外されます。負荷が安定しているのにミス率が高いままの場合は、キャッシュ容量が不足している可能性があります（BE 設定項目 `lake_tablet_metadata_cache_limit_percent` を参照）。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - 単位: バイト
@@ -438,7 +450,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 - 単位: 件数
 - タイプ: 累積
-- 説明: 共有データモード専用。Publish 時に適用されずに破棄された主キーインデックスの Compaction 結果（並列 Compaction の SST 部分を含む）の数。Compaction の入力となった SST ファイルのグループが、tablet の主キーインデックスに 1 つも見つからなくなっていた場合に破棄されます。想定される原因は、Compaction タスクの開始後に起きた次のいずれかです。クロスクラスターデータ移行ツールが共有なしクラスターから tablet を全量コピーした、主キーインデックスが再構築された（`DROP PERSISTENT INDEX` による再構築など）、またはそれより前の Compaction が同じ SST ファイルをすでに置き換えたか、グループを組み替えていた。破棄された結果のために書き出された SST ファイルは Vacuum による削除の対象になります。破棄された結果 1 つにつき 1 回数えられ、1 回の Publish で複数の結果が破棄されることもあります。Publish が再試行されると、再生中に破棄された結果はすべてもう一度数えられます。以前の試行ですでに数えられた結果も含みます。これらの原因で説明できない増加は調査が必要です。主キーインデックスが SST ファイルを失っている可能性があります。BE ログで対応する WARNING `Drop index compaction whose input sstables were all replaced` を探すと、tablet とトランザクションがわかります。
+- 説明: 共有データモード専用。Publish 時に適用されずに破棄された主キーインデックスの Compaction 結果（並列 Compaction の SST 部分を含む）の数。Compaction の入力となった SST ファイルのグループが、tablet の主キーインデックスに 1 つも見つからなくなっていた場合に破棄されます。想定される原因は、Compaction タスクの開始後に起きた次のいずれかです。クロスクラスターデータ移行ツールが共有なしクラスターから tablet を全量コピーした、主キーインデックスが再構築された（`DROP PERSISTENT INDEX` による再構築など）、またはそれより前の Compaction が同じ SST ファイルをすでに置き換えたか、グループを組み替えていた。破棄された結果のために書き出された SST ファイルは Vacuum による削除の対象になります。その Compaction が rowset もマージしていて、かつ並列 Compaction でない場合は、書き出されたデータファイルも一緒に破棄され、後続の Compaction が改めてマージします。破棄された結果 1 つにつき 1 回数えられ、1 回の Publish で複数の結果が破棄されることもあります。Publish が再試行されると、再生中に破棄された結果はすべてもう一度数えられます。以前の試行ですでに数えられた結果も含みます。これらの原因で説明できない増加は調査が必要です。主キーインデックスが SST ファイルを失っている可能性があります。BE ログで対応する WARNING `Drop index compaction whose input sstables were all replaced` を探すと、tablet とトランザクションがわかります。
 
 ## `lake_pk_index_load_duration_us`
 
@@ -761,6 +773,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_sync_inactive_count`
+
+- 単位: カウント
+- タイプ: Gauge
+- 説明: クラスター内の非アクティブな同期マテリアライズドビュー（SHOW MATERIALIZED VIEWS で `is_active` が `false` になるもの）の現在の数。ラベルは `state` で、`definition_changed`（マテリアライズドビューを削除して作成し直す必要がある）または `unresolvable`（マテリアライズドビューを削除するまでベーステーブルへのロードが失敗する）です。両方の値が常に出力され、その状態のマテリアライズドビューがない場合の値は `0` です。詳細は [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md) を参照してください。
+
 ## `network_receive_bytes`
 
 - 単位: バイト
@@ -816,10 +834,45 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 - 説明: ストレージページキャッシュの容量。
 
+## `page_cache_data_bytes`
+
+- 単位: バイト
+- 説明: ストレージページキャッシュ内の列データページが使用するメモリ。Parquet データページを含みます。
+
+## `page_cache_data_hit_count`
+
+- 単位: カウント
+- 説明: 列データページの読み取りがストレージページキャッシュにヒットした回数。
+
+## `page_cache_data_lookup_count`
+
+- 単位: カウント
+- 説明: 列データページの読み取り時にストレージページキャッシュを検索した回数。
+
+## `page_cache_evict_unused_count`
+
+- 単位: カウント
+- 説明: ストレージページキャッシュに挿入されてから一度もヒットせずに削除されたエントリの数。`page_cache_insert_count` に対する割合が高い場合、キャッシュされた内容の大部分が再利用されていないことを示します。
+
 ## `page_cache_hit_count`
 
 - 単位: カウント
 - 説明: ストレージページキャッシュでのヒットの合計数。
+
+## `page_cache_index_bytes`
+
+- 単位: バイト
+- 説明: ストレージページキャッシュ内のインデックスページと辞書ページが使用するメモリ。Parquet フッターは含みません。
+
+## `page_cache_index_hit_count`
+
+- 単位: カウント
+- 説明: インデックスページと辞書ページの読み取りがストレージページキャッシュにヒットした回数。
+
+## `page_cache_index_lookup_count`
+
+- 単位: カウント
+- 説明: インデックスページと辞書ページの読み取り時にストレージページキャッシュを検索した回数。
 
 ## `page_cache_insert_count`
 
@@ -935,6 +988,25 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 説明: このプロセスが使用するメモリ。
 
 このメトリクスには、`passthrough_mem_bytes` が追跡するローカル pass-through バッファのメモリが含まれます。pass-through メトリクスはプロセス合計の一部であり、追加のメモリではありません。合計使用量を計算する際に両者を加算しないでください。このメモリ計上値はコンテナの RSS とは異なります。
+
+## `process_memory_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- 説明: FE プロセスの常駐メモリ（RSS）。`/proc/self/status` の `VmRSS` の値です。Java ヒープのうち使用されたことのある部分と、direct buffer、Metaspace、スレッドスタックなどヒープ外のすべてのメモリを含みます。
+  - FE の Prometheus 出力でのメトリクス名は `starrocks_fe_process_memory_bytes`、`information_schema.fe_metrics` での名前は `process_memory_bytes` です。
+  - RSS を読み取れない場合（Linux 以外のオペレーティングシステムなど）、値は `-1` です。
+
+## `process_memory_ratio`
+
+- 単位: パーセント
+- タイプ: 瞬時値
+- 説明: FE プロセスのメモリ上限に対する `process_memory_bytes` の割合。値の範囲は 0～100 で、小数点以下 2 桁に丸められます。FE プロセスの cgroup にメモリ上限（コンテナのメモリ制限など）が設定されており、かつその上限がマシンの物理メモリより小さい場合は、その cgroup の上限をメモリ上限とします。それ以外の場合は、マシンの物理メモリをメモリ上限とします。
+  - FE の Prometheus 出力でのメトリクス名は `starrocks_fe_process_memory_ratio`、`information_schema.fe_metrics` での名前は `process_memory_ratio` です。
+  - `heap_memory_ratio` と異なり、このメトリクスは Java ヒープ外のメモリも反映します。ただし、ヒープ全体が一度使用された後は、ヒープ内の使用状況は反映しません。
+  - メモリ上限は FE の起動時に一度だけ読み取られます。FE の実行中にメモリ上限を変更した場合、このメトリクスに反映されるのは FE の再起動後です。
+  - FE プロセス自身の cgroup ではなく、その親 cgroup にのみ設定されたメモリ上限は検出されません。
+  - RSS またはメモリ上限を読み取れない場合（Linux 以外のオペレーティングシステムなど）、値は `-1` です。
 
 ## `process_thread_num`
 

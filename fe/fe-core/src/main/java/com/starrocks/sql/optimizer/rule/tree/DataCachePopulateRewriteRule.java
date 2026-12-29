@@ -100,6 +100,12 @@ public class DataCachePopulateRewriteRule implements TreeRewriteRule {
         }
 
         @Override
+        public Void visitPhysicalMetadataScan(OptExpression optExpression, TaskContext context) {
+            PhysicalScanOperator scanOperator = (PhysicalScanOperator) optExpression.getOp();
+            return rewritePhysicalScanOperator(scanOperator, populateMode != DataCachePopulateMode.NEVER);
+        }
+
+        @Override
         public Void visitPhysicalScan(OptExpression optExpression, TaskContext context) {
             PhysicalScanOperator scanOperator = (PhysicalScanOperator) optExpression.getOp();
 
@@ -175,6 +181,12 @@ public class DataCachePopulateRewriteRule implements TreeRewriteRule {
                 // so we didn't set the correct idToPartitionKey/selectedPartitionIds here.
                 // Paimon partition prune is after Optimizer (in PaimonScanNode#setupScanRangeLocations()).
                 // For the above cases, there is no need to check here.
+                return false;
+            }
+            if (scanOperatorPredicates.isPartitionNamesPreFiltered()) {
+                // idToPartitionKey only holds a metastore pre-filtered subset of partitions
+                // (from listPartitionNamesByValue or listPartitionNamesByFilter), so selecting all
+                // of them does not imply a full-partition scan of the table.
                 return false;
             }
             if (scanOperatorPredicates.getIdToPartitionKey().size() <= 1) {

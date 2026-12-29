@@ -95,6 +95,7 @@ PROPERTIES (property [,property]);
 | histogram_mcv_size             | INT      | 100        | 直方图 most common value (MCV) 的数量。                      |
 | histogram_sample_ratio         | FLOAT    | 0.1        | 直方图采样比例。                                             |
 | histogram_max_sample_row_count | LONG     | 10000000   | 直方图最大采样行数。                                         |
+| histogram_weighted_sample      | BOOLEAN  | true       | 仅适用于 Iceberg 表。扫描预算对表的文件采样时，优先读取行数占比大的文件（最多占用每项扫描上限的一半），并对每个文件的行加权，使集中在少数大文件中的值按比例计数。文件大小相近的表上，读取的文件与 `false` 时相同。 |
 
 直方图的采样行数由多个参数共同控制，采样行数取 `statistic_sample_collect_rows` 和表总行数 `histogram_sample_ratio` 两者中的最大值。最多不超过 `histogram_max_sample_row_count` 指定的行数。如果超过，则按照该参数定义的上限行数进行采集。
 

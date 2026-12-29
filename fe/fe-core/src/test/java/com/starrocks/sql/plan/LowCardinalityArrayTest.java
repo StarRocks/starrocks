@@ -20,17 +20,75 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.planner.AnalyticEvalNode;
 import com.starrocks.planner.TableFunctionNode;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.utframe.StarRocksAssert;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 public class LowCardinalityArrayTest extends PlanTestBase {
+
+    @Test
+    public void testDistinctLoweringAfterDictionaryEncoding() throws Exception {
+        String sql = "select /*+set_var(new_planner_agg_stage=1) */ array_agg(distinct S_COMMENT) from supplier_nullable";
+        assertContains(getFragmentPlan(sql), "Decode");
+        List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
+        Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+                op -> op instanceof PhysicalHashAggregateOperator);
+        List<CallOperator> distinctArrays = aggregates.stream().flatMap(agg -> agg.getAggregations().values().stream())
+                .filter(call -> call.getFnName().equals(FunctionSet.ARRAY_AGG_DISTINCT)).toList();
+        Assertions.assertFalse(distinctArrays.isEmpty());
+        distinctArrays.forEach(call -> {
+            Assertions.assertFalse(call.isDistinct());
+            Assertions.assertTrue(call.getChild(0).getType().isInt());
+            Assertions.assertTrue(call.getFunction().getArgs()[0].isInt());
+            Assertions.assertEquals(call.getFunction().getReturnType(), call.getType());
+        });
+    }
+
+    @Test
+    public void testSplitDistinctRequirementsWithDictionaryEncoding() throws Exception {
+        String[] queries = {
+                "select /*+set_var(new_planner_agg_stage=2) */ S_COMMENT, " +
+                        "array_agg(distinct case when S_NAME = 'x' then cast(7 as decimal(18,2)) " +
+                        "else cast(7 as decimal(18,2)) end) from supplier_nullable group by S_COMMENT",
+                "select /*+set_var(new_planner_agg_stage=4) */ " +
+                        "array_agg(distinct S_COMMENT order by S_NAME) from supplier_nullable"
+        };
+        for (String sql : queries) {
+            assertContains(getFragmentPlan(sql), "Decode");
+            List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
+            Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+                    op -> op instanceof PhysicalHashAggregateOperator);
+            List<CallOperator> arrays = aggregates.stream().flatMap(agg -> agg.getAggregations().values().stream())
+                    .filter(call -> call.getFnName().equals(FunctionSet.ARRAY_AGG)).toList();
+            Assertions.assertFalse(arrays.isEmpty());
+            arrays.forEach(call -> {
+                Assertions.assertFalse(call.isDistinct());
+                Assertions.assertTrue(call.getFunction().toThrift().getAggregate_fn().isIs_distinct());
+            });
+        }
+
+        String sql = "select /*+set_var(new_planner_agg_stage=4) */ " +
+                "group_concat(distinct S_COMMENT order by S_NAME) from supplier_nullable";
+        List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
+        Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+                op -> op instanceof PhysicalHashAggregateOperator);
+        aggregates.stream().flatMap(agg -> agg.getAggregations().values().stream())
+                .filter(call -> call.getFnName().equals(FunctionSet.GROUP_CONCAT)).forEach(call -> {
+                    Assertions.assertFalse(call.isDistinct());
+                    Assertions.assertTrue(call.getFunction().getArgs()[0].isStringType());
+                    Assertions.assertTrue(call.getFunction().toThrift().getAggregate_fn().isIs_distinct());
+                });
+    }
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -150,14 +208,12 @@ public class LowCardinalityArrayTest extends PlanTestBase {
         connectContext.getSessionVariable().setSqlMode(2);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         connectContext.getSessionVariable().setCboCteReuse(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
     }
 
     @AfterAll
     public static void afterClass() {
         connectContext.getSessionVariable().setSqlMode(0);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
     }
 
     @Test

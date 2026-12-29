@@ -67,6 +67,15 @@ public class OdbcScalarFunctionCall implements ParseNode {
     }
 
     public Expr mappingFunction() {
+        // DATABASE(), USER(), CURRENT_USER() ... are keywords, so they are parsed into InformationFunction
+        // rather than FunctionCallExpr
+        if (function instanceof InformationFunction) {
+            String fnName = ((InformationFunction) function).getFuncType();
+            if (ODBC_SCALAR_INFORMATION_FUNCTIONS.contains(fnName) || ODBC_SCALAR_SYSTEM_FUNCTIONS.contains(fnName)) {
+                return function;
+            }
+            throw new ParsingException(PARSER_ERROR_MSG.invalidOdbcFunc(ExprToSql.toSql(function)), function.getPos());
+        }
         if (!(function instanceof FunctionCallExpr)) {
             throw new ParsingException(PARSER_ERROR_MSG.invalidOdbcFunc(ExprToSql.toSql(function)), function.getPos());
         }

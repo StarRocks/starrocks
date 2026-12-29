@@ -26,12 +26,19 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.RemoteFileInputFormat;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.PartitionIdGenerator;
+import com.starrocks.planner.SlotDescriptor;
+import com.starrocks.planner.TupleDescriptor;
+import com.starrocks.planner.expression.ExprToThrift;
+import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.thrift.TDeletionVectorDescriptor;
+import com.starrocks.thrift.TExpr;
 import com.starrocks.thrift.THdfsScanRange;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TScanRange;
 import com.starrocks.thrift.TScanRangeLocation;
 import com.starrocks.thrift.TScanRangeLocations;
+import com.starrocks.type.StringType;
 import io.delta.kernel.utils.FileStatus;
 import org.apache.hadoop.fs.Path;
 import org.apache.logging.log4j.LogManager;
@@ -53,6 +60,9 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
     private final RemoteFileInfoSource remoteFileInfoSource;
     private final RemoteFileInputFormat remoteFileInputFormat;
     private final PartitionIdGenerator partitionIdGenerator;
+    // Slots reading the hidden _file meta column, filled as an extended column per scan range.
+    private final List<SlotDescriptor> filePathSlots = new ArrayList<>();
+    private final List<Integer> extendedColumnSlotIds = new ArrayList<>();
 
     private Map<PartitionKey, Long> partitionKeys = new HashMap<>();
     private Map<Long, DescriptorTable.ReferencedPartitionInfo> referencedPartitions = new HashMap<>();
@@ -60,10 +70,30 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
     public DeltaConnectorScanRangeSource(DeltaLakeTable table,
                                          RemoteFileInfoSource remoteFileInfoSource,
                                          PartitionIdGenerator partitionIdGenerator) {
+        this(table, remoteFileInfoSource, partitionIdGenerator, null);
+    }
+
+    public DeltaConnectorScanRangeSource(DeltaLakeTable table,
+                                         RemoteFileInfoSource remoteFileInfoSource,
+                                         PartitionIdGenerator partitionIdGenerator,
+                                         TupleDescriptor desc) {
         this.table = table;
         this.remoteFileInfoSource = remoteFileInfoSource;
         this.remoteFileInputFormat = DeltaUtils.getRemoteFileFormat(table.getDeltaMetadata().getFormat().getProvider());
         this.partitionIdGenerator = partitionIdGenerator;
+        if (desc != null) {
+            for (SlotDescriptor slot : desc.getSlots()) {
+                if (slot.getColumn() != null && slot.getColumn().isHidden()
+                        && slot.getColumn().getName().equalsIgnoreCase(DeltaLakeTable.FILE_PATH)) {
+                    filePathSlots.add(slot);
+                    extendedColumnSlotIds.add(slot.getId().asInt());
+                }
+            }
+        }
+    }
+
+    public List<Integer> getExtendedColumnSlotIds() {
+        return extendedColumnSlotIds;
     }
 
     @VisibleForTesting
@@ -115,6 +145,19 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
         hdfsScanRange.setFile_format(remoteFileInputFormat.toThrift());
         hdfsScanRange.setPartition_value(table.toHdfsPartition(referencedPartitionInfo));
         hdfsScanRange.setTable_id(table.getId());
+        if (!filePathSlots.isEmpty()) {
+            String filePath = URLDecoder.decode(fileStatus.getPath(), StandardCharsets.UTF_8);
+            Map<Integer, TExpr> extendedColumns = new HashMap<>();
+            try {
+                LiteralExpr value = LiteralExprFactory.create(filePath, StringType.STRING);
+                for (SlotDescriptor slot : filePathSlots) {
+                    extendedColumns.put(slot.getId().asInt(), ExprToThrift.treeToThrift(value));
+                }
+            } catch (AnalysisException e) {
+                throw new StarRocksConnectorException("Failed to build the _file extended column", e);
+            }
+            hdfsScanRange.setExtended_columns(extendedColumns);
+        }
         // serialize dv
         if (fileScanTask.getDv() != null) {
             TDeletionVectorDescriptor dv = new TDeletionVectorDescriptor();

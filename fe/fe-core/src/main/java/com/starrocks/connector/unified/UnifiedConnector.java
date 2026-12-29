@@ -26,6 +26,7 @@ import com.starrocks.connector.hive.HiveConnector;
 import com.starrocks.connector.hudi.HudiConnector;
 import com.starrocks.connector.iceberg.IcebergConnector;
 import com.starrocks.connector.kudu.KuduConnector;
+import com.starrocks.connector.kudu.KuduSupport;
 import com.starrocks.connector.paimon.PaimonConnector;
 import com.starrocks.sql.analyzer.SemanticException;
 
@@ -71,8 +72,10 @@ public class UnifiedConnector implements Connector {
         builder.put(HIVE, new HiveConnector(derivedContext))
                 .put(ICEBERG, new IcebergConnector(derivedContext))
                 .put(HUDI, new HudiConnector(derivedContext))
-                .put(DELTALAKE, new DeltaLakeConnector(derivedContext))
-                .put(KUDU, new KuduConnector(derivedContext));
+                .put(DELTALAKE, new DeltaLakeConnector(derivedContext));
+        if (KuduSupport.isAvailable()) {
+            builder.put(KUDU, new KuduConnector(derivedContext));
+        }
         boolean containsPaimon = null != context.getProperties().get(PAIMON_CATALOG_WAREHOUSE);
         if (containsPaimon) {
             builder.put(PAIMON, new PaimonConnector(derivedContext));

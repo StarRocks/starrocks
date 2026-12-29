@@ -11,6 +11,10 @@ Removes an AI provider from the cluster.
 A provider that is currently the default for its type cannot be dropped — set another provider as the
 default for that type first (see [`SET DEFAULT AI PROVIDER`](./SET_DEFAULT_AI_PROVIDER.md)).
 
+## Privileges
+
+Requires the `DROP` privilege on the target `AI PROVIDER` (or on `ALL AI PROVIDERS`).
+
 ## Syntax
 
 ```SQL

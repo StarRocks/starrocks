@@ -1540,8 +1540,7 @@ void Analytor::_init_window_result_columns() {
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_ARRAY ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_MAP ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_STRUCT ||
-                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_GEOMETRY ||
-                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_GEOGRAPHY) {
+                   is_geo_type(_agg_fn_types[i].result_type.type)) {
             _result_window_columns[i]->reserve(chunk_size);
         } else {
             _result_window_columns[i]->resize(chunk_size);

@@ -16,6 +16,7 @@
 package com.starrocks.planner;
 
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.CatalogConnector;
 import com.starrocks.connector.ConnectorMgr;
@@ -27,11 +28,17 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TCompressionType;
 import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TIcebergTableSink;
+import com.starrocks.thrift.TIcebergWriteMode;
 import com.starrocks.thrift.TParquetEncryptionInfo;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
 import mockit.Expectations;
 import mockit.Mocked;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.encryption.EncryptedInputFile;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionManager;
@@ -39,12 +46,15 @@ import org.apache.iceberg.encryption.PlaintextEncryptionManager;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
 import java.util.Map;
 
+import static com.starrocks.connector.iceberg.IcebergUtil.PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX;
+import static com.starrocks.connector.iceberg.IcebergUtil.PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX;
 import static org.apache.iceberg.TableProperties.PARQUET_COMPRESSION;
 import static org.apache.iceberg.TableProperties.PARQUET_COMPRESSION_LEVEL;
 import static org.apache.iceberg.TableProperties.PARQUET_DICT_SIZE_BYTES;
@@ -66,6 +76,10 @@ public class IcebergTableSinkTest {
         nativeProps.put(PARQUET_ROW_GROUP_SIZE_BYTES, "1048576");
         nativeProps.put(PARQUET_COMPRESSION_LEVEL, "9");
         nativeProps.put("write.parquet.page-version", "v2");
+        nativeProps.put("write.parquet.page-row-limit", "1000");
+        nativeProps.put("write.parquet.dict-encoding-enabled.column.c1", "false");
+        nativeProps.put("write.parquet.encoding.column.c1", "DELTA_BINARY_PACKED");
+        Schema icebergSchema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()));
 
         CloudConfiguration cc = CloudConfigurationFactory.buildCloudConfigurationForStorage(new HashMap<>());
 
@@ -89,6 +103,10 @@ public class IcebergTableSinkTest {
 
                 nativeTable.properties();
                 result = nativeProps;
+
+                nativeTable.schema();
+                result = icebergSchema;
+                minTimes = 0;
 
                 nativeTable.io();
                 result = fileIO;
@@ -128,6 +146,11 @@ public class IcebergTableSinkTest {
         Assertions.assertEquals(1048576, t.getIceberg_table_sink().getParquet_row_group_size_bytes());
         Assertions.assertEquals(9, t.getIceberg_table_sink().getParquet_compression_level());
         Assertions.assertEquals("v2", t.getIceberg_table_sink().getParquet_data_page_version());
+        Assertions.assertEquals(1000, t.getIceberg_table_sink().getParquet_page_row_limit());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_codec());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_level());
+        Assertions.assertEquals(false, t.getIceberg_table_sink().getParquet_column_dict_encoding_enabled().get("c1"));
+        Assertions.assertEquals("DELTA_BINARY_PACKED", t.getIceberg_table_sink().getParquet_column_encoding().get("c1"));
     }
 
     @Test
@@ -196,6 +219,92 @@ public class IcebergTableSinkTest {
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_row_group_size_bytes());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_compression_level());
         Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_data_page_version());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_page_row_limit());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_codec());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_compression_level());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_dict_encoding_enabled());
+        Assertions.assertFalse(t.getIceberg_table_sink().isSetParquet_column_encoding());
+    }
+
+    @Test
+    public void testRowDeltaSinkSerializesParquetColumnEncoding(@Mocked GlobalStateMgr globalStateMgr,
+                                                                @Mocked ConnectorMgr connectorMgr,
+                                                                @Mocked CatalogConnector connector,
+                                                                @Mocked IcebergTable icebergTable,
+                                                                @Mocked Table nativeTable, @Mocked FileIO fileIO,
+                                                                @Mocked SessionVariable sessionVariable) {
+        Map<String, String> nativeProps = Maps.newHashMap();
+        nativeProps.put("write.parquet.dict-encoding-enabled.column.c1", "true");
+        nativeProps.put("write.parquet.encoding.column.c1", "DELTA_BINARY_PACKED");
+        Schema icebergSchema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()));
+        CloudConfiguration cc = CloudConfigurationFactory.buildCloudConfigurationForStorage(new HashMap<>());
+
+        new Expectations() {
+            {
+                icebergTable.getNativeTable();
+                result = nativeTable;
+
+                icebergTable.getCatalogName();
+                result = "catRowDelta";
+
+                icebergTable.getId();
+                result = 103L;
+
+                icebergTable.getUUID();
+                result = "uuidRowDelta";
+
+                nativeTable.location();
+                result = "s3://bucket/row-delta";
+
+                nativeTable.properties();
+                result = nativeProps;
+
+                nativeTable.schema();
+                result = icebergSchema;
+                minTimes = 0;
+
+                nativeTable.io();
+                result = fileIO;
+
+                fileIO.properties();
+                result = new HashMap<String, String>();
+
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+
+                globalStateMgr.getConnectorMgr();
+                result = connectorMgr;
+
+                connectorMgr.getConnector("catRowDelta");
+                result = connector;
+
+                connector.getMetadata().getCloudConfiguration();
+                result = cc;
+
+                sessionVariable.getConnectorSinkCompressionCodec();
+                result = "gzip";
+
+                sessionVariable.getConnectorSinkTargetMaxFileSize();
+                result = 0L;
+            }
+        };
+
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        Column fileColumn = new Column(IcebergTable.FILE_PATH, VarcharType.VARCHAR);
+        SlotDescriptor fileSlot = new SlotDescriptor(new SlotId(0), desc);
+        fileSlot.setColumn(fileColumn);
+        desc.addSlot(fileSlot);
+        Column posColumn = new Column(IcebergTable.ROW_POSITION, IntegerType.BIGINT);
+        SlotDescriptor posSlot = new SlotDescriptor(new SlotId(1), desc);
+        posSlot.setColumn(posColumn);
+        desc.addSlot(posSlot);
+
+        IcebergRowDeltaSink sink = new IcebergRowDeltaSink(icebergTable, desc, sessionVariable,
+                TIcebergWriteMode.ROW_DELTA_UPDATE);
+        sink.init();
+        TDataSink t = sink.toThrift();
+        Assertions.assertEquals(false, t.getIceberg_table_sink().getParquet_column_dict_encoding_enabled().get("c1"));
+        Assertions.assertEquals("DELTA_BINARY_PACKED", t.getIceberg_table_sink().getParquet_column_encoding().get("c1"));
     }
 
     @Test
@@ -207,6 +316,166 @@ public class IcebergTableSinkTest {
         Assertions.assertNull(IcebergUtil.getParquetDataPageVersion(Map.of()));
         Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetDataPageVersion(
                 Map.of("write.parquet.page-version", "2.6")));
+    }
+
+    @Test
+    public void testParquetColumnDictEncodingValidation() {
+        Assertions.assertEquals(Map.of("c1", false), IcebergUtil.getParquetColumnDictEncodingEnabled(
+                Map.of("write.parquet.dict-encoding-enabled.column.c1", "false")));
+        Assertions.assertEquals(Map.of("c1", true), IcebergUtil.getParquetColumnDictEncodingEnabled(
+                Map.of("write.parquet.dict-encoding-enabled.column.c1", "TRUE")));
+        Assertions.assertNull(IcebergUtil.getParquetColumnDictEncodingEnabled(Map.of()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnDictEncodingEnabled(
+                Map.of("write.parquet.dict-encoding-enabled.column.c1", "maybe")));
+    }
+
+    @Test
+    public void testParquetColumnEncodingValidation() {
+        Assertions.assertEquals(Map.of("c1", "DELTA_BINARY_PACKED"), IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.c1", "delta_binary_packed")));
+        Assertions.assertNull(IcebergUtil.getParquetColumnEncoding(Map.of()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.c1", "RLE")));
+
+        Map<String, String> encoding = IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.c1", "DELTA_BINARY_PACKED"));
+        Assertions.assertEquals(Map.of("c1", false),
+                IcebergUtil.mergeParquetColumnDictEncodingEnabled(Map.of("c1", true), encoding));
+        Assertions.assertEquals(Map.of("c1", false),
+                IcebergUtil.mergeParquetColumnDictEncodingEnabled(null, encoding));
+
+        Schema schema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()),
+                Types.NestedField.required(2, "name", Types.StringType.get()));
+        Assertions.assertEquals(Map.of("c1", "DELTA_BINARY_PACKED"), IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.c1", "DELTA_BINARY_PACKED"), schema));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.name", "DELTA_BINARY_PACKED"), schema));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.missing", "PLAIN"), schema));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnDictEncodingEnabled(
+                Map.of("write.parquet.dict-encoding-enabled.column.missing", "false"), schema));
+
+        Schema decimalSchema = new Schema(Types.NestedField.required(1, "d32", Types.DecimalType.of(9, 2)),
+                Types.NestedField.required(2, "d64", Types.DecimalType.of(18, 5)),
+                Types.NestedField.required(3, "d128", Types.DecimalType.of(38, 5)));
+        Assertions.assertEquals(Map.of("d32", "DELTA_BINARY_PACKED"), IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.d32", "DELTA_BINARY_PACKED"), decimalSchema));
+        Assertions.assertEquals(Map.of("d64", "DELTA_BINARY_PACKED"), IcebergUtil.getParquetColumnEncoding(
+                Map.of("write.parquet.encoding.column.d64", "DELTA_BINARY_PACKED"), decimalSchema));
+        IllegalArgumentException wideDecimal = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> IcebergUtil.getParquetColumnEncoding(
+                        Map.of("write.parquet.encoding.column.d128", "DELTA_BINARY_PACKED"), decimalSchema));
+        Assertions.assertTrue(wideDecimal.getMessage().contains("d128"), wideDecimal.getMessage());
+
+        Schema nestedSchema = new Schema(Types.NestedField.required(1, "items",
+                Types.ListType.ofRequired(2, Types.IntegerType.get())));
+        Assertions.assertEquals(Map.of("items.list.element", "DELTA_BINARY_PACKED"),
+                IcebergUtil.getParquetColumnEncoding(
+                        Map.of("write.parquet.encoding.column.items.element", "DELTA_BINARY_PACKED"), nestedSchema));
+        Assertions.assertEquals(Map.of("items.list.element", false),
+                IcebergUtil.getParquetColumnDictEncodingEnabled(
+                        Map.of("write.parquet.dict-encoding-enabled.column.items.element", "false"), nestedSchema));
+
+        Assertions.assertTrue(IcebergUtil.hasParquetColumnEncodingProperties(
+                Map.of("write.parquet.encoding.column.c1", "PLAIN")));
+        Assertions.assertTrue(IcebergUtil.hasParquetColumnEncodingProperties(
+                Map.of("write.parquet.dict-encoding-enabled.column.c1", "false")));
+        Assertions.assertFalse(IcebergUtil.hasParquetColumnEncodingProperties(Map.of()));
+        Assertions.assertFalse(IcebergUtil.hasParquetColumnEncodingProperties(null));
+    }
+
+    @Test
+    public void testParquetPageRowLimitValidation() {
+        Assertions.assertEquals(20000, IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "20000")));
+        Assertions.assertNull(IcebergUtil.getParquetPageRowLimit(Map.of()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "0")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "-1")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "2147483648")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetPageRowLimit(
+                Map.of("write.parquet.page-row-limit", "abc")));
+    }
+
+    @Test
+    public void testRowDeltaSinkParquetPageRowLimit(@Mocked GlobalStateMgr globalStateMgr,
+                                                    @Mocked ConnectorMgr connectorMgr,
+                                                    @Mocked CatalogConnector connector,
+                                                    @Mocked IcebergTable icebergTable,
+                                                    @Mocked Table nativeTable, @Mocked FileIO fileIO,
+                                                    @Mocked SessionVariable sessionVariable) {
+        Map<String, String> nativeProps = Maps.newHashMap();
+        nativeProps.put(PARQUET_COMPRESSION, "zstd");
+        nativeProps.put("write.parquet.page-row-limit", "1000");
+
+        CloudConfiguration cc = CloudConfigurationFactory.buildCloudConfigurationForStorage(new HashMap<>());
+
+        new Expectations() {
+            {
+                icebergTable.getNativeTable();
+                result = nativeTable;
+
+                icebergTable.getCatalogName();
+                result = "catRowDelta";
+
+                icebergTable.getId();
+                result = 103L;
+
+                icebergTable.getUUID();
+                result = "uuidRowDelta";
+
+                nativeTable.location();
+                result = "s3://bucket/row-delta";
+
+                nativeTable.properties();
+                result = nativeProps;
+
+                nativeTable.spec();
+                result = PartitionSpec.unpartitioned();
+
+                nativeTable.io();
+                result = fileIO;
+
+                fileIO.properties();
+                result = new HashMap<String, String>();
+
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+
+                globalStateMgr.getConnectorMgr();
+                result = connectorMgr;
+
+                connectorMgr.getConnector("catRowDelta");
+                result = connector;
+
+                connector.getMetadata().getCloudConfiguration();
+                result = cc;
+
+                sessionVariable.getConnectorSinkCompressionCodec();
+                result = "gzip";
+
+                sessionVariable.getConnectorSinkTargetMaxFileSize();
+                result = 0L;
+            }
+        };
+
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        SlotDescriptor fileSlot = new SlotDescriptor(new SlotId(0), desc);
+        fileSlot.setColumn(new Column(IcebergTable.FILE_PATH, VarcharType.VARCHAR));
+        fileSlot.setType(VarcharType.VARCHAR);
+        desc.addSlot(fileSlot);
+        SlotDescriptor posSlot = new SlotDescriptor(new SlotId(1), desc);
+        posSlot.setColumn(new Column(IcebergTable.ROW_POSITION, IntegerType.BIGINT));
+        posSlot.setType(IntegerType.BIGINT);
+        desc.addSlot(posSlot);
+
+        IcebergRowDeltaSink sink = new IcebergRowDeltaSink(icebergTable, desc, sessionVariable,
+                TIcebergWriteMode.ROW_DELTA_UPDATE);
+        sink.init();
+        TDataSink t = sink.toThrift();
+        Assertions.assertEquals(1000, t.getIceberg_table_sink().getParquet_page_row_limit());
     }
 
     /**
@@ -403,5 +672,201 @@ public class IcebergTableSinkTest {
         Assertions.assertThrows(IllegalArgumentException.class, () ->
                 com.starrocks.connector.iceberg.IcebergUtil.getParquetCompressionLevel(
                         Map.of(PARQUET_COMPRESSION_LEVEL, "5"), "snappy"));
+    }
+
+    @Test
+    public void testColumnCompressionCodecSerializesOnThrift(@Mocked GlobalStateMgr globalStateMgr,
+                                                            @Mocked ConnectorMgr connectorMgr,
+                                                            @Mocked CatalogConnector connector,
+                                                            @Mocked IcebergTable icebergTable,
+                                                            @Mocked Table nativeTable, @Mocked FileIO fileIO,
+                                                            @Mocked SessionVariable sessionVariable) {
+        Map<String, String> nativeProps = Maps.newHashMap();
+        nativeProps.put(PARQUET_COMPRESSION, "zstd");
+        nativeProps.put(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "snappy");
+        Schema schema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()));
+
+        CloudConfiguration cc = CloudConfigurationFactory.buildCloudConfigurationForStorage(new HashMap<>());
+        new Expectations() {
+            {
+                icebergTable.getNativeTable();
+                result = nativeTable;
+                icebergTable.getCatalogName();
+                result = "catCol";
+                icebergTable.getId();
+                result = 103L;
+                icebergTable.getUUID();
+                result = "uuidCol";
+                nativeTable.location();
+                result = "s3://bucket/col";
+                nativeTable.properties();
+                result = nativeProps;
+                nativeTable.schema();
+                result = schema;
+                nativeTable.io();
+                result = fileIO;
+                fileIO.properties();
+                result = new HashMap<String, String>();
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                globalStateMgr.getConnectorMgr();
+                result = connectorMgr;
+                connectorMgr.getConnector("catCol");
+                result = connector;
+                connector.getMetadata().getCloudConfiguration();
+                result = cc;
+                sessionVariable.getConnectorSinkCompressionCodec();
+                result = "gzip";
+                sessionVariable.getConnectorSinkTargetMaxFileSize();
+                result = 0L;
+            }
+        };
+
+        TIcebergTableSink sink = new IcebergTableSink(icebergTable, new TupleDescriptor(new TupleId(0)), false,
+                sessionVariable, null).toThrift().getIceberg_table_sink();
+        Assertions.assertEquals(TCompressionType.ZSTD, sink.getCompression_type());
+        Assertions.assertEquals(TCompressionType.SNAPPY, sink.getParquet_column_compression_codec().get("c1"));
+        Assertions.assertFalse(sink.isSetParquet_column_compression_level()
+                && sink.getParquet_column_compression_level().containsKey("c1"));
+    }
+
+    @Test
+    public void testRowDeltaColumnCompressionCodecSerializesOnThrift(@Mocked GlobalStateMgr globalStateMgr,
+                                                                    @Mocked ConnectorMgr connectorMgr,
+                                                                    @Mocked CatalogConnector connector,
+                                                                    @Mocked IcebergTable icebergTable,
+                                                                    @Mocked Table nativeTable, @Mocked FileIO fileIO,
+                                                                    @Mocked SessionVariable sessionVariable) {
+        Map<String, String> nativeProps = Maps.newHashMap();
+        nativeProps.put(PARQUET_COMPRESSION, "zstd");
+        nativeProps.put(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "gzip");
+        nativeProps.put(PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + "c1", "3");
+        Schema schema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()));
+
+        CloudConfiguration cc = CloudConfigurationFactory.buildCloudConfigurationForStorage(new HashMap<>());
+        new Expectations() {
+            {
+                icebergTable.getNativeTable();
+                result = nativeTable;
+                icebergTable.getCatalogName();
+                result = "catRowDelta";
+                icebergTable.getId();
+                result = 104L;
+                icebergTable.getUUID();
+                result = "uuidRowDelta";
+                nativeTable.location();
+                result = "s3://bucket/rowdelta";
+                nativeTable.properties();
+                result = nativeProps;
+                nativeTable.schema();
+                result = schema;
+                nativeTable.io();
+                result = fileIO;
+                fileIO.properties();
+                result = new HashMap<String, String>();
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                globalStateMgr.getConnectorMgr();
+                result = connectorMgr;
+                connectorMgr.getConnector("catRowDelta");
+                result = connector;
+                connector.getMetadata().getCloudConfiguration();
+                result = cc;
+                sessionVariable.getConnectorSinkCompressionCodec();
+                result = "gzip";
+                sessionVariable.getConnectorSinkTargetMaxFileSize();
+                result = 0L;
+            }
+        };
+
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        SlotDescriptor fileSlot = new SlotDescriptor(new SlotId(0), desc);
+        fileSlot.setColumn(new Column(IcebergTable.FILE_PATH, VarcharType.VARCHAR));
+        desc.addSlot(fileSlot);
+        SlotDescriptor posSlot = new SlotDescriptor(new SlotId(1), desc);
+        posSlot.setColumn(new Column(IcebergTable.ROW_POSITION, IntegerType.BIGINT));
+        desc.addSlot(posSlot);
+
+        IcebergRowDeltaSink rowDeltaSink = new IcebergRowDeltaSink(icebergTable, desc, sessionVariable,
+                TIcebergWriteMode.ROW_DELTA_UPDATE);
+        rowDeltaSink.init();
+        TIcebergTableSink sink = rowDeltaSink.toThrift().getIceberg_table_sink();
+        Assertions.assertEquals(TCompressionType.ZSTD, sink.getCompression_type());
+        Assertions.assertEquals(TCompressionType.GZIP, sink.getParquet_column_compression_codec().get("c1"));
+        Assertions.assertEquals(3, sink.getParquet_column_compression_level().get("c1"));
+    }
+
+    @Test
+    public void testColumnCompressionFallbackAndValidation() {
+        Assertions.assertFalse(IcebergUtil.hasParquetColumnCompressionProperties(Map.of()));
+        Assertions.assertFalse(IcebergUtil.hasParquetColumnCompressionProperties(Map.of(PARQUET_COMPRESSION, "zstd")));
+        Assertions.assertTrue(IcebergUtil.hasParquetColumnCompressionProperties(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "snappy")));
+        Assertions.assertTrue(IcebergUtil.hasParquetColumnCompressionProperties(
+                Map.of(PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + "c1", "3")));
+
+        Assertions.assertTrue(IcebergUtil.getParquetColumnCompressionCodecs(Map.of()).isEmpty());
+        Assertions.assertTrue(IcebergUtil.getParquetColumnCompressionLevels(Map.of(), "zstd", 9).isEmpty());
+
+        Map<String, TCompressionType> codecs = IcebergUtil.getParquetColumnCompressionCodecs(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "snappy"));
+        Assertions.assertEquals(TCompressionType.SNAPPY, codecs.get("c1"));
+
+        Map<String, Integer> snappyLevels = IcebergUtil.getParquetColumnCompressionLevels(
+                Map.of(PARQUET_COMPRESSION, "zstd",
+                        PARQUET_COMPRESSION_LEVEL, "9",
+                        PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "snappy"),
+                "zstd", 9);
+        Assertions.assertFalse(snappyLevels.containsKey("c1"));
+
+        Map<String, Integer> sameCodecLevels = IcebergUtil.getParquetColumnCompressionLevels(
+                Map.of(PARQUET_COMPRESSION, "zstd",
+                        PARQUET_COMPRESSION_LEVEL, "9",
+                        PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "zstd"),
+                "zstd", 9);
+        Assertions.assertEquals(9, sameCodecLevels.get("c1"));
+
+        Map<String, Integer> explicitLevels = IcebergUtil.getParquetColumnCompressionLevels(
+                Map.of(PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + "c1", "5"),
+                "gzip", null);
+        Assertions.assertEquals(5, explicitLevels.get("c1"));
+
+        Schema schema = new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get()));
+        Map<String, TCompressionType> known = IcebergUtil.getParquetColumnCompressionCodecs(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "gzip",
+                        PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "missing", "snappy"),
+                schema);
+        Assertions.assertEquals(Map.of("c1", TCompressionType.GZIP), known);
+
+        Schema nested = new Schema(
+                Types.NestedField.required(1, "c1", Types.IntegerType.get()),
+                Types.NestedField.required(2, "items", Types.ListType.ofRequired(3, Types.IntegerType.get())));
+        Map<String, TCompressionType> nestedCodecs = IcebergUtil.getParquetColumnCompressionCodecs(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "gzip",
+                        PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "items.element", "snappy"),
+                nested);
+        Assertions.assertEquals(TCompressionType.GZIP, nestedCodecs.get("c1"));
+        Assertions.assertEquals(TCompressionType.SNAPPY, nestedCodecs.get("items.list.element"));
+        Assertions.assertEquals("items.list.element",
+                IcebergUtil.parquetPathForIcebergColumn(nested, "items.element"));
+        Schema mapSchema = new Schema(Types.NestedField.required(1, "attrs",
+                Types.MapType.ofRequired(2, 3, Types.StringType.get(), Types.IntegerType.get())));
+        Assertions.assertEquals("attrs.key_value.value",
+                IcebergUtil.parquetPathForIcebergColumn(mapSchema, "attrs.value"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnCompressionCodecs(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "zlib")));
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnCompressionCodecs(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "lz4raw")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnCompressionLevels(
+                Map.of(PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + "c1", "5"),
+                "snappy", null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnCompressionLevels(
+                Map.of(PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX + "c1", "snappy",
+                        PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + "c1", "3"),
+                "zstd", 9));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> IcebergUtil.getParquetColumnCompressionLevels(
+                Map.of(PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX + "c1", "23"),
+                "zstd", null));
     }
 }

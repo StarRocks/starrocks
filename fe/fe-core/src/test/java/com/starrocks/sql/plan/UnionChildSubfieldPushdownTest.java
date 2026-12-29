@@ -47,7 +47,6 @@ public class UnionChildSubfieldPushdownTest extends PlanTestNoneDBBase {
         session.setCboPruneSubfield(true);
         session.setCboPruneJsonSubfield(true);
         session.setEnableLowCardinalityOptimize(false);
-        session.setUseLowCardinalityOptimizeV2(false);
         session.setOptimizerExecuteTimeout(-1);
         // Keep the default aggregate-pushdown mode, as in a normal session.
         session.setCboPushDownAggregateMode(new SessionVariable().getCboPushDownAggregateMode());

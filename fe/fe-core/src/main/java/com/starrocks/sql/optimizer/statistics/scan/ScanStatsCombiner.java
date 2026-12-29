@@ -23,12 +23,15 @@ import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.StatisticsEstimateUtils;
+import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.type.Type;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * How statistics from different sources are merged for a scan. Each rule says which source answers which quantity;
@@ -39,22 +42,25 @@ public final class ScanStatsCombiner {
     }
 
     /**
-     * Row count, bounds and NDV from table metadata, histograms from ANALYZE.
+     * Row count, bounds and NDV from table metadata, histograms from ANALYZE, their counts scaled to the metadata row
+     * count.
      */
     public static Statistics withAnalyzedHistograms(Statistics metadata, Statistics analyzed) {
         Map<ColumnRefOperator, ColumnStatistic> analyzedColumns = analyzed.getColumnStatistics();
         Map<ColumnRefOperator, ColumnStatistic> combined = Maps.newHashMap();
+        double rows = metadata.getOutputRowCount();
         metadata.getColumnStatistics().forEach((column, statistic) -> {
             if (analyzedColumns.containsKey(column)) {
                 combined.put(column, ColumnStatistic.buildFrom(statistic)
-                        .setHistogram(analyzedColumns.get(column).getHistogram()).build());
+                        .setHistogram(histogramForRows(analyzedColumns.get(column).getHistogram(), rows,
+                                statistic.isUnknown() ? 0 : statistic.getNullsFraction())).build());
             } else {
                 combined.put(column, statistic);
             }
         });
         return Statistics.builder().addColumnStatistics(combined)
                 .setOutputRowCount(metadata.getOutputRowCount())
-                .setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .setStatsSource(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE)
                 .setAppliedConjuncts(metadata.getAppliedConjuncts())
                 .setEstimatedConjuncts(metadata.getEstimatedConjuncts()).build();
     }
@@ -66,16 +72,30 @@ public final class ScanStatsCombiner {
      *   <li>row count and applied conjuncts: metadata, which describes the version read and the scan predicate;</li>
      *   <li>bounds: metadata when it reports both ends; otherwise ANALYZE min/max widened to the range the version's
      *       partitions cover (data written after ANALYZE);</li>
-     *   <li>null fraction, NDV and average size: ANALYZE (a format reports null counts only for files that keep them,
-     *       and only estimates NDV), NDV capped at the row count;</li>
-     *   <li>histogram: ANALYZE, its counts scaled to the metadata row count, dropped when the bounds differ from
-     *       ANALYZE's (narrowed or widened), since it describes ANALYZE's value range.</li>
+     *   <li>null fraction and average size: ANALYZE (a format reports null counts only for files that keep them);</li>
+     *   <li>NDV: whichever of ANALYZE's and the one the metadata read for the version scanned (a Puffin sketch, the
+     *       identity partition values of the counted files) was computed later; ANALYZE's when either time is not
+     *       known. The identity count, exact for the scan, always wins. Capped at the row count;</li>
+     *   <li>histogram: ANALYZE, its counts scaled to the metadata row count. When metadata bounds narrow ANALYZE's
+     *       (the scan keeps fewer files) the histogram is clipped to them; when the bounds widen it (data outside the
+     *       range ANALYZE saw) it is dropped, since it does not describe those rows.</li>
      * </ul>
      * A column without ANALYZE statistics keeps its metadata statistics.
      */
     public static Statistics metadataWithAnalyzedDistribution(Statistics metadata, Statistics analyzed,
                                                               Map<ColumnRefOperator, Column> columns,
                                                               Map<String, Pair<Double, Double>> ranges) {
+        return metadataWithAnalyzedDistribution(metadata, analyzed, columns, ranges, Map.of());
+    }
+
+    /**
+     * {@link #metadataWithAnalyzedDistribution(Statistics, Statistics, Map, Map)}, with when the ANALYZE statistics
+     * of each column were collected (epoch millis; a column left out has no known time).
+     */
+    public static Statistics metadataWithAnalyzedDistribution(Statistics metadata, Statistics analyzed,
+                                                              Map<ColumnRefOperator, Column> columns,
+                                                              Map<String, Pair<Double, Double>> ranges,
+                                                              Map<ColumnRefOperator, Long> analyzedAtMillis) {
         double rows = metadata.getOutputRowCount();
         Statistics.Builder builder = Statistics.buildFrom(metadata);
         for (Map.Entry<ColumnRefOperator, ColumnStatistic> entry : metadata.getColumnStatistics().entrySet()) {
@@ -99,16 +119,167 @@ public final class ScanStatsCombiner {
                 min = fromMetadata.getMinValue();
                 max = fromMetadata.getMaxValue();
             }
-            // the histogram describes ANALYZE's value range: bounds moved either way leave it describing other rows
-            Histogram histogram = min == fromAnalyze.getMinValue() && max == fromAnalyze.getMaxValue()
-                    ? fromAnalyze.getHistogram() : null;
+            // the histogram describes ANALYZE's value range: clip it to narrowed bounds, drop it for widened ones
+            Histogram histogram = fromAnalyze.getHistogram();
+            if (histogram != null && (min != fromAnalyze.getMinValue() || max != fromAnalyze.getMaxValue())) {
+                Type type = entry.getKey().getType();
+                // a histogram places date and time values on whole seconds, file bounds may keep fractions of one:
+                // compare on the seconds the bounds lie in
+                double clipMin = type.isDateType() ? Math.floor(min) : min;
+                double clipMax = type.isDateType() ? Math.floor(max) : max;
+                histogram = clipMin >= fromAnalyze.getMinValue() && clipMax <= fromAnalyze.getMaxValue()
+                        ? clipHistogram(histogram, clipMin, clipMax, type) : null;
+            }
             ColumnStatistic.Builder merged = ColumnStatistic.buildFrom(fromAnalyze).setMinValue(min).setMaxValue(max)
                     .setHistogram(histogram == null ? null
                             : scaleHistogram(histogram, rows * (1 - fromAnalyze.getNullsFraction())));
-            merged.setDistinctValuesCount(Math.max(1, Math.min(fromAnalyze.getDistinctValuesCount(), rows)));
+            Statistics.VersionNdv versionNdv = metadata.getVersionDistinctValues().get(entry.getKey());
+            double ndv = isNewer(versionNdv, analyzedAtMillis.get(entry.getKey())) ? versionNdv.ndv()
+                    : fromAnalyze.getDistinctValuesCount();
+            merged.setDistinctValuesCount(Math.max(1, Math.min(ndv, rows)));
             builder.addColumnStatistic(entry.getKey(), merged.build());
         }
-        return builder.setStatsSource(Statistics.StatsSource.TABLE_METADATA).build();
+        return builder.setStatsSource(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE).build();
+    }
+
+    /**
+     * The metadata statistics with the NDVs read for the version scanned (identity partition values, Puffin NDVs) set
+     * on their columns, for metadata planned without ANALYZE statistics. The other estimates of such a column stay
+     * unknown: no value range, no nulls, the width of its type.
+     */
+    public static Statistics withVersionDistinctValues(Statistics metadata) {
+        if (metadata.getVersionDistinctValues().isEmpty()) {
+            return metadata;
+        }
+        double rows = metadata.getOutputRowCount();
+        Statistics.Builder builder = Statistics.buildFrom(metadata);
+        Map<ColumnRefOperator, Statistics.VersionNdv> versionNdvs = metadata.getVersionDistinctValues();
+        for (Map.Entry<ColumnRefOperator, Statistics.VersionNdv> entry : versionNdvs.entrySet()) {
+            ColumnStatistic column = metadata.getColumnStatistics().get(entry.getKey());
+            if (column == null || !column.isUnknown()) {
+                continue;
+            }
+            builder.addColumnStatistic(entry.getKey(), ColumnStatistic.buildFrom(column)
+                    .setAverageRowSize(entry.getKey().getType().getTypeSize())
+                    .setDistinctValuesCount(Math.max(1, Math.min(entry.getValue().ndv(), rows)))
+                    .setType(ColumnStatistic.StatisticType.ESTIMATE).build());
+        }
+        return builder.build();
+    }
+
+    // Whether the NDV read for the version scanned was computed after ANALYZE collected its statistics.
+    private static boolean isNewer(Statistics.VersionNdv versionNdv, Long analyzedAtMillis) {
+        return versionNdv != null && (versionNdv.computedAtMillis() == Statistics.VersionNdv.EXACT
+                || analyzedAtMillis != null && versionNdv.computedAtMillis() > analyzedAtMillis);
+    }
+
+    /**
+     * The statistics with every column histogram's counts scaled to the statistics row count; unchanged when the row
+     * count is unknown.
+     */
+    public static Statistics withHistogramsScaledToRowCount(Statistics statistics) {
+        double rows = statistics.getOutputRowCount();
+        if (!Double.isFinite(rows) || rows <= 0) {
+            return statistics;
+        }
+        Statistics.Builder builder = null;
+        for (Map.Entry<ColumnRefOperator, ColumnStatistic> entry : statistics.getColumnStatistics().entrySet()) {
+            ColumnStatistic column = entry.getValue();
+            if (column.getHistogram() == null) {
+                continue;
+            }
+            if (builder == null) {
+                builder = Statistics.buildFrom(statistics);
+            }
+            double nullsFraction = column.isUnknown() ? 0 : column.getNullsFraction();
+            builder.addColumnStatistic(entry.getKey(), ColumnStatistic.buildFrom(column)
+                    .setHistogram(histogramForRows(column.getHistogram(), rows, nullsFraction)).build());
+        }
+        return builder == null ? statistics : builder.build();
+    }
+
+    /**
+     * The histogram with its counts scaled to the non-null rows of {@code rows}: the stored counts are those of the rows
+     * the collection read, which under a scan cap are a part of the table. Unchanged when it cannot be scaled.
+     */
+    public static Histogram histogramForRows(Histogram histogram, double rows, double nullsFraction) {
+        if (histogram == null || !Double.isFinite(rows) || rows <= 0) {
+            return histogram;
+        }
+        Histogram scaled = scaleHistogram(histogram, rows * (1 - nullsFraction));
+        return scaled == null ? histogram : scaled;
+    }
+
+    /**
+     * The part of the histogram inside [{@code min}, {@code max}]: a bucket keeps the share of its rows its overlap with
+     * the range covers (its upper repeats only when the upper value is in range), a most common value is kept when it
+     * lies in the range or cannot be placed. Null when nothing is left, or when only most common values are left of a
+     * range that keeps other values.
+     */
+    static Histogram clipHistogram(Histogram histogram, double min, double max, Type type) {
+        boolean discrete = type.isFixedPointType();
+        List<Bucket> buckets = new ArrayList<>();
+        long previous = 0;
+        long cumulative = 0;
+        // a bucket the range overlaps whose kept share rounded to no rows
+        boolean lostRows = false;
+        for (Bucket bucket : histogram.getBuckets()) {
+            long bucketRows = bucket.getCount() - previous;
+            previous = bucket.getCount();
+            double lower = Math.max(bucket.getLower(), min);
+            double upper = Math.min(bucket.getUpper(), max);
+            if (lower > upper) {
+                continue;
+            }
+            boolean keepsUpper = bucket.getUpper() <= max;
+            // the share of the values below the bucket's upper value the range keeps: integer positions for an
+            // integer column (so a one-value range keeps that value's rows), the overlap of the ranges otherwise
+            double share;
+            if (discrete) {
+                double positions = bucket.getUpper() - bucket.getLower();
+                double kept = Math.min(bucket.getUpper() - 1, upper) - Math.ceil(lower) + 1;
+                share = positions <= 0 ? 1 : Math.max(0, Math.min(1, kept / positions));
+            } else {
+                double width = bucket.getUpper() - bucket.getLower();
+                share = width <= 0 ? 1 : Math.min(1, (upper - lower) / width);
+            }
+            long interior = Math.round(Math.max(0, bucketRows - bucket.getUpperRepeats()) * share);
+            long rows = interior + (keepsUpper ? bucket.getUpperRepeats() : 0);
+            if (rows <= 0) {
+                lostRows |= share > 0 && bucketRows > bucket.getUpperRepeats();
+                continue;
+            }
+            cumulative += rows;
+            Long distinct = null;
+            if (bucket.getDistinctCount().isPresent()) {
+                distinct = Math.max(1, Math.min(rows, Math.round(Math.max(0, bucket.getDistinctCount().get() - 1) * share)
+                        + (keepsUpper ? 1 : 0)));
+            }
+            long repeats;
+            if (keepsUpper) {
+                repeats = bucket.getUpperRepeats();
+            } else {
+                // the new upper value takes its share of the kept rows: an equality on it reads the upper repeats
+                double values = distinct != null ? distinct
+                        : discrete ? Math.max(1, Math.floor(upper) - Math.ceil(lower) + 1) : 0;
+                repeats = values <= 0 ? 0 : Math.min(rows, Math.max(1, Math.round(rows / values)));
+            }
+            buckets.add(distinct != null ? new Bucket(lower, upper, cumulative, repeats, distinct)
+                    : new Bucket(lower, upper, cumulative, repeats));
+        }
+        Map<String, Long> mcv = new HashMap<>();
+        histogram.getMCV().forEach((value, count) -> {
+            Optional<Double> position = StatisticUtils.convertStatisticsToDouble(type, value);
+            if (position.isEmpty() || (position.get() >= min && position.get() <= max)) {
+                mcv.put(value, count);
+            }
+        });
+        // Only most common values left although the range keeps values between them: scaled, they would take every
+        // row of the scan, and a value outside them would get none. Without the histogram NDV estimates both.
+        if (buckets.isEmpty() && (mcv.isEmpty() || lostRows)) {
+            return null;
+        }
+        return new Histogram(buckets, mcv);
     }
 
     /**

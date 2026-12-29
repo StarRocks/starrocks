@@ -14,9 +14,12 @@
 
 package com.starrocks.connector.statistics;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.hash.Hashing;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * What the ANALYZE rows behind one column's aggregate said about each partition, kept in the order of
@@ -29,6 +32,9 @@ import java.nio.charset.StandardCharsets;
  * <p>The numeric arrays use NaN, and the string arrays null, for "not collected" (an empty min / max).
  */
 public final class ConnectorPartitionSummary {
+    // the heap of one entry of the point index: a map node, its table slot and a one-element int array
+    private static final long POINT_ENTRY_BYTES = 64;
+
     private final long[] rowCounts;
     private final long[] nullCounts;
     private final double[] distinctCounts;
@@ -44,6 +50,10 @@ public final class ConnectorPartitionSummary {
     private final long[] partitionNameHashes;
     // Computed on first use and kept with the cached summary: planning only reads it.
     private volatile PartitionSpans spans;
+    // A character column's entries whose min and max are one value (merged entries, see isPointEntry), by that value:
+    // an IN list is matched against them by lookup, not by comparing each point with each entry. Computed on first use
+    // like the spans, and counted in estimatedBytes.
+    private volatile Map<String, int[]> pointEntries;
 
     public ConnectorPartitionSummary(long[] rowCounts, long[] nullCounts, double[] distinctCounts,
                                      double[] mins, double[] maxs, String[] stringMins, String[] stringMaxs,
@@ -111,15 +121,59 @@ public final class ConnectorPartitionSummary {
         return stringMaxs[i];
     }
 
+    /**
+     * Whether entry i holds one known value: its min and max are the same string. The loader keeps a merged entry's
+     * bounds as one string (ConnectorPartitionSummaryLoader#buildColumn); a point lies in such an entry exactly when it
+     * equals that value.
+     */
+    boolean isPointEntry(int i) {
+        return stringMins != null && stringMins[i] != null && stringMins[i] == stringMaxs[i];
+    }
+
+    @VisibleForTesting
+    boolean pointIndexBuilt() {
+        return pointEntries != null;
+    }
+
+    /** The point entries (see {@link #isPointEntry}) by their value; empty for a numeric column. */
+    Map<String, int[]> pointEntries() {
+        Map<String, int[]> current = pointEntries;
+        if (current == null) {
+            current = new HashMap<>();
+            if (stringMins != null) {
+                // the entries of each value counted first, so each value's array is allocated once
+                Map<String, Integer> counts = new HashMap<>();
+                for (int i = 0; i < stringMins.length; i++) {
+                    if (isPointEntry(i)) {
+                        counts.merge(stringMins[i], 1, Integer::sum);
+                    }
+                }
+                Map<String, Integer> filled = new HashMap<>();
+                for (int i = 0; i < stringMins.length; i++) {
+                    if (isPointEntry(i)) {
+                        String value = stringMins[i];
+                        int[] entries = current.computeIfAbsent(value, v -> new int[counts.get(v)]);
+                        entries[filled.merge(value, 1, Integer::sum) - 1] = i;
+                    }
+                }
+            }
+            pointEntries = current;
+        }
+        return current;
+    }
+
     // A rough heap size, for weighing the summary in the statistics cache.
     public long estimatedBytes() {
         long bytes = 16L + (long) rowCounts.length * (partitionNameHashes == null ? 24 : 32);
         if (mins != null) {
             bytes += (long) mins.length * 16;
         } else {
+            // a merged entry's min and max are one string (ConnectorPartitionSummaryLoader#buildColumn), and it takes
+            // an entry of the point index (pointEntries) once used
             for (int i = 0; i < stringMins.length; i++) {
                 bytes += 80 + (stringMins[i] == null ? 0 : stringMins[i].length() * 2L)
-                        + (stringMaxs[i] == null ? 0 : stringMaxs[i].length() * 2L);
+                        + (stringMaxs[i] == null || isPointEntry(i) ? 0 : stringMaxs[i].length() * 2L)
+                        + (isPointEntry(i) ? POINT_ENTRY_BYTES : 0);
             }
         }
         return bytes;

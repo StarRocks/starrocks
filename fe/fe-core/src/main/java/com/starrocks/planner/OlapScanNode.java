@@ -177,6 +177,7 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
     private List<Long> scanTabletIds = Lists.newArrayList();
     private List<Long> hintsReplicaIds = Lists.newArrayList();
     private boolean isFinalized = false;
+    private Optional<Boolean> singleTabletRangeTooLarge = Optional.empty();
     private boolean parallelRangeScan;
     private boolean groupedRangeScan;
     private List<Integer> orderedPhysicalCUniqueIds = List.of();
@@ -265,6 +266,14 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
 
     public List<Long> getScanTabletIds() {
         return scanTabletIds;
+    }
+
+    public Optional<Boolean> getSingleTabletRangeTooLarge() {
+        return singleTabletRangeTooLarge;
+    }
+
+    public void setSingleTabletRangeTooLarge(boolean tooLarge) {
+        singleTabletRangeTooLarge = Optional.of(tooLarge);
     }
 
     public boolean isPreAggregation() {

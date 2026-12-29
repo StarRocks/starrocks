@@ -33,11 +33,13 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.DELTA_LAKE_CATALOG_WAREHOUSE;
+import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.ENABLE_CACHE_LIST_NAMES;
 import static com.starrocks.connector.hive.HiveConnector.HIVE_METASTORE_TYPE;
 import static com.starrocks.connector.hive.HiveConnector.HIVE_METASTORE_URIS;
 
 public class DeltaLakeInternalMgr {
-    public static final List<String> SUPPORTED_METASTORE_TYPE = ImmutableList.of("hive", "glue", "dlf");
+    public static final List<String> SUPPORTED_METASTORE_TYPE = ImmutableList.of("hive", "glue", "dlf", "filesystem");
     protected final String catalogName;
     protected final DeltaLakeCatalogProperties deltaLakeCatalogProperties;
     protected final HdfsEnvironment hdfsEnvironment;
@@ -60,6 +62,8 @@ public class DeltaLakeInternalMgr {
             String hiveMetastoreUris = Preconditions.checkNotNull(properties.get(HIVE_METASTORE_URIS),
                     "%s must be set in properties when creating catalog of hive-metastore", HIVE_METASTORE_URIS);
             Util.validateMetastoreUris(hiveMetastoreUris);
+        } else if (hiveMetastoreType.equals("filesystem")) {
+            FileBasedDeltaLakeMetastore.parseWarehouse(properties.get(DELTA_LAKE_CATALOG_WAREHOUSE));
         }
         this.metastoreType = MetastoreType.get(hiveMetastoreType);
     }
@@ -69,6 +73,9 @@ public class DeltaLakeInternalMgr {
     }
 
     public IDeltaLakeMetastore createDeltaLakeMetastore() {
+        if (metastoreType == MetastoreType.FILESYSTEM) {
+            return createFileBasedDeltaLakeMetastore();
+        }
         return createHMSBackedDeltaLakeMetastore();
     }
 
@@ -78,18 +85,31 @@ public class DeltaLakeInternalMgr {
         IHiveMetastore hiveMetastore = new HiveMetastore(metaClient, catalogName, metastoreType);
         HMSBackedDeltaMetastore hmsBackedDeltaMetastore = new HMSBackedDeltaMetastore(catalogName, hiveMetastore,
                 hdfsEnvironment.getConfiguration(), deltaLakeCatalogProperties);
-        IDeltaLakeMetastore deltaLakeMetastore;
-        if (!deltaLakeCatalogProperties.isEnableDeltaLakeTableCache()) {
-            deltaLakeMetastore = hmsBackedDeltaMetastore;
-        } else {
-            refreshHiveMetastoreExecutor = Executors.newCachedThreadPool(
-                    new ThreadFactoryBuilder().setNameFormat("deltalake-metastore-refresh-%d").build());
-            Executor executor = new ReentrantExecutor(refreshHiveMetastoreExecutor, hmsConf.getCacheRefreshThreadMaxNum());
-            deltaLakeMetastore = CachingDeltaLakeMetastore.createCatalogLevelInstance(hmsBackedDeltaMetastore, executor,
-                    hmsConf.getCacheTtlSec(), hmsConf.getCacheRefreshIntervalSec(), hmsConf.getCacheMaxNum());
-        }
+        return wrapWithCatalogLevelCache(hmsBackedDeltaMetastore);
+    }
 
-        return deltaLakeMetastore;
+    public IDeltaLakeMetastore createFileBasedDeltaLakeMetastore() {
+        FileBasedDeltaLakeMetastore fileBasedMetastore = new FileBasedDeltaLakeMetastore(catalogName,
+                deltaLakeCatalogProperties.getProperties().get(DELTA_LAKE_CATALOG_WAREHOUSE),
+                hdfsEnvironment.getConfiguration(), deltaLakeCatalogProperties);
+        return wrapWithCatalogLevelCache(fileBasedMetastore);
+    }
+
+    private IDeltaLakeMetastore wrapWithCatalogLevelCache(DeltaLakeMetastore metastore) {
+        if (!deltaLakeCatalogProperties.isEnableDeltaLakeTableCache()) {
+            return metastore;
+        }
+        refreshHiveMetastoreExecutor = Executors.newCachedThreadPool(
+                new ThreadFactoryBuilder().setNameFormat("deltalake-metastore-refresh-%d").build());
+        Executor executor = new ReentrantExecutor(refreshHiveMetastoreExecutor, hmsConf.getCacheRefreshThreadMaxNum());
+        return CachingDeltaLakeMetastore.createCatalogLevelInstance(metastore, executor,
+                hmsConf.getCacheTtlSec(), hmsConf.getCacheRefreshIntervalSec(), hmsConf.getCacheMaxNum(),
+                isListNamesCacheEnabled());
+    }
+
+    private boolean isListNamesCacheEnabled() {
+        return metastoreType == MetastoreType.FILESYSTEM && Boolean.parseBoolean(
+                deltaLakeCatalogProperties.getProperties().getOrDefault(ENABLE_CACHE_LIST_NAMES, "true"));
     }
 
     public void shutdown() {

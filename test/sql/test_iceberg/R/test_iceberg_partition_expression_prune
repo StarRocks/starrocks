@@ -238,7 +238,7 @@ select c1 from t_evo_${uuid0} where concat(s, i) in ('a1', 'b2') order by c1;
 select c1 from t_evo_${uuid0} where i % 2 = 0 order by c1;
 -- result:
 -- !result
-function: assert_explain_verbose_contains("select c1 from t_evo_${uuid0} where i % 2 = 0", "partitions=6/6")
+function: assert_explain_verbose_contains("select c1 from t_evo_${uuid0} where i % 2 = 0", "partitions=2/6")
 -- result:
 None
 -- !result

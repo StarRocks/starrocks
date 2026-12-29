@@ -56,7 +56,7 @@ OutPut Exchange Id: 25
 14:EXCHANGE
 distribution type: SHUFFLE
 partition exprs: [15: PS_SUPPKEY, INT, false]
-cardinality: 40862130
+cardinality: 10000000
 
 PLAN FRAGMENT 2(F07)
 
@@ -140,7 +140,7 @@ OutPut Exchange Id: 14
 13:Project
 |  output columns:
 |  15 <-> [15: PS_SUPPKEY, INT, false]
-|  cardinality: 40862130
+|  cardinality: 10000000
 |  column statistics:
 |  * PS_SUPPKEY-->[1.0, 1000000.0, 0.0, 8.0, 1000000.0] ESTIMATE
 |
@@ -153,7 +153,7 @@ OutPut Exchange Id: 14
 |  - filter_id = 1, build_expr = (14: PS_PARTKEY), remote = true
 |  - filter_id = 2, build_expr = (15: PS_SUPPKEY), remote = false
 |  output columns: 15
-|  cardinality: 40862130
+|  cardinality: 10000000
 |  column statistics:
 |  * PS_PARTKEY-->[1.0, 2.0E7, 0.0, 8.0, 5000000.0] ESTIMATE
 |  * PS_SUPPKEY-->[1.0, 1000000.0, 0.0, 8.0, 1000000.0] ESTIMATE

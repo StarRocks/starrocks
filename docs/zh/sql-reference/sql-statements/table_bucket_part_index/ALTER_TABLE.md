@@ -523,7 +523,7 @@ SPLIT 不受影响；排序键即主键的主键表仍可正常 MERGE。
 
 ```sql
 ALTER TABLE [<db_name>.]<tbl_name>
-ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
+ADD COLUMN [IF NOT EXISTS] column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 [AFTER column_name|FIRST]
 [TO rollup_index_name]
 [PROPERTIES ("key"="value", ...)]
@@ -536,6 +536,19 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 3. 不能将已经存在于基础索引中的列添加到 Rollup 中。（如有需要，可以重新创建 Rollup。）
 4. 在存算分离集群的 Range 分布表上，明细表（Duplicate Key）、聚合表（Aggregate）和更新表（Unique Key）自 v4.2 起支持添加键列（该列将加入 Range 排序键）。该操作会触发在线重写，新增的键列必须指定常量 `DEFAULT` 值。不支持主键表（Primary Key），以及存在 Rollup 或同步物化视图的表。
 
+使用 `IF NOT EXISTS` 时，StarRocks 按不区分大小写的列名比较，跳过目标索引中已存在的列。已有列的类型、默认值和位置保持不变。不使用该子句时，添加基础索引中已存在的列仍会报错。
+
+对于括号内的列列表，StarRocks 逐列检查：跳过已有列，添加不存在的列。同一 ALTER TABLE 语句中前面已经添加的列也适用此规则。每个 ADD COLUMN 子句都需要单独指定 `IF NOT EXISTS`。如果语句中的列全部被跳过，且语句不含其他子句，该语句不做任何变更：不应用其中的 `PROPERTIES`，也不创建 Schema Change 任务。
+
+语句仍须通过正常的语法、列定义、目标索引及权限检查，`AFTER` 指定的列也必须存在。被跳过的列保持原有位置：`FIRST` 和 `AFTER` 不会移动它，也不会按表的键列和值列顺序检查它。例如，在明细表上，`v1` 不存在时 `ADD COLUMN IF NOT EXISTS v1 INT FIRST` 会报错，因为值列不能放在键列之前；`v1` 已存在时，该语句成功且不做任何变更。`IF NOT EXISTS` 不允许对同一张表并发执行 Schema Change；请等待进行中的变更完成后再重试。
+
+`IF NOT EXISTS` 仅支持 StarRocks 内表。
+
+```sql
+ALTER TABLE site_access ADD COLUMN IF NOT EXISTS new_col INT DEFAULT "0";
+ALTER TABLE site_access ADD COLUMN IF NOT EXISTS (new_col INT DEFAULT "0", another_col INT DEFAULT "1");
+```
+
 #### 向指定索引添加多个列
 
 语法：
@@ -544,7 +557,7 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 
   ```sql
   ALTER TABLE [<db_name>.]<tbl_name>
-  ADD COLUMN (column_name1 column_type [KEY | agg_type] DEFAULT "default_value", ...)
+  ADD COLUMN [IF NOT EXISTS] (column_name1 column_type [KEY | agg_type] DEFAULT "default_value", ...)
   [TO rollup_index_name]
   [PROPERTIES ("key"="value", ...)]
   ```
@@ -553,8 +566,8 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 
 ```sql
   ALTER TABLE [<db_name>.]<tbl_name>
-  ADD COLUMN column_name1 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name,
-  ADD COLUMN column_name2 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name
+  ADD COLUMN [IF NOT EXISTS] column_name1 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name,
+  ADD COLUMN [IF NOT EXISTS] column_name2 column_type [KEY | agg_type] DEFAULT "default_value" AFTER column_name
   [, ...]
   [TO rollup_index_name]
   [PROPERTIES ("key"="value", ...)]
@@ -576,7 +589,7 @@ ADD COLUMN column_name column_type [KEY | agg_type] [DEFAULT "default_value"]
 
 ```sql
 ALTER TABLE [<db_name>.]<tbl_name>
-ADD COLUMN col_name data_type [NULL] AS generation_expr [COMMENT 'string']
+ADD COLUMN [IF NOT EXISTS] col_name data_type [NULL] AS generation_expr [COMMENT 'string']
 ```
 
 可以添加生成列并指定其表达式。[生成列](../generated_columns.md)可以用于预计算和存储表达式的结果，这显著加速了具有相同复杂表达式的查询。从v3.1起，StarRocks支持生成列。

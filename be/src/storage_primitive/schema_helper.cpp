@@ -27,7 +27,7 @@
 namespace starrocks {
 
 TypeInfoPtr get_tablet_column_type_info(const TabletColumn& col) {
-    if (col.type() == TYPE_GEOGRAPHY || col.type() == TYPE_GEOMETRY) {
+    if (is_geo_type(col.type())) {
         // GEO has no scalar type info: it is materialized from the column's descriptor and refuses
         // row operations such as comparison, so it can never be keyed, sorted or indexed by bytes.
         const auto* descriptor = col.geo_descriptor();

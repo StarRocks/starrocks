@@ -105,7 +105,7 @@ public class ScanPredicateExprReuseTest extends PlanTestBase {
                     "select * from input2 where a + b + c < 10;";
             String plan = getFragmentPlan(sql);
             assertContains(plan, "  2:SELECT\n" +
-                    "  |  predicates: 6: expr + 7: expr + 8: expr < 10\n" +
+                    "  |  predicates: (6: expr + 7: expr) + 8: expr < 10\n" +
                     "  |  \n" +
                     "  1:Project\n" +
                     "  |  <slot 6> : 10: array_min + 1\n" +
@@ -257,7 +257,8 @@ public class ScanPredicateExprReuseTest extends PlanTestBase {
             String plan = getVerboseExplain(sql);
             assertContains("  2:SELECT\n" +
                     "  |  predicates: array_max(array_map((<slot 11>, <slot 12>) -> " +
-                    "CAST(<slot 11> AS BIGINT) + CAST(<slot 12> AS BIGINT) + 1: k, 13: map_keys, 14: map_keys)) > 10\n" +
+                    "(CAST(<slot 11> AS BIGINT) + CAST(<slot 12> AS BIGINT)) + 1: k, " +
+                    "13: map_keys, 14: map_keys)) > 10\n" +
                     "  |  cardinality: 1\n" +
                     "  |  \n" +
                     "  1:Project\n" +
@@ -361,7 +362,7 @@ public class ScanPredicateExprReuseTest extends PlanTestBase {
             assertContains(plan, "  0:OlapScanNode\n" +
                     "     TABLE: t0\n" +
                     "     PREAGGREGATION: ON\n" +
-                    "     PREDICATES: 1: v1 + 2: v2 > 10, 1: v1 + 2: v2 + 3: v3 > 20, 1: v1 = 5");
+                    "     PREDICATES: 1: v1 + 2: v2 > 10, (1: v1 + 2: v2) + 3: v3 > 20, 1: v1 = 5");
             connectContext.getSessionVariable().setEnablePredicateExprReuse(true);
         }
     }

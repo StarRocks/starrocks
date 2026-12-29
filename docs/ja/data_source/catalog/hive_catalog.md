@@ -513,6 +513,8 @@ StarRocks はデフォルトで [自動非同期更新ポリシー](#appendix-un
 | remote_file_cache_ttl_sec              | No       | StarRocks が自身にキャッシュされた Hive テーブルまたはパーティションの基礎データファイルのメタデータを自動的に破棄する時間間隔です。 単位：秒。 デフォルト値：v3.5.7 および v4.0.0 以降は `86400`（24 時間）、それ以前のバージョンでは `129600`（36 時間）。 |
 | enable_cache_list_names                | No       | StarRocks が Hive パーティション名をキャッシュするかどうかを指定します。 有効な値：`true` および `false`。 デフォルト値：`true`。 値 `true` はキャッシュを有効にし、値 `false` はキャッシュを無効にします。 |
 | remote_file_cache_memory_ratio         | No       | Remote File Cache の最大メモリ使用率。デフォルト値: `0.1`（10%）。v3.5.6 以降でサポート。 |
+| enable_hms_partition_filter_pushdown   | No       | サポートされている Hive `STRING` パーティション述語（`CHAR(n)` / 長さ指定 `VARCHAR(n)` および Hive パーティションパスエスケープ文字を含むリテラルを除き、`=`、`IN`、`AND`、および全体が変換可能な `OR` からなる非派生のトップレベル `AND` 連言項）を `get_partitions_by_filter` 経由でネイティブ HMS にプッシュダウンするかどうかを指定します。有効な値：`true` および `false`。省略時は FE 設定 `enable_hms_partition_filter_pushdown`（デフォルト値：`false`）を継承します。フィルタプッシュダウン経路では全パーティション名キャッシュ（`enable_cache_list_names`）は充填されないため、主に `enable_cache_list_names = false` の場合やパーティション名が頻繁に更新される環境で有効です。 |
+| hms_partition_filter_pushdown_max_partitions | No | `listPartitionNames` にフォールバックするまでに HMS `get_partitions_by_filter` で取得を許可する最大パーティション数。省略時は FE 設定 `hms_partition_filter_pushdown_max_partitions`（デフォルト値：`1000`）を継承します。正の整数 `N`（最大 `32766`）は一致数が `N` を超えるとフォールバックし、`0` はプッシュダウンを無効にし、`-1` は上限を無効にします（HMS で `max_parts` 適用後にパーティションを除外するサーバーサイド `MetaStoreFilterHook` を使用している場合は `-1` を推奨）。 |
 
 ### 例
 

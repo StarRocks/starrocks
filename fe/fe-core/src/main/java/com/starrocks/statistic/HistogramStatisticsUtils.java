@@ -23,6 +23,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.SqlUtils;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.OriginStatement;
@@ -79,12 +80,19 @@ public final class HistogramStatisticsUtils {
      */
     static String buildDefaultBucketSql(Database database, Table table, String catalogName, String columnName,
                                         Map<String, String> mostCommonValues, double sampleRatio, String template) {
+        return buildDefaultBucketSql(database, table, catalogName, columnName, mostCommonValues, sampleRatio, template,
+                "count(" + StatisticUtils.quoting(table, columnName) + ")");
+    }
+
+    // countExpr: the row count of the column's non-null values, e.g. a weighted sum for a weighted sample.
+    static String buildDefaultBucketSql(Database database, Table table, String catalogName, String columnName,
+                                        Map<String, String> mostCommonValues, double sampleRatio, String template,
+                                        String countExpr) {
         VelocityContext context = buildBaseContext(database, table, catalogName, columnName);
         // The query templates reference neither of these; only the INSERT ones do.
         putMcv(context, mostCommonValues);
         putDefaultBucketSampleClause(context, sampleRatio);
-        context.put("bucketExpr",
-                buildDefaultBucketExpr(StatisticUtils.quoting(table, columnName), sampleRatio, mostCommonValues));
+        context.put("bucketExpr", buildDefaultBucketExprFromCount(countExpr, sampleRatio, mostCommonValues));
 
         return StatisticsCollectJob.build(context, template);
     }
@@ -138,13 +146,43 @@ public final class HistogramStatisticsUtils {
             context.put("MCVExclude", "");
             return;
         }
+        context.put("MCVExclude", " and " + quotedColumnName + " not in " + mcvList(mostCommonValues, columnType));
+    }
 
+    /**
+     * The column itself, or NULL for its most common values: the histogram query of an external table filters on
+     * this projection instead of "column not in (MCVs)", which the connector would push down to prune partitions and
+     * files, so the bucket query reads the same files as the MCV query and their counts stay comparable.
+     */
+    static String mcvNulledColumn(Map<String, String> mostCommonValues, String quotedColumnName, Type columnType) {
+        if (mostCommonValues.isEmpty()) {
+            return quotedColumnName;
+        }
+        return "if(" + quotedColumnName + " in " + mcvList(mostCommonValues, columnType) + ", NULL, "
+                + quotedColumnName + ")";
+    }
+
+    static String mcvList(Map<String, String> mostCommonValues, Type columnType) {
+        if (columnType.isFloatingPointType()) {
+            // NaN and the infinities have no SQL literal: the bucket query could not exclude them
+            for (String value : mostCommonValues.keySet()) {
+                if (!isFiniteNumber(value)) {
+                    throw new SemanticException("Can't create histogram statistics on a floating-point column whose " +
+                            "most common values include " + value);
+                }
+            }
+        }
         if (columnType.getPrimitiveType().isDateType() || columnType.getPrimitiveType().isCharFamily()) {
-            context.put("MCVExclude", " and " + quotedColumnName + " not in (\"" +
-                    Joiner.on("\",\"").join(mostCommonValues.keySet()) + "\")");
-        } else {
-            context.put("MCVExclude", " and " + quotedColumnName + " not in (" +
-                    Joiner.on(",").join(mostCommonValues.keySet()) + ")");
+            return "(\"" + Joiner.on("\",\"").join(mostCommonValues.keySet()) + "\")";
+        }
+        return "(" + Joiner.on(",").join(mostCommonValues.keySet()) + ")";
+    }
+
+    private static boolean isFiniteNumber(String value) {
+        try {
+            return Double.isFinite(Double.parseDouble(value));
+        } catch (NumberFormatException e) {
+            return false;
         }
     }
 
@@ -155,7 +193,11 @@ public final class HistogramStatisticsUtils {
      */
     static String buildDefaultBucketExpr(String quotedColumnName, double sampleRatio,
                                          Map<String, String> mostCommonValues) {
-        String countExpr = "count(" + quotedColumnName + ")";
+        return buildDefaultBucketExprFromCount("count(" + quotedColumnName + ")", sampleRatio, mostCommonValues);
+    }
+
+    static String buildDefaultBucketExprFromCount(String countExpr, double sampleRatio,
+                                                  Map<String, String> mostCommonValues) {
         if (isSampled(sampleRatio)) {
             countExpr += " / cast(" + formatSampleRatio(sampleRatio) + " as double)";
         }

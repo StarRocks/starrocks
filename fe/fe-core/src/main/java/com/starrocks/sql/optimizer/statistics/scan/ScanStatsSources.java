@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.common.Pair;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 
 import java.util.Map;
@@ -34,6 +35,14 @@ public interface ScanStatsSources {
     Statistics analyzed(ScanStatsRequest request);
 
     /**
+     * When the whole-table ANALYZE statistics of each requested column were collected (epoch millis), from the same
+     * cached statistics {@link #analyzed} reads; a column whose time is not known is left out.
+     */
+    default Map<ColumnRefOperator, Long> analyzedAtMillis(ScanStatsRequest request) {
+        return Map.of();
+    }
+
+    /**
      * Statistics the table format computes from its own metadata for the scan (files, manifests, partitions,
      * splits), or null when the catalog has no connector.
      */
@@ -48,11 +57,19 @@ public interface ScanStatsSources {
     }
 
     /**
+     * The row count of the scan from the format's table-level metadata only (a partition summary or the manifest
+     * list), with the partition conjuncts it applies; null when the format has none or it cannot answer this scan.
+     */
+    default Statistics metadataCount(ScanStatsRequest request) {
+        return null;
+    }
+
+    /**
      * The planning budget of the scan's file-level metadata source in milliseconds: 0 turns the source off, a
-     * negative value sets no limit. A format with its own configuration overrides this.
+     * negative value sets no limit. A format with a file-level source overrides this with its own configuration.
      */
     default long fileSourceBudgetMs(ScanStatsRequest request) {
-        return ScanStatsSwitches.configuredFileSourceBudgetMs();
+        return 0;
     }
 
 

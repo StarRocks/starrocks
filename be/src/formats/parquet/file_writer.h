@@ -106,9 +106,12 @@ private:
 
 class AsyncParquetOutputStream : public arrow::io::OutputStream {
 public:
-    AsyncParquetOutputStream(formats::AsyncFlushOutputStream* stream);
+    AsyncParquetOutputStream(formats::AsyncFlushOutputStream* stream,
+                             std::shared_ptr<arrow::MemoryPool> memory_pool = nullptr);
 
     ~AsyncParquetOutputStream() override = default;
+
+    void set_memory_pool(std::shared_ptr<arrow::MemoryPool> memory_pool) { _memory_pool = std::move(memory_pool); }
 
     arrow::Status Write(const void* data, int64_t nbytes) override;
 
@@ -122,6 +125,7 @@ public:
 
 private:
     formats::AsyncFlushOutputStream* _stream;
+    std::shared_ptr<arrow::MemoryPool> _memory_pool;
     bool _is_closed = false;
 };
 

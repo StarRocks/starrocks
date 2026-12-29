@@ -98,6 +98,7 @@ PROPERTIES (property [,property]);
 | histogram_mcv_size             | INT      | 100               | The number of most common values (MCV) for a histogram.      |
 | histogram_sample_ratio         | FLOAT    | 0.1               | The sampling ratio for a histogram.                          |
 | histogram_max_sample_row_count | LONG     | 10000000          | The maximum number of rows to collect for a histogram.       |
+| histogram_weighted_sample      | BOOLEAN  | true              | Iceberg tables only. When the scan budget samples the table's files, read the files that hold a large share of the rows first (using at most half of each scan cap) and weight the rows of each file, so that values concentrated in a few large files are counted in proportion. On a table whose files are about the same size, the files read are the same as with `false`. |
 
 The number of rows to collect for a histogram is controlled by multiple parameters. It is the larger value between `statistic_sample_collect_rows` and table row count * `histogram_sample_ratio`. The number cannot exceed the value specified by `histogram_max_sample_row_count`. If the value is exceeded, `histogram_max_sample_row_count` takes precedence.
 

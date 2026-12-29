@@ -1,0 +1,84 @@
+-- name: test_simple_case_complex_type
+CREATE DATABASE test_simple_case_complex_type_${uuid0};
+-- result:
+-- !result
+USE test_simple_case_complex_type_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (id INT, a ARRAY<INT>, m MAP<INT,INT>, s STRUCT<x INT, y INT>, aa ARRAY<ARRAY<VARCHAR(10)>>) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, [1,2], map{1:2}, row(1,2), [['a'],['b','c']]), (2, [3], map{3:4}, row(3,4), [[]]), (3, NULL, NULL, NULL, NULL), (4, [1,NULL], map{1:NULL}, row(NULL,2), [NULL]), (5, [], map{}, row(5,5), []);
+-- result:
+-- !result
+SELECT id, CASE a WHEN [1,2] THEN 'x' WHEN [3] THEN 'y' END FROM t ORDER BY id;
+-- result:
+1	x
+2	y
+3	None
+4	None
+5	None
+-- !result
+SELECT id, CASE m WHEN map{1:2} THEN 'x' WHEN map{3:4} THEN 'y' ELSE 'z' END FROM t ORDER BY id;
+-- result:
+1	x
+2	y
+3	z
+4	z
+5	z
+-- !result
+SELECT id, CASE s WHEN row(1,2) THEN 'x' WHEN row(3,4) THEN 'y' END FROM t ORDER BY id;
+-- result:
+1	x
+2	y
+3	None
+4	None
+5	None
+-- !result
+SELECT id, CASE aa WHEN [['a'],['b','c']] THEN 'x' WHEN [[]] THEN 'y' ELSE 'z' END FROM t ORDER BY id;
+-- result:
+1	x
+2	y
+3	z
+4	z
+5	z
+-- !result
+SELECT id, CASE a WHEN [1,NULL] THEN 'x' WHEN [] THEN 'e' ELSE 'z' END FROM t ORDER BY id;
+-- result:
+1	z
+2	z
+3	z
+4	z
+5	e
+-- !result
+SELECT id, CASE WHEN a = [1,NULL] THEN 'x' WHEN a = [] THEN 'e' ELSE 'z' END FROM t ORDER BY id;
+-- result:
+1	z
+2	z
+3	z
+4	z
+5	e
+-- !result
+SELECT id, CASE a WHEN a THEN 'self' WHEN [3] THEN 'y' ELSE 'z' END FROM t ORDER BY id;
+-- result:
+1	self
+2	self
+3	z
+4	z
+5	self
+-- !result
+SELECT id, CASE m WHEN map{1:2} THEN a WHEN map{3:4} THEN [9] END FROM t ORDER BY id;
+-- result:
+1	[1,2]
+2	[9]
+3	None
+4	None
+5	None
+-- !result
+SELECT count(*) FROM t WHERE (CASE a WHEN [1,2] THEN 1 WHEN [3] THEN 2 ELSE 0 END) > 0;
+-- result:
+2
+-- !result
+DROP DATABASE test_simple_case_complex_type_${uuid0} FORCE;
+-- result:
+-- !result

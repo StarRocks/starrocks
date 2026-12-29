@@ -206,6 +206,34 @@ public class OlapTableFactoryTest {
     }
 
     /**
+     * flat_json.zero.null.slots is off unless the table turns it on, shows up in SHOW CREATE TABLE only when on
+     * (so the definition of a table left at the default still runs on an older version), needs flat_json.enable
+     * like the other tuning properties, and takes only true or false.
+     */
+    @Test
+    public void testCreateTableFlatJsonZeroNullSlots() throws Exception {
+        Table byDefault = createFlatJsonTable("test_flat_json_zero_null_slots_default",
+                "\"flat_json.enable\" = \"true\"\n");
+        Assertions.assertFalse(((OlapTable) byDefault).getFlatJsonConfig().getZeroNullSlots());
+        Assertions.assertFalse(((OlapTable) byDefault).getUniqueProperties()
+                .containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS));
+
+        OlapTable on = (OlapTable) createFlatJsonTable("test_flat_json_zero_null_slots_on",
+                "\"flat_json.enable\" = \"true\",\n\"flat_json.zero.null.slots\" = \"true\"\n");
+        Assertions.assertTrue(on.getFlatJsonConfig().getZeroNullSlots());
+        Assertions.assertEquals("true",
+                on.getUniqueProperties().get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS));
+
+        String disabled = flatJsonCreateFailure("test_flat_json_zero_null_slots_disabled",
+                "\"flat_json.enable\" = \"false\",\n\"flat_json.zero.null.slots\" = \"true\"\n");
+        Assertions.assertTrue(disabled.contains("flat JSON configuration must be set after enabling flat JSON"),
+                disabled);
+        String illegal = flatJsonCreateFailure("test_flat_json_zero_null_slots_illegal",
+                "\"flat_json.enable\" = \"true\",\n\"flat_json.zero.null.slots\" = \"yes\"\n");
+        Assertions.assertTrue(illegal.contains("Illegal flat json zero null slots: yes"), illegal);
+    }
+
+    /**
      * In-range values must still be accepted, and land on the table unchanged.
      */
     @Test

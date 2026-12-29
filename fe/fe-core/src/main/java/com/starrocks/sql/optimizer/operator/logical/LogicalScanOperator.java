@@ -40,9 +40,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.property.DomainProperty;
 import com.starrocks.sql.optimizer.property.DomainPropertyDeriver;
-import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.AppliedConjunctResolver;
-import com.starrocks.sql.optimizer.statistics.scan.PrunedPartitionConjunctResolver;
 import org.apache.commons.collections4.map.CaseInsensitiveMap;
 
 import java.util.ArrayList;
@@ -308,16 +305,5 @@ public abstract class LogicalScanOperator extends LogicalOperator {
             builder.tvrVersionRange = tableVersionRange;
             return (B) this;
         }
-    }
-
-    /**
-     * How the statistics this scan's connector computes from table metadata tell which conjuncts of the scan predicate
-     * their row count already includes, when the statistics do not report them themselves
-     * ({@link Statistics#getAppliedConjuncts()}); null when they include none. A connector whose metadata statistics
-     * count only the partitions the scan keeps overrides this, with its own resolver or with
-     * {@link PrunedPartitionConjunctResolver}.
-     */
-    public AppliedConjunctResolver appliedConjunctResolver() {
-        return null;
     }
 }

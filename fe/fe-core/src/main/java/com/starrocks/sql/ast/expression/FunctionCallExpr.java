@@ -295,6 +295,14 @@ public class FunctionCallExpr extends Expr {
         return fnParams.isDistinct();
     }
 
+    /**
+     * SQL and EXPLAIN must retain DISTINCT after execution lowering moves it to the backend function flag.
+     * Keep this separate from isDistinct(), which describes the logical requirement used by the optimizer.
+     */
+    public boolean shouldPrintDistinct() {
+        return isDistinct() || (fn instanceof AggregateFunction aggregateFunction && aggregateFunction.isDistinct());
+    }
+
     public boolean hasNullableChild() {
         if (this.isMergeAggFn) {
             return true;
@@ -373,13 +381,23 @@ public class FunctionCallExpr extends Expr {
         return Objects.hash(super.hashCode(), type, fnRef.getFnName().toString(), nondeterministicId, fn);
     }
 
+    // Same as comparing the dot-joined toString() of both names, without building the strings for one-part names.
+    private static boolean sameFunctionName(QualifiedName left, QualifiedName right) {
+        List<String> leftParts = left.getParts();
+        List<String> rightParts = right.getParts();
+        if (leftParts.size() == 1 && rightParts.size() == 1) {
+            return leftParts.get(0).equals(rightParts.get(0));
+        }
+        return left.toString().equals(right.toString());
+    }
+
     @Override
     public boolean equalsWithoutChild(Object obj) {
         if (!super.equalsWithoutChild(obj)) {
             return false;
         }
         FunctionCallExpr o = (FunctionCallExpr) obj;
-        return /*opcode == o.opcode && aggOp == o.aggOp &&*/ fnRef.getFnName().toString().equals(o.fnRef.getFnName().toString())
+        return /*opcode == o.opcode && aggOp == o.aggOp &&*/ sameFunctionName(fnRef.getFnName(), o.fnRef.getFnName())
                 && fnParams.isDistinct() == o.fnParams.isDistinct()
                 && fnParams.isStar() == o.fnParams.isStar()
                 && nondeterministicId.equals(o.nondeterministicId)

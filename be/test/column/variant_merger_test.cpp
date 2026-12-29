@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "base/testutil/parallel_test.h"
 #include "column/array_column.h"
 #include "column/binary_column.h"
@@ -257,6 +259,38 @@ PARALLEL_TEST(VariantColumnMergerTest, cast_variant_typed_column_to_bigint_prese
 
     const auto* nullable = down_cast<const NullableColumn*>(casted.value().get());
     ASSERT_EQ("[1, NULL, 3, NULL]", nullable->debug_string());
+}
+
+// A narrowing numeric cast of a shredded typed column (as get_variant_int does on a DOUBLE path) must return NULL
+// for a value the target cannot hold, like the same value read from the variant binary and an ordinary CAST.
+PARALLEL_TEST(VariantColumnMergerTest, cast_numeric_typed_column_nulls_out_of_range_values) {
+    auto bigint_src = build_nullable_int64_column(
+            {1, 4294967297LL, std::numeric_limits<int32_t>::min(), -2147483649LL, std::numeric_limits<int32_t>::max()},
+            {0, 0, 0, 0, 0});
+    auto to_int = VariantColumnMerger::cast_typed_column(*bigint_src, TYPE_BIGINT_DESC, TYPE_INT_DESC);
+    ASSERT_TRUE(to_int.ok()) << to_int.status().to_string();
+    ASSERT_EQ("[1, NULL, -2147483648, NULL, 2147483647]", to_int.value()->debug_string());
+
+    auto double_data = DoubleColumn::create();
+    auto double_null = NullColumn::create();
+    for (double v : {3.9, -3.9, 1e20, 9223372036854775808.0, std::numeric_limits<double>::quiet_NaN(),
+                     std::numeric_limits<double>::infinity(), 0.0}) {
+        double_data->append(v);
+        double_null->append(0);
+    }
+    double_null->get_data().back() = 1;
+    auto double_src = NullableColumn::create(std::move(double_data), std::move(double_null));
+    auto to_bigint = VariantColumnMerger::cast_typed_column(*double_src, TYPE_DOUBLE_DESC, TYPE_BIGINT_DESC);
+    ASSERT_TRUE(to_bigint.ok()) << to_bigint.status().to_string();
+    ASSERT_EQ("[3, -3, NULL, NULL, NULL, NULL, NULL]", to_bigint.value()->debug_string());
+
+    // Widening, as merging does, keeps every value.
+    auto to_largeint =
+            VariantColumnMerger::cast_typed_column(*bigint_src, TYPE_BIGINT_DESC, TypeDescriptor(TYPE_LARGEINT));
+    ASSERT_TRUE(to_largeint.ok()) << to_largeint.status().to_string();
+    ASSERT_EQ(5, to_largeint.value()->size());
+    EXPECT_EQ(static_cast<int128_t>(4294967297LL), to_largeint.value()->get(1).get_int128());
+    EXPECT_EQ(static_cast<int128_t>(-2147483649LL), to_largeint.value()->get(3).get_int128());
 }
 
 PARALLEL_TEST(VariantColumnMergerTest, cast_const_variant_typed_column_uses_outer_constness) {

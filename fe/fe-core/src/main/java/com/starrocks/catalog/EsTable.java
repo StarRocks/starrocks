@@ -43,6 +43,9 @@ import com.starrocks.connector.elasticsearch.EsRestClient;
 import com.starrocks.connector.elasticsearch.EsTablePartitions;
 import com.starrocks.connector.elasticsearch.SearchContext;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.EsTablePB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TEsTable;
@@ -379,11 +382,56 @@ public class EsTable extends Table implements GsonPostProcessable {
 
         hosts = tableContext.get("hosts");
         seeds = hosts.split(",");
+        transport = tableContext.get("transport");
+        restoreConnectionOptions();
+    }
+
+    @Override
+    protected void rebuildTransientState() {
+        super.rebuildTransientState();
+        rebuildFromTableContext();
+    }
+
+    @Override
+    protected void fillProtoVariant(TablePB.Builder builder) throws IOException {
+        EsTablePB.Builder es = EsTablePB.newBuilder();
+        if (tableContext != null) {
+            es.putAllTableContext(ProtoMaps.withoutNullValues(tableContext));
+        }
+        if (partitionInfo != null) {
+            es.setPartitionInfo(partitionInfo.toProto());
+        }
+        builder.setEs(es);
+    }
+
+    void fillFromVariantProto(EsTablePB pb) throws IOException {
+        tableContext = new HashMap<>(pb.getTableContextMap());
+        if (pb.hasPartitionInfo()) {
+            partitionInfo = PartitionInfo.fromProto(pb.getPartitionInfo());
+        }
+    }
+
+    /**
+     * Derives the connection settings from the persisted table context. Shared by the GSON hook and the image v3
+     * load.
+     */
+    private void rebuildFromTableContext() {
+        hosts = tableContext.get("hosts");
+        if (hosts == null || hosts.isEmpty()) {
+            LOG.warn("Elasticsearch table {} ({}) has no hosts in its image context", name, id);
+            seeds = new String[0];
+        } else {
+            seeds = hosts.split(",");
+        }
+        transport = tableContext.getOrDefault("transport", transport);
+        restoreConnectionOptions();
+    }
+
+    private void restoreConnectionOptions() {
         userName = tableContext.get("userName");
         passwd = tableContext.get("passwd");
         indexName = tableContext.get("indexName");
         mappingType = tableContext.get("mappingType");
-        transport = tableContext.get("transport");
         if (tableContext.containsKey("majorVersion")) {
             try {
                 majorVersion = EsMajorVersion.parse(tableContext.get("majorVersion"));

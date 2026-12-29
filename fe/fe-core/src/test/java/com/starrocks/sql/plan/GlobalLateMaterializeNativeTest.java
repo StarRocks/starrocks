@@ -851,6 +851,8 @@ public class GlobalLateMaterializeNativeTest extends PlanTestBase {
 
             // At least one deferred column is non-numeric (S_COMMENT VARCHAR):
             // cost-based GLM should allow the rewrite → FETCH node present.
+            // Keep S_COMMENT a plain VARCHAR: dict-encoded it would be an INT column.
+            sv.setEnableLowCardinalityOptimize(false);
             plan = getFragmentPlan(
                     "select S_SUPPKEY, S_COMMENT " +
                     "from supplier_nullable order by S_SUPPKEY limit 10");
@@ -881,6 +883,23 @@ public class GlobalLateMaterializeNativeTest extends PlanTestBase {
 
         } finally {
             sv.setEnableGlobalLateMaterializationCostBased(false);
+            sv.setEnableLowCardinalityOptimize(true);
         }
+    }
+
+    @Test
+    public void testPredicateOnlyColumnIsUnusedOutputOfLateMaterializedScan() throws Exception {
+        // A column the scan only filters on must not be a scan output, so the BE can skip
+        // reading it, e.g. once an inverted index answers the predicate.
+        String sql = "select S_SUPPKEY, S_NAME, S_ADDRESS from supplier_nullable " +
+                "where S_NATIONKEY = 1 order by S_SUPPKEY limit 10";
+        assertContains(getFragmentPlan(sql), "FETCH");
+        assertContains(getThriftPlan(sql), "unused_output_column_name:[S_NATIONKEY]");
+
+        // A filtered column that is also selected stays a scan output.
+        sql = "select S_SUPPKEY, S_NAME, S_NATIONKEY from supplier_nullable " +
+                "where S_NATIONKEY = 1 order by S_SUPPKEY limit 10";
+        assertContains(getFragmentPlan(sql), "FETCH");
+        assertContains(getThriftPlan(sql), "unused_output_column_name:[]");
     }
 }

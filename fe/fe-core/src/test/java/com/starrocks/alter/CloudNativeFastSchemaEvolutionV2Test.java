@@ -21,6 +21,7 @@ import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.SchemaInfo;
 import com.starrocks.catalog.Table.TableType;
+import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.lake.LakeTable;
@@ -43,14 +44,20 @@ import com.starrocks.thrift.TGetTableSchemaResponse;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TTableSchemaKey;
 import com.starrocks.thrift.TTableSchemaRequestSource;
+import com.starrocks.transaction.DatabaseTransactionMgr;
 import com.starrocks.transaction.ExplicitTxnState;
+import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 
@@ -442,6 +449,148 @@ public class CloudNativeFastSchemaEvolutionV2Test extends LakeFastSchemaChangeTe
         job.isExpire();
         Assertions.assertTrue(job.getHistorySchema().orElseThrow().isExpired());
         GlobalStateMgr.getCurrentState().getSchemaChangeHandler().clearJobs();
+    }
+
+    /**
+     * The explicit transactions are checked before the table lists. An explicit transaction that has written only
+     * another table when the table-list scan runs can then write this table and COMMIT, which clears its explicit
+     * state while it is still only COMMITTED. Checked the other way round, the release would miss it in both scans.
+     */
+    @Test
+    public void testRetiredSchemaSurvivesExplicitTransactionAttachingTheTableBetweenScans() throws Exception {
+        LakeTable table = createTable(connectContext, """
+                CREATE TABLE t_fastpath_attach (
+                c0 INT,
+                c1 VARCHAR(64)
+                ) DUPLICATE KEY(c0)
+                DISTRIBUTED BY HASH(c0) BUCKETS 1
+                PROPERTIES('cloud_native_fast_schema_evolution_v2'='true');""");
+        LakeTable side = createTable(connectContext, """
+                CREATE TABLE t_fastpath_attach_side (c0 INT) DUPLICATE KEY(c0) DISTRIBUTED BY HASH(c0) BUCKETS 1;""");
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        long baseIndexMetaId = table.getBaseIndexMetaId();
+        MaterializedIndexMeta baseMeta = table.getIndexMetaByMetaId(baseIndexMetaId);
+
+        // An explicit transaction below the history threshold that has written only the side table so far.
+        long explicitTxnId = txnMgr.getTransactionIDGenerator().getNextTransactionId();
+        TransactionState explicitTxn = new TransactionState(
+                explicitTxnId, UUIDUtil.genUUID().toString(), null,
+                TransactionState.LoadJobSourceType.INSERT_STREAMING,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "127.0.0.1"), 60000L);
+        explicitTxn.setPrepareTime(System.currentTimeMillis());
+        ExplicitTxnState explicitTxnState = new ExplicitTxnState();
+        explicitTxnState.setTransactionState(explicitTxn);
+        txnMgr.addTransactionState(explicitTxnId, explicitTxnState);
+        txnMgr.registerExplicitTransactionState(explicitTxnId, db.getId());
+        txnMgr.activateExplicitTransactionTable(explicitTxnId, db.getId(), side.getId());
+
+        LakeTableAddIndexJob job = new LakeTableAddIndexJob(
+                GlobalStateMgr.getCurrentState().getNextId(), db.getId(), table.getId(), table.getName(),
+                60000L, List.of(), List.of());
+        job.putNewSchema(baseIndexMetaId, GlobalStateMgr.getCurrentState().getNextId(),
+                baseMeta.getSchemaVersion() + 1);
+        job.historySchema = AlterJobV2.buildHistorySchema(table, List.of(baseIndexMetaId));
+        job.applyCatalogMutation(table);
+        job.setJobState(AlterJobV2.JobState.FINISHED);
+        GlobalStateMgr.getCurrentState().getSchemaChangeHandler().addAlterJobV2(job);
+
+        // INSERT INTO the table and a COMMIT that returns COMMITTED, as they would land right after a table-list scan.
+        AtomicBoolean attached = new AtomicBoolean();
+        Runnable attachAndCommit = () -> {
+            if (attached.compareAndSet(false, true)) {
+                try {
+                    txnMgr.activateExplicitTransactionTable(explicitTxnId, db.getId(), table.getId());
+                } catch (StarRocksException e) {
+                    throw new IllegalStateException(e);
+                }
+                txnMgr.clearExplicitTxnState(explicitTxnId);
+            }
+        };
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public boolean isPreviousTransactionsFinished(Invocation invocation, long endTransactionId, long dbId,
+                                                          List<Long> tableIdList) {
+                boolean finished = invocation.proceed(endTransactionId, dbId, tableIdList);
+                attachAndCommit.run();
+                return finished;
+            }
+        };
+        try {
+            job.isExpire();
+            Assertions.assertFalse(job.getHistorySchema().orElseThrow().isExpired());
+
+            // The explicit state is gone and the transaction has not finished: its table list holds the table now.
+            attachAndCommit.run();
+            job.isExpire();
+            Assertions.assertFalse(job.getHistorySchema().orElseThrow().isExpired());
+
+            txnMgr.abortTransaction(db.getId(), explicitTxnId, "done");
+            job.isExpire();
+            Assertions.assertTrue(job.getHistorySchema().orElseThrow().isExpired());
+        } finally {
+            if (txnMgr.getTransactionState(db.getId(), explicitTxnId).isRunning()) {
+                txnMgr.abortTransaction(db.getId(), explicitTxnId, "test cleanup");
+            }
+            txnMgr.clearExplicitTxnState(explicitTxnId);
+            GlobalStateMgr.getCurrentState().getSchemaChangeHandler().clearJobs();
+        }
+    }
+
+    /**
+     * Erasing the database removes its transaction manager (LocalMetastore#onEraseDatabase), and no transaction can be
+     * bound to the retired schema after that. The schema is released then, although an explicit transaction below the
+     * history threshold that belongs to no database yet, which keeps it while the database exists, is still running.
+     */
+    @Test
+    public void testRetiredSchemaReleasedOnceDatabaseIsErased() throws Exception {
+        LakeTable table = createTable(connectContext, """
+                CREATE TABLE t_fastpath_erased_db (
+                c0 INT,
+                c1 VARCHAR(64)
+                ) DUPLICATE KEY(c0)
+                DISTRIBUTED BY HASH(c0) BUCKETS 1
+                PROPERTIES('cloud_native_fast_schema_evolution_v2'='true');""");
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        long baseIndexMetaId = table.getBaseIndexMetaId();
+        MaterializedIndexMeta baseMeta = table.getIndexMetaByMetaId(baseIndexMetaId);
+
+        // An explicit transaction below the history threshold that has run only BEGIN.
+        long explicitTxnId = txnMgr.getTransactionIDGenerator().getNextTransactionId();
+        TransactionState explicitTxn = new TransactionState(
+                explicitTxnId, UUIDUtil.genUUID().toString(), null,
+                TransactionState.LoadJobSourceType.INSERT_STREAMING,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "127.0.0.1"), 60000L);
+        explicitTxn.setPrepareTime(System.currentTimeMillis());
+        ExplicitTxnState explicitTxnState = new ExplicitTxnState();
+        explicitTxnState.setTransactionState(explicitTxn);
+        txnMgr.addTransactionState(explicitTxnId, explicitTxnState);
+
+        LakeTableAddIndexJob job = new LakeTableAddIndexJob(
+                GlobalStateMgr.getCurrentState().getNextId(), db.getId(), table.getId(), table.getName(),
+                60000L, List.of(), List.of());
+        job.putNewSchema(baseIndexMetaId, GlobalStateMgr.getCurrentState().getNextId(),
+                baseMeta.getSchemaVersion() + 1);
+        job.historySchema = AlterJobV2.buildHistorySchema(table, List.of(baseIndexMetaId));
+        job.applyCatalogMutation(table);
+        job.setJobState(AlterJobV2.JobState.FINISHED);
+        GlobalStateMgr.getCurrentState().getSchemaChangeHandler().addAlterJobV2(job);
+
+        DatabaseTransactionMgr dbTxnMgr = txnMgr.getDatabaseTransactionMgr(db.getId());
+        long threshold = job.getHistorySchema().orElseThrow().getHistoryTxnIdThreshold();
+        try {
+            Assertions.assertFalse(job.isHistorySchemaReleased());
+
+            txnMgr.removeDatabaseTransactionMgr(db.getId());
+            Assertions.assertTrue(txnMgr.hasRunningExplicitTransactionBefore(threshold, db.getId()));
+            Assertions.assertTrue(job.isHistorySchemaReleased());
+            Assertions.assertTrue(job.getHistorySchema().orElseThrow().isExpired());
+        } finally {
+            txnMgr.getAllDatabaseTransactionMgrs().put(db.getId(), dbTxnMgr);
+            txnMgr.clearExplicitTxnState(explicitTxnId);
+            GlobalStateMgr.getCurrentState().getSchemaChangeHandler().clearJobs();
+        }
     }
 
 }

@@ -16,6 +16,7 @@ package com.starrocks.load.routineload;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -42,6 +43,7 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
@@ -578,6 +580,77 @@ public class RoutineLoadJobEditLogTest {
     }
 
     // ==================== modifyJob tests for Kafka ====================
+
+    // ALTER checks that the job is paused before it validates the change, and a RESUME may come in between, after which
+    // the scheduler creates tasks with the properties as they were, such as the execution mode: modifyJob checks the
+    // state again under the job's lock and leaves the job as it was.
+    @Test
+    public void testModifyJobFailsOnceTheJobIsNoLongerPaused() throws Exception {
+        RoutineLoadJob job = createRoutineLoadJob(20101L, "test_modify_resumed_job", 20102L, 20103L);
+        masterRoutineLoadMgr.addRoutineLoadJob(job, "test_db_modify_resumed");
+        Assertions.assertEquals(RoutineLoadJob.JobState.NEED_SCHEDULE, job.getState());
+        int desiredBefore = Deencapsulation.getField(job, "desireTaskConcurrentNum");
+        Map<String, String> jobProperties = new HashMap<>();
+        jobProperties.put(CreateRoutineLoadStmt.DESIRED_CONCURRENT_NUMBER_PROPERTY, String.valueOf(desiredBefore + 2));
+        jobProperties.put(RoutineLoadExecutionMode.PROPERTY, "coordinated");
+        OriginStatementInfo originStatement = new OriginStatementInfo(
+                "ALTER ROUTINE LOAD test_modify_resumed_job PROPERTIES (\"execution_mode\"=\"coordinated\")", 0);
+
+        DdlException e = Assertions.assertThrows(DdlException.class,
+                () -> job.modifyJob(null, jobProperties, null, originStatement));
+        Assertions.assertTrue(e.getMessage().contains("PAUSED"), e.getMessage());
+        Assertions.assertEquals(desiredBefore, (int) Deencapsulation.getField(job, "desireTaskConcurrentNum"));
+        Assertions.assertEquals(RoutineLoadExecutionMode.CLASSIC, job.getExecutionMode());
+    }
+
+    // ALTER checks the interval against the execution mode the job has after the change. Another ALTER may switch the
+    // job to the classic mode after this one made its checks that need no lock and before it takes the job's lock: the
+    // check runs under the lock, against the mode the job has then.
+    @Test
+    public void testModifyJobChecksTheIntervalAgainstTheModeUnderTheLock() throws Exception {
+        RoutineLoadJob job = createRoutineLoadJob(20111L, "test_modify_mode_race_job", 20112L, 20113L);
+        masterRoutineLoadMgr.addRoutineLoadJob(job, "test_db_modify_mode_race");
+        Map<String, String> currentProperties = Deencapsulation.getField(job, "jobProperties");
+        currentProperties.put(RoutineLoadExecutionMode.PROPERTY, "coordinated");
+        pauseForAlter(job);
+        long intervalBefore = job.getTaskSchedIntervalS();
+        Map<String, String> jobProperties = new HashMap<>();
+        jobProperties.put(RoutineLoadPropertyNames.LOAD_INTERVAL, "200ms");
+        jobProperties.put(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "1");
+        OriginStatementInfo originStatement = new OriginStatementInfo(
+                "ALTER ROUTINE LOAD test_modify_mode_race_job PROPERTIES (\"load_interval\"=\"200ms\")", 0);
+
+        // the other ALTER holds the job's lock while this one waits for it, and switches the job to the classic mode
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread alter = new Thread(() -> {
+            try {
+                job.modifyJob(null, jobProperties, null, originStatement);
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, "alter_load_interval");
+        job.writeLock();
+        try {
+            alter.start();
+            long deadline = System.currentTimeMillis() + 30000;
+            int queued = job.lock.getQueueLength();
+            while (queued == 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10);
+                queued = job.lock.getQueueLength();
+            }
+            Assertions.assertEquals(1, queued);
+            currentProperties.put(RoutineLoadExecutionMode.PROPERTY, "classic");
+        } finally {
+            job.writeUnlock();
+        }
+        alter.join(30000);
+
+        Assertions.assertFalse(alter.isAlive());
+        Assertions.assertTrue(failure.get() instanceof DdlException, String.valueOf(failure.get()));
+        Assertions.assertTrue(failure.get().getMessage().contains("classic execution mode"), failure.get().getMessage());
+        Assertions.assertEquals(intervalBefore, job.getTaskSchedIntervalS());
+        Assertions.assertEquals(RoutineLoadExecutionMode.CLASSIC, job.getExecutionMode());
+    }
 
     @Test
     public void testModifyJobKafkaJobPropertiesNormalCase() throws Exception {

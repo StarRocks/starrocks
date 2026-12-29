@@ -35,6 +35,7 @@
 package com.starrocks.analysis;
 
 import com.google.common.collect.Maps;
+import com.starrocks.load.routineload.RoutineLoadExecutionMode;
 import com.starrocks.load.routineload.RoutineLoadPropertyNames;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.AlterRoutineLoadAnalyzer;
@@ -272,6 +273,38 @@ public class AlterRoutineLoadStmtTest {
             SemanticException e = Assertions.assertThrows(SemanticException.class,
                     () -> AlterRoutineLoadAnalyzer.analyze(stmt, connectContext));
             Assertions.assertTrue(e.getMessage().contains("cannot be set together"), e.getMessage());
+        }
+    }
+
+    @Test
+    public void testExecutionModeAndTheLowestLoadIntervalMinimum() {
+        // the analyzer accepts the minimum of the coordinated mode; the job checks the minimum of its own mode
+        Map<String, String> jobProperties = Maps.newHashMap();
+        jobProperties.put(RoutineLoadExecutionMode.PROPERTY, " Coordinated ");
+        jobProperties.put(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "1");
+        AlterRoutineLoadStmt stmt = new AlterRoutineLoadStmt(new LabelName("db1", "label1"), null,
+                jobProperties, new RoutineLoadDataSourceProperties());
+        AlterRoutineLoadAnalyzer.analyze(stmt, connectContext);
+        Assertions.assertEquals(Map.of(
+                RoutineLoadExecutionMode.PROPERTY, "coordinated",
+                CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "1"), stmt.getAnalyzedJobProperties());
+
+        Map<String, String> subSecond = Maps.newHashMap();
+        subSecond.put(RoutineLoadPropertyNames.LOAD_INTERVAL, "200ms");
+        stmt = new AlterRoutineLoadStmt(new LabelName("db1", "label1"), null, subSecond,
+                new RoutineLoadDataSourceProperties());
+        AlterRoutineLoadAnalyzer.analyze(stmt, connectContext);
+        Assertions.assertEquals("1", stmt.getAnalyzedJobProperties().get(
+                CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY));
+
+        for (Map.Entry<String, String> invalid : Map.of(RoutineLoadExecutionMode.PROPERTY, "fast",
+                RoutineLoadPropertyNames.LOAD_INTERVAL, "100ms",
+                CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "0").entrySet()) {
+            AlterRoutineLoadStmt invalidStmt = new AlterRoutineLoadStmt(new LabelName("db1", "label1"), null,
+                    Maps.newHashMap(Map.of(invalid.getKey(), invalid.getValue())),
+                    new RoutineLoadDataSourceProperties());
+            Assertions.assertThrows(SemanticException.class,
+                    () -> AlterRoutineLoadAnalyzer.analyze(invalidStmt, connectContext), invalid.toString());
         }
     }
 

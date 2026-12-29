@@ -22,13 +22,14 @@
 namespace starrocks {
 
 std::string SeekTuple::debug_string() const {
+    const auto& values = _values();
     std::stringstream ss;
     ss << "(";
-    for (int i = 0; i < _values.size(); ++i) {
+    for (int i = 0; i < values.size(); ++i) {
         if (i != 0) {
             ss << ",";
         }
-        ss << datum_to_string(_schema.field(i)->type().get(), _values[i]);
+        ss << datum_to_string(schema().field(i)->type().get(), values[i]);
     }
     ss << ")";
 

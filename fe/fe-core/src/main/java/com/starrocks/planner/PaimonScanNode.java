@@ -26,6 +26,7 @@ import com.starrocks.connector.CatalogConnector;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfo;
+import com.starrocks.connector.StatisticsScanCaps;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo;
 import com.starrocks.connector.paimon.PaimonReaderSelector;
@@ -34,6 +35,7 @@ import com.starrocks.connector.paimon.PaimonRemoteFileDesc;
 import com.starrocks.connector.paimon.PaimonScanRangeParams;
 import com.starrocks.connector.paimon.PaimonSplitUtils;
 import com.starrocks.connector.paimon.PaimonSplitsInfo;
+import com.starrocks.connector.paimon.PaimonVectorSearchQuery;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
@@ -85,6 +87,7 @@ public class PaimonScanNode extends ScanNode {
     private static final Logger LOG = LogManager.getLogger(PaimonScanNode.class);
     private final AtomicLong partitionIdGen = new AtomicLong(0L);
     private PaimonTable paimonTable;
+    private PaimonVectorSearchQuery vectorSearchQuery;
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
     private final List<TScanRangeLocations> scanRangeLocationsList = new ArrayList<>();
     private CloudConfiguration cloudConfiguration = null;
@@ -144,6 +147,10 @@ public class PaimonScanNode extends ScanNode {
         return rowCount * rowSize;
     }
 
+    public void setVectorSearchQuery(PaimonVectorSearchQuery vectorSearchQuery) {
+        this.vectorSearchQuery = vectorSearchQuery;
+    }
+
     public void setupScanRangeLocations(TupleDescriptor tupleDescriptor, ScalarOperator predicate, long limit) {
         List<String> fieldNames =
                 tupleDescriptor.getSlots().stream().map(s -> s.getColumn().getName()).collect(Collectors.toList());
@@ -153,7 +160,7 @@ public class PaimonScanNode extends ScanNode {
                 .setPredicate(predicate)
                 .setFieldNames(fieldNames)
                 .setTableVersionRange(tvrVersionRange)
-                .setLimit(limit), columnNames);
+                .setLimit(limit), columnNames, vectorSearchQuery);
         List<RemoteFileInfo> fileInfos;
         try (Timer ignored = Tracers.watchScope(EXTERNAL, paimonTable.getCatalogTableName() + ".getPaimonRemoteFileInfos")) {
             fileInfos = GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFiles(paimonTable, params);
@@ -170,7 +177,8 @@ public class PaimonScanNode extends ScanNode {
                     paimonTable.getCatalogTableName(), paimonTable.getFullSchema(), splitsInfo.getNativeTable());
             tupleDescriptor.setTable(paimonTable);
         }
-        List<Split> splits = splitsInfo.getPaimonSplits();
+        List<Split> splits = StatisticsScanCaps.sample(splitsInfo.getPaimonSplits(), PaimonSplitUtils::sampleTask,
+                ConnectContext.get());
         computeScanMetrics(splits);
 
         if (splits.isEmpty()) {

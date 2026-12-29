@@ -18,6 +18,8 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.thrift.TFlatJsonConfig;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -540,5 +542,51 @@ public class FlatJsonConfigValidationTest {
                 reEnabledProperties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR));
         Assertions.assertEquals("77",
                 reEnabledProperties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX));
+    }
+
+    @Test
+    public void testZeroNullSlots() {
+        // Off by default, including for a table whose properties predate flat_json.zero.null.slots.
+        Map<String, String> properties = new HashMap<>();
+        properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE, "true");
+        TableProperty byDefault = new TableProperty(properties);
+        byDefault.buildFlatJsonConfig();
+        Assertions.assertFalse(byDefault.getFlatJsonConfig().getZeroNullSlots());
+        TFlatJsonConfig tByDefault = byDefault.getFlatJsonConfig().toTFlatJsonConfig();
+        Assertions.assertTrue(tByDefault.isSetZero_null_slots());
+        Assertions.assertFalse(tByDefault.isZero_null_slots());
+
+        // Turned on: written back to the properties map, kept across reloads and sent to the BE.
+        properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, "true");
+        TableProperty on = new TableProperty(properties);
+        on.buildFlatJsonConfig();
+        FlatJsonConfig config = on.getFlatJsonConfig();
+        Assertions.assertTrue(config.getZeroNullSlots());
+        Assertions.assertEquals("true",
+                config.toProperties().get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS));
+        Assertions.assertTrue(config.toTFlatJsonConfig().isZero_null_slots());
+        Assertions.assertTrue(new FlatJsonConfig(config).getZeroNullSlots());
+        on.buildFlatJsonConfig();
+        Assertions.assertEquals("true",
+                on.getProperties().get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS));
+        Assertions.assertTrue(on.getFlatJsonConfig().getZeroNullSlots());
+
+        // A config journaled by an FE that does not know the field (a lake ALTER job) reads back as off.
+        String json = GsonUtils.GSON.toJson(config);
+        Assertions.assertTrue(GsonUtils.GSON.fromJson(json, FlatJsonConfig.class).getZeroNullSlots());
+        String oldJson = json.replace(",\"zeroNullSlots\":true", "").replace("\"zeroNullSlots\":true,", "");
+        Assertions.assertFalse(oldJson.contains("zeroNullSlots"), oldJson);
+        Assertions.assertFalse(GsonUtils.GSON.fromJson(oldJson, FlatJsonConfig.class).getZeroNullSlots());
+
+        // It needs flat_json.enable like the other tuning properties, and takes only true or false.
+        Assertions.assertTrue(PropertyAnalyzer.containsFlatJsonTuningProperty(properties));
+        Map<String, String> upperCase = new HashMap<>();
+        upperCase.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, "TRUE");
+        Assertions.assertTrue(PropertyAnalyzer.analyzeFlatJsonZeroNullSlots(upperCase));
+        Map<String, String> illegal = new HashMap<>();
+        illegal.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, "yes");
+        SemanticException e = Assertions.assertThrows(SemanticException.class,
+                () -> PropertyAnalyzer.analyzeFlatJsonZeroNullSlots(illegal));
+        Assertions.assertTrue(e.getMessage().contains("Illegal flat json zero null slots: yes"), e.getMessage());
     }
 }

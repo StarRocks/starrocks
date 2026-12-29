@@ -51,7 +51,6 @@ public class LowCardinalityCrossDbViewTest extends PlanTestBase {
 
         FeConstants.USE_MOCK_DICT_MANAGER = false;
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
 
         OlapTable t1 = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
                 .getTable("lc_view_base_db", "t1");

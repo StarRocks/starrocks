@@ -1,0 +1,171 @@
+-- name: test_unary_agg_batch
+create database test_unary_agg_batch_${uuid0};
+-- result:
+-- !result
+use test_unary_agg_batch_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+  k int NOT NULL,
+  g int NOT NULL,
+  s varchar(64) NOT NULL,
+  sn varchar(64),
+  i bigint NOT NULL,
+  n bigint
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 3
+PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO t SELECT g, g % 7, concat('v', (g * 7919) % 5003), if(g % 5 = 0, NULL, concat('n', g % 1000)), (g * 31) % 4001, if(g % 11 = 0, NULL, g % 2003) FROM table(generate_series(1, 20000)) s(g);
+-- result:
+-- !result
+select ndv(s), approx_count_distinct(sn), ndv(i), approx_count_distinct(n) from t;
+-- result:
+5057	802	4005	1994
+-- !result
+select ds_hll_count_distinct(s), ds_hll_count_distinct(sn, 12), ds_hll_count_distinct(i, 10, 'HLL_8'), ds_hll_count_distinct(n) from t;
+-- result:
+5002	807	4018	2003
+-- !result
+select ds_theta_count_distinct(s), ds_theta_count_distinct(sn), ds_theta_count_distinct(i), ds_theta_count_distinct(n) from t;
+-- result:
+4950	800	4001	2003
+-- !result
+select max(s), min(s), max(sn), min(sn) from t;
+-- result:
+v999	v0	n999	n1
+-- !result
+select g, ndv(s), approx_count_distinct(sn), ndv(i), ds_hll_count_distinct(s), ds_theta_count_distinct(n), max(s), min(sn) from t group by g order by g;
+-- result:
+0	2857	802	2881	2857	1898	v997	n1
+1	2887	802	2848	2857	1899	v999	n1
+2	2841	802	2850	2857	1899	v999	n1
+3	2897	802	2878	2857	1898	v998	n1
+4	2864	802	2874	2857	1899	v999	n1
+5	2874	802	2856	2857	1899	v997	n1
+6	2874	802	2857	2857	1898	v999	n1
+-- !result
+select ndv('const'), ds_hll_count_distinct('const'), ds_theta_count_distinct(7), max('const'), min(concat('x', 'y')) from t;
+-- result:
+1	1	1	const	xy
+-- !result
+select g, ndv('const'), ds_theta_count_distinct(cast(g as string)), max('const') from t group by g order by g;
+-- result:
+0	1	1	const
+1	1	1	const
+2	1	1	const
+3	1	1	const
+4	1	1	const
+5	1	1	const
+6	1	1	const
+-- !result
+select ndv(sn), ds_hll_count_distinct(sn), ds_theta_count_distinct(sn), max(sn) from t where k % 5 = 0;
+-- result:
+0	0	0	None
+-- !result
+select ndv(sn), ds_hll_count_distinct(n), ds_theta_count_distinct(sn), max(sn), min(sn) from t where k % 5 <> 0 and k % 11 <> 0;
+-- result:
+802	2003	800	n999	n1
+-- !result
+select ndv(if(g = 3, s, NULL)), ds_hll_count_distinct(if(k % 2 = 0, s, NULL)), ds_theta_count_distinct(if(k > 100, i, NULL)), max(s) filter (where g = 4) from t;
+-- result:
+2897	5002	4001	v999
+-- !result
+select g, ndv(if(k % 3 = 0, s, NULL)), ds_theta_count_distinct(if(k > 100, sn, NULL)), min(s) filter (where k % 3 = 1) from t group by g order by g;
+-- result:
+0	951	800	v1001
+1	958	800	v1004
+2	952	800	v10
+3	963	800	v0
+4	947	800	v1000
+5	948	800	v1003
+6	957	800	v1
+-- !result
+select k, max(s) over (partition by g order by k rows between 2 preceding and current row) as a, min(sn) over (partition by g) as b from t where k <= 14 order by k;
+-- result:
+1	v2916	n1
+2	v829	n2
+3	v3745	n3
+4	v1658	n11
+5	v4574	n12
+6	v2487	n13
+7	v400	n14
+8	v3316	n1
+9	v829	n2
+10	v4145	n3
+11	v2058	n11
+12	v4974	n12
+13	v2887	n13
+14	v800	n14
+-- !result
+select k, count(distinct s) over (partition by g order by k) as a, sum(distinct i) over (partition by g order by k) as b, avg(distinct i) over (partition by g order by k) as c from t where k <= 30 order by k;
+-- result:
+1	1	31	31.0
+2	1	62	62.0
+3	1	93	93.0
+4	1	124	124.0
+5	1	155	155.0
+6	1	186	186.0
+7	1	217	217.0
+8	2	279	139.5
+9	2	341	170.5
+10	2	403	201.5
+11	2	465	232.5
+12	2	527	263.5
+13	2	589	294.5
+14	2	651	325.5
+15	3	744	248.0
+16	3	837	279.0
+17	3	930	310.0
+18	3	1023	341.0
+19	3	1116	372.0
+20	3	1209	403.0
+21	3	1302	434.0
+22	4	1426	356.5
+23	4	1550	387.5
+24	4	1674	418.5
+25	4	1798	449.5
+26	4	1922	480.5
+27	4	2046	511.5
+28	4	2170	542.5
+29	5	2325	465.0
+30	5	2480	496.0
+-- !result
+select g, count(distinct s) over (partition by g) as a, sum(distinct n) over (partition by g) as b from t where k <= 30 order by k;
+-- result:
+1	5	53
+2	5	80
+3	4	54
+4	4	47
+5	4	62
+6	4	66
+0	4	70
+1	5	53
+2	5	80
+3	4	54
+4	4	47
+5	4	62
+6	4	66
+0	4	70
+1	5	53
+2	5	80
+3	4	54
+4	4	47
+5	4	62
+6	4	66
+0	4	70
+1	5	53
+2	5	80
+3	4	54
+4	4	47
+5	4	62
+6	4	66
+0	4	70
+1	5	53
+2	5	80
+-- !result
+drop database test_unary_agg_batch_${uuid0};
+-- result:
+-- !result

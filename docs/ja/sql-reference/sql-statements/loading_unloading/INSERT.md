@@ -131,6 +131,35 @@ SELECT * FROM source_wiki_edit;
 
 ## Example
 
+### ネイティブ GEO 列への挿入（実験的）
+
+[実験的なネイティブ GEO テーブル](../table_bucket_part_index/CREATE_TABLE.md)では、`VARCHAR` に格納された WKT や `VARBINARY` に格納された WKB を挿入する場合は、明示的なコンストラクターを使用します。`GEOMETRY` 値の CRS は、ASCII 英字の大文字と小文字を区別せずに挿入先と一致する必要があります。先頭のゼロは区別されます。文字列やバイナリ値からの暗黙のキャスト、および 2 つの GEO 型間の暗黙のキャストはサポートされません。
+
+テストクラスターでは、FE の起動前に `fe.conf` で `enable_experimental_geo_table` を `true` に設定します。この例は `default_catalog` 内のデータベースで実行します。NULL 許容の GEO 列では、`DEFAULT NULL` の明示の有無にかかわらず、`DEFAULT` は SQL の `NULL` を書き込みます。`NOT NULL` の GEO 列には値を指定してください。空のジオメトリも有効な値です。`INSERT SELECT` は `NOT NULL` の GEO 列への型指定のない `NULL` を拒否します。互換性のある型付き `NULL` には通常の行フィルタリングが適用されます。
+
+```sql
+CREATE TABLE locations (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
+INSERT INTO locations (id, location, shape)
+VALUES (1, ST_GeogFromText('POINT (1 2)'),
+           ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
+INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
+
+`INSERT SELECT` では、読み取り元と挿入先の列で GEO 型と CRS を含む記述子が一致する場合、ネイティブ GEO 値をそのままコピーできます。次の例では、`location` と `shape` を `locations_copy` にコピーします。
+
+```sql
+CREATE TABLE locations_copy (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
+INSERT INTO locations_copy (id, location, shape)
+SELECT id, location, shape
+FROM locations;
+```
+
 ### Example 1: 一般的な使用法
 
 以下の例は、`test` テーブルを基にしており、`c1` と `c2` の2つのカラムを含んでいます。`c2` カラムはデフォルト値としてDEFAULTを持っています。

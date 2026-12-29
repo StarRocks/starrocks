@@ -20,6 +20,8 @@
 #include "base/container/raw_container.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
+#include "column/column_visitor_adapter.h"
+#include "column/decimalv3_column.h"
 #include "column/fixed_length_column.h"
 #include "column/runtime_type_traits.h"
 #include "column/vectorized_fwd.h"
@@ -64,9 +66,80 @@ struct MinByAggregateData<LT, not_filter_nulls, AggregateComplexLTGuard<LT>> {
     }
 };
 
+// A value column whose rows serialize to N raw bytes each, as FixedLengthColumnBase::serialize writes them.
+template <size_t N>
+struct MaxMinByFixedWidthValues {
+    const uint8_t* data;
+    // nullptr when no row is NULL.
+    const uint8_t* nulls;
+};
+
+// Finds the raw rows of a value column whose rows serialize to width raw bytes each; width stays 0 for other columns.
+class MaxMinByFixedWidthVisitor final : public ColumnVisitorAdapter<MaxMinByFixedWidthVisitor> {
+public:
+    MaxMinByFixedWidthVisitor() : ColumnVisitorAdapter(this) {}
+
+    template <typename T>
+    Status do_visit(const FixedLengthColumn<T>& column) {
+        return _found(column.raw_data(), sizeof(T));
+    }
+
+    template <typename T>
+    Status do_visit(const DecimalV3Column<T>& column) {
+        return _found(column.raw_data(), sizeof(T));
+    }
+
+    Status do_visit(const NullableColumn& column) {
+        // NullableColumn::is_null() reads the null flags only when has_null() is set.
+        if (column.has_null()) {
+            nulls = column.null_column_raw_ptr()->raw_data();
+        }
+        return column.data_column_raw_ptr()->accept(this);
+    }
+
+    template <typename T>
+    static Status do_visit(const T&) {
+        return Status::OK();
+    }
+
+    const uint8_t* data = nullptr;
+    const uint8_t* nulls = nullptr;
+    size_t width = 0;
+
+private:
+    Status _found(const uint8_t* raw_data, size_t value_width) {
+        data = raw_data;
+        width = value_width;
+        return Status::OK();
+    }
+};
+
+template <typename State, typename T, size_t N>
+inline void assign_fixed_width_result(State& state, const MaxMinByFixedWidthValues<N>& values, size_t row,
+                                      const T& right) {
+    if (values.nulls != nullptr && values.nulls[row]) {
+        if constexpr (State::not_filter_nulls_flag) {
+            state.value = right;
+            state.buffer_result.clear();
+            state.null_result = true;
+        }
+        return;
+    }
+    state.value = right;
+    state.buffer_result.resize(N);
+    memcpy(state.buffer_result.data(), values.data + row * N, N);
+    state.null_result = false;
+}
+
 template <LogicalType LT, typename State, typename = guard::Guard>
 struct MaxByElement {
     using T = RunTimeCppType<LT>;
+    template <size_t N>
+    void operator()(State& state, const MaxMinByFixedWidthValues<N>& values, size_t row_num, const T& right) const {
+        if (right > state.value) {
+            assign_fixed_width_result(state, values, row_num, right);
+        }
+    }
     void operator()(State& state, Column* col, size_t row_num, const T& right) const {
         if (right > state.value) {
             bool is_null = col->only_null() || col->is_null(row_num);
@@ -154,6 +227,12 @@ struct MaxByElement<LT, State, JsonGuard<LT>> {
 template <LogicalType LT, typename State, typename = guard::Guard>
 struct MinByElement {
     using T = RunTimeCppType<LT>;
+    template <size_t N>
+    void operator()(State& state, const MaxMinByFixedWidthValues<N>& values, size_t row_num, const T& right) const {
+        if (right <= state.value) {
+            assign_fixed_width_result(state, values, row_num, right);
+        }
+    }
     void operator()(State& state, Column* col, size_t row_num, const T& right) const {
         if (right <= state.value) {
             auto is_null = col->only_null() || col->is_null(row_num);
@@ -392,6 +471,37 @@ public:
             rhs = data_col1->immutable_data()[row_num];
         }
         OP()(this->data(state), (Column*)columns[0], row_num, rhs);
+    }
+
+    // The batch updates look up the column compared on, and a fixed-width value column, once: update() unwraps them
+    // with virtual calls for every row.
+    void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
+                      AggDataPtr* states) const override {
+        _update_rows(
+                columns, [states, state_offset](size_t i) { return states[i] + state_offset; },
+                [chunk_size](auto&& row) {
+                    for (size_t i = 0; i < chunk_size; ++i) {
+                        row(i);
+                    }
+                });
+    }
+
+    void update_batch_selectively(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
+                                  AggDataPtr* states, const Filter& filter) const override {
+        _update_rows(
+                columns, [states, state_offset](size_t i) { return states[i] + state_offset; },
+                [&filter, chunk_size](auto&& row) { agg_selective::for_each_selected(filter, chunk_size, row); });
+    }
+
+    void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
+                                   AggDataPtr __restrict state) const override {
+        _update_rows(
+                columns, [state](size_t) { return state; },
+                [chunk_size](auto&& row) {
+                    for (size_t i = 0; i < chunk_size; ++i) {
+                        row(i);
+                    }
+                });
     }
 
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
@@ -639,6 +749,52 @@ public:
     }
 
     std::string get_name() const override { return "maxmin_by"; }
+
+private:
+    // Calls OP for the rows for_each visits, skipping a NULL in the column compared on, as update() does.
+    template <typename StateOf, typename ForEach>
+    void _update_rows(const Column** columns, StateOf state_of, ForEach for_each) const {
+        const Column* by = columns[1];
+        // A constant NULL may wrap a column of another type, and no row of it updates the state.
+        if (by->only_null()) {
+            return;
+        }
+        const auto* by_column = down_cast<const InputColumnType*>(ColumnHelper::get_data_column(by));
+        const auto& by_data = by_column->immutable_data();
+        const uint8_t* nulls = ColumnHelper::get_null_data_ptr(by);
+        const bool is_const = by->is_constant();
+        if constexpr (LT != TYPE_JSON) {
+            MaxMinByFixedWidthVisitor values;
+            (void)columns[0]->accept(&values);
+            switch (values.width) {
+#define UPDATE_WITH_WIDTH(N)                                                                                       \
+    case N:                                                                                                        \
+        return _update_rows_with(MaxMinByFixedWidthValues<N>{values.data, values.nulls}, by_data, nulls, is_const, \
+                                 state_of, for_each);
+                UPDATE_WITH_WIDTH(1)
+                UPDATE_WITH_WIDTH(2)
+                UPDATE_WITH_WIDTH(4)
+                UPDATE_WITH_WIDTH(8)
+                UPDATE_WITH_WIDTH(16)
+                UPDATE_WITH_WIDTH(32)
+#undef UPDATE_WITH_WIDTH
+            default:
+                break;
+            }
+        }
+        _update_rows_with((Column*)columns[0], by_data, nulls, is_const, state_of, for_each);
+    }
+
+    template <typename Values, typename KeyData, typename StateOf, typename ForEach>
+    void _update_rows_with(Values values, const KeyData& by_data, const uint8_t* nulls, bool is_const, StateOf state_of,
+                           ForEach for_each) const {
+        for_each([&](size_t i) {
+            const size_t idx = is_const ? 0 : i;
+            if (nulls == nullptr || !nulls[idx]) {
+                OP()(this->data(state_of(i)), values, i, by_data[idx]);
+            }
+        });
+    }
 };
 
 template <LogicalType LT, typename State, class OP>

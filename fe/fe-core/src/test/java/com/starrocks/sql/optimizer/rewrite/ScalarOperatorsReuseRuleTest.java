@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.rewrite;
 
 import com.starrocks.sql.plan.PlanTestBase;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class ScalarOperatorsReuseRuleTest extends PlanTestBase {
@@ -143,8 +144,8 @@ public class ScalarOperatorsReuseRuleTest extends PlanTestBase {
                 + "z -> abs(x) + abs(x) + abs(y) + abs(y) + z, v3), v3), v3) from tarray";
         String plan = getFragmentPlan(query);
         PlanTestBase.assertContains(plan, "  1:Project\n" +
-                "  |  <slot 7> : array_map(<slot 4> -> array_map(<slot 5> -> array_map(<slot 6> -> <slot 9> + " +
-                "<slot 9> + <slot 10> + <slot 10> + CAST(<slot 6> AS LARGEINT)\n" +
+                "  |  <slot 7> : array_map(<slot 4> -> array_map(<slot 5> -> array_map(<slot 6> -> " +
+                "(((<slot 9> + <slot 9>) + <slot 10>) + <slot 10>) + CAST(<slot 6> AS LARGEINT)\n" +
                 "        lambda common expressions:{<slot 9> <-> abs(<slot 4>)}{<slot 10> <-> abs(<slot 5>)}\n" +
                 "        , 3: v3), 3: v3), 3: v3)");
     }
@@ -154,11 +155,22 @@ public class ScalarOperatorsReuseRuleTest extends PlanTestBase {
                 + " v3) from tarray";
         String plan = getFragmentPlan(query);
         PlanTestBase.assertContains(plan, "  1:Project\n" +
-                "  |  <slot 6> : array_map(<slot 4> -> array_slice(array_map(<slot 5> -> <slot 8> + <slot 8> + " +
+                "  |  <slot 6> : array_map(<slot 4> -> array_slice(array_map(<slot 5> -> (<slot 8> + <slot 8>) + " +
                 "CAST(<slot 5> AS LARGEINT)\n" +
                 "        lambda common expressions:{<slot 8> <-> abs(<slot 4>)}\n" +
                 "        , 3: v3), <slot 10>, <slot 10>)\n" +
                 "        lambda common expressions:{<slot 10> <-> <slot 4> * 2}\n" +
                 "        , 3: v3)");
+    }
+
+    // A join whose ON predicate cannot be reused must not stop the rewrite of the operators below it.
+    @Test
+    public void testReuseBelowOuterJoin() throws Exception {
+        String query = "select t.a, t.b, t1.v5 from (select v1, r + 1 as a, r + 2 as b from " +
+                "(select v1, rand() as r from t0) s) t left join t1 on t.v1 = t1.v4";
+        String plan = getFragmentPlan(query);
+        PlanTestBase.assertContains(plan, "common expressions:");
+        PlanTestBase.assertContains(plan, "rand()");
+        Assertions.assertEquals(plan.indexOf("rand()"), plan.lastIndexOf("rand()"), plan);
     }
 }

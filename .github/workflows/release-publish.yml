@@ -45,7 +45,7 @@ jobs:
   release-publish:
     name: release-publish
     if: github.repository == 'StarRocks/starrocks'
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     env:
       REPO: ${{ github.repository }}
       BEFORE: ${{ github.event.before }}

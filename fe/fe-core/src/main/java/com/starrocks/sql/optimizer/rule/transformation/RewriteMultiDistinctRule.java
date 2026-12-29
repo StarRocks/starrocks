@@ -37,6 +37,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.StatisticsCalculator;
@@ -222,13 +223,7 @@ public class RewriteMultiDistinctRule extends TransformationRule {
         // all distinct one column function can be rewritten by multi distinct function
         boolean canRewriteByMultiFunc = true;
         for (CallOperator distinctCall : distinctAggOperatorList) {
-            String fnName = distinctCall.getFnName();
-            List<ScalarOperator> children = distinctCall.getChildren();
-            Type type = children.get(0).getType();
-            if (type.isComplexType()
-                    || type.isJsonType()
-                    || FunctionSet.GROUP_CONCAT.equalsIgnoreCase(fnName)
-                    || (FunctionSet.ARRAY_AGG.equalsIgnoreCase(fnName) && type.isDecimalOfAnyVersion())) {
+            if (!AggregateDistinctUtils.canRewriteByMultiFunctions(distinctCall)) {
                 canRewriteByMultiFunc = false;
                 break;
             }

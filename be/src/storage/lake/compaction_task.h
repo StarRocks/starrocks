@@ -23,6 +23,7 @@
 #include "compaction_task_context.h"
 #include "fs/fs.h"
 #include "runtime/mem_tracker.h"
+#include "storage/lake/types_fwd.h"
 #include "storage/lake/versioned_tablet.h"
 
 namespace starrocks {
@@ -117,6 +118,13 @@ protected:
     int32_t chunk_size_with_held_segments(int64_t held_segments_bytes, int64_t total_num_rows,
                                           int64_t total_mem_footprint, size_t source_num,
                                           int64_t stream_buffer_bytes = 0);
+
+    // The rows of `rowset` that its read chunk is sized with, `segments` being what rowset->segments() loaded for
+    // the pass, whose footprint the chunk is sized from. A segment-range rowset (one subtask of a large rowset that
+    // parallel compaction split by segments) loads only its own segments, so it counts their rows: its num_rows()
+    // counts every segment of the rowset, and would make a row look as many times smaller as the rowset has more
+    // segments than the subtask reads. Any other rowset counts num_rows().
+    static int64_t num_rows_for_chunk_size(const Rowset& rowset, const std::vector<SegmentPtr>& segments);
 
     // stream_buffer_size() for a pass over `num_streams` streams; also counts in the task stats the
     // passes that had to shrink below the configured size.

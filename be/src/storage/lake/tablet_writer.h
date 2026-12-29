@@ -241,6 +241,14 @@ public:
 
     const starrocks::TabletSchemaCSPtr& tablet_schema() const { return _schema; }
 
+    // The schema of the segments created from now on, a subset of tablet_schema() that keeps its key columns, or
+    // nullptr for tablet_schema(). A flexible partial update writes in every segment only the columns its rows
+    // declare (see MemTable::widen()).
+    void set_segment_schema(TabletSchemaCSPtr schema) { _segment_schema = std::move(schema); }
+    const starrocks::TabletSchemaCSPtr& segment_schema() const {
+        return _segment_schema != nullptr ? _segment_schema : _schema;
+    }
+
     void set_auto_flush(bool auto_flush) { _auto_flush = auto_flush; }
 
     bool auto_flush() const { return _auto_flush; }
@@ -289,6 +297,8 @@ protected:
     TabletManager* _tablet_mgr;
     int64_t _tablet_id;
     TabletSchemaCSPtr _schema;
+    // See set_segment_schema().
+    TabletSchemaCSPtr _segment_schema;
     int64_t _txn_id;
     ThreadPool* _flush_pool;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;

@@ -832,6 +832,39 @@ Status LakePersistentIndex::parallel_major_compact(lake::LakePersistentIndexPara
     return Status::OK();
 }
 
+namespace {
+
+// Matches the filesets that hold the input sstables of |op_compaction|.
+auto compaction_input_matcher(const TxnLogPB_OpCompaction& op_compaction) {
+    // Collect all input sstable filenames unconditionally, so that standalone filesets
+    // (which match by filename) can always be found — even when the input sstable has a
+    // fileset_id. This handles the case where an sstable was written with fileset_id but
+    // the in-memory fileset is classified as standalone (no range field), which would
+    // previously cause "no matching sstable fileset found" errors.
+    std::unordered_set<std::string> filenames;
+    std::unordered_set<UniqueId> fileset_ids;
+    for (const auto& input_sstable : op_compaction.input_sstables()) {
+        filenames.insert(input_sstable.filename());
+        if (input_sstable.has_fileset_id()) {
+            fileset_ids.insert(input_sstable.fileset_id());
+        }
+    }
+    // Standalone filesets (no range) are matched by filename; non-standalone by fileset_id.
+    return [filenames = std::move(filenames),
+            fileset_ids = std::move(fileset_ids)](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
+        if (fileset->is_standalone_sstable()) {
+            return filenames.contains(fileset->standalone_sstable_filename());
+        }
+        return fileset_ids.contains(fileset->fileset_id());
+    };
+}
+
+} // namespace
+
+bool LakePersistentIndex::has_compaction_inputs(const TxnLogPB_OpCompaction& op_compaction) const {
+    return std::any_of(_sstable_filesets.begin(), _sstable_filesets.end(), compaction_input_matcher(op_compaction));
+}
+
 Status LakePersistentIndex::apply_opcompaction(const TabletMetadataPtr& metadata,
                                                const TxnLogPB_OpCompaction& op_compaction, bool* applied) {
     if (applied != nullptr) {
@@ -850,27 +883,7 @@ Status LakePersistentIndex::apply_opcompaction(const TabletMetadataPtr& metadata
 
     // The input filesets are looked up before the outputs are opened: a moved output keeps its input's delete
     // vector, which cannot be loaded once a full replication replaced the delete vector files.
-    // Collect all input sstable filenames unconditionally, so that standalone filesets
-    // (which match by filename) can always be found — even when the input sstable has a
-    // fileset_id. This handles the case where an sstable was written with fileset_id but
-    // the in-memory fileset is classified as standalone (no range field), which would
-    // previously cause "no matching sstable fileset found" errors.
-    std::unordered_set<std::string> input_sstable_filenames;
-    std::unordered_set<UniqueId> fileset_ids;
-    for (const auto& input_sstable : op_compaction.input_sstables()) {
-        input_sstable_filenames.insert(input_sstable.filename());
-        if (input_sstable.has_fileset_id()) {
-            fileset_ids.insert(input_sstable.fileset_id());
-        }
-    }
-    // Whether contains this fileset.
-    // Standalone filesets (no range) are matched by filename; non-standalone by fileset_id.
-    auto fileset_contains_func = [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
-        if (fileset->is_standalone_sstable()) {
-            return input_sstable_filenames.contains(fileset->standalone_sstable_filename());
-        }
-        return fileset_ids.contains(fileset->fileset_id());
-    };
+    const auto fileset_contains_func = compaction_input_matcher(op_compaction);
     // 1. Find the starting position of the contiguous sstable fileset to be removed.
     auto start_it = std::find_if(_sstable_filesets.begin(), _sstable_filesets.end(),
                                  [&](const std::unique_ptr<PersistentIndexSstableFileset>& fileset) {
@@ -1420,6 +1433,7 @@ struct RebuildScanContext {
     bool need_encode; // build a per-row pk-encoder column (multi-column PK or V2 encoding)
     size_t key_size;  // fixed encoded key size, used by the non-binary key path
     uint64_t rebuild_rss_rowid_point;
+    const SstSeekRange* tablet_range; // null when the tablet owns every key
 };
 
 // Merge the IO fields the rebuild traces from one segment's stats into the aggregate (the only fields
@@ -1642,6 +1656,24 @@ Status scan_one_rebuild_unit(const RebuildScanUnit& unit, const RebuildScanConte
                 fkeys += ctx.key_size;
             }
         }
+        // Keep only the rows this tablet owns. A segment shared by a split also holds the siblings' rows. The
+        // iterator skips them only when the sort key is the primary key, and publish neither indexes them nor
+        // deletes their old versions, so indexing them here meets the same key twice.
+        if (ctx.tablet_range != nullptr) {
+            size_t num_owned = 0;
+            for (size_t k = 0; k < batch.keys.size(); ++k) {
+                if (ctx.tablet_range->contains(batch.keys[k])) {
+                    batch.keys[num_owned] = batch.keys[k];
+                    batch.values[num_owned] = batch.values[k];
+                    ++num_owned;
+                }
+            }
+            if (num_owned == 0) {
+                continue;
+            }
+            batch.keys.resize(num_owned);
+            batch.values.resize(num_owned);
+        }
         if (ctx.need_encode) {
             batch.encoded_keys = std::move(encoded_keys);
         } else {
@@ -1699,7 +1731,8 @@ Status LakePersistentIndex::load_from_lake_tablet(TabletManager* tablet_mgr, con
                                  .pk_encoding_type = pk_encoding_type,
                                  .need_encode = need_encode,
                                  .key_size = static_cast<size_t>(_key_size),
-                                 .rebuild_rss_rowid_point = rebuild_rss_rowid_point};
+                                 .rebuild_rss_rowid_point = rebuild_rss_rowid_point,
+                                 .tablet_range = tablet_range};
 
     // Count the rebuild scan units (one per eligible (rowset, segment)) from metadata, so we can pick
     // the path WITHOUT building any iterators -- the serial fallback must not materialize them all.

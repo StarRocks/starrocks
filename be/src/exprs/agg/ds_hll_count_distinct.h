@@ -37,7 +37,7 @@ struct HLLSketchState {
  */
 template <LogicalType LT, typename T = RunTimeCppType<LT>>
 class HllSketchAggregateFunction final
-        : public AggregateFunctionBatchHelper<HLLSketchState, HllSketchAggregateFunction<LT, T>> {
+        : public UnaryAggregateFunctionBatchHelper<LT, HLLSketchState, HllSketchAggregateFunction<LT, T>> {
 public:
     // ds_hll_count_distinct returns a cardinality (0, never NULL), even over a nullable input or an empty frame.
     bool is_result_non_nullable() const override { return true; }
@@ -57,12 +57,10 @@ public:
         ctx->add_mem_usage(this->data(state).hll_sketch->mem_usage() - prev_memory);
     }
 
-    void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
-                size_t row_num) const override {
+    void update_value(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state, const auto& v) const {
         // init state if needed
         _init_if_needed(ctx, columns, state);
 
-        const auto& v = GetContainer<LT>::get_data(columns[0], row_num);
         uint64_t value = HashUtil::murmur_hash64A<T>(v, HashUtil::MURMUR_SEED);
 
         update_state(ctx, state, value);

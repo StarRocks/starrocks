@@ -16,6 +16,7 @@ package com.starrocks.sql.analyzer.mv;
 
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergPartitionTransform;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.Expr;
@@ -47,6 +48,14 @@ public class IcebergTablePartitionHandler implements MVBaseTablePartitionHandler
         if (icebergTable.specs().size() > 1) {
             throw new SemanticException("Do not support create materialized view when " +
                     "base iceberg table has partition evolution");
+        }
+        // A partition name holds a value for every spec field, but the partition columns leave out a field nested in
+        // a struct column, so the two would not line up when the MV maps base partitions to its own.
+        for (PartitionField partitionField : partitionSpec.fields()) {
+            if (!IcebergApiConverter.hasTopLevelPartitionSource(icebergTable.schema(), partitionField)) {
+                throw new SemanticException("Do not support create materialized view when " +
+                        "base iceberg table is partitioned by a nested field: " + partitionField.name());
+            }
         }
         for (PartitionField partitionField : partitionSpec.fields()) {
             String partitionColumnName = icebergTable.schema().findColumnName(partitionField.sourceId());

@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.iceberg;
 
+import com.starrocks.connector.statistics.InterpolationRange;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
@@ -52,61 +53,25 @@ final class IcebergRangeFraction {
     // Integers beyond 2^53 lose their unit step as doubles (v + 1 == v).
     private static final double EXACT_INTEGER_LIMIT = 9_007_199_254_740_992D;
 
-    // The values of a column between lo and hi, as doubles. A discrete type (integers, dates, timestamps) counts one
-    // unit for each value, so `x <= 5` is [-inf, 6); a continuous one keeps whether each end is included, so a single
-    // value (a file whose bounds are equal) can be compared with `<=` and `>` alike.
-    private static final class Range {
-        double lo = Double.NEGATIVE_INFINITY;
-        double hi = Double.POSITIVE_INFINITY;
-        boolean loIncluded = true;
-        boolean hiIncluded = false;
-
-        void intersectLo(double value, boolean included) {
-            if (value > lo || (value == lo && !included)) {
-                lo = value;
-                loIncluded = included;
-            }
-        }
-
-        void intersectHi(double value, boolean included) {
-            if (value < hi || (value == hi && !included)) {
-                hi = value;
-                hiIncluded = included;
-            }
-        }
-
-        boolean contains(double value) {
-            return (value > lo || (value == lo && loIncluded)) && (value < hi || (value == hi && hiIncluded));
-        }
-    }
-
     /**
      * The share in [0, 1] of the file's rows the residual keeps, or NaN when it cannot be estimated.
      *
      * @param interpolatedFieldIds receives the ids of the columns whose range was interpolated
      */
     static double of(Expression residual, ContentFile<?> file, PartitionSpec spec, Set<Integer> interpolatedFieldIds) {
-        Map<Integer, Range> query = new HashMap<>();
+        Map<Integer, InterpolationRange> query = new HashMap<>();
         if (!collect(residual, spec, query)) {
             return Double.NaN;
         }
         double fraction = 1;
-        for (Map.Entry<Integer, Range> entry : query.entrySet()) {
+        for (Map.Entry<Integer, InterpolationRange> entry : query.entrySet()) {
             int fieldId = entry.getKey();
             Type type = spec.schema().findType(fieldId);
-            Range fileRange = fileRange(file, spec, fieldId, type);
+            InterpolationRange fileRange = fileRange(file, spec, fieldId, type);
             if (fileRange == null) {
                 return Double.NaN;
             }
-            Range keep = entry.getValue();
-            double width = fileRange.hi - fileRange.lo;
-            if (!(width > 0)) {
-                // a single value (a continuous column with equal bounds): kept or not
-                fraction *= keep.contains(fileRange.lo) ? 1 : 0;
-                continue;
-            }
-            double overlap = Math.min(fileRange.hi, keep.hi) - Math.max(fileRange.lo, keep.lo);
-            fraction *= Math.max(0, Math.min(overlap / width, 1));
+            fraction *= entry.getValue().shareOf(fileRange);
         }
         // The range is of the non-NULL values, which no comparison keeps. A file whose partition holds the column's
         // value has none, and an IS NOT NULL left to decide declines above; a writer's null count is honored anyway.
@@ -124,7 +89,7 @@ final class IcebergRangeFraction {
     }
 
     // The ranges the residual keeps, by column; false for a residual other than a conjunction of range comparisons.
-    private static boolean collect(Expression expression, PartitionSpec spec, Map<Integer, Range> query) {
+    private static boolean collect(Expression expression, PartitionSpec spec, Map<Integer, InterpolationRange> query) {
         switch (expression.op()) {
             case TRUE:
                 return true;
@@ -155,41 +120,22 @@ final class IcebergRangeFraction {
         if (Double.isNaN(unit) || !predicate.isLiteralPredicate()) {
             return false;
         }
-        Range range = query.computeIfAbsent(predicate.ref().fieldId(), id -> new Range());
+        InterpolationRange range = query.computeIfAbsent(predicate.ref().fieldId(), id -> new InterpolationRange());
         double value = toDouble(predicate.asLiteralPredicate().literal().value(), unit);
         if (Double.isNaN(value)) {
             return false;
         }
-        boolean discrete = unit > 0;
         switch (predicate.op()) {
             case LT:
-                range.intersectHi(value, false);
-                return true;
+                return range.keep(InterpolationRange.Comparison.LT, value, unit);
             case LT_EQ:
-                if (discrete) {
-                    range.intersectHi(value + unit, false);
-                } else {
-                    range.intersectHi(value, true);
-                }
-                return true;
+                return range.keep(InterpolationRange.Comparison.LE, value, unit);
             case GT:
-                if (discrete) {
-                    range.intersectLo(value + unit, true);
-                } else {
-                    range.intersectLo(value, false);
-                }
-                return true;
+                return range.keep(InterpolationRange.Comparison.GT, value, unit);
             case GT_EQ:
-                range.intersectLo(value, true);
-                return true;
+                return range.keep(InterpolationRange.Comparison.GE, value, unit);
             case EQ:
-                // a point of a continuous column has no width to compare
-                if (!discrete) {
-                    return false;
-                }
-                range.intersectLo(value, true);
-                range.intersectHi(value + unit, false);
-                return true;
+                return range.keep(InterpolationRange.Comparison.EQ, value, unit);
             default:
                 return false;
         }
@@ -219,15 +165,14 @@ final class IcebergRangeFraction {
         if (!(value instanceof Number number)) {
             return Double.NaN;
         }
-        double v = number.doubleValue();
-        return unit > 0 && Math.abs(v) >= EXACT_INTEGER_LIMIT ? Double.NaN : v;
+        return InterpolationRange.exact(number.doubleValue(), unit);
     }
 
     // The values the file can hold in the column: its bounds, within its partition's range. Null when neither is
     // known.
-    private static Range fileRange(ContentFile<?> file, PartitionSpec spec, int fieldId, Type type) {
+    private static InterpolationRange fileRange(ContentFile<?> file, PartitionSpec spec, int fieldId, Type type) {
         double unit = unit(type);
-        Range range = new Range();
+        InterpolationRange range = new InterpolationRange();
         boolean known = false;
         List<PartitionField> fields = spec.fields();
         for (int i = 0; i < fields.size(); i++) {
@@ -255,12 +200,7 @@ final class IcebergRangeFraction {
             double hi = toDouble(Conversions.fromByteBuffer(type, upper.get(fieldId)), unit);
             if (!Double.isNaN(lo) && !Double.isNaN(hi) && lo <= hi) {
                 // both bounds are values of the file
-                range.intersectLo(lo, true);
-                if (unit > 0) {
-                    range.intersectHi(hi + unit, false);
-                } else {
-                    range.intersectHi(hi, true);
-                }
+                range.keepBounds(lo, hi, unit);
                 known = true;
             }
         }
@@ -268,7 +208,7 @@ final class IcebergRangeFraction {
             return null;
         }
         // bounds outside the partition (a writer's error): the partition's range alone
-        if (range.hi < range.lo) {
+        if (range.hi() < range.lo()) {
             return null;
         }
         return range;

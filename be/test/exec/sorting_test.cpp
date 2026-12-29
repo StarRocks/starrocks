@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <numeric>
 #include <random>
 #include <utility>
 
@@ -804,6 +805,175 @@ TEST(MergePathTest, test1) {
                                 test_merge_path(num_col, left_start, left_num_rows, right_start, right_num_rows,
                                                 half_dest_size, processor_num, success);
                                 ASSERT_TRUE(success);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Merges runs of a nullable key with many ties and nulls, and checks every merged row, its payload included, and how
+// far each input moved forward, against a row-by-row merge that puts the left row first on ties.
+static void test_merge_path_against_stable_merge(bool asc, bool null_first, bool orderby_is_chunk_column,
+                                                 size_t left_rows, size_t right_rows, size_t left_start,
+                                                 size_t right_start, bool half_dest, size_t processor_num,
+                                                 std::default_random_engine& rng) {
+    SortDescs sort_descs(std::vector<bool>{asc}, std::vector<bool>{null_first});
+    const auto& desc = sort_descs.get_column_desc(0);
+    Chunk::SlotHashMap map;
+    map[0] = 0;
+    map[1] = 1;
+    int64_t next_id = 0;
+
+    auto new_chunk_columns = []() {
+        MutableColumns columns;
+        columns.emplace_back(ColumnHelper::create_column(TYPE_INT_DESC, true));
+        columns.emplace_back(ColumnHelper::create_column(TYPE_BIGINT_DESC, false));
+        return columns;
+    };
+
+    // Splits sorted keys into a few runs, each of them only a range of its chunk.
+    auto build_runs = [&](size_t num_rows) {
+        auto keys = ColumnHelper::create_column(TYPE_INT_DESC, true);
+        std::uniform_int_distribution<int32_t> u_key(0, 9);
+        std::uniform_int_distribution<int32_t> u_null(0, 7);
+        for (size_t i = 0; i < num_rows; i++) {
+            if (u_null(rng) == 0) {
+                keys->append_nulls(1);
+            } else {
+                keys->append_datum(Datum(u_key(rng)));
+            }
+        }
+        std::vector<uint32_t> order(num_rows);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            return keys->compare_at(a, b, *keys, desc.null_first) * desc.sort_order < 0;
+        });
+
+        SortedRuns runs;
+        std::uniform_int_distribution<size_t> u_runs(1, 4);
+        std::uniform_int_distribution<size_t> u_pad(0, 3);
+        const size_t num_runs = std::min(u_runs(rng), std::max<size_t>(num_rows, 1));
+        size_t pos = 0;
+        for (size_t run_idx = 0; run_idx < num_runs; run_idx++) {
+            const size_t count = (num_rows - pos) / (num_runs - run_idx);
+            const size_t front_pad = u_pad(rng);
+            const size_t back_pad = u_pad(rng);
+            MutableColumns columns = new_chunk_columns();
+            for (size_t i = 0; i < front_pad + count + back_pad; i++) {
+                if (i < front_pad || i >= front_pad + count) {
+                    columns[0]->append_default();
+                    columns[1]->append_datum(Datum(int64_t(-1)));
+                } else {
+                    columns[0]->append(*keys, order[pos++], 1);
+                    columns[1]->append_datum(Datum(next_id++));
+                }
+            }
+            auto chunk = std::make_shared<Chunk>(ColumnHelper::to_columns(std::move(columns)), map);
+            Columns orderby;
+            orderby.push_back(chunk->get_column_by_index(0));
+            SortedRun run(chunk, std::move(orderby));
+            run.set_range(front_pad, front_pad + count);
+            runs.chunks.push_back(std::move(run));
+        }
+        return runs;
+    };
+    auto rows_of = [](const SortedRuns& runs) {
+        std::vector<std::pair<const SortedRun*, size_t>> rows;
+        for (const auto& run : runs.chunks) {
+            for (size_t i = run.start_index(); i < run.end_index(); i++) {
+                rows.emplace_back(&run, i);
+            }
+        }
+        return rows;
+    };
+
+    SortedRuns left_runs = build_runs(left_rows);
+    SortedRuns right_runs = build_runs(right_rows);
+    // Moving a deque keeps its elements in place.
+    const auto l_rows = rows_of(left_runs);
+    const auto r_rows = rows_of(right_runs);
+    ASSERT_EQ(left_rows, l_rows.size());
+    ASSERT_EQ(right_rows, r_rows.size());
+
+    const size_t total = (left_rows - left_start) + (right_rows - right_start);
+    const size_t dest_num_rows = half_dest ? total / 2 : total;
+
+    std::vector<std::pair<const SortedRun*, size_t>> expected;
+    size_t l = left_start;
+    size_t r = right_start;
+    while (expected.size() < dest_num_rows) {
+        bool take_left;
+        if (l == left_rows) {
+            take_left = false;
+        } else if (r == right_rows) {
+            take_left = true;
+        } else {
+            take_left =
+                    l_rows[l].first->compare_row(sort_descs, *r_rows[r].first, l_rows[l].second, r_rows[r].second) <= 0;
+        }
+        expected.push_back(take_left ? l_rows[l++] : r_rows[r++]);
+    }
+
+    merge_path::InputSegment left(std::move(left_runs), left_start, left_rows - left_start);
+    merge_path::InputSegment right(std::move(right_runs), right_start, right_rows - right_start);
+    auto dest_template = std::make_shared<Chunk>(ColumnHelper::to_columns(new_chunk_columns()), map);
+    std::vector<merge_path::OutputSegment> dests;
+    for (size_t processor_idx = 0; processor_idx < processor_num; processor_idx++) {
+        Columns dest_orderby;
+        dest_orderby.emplace_back(ColumnHelper::create_column(TYPE_INT_DESC, true));
+        SortedRun dest_run(dest_template->clone_empty_with_slot(), std::move(dest_orderby));
+        std::vector<int32_t> orderby_indexes{orderby_is_chunk_column ? 0 : -1};
+        dests.emplace_back(std::move(dest_run), std::move(orderby_indexes), dest_num_rows);
+    }
+    for (size_t processor_idx = 0; processor_idx < processor_num; processor_idx++) {
+        merge_path::merge(sort_descs, left, right, dests[processor_idx], processor_idx, processor_num);
+    }
+
+    size_t k = 0;
+    for (const auto& dest : dests) {
+        const auto& chunk = dest.run.chunk;
+        ASSERT_EQ(chunk->num_rows(), dest.run.orderby[0]->size());
+        for (size_t row = 0; row < chunk->num_rows(); row++, k++) {
+            ASSERT_LT(k, expected.size());
+            const auto& [run, idx] = expected[k];
+            const auto& expected_key = run->chunk->get_column_by_index(0);
+            ASSERT_EQ(0, chunk->get_column_by_index(0)->compare_at(row, idx, *expected_key, 1)) << "row " << k;
+            ASSERT_EQ(0, dest.run.orderby[0]->compare_at(row, idx, *expected_key, 1)) << "row " << k;
+            ASSERT_EQ(run->chunk->get_column_by_index(1)->get(idx).get_int64(),
+                      chunk->get_column_by_index(1)->get(row).get_int64())
+                    << "row " << k;
+        }
+    }
+    ASSERT_EQ(dest_num_rows, k);
+    if (dest_num_rows > 0) {
+        ASSERT_EQ(l - left_start, left.forward);
+        ASSERT_EQ(r - right_start, right.forward);
+    }
+}
+
+TEST(MergePathTest, matches_stable_merge) {
+    std::default_random_engine rng(42);
+    for (bool asc : {true, false}) {
+        for (bool null_first : {true, false}) {
+            for (bool orderby_is_chunk_column : {true, false}) {
+                for (size_t left_rows : {0, 1, 37, 1000}) {
+                    for (size_t right_rows : {0, 5, 1000}) {
+                        for (size_t processor_num : {1, 3, 8}) {
+                            for (bool half_dest : {false, true}) {
+                                SCOPED_TRACE(
+                                        fmt::format("asc={} null_first={} chunk_column={} left={} right={} "
+                                                    "processors={} half={}",
+                                                    asc, null_first, orderby_is_chunk_column, left_rows, right_rows,
+                                                    processor_num, half_dest));
+                                test_merge_path_against_stable_merge(asc, null_first, orderby_is_chunk_column,
+                                                                     left_rows, right_rows, left_rows / 3,
+                                                                     right_rows / 4, half_dest, processor_num, rng);
+                                if (HasFatalFailure()) {
+                                    return;
+                                }
                             }
                         }
                     }

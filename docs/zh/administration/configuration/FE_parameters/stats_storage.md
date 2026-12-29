@@ -145,6 +145,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 是否在查询优化过程中记录外部表（非原生表）的谓词列使用情况（WHERE/JOIN/GROUP BY 中用到的列）。StarRocks 利用这些使用信息缩小宽外部表 ANALYZE 时需要收集统计信息的列范围。禁用后不再记录外部表的谓词列，ANALYZE 会回退为收集所有列的统计信息。
 - 引入版本: v4.1.4
 
+### `enable_external_subfield_statistics_auto_collection`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否自动收集外部表 STRUCT 子字段路径（例如 `s.a`）的统计信息。启用后，查询中用于过滤或 JOIN 的子字段路径会被记录为谓词列，`ANALYZE TABLE ... PREDICATE COLUMNS` 每张表最多收集 16 个这样的路径，查询也可以触发收集其扫描过滤或投影的路径。只有同时启用 `enable_external_variant_path_statistics` 时，VARIANT 路径才会这样收集。无论是否启用，通过显式 `ANALYZE TABLE t (s.a)` 收集的统计信息都会被优化器使用。
+- 引入版本: -
+
+### `enable_external_variant_path_statistics`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否允许外部表 VARIANT 路径（例如 `v.a`）的统计信息。启用后，显式 `ANALYZE TABLE t (v.a)` 会收集该路径的统计信息，优化器在扫描读取该路径时使用。同时启用 `enable_external_subfield_statistics_auto_collection` 时，查询也可以触发收集。收集 VARIANT 路径需要解析所读每一行的完整 VARIANT 值，开销远高于收集普通列或 STRUCT 子字段。
+- 引入版本: -
+
 ### `statistic_external_predicate_columns_ttl_hours`
 
 - 默认值: 168
@@ -319,6 +337,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 是否启用混合行存和列存功能。
 - 引入版本: v3.2.3
+
+### `enable_experimental_geo_table`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: 在隔离的存算一体和存算分离测试集群中启用实验性的原生 GEO 建表能力。在每个 FE 启动前在 `fe.conf` 中设置此参数。关闭后禁止新建 GEO 表，重启时仍可恢复已有的 GEO 元数据。GEOMETRY 的 CRS 标识以 ASCII 大写形式存储（例如 `EpSg:03857` 转为 `EPSG:03857`，`Local:City` 转为 `LOCAL:CITY`）。混合版本运行和降级兼容性尚未验证。
 
 ### `enable_fast_schema_evolution`
 

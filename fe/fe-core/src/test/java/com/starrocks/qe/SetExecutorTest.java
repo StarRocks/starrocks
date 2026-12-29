@@ -21,8 +21,11 @@ import com.google.common.collect.Lists;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DateUtils;
+import com.starrocks.server.RunMode;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.CreateUserStmt;
 import com.starrocks.sql.ast.SetListItem;
@@ -54,6 +57,11 @@ import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.DefaultWarehouse;
+import com.starrocks.warehouse.Warehouse;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer.MethodName;
@@ -307,5 +315,52 @@ public class SetExecutorTest {
         Type type = JsonType.JSON;
         String sql = String.format("set @var = cast(%s as %s)", json, type.toSql());
         UtFrameUtils.parseStmtWithNewParser(sql, starRocksAssert.getCtx());
+    }
+
+    @Test
+    public void testSetWarehouseVariableSwitches() throws Exception {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public boolean warehouseExists(Invocation inv, String name) {
+                return "wh_setvar".equals(name) || inv.<Boolean>proceed(name);
+            }
+
+            @Mock
+            public Warehouse getWarehouse(Invocation inv, String name) {
+                return "wh_setvar".equals(name) ? new DefaultWarehouse(12346L, name) : inv.proceed(name);
+            }
+        };
+        ConnectContext ctx = starRocksAssert.getCtx();
+        ctxToRoot();
+        try {
+            // SET @@session.warehouse switches, as SET WAREHOUSE does, and is not kept for replay on the leader
+            new SetExecutor(ctx, (SetStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "set @@session.warehouse = 'wh_setvar'", ctx)).execute();
+            Assertions.assertEquals("wh_setvar", ctx.getCurrentWarehouseName());
+            Assertions.assertFalse(ctx.getModifiedSessionVariablesMap().containsKey(SessionVariable.WAREHOUSE_NAME));
+
+            // the warehouse among several variables in one SET switches too, and the others still apply
+            new SetExecutor(ctx, (SetStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "set warehouse = 'default_warehouse', query_timeout = 61", ctx)).execute();
+            Assertions.assertEquals(WarehouseManager.DEFAULT_WAREHOUSE_NAME, ctx.getCurrentWarehouseName());
+            Assertions.assertEquals(61, ctx.getSessionVariable().getQueryTimeoutS());
+
+            // a missing warehouse is an error, not an OK that keeps the old one
+            for (String sql : List.of("set @@session.warehouse = 'wh_nope'",
+                    "set warehouse = 'wh_nope', query_timeout = 62")) {
+                SetStmt stmt = (SetStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
+                DdlException e = Assertions.assertThrows(DdlException.class, () -> new SetExecutor(ctx, stmt).execute());
+                Assertions.assertTrue(e.getMessage().contains("Warehouse wh_nope not exist"), e.getMessage());
+                Assertions.assertEquals(WarehouseManager.DEFAULT_WAREHOUSE_NAME, ctx.getCurrentWarehouseName());
+            }
+        } finally {
+            ctx.setCurrentWarehouse(WarehouseManager.DEFAULT_WAREHOUSE_NAME);
+        }
     }
 }

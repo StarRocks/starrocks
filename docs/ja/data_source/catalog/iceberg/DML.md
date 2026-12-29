@@ -25,6 +25,8 @@ Parquet データファイルでは、StarRocks は Iceberg テーブルプロ�
 
 Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.compression-level` に整数を指定して、選択した圧縮コーデックのレベルを制御できます。指定できる範囲は ZSTD が -131072～22、GZIP が -1～9、Brotli が 0～11 です。その他のコーデックではレベルを明示的に指定できません。無効な値の場合は書き込みが失敗します。このプロパティを設定しない場合、Parquet ライターは選択したコーデックのデフォルトレベルを使用します。このレベルは位置削除ファイルには適用されません。
 
+Parquet データファイルでは、Iceberg の列単位圧縮プロパティ `write.parquet.compression-codec.column.<col>` および `write.parquet.compression-level.column.<col>` も適用されます。有効なコーデックは `zstd`、`brotli`、`lz4`、`gzip`、`snappy`、`uncompressed` です。上書きしていない列はテーブルのコーデックとレベルを維持します。無効なコーデックまたはレベルを指定すると書き込みが失敗します。これらのプロパティは位置削除ファイルには適用されません。列がコーデックだけを上書きしレベルを指定しない場合、`write.parquet.compression-level` は列のコーデックがテーブルのコーデックと一致するときにだけ適用され、一致しない場合は上書きしたコーデックのデフォルトレベルが使われます。`items.element` や `attrs.value` のようなネストした Iceberg 名は、Parquet のリーフパス `items.list.element` および `attrs.key_value.value` に変換されます。
+
 :::caution
 
 v4.2.1 以降、StarRocks はセッションタイムゾーンに基づいて、Iceberg の `timestamptz`（`TIMESTAMP WITH TIME ZONE`）列およびパーティション変換を UTC にエンコードして書き込みます。StarRocks は `timestamptz` をオフセットなしの `DATETIME` として表現するため、夏時間（DST）終了の重複時間帯で同じローカル時刻に対応する異なる UTC インスタント（例: `America/New_York` の `2026-11-01 05:30Z` と `06:30Z`）は `INSERT ... SELECT` 時に同一のローカル `DATETIME` として実体化され、早い方の時刻として書き込まれます。DST 終了をまたいで厳密に元の時刻を保持する必要がある場合は `time_zone = 'UTC'` を設定してください。この動作を含むバージョンへローリングアップグレードする際は、FE ノードより先に BE ノードをアップグレードしてください。そうでない場合、アップグレード後の FE が古い BE に `__iceberg_transform_timestamptz_identity` を送信し、`timestamptz` でパーティション分割された Iceberg テーブルへの書き込みが失敗します。以前のバージョン向けの回避策として書き込みクエリで `CONVERT_TZ(..., 'UTC')` を手動で適用している場合は、二重のタイムゾーン変換を防ぐためアップグレード後にその回避策を削除してください。
@@ -133,6 +135,18 @@ Iceberg テーブルにロードされるクエリストートメントの結果
 ### Parquet データページバージョン
 
 Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.page-version` に `v1` または `v2` を指定できます（大文字と小文字は区別されません）。未設定の場合、StarRocks は DataPage V1 を書き込みます。無効な値の場合は書き込みが失敗します。データファイルのスキーマに BOOLEAN カラムが含まれる場合（配列、マップ、構造体内にネストされている場合も含む）、StarRocks リーダーが RLE エンコードされた値を現在デコードできないため、DataPage V2 の書き込みは拒否されます。このプロパティは位置削除ファイルには適用されません。Parquet のデータページバージョンと Iceberg のテーブルフォーマットバージョンは別の設定です。
+
+### Parquet 辞書エンコーディング
+
+Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.dict-encoding-enabled.column.<col>` に `true` または `false` を指定できます（大文字と小文字は区別されません）。未設定の場合、StarRocks は辞書エンコーディングを使用します（辞書が大きくなりすぎると PLAIN にフォールバックします）。無効な値の場合は書き込みが失敗します。このプロパティは位置削除ファイルには適用されません。`items.element` のようなネストした Iceberg 名は、Parquet のリーフパス `items.list.element` に変換されます。
+
+### Parquet 値エンコーディング
+
+Parquet データファイルでは、StarRocks 固有のテーブルプロパティ `write.parquet.encoding.column.<col>` で、辞書を使わない場合の値エンコーディングを列ごとに指定できます。使用できる値は `PLAIN`、`DELTA_BINARY_PACKED`、`DELTA_LENGTH_BYTE_ARRAY`、`DELTA_BYTE_ARRAY`、`BYTE_STREAM_SPLIT` です（大文字と小文字は区別されません）。このプロパティを設定すると、その列の辞書エンコーディングは無効になります。Arrow は辞書がオフのときだけ指定したエンコーディングを適用するためです。無効なエンコーディング名、またはその列の Parquet 物理型と互換性のないエンコーディングを指定すると、書き込みは失敗します。未設定の場合、StarRocks は辞書エンコーディングを維持し、フォールバックは PLAIN です。このプロパティは位置削除ファイルには適用されません。他のエンジンはこのプロパティを無視します。`items.element` のようなネストした Iceberg 名は、Parquet のリーフパス `items.list.element` に変換されます。
+
+### Parquet ページ行数上限
+
+Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.page-row-limit` に正の整数を指定できます。ページは、この行数または `write.parquet.page-size-bytes` のうち先に達した方で閉じられます。無効な値の場合は書き込みが失敗します。未設定の場合、ライターのデフォルトである 20,000 行が使用されます。このプロパティは位置削除ファイルには適用されません。
 
 ## DELETE
 

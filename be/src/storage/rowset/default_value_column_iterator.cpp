@@ -41,15 +41,15 @@
 #include "column/array_column.h"
 #include "column/column.h"
 #include "column/column_access_path.h"
-#include "column/column_builder.h"
 #include "column/datum_convert.h"
-#include "column/json_converter.h"
+#include "column/map_column.h"
+#include "column/nullable_column.h"
 #include "common/config_rowset_fwd.h"
+#include "runtime/type_info_allocator_adapter.h"
 #include "storage/types.h"
 #include "storage_primitive/column_predicate.h"
 #include "storage_primitive/range.h"
 #include "types/datum.h"
-#include "types/decimalv3.h"
 #include "types/json_value.h"
 #include "types/type_info.h"
 #include "velocypack/Builder.h"
@@ -158,280 +158,128 @@ static void _project_default_datum_by_path_if_needed(Datum* datum, const TypeInf
     }
 }
 
+// Decodes the default value of an ARRAY, MAP or STRUCT column, which is the JSON form of the evaluated default
+// expression (cast_type_to_json_str), into a Datum. Only the structure is decoded here. Every scalar leaf is parsed
+// from its text by datum_from_string, the parser of scalar default values and zone maps.
 class VPackToDatumCaster {
 public:
-    VPackToDatumCaster(const vpack::Slice& json_slice, const TypeInfo* type_info, MemPool* mem_pool)
-            : _json_slice(json_slice), _type_info(type_info), _mem_pool(mem_pool) {}
+    // CHAR/VARCHAR/VARBINARY leaves are allocated from |mem_pool|, and JSON leaves are owned by |obj_pool|: a Datum
+    // only points at them.
+    VPackToDatumCaster(MemPool* mem_pool, ObjectPool* obj_pool)
+            : _allocator(make_type_info_allocator(mem_pool)), _obj_pool(obj_pool) {}
 
-    StatusOr<Datum> cast() {
-        LogicalType target_type = _type_info->type();
-
-        if (target_type == TYPE_ARRAY) return cast_array();
-        if (target_type == TYPE_MAP) return cast_map();
-        if (target_type == TYPE_STRUCT) return cast_struct();
-        if (target_type == TYPE_JSON) return cast_json();
-
-        return cast_primitive_dispatch(target_type);
+    StatusOr<Datum> cast(const vpack::Slice& slice, TypeInfo* type_info) {
+        try {
+            return cast_value(slice, type_info);
+        } catch (const vpack::Exception& e) {
+            return Status::InvalidArgument(fmt::format("Invalid JSON default value: {}", e.what()));
+        }
     }
 
 private:
-    StatusOr<Datum> cast_primitive_dispatch(LogicalType target_type) {
-        switch (target_type) {
-        case TYPE_BOOLEAN:
-            return cast_primitive<TYPE_BOOLEAN>();
-        case TYPE_TINYINT:
-            return cast_primitive<TYPE_TINYINT>();
-        case TYPE_SMALLINT:
-            return cast_primitive<TYPE_SMALLINT>();
-        case TYPE_INT:
-            return cast_primitive<TYPE_INT>();
-        case TYPE_BIGINT:
-            return cast_primitive<TYPE_BIGINT>();
-        case TYPE_LARGEINT:
-            return cast_primitive<TYPE_LARGEINT>();
-        case TYPE_FLOAT:
-            return cast_primitive<TYPE_FLOAT>();
-        case TYPE_DOUBLE:
-            return cast_primitive<TYPE_DOUBLE>();
-        case TYPE_DATE:
-            return cast_primitive<TYPE_DATE>();
-        case TYPE_DATETIME:
-            return cast_primitive<TYPE_DATETIME>();
-        case TYPE_VARCHAR:
-        case TYPE_CHAR:
-            return cast_string();
-        case TYPE_DECIMAL32:
-            return cast_decimal<int32_t>();
-        case TYPE_DECIMAL64:
-            return cast_decimal<int64_t>();
-        case TYPE_DECIMAL128:
-            return cast_decimal<int128_t>();
-        case TYPE_DECIMAL256:
-            return cast_decimal<int256_t>();
-        default:
-            return Status::NotSupported(fmt::format("Unsupported type for default value: {}", target_type));
+    StatusOr<Datum> cast_value(const vpack::Slice& slice, TypeInfo* type_info) {
+        LogicalType type = type_info->type();
+        if (type == TYPE_JSON) {
+            // A JSON null is a value of a JSON leaf.
+            return Datum(_obj_pool->add(new JsonValue(slice)));
         }
+        // A NULL element of an ARRAY, a NULL MAP value or a NULL STRUCT field.
+        if (slice.isNull()) {
+            return Datum();
+        }
+        if (type == TYPE_ARRAY) return cast_array(slice, type_info);
+        if (type == TYPE_MAP) return cast_map(slice, type_info);
+        if (type == TYPE_STRUCT) return cast_struct(slice, type_info);
+
+        if (slice.isString()) {
+            return cast_scalar(slice.copyString(), type_info);
+        }
+        if (slice.isBool()) {
+            // The from_string of BOOLEAN reads an integer, which is how cast_type_to_json_str writes a BOOLEAN.
+            return cast_scalar(slice.getBool() ? "1" : "0", type_info);
+        }
+        if (slice.isNumber()) {
+            return cast_scalar(slice.toJson(), type_info);
+        }
+        return Status::InvalidArgument(fmt::format("JSON {} is not a value of type {}", slice.typeName(), type));
     }
 
-    template <LogicalType TYPE>
-    StatusOr<Datum> cast_primitive() {
-        ColumnBuilder<TYPE> builder(1);
-        Status st = cast_vpjson_to<TYPE, false>(_json_slice, builder);
-        RETURN_IF_ERROR(st);
-        auto col = builder.build(false);
-
-        Datum result;
-        if constexpr (TYPE == TYPE_BOOLEAN) {
-            result.set<bool>(col->get(0).get_int8() != 0);
-        } else if constexpr (TYPE == TYPE_TINYINT) {
-            result.set_int8(col->get(0).get_int8());
-        } else if constexpr (TYPE == TYPE_SMALLINT) {
-            result.set_int16(col->get(0).get_int16());
-        } else if constexpr (TYPE == TYPE_INT) {
-            result.set_int32(col->get(0).get_int32());
-        } else if constexpr (TYPE == TYPE_BIGINT) {
-            result.set_int64(col->get(0).get_int64());
-        } else if constexpr (TYPE == TYPE_LARGEINT) {
-            result.set_int128(col->get(0).get_int128());
-        } else if constexpr (TYPE == TYPE_FLOAT) {
-            result.set_float(col->get(0).get_float());
-        } else if constexpr (TYPE == TYPE_DOUBLE) {
-            result.set_double(col->get(0).get_double());
-        } else if constexpr (TYPE == TYPE_DATE) {
-            result.set_date(col->get(0).get_date());
-        } else if constexpr (TYPE == TYPE_DATETIME) {
-            result.set_timestamp(col->get(0).get_timestamp());
-        }
-        return result;
+    StatusOr<Datum> cast_scalar(const std::string& text, TypeInfo* type_info) {
+        Datum datum;
+        RETURN_IF_ERROR(datum_from_string(type_info, &datum, text, &_allocator));
+        return datum;
     }
 
-    StatusOr<Datum> cast_string() {
-        ColumnBuilder<TYPE_VARCHAR> builder(1);
-        Status st = cast_vpjson_to<TYPE_VARCHAR, false>(_json_slice, builder);
-        RETURN_IF_ERROR(st);
-        auto col = builder.build(false);
-        Slice temp_slice = col->get(0).get_slice();
-
-        char* string_buffer = reinterpret_cast<char*>(_mem_pool->allocate(temp_slice.size));
-        if (UNLIKELY(string_buffer == nullptr)) {
-            return Status::InternalError("Mem usage has exceed the limit of BE");
+    StatusOr<Datum> cast_array(const vpack::Slice& slice, TypeInfo* type_info) {
+        if (!slice.isArray()) {
+            return Datum();
         }
-        memory_copy(string_buffer, temp_slice.data, temp_slice.size);
-
-        Datum result;
-        result.set_slice(Slice(string_buffer, temp_slice.size));
-        return result;
-    }
-
-    template <typename DecimalType>
-    StatusOr<Datum> cast_decimal() {
-        std::string str_value;
-        if (_json_slice.isString()) {
-            vpack::ValueLength len;
-            const char* str = _json_slice.getStringUnchecked(len);
-            str_value.assign(str, len);
-        } else if (_json_slice.isNumber()) {
-            vpack::Options options = vpack::Options::Defaults;
-            options.singleLinePrettyPrint = true;
-            str_value = _json_slice.toJson(&options);
-        } else {
-            return Status::InvalidArgument("DECIMAL value must be string or number in JSON");
-        }
-
-        int precision = _type_info->precision();
-        int scale = _type_info->scale();
-
-        DecimalType decimal_value;
-        bool overflow = DecimalV3Cast::from_string<DecimalType>(&decimal_value, precision, scale, str_value.c_str(),
-                                                                str_value.size());
-
-        if (overflow) {
-            return Status::InvalidArgument(fmt::format("Failed to parse DECIMAL from: {}", str_value));
-        }
-
-        Datum result;
-        result.set<DecimalType>(decimal_value);
-        return result;
-    }
-
-    StatusOr<Datum> cast_array() {
-        if (!_json_slice.isArray()) {
-            Datum result;
-            result.set_null();
-            return result;
-        }
-
-        auto element_type_info = get_item_type_info(_type_info);
-
+        auto element_type_info = get_item_type_info(type_info);
         DatumArray datum_array;
-        for (const auto& element : vpack::ArrayIterator(_json_slice)) {
-            VPackToDatumCaster element_caster(element, element_type_info.get(), _mem_pool);
-            ASSIGN_OR_RETURN(auto element_datum, element_caster.cast());
+        for (const auto& element : vpack::ArrayIterator(slice)) {
+            ASSIGN_OR_RETURN(auto element_datum, cast_value(element, element_type_info.get()));
             datum_array.push_back(std::move(element_datum));
         }
-
-        Datum result;
-        result.set_array(datum_array);
-        return result;
+        return Datum(datum_array);
     }
 
-    StatusOr<Datum> cast_map() {
-        if (!_json_slice.isObject()) {
-            Datum result;
-            result.set_null();
-            return result;
+    StatusOr<Datum> cast_map(const vpack::Slice& slice, TypeInfo* type_info) {
+        if (!slice.isObject()) {
+            return Datum();
         }
-
-        if (_json_slice.length() == 0) {
-            DatumMap datum_map;
-            Datum result;
-            result.set<DatumMap>(datum_map);
-            return result;
-        }
-
-        auto key_type_info = get_key_type_info(_type_info);
-        auto value_type_info = get_value_type_info(_type_info);
-
+        auto key_type_info = get_key_type_info(type_info);
+        auto value_type_info = get_value_type_info(type_info);
         DatumMap datum_map;
         // Use sequential iteration (true) to preserve field order
-        for (const auto& pair : vpack::ObjectIterator(_json_slice, true)) {
-            std::string key_str = pair.key.copyString();
-            vpack::Builder key_builder;
-            key_builder.add(vpack::Value(key_str));
-            vpack::Slice key_slice = key_builder.slice();
-
-            VPackToDatumCaster key_caster(key_slice, key_type_info.get(), _mem_pool);
-            ASSIGN_OR_RETURN(auto key_datum, key_caster.cast());
-            DatumKey datum_key = key_datum.convert2DatumKey();
-
-            VPackToDatumCaster value_caster(pair.value, value_type_info.get(), _mem_pool);
-            ASSIGN_OR_RETURN(auto value_datum, value_caster.cast());
-
-            datum_map[datum_key] = std::move(value_datum);
+        for (const auto& pair : vpack::ObjectIterator(slice, true)) {
+            // A key is written as the text of the key, whatever its type.
+            ASSIGN_OR_RETURN(auto key_datum, cast_scalar(pair.key.copyString(), key_type_info.get()));
+            ASSIGN_OR_RETURN(auto value_datum, cast_value(pair.value, value_type_info.get()));
+            datum_map[key_datum.convert2DatumKey()] = std::move(value_datum);
         }
-
-        Datum result;
-        result.set<DatumMap>(datum_map);
-        return result;
+        return Datum(datum_map);
     }
 
-    StatusOr<Datum> cast_struct() {
-        const auto& field_types = get_struct_field_types(_type_info);
-
-        if (_json_slice.isArray()) {
-            DatumStruct datum_struct;
-            size_t field_idx = 0;
-
-            for (const auto& element : vpack::ArrayIterator(_json_slice)) {
-                if (field_idx >= field_types.size()) {
-                    break;
-                }
-
-                VPackToDatumCaster field_caster(element, field_types[field_idx].get(), _mem_pool);
-                ASSIGN_OR_RETURN(auto field_datum, field_caster.cast());
+    StatusOr<Datum> cast_struct(const vpack::Slice& slice, TypeInfo* type_info) {
+        if (!slice.isArray() && !slice.isObject()) {
+            return Datum();
+        }
+        const auto& field_types = get_struct_field_types(type_info);
+        DatumStruct datum_struct;
+        auto add_field = [&](const vpack::Slice& field) -> Status {
+            if (datum_struct.size() < field_types.size()) {
+                ASSIGN_OR_RETURN(auto field_datum, cast_value(field, field_types[datum_struct.size()].get()));
                 datum_struct.push_back(std::move(field_datum));
-                field_idx++;
             }
-
-            while (field_idx < field_types.size()) {
-                Datum null_datum;
-                null_datum.set_null();
-                datum_struct.push_back(null_datum);
-                field_idx++;
+            return Status::OK();
+        };
+        if (slice.isArray()) {
+            for (const auto& element : vpack::ArrayIterator(slice)) {
+                RETURN_IF_ERROR(add_field(element));
             }
-
-            Datum result;
-            result.set<DatumStruct>(datum_struct);
-            return result;
-
-        } else if (_json_slice.isObject()) {
-            DatumStruct datum_struct;
-            size_t field_idx = 0;
-
-            // Use sequential iteration (true) to preserve field order
-            for (const auto& pair : vpack::ObjectIterator(_json_slice, true)) {
-                if (field_idx >= field_types.size()) {
-                    break;
-                }
-
-                VPackToDatumCaster field_caster(pair.value, field_types[field_idx].get(), _mem_pool);
-                ASSIGN_OR_RETURN(auto field_datum, field_caster.cast());
-                datum_struct.push_back(std::move(field_datum));
-                field_idx++;
-            }
-
-            while (field_idx < field_types.size()) {
-                Datum null_datum;
-                null_datum.set_null();
-                datum_struct.push_back(null_datum);
-                field_idx++;
-            }
-
-            Datum result;
-            result.set<DatumStruct>(datum_struct);
-            return result;
         } else {
-            Datum result;
-            result.set_null();
-            return result;
+            // Use sequential iteration (true) to preserve field order
+            for (const auto& pair : vpack::ObjectIterator(slice, true)) {
+                RETURN_IF_ERROR(add_field(pair.value));
+            }
         }
+        datum_struct.resize(field_types.size());
+        return Datum(datum_struct);
     }
 
-    StatusOr<Datum> cast_json() {
-        JsonValue* json_value = new JsonValue(_json_slice);
-        Datum result;
-        result.set_json(json_value);
-        return result;
-    }
-
-private:
-    const vpack::Slice& _json_slice;
-    const TypeInfo* _type_info;
-    MemPool* _mem_pool;
+    TypeInfoAllocator _allocator;
+    ObjectPool* _obj_pool;
 };
 
 Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
     _opts = opts;
+
+    if (_type_info->type() == TYPE_ARRAY) {
+        _reads_part_of_value = reads_array_offsets_only(_path);
+    } else if (_type_info->type() == TYPE_MAP) {
+        _map_access = map_access(_path);
+        _reads_part_of_value = !_map_access.values;
+    }
 
     // be consistent with segment v1
     // if _has_default_value, we should create default column iterator for this column, and
@@ -441,8 +289,9 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
             DCHECK(_is_nullable);
             _is_default_value_null = true;
         } else {
-            if (_type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP ||
-                _type_info->type() == TYPE_STRUCT) {
+            const bool is_complex_type = _type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP ||
+                                         _type_info->type() == TYPE_STRUCT;
+            if (is_complex_type) {
                 _type_size = sizeof(Datum);
             } else {
                 _type_size = _type_info->size();
@@ -450,6 +299,11 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
             _mem_value = reinterpret_cast<void*>(_pool.allocate(static_cast<int64_t>(_type_size)));
             if (UNLIKELY(_mem_value == nullptr)) {
                 return Status::InternalError("Mem usage has exceed the limit of BE");
+            }
+            if (is_complex_type) {
+                // The destructor destroys this Datum. Construct it before anything below can fail or throw, so
+                // the destructor never runs on raw pool memory.
+                new (_mem_value) Datum();
             }
             Status status = Status::OK();
             if (_type_info->type() == TYPE_CHAR) {
@@ -517,15 +371,15 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
                 } else {
                     vpack::Slice json_slice = json_or.value().to_vslice();
 
-                    VPackToDatumCaster caster(json_slice, _type_info.get(), &_pool);
-                    auto datum_or = caster.cast();
+                    VPackToDatumCaster caster(&_pool, &_json_values);
+                    auto datum_or = caster.cast(json_slice, _type_info.get());
                     if (!datum_or.ok()) {
                         LOG(ERROR) << "Failed to convert complex type default value to Datum: '" << _default_value
                                    << "', type: " << _type_info->type() << ", error: " << datum_or.status()
                                    << ", treating as NULL";
                         _is_default_value_null = true;
                     } else {
-                        new (_mem_value) Datum(std::move(datum_or.value()));
+                        *reinterpret_cast<Datum*>(_mem_value) = std::move(datum_or.value());
                         if (_path != nullptr) {
                             _project_default_datum_by_path_if_needed(reinterpret_cast<Datum*>(_mem_value),
                                                                      _type_info.get(), _path);
@@ -545,8 +399,54 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
     return Status::OK();
 }
 
+static void append_repeated_offsets(UInt32Column* offsets, size_t n, size_t row_size) {
+    uint32_t offset = offsets->get_data().back();
+    for (size_t i = 0; i < n; ++i) {
+        offset += static_cast<uint32_t>(row_size);
+        offsets->append(offset);
+    }
+}
+
+// Appends |n| rows of the default value to an ARRAY or MAP column the path reads only part of: the part it
+// does not read is filled as ArrayColumnIterator and MapColumnIterator fill it.
+void DefaultValueColumnIterator::_append_part_of_value(size_t n, Column* dst) {
+    Column* data = dst;
+    if (dst->is_nullable()) {
+        auto* nullable = down_cast<NullableColumn*>(dst);
+        uint8_t is_null = _is_default_value_null ? 1 : 0;
+        nullable->null_column_raw_ptr()->append_value_multiple_times(&is_null, n);
+        nullable->set_has_null(_is_default_value_null);
+        data = nullable->data_column_raw_ptr();
+    }
+    const auto* datum = _is_default_value_null ? nullptr : reinterpret_cast<const Datum*>(_mem_value);
+
+    if (_type_info->type() == TYPE_ARRAY) {
+        auto* array = down_cast<ArrayColumn*>(data);
+        size_t row_size = datum == nullptr ? 0 : datum->get<DatumArray>().size();
+        append_repeated_offsets(array->offsets_column_raw_ptr(), n, row_size);
+        append_unread_rows(array->elements_column(), n * row_size);
+    } else {
+        auto* map = down_cast<MapColumn*>(data);
+        size_t row_size = datum == nullptr ? 0 : datum->get<DatumMap>().size();
+        append_repeated_offsets(map->offsets_column_raw_ptr(), n, row_size);
+        if (_map_access.keys) {
+            for (size_t i = 0; datum != nullptr && i < n; ++i) {
+                for (const auto& entry : datum->get<DatumMap>()) {
+                    map->keys_column_raw_ptr()->append_datum(convert2Datum(entry.first));
+                }
+            }
+        } else {
+            append_unread_rows(map->keys_column(), n * row_size);
+        }
+        append_unread_rows(map->values_column(), n * row_size);
+    }
+}
+
 Status DefaultValueColumnIterator::next_batch(size_t* n, Column* dst) {
-    if (_is_default_value_null) {
+    if (_reads_part_of_value) {
+        _append_part_of_value(*n, dst);
+        _current_rowid += *n;
+    } else if (_is_default_value_null) {
         [[maybe_unused]] bool ok = dst->append_nulls(*n);
         _current_rowid += *n;
         DCHECK(ok) << "cannot append null to non-nullable column";
@@ -581,7 +481,9 @@ Status DefaultValueColumnIterator::next_batch(const SparseRange<>& range, Column
     if (to_read == 0) {
         return Status::OK();
     }
-    if (_is_default_value_null) {
+    if (_reads_part_of_value) {
+        _append_part_of_value(to_read, dst);
+    } else if (_is_default_value_null) {
         [[maybe_unused]] bool ok = dst->append_nulls(to_read);
         DCHECK(ok) << "cannot append null to non-nullable column";
     } else {

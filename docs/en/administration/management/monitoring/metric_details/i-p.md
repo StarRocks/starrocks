@@ -404,6 +404,18 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Description: In shared-data mode, counts missing-file fallbacks during Index Delta Group (IDG) `.idx` initialization and the first missing lazy page read per bitmap-index iterator. Lazy bloom-filter page failures are excluded. Reopening the same missing file can increment the counter again; this is not a distinct-file count. An increase indicates reduced index pruning, for example after vacuum races with a query or after a downgrade and re-upgrade.
 - Introduced in: v4.2.1
 
+## `lake_metadata_cache_hit_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of tablet metadata cache lookups that find the requested tablet metadata in the last 60 seconds on shared-data clusters. Lookups that only check whether a tablet metadata version already exists, such as the check a publish makes before it builds a new version, are not counted. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
+## `lake_metadata_cache_miss_minute`
+
+- Unit: Count
+- Type: Gauge
+- Description: Number of tablet metadata cache lookups that do not find the requested tablet metadata in the last 60 seconds on shared-data clusters. The same lookups are excluded as in `lake_metadata_cache_hit_minute`. A miss rate that stays high under a steady workload indicates that the cache may be too small (see the BE configuration item `lake_tablet_metadata_cache_limit_percent`). Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - Unit: Bytes
@@ -438,7 +450,7 @@ For more information on how to build a monitoring service for your StarRocks clu
 
 - Unit: Count
 - Type: Cumulative
-- Description: Shared-data only. Number of Primary Key index Compaction results, including the SST part of a parallel Compaction, that a publish discarded instead of applying because none of the input SST file groups of the Compaction could be found in the tablet's Primary Key index any more. Expected causes, each happening after the Compaction task started: the Cross-cluster Data Migration Tool copied the tablet in full from a shared-nothing cluster; the Primary Key index was rebuilt, for example at the request of `DROP PERSISTENT INDEX`; or an earlier Compaction already replaced or regrouped the same SST files. The SST files written for a discarded result are left to vacuum. Each discarded result counts once, and a single publish can discard several. A retried publish counts every result it discards again, including results an earlier attempt already counted. Increases that none of these causes explains are worth investigating, because the Primary Key index may have lost SST files. The matching `Drop index compaction whose input sstables were all replaced` WARNING in the BE log names the tablet and the transaction.
+- Description: Shared-data only. Number of Primary Key index Compaction results, including the SST part of a parallel Compaction, that a publish discarded instead of applying because none of the input SST file groups of the Compaction could be found in the tablet's Primary Key index any more. Expected causes, each happening after the Compaction task started: the Cross-cluster Data Migration Tool copied the tablet in full from a shared-nothing cluster; the Primary Key index was rebuilt, for example at the request of `DROP PERSISTENT INDEX`; or an earlier Compaction already replaced or regrouped the same SST files. The SST files written for a discarded result are left to vacuum. If the Compaction also compacted rowsets and is not a parallel Compaction, its data files are discarded with it, and a later Compaction does that work again. Each discarded result counts once, and a single publish can discard several. A retried publish counts every result it discards again, including results an earlier attempt already counted. Increases that none of these causes explains are worth investigating, because the Primary Key index may have lost SST files. The matching `Drop index compaction whose input sstables were all replaced` WARNING in the BE log names the tablet and the transaction.
 
 ## `lake_pk_index_load_duration_us`
 
@@ -761,6 +773,12 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_sync_inactive_count`
+
+- Unit: Count
+- Type: Gauge
+- Description: Current number of inactive synchronous materialized views in the cluster, that is, those for which SHOW MATERIALIZED VIEWS reports `is_active` as `false`, with label `state`: `definition_changed` (drop the materialized view and create it again) or `unresolvable` (loads into the base table fail until the materialized view is dropped). Both series are always emitted, with the value `0` when no materialized view is in that state. For details, see [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md).
+
 ## `network_receive_bytes`
 
 - Unit: Bytes
@@ -816,10 +834,45 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 - Description: Capacity of the storage page cache.
 
+## `page_cache_data_bytes`
+
+- Unit: Bytes
+- Description: Memory used by column data pages in the storage page cache, including Parquet data pages.
+
+## `page_cache_data_hit_count`
+
+- Unit: Count
+- Description: Number of column data page reads served by the storage page cache.
+
+## `page_cache_data_lookup_count`
+
+- Unit: Count
+- Description: Number of column data page reads that looked up the storage page cache.
+
+## `page_cache_evict_unused_count`
+
+- Unit: Count
+- Description: Number of entries evicted from the storage page cache without a single hit since they were inserted. A high share of `page_cache_insert_count` means that most of what is cached is never reused.
+
 ## `page_cache_hit_count`
 
 - Unit: Count
 - Description: Total number of hits in the storage page cache.
+
+## `page_cache_index_bytes`
+
+- Unit: Bytes
+- Description: Memory used by index and dictionary pages in the storage page cache. Parquet footers are not included.
+
+## `page_cache_index_hit_count`
+
+- Unit: Count
+- Description: Number of index and dictionary page reads served by the storage page cache.
+
+## `page_cache_index_lookup_count`
+
+- Unit: Count
+- Description: Number of index and dictionary page reads that looked up the storage page cache.
 
 ## `page_cache_insert_count`
 
@@ -955,6 +1008,25 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 - Description: Memory used by this process.
 
 This metric includes local pass-through buffers tracked by `passthrough_mem_bytes`. The pass-through metric is a component of the process total, not additional memory; do not add the two metrics when calculating total usage. This accounting metric is not container RSS.
+
+## `process_memory_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Resident set size (RSS) of the FE process, which is the `VmRSS` value in `/proc/self/status`. It covers the part of the Java heap that has been used and all memory outside the heap, such as direct buffers, Metaspace, and thread stacks.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_process_memory_bytes`. In `information_schema.fe_metrics`, it is named `process_memory_bytes`.
+  - The value is `-1` if RSS cannot be read, for example, on an operating system other than Linux.
+
+## `process_memory_ratio`
+
+- Unit: Percent
+- Type: Instantaneous
+- Description: `process_memory_bytes` as a percentage of the memory limit of the FE process, from 0 to 100, rounded to two decimal places. The memory limit is the cgroup memory limit of the FE process (for example, the memory limit of its container) when one is set and is lower than the physical memory of the machine. Otherwise, it is the physical memory of the machine.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_process_memory_ratio`. In `information_schema.fe_metrics`, it is named `process_memory_ratio`.
+  - Unlike `heap_memory_ratio`, this metric also follows the memory outside the Java heap. It does not show how full the heap is once the heap has been used throughout.
+  - The memory limit is read once, when the FE starts. A limit that is changed while the FE is running takes effect in this metric after the FE is restarted.
+  - A memory limit that is set only on a parent cgroup, and not on the cgroup of the FE process itself, is not detected.
+  - The value is `-1` if RSS or the memory limit cannot be read, for example, on an operating system other than Linux.
 
 ## `process_thread_num`
 

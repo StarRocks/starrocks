@@ -216,6 +216,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
   - 自 2.4 版本起，该参数默认值由 `true` 变更为 `false`。自 3.1 版本起，该参数由静态变为动态。
 - 引入版本：-
 
+### enable_distinct_agg_output_new_keys
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：DISTINCT 聚合的最终阶段是否在 key 首次插入哈希集合时就立即输出该 key，而不是等全部输入到达后再输出整个哈希集合。仅在聚合没有 LIMIT 和 HAVING 谓词、且不使用 Spill、Query Cache 和按 bucket 处理时生效。正在运行的查询使用其启动时读取到的值。生效时，该聚合的 Query Profile 中会显示 `OutputNewKeys: true`。
+- 引入版本：-
+
 ### enable_bitmap_index_memory_page_cache
 
 - 默认值：true
@@ -287,6 +296,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：是否为 Ordinal index 开启 Memory Cache。Ordinal index 是行号到数据 page position 的映射，可以加速 Scan。
+- 引入版本：-
+
+### enable_roaring_container_walk
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：将 Roaring Bitmap 转换为行区间时，是否直接读取 CRoaring 的 container。扫描时应用主键表的删除向量，以及读取 Bitmap 索引、倒排索引、向量索引命中的行时，都会做这一转换。开启时按 container（run、数组或 bitset）转换，不逐行解码，可以降低扫描含删除行的 Segment 的 CPU 开销。设为 `false` 时改用 CRoaring 的公开迭代器逐行解码，结果相同。仅在怀疑转换结果有误（例如升级 CRoaring 之后）时设为 `false`。
 - 引入版本：-
 
 ### enable_spill_sort_events
@@ -1104,7 +1122,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Boolean
 - 单位：-
 - 是否动态：是
-- 描述：顶层向量索引缓存未命中时，是否让当前查询回退到暴力检索，同时在后台将索引加载到缓存中。同一索引的并发 miss 共享一个后台加载任务，并在索引就绪前继续使用暴力检索。设置为 `false` 时，缓存未命中会同步加载索引。仅当预期冷加载延迟高于暴力检索成本，并且缓存容量足以容纳查询工作集时，才建议开启。运行时修改对之后初始化的向量索引 reader 生效。
+- 描述：顶层向量索引缓存未命中时，是否让当前查询回退到暴力检索，同时在后台将索引加载到缓存中。同一索引的并发 miss 共享一个后台加载任务，并在索引就绪前继续使用暴力检索。设置为 `false` 时，缓存未命中会同步加载索引，但只在查询确实要走索引检索时才加载：如果过滤后的候选行少到可以直接精确计算距离（不超过查询的 `k`，或不超过 Segment 总行数的 `vector_index_brute_selectivity_threshold` 比例），查询不会把索引加载到缓存中。仅当预期冷加载延迟高于暴力检索成本，并且缓存容量足以容纳查询工作集时，才建议开启。运行时修改对之后初始化的向量索引 reader 生效。
 - 引入版本：v4.2.0
 
 ### vector_index_cache_async_load_threads
@@ -1158,7 +1176,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Double
 - 单位：比例
 - 是否动态：是
-- 描述：带残余标量过滤条件的向量查询从过滤式 HNSW 遍历切换为精确计算的选择率阈值。如果匹配行数不超过 Segment 总行数的该比例，StarRocks 会直接对过滤后的候选项计算距离。设置为 `0` 可禁用该比例判断；候选数量不大于查询 `k` 时的独立短路仍然生效。
+- 描述：带过滤条件的向量查询从过滤式 HNSW 遍历切换为精确计算的选择率阈值。标量过滤条件、删除条件或倒排索引（全文检索）过滤条件缩小候选集时生效。如果匹配行数不超过 Segment 总行数的该比例，StarRocks 会直接对过滤后的候选项计算距离。设置为 `0` 可禁用该比例判断；候选数量不大于查询 `k` 时的独立短路仍然生效。
 - 引入版本：v4.2.0
 
 ### enable_vector_index_topk_underfill_fallback
@@ -1269,6 +1287,24 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 是否动态：是
 - 描述：控制 random bucketing 大小检查在 Lake metadata 缓存未命中时是否允许回退到对象存储 LIST。`true` 表示回退到 LIST 元数据文件计算 base size（历史行为、估算更准确）；`false` 表示跳过 LIST，直接使用 `base_size = 0`，可减少 LIST object 请求，但因大小估算精度下降，可能使 immutable 标记稍晚触发。
 - 引入版本：4.1.0, 4.0.7, 3.5.15
+
+### enable_check_char_bytes_after_nul
+
+- 默认值：false
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：CHAR 值的第一个 NUL 字节（0x00）之后如果还有非 NUL 字节（例如 `'b\0x'`），导入时是否拒绝该行。CHAR 值到第一个 NUL 字节为止。取值为 `false` 时，导入只保留第一个 NUL 之前的字节，丢弃其后的字节。取值为 `true` 时，这样的行作为错误数据被过滤，导入是否失败由 `max_filter_ratio` 决定（INSERT 由 `enable_insert_strict` 和 `insert_max_filter_ratio` 决定）。第一个 NUL 之后全是 NUL 字节的值，只要不超过列长，无论该参数为 `true` 还是 `false` 都能正常导入，这些 NUL 字节会被丢弃。该参数作用于 INSERT、Stream Load、Broker Load、Routine Load、`FILES()` 和 Pipe，不作用于 Spark Load。各 BE 和 CN 分别使用自己的取值。修改后对之后校验的数据生效，因此修改时正在运行的导入，可能一部分数据按旧值校验，其余按新值校验。
+- 引入版本：-
+
+### enable_simd_csv
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：CSV 读取器将 CSV 数据的行拆分为字段时是否使用 SIMD 指令。该参数只影响 CSV 数据的解析速度，取 `true` 或 `false` 解析出的行相同。修改后对之后打开的数据文件和 Stream Load 作业生效。
+- 引入版本：-
 
 ### enable_stream_load_verbose_log
 

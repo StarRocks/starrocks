@@ -360,14 +360,23 @@ public class PrepareStmtPlanner {
         logicalOlapScanOperator
                 .buildColumnFilters(predicate);
 
-        // update optimized plan partitionIds and tabletIds with predicates
-        optimizedPlan.getOp().setPredicate(predicate);
-        PhysicalOlapScanOperator physicalOlapScanOperator = (PhysicalOlapScanOperator) optimizedPlan.getOp();
-        physicalOlapScanOperator.setSelectedPartitionId(logicalOlapScanOperator.getSelectedPartitionId());
         List<Long> pruneTabletIds = OptDistributionPruner.pruneTabletIds(logicalOlapScanOperator,
                 logicalOlapScanOperator.getSelectedPartitionId());
+        rebindScan(optimizedPlan, logicalOlapScanOperator, predicate, pruneTabletIds);
+    }
 
-        physicalOlapScanOperator.setSelectedTabletId(pruneTabletIds);
+    static void rebindScan(OptExpression scanExpr, LogicalOlapScanOperator pruned, ScalarOperator predicate,
+                           List<Long> tabletIds) {
+        PhysicalOlapScanOperator scan = (PhysicalOlapScanOperator) scanExpr.getOp();
+        // Fragment translation reuses the range scan's size decision. Even when the tablet ID
+        // stays the same, the next EXECUTE can switch between a small tenant and a hot one.
+        if (scan.getTable() instanceof OlapTable table && table.isRangeDistribution()
+                && scanExpr.getLogicalProperty() != null) {
+            scanExpr.setLogicalProperty(scanExpr.getLogicalProperty().withReboundScan(pruned, tabletIds));
+        }
+        scan.setPredicate(predicate);
+        scan.setSelectedPartitionId(pruned.getSelectedPartitionId());
+        scan.setSelectedTabletId(tabletIds);
     }
 
 }

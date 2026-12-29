@@ -354,14 +354,15 @@ Status PaimonScanner::_append_arrow_record_batch_to_chunk(ChunkPtr& chunk) {
             std::min<int64_t>(_max_chunk_size, _arrow_record_batch->num_rows() - _arrow_record_batch_start_idx);
     _chunk_filter.assign(num_rows, 1);
     const auto& materialized_columns = _scanner_ctx->format_scan_context.materialized_columns;
+    // Read Paimon VARCHAR/CHAR (both top-level and nested leaves) without revalidating
+    // declared character counts or StarRocks byte-length defaults, and preserve unbounded
+    // Paimon BYTES/VARBINARY values up to Arrow's signed 32-bit byte limit. Explicit
+    // TYPE_VARBINARY byte bounds (current_type_length > 0) remain enforced.
+    _convert_context.string_max_length = std::numeric_limits<int32_t>::max();
+    _convert_context.binary_default_max_length = std::numeric_limits<int32_t>::max();
     for (size_t i = 0; i < materialized_columns.size(); ++i) {
         SlotDescriptor* slot_desc = materialized_columns[i].slot_desc;
         _convert_context.set_current_column(slot_desc->col_name(), slot_desc->type());
-        if (slot_desc->type().type == TYPE_VARCHAR) {
-            // Read Paimon VARCHAR as STRING, without revalidating its declared character count.
-            // Retain only Arrow UTF-8's signed 32-bit byte limit.
-            _convert_context.current_type_length = std::numeric_limits<int32_t>::max();
-        }
         Column* column = chunk->get_column_raw_ptr_by_slot_id(slot_desc->id());
         const auto arrow_column = _arrow_record_batch->GetColumnByName(std::string(materialized_columns[i].name()));
         if (slot_desc->type().is_file_type()) {

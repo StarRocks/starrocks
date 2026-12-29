@@ -28,6 +28,10 @@
 #include "base/container/raw_container.h"
 #include "common/statusor.h"
 
+namespace arrow {
+class Buffer;
+} // namespace arrow
+
 namespace starrocks {
 class WritableFile;
 class PriorityThreadPool;
@@ -39,18 +43,27 @@ namespace starrocks::formats {
 // NOT thread-safe
 class AsyncFlushOutputStream {
 public:
-    inline static const int64_t BUFFER_MAX_SIZE = 16L * 1024 * 1024; // 16MB
+    inline static const int64_t BUFFER_MAX_SIZE = 16L * 1024 * 1024;     // 16MB
+    inline static const int64_t INITIAL_SMALL_RESERVE_SIZE = 64L * 1024; // 64KB
 
     class SliceChunk {
     public:
         using Buffer = raw::RawVector<uint8_t>;
 
-        SliceChunk(int64_t max_size) : max_size_(max_size) {}
+        explicit SliceChunk(int64_t max_size, bool reserve_full = false) : max_size_(max_size) {
+            if (reserve_full && max_size_ > 0) {
+                buffer_.reserve(max_size_);
+            }
+        }
 
         // return the number of bytes appended
         int64_t append(const uint8_t* data, int64_t size);
 
-        bool is_full() { return buffer_.size() == max_size_; }
+        int64_t size() const { return static_cast<int64_t>(buffer_.size()); }
+
+        int64_t capacity() const { return static_cast<int64_t>(buffer_.capacity()); }
+
+        bool is_full() { return static_cast<int64_t>(buffer_.size()) == max_size_; }
 
         bool is_empty() { return buffer_.empty(); }
 
@@ -70,6 +83,9 @@ public:
 
     Status write(const uint8_t* data, int64_t size);
 
+    // Zero-copy fast path for full >= BUFFER_MAX_SIZE slices when backed by a ref-counted Arrow buffer.
+    Status write(const std::shared_ptr<arrow::Buffer>& data);
+
     const std::string& filename() const;
 
     int64_t tell() const { return _total_size; }
@@ -85,6 +101,9 @@ public:
     void enqueue_tasks_and_maybe_submit_task(std::vector<Task> tasks);
 
 private:
+    Task _make_slice_flush_task(SliceChunkPtr chunk, bool allow_sleep_failpoint);
+    void _finish_io_task(const Status& status);
+
     int64_t _total_size{0};
     // Held by shared_ptr so that it outlives the stream. Satisfying the promise hands this object
     // to the waiter, who may destroy it immediately -- AsyncFlushStreamPoller::poll() drops the

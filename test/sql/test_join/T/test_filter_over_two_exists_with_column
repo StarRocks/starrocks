@@ -1,0 +1,13 @@
+-- name: test_filter_over_two_exists_with_column
+-- A filter on an expression combining a column with two uncorrelated EXISTS failed after join reordering with
+-- "slot_id N not found" or "missing statistic of col".
+CREATE DATABASE test_filter_over_two_exists_with_column_${uuid0};
+USE test_filter_over_two_exists_with_column_${uuid0};
+CREATE TABLE t_e (k INT NOT NULL, d DATE, s VARCHAR(20)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_e VALUES (1, '2024-01-01', 'a'), (2, NULL, 'b'), (3, '1970-01-01', NULL);
+SELECT * FROM (SELECT concat(s, EXISTS (SELECT 1 FROM t_e), EXISTS (SELECT 1 FROM t_e t3)) AS c1 FROM t_e) t ORDER BY c1;
+SELECT * FROM (SELECT concat(s, EXISTS (SELECT 1 FROM t_e), EXISTS (SELECT 1 FROM t_e t3)) AS c1 FROM t_e) t WHERE c1 = '0';
+SELECT * FROM (SELECT concat(s, EXISTS (SELECT 1 FROM t_e), EXISTS (SELECT 1 FROM t_e t3)) AS c1 FROM t_e) t WHERE c1 = 'a11';
+SELECT k FROM t_e WHERE concat(s, EXISTS (SELECT 1 FROM t_e), EXISTS (SELECT 1 FROM t_e t3)) = 'b11';
+SELECT * FROM (SELECT k + EXISTS (SELECT 1 FROM t_e) + EXISTS (SELECT 1 FROM t_e t3) AS c1 FROM t_e) t WHERE c1 = 4 ORDER BY c1;
+DROP DATABASE test_filter_over_two_exists_with_column_${uuid0} FORCE;

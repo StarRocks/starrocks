@@ -23,6 +23,7 @@ import com.starrocks.sql.analyzer.AIProviderAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.aiprovider.AlterAIProviderStmt;
 import com.starrocks.sql.ast.aiprovider.CreateAIProviderStmt;
+import com.starrocks.sql.ast.aiprovider.DescAIProviderStmt;
 import com.starrocks.sql.ast.aiprovider.DropAIProviderStmt;
 import com.starrocks.sql.ast.aiprovider.SetDefaultAIProviderStmt;
 import com.starrocks.sql.parser.NodePosition;
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.mockito.Mockito.mock;
@@ -329,5 +331,32 @@ public class AIProviderAnalysisTest {
         Assertions.assertThrows(SemanticException.class, () ->
                 AIProviderAnalyzer.analyze(
                         new SetDefaultAIProviderStmt("", NodePosition.ZERO), context()));
+    }
+
+    @Test
+    public void testRejectsInvalidProviderNameOnCreateWhileAllowingLegacyManagement() {
+        for (String valid : List.of("p1", "_p1", "a".repeat(64))) {
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new CreateAIProviderStmt(false, valid, "embedding", validEmbedding(), null, NodePosition.ZERO),
+                    context()));
+        }
+        for (String invalid : List.of("*", "1bad", "_", "CHAT-PROD", "a".repeat(65))) {
+            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
+                    new CreateAIProviderStmt(false, invalid, "embedding", validEmbedding(), null, NodePosition.ZERO),
+                    context()));
+        }
+        // Management statements keep accepting persisted legacy names (e.g. from 4.2.0) so they can be inspected/dropped.
+        for (String legacy : List.of("CHAT-PROD", "*")) {
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new AlterAIProviderStmt(false, legacy, new LinkedHashMap<>(Map.of("model", "m2")),
+                            NodePosition.ZERO),
+                    context()));
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new DropAIProviderStmt(false, legacy, NodePosition.ZERO), context()));
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new SetDefaultAIProviderStmt(legacy, NodePosition.ZERO), context()));
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new DescAIProviderStmt(legacy, NodePosition.ZERO), context()));
+        }
     }
 }

@@ -296,7 +296,7 @@ CONF_mInt32(lake_replication_max_parallel_files_per_tablet, "4");
 // Minimum number of files required to enable parallel copy in lake-to-lake replication.
 // Set to 0 to force disable parallel copy.
 CONF_mInt32(lake_replication_parallel_copy_min_file_count, "2");
-// Allow compatible scalar add/drop histories in shared-data replication snapshots.
+// Allow compatible value column add/drop histories in shared-data replication snapshots.
 CONF_mBool(lake_replication_enable_light_schema_change, "false");
 // Number of threads in the dedicated thread pool used by lake replication for per-file copy.
 // The fixed default bounds per-copy read buffers independently of CPU count. 0 means
@@ -715,6 +715,24 @@ CONF_mBool(chaos_test_enable_random_compaction_strategy, "false");
 
 CONF_Bool(enable_check_string_lengths, "true");
 
+// Whether a load rejects a row whose CHAR value holds a byte other than NUL after a NUL byte, such as 'b\0x'. A CHAR
+// value ends at its first NUL. When false, the load keeps the bytes before the first NUL and drops the others. NUL bytes
+// alone after the first NUL are accepted and dropped either way. Covers the loads that write through the table sink
+// (INSERT, Stream Load, Broker Load, Routine Load, FILES() and pipes), not Spark Load. The sink reads the value once per
+// chunk, so a change applies to the chunks validated after it, including chunks of loads that are running.
+CONF_mBool(enable_check_char_bytes_after_nul, "false");
+
+// Whether the CSV reader uses SIMD compares to split rows into fields: to find the column delimiters of a row when the
+// column delimiter is one character, and, when an enclose or escape character is set, to skip the bytes of a field that
+// are none of the delimiter, enclose and escape characters. When false it uses one memchr per field, or looks at one
+// byte at a time when an enclose or escape character is set. Rows of long fields, 256 bytes a field and more, are split
+// with one memchr per field whatever the value: that is the faster way for them. Only the speed differs: the parsed
+// rows are the same either way. This covers CSV data in loading and in queries on files, and Hive text files that set
+// neither an enclose nor an escape character (with one set, Hive text files are split by other code, which this does
+// not change). A change applies to readers created after it, that is, to files and Stream Load pipes opened from then
+// on.
+CONF_mBool(enable_simd_csv, "true");
+
 // Max row source mask memory bytes, default is 200M.
 // Should be smaller than compaction_mem_limit.
 // When the row source mask buffer exceeds this, it will be persisted to a temporary file on the disk.
@@ -951,9 +969,11 @@ CONF_mBool(enable_lake_segment_metadata_filter, "true");
 // those whose data pages are all dictionary-encoded -- asynchronously, without waiting for them. The reads then join
 // those fills instead of fetching one page after another. The bitmap index lookups of EQ and IN predicates likewise
 // ask for the dictionary pages of all their values at once, and then for the pages of all the bitmaps they selected,
-// before reading them. Takes effect only for queries and only while the remote I/O scheduler is enabled and
-// initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed, the scan reads its index pages
-// as before. Independent of lake_scan_parallel_segment_open.
+// before reading them. So do the row lookups of a global late materialization: they ask for the ordinal index roots
+// and dictionary pages of the looked-up columns of all the segments they read, and then for the pages that hold the
+// looked-up rows, before reading any segment. Takes effect only for queries and only while the remote I/O scheduler is
+// enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed, the scan or lookup
+// reads its pages as before. Independent of lake_scan_parallel_segment_open.
 CONF_mBool(lake_scan_warm_index, "true");
 
 // When a prepared-split scan's main morsel queue is momentarily empty (its seed page-pruning is still
@@ -2521,6 +2541,9 @@ CONF_Int64(local_exchange_buffer_mem_limit_per_driver, "134217728"); // 128MB
 CONF_mBool(local_exchange_buffer_mem_limit_by_consumer_dop, "true");
 // only used for test. default: 128M
 CONF_mInt64(streaming_agg_limited_memory_size, "134217728");
+// Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted, instead of
+// outputting the whole hash set after all input arrived. Only without LIMIT, HAVING, spill and query cache.
+CONF_mBool(enable_distinct_agg_output_new_keys, "true");
 // mem limit for partition hash join probe side buffer
 CONF_mInt64(partition_hash_join_probe_limit_size, "134217728");
 // pipeline streaming aggregate chunk buffer size
@@ -2738,6 +2761,11 @@ CONF_mInt32(config_tenann_default_build_threshold, "0");
 // Set to true to enable socket_keepalive option in brpc
 CONF_mBool(brpc_socket_keepalive, "false");
 CONF_mBool(apply_del_vec_after_all_index_filter, "true");
+// Convert a roaring bitmap such as a delete vector to row ranges by reading CRoaring's containers directly
+// (roaring2range). That depends on CRoaring's internal container layout. false falls back to CRoaring's public
+// iterator: the same result, but every row is decoded. Turn it off if the container walk is suspected to be wrong,
+// for example after a CRoaring upgrade.
+CONF_mBool(enable_roaring_container_walk, "true");
 
 // connector sink memory watermark
 CONF_mDouble(connector_sink_mem_high_watermark_ratio, "0.3");

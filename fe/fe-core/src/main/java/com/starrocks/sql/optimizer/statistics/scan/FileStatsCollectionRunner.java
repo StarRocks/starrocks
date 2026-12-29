@@ -98,8 +98,13 @@ final class FileStatsCollectionRunner {
         ExternalScanStatsCache cache = queryCache(request);
         Statistics collected = cache.collected(cacheKey);
         if (collected != null) {
-            Tracers.record(Tracers.Module.EXTERNAL, traceKey, "reused");
-            return plan.requestView().apply(collected);
+            // a report the request's view cannot map (another scan's predicate) is not reused: collected again
+            Statistics view = plan.requestView().apply(collected);
+            if (view != null) {
+                Tracers.record(Tracers.Module.EXTERNAL, traceKey, "reused");
+                return view;
+            }
+            Tracers.record(Tracers.Module.EXTERNAL, traceKey, "not reused: report not mapped");
         }
         if (cache.timedOut(cacheKey, budget)) {
             // the same scan derived again in this query: it would run out of time again
@@ -128,9 +133,14 @@ final class FileStatsCollectionRunner {
             Tracers.record(Tracers.Module.EXTERNAL, traceKey, "declined while collecting");
             return null;
         }
+        Statistics view = plan.requestView().apply(statistics);
+        if (view == null) {
+            decline(DeclineReason.PREDICATE_NOT_ABSORBED, "report not mapped onto the request");
+            return null;
+        }
         Tracers.record(Tracers.Module.EXTERNAL, traceKey, "collected");
         cache.remember(cacheKey, statistics);
-        return plan.requestView().apply(statistics);
+        return view;
     }
 
     private void decline(DeclineReason reason, String detail) {

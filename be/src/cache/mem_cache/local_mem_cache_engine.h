@@ -116,6 +116,9 @@ public:
     // Get the release evict count.
     virtual size_t release_evict_count() const = 0;
 
+    // Get the count of entries evicted without a single hit since they were inserted.
+    virtual size_t evict_unused_count() const { return 0; }
+
     // Remove all cache entries that are not actively in use.
     virtual Status prune() = 0;
 };

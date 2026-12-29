@@ -40,6 +40,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.io.JsonWriter;
 import com.starrocks.ha.BDBHA;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.persist.image.ProtoEnums;
 import com.starrocks.persist.proto.FrontendPB;
 import com.starrocks.server.GlobalStateMgr;
@@ -79,6 +80,9 @@ public class Frontend extends JsonWriter {
     private int heartbeatRetryTimes = 0;
 
     private float heapUsedPercent;
+    // The heap_memory_ratio metric the FE reported in its latest successful heartbeat; unknown until then. Not
+    // persisted: the leader learns it from its own heartbeats.
+    private double heapMemoryRatio = ProcessMemoryStats.UNKNOWN;
     private int cpuCores;
     // Reported by the FE's latest successful heartbeat; see FrontendHbResponse. Not persisted: every leader learns
     // it from its own heartbeats.
@@ -154,6 +158,10 @@ public class Frontend extends JsonWriter {
         return heapUsedPercent;
     }
 
+    public double getHeapMemoryRatio() {
+        return heapMemoryRatio;
+    }
+
     public void updateHost(String host) {
         this.host = host;
     }
@@ -205,6 +213,7 @@ public class Frontend extends JsonWriter {
             heartbeatErrMsg = "";
             heartbeatRetryTimes = 0;
             heapUsedPercent = hbResponse.getHeapUsedPercent();
+            heapMemoryRatio = hbResponse.getHeapMemoryRatio();
             cpuCores = hbResponse.getCpuCores();
             macAddress = hbResponse.getMacAddress();
             rebuildsLakeIndexPayload = hbResponse.rebuildsLakeIndexPayload();

@@ -107,6 +107,11 @@ struct ColumnWriterOptions {
 
     std::string field_name;
     const FlatJsonConfig* flat_json_config = nullptr;
+    // For a nullable fixed-length column: write zeros into the value slots of NULL rows wherever they hold anything
+    // else. Page format v2 stores the value slot of every row, and NullableColumn::append_nulls() leaves those slots
+    // uninitialized, so they carry leftover bytes that compress poorly. Set for flat JSON sub-columns from the table
+    // property flat_json.zero.null.slots.
+    bool zero_null_slots = false;
 
     // compression dict column-level compression dictionary (a ZSTD dictionary). Set true (via segment_writer from
     // the tablet schema, or propagated to flat-JSON sub-columns) to build a
@@ -147,6 +152,7 @@ struct ColumnWriterOptions {
         oss << "is_compaction=" << is_compaction << ", ";
         oss << "need_flat=" << need_flat << ", ";
         oss << "field_name=\"" << field_name << "\", ";
+        oss << "zero_null_slots=" << zero_null_slots << ", ";
         oss << "use_zstd_compression=" << use_zstd_compression << ", ";
         oss << "zstd_compression_dict_min_gain=" << zstd_compression_dict_min_gain << ", ";
         oss << "flat_json_config=" << (flat_json_config ? flat_json_config->to_string() : "null");
@@ -249,6 +255,12 @@ public:
     Status append(const Column& column) override;
     Status append(const Column&, const Buffer<Slice>& data);
 
+    // When a NULL row among |count| values of |field_size| bytes holds anything but zero, writes to |dst| a copy of
+    // the values with those of the NULL rows set to zero and returns true. Otherwise returns false and leaves |dst|
+    // alone. Public for tests, which call it with every value width.
+    static bool zero_null_slots_of_block(const uint8_t* src, const uint8_t* null_flags, size_t count, size_t field_size,
+                                         uint8_t* dst);
+
     // Write offset column, it's only used in ArrayColumn
     Status append_array_offsets(const Column& column);
 
@@ -317,6 +329,11 @@ private:
     }
 
     Status _append(const uint8_t* data, const uint8_t* null_flags, size_t count, bool has_null);
+
+    // Hands |count| values to the page builder a block at a time, with the value slots of NULL rows set to zero in the
+    // blocks where they hold anything else, and returns how many the page took.
+    size_t _add_values_zeroing_null_slots(const uint8_t* data, const uint8_t* null_flags, size_t count,
+                                          size_t field_size);
 
     Status _write_data_page(Page* page);
 
@@ -406,6 +423,10 @@ private:
     int _effective_compression_level() const;
 
     Buffer<Slice> _slice_buf;
+
+    // ColumnWriterOptions::zero_null_slots on a nullable column of a fixed-length type, whose v2 pages encode the
+    // value slots of NULL rows.
+    bool _zero_null_slots = false;
 };
 
 } // namespace starrocks

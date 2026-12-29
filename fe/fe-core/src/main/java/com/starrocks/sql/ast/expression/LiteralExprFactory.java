@@ -67,7 +67,8 @@ public final class LiteralExprFactory {
                 case BINARY:
                 case VARBINARY:
                 case HLL:
-                    literalExpr = new StringLiteral(value);
+                    // A CHAR literal stays typed CHAR so that it compares with CHAR semantics.
+                    literalExpr = StringLiteral.forColumnType(value, type);
                     break;
                 case DATE:
                 case DATETIME:

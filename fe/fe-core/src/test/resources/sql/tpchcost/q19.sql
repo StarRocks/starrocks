@@ -20,7 +20,7 @@ EXCHANGE ID: 08
 UNPARTITIONED
 
 7:AGGREGATE (update serialize)
-|  output: sum(6: L_EXTENDEDPRICE * 1.0 - 7: L_DISCOUNT)
+|  output: sum(6: L_EXTENDEDPRICE * (1.0 - 7: L_DISCOUNT))
 |  group by:
 |
 6:Project

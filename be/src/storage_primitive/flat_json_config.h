@@ -49,12 +49,25 @@ public:
     int64_t get_flat_json_config_version() const { return _flat_json_config_version; }
     void set_flat_json_config_version(int64_t version) { _flat_json_config_version = version; }
 
+    // flat_json.zero.null.slots: whether the value slots of the NULL rows of flat JSON sub-columns are written as zero
+    // wherever they hold anything else. Off unless the table turns it on.
+    bool zero_null_slots() const { return _zero_null_slots; }
+    void set_zero_null_slots(bool zero_null_slots) { _zero_null_slots = zero_null_slots; }
+
     void to_pb(FlatJsonConfigPB* flat_json_config_pb) {
         flat_json_config_pb->set_flat_json_enable(_flat_json_enable);
         flat_json_config_pb->set_flat_json_null_factor(_flat_json_null_factor);
         flat_json_config_pb->set_flat_json_sparsity_factor(_flat_json_sparsity_factor);
         flat_json_config_pb->set_flat_json_max_column_max(_flat_json_max_column_max);
         flat_json_config_pb->set_version(_flat_json_config_version);
+        // Written only when on: a config left at the default then serializes exactly as one written before the
+        // field existed, and tablet merge, which compares the bytes, sees the two as the same config. Cleared when
+        // off, so a message that held true does not keep it.
+        if (_zero_null_slots) {
+            flat_json_config_pb->set_zero_null_slots(true);
+        } else {
+            flat_json_config_pb->clear_zero_null_slots();
+        }
     }
 
     // Update function using another FlatJsonConfig
@@ -62,18 +75,21 @@ public:
         update(config.is_flat_json_enabled(), config.get_flat_json_null_factor(),
                config.get_flat_json_sparsity_factor(), config.get_flat_json_max_column_max());
         _flat_json_config_version = config.get_flat_json_config_version();
+        _zero_null_slots = config.zero_null_slots();
     }
 
     void update(const TFlatJsonConfig& config) {
         update(config.flat_json_enable, config.flat_json_null_factor, config.flat_json_sparsity_factor,
                config.flat_json_column_max);
         _flat_json_config_version = config.__isset.version ? config.version : 0;
+        _zero_null_slots = config.__isset.zero_null_slots && config.zero_null_slots;
     }
 
     void update(const FlatJsonConfigPB& flat_json_config_pb) {
         update(flat_json_config_pb.flat_json_enable(), flat_json_config_pb.flat_json_null_factor(),
                flat_json_config_pb.flat_json_sparsity_factor(), flat_json_config_pb.flat_json_max_column_max());
         _flat_json_config_version = flat_json_config_pb.has_version() ? flat_json_config_pb.version() : 0;
+        _zero_null_slots = flat_json_config_pb.has_zero_null_slots() && flat_json_config_pb.zero_null_slots();
     }
 
     // Copy Assignment
@@ -84,6 +100,7 @@ public:
             _flat_json_sparsity_factor = other._flat_json_sparsity_factor;
             _flat_json_max_column_max = other._flat_json_max_column_max;
             _flat_json_config_version = other._flat_json_config_version;
+            _zero_null_slots = other._zero_null_slots;
         }
         return *this;
     }
@@ -103,7 +120,8 @@ public:
         oss << "flat_json_null_factor=" << _flat_json_null_factor << ", ";
         oss << "flat_json_sparsity_factor=" << _flat_json_sparsity_factor << ", ";
         oss << "flat_json_max_column_max=" << _flat_json_max_column_max << ", ";
-        oss << "version=" << _flat_json_config_version;
+        oss << "version=" << _flat_json_config_version << ", ";
+        oss << "zero_null_slots=" << (_zero_null_slots ? "true" : "false");
         oss << "}";
         return oss.str();
     }
@@ -114,5 +132,6 @@ private:
     double _flat_json_sparsity_factor = 0;
     int _flat_json_max_column_max = 0;
     int64_t _flat_json_config_version = 0;
+    bool _zero_null_slots = false;
 };
 } // namespace starrocks

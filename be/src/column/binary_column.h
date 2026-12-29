@@ -240,7 +240,9 @@ public:
 
     size_t byte_size(size_t idx) const override { return _offsets[idx + 1] - _offsets[idx] + sizeof(uint32_t); }
 
-    Slice get_slice(size_t idx) const {
+    // Forced inline: it is called once per row in many loops, and since the offsets became AdaptiveOffsets GCC often
+    // leaves its two width branches out of line.
+    ALWAYS_INLINE Slice get_slice(size_t idx) const {
         const uint8_t* base = _data_base();
         return _offsets.visit_storage([&](const auto& offsets) -> Slice {
             const auto offset = offsets[idx];

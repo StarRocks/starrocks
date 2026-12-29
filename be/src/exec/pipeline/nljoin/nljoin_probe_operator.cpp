@@ -136,7 +136,13 @@ Status NLJoinProbeOperator::reset_state(starrocks::RuntimeState* state, const st
 }
 
 bool NLJoinProbeOperator::has_output() const {
-    return _join_stage != JoinStage::Finished;
+    if (_join_stage == JoinStage::Finished) {
+        return false;
+    }
+    // A successful null pull counts as progress in the driver. While waiting for probe input,
+    // only request a pull for buffered rows or to advance the join at EOS or on an empty build.
+    return !_is_curr_probe_chunk_finished() || _output_accumulator.has_pending_data() || _input_finished ||
+           _skip_probe();
 }
 
 bool NLJoinProbeOperator::need_input() const {
@@ -151,7 +157,7 @@ bool NLJoinProbeOperator::need_input() const {
 }
 
 bool NLJoinProbeOperator::is_finished() const {
-    return (_input_finished || _skip_probe()) && !has_output();
+    return _join_stage == JoinStage::Finished;
 }
 
 Status NLJoinProbeOperator::set_finishing(RuntimeState* state) {

@@ -151,6 +151,14 @@ http://${BE_HOST}:${BE_HTTP_PORT}/api/datacache/stat
     "page_cache_hit_count_last_minute": 11196,
     "page_cache_miss_count_last_minute": 9982,
     "page_cache_hit_rate_last_minute": 0.53,
+    "page_cache_insert_count": 153126,
+    "page_cache_evict_unused_count": 91875,
+    "page_cache_data_bytes": 10610000000,
+    "page_cache_data_lookup_count": 412000,
+    "page_cache_data_hit_count": 262000,
+    "page_cache_index_bytes": 53052377,
+    "page_cache_index_lookup_count": 18016,
+    "page_cache_index_hit_count": 14890,
     "block_cache_status": "NORMAL",
     "block_cache_disk_quota_bytes": 214748364800,
     "block_cache_disk_used_bytes": 11371020288,
@@ -192,6 +200,14 @@ http://${BE_HOST}:${BE_HTTP_PORT}/api/datacache/stat
 | page_cache_hit_count_last_minute  | 最近一分钟内 Page Cache 的命中次数。  |
 | page_cache_miss_count_last_minute  | 最近一分钟内 Page Cache 的未命中次数。  |
 | page_cache_hit_rate_last_minute  | 最近一分钟内 Page Cache 的命中率。  |
+| page_cache_insert_count | 写入 Page Cache 的条目数。 |
+| page_cache_evict_unused_count | 自写入 Page Cache 后从未命中就被淘汰的条目数。 |
+| page_cache_data_bytes | Page Cache 中列数据页占用的内存。 |
+| page_cache_data_lookup_count | 读取列数据页时查找 Page Cache 的次数。 |
+| page_cache_data_hit_count | 读取列数据页时命中 Page Cache 的次数。 |
+| page_cache_index_bytes | Page Cache 中索引页和字典页占用的内存。 |
+| page_cache_index_lookup_count | 读取索引页和字典页时查找 Page Cache 的次数。 |
+| page_cache_index_hit_count | 读取索引页和字典页时命中 Page Cache 的次数。 |
 | block_cache_status  | Block Cache 的状态，包括：`NORMAL`：实例运行正常。`ABNORMAL`：无法从缓存中读取或写入数据，需要通过日志定位问题。`UPDATING`：实例正在更新中，例如在线扩缩容时的更新状态。  |
 | block_cache_disk_quota_bytes  | 用户配置的 Block Cache 磁盘缓存容量，单位为字节。  |
 | block_cache_disk_used_bytes  | Block Cache 已使用的磁盘缓存空间，单位为字节。  |

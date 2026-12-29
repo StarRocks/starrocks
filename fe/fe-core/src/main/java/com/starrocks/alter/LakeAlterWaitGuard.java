@@ -50,7 +50,13 @@ public final class LakeAlterWaitGuard {
      * are known only once it commits, and while a partition rejects commits, letting the job go on would keep the
      * whole table from compacting until the job finishes. The current partitions, their scores and the oldest
      * transaction the job waits for are read under the same table read lock; publishing takes the table write lock
-     * while it makes transactions visible and updates the compaction scores.
+     * while it makes transactions visible and updates the compaction scores. For a LakeTableSchemaChangeJobBase job
+     * that transaction may also be an explicit transaction that has not written the table yet, as such a job waits
+     * for those too, and any job waits for a transaction of the database whose table list is still empty
+     * (DatabaseTransactionMgr#isIntersectionNotEmpty), such as an explicit one that has registered with the database but not
+     * yet added the table its statement writes. The message gives the label only of a transaction whose table list
+     * holds the table, and names any other by id only: its label is that of a load the readers of the job (SHOW
+     * ALTER) may not be allowed to see, so only the log carries it.
      */
     public static void cancelIfCommitsRejected(AlterJobV2 job, long watershedTxnId) throws AlterCancelException {
         if (!Config.lake_enable_ingest_slowdown || Config.lake_compaction_score_upper_bound <= 0) {
@@ -60,6 +66,7 @@ public final class LakeAlterWaitGuard {
         long dbId = job.getDbId();
         long tableId = job.getTableId();
         TransactionState waitedFor;
+        boolean waitedForExplicitOnly = false;
         CommitRateLimiter.RejectingPartition partition;
         try (AutoCloseableLock ignored = new AutoCloseableLock(dbId, tableId, LockType.READ)) {
             if (!(stateMgr.getLocalMetastore().getTable(dbId, tableId) instanceof OlapTable table)) {
@@ -76,19 +83,29 @@ public final class LakeAlterWaitGuard {
             }
             waitedFor = stateMgr.getGlobalTransactionMgr().getOldestPreviousRunningTransaction(
                     watershedTxnId, dbId, List.of(tableId));
+            if (waitedFor == null && job instanceof LakeTableSchemaChangeJobBase) {
+                // These jobs also wait for the explicit transactions below the watershed that may still write the
+                // table, whatever tables those have written so far (LakeTableSchemaChangeJobBase#isPreviousLoadFinished).
+                waitedFor = stateMgr.getGlobalTransactionMgr().getOldestExplicitTransactionBefore(watershedTxnId, dbId);
+                waitedForExplicitOnly = true;
+            }
             if (waitedFor == null) {
                 return;
             }
             partition = rejecting.get();
         }
-        String message = String.format(Locale.ROOT, "Cancelled while waiting for transaction %d (label %s, %s) to "
-                        + "finish: commits into partition %d are "
-                        + "rejected because its compaction score %s is above lake_compaction_score_upper_bound %d, "
-                        + "and the table does not compact while this job runs. Retry the ALTER after the transaction "
-                        + "has finished and the partition's compaction score is back under the bound.",
-                waitedFor.getTransactionId(), waitedFor.getLabel(), waitedFor.getTransactionStatus(),
-                partition.partitionId(), partition.compactionScore(), partition.upperBound());
-        LOG.warn("{} job {} on table {}: {}", job.getType(), job.getJobId(), tableId, message);
+        String waitedForText = !waitedForExplicitOnly && waitedFor.getTableIdList().contains(tableId)
+                ? String.format(Locale.ROOT, "transaction %d (label %s, %s)",
+                        waitedFor.getTransactionId(), waitedFor.getLabel(), waitedFor.getTransactionStatus())
+                : String.format(Locale.ROOT, "%s %d, which began before this job,",
+                        waitedForExplicitOnly ? "explicit transaction" : "transaction", waitedFor.getTransactionId());
+        String message = String.format(Locale.ROOT, "Cancelled while waiting for %s to finish: commits into partition "
+                        + "%d are rejected because its compaction score %s is above lake_compaction_score_upper_bound "
+                        + "%d, and the table does not compact while this job runs. Retry the ALTER after the "
+                        + "transaction has finished and the partition's compaction score is back under the bound.",
+                waitedForText, partition.partitionId(), partition.compactionScore(), partition.upperBound());
+        LOG.warn("{} job {} on table {}: {} (label of the transaction: {})", job.getType(), job.getJobId(), tableId,
+                message, waitedFor.getLabel());
         throw new AlterCancelException(message);
     }
 

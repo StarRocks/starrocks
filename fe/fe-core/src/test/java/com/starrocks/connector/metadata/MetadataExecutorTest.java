@@ -62,6 +62,7 @@ import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -325,6 +326,8 @@ public class MetadataExecutorTest {
             @Mock
             public ExecPlan plan(StatementBase statement, ConnectContext context, TResultSinkType sink) {
                 assertSame(job.getContext(), ConnectContext.get());
+                assertNotNull(context.getExecutor());
+                assertSame(statement, context.getExecutor().getParsedStmt());
                 assertFalse(context.getSessionVariable().isEnableSPMRewrite());
                 assertFalse(context.getSessionVariable().isEnableMaterializedViewRewrite());
                 // Planning consumes execution time; each context's own queue wait does not.

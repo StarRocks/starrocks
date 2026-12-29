@@ -39,6 +39,7 @@ import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEProduceOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDecodeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDistributionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
@@ -124,6 +125,11 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
     // fragmentUseDictExprs: record the dict columns used in this fragment, to
     // compute which expressions & dict should save in the fragment
     private OptExpression rewriteImpl(OptExpression optExpression, ColumnRefSet fragmentUsedDictExprs) {
+        if (optExpression.getOp() instanceof PhysicalCTEProduceOperator) {
+            // A CTE producer is the root of its own fragment, like the child of an exchange: it must not inherit the
+            // dict columns of the fragment that holds the CTE anchor, whose dicts it does not carry.
+            fragmentUsedDictExprs = new ColumnRefSet();
+        }
         // should get DecodeInfo before rewrite operator
         DecodeInfo decodeInfo = context.operatorDecodeInfo.get(optExpression.getOp());
         if (decodeInfo == null) {
@@ -293,6 +299,24 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         final DecodeInfo finalInfo = info;
         encodedUnionColumns.union(unionOp.getOutputColumnRefOp().stream().filter(
                 c -> finalInfo.outputStringColumns.contains(c) || finalInfo.usedStringColumns.contains(c)).toList());
+        // outputStringColumns only holds what the union's own projection outputs. A union output the projection
+        // drops (a column only the branch predicates of a split scan OR read) is still encoded in every branch,
+        // so the output itself must be encoded as well. Only do so when every branch supplies an encoded value, an
+        // encoded column or a constant the union dictionary encodes; otherwise the branches disagree on its type.
+        for (int i = 0; i < unionOp.getOutputColumnRefOp().size(); ++i) {
+            final int idx = i;
+            ColumnRefOperator output = unionOp.getOutputColumnRefOp().get(i);
+            if (encodedUnionColumns.contains(output) || !context.stringRefToDictRefMap.containsKey(output)) {
+                continue;
+            }
+            List<ColumnRefOperator> branchColumns =
+                    unionOp.getChildOutputColumns().stream().map(children -> children.get(idx)).toList();
+            if (branchColumns.stream().anyMatch(finalInfo.inputStringColumns::contains) &&
+                    branchColumns.stream().allMatch(c -> finalInfo.inputStringColumns.contains(c) ||
+                            context.unionDictionaryManager.isSupportedConstant(c))) {
+                encodedUnionColumns.union(output);
+            }
+        }
         List<Map<Integer, ConstantOperator>> constantMappings =
                 context.unionDictionaryManager.generateConstantEncodingMap(
                         unionOp.getOutputColumnRefOp(), unionOp.getChildOutputColumns(), encodedUnionColumns);
@@ -641,7 +665,9 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             }
             function = (TableFunction) ExprUtils.getBuiltinFunction(
                     FunctionSet.UNNEST, argTypes, function.getArgNames(), Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+            function = (TableFunction) function.copy();
             function.setIsLeftJoin(tableFunc.getFn().isLeftJoin());
+            function.setIsArrayJoin(tableFunc.getFn().isArrayJoin());
         }
 
         ScalarOperator predicate = rewritePredicate(tableFunc.getPredicate(), inputStringRefs);

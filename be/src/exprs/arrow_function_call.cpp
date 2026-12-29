@@ -36,7 +36,8 @@ struct ArrowCallStubCtx {
     DriverUDFCallStubPools stubs;
 };
 
-ArrowFunctionCallExpr::ArrowFunctionCallExpr(const TExprNode& node) : Expr(node) {}
+ArrowFunctionCallExpr::ArrowFunctionCallExpr(const TExprNode& node)
+        : Expr(node), _null_policy(_fn.__isset.strict && _fn.strict) {}
 
 StatusOr<ColumnPtr> ArrowFunctionCallExpr::evaluate_checked(ExprContext* context, Chunk* chunk) {
     Columns columns(children().size());
@@ -47,9 +48,13 @@ StatusOr<ColumnPtr> ArrowFunctionCallExpr::evaluate_checked(ExprContext* context
     }
 
     FunctionContext* function_context = context->fn_context(_fn_context_index);
-    return _call_stub_ctx->stubs.evaluate(
-            CurrentThread::current().get_driver_id(),
-            [&](int32_t driver_id) { return _build_stub(driver_id, function_context); }, columns, num_rows);
+    const int32_t driver_id = CurrentThread::current().get_driver_id();
+    auto call = [&](const Columns& args, size_t rows) {
+        return _call_stub_ctx->stubs.evaluate(
+                driver_id, [&](int32_t id) { return _build_stub(id, function_context); }, args, rows);
+    };
+    ASSIGN_OR_RETURN(auto rows, _null_policy.select_rows(columns, num_rows));
+    return call_scalar_udf(rows, _type, columns, call);
 }
 
 Status ArrowFunctionCallExpr::prepare(RuntimeState* state, ExprContext* context) {

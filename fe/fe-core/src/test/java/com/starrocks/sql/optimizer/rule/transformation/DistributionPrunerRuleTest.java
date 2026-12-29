@@ -176,6 +176,9 @@ public class DistributionPrunerRuleTest {
                 partition.getSubPartitions();
                 result = Arrays.asList(physicalPartition);
 
+                physicalPartition.hasStorageData();
+                result = true;
+
                 physicalPartition.getQueryableIndex(anyLong);
                 result = index;
 
@@ -280,6 +283,9 @@ public class DistributionPrunerRuleTest {
                 partition.getSubPartitions();
                 result = Arrays.asList(physicalPartition);
 
+                physicalPartition.hasStorageData();
+                result = true;
+
                 physicalPartition.getQueryableIndex(anyLong);
                 result = index;
 
@@ -299,5 +305,61 @@ public class DistributionPrunerRuleTest {
                         .get(0);
 
         assertEquals(tabletIds, ((LogicalOlapScanOperator) optExpression.getOp()).getSelectedTabletId());
+    }
+
+    @Test
+    public void transformSkipsNeverLoadedSubPartitions(@Mocked OlapTable olapTable, @Mocked Partition partition,
+                                                       @Mocked PhysicalPartition neverLoaded,
+                                                       @Mocked PhysicalPartition loaded,
+                                                       @Mocked MaterializedIndex loadedIndex,
+                                                       @Mocked DistributionInfo distributionInfo) {
+        ColumnRefFactory columnRefFactory = new ColumnRefFactory();
+        Map<ColumnRefOperator, Column> scanColumnMap = Maps.newHashMap();
+        ColumnRefOperator column1 = columnRefFactory.create("dealDate", DateType.DATE, false);
+        scanColumnMap.put(column1, new Column("dealDate", DateType.DATE, false));
+
+        LogicalOlapScanOperator operator =
+                new LogicalOlapScanOperator(olapTable, scanColumnMap, Maps.newHashMap(), null, -1, null,
+                        1, Lists.newArrayList(1L), null, false, Lists.newArrayList(), Lists.newArrayList(), null,
+                        false);
+
+        new Expectations() {
+            {
+                olapTable.getPartition(anyLong);
+                result = partition;
+
+                partition.getSubPartitions();
+                result = Arrays.asList(neverLoaded, loaded);
+
+                neverLoaded.hasStorageData();
+                result = false;
+
+                neverLoaded.getQueryableIndex(anyLong);
+                times = 0;
+
+                loaded.hasStorageData();
+                result = true;
+
+                loaded.getQueryableIndex(anyLong);
+                result = loadedIndex;
+
+                partition.getDistributionInfo();
+                result = distributionInfo;
+
+                distributionInfo.getType();
+                result = DistributionInfo.DistributionInfoType.RANDOM;
+
+                loadedIndex.getTabletIdsInOrder();
+                result = Lists.newArrayList(4L, 5L, 6L);
+            }
+        };
+
+        DistributionPruneRule rule = new DistributionPruneRule();
+        OptExpression optExpression =
+                rule.transform(new OptExpression(operator), OptimizerFactory.mockContext(new ColumnRefFactory()))
+                        .get(0);
+
+        assertEquals(Lists.newArrayList(4L, 5L, 6L),
+                ((LogicalOlapScanOperator) optExpression.getOp()).getSelectedTabletId());
     }
 }

@@ -1,0 +1,97 @@
+-- name: test_decimal128_multiply
+create database test_decimal128_multiply_${uuid0};
+-- result:
+-- !result
+use test_decimal128_multiply_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+  k int,
+  d decimal(20,3) NOT NULL,
+  dn decimal(20,3),
+  big decimal(38,0)
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO t VALUES
+  (1, 1.500, NULL, 10000000000000000000),
+  (2, -2.250, 4.000, -3),
+  (3, 0.000, -1.125, 99999999999999999999999999999999999999),
+  (4, 12345678901234567.891, 0.001, NULL);
+-- result:
+-- !result
+select k, d * 2, 2 * d, d * -3 from t order by k;
+-- result:
+1	3.000	3.000	-4.500
+2	-4.500	-4.500	6.750
+3	0.000	0.000	0.000
+4	24691357802469135.782	24691357802469135.782	-37037036703703703.673
+-- !result
+select k, d * dn, dn * d, dn * dn from t order by k;
+-- result:
+1	None	None	None
+2	-9.000000	-9.000000	16.000000
+3	0.000000	0.000000	1.265625
+4	12345678901234.567891	12345678901234.567891	0.000001
+-- !result
+select k, d * cast(1.5 as decimal(20,3)), cast(-0.001 as decimal(20,3)) * dn from t order by k;
+-- result:
+1	2.250000	None
+2	-3.375000	-0.004000
+3	0.000000	0.001125
+4	18518518351851851.836500	-0.000001
+-- !result
+select k, big * 2, 2 * big, big * dn from t order by k;
+-- result:
+1	20000000000000000000	20000000000000000000	None
+2	-6	-6	-12.000
+3	None	None	None
+4	None	None	None
+-- !result
+select count(t.a), sum(t.a) from (select d * 2 as a from t) as t;
+-- result:
+4	24691357802469134.282
+-- !result
+CREATE TABLE t_many (
+  k int NOT NULL,
+  d decimal(20,3) NOT NULL
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 3
+PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO t_many SELECT g, g * 1.137 FROM table(generate_series(1, 100000)) t(g);
+-- result:
+-- !result
+select count(t.a), sum(t.a), min(t.a), max(t.a) from (select d * 2 as a from t_many) as t;
+-- result:
+100000	11370113700.000	2.274	227400.000
+-- !result
+select sum(d * d), sum(d * k) from t_many;
+-- result:
+430929463866546.150000	379005685018950.000
+-- !result
+set sql_mode = 'ERROR_IF_OVERFLOW';
+-- result:
+-- !result
+select k, d * 2, d * dn from t order by k;
+-- result:
+1	3.000	None
+2	-4.500	-9.000000
+3	0.000	0.000000
+4	24691357802469135.782	12345678901234.567891
+-- !result
+select k, big * 2 from t where k <> 3 order by k;
+-- result:
+1	20000000000000000000
+2	-6
+4	None
+-- !result
+select k, big * 2 from t where k = 3;
+-- result:
+[REGEX].*Expr evaluate meet error: The 'mul' operation involving decimal values overflows.*
+-- !result

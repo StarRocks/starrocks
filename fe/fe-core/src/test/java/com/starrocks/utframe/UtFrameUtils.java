@@ -1029,11 +1029,15 @@ public class UtFrameUtils {
         for (String key : consumed) {
             createTableStmtMap.remove(key);
         }
+        GlobalStateMgr gsm = GlobalStateMgr.getCurrentState();
+        // a previous replay's per-scan answers must not serve this one
+        if (gsm.getMetadataMgr() instanceof com.starrocks.connector.MockedMetadataMgr previous) {
+            previous.setReplayScanStatistics(null);
+        }
         if (catalogType.isEmpty()) {
             return;
         }
 
-        GlobalStateMgr gsm = GlobalStateMgr.getCurrentState();
         com.starrocks.connector.MockedMetadataMgr mockedMetadataMgr;
         if (gsm.getMetadataMgr() instanceof com.starrocks.connector.MockedMetadataMgr) {
             mockedMetadataMgr = (com.starrocks.connector.MockedMetadataMgr) gsm.getMetadataMgr();
@@ -1060,6 +1064,8 @@ public class UtFrameUtils {
                 mockedMetadataMgr.registerMockedMetadata(catalog, hiveByCatalog.get(catalog));
             }
         }
+        // the dump's per-scan statistics source answers, so each scan is planned from what the cluster read
+        mockedMetadataMgr.setReplayScanStatistics(replayDumpInfo.getExternalScanStatisticsMap());
     }
 
     // Recover the external catalog that a dumped db.table belongs to, from a catalog.db.table reference in the
@@ -1978,7 +1984,6 @@ public class UtFrameUtils {
             connectContext.getSessionVariable().setEnableQueryCache(false);
             connectContext.getSessionVariable().setEnableLocalShuffleAgg(true);
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
 
             // Disable text based rewrite by default.
             connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(false);

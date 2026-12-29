@@ -247,21 +247,7 @@ public class IcebergPlannerUtils {
 
     public static void configureIcebergSinkPipeline(ExecPlan execPlan, ConnectContext session,
                                                      boolean canUsePipeline) {
-        if (!canUsePipeline) {
-            execPlan.getFragments().get(0).setPipelineDop(1);
-            return;
-        }
-
-        SessionVariable sv = session.getSessionVariable();
-        PlanFragment sinkFragment = execPlan.getFragments().get(0);
-        if (sv.getEnableAdaptiveSinkDop()) {
-            long warehouseId = session.getCurrentComputeResource().getWarehouseId();
-            sinkFragment.setPipelineDop(sv.getSinkDegreeOfParallelism(warehouseId));
-        } else {
-            sinkFragment.setPipelineDop(sv.getParallelExecInstanceNum());
-        }
-        sinkFragment.setHasIcebergTableSink();
-        sinkFragment.disableRuntimeAdaptiveDop();
-        sinkFragment.setForceSetTableSinkDop();
+        DmlPlannerUtils.configureSinkPipeline(execPlan, session, canUsePipeline,
+                PlanFragment::setHasIcebergTableSink, false);
     }
 }

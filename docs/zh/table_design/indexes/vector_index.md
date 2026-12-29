@@ -327,7 +327,7 @@ LIMIT 10
       - 如果`metric_type`是`cosine_similarity`，函数名必须是`approx_cosine_similarity`。
       - 如果`metric_type`是`inner_product`，函数名必须是`approx_inner_product`。
     - `<vector_index_distance_func>`的参数要求：
-      - `constant_array`必须是一个与向量索引`dim`匹配的常量`ARRAY<FLOAT>`。
+      - `constant_array`必须是一个与向量索引`dim`匹配的常量`ARRAY<FLOAT>`。自 v4.2 起，在预准备语句中也可以写成 `CAST(? AS ARRAY<FLOAT>)`，参见[使用预准备语句执行向量搜索](#使用预准备语句执行向量搜索)。
       - `vector_column`必须是与向量索引对应的列。
   - ORDER方向要求：
     - 如果`metric_type`是`l2_distance`，顺序必须是`ASC`。
@@ -335,7 +335,7 @@ LIMIT 10
     - 如果`metric_type`是`inner_product`，顺序必须是`DESC`。
   - 必须有`LIMIT N`子句。
 - **谓词要求：**
-  - 所有谓词必须是`<vector_index_distance_func>`表达式，通过`AND`和比较运算符（`>`或`<`）组合。比较运算符的方向必须与`ASC`/`DESC`顺序一致。具体来说：
+  - `<vector_index_distance_func>` 上的谓词必须是范围条件，多个条件之间用 `AND` 连接，比较运算符的方向必须与 `ASC`/`DESC` 顺序一致。如果 `<vector_index_distance_func>` 上的谓词不满足以下要求，则不会使用向量索引。具体来说：
   - 要求1：
     - 如果`metric_type`是`l2_distance`：`col_ref <= constant`。
     - 如果`metric_type`是`cosine_similarity`：`col_ref >= constant`。
@@ -345,7 +345,8 @@ LIMIT 10
       - `CAST(approx_l2_distance(v1, [1,2,3]) AS FLOAT)`
       - `CAST(approx_l2_distance(v1, [1,2,3]) AS DOUBLE)`
   - 要求2：
-    - 谓词必须使用`AND`，每个子谓词满足要求1。
+    - `<vector_index_distance_func>` 上的谓词必须使用`AND`，每个子谓词满足要求1。
+  - 自 v4.2 起，`WHERE` 子句中还可以包含不引用 `<vector_index_distance_func>` 的条件，例如 `id = 1`，查询仍会使用向量索引，参见[标量-向量联合搜索](#标量-向量联合搜索)。在更早的版本中，只有所有谓词都是满足上述要求的 `<vector_index_distance_func>` 表达式时，才会使用向量索引。
 
 #### 准备
 
@@ -418,21 +419,42 @@ ORDER BY approx_l2_distance([1,1,1,1,1], vector)
 LIMIT 1;
 ```
 
+自 v4.2 起，这类查询也会使用向量索引。距离的范围条件按[范围搜索](#范围搜索)中的方式下推到索引，其他条件在向量搜索之前计算。在每个 Segment 内，StarRocks 按以下步骤处理：
+
+1. 计算可以下推到存储层的条件，得到精确的匹配行集合。
+2. 只在匹配行中搜索向量索引，不满足条件的行不会占用该 Segment 的结果名额。
+3. 如果匹配行数不超过该 Segment 请求的候选数量（`LIMIT` 乘以 [`k_factor`](#调整候选数量和结果精排)），或者不超过 Segment 总行数的一定比例（由 BE 参数 [`vector_index_brute_selectivity_threshold`](../../administration/configuration/BE_parameters/query_loading.md#vector_index_brute_selectivity_threshold) 指定，默认值为 `0.01`），则不搜索索引，直接计算所有匹配行的精确距离。匹配行很少时，精确计算比搜索索引更快。
+
+无法下推到存储层的条件（例如涉及多列的 `col_a + col_b > 50`）和 Join 产生的运行时过滤器，要在每个 Segment 的向量搜索之后才计算；第 2 步的向量搜索也可能返回少于请求数量的行。这些情况下，查询返回的行数可能少于 `LIMIT`。如需避免，可以将 BE 参数 [`enable_vector_index_topk_underfill_fallback`](../../administration/configuration/BE_parameters/query_loading.md#enable_vector_index_topk_underfill_fallback) 设为 `true`：对于带这类条件的查询，StarRocks 不再搜索索引，改为计算精确距离；第 2 步返回的行数少于请求数量时，StarRocks 会对匹配行重新计算精确距离。重新计算只适用于不带距离范围条件的查询。精确计算消耗的 CPU 资源更多，因此该参数默认为 `false`。
+
 ##### 范围搜索
 
 您可以对向量数据执行范围搜索。
 
-以下示例将`score < 40`条件下推到索引中，并通过`score`范围过滤向量。
+以下示例将`score <= 40`条件下推到索引中，并通过`score`范围过滤向量。
 
 ```SQL
 SELECT * FROM (
     SELECT id, approx_l2_distance([1,1,1,1,1], vector) score 
     FROM test_hnsw
 ) a 
-WHERE score < 40 
+WHERE score <= 40 
 ORDER BY score 
 LIMIT 1;
 ```
+
+##### 使用预准备语句执行向量搜索
+
+自 v4.2 起，[预准备语句](../../sql-reference/sql-statements/prepared_statement.md)中的向量搜索也可以使用向量索引。查询向量写成 `CAST(? AS ARRAY<FLOAT>)`，以 `'[f1, f2, ...]'` 格式的字符串传入。
+
+```SQL
+PREPARE ann_stmt FROM 'SELECT id, approx_l2_distance(CAST(? AS ARRAY<FLOAT>), vector) AS score FROM test_hnsw ORDER BY score LIMIT 1';
+
+SET @query_vector = '[1,1,1,1,1]';
+EXECUTE ann_stmt USING @query_vector;
+```
+
+字符串中值的个数必须等于向量索引的 `dim`。如果字符串没有用 `[]` 括起来、包含空元素或末尾多一个逗号，或者包含非有限数值（例如 `NaN`），会返回错误。
 
 ##### 精确计算
 

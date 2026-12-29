@@ -684,6 +684,14 @@ public class Column implements Writable, GsonPreProcessable, GsonPostProcessable
         return res;
     }
 
+    /**
+     * The generated-column expression as stored, shared and read-only: its column names may be stale after a rename.
+     * For a reader that needs no column names; others use {@link #getGeneratedColumnExpr(Map)}.
+     */
+    public Expr getStoredGeneratedColumnExpr() {
+        return generatedColumnExpr == null ? null : generatedColumnExpr.getExpr();
+    }
+
     public void setGeneratedColumnExpr(ColumnIdExpr expr) {
         generatedColumnExpr = expr;
     }

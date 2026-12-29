@@ -52,7 +52,7 @@ public class ArrayDistinctAfterAggTest extends PlanTestBase {
     }
 
     /**
-     * array_agg_distinct is registered for numeric, string, date and time only -- see
+     * array_agg_distinct has a limited set of catalog overloads -- see
      * FunctionSet.registerBuiltinArrayAggDistinctFunction. The rule already handles "no such overload"
      * by leaving the aggregation alone, but the lookup uses IS_NONSTRICT_SUPERTYPE_OF, which accepts a
      * match reached through an implicit cast. JSON casts to BOOLEAN, so the lookup returned the BOOLEAN
@@ -92,11 +92,9 @@ public class ArrayDistinctAfterAggTest extends PlanTestBase {
     }
 
     /**
-     * The return-type check guarding the rewrite above must stay narrow: every type
-     * array_agg_distinct is actually registered for resolves to an overload returning the same
-     * ARRAY<T> array_agg returns, so none of them lose the optimization. Type.matchesType is what
-     * keeps this true for the near misses -- it ignores nullability, string length and decimal
-     * precision, and only decimal scale has to agree.
+     * The compatibility check must retain the optimization for supported numeric, string, boolean,
+     * date/datetime and decimal arguments. Catalog presence alone is insufficient (see TIME below),
+     * and decimal bindings need concrete precision/scale before comparison.
      */
     @Test
     public void testRewriteStillAppliesToEverySupportedArgumentType() throws Exception {
@@ -108,6 +106,20 @@ public class ArrayDistinctAfterAggTest extends PlanTestBase {
 
         String sql = "select array_distinct(array_agg(id_bool)) from test_bool group by t1b";
         assertCContains(getFragmentPlan(sql), "array_agg_distinct");
+    }
+
+    @Test
+    public void testTimeKeepsGenericAggregationAndScalarDistinct() throws Exception {
+        // The TIME catalog overload returns ARRAY<DATETIME> and has no dedicated BE kernel. Checking
+        // compatibility must not first overwrite that return type with the requested ARRAY<TIME>.
+        for (String argument : new String[] {"curtime()", "timediff('2026-01-02', '2026-01-01')"}) {
+            String sql = "select array_length(array_distinct(array_agg(" + argument + "))) " +
+                    "from (values (1), (2)) t(x)";
+            String plan = getFragmentPlan(sql);
+            assertNotContains(plan, "array_agg_distinct");
+            assertContains(plan, "array_length(array_distinct(");
+            assertContains(plan, "output: array_agg(");
+        }
     }
 
 }

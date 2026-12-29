@@ -1,0 +1,9 @@
+-- name: test_json_keys_null_argument
+CREATE TABLE t_jk (k INT, j JSON) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_jk VALUES (1, parse_json('{"a": {"b": 1, "c": 2}}')), (2, parse_json('{"a": 1}')), (3, NULL), (4, parse_json('{"x": 1}'));
+SELECT k, json_keys(CASE WHEN k > 100 THEN j END, '$.a') FROM t_jk ORDER BY k;
+SELECT k, json_keys(CASE WHEN k > 100 THEN j END) FROM t_jk ORDER BY k;
+SELECT k, json_keys(IF(k > 100, parse_json('{"a": {"b": 1}}'), NULL), '$.a') FROM t_jk ORDER BY k;
+SELECT k, json_keys(j, CASE WHEN k > 100 THEN '$.a' END) FROM t_jk ORDER BY k;
+SELECT k, json_keys(CASE WHEN k IN (SELECT k + 100 FROM t_jk) THEN j END, '$.a') FROM t_jk ORDER BY k;
+SELECT k, json_keys(j, '$.a') FROM t_jk ORDER BY k;

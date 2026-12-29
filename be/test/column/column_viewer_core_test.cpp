@@ -77,4 +77,14 @@ TEST(ColumnViewerCoreTest, OnlyNullColumnUsesSingletonMask) {
     }
 }
 
+TEST(ColumnViewerCoreTest, IsConstantReportsWhetherRowsReadRowZero) {
+    EXPECT_TRUE(ColumnViewer<TYPE_INT>(ColumnHelper::create_const_column<TYPE_INT>(42, 4)).is_constant());
+    EXPECT_TRUE(ColumnViewer<TYPE_INT>(ColumnHelper::create_const_null_column(4)).is_constant());
+    EXPECT_FALSE(ColumnViewer<TYPE_INT>(ColumnTestHelper::build_column<int32_t>({7, 8, 9})).is_constant());
+
+    auto nulls = NullColumn::create(2, 0);
+    ColumnPtr nullable = NullableColumn::create(ColumnTestHelper::build_column<int32_t>({1, 2}), std::move(nulls));
+    EXPECT_FALSE(ColumnViewer<TYPE_INT>(nullable).is_constant());
+}
+
 } // namespace starrocks

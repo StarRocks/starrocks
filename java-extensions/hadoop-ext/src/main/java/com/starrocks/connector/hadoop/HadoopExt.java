@@ -43,12 +43,17 @@ public class HadoopExt {
     // carrying them is cached even when fs.<scheme>.impl.disable.cache is set, and its cache entries are
     // evicted once idle. Values must be digests, never the credentials themselves.
     public static final String HADOOP_DYNAMIC_CREDENTIAL_PREFIX = "hadoop.dynamic.cred.";
+    public static final String S3A_INPUT_STREAM_TYPE = "fs.s3a.input.stream.type";
+    public static final String S3A_INPUT_STREAM_TYPE_CLASSIC = "classic";
 
     public static HadoopExt getInstance() {
         return INSTANCE;
     }
 
     public void rewriteConfiguration(Configuration conf) {
+        // The hadoop-aws 3.4.3 default, analytics, keeps state for every object read until the FileSystem is closed,
+        // and cached FileSystems live as long as the process.
+        conf.setIfUnset(S3A_INPUT_STREAM_TYPE, S3A_INPUT_STREAM_TYPE_CLASSIC);
     }
 
     public FileSystem bindUGIToFileSystem(FileSystem fs, UserGroupInformation ugi) {

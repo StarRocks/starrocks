@@ -20,8 +20,7 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
-import com.starrocks.catalog.SyncMaterializedViewDefinition;
-import com.starrocks.catalog.SyncMaterializedViewRecoveryException;
+import com.starrocks.catalog.SyncMvDefinitionRecord;
 import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.ConnectContext;
@@ -42,14 +41,14 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Tests the actual loadImage post-load catch policy with real registered, syntax-restored tables. */
+/** Tests the actual loadImage post-load catch policy with real registered tables read from an image. */
 public class SyncMaterializedViewImageRecoveryTest {
     private static final long MV_ID = 100;
     private static StarRocksAssert starRocksAssert;
@@ -75,25 +74,27 @@ public class SyncMaterializedViewImageRecoveryTest {
     }
 
     @Test
-    public void testInvalidAuthoritativeDefinitionFailsImagePostLoad() throws Exception {
+    public void testInvalidDefinitionDoesNotFailImagePostLoad() throws Exception {
         OlapTable recovered = recoveredTable("invalid_new", "missing + 1", true);
         assertEquals(MaterializedIndex.IndexState.NORMAL,
                 recovered.getPhysicalPartitions().iterator().next().getLatestIndex(MV_ID).getState());
-        // Syntax restoration succeeded; semantic recovery must escape BOTH startup catches.
-        assertNotNull(recovered.getIndexMetaByMetaId(MV_ID).getSchema().get(1).getDefineExpr());
-        SyncMaterializedViewRecoveryException failure =
-                assertThrows(SyncMaterializedViewRecoveryException.class, state::postLoadImageWithRecoveryPolicy);
-        assertTrue(failure.getMessage().contains("invalid_new"));
-        assertTrue(failure.getMessage().contains("100"));
-        assertTrue(failure.getMessage().contains("missing"));
+        // Deserialization derives nothing; post-load resolves, and a definition that fails only disables its view.
+        assertNull(recovered.getIndexMetaByMetaId(MV_ID).getSchema().get(1).getDefineExpr());
+        assertDoesNotThrow(state::postLoadImageWithRecoveryPolicy);
+        MaterializedIndexMeta meta = recovered.getIndexMetaByMetaId(MV_ID);
+        assertEquals(MaterializedIndexMeta.SyncMvState.UNRESOLVABLE, meta.getSyncMvStatus().state());
+        assertNull(meta.getSchema().get(1).getDefineExpr());
+        assertEquals(OlapTable.OlapTableState.NORMAL, recovered.getState());
     }
 
     @Test
-    public void testValidAuthoritativeDefinitionAnalyzedBeforeImagePostLoadSucceeds() throws Exception {
+    public void testValidDefinitionResolvedByImagePostLoad() throws Exception {
         OlapTable recovered = recoveredTable("valid_new", "v + 1", true);
         assertDoesNotThrow(state::postLoadImageWithRecoveryPolicy);
+        MaterializedIndexMeta meta = recovered.getIndexMetaByMetaId(MV_ID);
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, meta.getSyncMvStatus().state());
         List<SlotRef> slots = new ArrayList<>();
-        recovered.getIndexMetaByMetaId(MV_ID).getSchema().get(1).getDefineExpr().collect(SlotRef.class, slots);
+        meta.getSchema().get(1).getDefineExpr().collect(SlotRef.class, slots);
         assertEquals(1, slots.size());
         assertEquals(IntegerType.INT, slots.get(0).getType());
         assertEquals(OlapTable.OlapTableState.NORMAL, recovered.getState());
@@ -102,21 +103,14 @@ public class SyncMaterializedViewImageRecoveryTest {
     @Test
     public void testLegacySemanticFailureContinuesImagePostLoad() throws Exception {
         OlapTable recovered = recoveredTable("invalid_legacy", "missing + 1", false);
-        assertNotNull(recovered.getIndexMetaByMetaId(MV_ID).getSchema().get(1).getDefineExpr());
         OlapTable valid = recoveredTable("valid_sibling", "v + 1", true);
         assertDoesNotThrow(state::postLoadImageWithRecoveryPolicy);
         List<SlotRef> slots = new ArrayList<>();
         valid.getIndexMetaByMetaId(MV_ID).getSchema().get(1).getDefineExpr().collect(SlotRef.class, slots);
         assertEquals(IntegerType.INT, slots.get(0).getType());
+        assertEquals(MaterializedIndexMeta.SyncMvState.UNRESOLVABLE,
+                recovered.getIndexMetaByMetaId(MV_ID).getSyncMvStatus().state());
         assertEquals(OlapTable.OlapTableState.NORMAL, recovered.getState());
-    }
-
-    @Test
-    public void testDetachedDefinitionValidationDoesNotMarkImageFailure() throws Exception {
-        OlapTable recovered = recoveredTable("invalid_detached", "missing + 1", true);
-        SemanticException failure = assertThrows(SemanticException.class,
-                () -> recovered.analyzeRollupIndexMeta(recovered.getIndexMetaByMetaId(MV_ID)));
-        assertEquals(SemanticException.class, failure.getClass());
     }
 
     @Test
@@ -131,19 +125,22 @@ public class SyncMaterializedViewImageRecoveryTest {
         assertDoesNotThrow(state::postLoadImageWithRecoveryPolicy);
     }
 
-    private static OlapTable recoveredTable(String name, String expression, boolean authoritative) throws Exception {
+    // A table with a synchronous MV as an image holds it; `recorded` adds the definition record CREATE writes.
+    private static OlapTable recoveredTable(String name, String expression, boolean recorded) throws Exception {
         starRocksAssert.withTable("CREATE TABLE " + name + " (k INT, v INT) DUPLICATE KEY(k) "
                 + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
         OlapTable table = (OlapTable) db.getTable(name);
-        Column projected = new Column("mv_projected", IntegerType.INT);
+        Column projected = new Column("mv_projected", IntegerType.BIGINT);
         projected.setDefineExpr(SqlParser.parseSqlToExpr(expression, SqlModeHelper.MODE_DEFAULT));
         table.setIndexMeta(MV_ID, "definition_mv", List.of(new Column(table.getBaseSchema().get(0)), projected),
                 0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS,
-                authoritative ? null : new OriginStatementInfo("CREATE MATERIALIZED VIEW definition_mv AS SELECT k, "
+                new OriginStatementInfo("CREATE MATERIALIZED VIEW definition_mv AS SELECT k, "
                         + expression + " AS projected FROM " + name, 0));
         MaterializedIndexMeta meta = table.getIndexMetaByMetaId(MV_ID);
-        if (authoritative) {
-            meta.setSyncMvDefinition(SyncMaterializedViewDefinition.capture(meta.getSchema(), null));
+        meta.setDbId(db.getId());
+        if (recorded) {
+            meta.setSyncMvRecord(new SyncMvDefinitionRecord(SqlModeHelper.MODE_DEFAULT,
+                    Map.of("mv_projected", SyncMvDefinitionRecord.recordedType(IntegerType.BIGINT))));
         }
         for (PhysicalPartition physical : table.getPhysicalPartitions()) {
             physical.createRollupIndex(new MaterializedIndex(MV_ID, MaterializedIndex.IndexState.NORMAL));

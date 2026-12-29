@@ -21,6 +21,7 @@ import com.starrocks.catalog.BlackHoleTable;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.ast.expression.Expr;
@@ -374,8 +375,9 @@ public class InsertStmt extends DmlStmt {
     }
 
     public boolean isSpecifyKeyPartition() {
-        return targetTable != null && (targetTable.isHiveTable() || targetTable.isIcebergTable()) &&
-                isStaticKeyPartitionInsert();
+        return targetTable != null
+                && targetTable.getWriteTraits().contains(TableWriteTrait.HIVE_STYLE_STATIC_PARTITION)
+                && isStaticKeyPartitionInsert();
     }
 
     public boolean isStaticKeyPartitionInsert() {

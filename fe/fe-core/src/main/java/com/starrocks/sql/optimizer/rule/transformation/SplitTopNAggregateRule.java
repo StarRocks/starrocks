@@ -77,8 +77,16 @@ public class SplitTopNAggregateRule extends TransformationRule {
         LogicalAggregationOperator agg = input.inputAt(0).getOp().cast();
         LogicalOlapScanOperator scan = input.inputAt(0).inputAt(0).getOp().cast();
 
-        if (topN.getLimit() == Operator.DEFAULT_LIMIT
-                || topN.getLimit() > context.getSessionVariable().getSplitTopNAggLimit()) {
+        long splitLimit = context.getSessionVariable().getSplitTopNAggLimit();
+        if (topN.getLimit() == Operator.DEFAULT_LIMIT || topN.getLimit() > splitLimit) {
+            return false;
+        }
+        // the inner top-N would keep the partition-by columns of the outer one, which it does not produce
+        if (topN.getPartitionByColumns() != null && !topN.getPartitionByColumns().isEmpty()) {
+            return false;
+        }
+        // the inner top-N keeps limit + offset groups, see buildTopNAggregatePlan
+        if (topN.getOffset() > splitLimit - topN.getLimit()) {
             return false;
         }
         if (scan.getProjection() != null) {
@@ -96,7 +104,7 @@ public class SplitTopNAggregateRule extends TransformationRule {
         }
 
         Statistics ss = input.inputAt(0).getStatistics();
-        if (!FeConstants.runningUnitTest && ss != null && ss.getOutputRowCount() < (topN.getLimit() * 10)
+        if (!FeConstants.runningUnitTest && ss != null && ss.getOutputRowCount() < (innerTopNLimit(topN) * 10)
                 && ss.getColumnStatistics().values().stream().noneMatch(ColumnStatistic::isUnknown)) {
             return false;
         }
@@ -375,13 +383,21 @@ public class SplitTopNAggregateRule extends TransformationRule {
             }
         }
 
+        // The inner top-N only selects which groups the outer top-N sees; the outer top-N applies the
+        // OFFSET. So the inner one must keep the skipped groups too: limit + offset rows, no offset.
         LogicalTopNOperator newTopN = LogicalTopNOperator.builder()
                 .withOperator(topN)
                 .setOrderByElements(newOrdering)
+                .setLimit(innerTopNLimit(topN))
+                .setOffset((int) Operator.DEFAULT_OFFSET)
                 .setProjection(null)
                 .build();
 
         return OptExpression.create(newTopN, OptExpression.create(newAgg, OptExpression.create(newScan)));
+    }
+
+    private static long innerTopNLimit(LogicalTopNOperator topN) {
+        return topN.getLimit() + topN.getOffset();
     }
 
     private List<ColumnRefOperator> splitTopNAggregations(LogicalAggregationOperator agg,

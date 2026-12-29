@@ -54,6 +54,21 @@ TEST(NativeGeoTypeTest, PrimitiveAndMetadataRoundTrip) {
     }
 }
 
+TEST(NativeGeoTypeTest, GeoTypePredicates) {
+    static_assert(lt_is_geo<TYPE_GEOGRAPHY> && lt_is_geo<TYPE_GEOMETRY>);
+    static_assert(!lt_is_geo<TYPE_VARCHAR> && !lt_is_geo<TYPE_VARBINARY>);
+    for (auto primitive : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
+        EXPECT_TRUE(is_geo_type(primitive));
+        EXPECT_TRUE(TypeDescriptor(primitive).is_geo_type());
+        EXPECT_FALSE(is_zone_map_key_type(primitive));
+        EXPECT_FALSE(is_support_checksum_type(primitive));
+    }
+    for (auto primitive : {TYPE_INT, TYPE_VARCHAR, TYPE_VARBINARY, TYPE_JSON, TYPE_ARRAY}) {
+        EXPECT_FALSE(is_geo_type(primitive));
+        EXPECT_FALSE(TypeDescriptor(primitive).is_geo_type());
+    }
+}
+
 TEST(NativeGeoTypeTest, OptionalSemanticMetadata) {
     for (auto primitive : {TYPE_INT, TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
         TypeDescriptor type(primitive);

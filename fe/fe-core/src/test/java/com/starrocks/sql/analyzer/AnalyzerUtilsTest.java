@@ -35,7 +35,10 @@ import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.optimizer.operator.ColumnFilterConverter;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.ScalarType;
+import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.StarRocksAssert;
@@ -160,6 +163,21 @@ public class AnalyzerUtilsTest {
         } finally {
             Config.transform_type_prefer_string_for_varchar = saved;
         }
+    }
+
+    @Test
+    public void testTransformKeepsNativeGeoDescriptor() {
+        GeoType geometry = GeoType.createGeometryType("EPSG:03857");
+        Assertions.assertSame(geometry, AnalyzerUtils.transformTableColumnType(geometry, true, false));
+        GeoType geography = GeoType.createGeographyType("OGC:CRS84");
+        Assertions.assertSame(geography, AnalyzerUtils.transformTableColumnType(geography, false, true));
+    }
+
+    @Test
+    public void testTransformKeepsNestedNativeGeoDescriptor() {
+        GeoType geometry = GeoType.createGeometryType("LOCAL:CITY");
+        Type transformed = AnalyzerUtils.transformTableColumnType(new ArrayType(geometry), true, false);
+        Assertions.assertSame(geometry, ((ArrayType) transformed).getItemType());
     }
 
     /** The planner copies under the tables' read lock; copying without it trips snapshot_copy_without_lock. */

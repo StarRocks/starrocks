@@ -59,7 +59,23 @@ public final class DeltaLakePreimagePredicates {
             return List.of();
         }
         return ExternalScanPredicates.forFileSkipping(ExternalScanPredicates.Connector.DELTA_LAKE, conjuncts,
-                (operand, kind) -> operand instanceof ColumnRefOperator ref && accepts(schema, ref.getName(), kind));
+                resolver(schema));
+    }
+
+    /**
+     * The preimages among {@link #forFileSkipping} that come from several conjuncts together, with those conjuncts.
+     */
+    public static List<ExternalScanPredicates.JointPreimage> jointForFileSkipping(List<ScalarOperator> conjuncts,
+                                                                                  StructType schema) {
+        if (schema == null) {
+            return List.of();
+        }
+        return ExternalScanPredicates.jointForFileSkipping(ExternalScanPredicates.Connector.DELTA_LAKE, conjuncts,
+                resolver(schema));
+    }
+
+    private static FunctionPreimage.ColumnResolver resolver(StructType schema) {
+        return (operand, kind) -> operand instanceof ColumnRefOperator ref && accepts(schema, ref.getName(), kind);
     }
 
     /**

@@ -16,8 +16,12 @@ package com.starrocks.sql;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableFunctionTable;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.connector.ColumnTypeConverter;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.MetadataMgr;
@@ -47,6 +51,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -70,8 +75,25 @@ public class InsertPlannerExternalGeoTest extends PlanTestNoneDBBase {
                         .map(type -> Arguments.of(sink, type))));
     }
 
+    // A bare table of the given type that carries the write traits of the table class INSERT would see.
+    private static Table tableOf(Table.TableType sink) {
+        Set<TableWriteTrait> traits = switch (sink) {
+            case ICEBERG -> IcebergTable.WRITE_TRAITS;
+            case HIVE -> HiveTable.WRITE_TRAITS;
+            case TABLE_FUNCTION -> TableFunctionTable.WRITE_TRAITS;
+            case OLAP -> OlapTable.WRITE_TRAITS;
+            default -> throw new IllegalArgumentException(sink.name());
+        };
+        return new Table(sink) {
+            @Override
+            public Set<TableWriteTrait> getWriteTraits() {
+                return traits;
+            }
+        };
+    }
+
     private static void check(Table.TableType sink, Type target, Type output) {
-        InsertPlanner.checkExternalWriteTypes(new Table(sink), List.of(new Column("g", target)),
+        InsertPlanner.checkExternalWriteTypes(tableOf(sink), List.of(new Column("g", target)),
                 List.of(new ColumnRefOperator(1, output, "g", true)));
     }
 

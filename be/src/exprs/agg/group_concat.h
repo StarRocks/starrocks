@@ -737,15 +737,7 @@ public:
                     offset += str.get_size();
                     overflow = offset == limit;
                 } else { // make the last utf8 character valid
-                    std::vector<size_t> index;
-                    get_utf8_index(str, &index);
-                    size_t end = 0;
-                    for (auto id : index) {
-                        if (offset + id > limit) {
-                            break;
-                        }
-                        end = id;
-                    }
+                    size_t end = utf8_prefix_size_within(str, limit - offset);
                     memcpy(bytes.data() + offset, str.get_data(), end);
                     offset += end;
                     overflow = true;

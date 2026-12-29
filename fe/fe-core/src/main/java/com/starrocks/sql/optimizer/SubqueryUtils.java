@@ -62,9 +62,6 @@ public class SubqueryUtils {
     public static final String NOT_FOUND_CORRELATED_PREDICATE =
             "Not support without correlated predicate in correlated subquery";
 
-    public static final String CONST_QUANTIFIED_COMPARISON = "Not support const value quantified comparison with " +
-            "a correlated subquery";
-
     public static Pair<ScalarOperator, OptExprBuilder> rewriteScalarOperator(
             ScalarOperator scalarOperator,
             OptExprBuilder builder,

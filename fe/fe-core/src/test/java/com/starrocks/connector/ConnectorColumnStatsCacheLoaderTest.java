@@ -22,12 +22,14 @@ import com.google.common.collect.Maps;
 import com.starrocks.catalog.Catalog;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.ExternalCatalog;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.connector.metastore.MetastoreTable;
 import com.starrocks.connector.statistics.ConnectorColumnStatsCacheLoader;
 import com.starrocks.connector.statistics.ConnectorHistogramColumnStatsCacheLoader;
 import com.starrocks.connector.statistics.ConnectorTableColumnKey;
@@ -91,6 +93,58 @@ public class ConnectorColumnStatsCacheLoaderTest {
         Assertions.assertEquals(expectedName, StatisticsUtils.getTableNameByUUID(table.getUUID()));
         Assertions.assertEquals(expectedName, StatisticsUtils.getTableNameByUUID("hive0.tpch.region"));
         Assertions.assertSame(table, StatisticsUtils.getTableByUUID(connectContext, table.getUUID()));
+    }
+
+    @Test
+    public void testResolveFileSystemDeltaTableUUIDWithDottedNames() {
+        String catalog = "delta_fs_stats";
+        // Spark's <db>.db layout, a dotted table name, and names holding what the encoding itself produces.
+        List<List<String>> names = List.of(List.of("sales.db", "t1"), List.of("sales", "t.1"), List.of("x%2Ey", "a%b.c"));
+        MockedMetadataMgr metadataMgr = (MockedMetadataMgr) GlobalStateMgr.getCurrentState().getMetadataMgr();
+        try {
+            for (List<String> name : names) {
+                String dbName = name.get(0);
+                String tableName = name.get(1);
+                DeltaLakeTable table = new DeltaLakeTable(1, catalog, dbName, tableName,
+                        List.of(new Column("id", IntegerType.INT)), List.of(), null, null,
+                        new MetastoreTable(dbName, tableName, "file:/warehouse/" + dbName + "/" + tableName, 0, null,
+                                "5ba1d2c0-delta-id")) {
+                    // Read by MetadataMgr.getTable; the real one reads the Delta snapshot, which getUUID does not need.
+                    @Override
+                    public String getTableIdentifier() {
+                        return tableName + ":5ba1d2c0-delta-id";
+                    }
+                };
+                Database database = new Database(1, dbName);
+                metadataMgr.registerMockedMetadata(catalog, new ConnectorMetadata() {
+                    @Override
+                    public Database getDb(ConnectContext context, String db) {
+                        return dbName.equals(db) ? database : null;
+                    }
+
+                    @Override
+                    public Table getTable(ConnectContext context, String db, String tbl) {
+                        return dbName.equals(db) && tableName.equals(tbl) ? table : null;
+                    }
+                });
+
+                String uuid = table.getUUID();
+                Assertions.assertEquals(4, uuid.split("\\.", -1).length, uuid);
+                Assertions.assertEquals(List.of(catalog, dbName, tableName), StatisticsUtils.getTableNameByUUID(uuid));
+                Assertions.assertSame(table, StatisticsUtils.getTableByUUID(connectContext, uuid));
+                var tableTriple = StatisticsUtils.getTableTripleByUUID(connectContext, uuid);
+                Assertions.assertSame(database, tableTriple.getMiddle());
+                Assertions.assertSame(table, tableTriple.getRight());
+
+                // A recreated table has another Delta id, so statistics of the old one do not resolve to it.
+                String staleUUID = uuid.replace("5ba1d2c0-delta-id", "0ther-delta-id");
+                Assertions.assertThrows(SemanticException.class,
+                        () -> StatisticsUtils.getTableByUUID(connectContext, staleUUID));
+                Assertions.assertThrows(SemanticException.class, () -> StatisticsUtils.getTableNameByUUID(staleUUID));
+            }
+        } finally {
+            metadataMgr.unregisterMockedMetadata(catalog);
+        }
     }
 
     @ParameterizedTest

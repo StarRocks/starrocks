@@ -15,8 +15,10 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <random>
 
+#include "base/testutil/assert.h"
 #include "butil/time.h"
 #include "common/config_exec_fwd.h"
 #include "exprs/mock_vectorized_expr.h"
@@ -151,6 +153,135 @@ TEST_F(StringFunctionSubstrTest, substrConstASCIITest) {
         ASSERT_EQ(binary->get_slice(0).to_string(), expect);
         ASSERT_EQ(binary->get_slice(1).to_string(), "");
     }
+}
+
+// The ASCII path of substr, left and right with constant arguments writes the results straight into the bytes sized for
+// their upper bound: check many rows of every length against std::string.
+TEST_F(StringFunctionSubstrTest, substrConstASCIIManyRowsTest) {
+    constexpr size_t kRows = 4096;
+    std::vector<std::string> strs;
+    auto str = BinaryColumn::create();
+    for (size_t i = 0; i < kRows; ++i) {
+        std::string s;
+        for (size_t j = 0; j < i % 37; ++j) {
+            s.push_back(static_cast<char>('a' + (i + j) % 26));
+        }
+        str->append(Slice(s));
+        strs.emplace_back(std::move(s));
+    }
+    Columns columns;
+    columns.emplace_back(std::move(str));
+
+    auto expected_substr = [](const std::string& s, int off, int len) -> std::string {
+        const int size = static_cast<int>(s.size());
+        int from = off > 0 ? off - 1 : size + off;
+        if (from < 0 || from >= size) return "";
+        return s.substr(from, std::min(len, size - from));
+    };
+    std::vector<std::pair<int, int>> cases = {{1, 5}, {3, 10}, {20, 100}, {-1, 1}, {-5, 3}, {-30, 50}, {1, INT_MAX}};
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto state = std::make_unique<SubstrState>();
+    ctx->set_function_state(FunctionContext::FRAGMENT_LOCAL, state.get());
+    state->is_const = true;
+    for (auto [off, len] : cases) {
+        state->pos = off;
+        state->len = len;
+        ColumnPtr result = StringFunctions::substring(ctx.get(), columns).value();
+        const auto* binary = down_cast<const BinaryColumn*>(result.get());
+        ASSERT_EQ(kRows, binary->size());
+        for (size_t i = 0; i < kRows; ++i) {
+            ASSERT_EQ(expected_substr(strs[i], off, len), binary->get_slice(i).to_string())
+                    << "substr(s, " << off << ", " << len << ") row " << i;
+        }
+    }
+
+    for (int len : {1, 7, 36, 100}) {
+        auto len_col = ColumnHelper::create_const_column<TYPE_INT>(len, kRows);
+        std::unique_ptr<FunctionContext> lr_ctx(FunctionContext::create_test_context());
+        lr_ctx->set_constant_columns({nullptr, len_col});
+        ASSERT_OK(StringFunctions::left_or_right_prepare(lr_ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        // A constant length over a string column takes the constant implementation.
+        auto* lr_state = reinterpret_cast<SubstrState*>(lr_ctx->get_function_state(FunctionContext::FRAGMENT_LOCAL));
+        ASSERT_NE(nullptr, lr_state);
+        ASSERT_TRUE(lr_state->is_const);
+
+        Columns args = columns;
+        args.emplace_back(len_col);
+        ColumnPtr left = StringFunctions::left(lr_ctx.get(), args).value();
+        ColumnPtr right = StringFunctions::right(lr_ctx.get(), args).value();
+        ASSERT_OK(StringFunctions::left_or_right_close(lr_ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        const auto* left_binary = down_cast<const BinaryColumn*>(left.get());
+        const auto* right_binary = down_cast<const BinaryColumn*>(right.get());
+        ASSERT_EQ(kRows, left_binary->size());
+        ASSERT_EQ(kRows, right_binary->size());
+        for (size_t i = 0; i < kRows; ++i) {
+            const auto& s = strs[i];
+            const size_t n = std::min<size_t>(len, s.size());
+            ASSERT_EQ(s.substr(0, n), left_binary->get_slice(i).to_string()) << "left " << len << " row " << i;
+            ASSERT_EQ(s.substr(s.size() - n), right_binary->get_slice(i).to_string())
+                    << "right " << len << " row " << i;
+        }
+    }
+}
+
+// substr, left and right over an ASCII string longer than INT_MAX bytes, where positions from int off and len overflow
+// an int. Disabled by default: it allocates over 2 GiB. Run it with --gtest_also_run_disabled_tests.
+TEST_F(StringFunctionSubstrTest, DISABLED_substrConstASCIIOver2GiBTest) {
+    const size_t big_size = (size_t{1} << 31) + 5;
+    auto str = BinaryColumn::create();
+    auto& bytes = str->get_bytes();
+    bytes.resize(big_size + 3);
+    memset(bytes.data(), 'a', big_size);
+    memcpy(bytes.data() + big_size - 8, "ABCDEFGH", 8);
+    memcpy(bytes.data() + big_size, "xyz", 3);
+    str->get_offset().emplace_back(big_size);
+    str->get_offset().emplace_back(big_size + 3);
+    Columns columns;
+    columns.emplace_back(std::move(str));
+
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto state = std::make_unique<SubstrState>();
+    ctx->set_function_state(FunctionContext::FRAGMENT_LOCAL, state.get());
+    state->is_const = true;
+    std::vector<std::tuple<int, int, std::string, std::string>> substr_cases = {
+            {INT_MAX, 2, "BC", ""}, {INT_MAX, INT_MAX, "BCDEFGH", ""}, {-3, 2, "FG", "xy"}, {1, 3, "aaa", "xyz"}};
+    for (auto& [off, len, big_expect, small_expect] : substr_cases) {
+        state->pos = off;
+        state->len = len;
+        ColumnPtr result = StringFunctions::substring(ctx.get(), columns).value();
+        const auto* binary = down_cast<const BinaryColumn*>(result.get());
+        ASSERT_EQ(2, binary->size());
+        ASSERT_EQ(big_expect, binary->get_slice(0).to_string()) << "substr(s, " << off << ", " << len << ")";
+        ASSERT_EQ(small_expect, binary->get_slice(1).to_string()) << "substr(s, " << off << ", " << len << ")";
+    }
+
+    state->pos = 1;
+    state->len = 4;
+    Columns args = columns;
+    args.emplace_back(ColumnHelper::create_const_column<TYPE_INT>(4, 2));
+    ColumnPtr right = StringFunctions::right(ctx.get(), args).value();
+    const auto* right_binary = down_cast<const BinaryColumn*>(right.get());
+    ASSERT_EQ("EFGH", right_binary->get_slice(0).to_string());
+    ASSERT_EQ("xyz", right_binary->get_slice(1).to_string());
+}
+
+// left_or_right_prepare takes the constant implementation for any string once the length is a non-NULL constant.
+TEST_F(StringFunctionSubstrTest, leftOrRightPrepareConstState) {
+    auto prepared_const = [](const Columns& constant_columns) {
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        ctx->set_constant_columns(constant_columns);
+        EXPECT_OK(StringFunctions::left_or_right_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        auto* state = reinterpret_cast<SubstrState*>(ctx->get_function_state(FunctionContext::FRAGMENT_LOCAL));
+        const bool is_const = state != nullptr && state->is_const;
+        EXPECT_OK(StringFunctions::left_or_right_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        return is_const;
+    };
+    auto const_len = ColumnHelper::create_const_column<TYPE_INT>(3, 1);
+    auto const_str = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice("abcdef"), 1);
+    ASSERT_TRUE(prepared_const({nullptr, const_len}));
+    ASSERT_TRUE(prepared_const({const_str, const_len}));
+    ASSERT_FALSE(prepared_const({nullptr, ColumnHelper::create_const_null_column(1)}));
+    ASSERT_FALSE(prepared_const({nullptr, nullptr}));
 }
 
 TEST_F(StringFunctionSubstrTest, substrConstZhTest) {

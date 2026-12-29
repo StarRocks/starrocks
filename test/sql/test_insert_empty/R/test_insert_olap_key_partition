@@ -1,0 +1,32 @@
+-- name: test_insert_olap_key_partition
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_range (d DATE NOT NULL, k INT NULL) DUPLICATE KEY(d)
+PARTITION BY RANGE (d) (
+    PARTITION p2024_01 VALUES [('2024-01-01'), ('2024-02-01')),
+    PARTITION p2024_02 VALUES [('2024-02-01'), ('2024-03-01'))
+) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_range VALUES ('2024-01-15', 1);
+-- result:
+-- !result
+INSERT INTO t_range PARTITION (p2024_01) VALUES ('2024-01-16', 2);
+-- result:
+-- !result
+INSERT INTO t_range PARTITION (d = '2024-01-15') VALUES ('2024-01-15', 9);
+-- result:
+E: (1064, "Getting analyzing error. Detail message: PARTITION (column = value) is not supported when inserting into table 't_range'; specify partition names, as in PARTITION (p1).")
+-- !result
+SELECT * FROM t_range ORDER BY d;
+-- result:
+2024-01-15	1
+2024-01-16	2
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result

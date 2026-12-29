@@ -1,0 +1,17 @@
+-- name: test_trim_non_constant_remove_chars
+-- trim / ltrim / rtrim with a non-constant second argument passed analysis and failed on every BE with "The second
+-- parameter of trim only accept literal value". It is now rejected during planning; a column of a subquery or CTE that
+-- projects a constant is replaced by that constant and still works.
+CREATE DATABASE test_trim_non_constant_remove_chars_${uuid0};
+USE test_trim_non_constant_remove_chars_${uuid0};
+CREATE TABLE t1 (id INT, s VARCHAR(20), rm VARCHAR(20)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1, 'xxabcxx', 'x'), (2, 'yyabcyy', 'y');
+SELECT id, trim(s, rm) FROM t1;
+SELECT id, ltrim(s, space(id)) FROM t1;
+SELECT id, trim(s, 'x'), ltrim(s, 'x'), rtrim(s, 'y') FROM t1 ORDER BY id;
+SELECT id, trim(s, concat('x', '')) FROM t1 ORDER BY id;
+SELECT id, trim(s) FROM t1 ORDER BY id;
+SELECT id, trim(s, rm) FROM (SELECT id, s, 'x' AS rm FROM t1) t ORDER BY id;
+WITH c AS (SELECT id, s, 'y' AS rm FROM t1) SELECT id, rtrim(s, rm) FROM c ORDER BY id;
+SELECT id, trim(s, rm) FROM (SELECT id, s, rm FROM t1) t;
+DROP DATABASE test_trim_non_constant_remove_chars_${uuid0} FORCE;

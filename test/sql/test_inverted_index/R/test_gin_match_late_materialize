@@ -1,0 +1,79 @@
+-- name: test_gin_match_late_materialize
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+set enable_global_late_materialization = true;
+-- result:
+-- !result
+set enable_global_late_materialization_cost_based = false;
+-- result:
+-- !result
+CREATE TABLE t_glm_gin (
+  k int NOT NULL,
+  src varchar(32) NULL,
+  v varchar(128) NULL,
+  INDEX gin_v (v) USING GIN("imp_lib" = "builtin", "parser" = "english")
+) ENGINE=OLAP
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 2
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_glm_gin SELECT g, concat('s', g % 7), CASE g % 5 WHEN 0 THEN 'apple banana pie' WHEN 1 THEN 'cherry date cake' WHEN 2 THEN 'apple date bread' WHEN 3 THEN NULL ELSE 'lorem ipsum dolor' END FROM TABLE(generate_series(1, 4000)) AS t(g);
+-- result:
+-- !result
+SELECT k, src FROM t_glm_gin WHERE v MATCH 'apple' ORDER BY k DESC LIMIT 5;
+-- result:
+4000	s3
+3997	s0
+3995	s5
+3992	s2
+3990	s0
+-- !result
+SELECT k, src FROM t_glm_gin WHERE v MATCH 'apple' AND v LIKE '%pie%' ORDER BY k DESC LIMIT 5;
+-- result:
+4000	s3
+3995	s5
+3990	s0
+3985	s2
+3980	s4
+-- !result
+SELECT k, src, v FROM t_glm_gin WHERE v MATCH 'cherry' ORDER BY k LIMIT 5;
+-- result:
+1	s1	cherry date cake
+6	s6	cherry date cake
+11	s4	cherry date cake
+16	s2	cherry date cake
+21	s0	cherry date cake
+-- !result
+SELECT k, src FROM t_glm_gin WHERE (v MATCH 'apple' AND v LIKE '%banana%') OR (v MATCH 'cherry' AND v LIKE '%date%') ORDER BY k DESC LIMIT 5;
+-- result:
+4000	s3
+3996	s6
+3995	s5
+3991	s1
+3990	s0
+-- !result
+SELECT * FROM (SELECT k, src FROM t_glm_gin WHERE v MATCH 'apple' UNION ALL SELECT k, src FROM t_glm_gin WHERE v MATCH 'cherry') x ORDER BY k DESC LIMIT 6;
+-- result:
+4000	s3
+3997	s0
+3996	s6
+3995	s5
+3992	s2
+3991	s1
+-- !result
+SELECT k, src FROM t_glm_gin WHERE v NOT MATCH 'apple' AND v IS NOT NULL ORDER BY k LIMIT 5;
+-- result:
+1	s1
+4	s4
+6	s6
+9	s2
+11	s4
+-- !result
+DROP DATABASE db_${uuid0};
+-- result:
+-- !result

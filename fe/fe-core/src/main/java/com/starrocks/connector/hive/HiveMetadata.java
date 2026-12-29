@@ -48,8 +48,12 @@ import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.RemoteFileOperations;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.PartitionUpdate.UpdateMode;
+import com.starrocks.connector.statistics.ConnectorMetadataSummary;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
-import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.IdentityPartitionCount;
+import com.starrocks.connector.statistics.IdentityPartitionSource;
+import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
@@ -76,6 +80,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.statistic.ExternalFullStatisticsCollectJob;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.THiveFileInfo;
 import com.starrocks.thrift.TSinkCommitInfo;
@@ -94,6 +100,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.Table.TableType.HIVE;
@@ -378,6 +385,18 @@ public class HiveMetadata implements ConnectorMetadata {
         return hmsOps.getPartitionKeysByValue(dbName, tblName, partitionValues);
     }
 
+    @Override
+    public Optional<List<String>> listPartitionNamesByFilter(String dbName, String tblName, String filter) {
+        if (!properties.enableHmsPartitionFilterPushdown()) {
+            return Optional.empty();
+        }
+        int maxPartitions = properties.getHmsPartitionFilterPushdownMaxPartitions();
+        if (maxPartitions == 0) {
+            return Optional.empty();
+        }
+        return hmsOps.getPartitionKeysByFilter(dbName, tblName, filter, maxPartitions);
+    }
+
     private List<Partition> buildGetRemoteFilesPartitions(Table table, GetRemoteFilesParams params) {
         ImmutableList.Builder<Partition> partitions = ImmutableList.builder();
         if (table.isUnPartitioned()) {
@@ -531,8 +550,11 @@ public class HiveMetadata implements ConnectorMetadata {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange version) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()) {
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+        if (partitionKeys == null && !table.isUnPartitioned()) {
+            // No partition keys for a partitioned table: the scan's kept partitions are not those of the conjuncts
+            // the statistics would report, and counting every partition could list the whole table while planning
+            // (StatisticsCalculator#computeHMSTableScanNode). No statistics: the caller falls back to the default.
+            return null;
         }
 
         Statistics statistics = null;
@@ -577,6 +599,69 @@ public class HiveMetadata implements ConnectorMetadata {
         return statistics;
     }
 
+    // the planning time one scan may spend counting its rows over the partition summary
+    private static final long COUNT_BUDGET_MS = 500;
+    // the refresh intervals a summary may be behind and still be counted over while it is refreshed
+    private static final int MAX_INTERVALS_BEHIND = 6;
+
+    /**
+     * The row count of a scan of a partitioned table over its {@link HivePartitionSummary}, built and refreshed in the
+     * background when queries ask for it; off by default ({@code enable_hive_partition_summary}). Null without a
+     * summary that counts the scan: the other statistics sources estimate it.
+     */
+    @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        if (!Config.enable_hive_partition_summary || !(request.table() instanceof HiveTable table) || table.isUnPartitioned()
+                || request.isIncrementalRead() || request.limit() >= 0
+                || (request.session() != null && !request.session().getSessionVariable().enableHiveColumnStats())
+                || hmsOps.isPartitionProjected(table)) {
+            return null;
+        }
+        String trace = "HIVE.metadataCount." + table.getCatalogTableName();
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.metadataCount")) {
+            long intervalSec = Math.max(1, Config.hive_partition_summary_refresh_interval_sec);
+            long version = System.currentTimeMillis() / TimeUnit.SECONDS.toMillis(intervalSec);
+            String tableKey = "hive:" + table.getUUID();
+            IdentityPartitionSource source = new IdentityPartitionSource(tableKey, version,
+                    SummaryLineage.versionsBehind(MAX_INTERVALS_BEHIND), "Hive table " + table.getCatalogDBName() + "."
+                    + table.getCatalogTableName(), null,
+                    () -> previous -> HivePartitionSummary.build(hmsOps, table, version, previous,
+                            System.currentTimeMillis()));
+            Statistics count = IdentityPartitionCount.countOrRequest(request, source, COUNT_BUDGET_MS, trace);
+            // no partition of the summary is kept: the scan may read one added since
+            if (count == null || count.getOutputRowCount() <= 1) {
+                return null;
+            }
+            // some of the partitions were not read, and are few enough for the statistics of each to be read
+            if (!count.getEstimatedConjuncts().isEmpty() && request.session() != null && request.partitionKeys() != null
+                    && request.partitionKeys().size()
+                    <= request.session().getSessionVariable().getHivePartitionStatsSampleSize()) {
+                return null;
+            }
+            // the partition pruner dropped partitions by a conjunct the count could not decide: the statistics of the
+            // partitions it kept are closer. Without a conjunct on a partition column none was pruned: the scan has
+            // fewer partitions only as its cached partition names are older than the summary.
+            ConnectorMetadataSummary summary = ConnectorMetadataSummaryStore.get().kept(tableKey);
+            if (count.getAppliedConjuncts().isEmpty() && request.partitionKeys() != null && summary != null
+                    && summary.identityPartitions() != null
+                    && hasPartitionConjunct(request)
+                    && request.partitionKeys().size() < summary.partitionCount()
+                    + summary.identityPartitions().unreadPartitions()) {
+                return null;
+            }
+            return count;
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to count Hive rows from the partition summary; using the other statistics sources", e);
+            return null;
+        }
+    }
+
+    private static boolean hasPartitionConjunct(ScanStatsRequest request) {
+        List<String> partitionColumns = request.table().getPartitionColumnNames();
+        return request.predicate() != null && request.predicate().getColumnRefs().stream()
+                .anyMatch(ref -> partitionColumns.contains(ref.getName()));
+    }
+
     // Partitions added since ANALYZE read from the metastore on the planning thread at most.
     static final int MAX_PARTITIONS_ADDED_SINCE_ANALYZE = 100;
     // Analyzed partitions a table may have for its partition names to be listed on the planning thread: a pruned
@@ -605,13 +690,10 @@ public class HiveMetadata implements ConnectorMetadata {
             Set<Long> present = new HashSet<>();
             List<String> added = new ArrayList<>();
             for (String name : hmsOps.getPartitionKeys(table.getCatalogDBName(), table.getCatalogTableName())) {
-                // ANALYZE names a NULL partition value NULL (ExternalFullStatisticsCollectJob.partitionNameLiteral);
-                // the metastore is still read by its own name
-                String analyzedName = name.contains(HiveMetaClient.PARTITION_NULL_VALUE)
-                        ? PartitionUtil.normalizePartitionName(name, table.getPartitionColumnNames(),
-                                List.of(HiveMetaClient.PARTITION_NULL_VALUE))
-                        : name;
-                long hash = ConnectorPartitionSummary.hashPartitionName(analyzedName);
+                // ANALYZE names a NULL partition value NULL and hashes a long name
+                // (ExternalFullStatisticsCollectJob.partitionNameKey); the metastore is still read by its own name
+                long hash = ConnectorPartitionSummary.hashPartitionName(
+                        ExternalFullStatisticsCollectJob.partitionNameKey(table, name));
                 present.add(hash);
                 if (!analyzed.contains(hash)) {
                     added.add(name);
@@ -722,6 +804,14 @@ public class HiveMetadata implements ConnectorMetadata {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
             try {
                 committer.commit(partitionUpdates);
+            } catch (RuntimeException e) {
+                if (!committer.isCommitted()) {
+                    throw e;
+                }
+                // The change is published: failing the statement now would make the caller abort the sink and
+                // delete files the table already references.
+                LOG.warn("Hive sink on {}.{} committed, but the cleanup after the commit failed",
+                        dbName, tableName, e);
             } finally {
                 // Also when the cleanup after the commit fails: the change is published by then
                 if (committer.isCommitted()) {

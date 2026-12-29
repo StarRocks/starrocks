@@ -39,12 +39,18 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
 import com.google.gson.annotations.SerializedName;
+import com.google.protobuf.ByteString;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.RangeUtils;
 import com.starrocks.lake.DataCacheInfo;
 import com.starrocks.persist.RangePartitionPersistInfo;
+import com.starrocks.persist.image.InvalidImageRangeException;
+import com.starrocks.persist.proto.ColumnPB;
+import com.starrocks.persist.proto.PartitionInfoPB;
+import com.starrocks.persist.proto.RangePartitionInfoCorePB;
+import com.starrocks.persist.proto.RangePartitionInfoPB;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.PartitionDesc;
 import com.starrocks.sql.ast.PartitionKeyDesc;
@@ -64,6 +70,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -685,6 +692,60 @@ public class RangePartitionInfo extends PartitionInfo {
         return range;
     }
 
+    /** The fields declared by this class, shared with the expression subclasses. */
+    protected RangePartitionInfoCorePB toRangeCoreProto() throws IOException {
+        RangePartitionInfoCorePB.Builder builder = RangePartitionInfoCorePB.newBuilder();
+        if (deprecatedColumns != null) {
+            for (Column column : deprecatedColumns) {
+                builder.addPartitionColumns(column.toProto());
+            }
+        }
+        if (partitionColumnIds != null) {
+            for (ColumnId columnId : partitionColumnIds) {
+                builder.addPartitionColumnIds(columnId.getId());
+            }
+        }
+        // Same encoding as gsonPreProcess.
+        for (Map.Entry<Long, Range<PartitionKey>> entry : idToRange.entrySet()) {
+            builder.putIdToRange(entry.getKey(), ByteString.copyFrom(serializeRange(entry.getValue())));
+        }
+        for (Map.Entry<Long, Range<PartitionKey>> entry : idToTempRange.entrySet()) {
+            builder.putIdToTempRange(entry.getKey(), ByteString.copyFrom(serializeRange(entry.getValue())));
+        }
+        return builder.build();
+    }
+
+    protected void fillFromRangeCoreProto(RangePartitionInfoCorePB pb) throws IOException {
+        deprecatedColumns = new ArrayList<>();
+        for (ColumnPB column : pb.getPartitionColumnsList()) {
+            deprecatedColumns.add(Column.fromProto(column));
+        }
+        partitionColumnIds = new ArrayList<>();
+        for (String columnId : pb.getPartitionColumnIdsList()) {
+            partitionColumnIds.add(ColumnId.create(columnId));
+        }
+        // Same decoding as gsonPostProcess; the serialized maps stay null, as they do after a GSON load.
+        idToRange = Maps.newConcurrentMap();
+        for (Map.Entry<Long, ByteString> entry : pb.getIdToRangeMap().entrySet()) {
+            idToRange.put(entry.getKey(), readImageRangeEntry(entry));
+        }
+        idToTempRange = Maps.newConcurrentMap();
+        for (Map.Entry<Long, ByteString> entry : pb.getIdToTempRangeMap().entrySet()) {
+            idToTempRange.put(entry.getKey(), readImageRangeEntry(entry));
+        }
+        rebuildRangeIndexes();
+    }
+
+    @Override
+    protected void fillProtoVariant(PartitionInfoPB.Builder builder) throws IOException {
+        builder.setKind(PartitionInfoPB.Kind.KIND_RANGE)
+                .setRange(RangePartitionInfoPB.newBuilder().setRange(toRangeCoreProto()));
+    }
+
+    void fillFromVariantProto(RangePartitionInfoPB pb) throws IOException {
+        fillFromRangeCoreProto(pb.getRange());
+    }
+
     @Override
     public void gsonPreProcess() throws IOException {
         super.gsonPreProcess();
@@ -824,5 +885,21 @@ public class RangePartitionInfo extends PartitionInfo {
             }
         }
         rebuildRangeIndexes();
+    }
+
+    static Range<PartitionKey> fromProtoRange(ByteString bytes) {
+        try {
+            return RangeUtils.readRange(new DataInputStream(bytes.newInput()));
+        } catch (IOException | IllegalArgumentException e) {
+            throw new InvalidImageRangeException("invalid binary partition range", e);
+        }
+    }
+
+    private static Range<PartitionKey> readImageRangeEntry(Map.Entry<Long, ByteString> entry) {
+        Range<PartitionKey> range = fromProtoRange(entry.getValue());
+        if (range == null) {
+            throw new InvalidImageRangeException("missing range for partition " + entry.getKey());
+        }
+        return range;
     }
 }

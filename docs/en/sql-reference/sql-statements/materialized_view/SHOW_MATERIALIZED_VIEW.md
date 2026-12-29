@@ -6,7 +6,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 # SHOW MATERIALIZED VIEWS
 
-SHOW MATERIALIZED VIEWS shows all or one specific asynchronous materialized view.
+SHOW MATERIALIZED VIEWS shows all or one specific materialized view.
 
 Since v3.0, the name of this statement is changed from SHOW MATERIALIZED VIEW to SHOW MATERIALIZED VIEWS.
 
@@ -48,8 +48,8 @@ Since v3.3, `SHOW MATERIALIZED VIEWS` command will track the state of all task_r
 | database_name              | The name of the database in which the materialized view resides. |
 | name                       | The name of the materialized view.                           |
 | refresh_type               | The refresh type of the materialized view. Valid values: `SYNC` (synchronous materialized view) and `ASYNC` (asynchronous materialized view, regardless of how the refresh is triggered). |
-| is_active                  | Whether the materialized view state is active. Valid Value: `true` and `false`. |
-| inactive_reason            | The reason why the materialized view is inactive.            |
+| is_active                  | Whether the materialized view state is active. Valid Value: `true` and `false`. A synchronous materialized view is `false` when its definition has changed or can no longer be analyzed against the base table; see [CREATE MATERIALIZED VIEW](CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability). |
+| inactive_reason            | The reason why the materialized view is inactive. Example for a synchronous materialized view: `the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`. |
 | partition_type             | The partition type of the materialized view, including RANGE and UNPARTITIONED.                |
 | task_id                    | ID of the materialized view refresh task.                  |
 | task_name                  | Name of the materialized view refresh task.                |

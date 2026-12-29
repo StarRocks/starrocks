@@ -17,9 +17,12 @@ package com.starrocks.sql.analyzer;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.Config;
 import com.starrocks.connector.ConnectorType;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
@@ -36,6 +39,7 @@ import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.sql.parser.ParsingException;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.Type;
 
 import java.util.HashMap;
@@ -97,17 +101,20 @@ public class CTASAnalyzer {
 
         // Recursive CTE execution rewrites and analyzes the same CTAS AST again. Preserve the columns
         // inferred from the original query instead of appending columns derived from the rewritten query.
-        if (createTableStmt.getColumnDefs().isEmpty()) {
+        boolean reuseColumnDefs = !createTableStmt.getColumnDefs().isEmpty();
+        if (!reuseColumnDefs) {
             for (int i = 0; i < allFields.size(); i++) {
                 Field field = allFields.get(i);
                 Type fieldType = field.getType();
-                if (fieldType.isGeoType() || fieldType.hasNestedGeoType()) {
+                boolean nativeGeo = fieldType instanceof GeoType;
+                if (fieldType.hasNestedGeoType()
+                        || (fieldType.isGeoType() && (!nativeGeo || !Config.enable_experimental_geo_table))) {
                     throw new SemanticException("Unsupported data type: " + fieldType.toSql());
                 }
                 Type type = AnalyzerUtils.transformTableColumnType(fieldType,
                         createTableStmt.isOlapEngine(), /* preferStringForVarchar */ false);
-                // Leave inferred nullability implicit so CREATE TABLE can apply primary key constraints.
-                Boolean allowNull = field.isNullable() ? null : Boolean.FALSE;
+                // GEO values must be nullable. Leave other nullable outputs implicit for primary keys.
+                Boolean allowNull = nativeGeo || field.isNullable() ? null : Boolean.FALSE;
                 ColumnDef columnDef = new ColumnDef(finalColumnNames.get(i), new TypeDef(type), false,
                         null, null, allowNull, ColumnDef.DefaultValueDef.NOT_SET, "");
                 createTableStmt.addColumnDef(columnDef);
@@ -152,10 +159,23 @@ public class CTASAnalyzer {
             }
         }
 
-        Analyzer.analyze(createTableStmt, session);
+        if (reuseColumnDefs && createTableStmt.isOlapEngine()
+                && CatalogMgr.isInternalCatalog(tableNameObject.getCatalog())
+                && keysDesc != null && keysDesc.getKeysType() == KeysType.DUP_KEYS) {
+            clearInferredValueAggregation(columnDefs);
+        }
+        CreateTableAnalyzer.analyzeForCtas(createTableStmt, session);
 
         InsertStmt insertStmt = createTableAsSelectStmt.getInsertStmt();
         insertStmt.setQueryStatement(queryStatement);
     }
 
+    private static void clearInferredValueAggregation(List<ColumnDef> columnDefs) {
+        for (int i = 0; i < columnDefs.size(); i++) {
+            ColumnDef columnDef = columnDefs.get(i);
+            if (!columnDef.isKey() && columnDef.getAggregateType() == AggregateType.NONE) {
+                columnDef.setAggregateType(null);
+            }
+        }
+    }
 }

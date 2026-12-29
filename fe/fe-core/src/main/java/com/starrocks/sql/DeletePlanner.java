@@ -20,12 +20,14 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.iceberg.IcebergMetadata;
+import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.load.Load;
 import com.starrocks.planner.DataPartition;
 import com.starrocks.planner.DataSink;
@@ -33,13 +35,13 @@ import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.IcebergDeleteSink;
 import com.starrocks.planner.IcebergMetadataDeleteNode;
 import com.starrocks.planner.OlapTableSink;
+import com.starrocks.planner.PaimonMetadataDeleteNode;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanFragmentId;
 import com.starrocks.planner.PlanNodeId;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.DeleteStmt;
@@ -55,6 +57,7 @@ import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalPaimonScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -62,14 +65,15 @@ import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.sql.optimizer.transformer.RelationTransformer;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
+import com.starrocks.thrift.TPaimonDmlType;
 import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.type.IntegerType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
-import java.util.function.Consumer;
 
 public class DeletePlanner {
     private static final Logger LOG = LogManager.getLogger(DeletePlanner.class);
@@ -138,6 +142,28 @@ public class DeletePlanner {
             // For Iceberg, create shuffled property based on partitioning
             List<ColumnRefOperator> outputColumns = logicalPlan.getOutputColumn();
             requiredProperty = IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns);
+        } else if (table instanceof PaimonTable paimonTable) {
+            PaimonUtils.validateWriteTarget(paimonTable);
+            Optional<ConnectorMetadata> connectorMetadata = GlobalStateMgr.getCurrentState()
+                    .getMetadataMgr().getOptionalMetadata(paimonTable.getCatalogName());
+            boolean singleRelation = deleteStatement.getUsingRelations() == null
+                    && deleteStatement.getCommonTableExpressions() == null
+                    && deleteStatement.getTargetBranch() == null;
+            if (singleRelation && connectorMetadata.isPresent()) {
+                ConnectorMetadata metadata = connectorMetadata.get();
+                if (deleteStatement.getWherePredicate() == null) {
+                    if (metadata.canDeleteUsingMetadata(paimonTable, null)) {
+                        return createPaimonMetadataDeletePlan(paimonTable, null, session);
+                    }
+                } else {
+                    ScalarOperator predicate = extractPredicateFromOptExpression(
+                            logicalPlan.getRoot(), LogicalPaimonScanOperator.class);
+                    if (predicate != null && metadata.canDeleteUsingMetadata(paimonTable, predicate)) {
+                        return createPaimonMetadataDeletePlan(paimonTable, predicate, session);
+                    }
+                }
+            }
+            requiredProperty = new PhysicalPropertySet();
         } else {
             // For other tables, use default empty property
             requiredProperty = new PhysicalPropertySet();
@@ -163,8 +189,13 @@ public class DeletePlanner {
      * delete falls back to row-level.
      */
     private ScalarOperator extractPredicateFromOptExpression(OptExpression expr) {
+        return extractPredicateFromOptExpression(expr, LogicalIcebergScanOperator.class);
+    }
+
+    private ScalarOperator extractPredicateFromOptExpression(OptExpression expr,
+                                                             Class<? extends Operator> scanOperatorClass) {
         ScalarOperator predicate = null;
-        while (!(expr.getOp() instanceof LogicalIcebergScanOperator)) {
+        while (!scanOperatorClass.isInstance(expr.getOp())) {
             Operator op = expr.getOp();
             if (expr.getInputs().size() != 1 || op.hasLimit()) {
                 return null;
@@ -195,6 +226,9 @@ public class DeletePlanner {
         // TODO: remove forceDisablePipeline when all the operators support pipeline engine.
         boolean isEnablePipeline = session.getSessionVariable().isEnablePipelineEngine();
         boolean canUsePipeline = isEnablePipeline && DataSink.canTableSinkUsePipeline(table);
+        if (table instanceof PaimonTable && !canUsePipeline) {
+            throw new SemanticException("Paimon writes require the pipeline engine");
+        }
         boolean forceDisablePipeline = isEnablePipeline && !canUsePipeline;
         if (table instanceof IcebergTable && canUsePipeline) {
             // Before planning, so the optimizer and the fragments see spill on.
@@ -221,10 +255,14 @@ public class DeletePlanner {
             if (table instanceof IcebergTable) {
                 setupIcebergDeleteSink(execPlan, colNames, (IcebergTable) table, deleteStatement.getTargetBranch(),
                         session);
-                configureIcebergTableSinkPipeline(execPlan, session, canUsePipeline);
+                IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, canUsePipeline);
+            } else if (table instanceof PaimonTable paimonTable) {
+                PaimonPlannerUtils.setupPaimonDmlSink(execPlan, paimonTable, TPaimonDmlType.DELETE, session);
+                PaimonPlannerUtils.configurePaimonSinkPipeline(execPlan, session, canUsePipeline);
             } else if (table instanceof OlapTable) {
                 setupOlapTableSink(execPlan, deleteStatement, session);
-                configureOlapTableSinkPipeline(execPlan, session, canUsePipeline);
+                DmlPlannerUtils.configureSinkPipeline(execPlan, session, canUsePipeline,
+                        PlanFragment::setHasOlapTableSink, true);
             } else {
                 throw new SemanticException("Unsupported table type for delete: " + table.getType());
             }
@@ -256,6 +294,18 @@ public class DeletePlanner {
                 DataPartition.UNPARTITIONED
         );
 
+        plan.getFragments().add(fragment);
+        return plan;
+    }
+
+    private ExecPlan createPaimonMetadataDeletePlan(PaimonTable table, ScalarOperator predicate,
+                                                    ConnectContext session) {
+        PaimonMetadataDeleteNode node = new PaimonMetadataDeleteNode(new PlanNodeId(0), table, predicate);
+        PlanFragment fragment = new PlanFragment(new PlanFragmentId(0), node, DataPartition.UNPARTITIONED);
+        if (session != null) {
+            return new ExecPlan(session, Collections.singletonList(fragment));
+        }
+        ExecPlan plan = new ExecPlan();
         plan.getFragments().add(fragment);
         return plan;
     }
@@ -360,62 +410,4 @@ public class DeletePlanner {
 
         execPlan.getFragments().get(0).setSink(dataSink);
     }
-
-    /**
-     * Configures pipeline for Olap Table sink fragment
-     */
-    private void configureOlapTableSinkPipeline(ExecPlan execPlan, ConnectContext session,
-                                                boolean canUsePipeline) {
-        if (!canUsePipeline) {
-            execPlan.getFragments().get(0).setPipelineDop(1);
-            return;
-        }
-
-        PlanFragment sinkFragment = execPlan.getFragments().get(0);
-        configureCommonSinkPipeline(sinkFragment, session, PlanFragment::setHasOlapTableSink);
-        sinkFragment.setForceAssignScanRangesPerDriverSeq();
-    }
-
-    /**
-     * Configures pipeline for Iceberg Table sink fragment
-     */
-    private void configureIcebergTableSinkPipeline(ExecPlan execPlan, ConnectContext session, boolean canUsePipeline) {
-        if (!canUsePipeline) {
-            execPlan.getFragments().get(0).setPipelineDop(1);
-            return;
-        }
-
-        PlanFragment sinkFragment = execPlan.getFragments().get(0);
-        configureCommonSinkPipeline(sinkFragment, session, PlanFragment::setHasIcebergTableSink);
-    }
-
-    /**
-     * Common pipeline configuration logic for both OLAP and Iceberg sinks.
-     * Extracts the shared configuration patterns to reduce duplication.
-     *
-     * @param sinkFragment    The sink fragment to configure
-     * @param session         The connect context
-     * @param setSinkTypeFlag Consumer to set the sink type flag on the fragment
-     */
-    private void configureCommonSinkPipeline(
-            PlanFragment sinkFragment,
-            ConnectContext session,
-            Consumer<PlanFragment> setSinkTypeFlag) {
-        SessionVariable sv = session.getSessionVariable();
-
-        // Set pipeline dop based on adaptive sink configuration
-        if (sv.getEnableAdaptiveSinkDop()) {
-            long warehouseId = session.getCurrentComputeResource().getWarehouseId();
-            sinkFragment.setPipelineDop(sv.getSinkDegreeOfParallelism(warehouseId));
-        } else {
-            sinkFragment.setPipelineDop(sv.getParallelExecInstanceNum());
-        }
-        setSinkTypeFlag.accept(sinkFragment);
-
-        // Common pipeline settings for sink operations
-        sinkFragment.disableRuntimeAdaptiveDop();
-        sinkFragment.setForceSetTableSinkDop();
-    }
-
-
 }

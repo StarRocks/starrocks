@@ -1,0 +1,100 @@
+-- name: test_routine_load_execution_mode_pk
+create database db_${uuid0};
+use db_${uuid0};
+
+create table t_classic (
+    col_0 int not null,
+    col_1 double not null,
+    col_2 string not null,
+    col_3 date not null,
+    col_4 string not null
+) PRIMARY KEY(col_0) DISTRIBUTED BY HASH(col_0) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+
+create table t_coordinated like t_classic;
+create table t_partial like t_classic;
+create table t_delete like t_classic;
+
+CREATE ROUTINE LOAD rl_classic on t_classic
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "classic"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2",
+"kafka_partitions" = "0",
+"kafka_offsets" = "OFFSET_BEGINNING"
+);
+
+CREATE ROUTINE LOAD rl_coordinated on t_coordinated
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "coordinated",
+"load_interval" = "500ms"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2",
+"kafka_partitions" = "0",
+"kafka_offsets" = "OFFSET_BEGINNING"
+);
+
+SELECT sleep(30);
+sync;
+
+select (select count(*) from t_classic) = (select count(*) from t_coordinated), (select count(*) from t_coordinated) > 0;
+select count(*) from (select * from t_classic except select * from t_coordinated) x;
+select count(*) from (select * from t_coordinated except select * from t_classic) x;
+
+insert into t_partial select col_0, -1, 'old', col_3, 'old' from t_classic;
+insert into t_delete select * from t_classic;
+
+CREATE ROUTINE LOAD rl_partial on t_partial
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, tmp_1, col_2, tmp_3, tmp_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "coordinated",
+"partial_update" = "true",
+"load_interval" = "500ms"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2",
+"kafka_partitions" = "0",
+"kafka_offsets" = "OFFSET_BEGINNING"
+);
+
+CREATE ROUTINE LOAD rl_delete on t_delete
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4, __op = 1)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "coordinated",
+"load_interval" = "500ms"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2",
+"kafka_partitions" = "0",
+"kafka_offsets" = "OFFSET_BEGINNING"
+);
+
+SELECT sleep(30);
+sync;
+
+select (select count(*) from t_partial) = (select count(*) from t_classic);
+select count(*) from t_partial where col_1 != -1 or col_4 != 'old';
+select count(*) from (select col_0, col_2, col_3 from t_partial except select col_0, col_2, col_3 from t_classic) x;
+select count(*) from t_delete;
+
+select name, state, get_json_string(statistics, '$.executionPath') from information_schema.routine_load_jobs where db_name = 'db_${uuid0}' order by name;
+
+STOP ROUTINE LOAD FOR rl_classic;
+STOP ROUTINE LOAD FOR rl_coordinated;
+STOP ROUTINE LOAD FOR rl_partial;
+STOP ROUTINE LOAD FOR rl_delete;

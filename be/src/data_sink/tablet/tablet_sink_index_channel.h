@@ -294,6 +294,10 @@ private:
 
     void _reset_cur_chunk(Chunk* input);
     void _append_data_to_cur_chunk(const Chunk& src, const uint32_t* indexes, uint32_t from, uint32_t size);
+    // Flexible partial update: appends the rows indexes[from, from + size) of `src` to _cur_chunk, which holds
+    // only the output slots that its rows need (OlapTableSink::_flexible_slots_of_rows) and gains a slot when a
+    // row needs it. A row's cell in a slot it does not need is a placeholder.
+    void _append_flexible_rows(const Chunk& src, const uint32_t* indexes, uint32_t from, uint32_t size);
 
     void _try_diagnose(const std::string& error_text);
     bool _is_diagnose_done();
@@ -360,6 +364,10 @@ private:
     std::vector<ReusableClosure<PTabletWriterAddBatchResult>*> _add_batch_closures;
     ChunkUniquePtr _cur_chunk;
     int64_t _cur_chunk_mem_usage = 0;
+    // Flexible partial update: per output slot, 1 when _cur_chunk holds the slot; and the slots that the rows
+    // being appended need.
+    std::vector<uint8_t> _cur_chunk_slots;
+    std::vector<uint8_t> _appended_rows_slots;
 
     AddChunksRequestBuilder _builder;
     AddChunksBatchAccumulator _accumulator;

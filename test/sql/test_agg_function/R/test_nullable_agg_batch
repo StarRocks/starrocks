@@ -1,0 +1,92 @@
+-- name: test_nullable_agg_batch
+create database test_nullable_agg_batch_${uuid0};
+-- result:
+-- !result
+use test_nullable_agg_batch_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+  k int NOT NULL,
+  g int NOT NULL,
+  v int,
+  s varchar(64),
+  d decimal(18, 4)
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 3
+PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO t SELECT x, x % 11, if(x % 3 = 0 or x % 11 = 10, NULL, (x * 31) % 4001), if(x % 7 = 0 or x % 11 = 10, NULL, concat('s', (x * 7919) % 5003)), if(x % 5 = 0 or x % 11 = 10, NULL, x / 8.0) FROM table(generate_series(1, 20000)) s(x);
+-- result:
+-- !result
+select count(v), sum(v), min(v), max(v), round(avg(v), 6), ndv(v), count(distinct v), sum(distinct v) from t;
+-- result:
+12122	24217989	0	4000	1997.854232	4029	4001	8002000
+-- !result
+select count(s), min(s), max(s), ndv(s), approx_count_distinct(s), ds_hll_count_distinct(s), ds_theta_count_distinct(s) from t;
+-- result:
+15585	s0	s999	4989	4989	5003	4966
+-- !result
+select count(d), sum(d), min(d), max(d), round(avg(d), 6), round(variance(v), 2), round(stddev(d), 2) from t;
+-- result:
+14546	18181363.3750	0.1250	2499.8750	1249.921860	1333584.84	721.71
+-- !result
+select g, count(v), sum(v), min(v), max(v), round(avg(v), 6), ndv(v), count(s), min(s), max(s), ndv(s), sum(d), max(d) from t group by g order by g;
+-- result:
+0	1212	2417135	1	3987	1994.335809	1216	1559	s1	s997	1553	1819318.8750	2499.7500
+1	1213	2423919	9	3995	1998.284419	1214	1559	s10	s999	1563	1820000.0000	2499.8750
+2	1213	2426919	1	4000	2000.757626	1213	1559	s1	s997	1547	1818181.1250	2498.6250
+3	1212	2417823	3	3989	1994.903465	1212	1558	s100	s999	1563	1816363.3750	2497.3750
+4	1212	2424793	11	3997	2000.65429	1206	1559	s1	s998	1552	1817045.6250	2498.8750
+5	1212	2419760	0	3999	1996.50165	1216	1558	s0	s999	1562	1817727.8750	2499.0000
+6	1212	2418511	5	3991	1995.471122	1215	1558	s10	s998	1563	1818409.5000	2499.1250
+7	1212	2429482	13	3999	2004.523102	1216	1558	s0	s996	1559	1819090.5000	2499.2500
+8	1212	2420448	0	4000	1997.069307	1217	1559	s100	s998	1557	1817272.1250	2498.0000
+9	1212	2419199	7	3993	1996.038779	1221	1558	s0	s993	1553	1817954.3750	2499.5000
+10	0	None	None	None	None	0	0	None	None	0	None	None
+-- !result
+select g, ds_hll_count_distinct(v), ds_theta_count_distinct(s), count(distinct s), round(variance(d), 2) from t group by g order by g;
+-- result:
+0	1212	1559	1559	521158.22
+1	1213	1559	1559	521873.95
+2	1213	1559	1559	521158.22
+3	1212	1558	1558	520442.39
+4	1212	1559	1559	520442.98
+5	1212	1558	1558	520442.39
+6	1212	1558	1558	521158.22
+7	1212	1558	1558	521158.22
+8	1212	1559	1559	520442.39
+9	1212	1558	1558	520442.98
+10	0	0	0	None
+-- !result
+select count(v), sum(v), max(v), max(s), min(s), ndv(s), ds_theta_count_distinct(v), sum(d) from t where g = 10;
+-- result:
+0	None	None	None	None	0	0	None
+-- !result
+select g, count(v), sum(v), max(s), ndv(v), sum(d) from t where g >= 9 group by g order by g;
+-- result:
+9	1212	2419199	s993	1221	1817954.3750
+10	0	None	None	0	None
+-- !result
+select array_length(array_agg(v)), array_slice(array_sort(array_agg(v)), 1, 3), max(v) from t where k <= 30;
+-- result:
+30	[null,null,null]	899
+-- !result
+select g, array_length(array_agg(s)), max(s) from t where k <= 60 group by g order by g;
+-- result:
+0	5	s4116
+1	6	s4974
+2	6	s829
+3	6	s4916
+4	6	s771
+5	6	s742
+6	5	s713
+7	5	s4516
+8	5	s4487
+9	5	s4458
+10	5	None
+-- !result
+drop database test_nullable_agg_batch_${uuid0};
+-- result:
+-- !result

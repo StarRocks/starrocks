@@ -20,6 +20,7 @@
 #include "base/statusor.h"
 #include "base/string/string_parser.hpp"
 #include "base/time/tz_offset_cache.h"
+#include "base/types/numeric_types.h"
 #include "column/column_builder.h"
 #include "column/runtime_type_traits.h"
 #include "types/date_value.h"
@@ -36,14 +37,11 @@ namespace starrocks {
                                      VariantUtil::variant_type_to_string(variant_type), \
                                      logical_type_to_string(logical_type)))
 
-#define VARIANT_CAST_CASE(VARIANT_TYPE_ENUM, GETTER_METHOD)                    \
-    case VariantType::VARIANT_TYPE_ENUM: {                                     \
-        auto value = variant.GETTER_METHOD();                                  \
-        if (!value.ok()) {                                                     \
-            return value.status();                                             \
-        }                                                                      \
-        result.append(static_cast<RunTimeCppType<ResultType>>(value.value())); \
-        return Status::OK();                                                   \
+// Numeric variant sources go through append_number(), which rejects values the target type cannot hold.
+#define VARIANT_CAST_CASE(VARIANT_TYPE_ENUM, GETTER_METHOD)          \
+    case VariantType::VARIANT_TYPE_ENUM: {                           \
+        ASSIGN_OR_RETURN(const auto value, variant.GETTER_METHOD()); \
+        return append_number<ResultType>(value, result);             \
     }
 
 class VariantRowConverter {
@@ -65,6 +63,31 @@ public:
 
     static Status cast_to_datetime(const VariantRowRef& row, const cctz::time_zone& zone,
                                    ColumnBuilder<TYPE_DATETIME>& result, TzOffsetCache* offset_cache = nullptr);
+
+    // Appends a numeric variant value, applying the same range check as an ordinary CAST between numeric types
+    // (NumberCheck -> check_signed_number_overflow). An out-of-range value, or a NaN/infinity cast to an integer,
+    // is a cast failure instead of a wrapped value: cast_to() turns it into NULL, or into an error when the caller
+    // allows throwing. A decimal is truncated towards zero first, like CAST(DECIMAL AS <integer>).
+    template <LogicalType ResultType, typename FromType>
+    static Status append_number(const FromType& value, ColumnBuilder<ResultType>& result) {
+        using ToType = RunTimeCppType<ResultType>;
+        if constexpr (std::is_same_v<FromType, bool> || !(lt_is_integer<ResultType> || lt_is_float<ResultType>)) {
+            result.append(static_cast<ToType>(value));
+        } else if constexpr (std::is_arithmetic_v<FromType> || std::is_same_v<FromType, int128_t>) {
+            if (check_signed_number_overflow<FromType, ToType>(value)) {
+                return Status::VariantError("variant number is out of the range of the target type");
+            }
+            result.append(static_cast<ToType>(value));
+        } else if constexpr (lt_is_float<ResultType>) {
+            // VariantDecimalValue: a decimal (at most 38 digits) always fits in FLOAT/DOUBLE.
+            result.append(static_cast<ToType>(value));
+        } else {
+            // VariantDecimalValue cast to an integer: truncate in the decimal's own width, then range-check.
+            using DecimalNative = std::decay_t<decltype(value.value)>;
+            return append_number<ResultType>(value.template to_int<DecimalNative>(), result);
+        }
+        return Status::OK();
+    }
 
     template <LogicalType ResultType>
     static Status cast_to_arithmetic(const VariantRowRef& row, ColumnBuilder<ResultType>& result) {

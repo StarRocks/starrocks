@@ -120,6 +120,11 @@ scrape_configs:
 - Type: Gauge
 - Description: Current number of asynchronous materialized views in the cluster, with labels `refresh_mode` (the materialized view's refresh mode) and `status` (`ACTIVE` or `INACTIVE`). This metric is always emitted, regardless of the per-materialized-view metrics privilege.
 
+### mv_sync_inactive_count
+
+- Type: Gauge
+- Description: Current number of inactive synchronous materialized views in the cluster, that is, those for which SHOW MATERIALIZED VIEWS reports `is_active` as `false`, with label `state`: `definition_changed` (drop the materialized view and create it again) or `unresolvable` (loads into the base table fail until the materialized view is dropped). Both series are always emitted, regardless of the per-materialized-view metrics privilege, with the value `0` when no materialized view is in that state. For details, see [CREATE MATERIALIZED VIEW](../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md).
+
 ### mv_global_query_rewrite_queries_total
 
 - Type: Counter

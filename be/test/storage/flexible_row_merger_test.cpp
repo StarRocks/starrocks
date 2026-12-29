@@ -20,6 +20,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -247,6 +248,76 @@ TEST_F(FlexibleRowMergerTest, names_match_ignoring_case) {
     const auto rows = read(chunk);
     ASSERT_EQ(1, rows.size());
     EXPECT_EQ((std::set<std::string>{"c0", "c2"}), rows[0].declared);
+}
+
+// A memtable of a flexible load holds only the columns its rows declare, here c0, c2, "__cset__" and "__op": the
+// merge maps each column to its field, so the merged rows keep the right values and declare the right sets.
+TEST_F(FlexibleRowMergerTest, merges_a_memtable_that_holds_some_of_the_columns) {
+    const std::vector<uint32_t> fields{0, 2, kCsetColumn, kOpColumn};
+    Schema narrow(_schema.get(), std::vector<ColumnId>(fields.begin(), fields.end()));
+    ChunkPtr chunk = ChunkFactory::new_chunk(narrow, 0);
+    // key, c2 (nullopt when the row declares only the key), delete
+    const std::vector<std::tuple<int, std::optional<int>, bool>> rows = {
+            {1, 10, false},           {1, std::nullopt, false}, // c2 comes from the earlier row
+            {2, std::nullopt, false}, {2, 22, false},           // c2 comes from the last row
+            {3, 30, false},           {3, std::nullopt, true},  // deleted
+    };
+    for (const auto& [key, c2, del] : rows) {
+        chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(key));
+        if (c2.has_value()) {
+            chunk->get_column_raw_ptr_by_index(1)->append_datum(Datum(*c2));
+        } else {
+            chunk->get_column_raw_ptr_by_index(1)->append_nulls(1);
+        }
+        const auto set_id =
+                _dict->intern(c2.has_value() ? std::vector<std::string>{"c0", "c2"} : std::vector<std::string>{"c0"});
+        chunk->get_column_raw_ptr_by_index(2)->append_datum(Datum(static_cast<int16_t>(set_id)));
+        chunk->get_column_raw_ptr_by_index(3)->append_datum(
+                Datum(static_cast<int8_t>(del ? TOpType::DELETE : TOpType::UPSERT)));
+    }
+    ASSERT_OK(_merger->merge(&chunk, &fields));
+    ASSERT_EQ(3, chunk->num_rows());
+    ASSERT_EQ(fields.size(), chunk->num_columns());
+    const auto sets = _merger->column_sets();
+    auto declared = [&](size_t row) {
+        std::set<std::string> names;
+        for (auto field : sets.at(chunk->get_column_by_index(2)->get(row).get_int16())) {
+            names.emplace(_schema->field(field)->name());
+        }
+        return names;
+    };
+    EXPECT_EQ(1, chunk->get_column_by_index(0)->get(0).get_int32());
+    EXPECT_EQ(10, chunk->get_column_by_index(1)->get(0).get_int32());
+    EXPECT_EQ((std::set<std::string>{"c0", "c2"}), declared(0));
+    EXPECT_EQ(2, chunk->get_column_by_index(0)->get(1).get_int32());
+    EXPECT_EQ(22, chunk->get_column_by_index(1)->get(1).get_int32());
+    EXPECT_EQ((std::set<std::string>{"c0", "c2"}), declared(1));
+    EXPECT_EQ(3, chunk->get_column_by_index(0)->get(2).get_int32());
+    EXPECT_EQ(TOpType::DELETE, chunk->get_column_by_index(3)->get(2).get_int8());
+
+    // A mapping that does not match the chunk's columns fails the merge.
+    const std::vector<uint32_t> all_fields{0, 1, 2, 3, kCsetColumn, kOpColumn};
+    EXPECT_FALSE(_merger->merge(&chunk, &all_fields).ok());
+}
+
+// The fields that the selected rows of a load chunk declare, and whether one of them is new.
+TEST_F(FlexibleRowMergerTest, mark_declared_sets_the_fields_of_the_selected_rows) {
+    auto chunk = build({{1, {"c1"}, {10, 0, 0}}, {2, {"c3"}, {0, 0, 30}}, {3, {"c1"}, {11, 0, 0}}});
+    std::vector<uint8_t> declared(_schema->num_fields(), 0);
+    declared[0] = 1;
+    declared[kCsetColumn] = 1;
+    declared[kOpColumn] = 1;
+    const auto& cset = *chunk->get_column_by_index(kCsetColumn);
+    const std::vector<uint32_t> first_and_last{0, 2};
+    ASSIGN_OR_ABORT(bool grew, _merger->mark_declared(cset, first_and_last.data(), first_and_last.size(), &declared));
+    EXPECT_TRUE(grew);
+    EXPECT_EQ((std::vector<uint8_t>{1, 1, 0, 0, 1, 1}), declared);
+    ASSIGN_OR_ABORT(grew, _merger->mark_declared(cset, first_and_last.data(), first_and_last.size(), &declared));
+    EXPECT_FALSE(grew);
+    const std::vector<uint32_t> second{1};
+    ASSIGN_OR_ABORT(grew, _merger->mark_declared(cset, second.data(), second.size(), &declared));
+    EXPECT_TRUE(grew);
+    EXPECT_EQ((std::vector<uint8_t>{1, 1, 0, 1, 1, 1}), declared);
 }
 
 // A set id that the load's dictionary on this node does not have cannot be decoded, and fails the merge.

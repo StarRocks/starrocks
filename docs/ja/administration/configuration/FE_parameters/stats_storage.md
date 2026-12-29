@@ -145,6 +145,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：クエリ最適化時に外部（非ネイティブ）テーブルの述語列使用状況（WHERE/JOIN/GROUP BY で使用される列）を記録するかどうかを指定します。StarRocks はこの使用状況情報を利用して、幅の広い外部テーブルで ANALYZE が統計情報を収集する列の範囲を絞り込みます。無効にすると外部テーブルの述語列は記録されなくなり、ANALYZE はすべての列の統計情報を収集するようフォールバックします。
 - 導入時期：v4.1.4
 
+### `enable_external_subfield_statistics_auto_collection`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：外部テーブルの STRUCT サブフィールドパス（例：`s.a`）の統計情報を自動的に収集するかどうかを指定します。有効にすると、クエリでフィルターや JOIN に使用されるパスが述語列として記録され、`ANALYZE TABLE ... PREDICATE COLUMNS` はテーブルごとに最大 16 個のパスを収集し、クエリはスキャンがフィルターまたは射影するパスの収集をトリガーできます。VARIANT パスは `enable_external_variant_path_statistics` も有効な場合にのみこの方法で収集されます。この項目の設定にかかわらず、明示的な `ANALYZE TABLE t (s.a)` で収集した統計情報はオプティマイザーで使用されます。
+- 導入時期：-
+
+### `enable_external_variant_path_statistics`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：外部テーブルの VARIANT パス（例：`v.a`）の統計情報を許可するかどうかを指定します。有効にすると、明示的な `ANALYZE TABLE t (v.a)` がそのパスの統計情報を収集し、オプティマイザーはそのパスを読むスキャンでそれを使用します。`enable_external_subfield_statistics_auto_collection` も有効な場合、クエリがその収集をトリガーできます。VARIANT パスの収集では読み込む各行の VARIANT 値全体をデコードするため、通常の列や STRUCT サブフィールドの収集よりはるかにコストがかかります。
+- 導入時期：-
+
 ### `statistic_external_predicate_columns_ttl_hours`
 
 - デフォルト：168
@@ -319,6 +337,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 変更可能：Yes
 - 説明：ハイブリッド行指向・列指向ストレージ機能を有効にするかどうか。
 - 導入時期：v3.2.3
+
+### `enable_experimental_geo_table`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：No
+- 説明：分離された shared-nothing と shared-data のテストクラスターで、ネイティブ GEO 列を含むテーブルの実験的な作成を有効にします。各 FE の起動前に `fe.conf` で設定します。無効化すると新規作成は拒否されますが、再起動時には既存の GEO メタデータを復元できます。GEOMETRY の CRS 識別子は ASCII の大文字で保存されます（例：`EpSg:03857` は `EPSG:03857`、`Local:City` は `LOCAL:CITY`）。混在バージョンでの運用とダウングレードの互換性は未確認です。
 
 ### `enable_fast_schema_evolution`
 

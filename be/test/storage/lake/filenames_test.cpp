@@ -251,6 +251,33 @@ TEST_F(FilenamesTest, gen_vector_index_path_from_segment_path) {
         std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, 5, 9);
         ASSERT_EQ("/foo/bar/0123_abcd_5_9.vi", vi_path);
     }
+
+    // A legacy segment (no recorded uid) keeps its pre-uid name on the read path.
+    {
+        std::string seg_path = "data/0123_abcd.dat";
+        std::string vi_path = gen_vector_index_path_from_segment_path(seg_path, kLegacyVectorIndexUid, 42);
+        ASSERT_EQ("data/0123_abcd_42.vi", vi_path);
+    }
+}
+
+// A segment written before segment_vector_index_uid existed records vector_index_ids but no uid; its
+// .vi files carry the pre-uid name "<segment_base>_<index_id>.vi". Every caller that names a persisted
+// segment's .vi (read, rewrite, build, vacuum, snapshot) must land on that name, not on uid 0.
+TEST_F(FilenamesTest, gen_vector_index_filename_for_legacy_segment) {
+    SegmentMetadataPB legacy;
+    legacy.set_filename("0123_abcd.dat");
+    legacy.add_vector_index_ids(7);
+    ASSERT_EQ(kLegacyVectorIndexUid, resolve_segment_vector_index_uid(legacy));
+    ASSERT_EQ("0123_abcd_7.vi", gen_vector_index_filename_for_segment(legacy, 7));
+    ASSERT_EQ("0123_abcd_7.vi", gen_vector_index_filename("0123_abcd", kLegacyVectorIndexUid, 7));
+
+    // A recorded uid, including 0, keeps the uid naming.
+    SegmentMetadataPB modern = legacy;
+    modern.set_segment_vector_index_uid(0);
+    ASSERT_EQ(0, resolve_segment_vector_index_uid(modern));
+    ASSERT_EQ("0123_abcd_0_7.vi", gen_vector_index_filename_for_segment(modern, 7));
+    modern.set_segment_vector_index_uid(9);
+    ASSERT_EQ("0123_abcd_9_7.vi", gen_vector_index_filename_for_segment(modern, 7));
 }
 
 TEST_F(FilenamesTest, is_vector_index) {

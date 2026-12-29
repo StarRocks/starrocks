@@ -14,10 +14,14 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.common.FeConstants;
+import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.Status;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.HdfsScanNode;
+import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.RowBatch;
 import com.starrocks.qe.StmtExecutor;
@@ -27,6 +31,7 @@ import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -41,8 +46,15 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-public class MetadataResultQueueScanReleaseTest extends ConnectorPlanTestBase {
+public class MetadataResultQueueScanReleaseTest extends PlanTestBase {
     private static final String HIVE_QUERY = "select * from hive0.partitioned_db.t1";
+
+    @BeforeAll
+    public static void beforeClass() throws Exception {
+        PlanTestBase.beforeClass();
+        FeConstants.runningUnitTest = true;
+        ConnectorPlanTestBase.mockHiveCatalog(connectContext);
+    }
 
     @BeforeEach
     public void resetQueryState() {
@@ -110,6 +122,36 @@ public class MetadataResultQueueScanReleaseTest extends ConnectorPlanTestBase {
         assertEquals(1, cleared.get());
         assertTrue(connectContext.getState().isError());
         assertTrue(connectContext.getState().getErrorMessage().contains("backend unavailable"));
+    }
+
+    @Test
+    public void testFailureReportedWithStatisticsEndsInErrorState() throws Exception {
+        ExecPlan plan = getExecPlan(HIVE_QUERY);
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void exec() {
+            }
+
+            @Mock
+            public Status getExecStatus() {
+                return Status.internalError("read hive file failed");
+            }
+
+            @Mock
+            public RowBatch getNext() {
+                connectContext.getState().setError("read hive file failed");
+                RowBatch batch = new RowBatch();
+                batch.setStatus(Status.internalError("read hive file failed"));
+                batch.setInternalErrorCode(InternalErrorCode.INTERNAL_ERR);
+                batch.setQueryStatistics(new PQueryStatistics());
+                return batch;
+            }
+        };
+
+        execute(plan);
+
+        assertTrue(connectContext.getState().isError());
+        assertTrue(connectContext.getState().getErrorMessage().contains("read hive file failed"));
     }
 
     @Test

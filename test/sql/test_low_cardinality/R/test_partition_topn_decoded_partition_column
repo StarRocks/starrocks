@@ -5,9 +5,6 @@ admin set frontend config ("dict_thrash_guard_threshold" = "1000000");
 set cbo_enable_low_cardinality_optimize = true;
 -- result:
 -- !result
-set low_cardinality_optimize_v2 = true;
--- result:
--- !result
 CREATE TABLE `topn_decoded_fact` (
   `id` bigint NOT NULL,
   `pid` bigint NULL,

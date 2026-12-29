@@ -18,6 +18,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <random>
+#include <string_view>
 
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
@@ -246,7 +247,16 @@ public:
         _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
         _version = 1;
 
-        _random_generator = std::make_unique<DeterRandomGenerator<int, PICT_OP>>(MaxNumber, MaxN, _seed, 0, INT64_MAX);
+        const char* stress = std::getenv("STARROCKS_LAKE_PK_STRESS");
+        _stress = stress != nullptr && std::string_view(stress) == "1";
+    }
+
+    void init_generator() {
+        // The test body sets the seed. Construct the generator here so both the fixed seed and the logged
+        // random seed actually drive the sequence. Preserve the key-to-batch ratio in the small fixture.
+        const bool separate_sort_key = GetParam().separate_sort_key;
+        _random_generator =
+                std::make_unique<DeterRandomGenerator<int, PICT_OP>>(key_count(), batch_size(), _seed, 0, INT64_MAX);
         std::vector<WeightedItem<PICT_OP>> items;
         items.emplace_back(PICT_OP::UPSERT, 28);
         items.emplace_back(PICT_OP::DELETE, 15);
@@ -279,9 +289,11 @@ public:
         CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
         StorageEnv::GetInstance()->parallel_compact_mgr()->TEST_set_tablet_mgr(_tablet_mgr.get());
         _old_l0_size = config::l0_max_mem_usage;
-        config::l0_max_mem_usage = MaxNumber * (sizeof(int) + sizeof(uint64_t) * 2) / 10;
+        config::l0_max_mem_usage = key_count() * (sizeof(int) + sizeof(uint64_t) * 2) / 10;
         _old_memtable_size = config::write_buffer_size;
-        config::write_buffer_size = MaxN * (sizeof(int) * 2) / MaxUpsert;
+        config::write_buffer_size = batch_size() * (sizeof(int) * 2) / MaxUpsert;
+        _old_slow_log_ms = config::lake_publish_version_slow_log_ms;
+        _old_minor_compaction = config::enable_pindex_minor_compaction;
         config::lake_publish_version_slow_log_ms = 0;
         config::enable_pindex_minor_compaction = false;
         _old_enable_pk_strict_memcheck = config::enable_pk_strict_memcheck;
@@ -292,7 +304,8 @@ public:
         config::pk_index_parallel_execution_min_rows = 128;
         _old_pk_index_parallel_compaction_task_split_threshold_bytes =
                 config::pk_index_parallel_compaction_task_split_threshold_bytes;
-        config::pk_index_parallel_compaction_task_split_threshold_bytes = 4 * 1024 * 1024;
+        // Small daily SSTables also need to cross the parallel split threshold.
+        config::pk_index_parallel_compaction_task_split_threshold_bytes = _stress ? 4 * 1024 * 1024 : 4 * 1024;
         // Preserve in-transaction upsert/delete order so the Replayer (which replays ops in write order)
         // matches the tablet -- required for the interleaved mixed_upsert_delete_op (delete-then-upsert).
         // Both the serial (non-spill) and op-aware spill merge paths honor it.
@@ -303,6 +316,8 @@ public:
     void TearDown() override {
         config::lake_enable_pk_preserve_txn_delete_order = _old_lake_enable_pk_preserve_txn_delete_order;
         (void)fs::remove_all(kTestGroupPath);
+        config::lake_publish_version_slow_log_ms = _old_slow_log_ms;
+        config::enable_pindex_minor_compaction = _old_minor_compaction;
         config::l0_max_mem_usage = _old_l0_size;
         config::write_buffer_size = _old_memtable_size;
         config::enable_pk_strict_memcheck = _old_enable_pk_strict_memcheck;
@@ -366,7 +381,7 @@ public:
     }
 
     std::pair<ChunkPtr, std::vector<uint32_t>> gen_upsert_data(bool is_upsert) {
-        const size_t chunk_size = (size_t)_random_generator->random_n();
+        const size_t chunk_size = next_chunk_size();
         std::vector<std::vector<int>> cols(3);
         std::vector<std::string> key_col_str;
         std::vector<Slice> key_col;
@@ -397,7 +412,7 @@ public:
     }
 
     std::pair<ChunkPtr, std::vector<uint32_t>> gen_partial_update_data() {
-        const size_t chunk_size = (size_t)_random_generator->random_n();
+        const size_t chunk_size = next_chunk_size();
         std::vector<std::vector<int>> cols(2);
         std::vector<std::string> key_col_str;
         std::vector<Slice> key_col;
@@ -464,14 +479,14 @@ public:
                                                    .set_profile(&_dummy_runtime_profile)
                                                    .build());
         RETURN_IF_ERROR(delta_writer->open());
-        size_t upsert_size = _random_generator->random() % MaxUpsert;
+        size_t upsert_size = write_count();
         for (int i = 0; i < upsert_size; i++) {
             auto chunk_index = gen_upsert_data(true);
             RETURN_IF_ERROR(
                     delta_writer->write(*(chunk_index.first), chunk_index.second.data(), chunk_index.second.size()));
             _replayer->upsert(chunk_index.first);
         }
-        size_t delete_size = _random_generator->random() % MaxUpsert;
+        size_t delete_size = write_count();
         for (int i = 0; i < delete_size; i++) {
             auto chunk_index = gen_upsert_data(false);
             RETURN_IF_ERROR(
@@ -544,19 +559,22 @@ public:
         RETURN_IF_ERROR(delta_writer->open());
         // A pool of fresh key sets to interleave over; reusing them forces upserts and deletes to hit the
         // same keys, so their in-transaction order actually matters.
-        size_t pool_size = std::max<size_t>(static_cast<size_t>(_random_generator->random() % MaxUpsert), 1);
+        size_t pool_size =
+                _scripted ? 1 : std::max<size_t>(static_cast<size_t>(_random_generator->random() % MaxUpsert), 1);
         std::vector<ChunkPtr> key_pool;
         for (size_t i = 0; i < pool_size; i++) {
             key_pool.emplace_back(gen_upsert_data(true).first);
         }
         // At least 2 steps so an interleaving actually occurs.
-        size_t steps = std::max<size_t>(static_cast<size_t>(_random_generator->random() % (MaxUpsert * 2)), 2);
+        // Use the same keys for upsert, delete and re-upsert in the scripted transaction.
+        size_t steps =
+                _scripted ? 3 : std::max<size_t>(static_cast<size_t>(_random_generator->random() % (MaxUpsert * 2)), 2);
         for (size_t s = 0; s < steps; s++) {
             const auto& base = key_pool[_random_generator->random() % key_pool.size()];
             if (base->num_rows() == 0) {
                 continue;
             }
-            if ((_random_generator->random() % 2) == 0) {
+            if (_scripted ? s != 1 : (_random_generator->random() % 2) == 0) {
                 // Upsert the pool chunk's keys.
                 std::vector<uint32_t> indexes(base->num_rows());
                 for (uint32_t i = 0; i < base->num_rows(); i++) {
@@ -595,7 +613,7 @@ public:
                                                    .set_profile(&_dummy_runtime_profile)
                                                    .build());
         RETURN_IF_ERROR(delta_writer->open());
-        size_t upsert_size = _random_generator->random() % MaxUpsert;
+        size_t upsert_size = write_count();
         for (int i = 0; i < upsert_size; i++) {
             auto chunk_index = gen_partial_update_data();
             RETURN_IF_ERROR(
@@ -633,7 +651,7 @@ public:
                                                    .set_profile(&_dummy_runtime_profile)
                                                    .build());
         RETURN_IF_ERROR(delta_writer->open());
-        size_t upsert_size = _random_generator->random() % MaxUpsert;
+        size_t upsert_size = write_count();
         for (int i = 0; i < upsert_size; i++) {
             auto chunk_index = gen_upsert_data(true);
             RETURN_IF_ERROR(
@@ -650,7 +668,8 @@ public:
 
     Status upsert_with_batch_pub_op() {
         std::unique_ptr<ConfigResetGuard<int64_t>> force_index_mem_flush_guard = random_force_index_mem_flush();
-        size_t batch_cnt = std::max<size_t>(static_cast<size_t>(_random_generator->random() % MaxBatchCnt), 1);
+        size_t batch_cnt =
+                _scripted ? 2 : std::max<size_t>(static_cast<size_t>(_random_generator->random() % MaxBatchCnt), 1);
         std::vector<int64_t> txn_ids;
         for (int i = 0; i < batch_cnt; i++) {
             auto txn_id = next_id();
@@ -666,14 +685,14 @@ public:
                                                        .set_profile(&_dummy_runtime_profile)
                                                        .build());
             RETURN_IF_ERROR(delta_writer->open());
-            size_t upsert_size = _random_generator->random() % MaxUpsert;
+            size_t upsert_size = write_count();
             for (int i = 0; i < upsert_size; i++) {
                 auto chunk_index = gen_upsert_data(true);
                 RETURN_IF_ERROR(delta_writer->write(*(chunk_index.first), chunk_index.second.data(),
                                                     chunk_index.second.size()));
                 _replayer->upsert(chunk_index.first);
             }
-            size_t delete_size = _random_generator->random() % MaxUpsert;
+            size_t delete_size = write_count();
             for (int i = 0; i < delete_size; i++) {
                 auto chunk_index = gen_upsert_data(false);
                 RETURN_IF_ERROR(delta_writer->write(*(chunk_index.first), chunk_index.second.data(),
@@ -732,6 +751,17 @@ public:
         if (!_primary_key_mgr->try_remove_primary_index_cache(_tablet_metadata->id())) {
             return Status::InternalError("try_remove_primary_index_cache");
         }
+        if (_scripted) {
+            // Smaller workloads can fit entirely in the metadata cache. Force a cold read before the warm GET.
+            const auto path = _tablet_mgr->tablet_metadata_location(_tablet_metadata->id(), _version);
+            const auto key = MetacacheKey::tablet_metadata(path);
+            _tablet_mgr->metacache()->erase(key);
+            RETURN_IF_ERROR(get_op());
+            auto cached = _tablet_mgr->metacache()->lookup_tablet_metadata(key);
+            if (!cached || cached->id() != _tablet_metadata->id() || cached->version() != _version) {
+                return Status::InternalError("expected tablet metadata cache refill after reload");
+            }
+        }
         return Status::OK();
     }
 
@@ -744,10 +774,39 @@ public:
     }
 
     Status run_random_tests() {
-        size_t start_second = time(nullptr);
-        while (start_second + _run_second >= time(nullptr)) {
-            auto io_failure_guard = _io_failure_generator->generate();
-            auto op = _random_op_selector->select();
+        init_generator();
+        // Cover each supported operation even on slow machines. Check both the mixed transaction and
+        // the result of compaction and index eviction before starting randomized fault injection.
+        std::vector<PICT_OP> sequence{UPSERT, DELETE, UPSERT_WITH_BATCH_PUB, MIXED_UPSERT_DELETE, GET};
+        if (!GetParam().separate_sort_key) {
+            sequence.push_back(PARTIAL_UPDATE_ROW);
+            sequence.push_back(PARTIAL_UPDATE_COLUMN);
+        }
+        sequence.insert(sequence.end(), {CONDITION_UPDATE, COMPACT, RELOAD, GET});
+        constexpr size_t kRandomOps = 12;
+        if (!_stress) {
+            // A short random tail can miss every 3% injection. Commit one transaction, fail the next
+            // write and verify that the committed rows are still readable.
+            _scripted = true;
+            RETURN_IF_ERROR(upsert_op());
+            _replayer->commit();
+            RETURN_IF_ERROR(get_op());
+            Status failed;
+            {
+                IOFailureGuard guard;
+                failed = upsert_op();
+            }
+            _replayer->abort();
+            if (failed.ok() || failed.to_string().find("injected") == std::string::npos) {
+                return Status::InternalError("expected an injected write failure: " + failed.to_string());
+            }
+            RETURN_IF_ERROR(get_op());
+        }
+        const auto deadline = time(nullptr) + 50;
+        for (size_t i = 0; _stress ? time(nullptr) <= deadline : i < sequence.size() + kRandomOps; ++i) {
+            _scripted = !_stress && i < sequence.size();
+            auto io_failure_guard = _scripted ? nullptr : _io_failure_generator->generate();
+            auto op = _scripted ? sequence[i] : _random_op_selector->select();
             auto st = Status::OK();
             switch (op) {
             case UPSERT:
@@ -819,8 +878,16 @@ protected:
     int64_t _version = 0;
     RuntimeProfile _dummy_runtime_profile{"dummy"};
 
+    int64_t _old_slow_log_ms = 0;
+    bool _old_minor_compaction = false;
     int _seed = 0;
-    int _run_second = 0;
+    // Set STARROCKS_LAKE_PK_STRESS=1 for the full-size, 50-second randomized workload.
+    bool _stress = false;
+    bool _scripted = false;
+    int64_t batch_size() const { return _stress ? MaxN : 512; }
+    int64_t key_count() const { return _stress ? MaxNumber : batch_size() * (MaxNumber / MaxN); }
+    int64_t next_chunk_size() const { return _scripted ? batch_size() : _random_generator->random_n(); }
+    size_t write_count() const { return _scripted ? 2 : _random_generator->random() % MaxUpsert; }
     std::unique_ptr<DeterRandomGenerator<int, PICT_OP>> _random_generator;
     std::unique_ptr<WeightedRandomOpSelector<int, PICT_OP>> _random_op_selector;
     std::unique_ptr<IOFailureGenerator<int, PICT_OP>> _io_failure_generator;
@@ -837,7 +904,6 @@ protected:
 
 TEST_P(LakePrimaryKeyConsistencyTest, test_local_pk_consistency) {
     _seed = 1719499276; // seed
-    _run_second = 50;   // 50 second
     LOG(INFO) << "LakePrimaryKeyConsistencyTest begin, seed : " << _seed;
     auto st = run_random_tests();
     if (!st.ok()) {
@@ -847,7 +913,6 @@ TEST_P(LakePrimaryKeyConsistencyTest, test_local_pk_consistency) {
 
 TEST_P(LakePrimaryKeyConsistencyTest, test_random_seed_pk_consistency) {
     _seed = time(nullptr); // use current ts as seed
-    _run_second = 50;      // 50 second
     LOG(INFO) << "LakePrimaryKeyConsistencyTest begin, seed : " << _seed;
     auto st = run_random_tests();
     if (!st.ok()) {

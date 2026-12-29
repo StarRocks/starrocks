@@ -1,0 +1,96 @@
+-- name: test_txn_commit_with_sql_transaction_off_on_other_fe @multi_fe
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_txn(k int) primary key(k);
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+observer: set enable_sql_transaction = true;
+-- result:
+-- !result
+observer: begin;
+-- result:
+-- !result
+observer: insert into t_txn values (1);
+-- result:
+-- !result
+observer: set enable_sql_transaction = false;
+-- result:
+-- !result
+observer: commit;
+-- result:
+-- !result
+select * from t_txn order by k;
+-- result:
+1
+-- !result
+observer: truncate table t_txn;
+-- result:
+-- !result
+observer: insert overwrite t_txn values (2);
+-- result:
+-- !result
+observer: create table t_txn_like like t_txn;
+-- result:
+-- !result
+observer: drop table t_txn_like;
+-- result:
+-- !result
+select * from t_txn order by k;
+-- result:
+2
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result
+-- name: test_txn_rollback_with_sql_transaction_off_on_other_fe @multi_fe
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_txn(k int) primary key(k);
+-- result:
+-- !result
+insert into t_txn values (1);
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+observer: set enable_sql_transaction = true;
+-- result:
+-- !result
+observer: begin;
+-- result:
+-- !result
+observer: insert into t_txn values (2);
+-- result:
+-- !result
+observer: set enable_sql_transaction = false;
+-- result:
+-- !result
+observer: rollback;
+-- result:
+-- !result
+select * from t_txn order by k;
+-- result:
+1
+-- !result
+observer: truncate table t_txn;
+-- result:
+-- !result
+select count(*) from t_txn;
+-- result:
+0
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result

@@ -163,7 +163,7 @@ select count(l.c0), avg(l.c0), count(l.c1), count(l.c0), count(r.c1) from t0 l j
 -- result:
 9999	5000.0	9999	9999	9999
 -- !result
-select /*+SET_VAR(low_cardinality_optimize_v2=false,global_runtime_filter_build_max_size=-1) */ t0.*,t1.* from t0 join [broadcast] small_table t2 on t0.c0=t2.c0 join [colocate] t1 on t1.c1=t0.c1 and t1.c0 =t0.c0 and t1.c2 = t2.c2 where t1.c3 < 10 order by 1,2,3,4,5,6,7,8;
+select /*+SET_VAR(global_runtime_filter_build_max_size=-1) */ t0.*,t1.* from t0 join [broadcast] small_table t2 on t0.c0=t2.c0 join [colocate] t1 on t1.c1=t0.c1 and t1.c0 =t0.c0 and t1.c2 = t2.c2 where t1.c3 < 10 order by 1,2,3,4,5,6,7,8;
 -- result:
 1	1	1	1	1	1	1	1
 2	2	2	2	2	2	2	2
@@ -175,7 +175,7 @@ select /*+SET_VAR(low_cardinality_optimize_v2=false,global_runtime_filter_build_
 8	8	8	8	8	8	8	8
 9	9	9	9	9	9	9	9
 -- !result
-select /*+SET_VAR(low_cardinality_optimize_v2=false,global_runtime_filter_build_max_size=-1) */ t0.*,t1.* from t0 join [bucket] small_table t2 on t0.c0=t2.c0 join [colocate] t1 on t1.c1=t0.c1 and t1.c0 =t0.c0 and t1.c2 = t2.c2 where t1.c3 < 10 order by 1,2,3,4,5,6,7,8;
+select /*+SET_VAR(global_runtime_filter_build_max_size=-1) */ t0.*,t1.* from t0 join [bucket] small_table t2 on t0.c0=t2.c0 join [colocate] t1 on t1.c1=t0.c1 and t1.c0 =t0.c0 and t1.c2 = t2.c2 where t1.c3 < 10 order by 1,2,3,4,5,6,7,8;
 -- result:
 1	1	1	1	1	1	1	1
 2	2	2	2	2	2	2	2

@@ -48,6 +48,7 @@ import com.starrocks.sql.optimizer.rule.transformation.AIFunctionExtractor;
 import com.starrocks.sql.optimizer.rule.transformation.ApplyExceptionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ArrayDistinctAfterAggRule;
 import com.starrocks.sql.optimizer.rule.transformation.CTEProduceAddProjectionRule;
+import com.starrocks.sql.optimizer.rule.transformation.CTESemiJoinReductionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ConvertToEqualForNullRule;
 import com.starrocks.sql.optimizer.rule.transformation.DeriveRangeJoinPredicateRule;
 import com.starrocks.sql.optimizer.rule.transformation.DistinctAggregationOverWindowRule;
@@ -109,12 +110,12 @@ import com.starrocks.sql.optimizer.rule.transformation.pruner.RboTablePruneRule;
 import com.starrocks.sql.optimizer.rule.transformation.pruner.UniquenessBasedTablePruneRule;
 import com.starrocks.sql.optimizer.rule.tree.AIFunctionLoweringRule;
 import com.starrocks.sql.optimizer.rule.tree.AIQuantifiedApplyLoweringRule;
-import com.starrocks.sql.optimizer.rule.tree.AddDecodeNodeForDictStringRule;
 import com.starrocks.sql.optimizer.rule.tree.AddIndexOnlyPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyMinMaxStatisticRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyTuningGuideRule;
 import com.starrocks.sql.optimizer.rule.tree.CloneDuplicateColRefRule;
 import com.starrocks.sql.optimizer.rule.tree.DataCachePopulateRewriteRule;
+import com.starrocks.sql.optimizer.rule.tree.EliminateImpliedSemiJoinRule;
 import com.starrocks.sql.optimizer.rule.tree.EliminateOveruseColumnAccessPathRule;
 import com.starrocks.sql.optimizer.rule.tree.ExchangeSortToMergeRule;
 import com.starrocks.sql.optimizer.rule.tree.ExtractAggregateColumn;
@@ -133,6 +134,7 @@ import com.starrocks.sql.optimizer.rule.tree.PushDownAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownDistinctAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownNonGroupedAggregateBelowUnion;
 import com.starrocks.sql.optimizer.rule.tree.RemoveUselessScanOutputPropertyRule;
+import com.starrocks.sql.optimizer.rule.tree.RewriteDistinctAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.SemiJoinDeduplicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SimplifyCaseWhenPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SkewShuffleJoinEliminationRule;
@@ -326,6 +328,11 @@ public class QueryOptimizer extends Optimizer {
             OptimizerTraceUtil.logOptExpression("final plan after dynamic rewrite:\n%s", finalPlan);
         }
 
+        try (Timer ignored = Tracers.watchScope("DistinctAggregateLowering")) {
+            finalPlan = new RewriteDistinctAggregateRule().rewrite(finalPlan, rootTaskContext);
+            OptimizerTraceUtil.logOptExpression("final plan after DISTINCT lowering:\n%s", finalPlan);
+        }
+
         // collect all mv scan operator
         List<PhysicalOlapScanOperator> mvScan = collectAllPhysicalOlapScanOperators(result).stream().
                 filter(scan -> scan.getTable().isMaterializedView()).collect(Collectors.toList());
@@ -397,11 +404,7 @@ public class QueryOptimizer extends Optimizer {
             scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule(false));
             CTEUtils.collectForceCteStatisticsOutsideMemo(tree, context);
             deriveLogicalProperty(tree);
-            // Same condition under which the memo optimization registers the join commutativity rules.
-            SessionVariable sessionVariable = rootTaskContext.getOptimizerContext().getSessionVariable();
-            boolean canCommuteInnerJoin = !sessionVariable.isDisableJoinReorder() &&
-                    Utils.countJoinNodeSize(tree, JoinOperator.innerCrossJoinSet()) <
-                            sessionVariable.getCboMaxReorderNode();
+            boolean canCommuteInnerJoin = InnerToSemiRule.canCommuteInnerJoin(tree, context);
             scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule(canCommuteInnerJoin));
             tree = new SeparateProjectRule().rewrite(tree, rootTaskContext);
             tree.clearStatsAndInitOutputInfo();
@@ -667,10 +670,22 @@ public class QueryOptimizer extends Optimizer {
 
         scheduler.rewriteOnce(tree, rootTaskContext, new PushDownLimitRankingWindowRule());
         rewriteGroupingSets(tree, rootTaskContext, sessionVariable);
+        if (sessionVariable.isEnableEliminateImpliedSemiJoin() && sessionVariable.isEnableInnerJoinToSemi()) {
+            // After column pruning, which shows that a join in a CTE only outputs one side.
+            CTEUtils.collectCteOperators(tree, context);
+            if (cteContext.needOptimizeCTE()) {
+                deriveLogicalProperty(tree);
+                tree = new EliminateImpliedSemiJoinRule().rewrite(tree, rootTaskContext);
+            }
+        }
         if (sessionVariable.isEnableOuterJoinSemiJoinReduction()) {
             // After predicate pushdown and column pruning, before the CTE phase re-collects the CTEs it adds.
             deriveLogicalProperty(tree);
             scheduler.rewriteOnce(tree, rootTaskContext, new OuterJoinSemiJoinReductionRule());
+        }
+        if (sessionVariable.isEnableCteSemiJoinReduction() && cteContext.needOptimizeCTE()) {
+            deriveLogicalProperty(tree);
+            scheduler.rewriteOnce(tree, rootTaskContext, new CTESemiJoinReductionRule());
         }
 
         // Apply merge-sort execution to window operators with skewed composite partition keys.
@@ -1084,7 +1099,6 @@ public class QueryOptimizer extends Optimizer {
         result = new PruneShuffleDistributionNodeRule().rewrite(result, rootTaskContext);
         result = new PruneShuffleColumnRule().rewrite(result, rootTaskContext);
         result = new PhysicalDistributionAggOptRule().rewrite(result, rootTaskContext);
-        result = new AddDecodeNodeForDictStringRule().rewrite(result, rootTaskContext);
         result = new LowCardinalityRewriteRule().rewrite(result, rootTaskContext);
         result = new ApplyMinMaxStatisticRule().rewrite(result, rootTaskContext);
         // Put before ScalarOperatorsReuseRule

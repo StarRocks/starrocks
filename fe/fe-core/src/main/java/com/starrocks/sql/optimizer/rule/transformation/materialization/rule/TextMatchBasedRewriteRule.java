@@ -34,6 +34,7 @@ import com.starrocks.metric.MaterializedViewMetricsRegistry;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
+import com.starrocks.sql.analyzer.mv.IvmSchemaCompat;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRelation;
@@ -62,6 +63,7 @@ import com.starrocks.sql.optimizer.rule.mv.MaterializedViewWrapper;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvPartitionCompensator;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
 import com.starrocks.sql.optimizer.transformer.MVTransformerContext;
+import com.starrocks.type.Type;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -231,6 +233,8 @@ public class TextMatchBasedRewriteRule extends Rule {
             int mvRelatedCount = 0;
             MVTimelinessArbiter.QueryRewriteParams queryRewriteParams =
                     MVTimelinessArbiter.QueryRewriteParams.ofQueryRewrite(context);
+            // The tables this query reads now, to compare with the ones a cached mv plan was built from.
+            final Set<Table> inputTables = MvUtils.getAllTables(input).stream().collect(Collectors.toSet());
             for (MaterializedView mv : candidateMvs) {
                 Pair<Boolean, String> status = isValidForTextBasedRewrite(context, mv);
                 if (!status.first) {
@@ -263,6 +267,11 @@ public class TextMatchBasedRewriteRule extends Rule {
                     continue;
                 }
 
+                final String schemaDrift = MvRewritePreprocessor.checkExternalSchemaDrift(mv, mvPlanContext, inputTables);
+                if (schemaDrift != null) {
+                    logMVRewrite(context, this, "MV {} cannot be used for rewrite: {}", mv.getName(), schemaDrift);
+                    continue;
+                }
                 final Set<Table> queryTables = MvUtils.getAllTables(mvPlan).stream().collect(Collectors.toSet());
                 final MaterializationContext mvContext = MvRewritePreprocessor.buildMaterializationContext(context,
                         mv, mvPlanContext, mvUpdateInfo, queryTables, 0);
@@ -355,6 +364,17 @@ public class TextMatchBasedRewriteRule extends Rule {
         final List<Integer> indexes = getOrderedOutputIndexes(mvPlanContext);
         final LogicalProjectOperator logicalProjectOperator = getReorderProjection(mvScanOutputColumns,
                 queryPlanOutputColumns, indexes);
+        // An external base table may have changed a column's type since the mv was built.
+        if (MvUtils.getAllTables(mvPlan).stream().anyMatch(t -> !t.isNativeTableOrMaterializedView())) {
+            for (Map.Entry<ColumnRefOperator, ScalarOperator> e : logicalProjectOperator.getColumnRefMap().entrySet()) {
+                Type queryType = AnalyzerUtils.transformTableColumnType(e.getKey().getType(), false);
+                if (!IvmSchemaCompat.isTypeCompatible(e.getValue().getType(), queryType)) {
+                    logMVRewrite(context, this, "TEXT_BASED_REWRITE: query output {} is {} but the mv column {} is {}",
+                            e.getKey(), queryType, e.getValue(), e.getValue().getType());
+                    return null;
+                }
+            }
+        }
         final OptExpression mvProjectExpression = OptExpression.create(logicalProjectOperator, rewrittenPlan);
 
         if (input.getOp().getOpType() == OperatorType.LOGICAL_TOPN) {

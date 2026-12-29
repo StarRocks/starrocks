@@ -113,6 +113,8 @@ public:
 
     bool is_monotonic() const { return _is_monotonic; }
     bool is_cast_expr() const { return _node_type == TExprNodeType::CAST_EXPR; }
+    // Whether this is an explicit cast that turns a DECIMAL with more digits than its precision into NULL (or an error)
+    virtual bool checks_decimal_precision() const { return false; }
     virtual bool is_lambda_function() const { return false; }
     virtual bool is_literal() const { return false; }
     virtual bool is_dictmapping_expr() const { return false; }
@@ -133,6 +135,14 @@ public:
     // with get_value(NULL). The default implementation returns true if all of
     // the children are constant.
     virtual bool is_constant() const;
+
+    // True for a function call that generates a new random value on every call (rand, random, uuid, ...), without
+    // side effects outside the query (not http_request). Set in prepare().
+    virtual bool returns_random_value() const { return false; }
+
+    // True if this expr or any expr below it returns a random value per call: such an expr must be evaluated per
+    // row, never once for a whole scan range even when it references only a per-range constant slot.
+    bool contains_random_value() const;
 
     // Returns true if expr bound
     virtual bool is_bound(const std::vector<TupleId>& tuple_ids) const;

@@ -68,6 +68,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
+import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
 import static com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator.findOrCreateColumnRefForExpr;
 
 public class QueryTransformer {
@@ -198,6 +199,7 @@ public class QueryTransformer {
         List<Integer> outputExprInOrderByScope = queryBlock.getOutputExprInOrderByScope();
         Scope scope = queryBlock.getOrderScope();
         ExpressionMapping outputTranslations = new ExpressionMapping(scope);
+        keepOuterScope(subOpt, outputTranslations);
         Map<ColumnRefOperator, ScalarOperator> projections = Maps.newHashMap();
         Map<Expr, ColumnRefOperator> currentExpressionMappings = Maps.newHashMap();
         Map<ColumnRefOperator, ScalarOperator> currentConstOperators = Maps.newHashMap();
@@ -291,9 +293,19 @@ public class QueryTransformer {
         return project(subOpt, expressions, -1);
     }
 
+    /**
+     * A mapping rebuilt over subOpt's scope still reaches the outer query through the scope's parents. Keep the outer
+     * scope id with it, so that a later clause (such as the ORDER BY of a subquery) reports an outer column as
+     * correlation instead of planning it inside the subquery.
+     */
+    private static void keepOuterScope(OptExprBuilder subOpt, ExpressionMapping rebuilt) {
+        rebuilt.setOuterScopeRelationId(subOpt.getExpressionMapping().getOuterScopeRelationId());
+    }
+
     private OptExprBuilder project(OptExprBuilder subOpt, Iterable<Expr> expressions, long limit) {
         ExpressionMapping outputTranslations = new ExpressionMapping(subOpt.getScope(), subOpt.getFieldMappings(),
                 subOpt.getColumnRefToConstOperators());
+        keepOuterScope(subOpt, outputTranslations);
 
         Map<ColumnRefOperator, ScalarOperator> projections = Maps.newHashMap();
         Map<Expr, ColumnRefOperator> currentExpressionMappings = Maps.newHashMap();
@@ -372,17 +384,22 @@ public class QueryTransformer {
         // ever eliminates (and the FE would end up serializing a TExprNode without a node_type), and an
         // IN/EXISTS subquery would dereference the null builder.
         subOpt = windowSubquery(subOpt, projectExpressions);
+        rejectOuterColumns(window, projectExpressions, subOpt.getExpressionMapping());
 
         final ExpressionMapping expressionMapping = subOpt.getExpressionMapping();
         boolean allColumnRef = true;
         Map<Expr, ColumnRefOperator> tempMapping = new HashMap<>();
         for (Expr expression : projectExpressions) {
+            // A window key of a subquery that reads an outer-query column would be planned as a column the window
+            // input never produces; like the SELECT list, only the WHERE clause of a subquery may be correlated.
+            List<ColumnRefOperator> correlation = new ArrayList<>();
             ScalarOperator operator = SqlToScalarOperatorTranslator.translate(expression, expressionMapping,
-                    columnRefFactory);
+                    correlation, columnRefFactory);
+            if (!correlation.isEmpty()) {
+                throw unsupportedException("Only support use correlated columns in the where clause of subqueries");
+            }
             if (!operator.isColumnRef()) {
                 allColumnRef = false;
-                tempMapping.clear();
-                break;
             } else {
                 tempMapping.put(expression, (ColumnRefOperator) operator);
             }
@@ -397,6 +414,7 @@ public class QueryTransformer {
          */
         if (!allColumnRef) {
             ExpressionMapping outputTranslations = new ExpressionMapping(subOpt.getScope());
+            keepOuterScope(subOpt, outputTranslations);
             List<ColumnRefOperator> fieldMappings = new ArrayList<>();
             Map<ColumnRefOperator, ScalarOperator> projections = Maps.newHashMap();
 
@@ -459,6 +477,22 @@ public class QueryTransformer {
         }
 
         return subOpt;
+    }
+
+    /**
+     * An outer column in a window function (its arguments, PARTITION BY or ORDER BY) is correlation, which a
+     * subquery supports only in its WHERE clause. The window translations do not collect correlation and would
+     * plan such a column inside the subquery, which never produces it, so reject it here.
+     */
+    private void rejectOuterColumns(List<AnalyticExpr> window, List<Expr> partitionAndOrderExpressions,
+                                    ExpressionMapping expressionMapping) {
+        List<ColumnRefOperator> correlation = new ArrayList<>();
+        for (Expr expression : Iterables.concat(window, partitionAndOrderExpressions)) {
+            SqlToScalarOperatorTranslator.translate(expression, expressionMapping, correlation, columnRefFactory);
+        }
+        if (!correlation.isEmpty()) {
+            throw unsupportedException("Only support use correlated columns in the where clause of subqueries");
+        }
     }
 
     /**
@@ -566,6 +600,7 @@ public class QueryTransformer {
         ExpressionMapping groupingTranslations =
                 new ExpressionMapping(subOpt.getScope(), subOpt.getFieldMappings(),
                         subOpt.getColumnRefToConstOperators());
+        keepOuterScope(subOpt, groupingTranslations);
 
         List<ColumnRefOperator> groupByColumnRefs = new ArrayList<>();
 

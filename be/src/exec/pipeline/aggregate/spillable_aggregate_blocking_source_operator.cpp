@@ -22,8 +22,8 @@
 #include "exec/pipeline/aggregate/aggregate_blocking_source_operator.h"
 
 namespace starrocks::pipeline {
-Status SpillableAggregateBlockingSourceOperator::prepare(RuntimeState* state) {
-    RETURN_IF_ERROR(AggregateBlockingSourceOperator::prepare(state));
+Status SpillableAggregateBlockingSourceOperator::prepare_local_state(RuntimeState* state) {
+    RETURN_IF_ERROR(AggregateBlockingSourceOperator::prepare_local_state(state));
     RETURN_IF_ERROR(_stream_aggregator->prepare(state, _unique_metrics.get()));
     RETURN_IF_ERROR(_stream_aggregator->open(state));
     _accumulator.set_max_size(state->chunk_size());

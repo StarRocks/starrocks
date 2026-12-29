@@ -45,6 +45,10 @@ import com.starrocks.sql.ast.CreateDbStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.RecoverPartitionStmt;
+import com.starrocks.transaction.PartitionCommitInfo;
+import com.starrocks.transaction.TableCommitInfo;
+import com.starrocks.transaction.TransactionState;
+import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -158,6 +162,42 @@ public class DropPartitionTest {
         waitPartitionClearFinished(partitionId, System.currentTimeMillis());
         replicaList = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getReplicasByTabletId(tabletId);
         Assertions.assertTrue(replicaList.isEmpty());
+    }
+
+    @Test
+    public void testDropPartitionWithCommittedTxn() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), "tbl1");
+
+        // a load into p20210201 is committed but not published yet
+        PhysicalPartition physicalPartition = table.getPartition("p20210201").getDefaultPhysicalPartition();
+        long txnId = GlobalStateMgr.getCurrentState().getNextId();
+        List<Long> tableIds = List.of(table.getId());
+        TransactionState.TxnCoordinator coordinator =
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "127.0.0.1");
+        TransactionState txnState = new TransactionState(db.getId(), tableIds, txnId, "load_p20210201", null,
+                TransactionState.LoadJobSourceType.INSERT_STREAMING, coordinator, -1L, 600_000L);
+        PartitionCommitInfo partitionCommitInfo =
+                new PartitionCommitInfo(physicalPartition.getId(), physicalPartition.getNextVersion(), 0L);
+        TableCommitInfo tableCommitInfo = new TableCommitInfo(table.getId());
+        tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+        txnState.putIdToTableCommitInfo(table.getId(), tableCommitInfo);
+        txnState.setCommitTime(System.currentTimeMillis());
+        txnState.setTransactionStatus(TransactionStatus.COMMITTED);
+        GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().replayUpsertTransactionState(txnState);
+
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "There are still some transactions in the COMMITTED state waiting to be completed. " +
+                        "The partition [p20210201] cannot be dropped.",
+                () -> dropPartition("alter table test.tbl1 drop partition p20210201"));
+        Assertions.assertNotNull(table.getPartition("p20210201"));
+
+        // the load holds back no other partition
+        dropPartition("alter table test.tbl1 drop partition p20210202");
+        Assertions.assertNull(table.getPartition("p20210202"));
+
+        dropPartition("alter table test.tbl1 drop partition p20210201 force");
+        Assertions.assertNull(table.getPartition("p20210201"));
     }
 
     @Test

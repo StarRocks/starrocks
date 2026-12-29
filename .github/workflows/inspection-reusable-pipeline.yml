@@ -1,5 +1,10 @@
 name: REUSABLE INSPECTION SYSTEM TEST PIPELINE
 
+# On the AWS CI, as inspection-pipeline.yml. The test cluster is EC2 (cloud/aws/lib/ec2.py) and its nodes are reached by ssh
+# from the runner: what the AWS steps of ci-pipeline.yml do around the same ci-tool scripts (cloud/aws/lib/job.sh) is done
+# here too -- the ssh config for nodes on reused IPs, Expect: 100-continue for the stream loads of the cases, the read token
+# for StarRocksTest, the conf of the cluster for its deletion.
+
 on:
   workflow_call:
     inputs:
@@ -52,6 +57,18 @@ on:
       IS_ARM:
         type: string
         default: "false"
+      MULTI_FE:
+        description: "Deploy a second FE, an OBSERVER, for the SQL-tester's @multi_fe cases"
+        type: string
+        default: "false"
+      RANDOM_SETTINGS:
+        # "true": SQL-tester alone, with random result-invariant session variables (run.py
+        # --random-settings, seeded by ci-tool's lib/random_settings.sh). Its conf file, report,
+        # log artifact and OSS results are kept apart from the default-settings job on the same
+        # BUILD_TYPE / LINUX_DISTRO / SYSTEM_TEST_MODE, no coverage restart or admit runs, and a
+        # failure does not fail the inspection.
+        type: string
+        default: "false"
 
     outputs:
       CONF_FILE:
@@ -89,11 +106,15 @@ env:
   INCLUDE_ADMIT: ${{ inputs.INCLUDE_ADMIT }}
   WITH_FEATURE_COV: ${{ inputs.WITH_FEATURE_COV }}
   IS_ARM: ${{ inputs.IS_ARM }}
+  RANDOM_SETTINGS: ${{ inputs.RANDOM_SETTINGS }}
 
 jobs:
   deploy:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: DEPLOY SR
+    env:
+      # ci-tool's elastic-cluster.sh and deploy-cluster.sh read it (lib/multi_fe.sh)
+      MULTI_FE: ${{ inputs.MULTI_FE }}
     outputs:
       fe: ${{steps.deploy_sr.outputs.fe}}
       be: ${{steps.deploy_sr.outputs.be}}
@@ -101,15 +122,21 @@ jobs:
       deploy_conf_file: ${{steps.apply_resource.outputs.deploy_conf_file}}
     steps:
       - name: Clean Workspace
-        uses: AutoModality/action-clean@v1.1.0
+        # not AutoModality/action-clean: a Docker action, and the AWS runners have no Docker daemon
+        # ("failed to connect to the docker API at unix:///var/run/docker.sock")
+        run: |
+          rm -rf ${{ github.workspace }} && mkdir -p ${{ github.workspace }}
 
       - name: Apply for resources
         id: apply_resource
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          # new instances on private IPs that EC2 hands out again: a known IP with a new key would refuse the ssh of the steps
+          ./cloud/aws/lib/job.sh cluster-ssh-config
           [[ "${IS_ARM}" == "true" ]] && arm_arg="--arm"
           ./bin/elastic-cluster.sh --template ci-admit --linuxdistro ${LINUX_DISTRO} ${arm_arg}
-          conf_name=/var/local/env/${PR_NUMBER}-${BUILD_TYPE}-${LINUX_DISTRO}-${SYSTEM_TEST_MODE}-starrocks_deploy.conf
+          [[ "${RANDOM_SETTINGS}" == "true" ]] && conf_suffix="-random"
+          conf_name=/var/local/env/${PR_NUMBER}-${BUILD_TYPE}-${LINUX_DISTRO}-${SYSTEM_TEST_MODE}${conf_suffix}-starrocks_deploy.conf
           cp conf/starrocks_deploy.conf ${conf_name}
           echo "deploy_conf_file=${conf_name}" >> $GITHUB_OUTPUT
 
@@ -121,6 +148,7 @@ jobs:
           echo "##### Package(BE): ${BE_OUTPUT_TAR}" >> $GITHUB_STEP_SUMMARY
           echo "##### Package(FE): ${FE_OUTPUT_TAR}" >> $GITHUB_STEP_SUMMARY
           echo "##### System Test Mode: ${SYSTEM_TEST_MODE}" >> $GITHUB_STEP_SUMMARY
+          echo "##### Multi-FE: ${MULTI_FE}" >> $GITHUB_STEP_SUMMARY
           [[ "${IS_ARM}" == "true" ]] && arm_arg="--arm"
           ./bin/deploy-cluster.sh -c ${CLUSTER_NAME} --with-coverage ${arm_arg}
 
@@ -130,10 +158,11 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   SQL-Tester:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: SQL-Tester
     needs:
       - deploy
+    continue-on-error: ${{ inputs.RANDOM_SETTINGS == 'true' }}
     env:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
       BE_NODE: ${{ needs.deploy.outputs.be }}
@@ -158,6 +187,9 @@ jobs:
         id: run_case
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
+          # the curl of this image sends Expect: 100-continue only above 1 MB, and the FE refuses a stream load without it
+          grep -qs 'Expect: 100-continue' ~/.curlrc || printf 'header = "Expect: 100-continue"\n' >> ~/.curlrc
           ./bin/run-sql-tester.sh
 
       - name: Prepare Tools
@@ -172,8 +204,8 @@ jobs:
         uses: ./.actions/nose-report-action
         if: "!cancelled() && steps.prepare-tools.outcome == 'success'"
         with:
-          check_name: SQL-Tester Report (${{ env.BUILD_TYPE }} ${{ env.LINUX_DISTRO }} ${{ env.SYSTEM_TEST_MODE }})
-          fail_on_failure: true
+          check_name: SQL-Tester Report (${{ env.BUILD_TYPE }} ${{ env.LINUX_DISTRO }} ${{ env.SYSTEM_TEST_MODE }}${{ inputs.RANDOM_SETTINGS == 'true' && ' random settings' || '' }})
+          fail_on_failure: ${{ inputs.RANDOM_SETTINGS != 'true' }}
           detailed_summary: true
           token: ${{ secrets.GITHUB_TOKEN }}
           report_paths: "test/*.xml"
@@ -182,7 +214,7 @@ jobs:
         uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: SQL-Tester Log (${{ env.BUILD_TYPE }} ${{ env.LINUX_DISTRO }} ${{ env.SYSTEM_TEST_MODE }})
+          name: SQL-Tester Log (${{ env.BUILD_TYPE }} ${{ env.LINUX_DISTRO }} ${{ env.SYSTEM_TEST_MODE }}${{ inputs.RANDOM_SETTINGS == 'true' && ' random settings' || '' }})
           path: |
             test/log/
             test/crash_logs/
@@ -196,12 +228,12 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   restart-fe:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: Restart FE
     needs:
       - deploy
       - SQL-Tester
-    if: "!cancelled() && needs.deploy.result == 'success'"
+    if: "!cancelled() && needs.deploy.result == 'success' && inputs.RANDOM_SETTINGS != 'true'"
     env:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
     steps:
@@ -212,6 +244,7 @@ jobs:
       - name: Restart FE (${{needs.deploy.outputs.fe}})
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
           ./bin/restart-fe.sh --repository ${{ github.repository }} --pr ${PR_NUMBER} --branch ${BRANCH} --build Release
 
       - name: Clean ENV
@@ -220,12 +253,12 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   restart-be:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: Restart BE
     needs:
       - deploy
       - SQL-Tester
-    if: "!cancelled() && needs.deploy.result == 'success'"
+    if: "!cancelled() && needs.deploy.result == 'success' && inputs.RANDOM_SETTINGS != 'true'"
     timeout-minutes: 20
     env:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
@@ -242,6 +275,7 @@ jobs:
       - name: Restart BE (${{needs.deploy.outputs.be_list}})
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
           [[ "${WITH_FEATURE_COV}" != "true" ]] && skip_gcov="--skip-gcov"
           ./bin/system-cov-be.sh --pr ${PR_NUMBER} --branch ${BRANCH} --repository ${{ github.repository }} ${skip_gcov}
 
@@ -251,7 +285,7 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   admit:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: ADMIT TEST
     needs:
       - restart-fe
@@ -277,9 +311,17 @@ jobs:
         run: |
           echo "FE: ${FE_NODE}, BE: ${BE_NODE}"
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && git pull && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
+          # the curl of this image sends Expect: 100-continue only above 1 MB, and the FE refuses a stream load without it
+          grep -qs 'Expect: 100-continue' ~/.curlrc || printf 'header = "Expect: 100-continue"\n' >> ~/.curlrc
 
+          # the cases: the checkout of the host brought up to master with the read token lib/init.sh exported (a plain git pull
+          # has no credentials on AWS); when that fails the checkout of the host is used as it is, as in job.sh admit
           cd ${{ github.workspace }}
-          rm -rf ./StarRocksTest && cp -rf /var/lib/StarRocksTest ./StarRocksTest && cd ./StarRocksTest && git pull
+          rm -rf ./StarRocksTest && cp -rf /var/lib/StarRocksTest ./StarRocksTest
+          (cd ./StarRocksTest \
+            && git -c "http.extraheader=Authorization: Basic $(printf 'x-access-token:%s' "${GITHUB_ACCESS_TOKEN}" | base64 -w0)" fetch --quiet origin master \
+            && git checkout --quiet --force -B master FETCH_HEAD) || echo "::warning::StarRocksTest: could not fetch master, using the checkout of the host"
 
           cd ${{ github.workspace }}/ci-tool
           cluster_type=${SYSTEM_TEST_MODE}
@@ -308,7 +350,7 @@ jobs:
         run: rm -rf ${{ github.workspace }}/*
 
   clean:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: CLEAN ENV
     needs:
       - deploy
@@ -326,6 +368,9 @@ jobs:
         if: always() && env.conf_file != ''
         run: |
           cd ci-tool && source lib/init.sh
+          ./cloud/aws/lib/job.sh cluster-ssh-config
+          # elastic-cluster.sh --delete deletes the cluster of conf/starrocks_deploy.conf: that of this run, not the copy's default
+          cp -f "${conf_file}" conf/starrocks_deploy.conf
           ./bin/backup_log_cores.sh \
             --branch "${BRANCH}" \
             --pr "${PR_NUMBER}" \

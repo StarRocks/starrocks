@@ -57,8 +57,11 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 import java.util.Queue;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -416,5 +419,46 @@ public class RoutineLoadTaskSchedulerTest {
                 System.currentTimeMillis(), Maps.newHashMap(), Config.routine_load_task_timeout_second * 1000);
 
         Deencapsulation.invoke(scheduler, "submitToSchedule", taskInfo);
+    }
+
+    @Test
+    public void testSupplyAsyncFailsOnceTheSchedulerStopped() throws Exception {
+        RoutineLoadTaskScheduler scheduler = new RoutineLoadTaskScheduler();
+        Assertions.assertEquals(Integer.valueOf(7), scheduler.supplyAsync(() -> 7).get(5, TimeUnit.SECONDS));
+
+        ExecutorService originalThreadPool = Deencapsulation.getField(scheduler, "threadPool");
+        Deencapsulation.invoke(scheduler, "onStopped");
+        Awaitility.await().timeout(5, TimeUnit.SECONDS).until(originalThreadPool::isTerminated);
+
+        // the caller gets a failed future instead of an exception
+        CompletableFuture<Integer> rejected = scheduler.supplyAsync(() -> 7);
+        Assertions.assertTrue(rejected.isCompletedExceptionally());
+        ExecutionException e = Assertions.assertThrows(ExecutionException.class, rejected::get);
+        Assertions.assertInstanceOf(RejectedExecutionException.class, e.getCause());
+    }
+
+    @Test
+    public void testATaskScheduledTooRecentlyIsPutBackLater() throws Exception {
+        new Expectations() {
+            {
+                routineLoadManager.getClusterIdleSlotNum();
+                minTimes = 0;
+                result = 1;
+            }
+        };
+        RoutineLoadTaskScheduler scheduler = new RoutineLoadTaskScheduler(routineLoadManager);
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "job1", 1L, 1L, null, "topic1");
+        KafkaTaskInfo taskInfo = new KafkaTaskInfo(new UUID(1, 1), job, 20000,
+                System.currentTimeMillis() - 1, Maps.newHashMap(), Config.routine_load_task_timeout_second * 1000);
+        long lastScheduledMs = System.currentTimeMillis();
+        taskInfo.setLastScheduledTime(lastScheduledMs);
+        LinkedBlockingQueue<RoutineLoadTaskInfo> queue = Deencapsulation.getField(scheduler, "needScheduleTasksQueue");
+        queue.put(taskInfo);
+
+        scheduler.process();
+
+        // it is not scheduled, and waits for the rest of its schedule interval before it is queued again
+        Assertions.assertTrue(queue.isEmpty());
+        Assertions.assertEquals(lastScheduledMs, taskInfo.getLastScheduledTime());
     }
 }

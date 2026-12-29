@@ -25,15 +25,28 @@
 
 namespace starrocks::formats {
 
+// Statistics of one leaf column over all row groups of a file.
+struct FileColumnStatistics {
+    // Compressed bytes.
+    int64_t column_size = 0;
+    // Values including nulls. Unset together with null_count when a row group has no null count.
+    std::optional<int64_t> value_count;
+    std::optional<int64_t> null_count;
+    // Bounds in the Parquet PLAIN encoding. Unset when a row group with values has none, so a bound
+    // is never tighter than the data.
+    std::optional<std::string> min_value;
+    std::optional<std::string> max_value;
+};
+
 struct FileStatistics {
     int64_t record_count = 0;
     int64_t file_size = 0;
     std::optional<std::vector<int64_t>> split_offsets;
-    std::optional<std::map<int32_t, int64_t>> column_sizes;
-    std::optional<std::map<int32_t, int64_t>> value_counts;
-    std::optional<std::map<int32_t, int64_t>> null_value_counts;
-    std::optional<std::map<int32_t, std::string>> lower_bounds;
-    std::optional<std::map<int32_t, std::string>> upper_bounds;
+    // Keyed by Parquet field id. Set only when the writer has column ids (Iceberg).
+    std::optional<std::map<int32_t, FileColumnStatistics>> column_statistics_by_id;
+    // Keyed by the dot-separated path of the leaf column, for formats without field ids. Set only with
+    // ParquetWriterOptions::collect_column_statistics_by_name. A column without counts is left out.
+    std::optional<std::map<std::string, FileColumnStatistics>> column_statistics_by_name;
 };
 
 struct FileCommitResult {

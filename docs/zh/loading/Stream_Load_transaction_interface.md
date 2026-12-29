@@ -276,7 +276,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation State Invalid"
+      "Message": "Transaction State Invalid"
   }
   ```
 
@@ -352,7 +352,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation Not Exist"
+      "Message": "Transaction Not Exist"
   }
   ```
 
@@ -433,7 +433,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "OK",
-      "Message": "Transaction already commited",
+      "Message": "Transaction already committed",
   }
   ```
 
@@ -444,7 +444,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation Not Exist"
+      "Message": "Transaction Not Exist"
   }
   ```
 
@@ -527,7 +527,7 @@ curl --location-trusted -u <jack>:<123456> -H "label:streamload_txn_example1_tab
       "TxnId": 1,
       "Label": "streamload_txn_example1_table1",
       "Status": "FAILED",
-      "Message": "Transcation Not Exist"
+      "Message": "Transaction Not Exist"
   }
   ```
 

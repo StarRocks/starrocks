@@ -135,6 +135,9 @@ public class PruneShuffleColumnRule implements TreeRewriteRule {
             double maxRatio = -1;
 
             for (int i = 0; i < columnSize; i++) {
+                if (hasHighNullsFraction(descs, childContext.statistics, i)) {
+                    continue;
+                }
                 for (int j = 0; j < descs.size(); j++) {
                     ColumnRefOperator ref = factory.getColumnRef(descs.get(j).getDistributionCols().get(i).getColId());
                     ColumnStatistic cs = childContext.statistics.get(j).getColumnStatistic(ref);
@@ -187,6 +190,21 @@ public class PruneShuffleColumnRule implements TreeRewriteRule {
                     joinDesc.getDistributionCols().add(selected);
                 }
             }
+        }
+
+        // All nulls of a shuffle column go to the same instance, so a column with many nulls on any
+        // side of the join must not become the only shuffle column, whatever its NDV.
+        private boolean hasHighNullsFraction(List<HashDistributionDesc> descs, List<Statistics> statistics,
+                                             int columnIndex) {
+            for (int j = 0; j < descs.size(); j++) {
+                ColumnRefOperator ref = factory.getColumnRef(descs.get(j).getDistributionCols().get(columnIndex).getColId());
+                ColumnStatistic cs = statistics.get(j).getColumnStatistic(ref);
+                if (!cs.isUnknown() &&
+                        cs.getNullsFraction() > StatisticsEstimateCoefficient.PRUNE_SHUFFLE_COLUMN_MAX_NULLS_FRACTION) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override

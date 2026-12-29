@@ -45,7 +45,7 @@ import com.starrocks.catalog.MaterializedIndex.IndexState;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.OlapTable.OlapTableState;
 import com.starrocks.catalog.PhysicalPartition;
-import com.starrocks.catalog.SyncMaterializedViewDefinition;
+import com.starrocks.catalog.SyncMvDefinitionRecord;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletInvertedIndex;
@@ -232,13 +232,15 @@ public class MaterializedViewHandler extends AlterHandler {
         long baseIndexMetaId = checkAndGetBaseIndex(baseIndexName, olapTable);
         // Step1.3: mv clause validation
         List<Column> mvColumns = checkAndPrepareMaterializedView(addMVClause, db, olapTable);
+        SyncMvDefinitionRecord syncMvRecord = SyncMvDefinitionRecord.capture(addMVClause.getSqlMode(), mvColumns);
 
         // Step2: create mv job
         AlterJobV2 rollupJobV2 = isRangeRollupRoutable(olapTable)
-                ? createRangeMaterializedViewJob(addMVClause, olapTable, db, baseIndexMetaId, mvColumns)
+                ? createRangeMaterializedViewJob(addMVClause, olapTable, db, baseIndexMetaId, mvColumns, syncMvRecord)
                 : createMaterializedViewJob(mvIndexName, baseIndexName, mvColumns,
                         addMVClause.getWhereClause(), addMVClause.getProperties(), olapTable, db, baseIndexMetaId,
-                        addMVClause.getMVKeysType(), addMVClause.getOrigStmt(), addMVClause.getQueryStatement());
+                        addMVClause.getMVKeysType(), addMVClause.getOrigStmt(), addMVClause.getQueryStatement(),
+                        syncMvRecord);
 
         GlobalStateMgr.getCurrentState().getEditLog().logAlterJob(rollupJobV2, wal -> {
             olapTable.setState(OlapTableState.ROLLUP);
@@ -329,7 +331,7 @@ public class MaterializedViewHandler extends AlterHandler {
                     alterJobV2 = createMaterializedViewJob(rollupIndexName, baseIndexName, rollupSchema,
                             null, addRollupClause.getProperties(),
                             olapTable, db, baseIndexMetaId, olapTable.getKeysType(), null,
-                            null);
+                            null, null);
                 }
 
                 rollupNameJobMap.put(addRollupClause.getRollupName(), alterJobV2);
@@ -532,7 +534,8 @@ public class MaterializedViewHandler extends AlterHandler {
     }
 
     private AlterJobV2 createRangeMaterializedViewJob(CreateSyncMVStmt stmt, OlapTable table, Database db,
-                                                     long baseIndexMetaId, List<Column> mvColumns)
+                                                     long baseIndexMetaId, List<Column> mvColumns,
+                                                     SyncMvDefinitionRecord syncMvRecord)
             throws DdlException, AnalysisException {
         // colocate_mv only selects the colocate load sender, which a range table never uses
         // (OlapTableSink.canUseColocateMVIndex), so a range table keeps only the group check below and the
@@ -557,8 +560,8 @@ public class MaterializedViewHandler extends AlterHandler {
         Preconditions.checkState(!sortKeyIdxes.isEmpty(), "synchronous MV has no key columns");
         LakeRangeRollupJob job = buildRangeRollupJob(table, db, baseIndexMetaId, stmt.getMVName(),
                 mvColumns, stmt.getMVKeysType(), sortKeyIdxes, stmt.getProperties(), true);
-        job.setSyncMaterializedView(stmt.getOrigStmt(), AstToSQLBuilder.toSQL(stmt.getQueryStatement()),
-                SyncMaterializedViewDefinition.capture(mvColumns, stmt.getWhereClause()));
+        job.setSyncMaterializedView(stmt.getOrigStmt(), AstToSQLBuilder.toSQL(stmt.getQueryStatement()));
+        job.setSyncMvRecord(syncMvRecord);
         return job;
     }
 
@@ -637,7 +640,8 @@ public class MaterializedViewHandler extends AlterHandler {
                                                   Expr whereClause, Map<String, String> properties,
                                                   OlapTable olapTable, Database db, long baseIndexMetaId,
                                                   KeysType mvKeysType, OriginStatement origStmt,
-                                                  QueryStatement queryStatement)
+                                                  QueryStatement queryStatement,
+                                                  SyncMvDefinitionRecord syncMvRecord)
             throws DdlException, AnalysisException {
         if (olapTable.isRangeDistribution()) {
             // A shared-data range-distribution rollup that satisfies isRangeRollupRoutable is
@@ -713,6 +717,7 @@ public class MaterializedViewHandler extends AlterHandler {
                     .withMvShortkeyColumnCoun(mvShortKeyColumnCount)
                     .withOriginStmt(origStmt)
                     .withViewDefineSql(viewDefineSql)
+                    .withSyncMvRecord(syncMvRecord)
                     .withMvKeysType(mvKeysType)
                     .withIsColocateMv(isColocateMv)
                     .withComputeResource(computeResource)
@@ -763,20 +768,20 @@ public class MaterializedViewHandler extends AlterHandler {
         //     1. Columns resolved by semantics are legal
         // update mv columns
         List<MVColumnItem> mvColumnItemList = addMVClause.getMVColumnItemList();
-        if (isRangeRollupRoutable(olapTable)) {
-            // toMVColumn copies a same-named base column, discarding the analyzed expression and
-            // reusing its uniqueId. Reject generated-name collisions before converting ANY column.
-            for (MVColumnItem item : mvColumnItemList) {
-                if (olapTable.getBaseColumn(item.getName()) == null) {
-                    continue;
-                }
-                Expr expr = item.getDefineExpr();
-                if (!(expr instanceof SlotRef) ||
-                        !item.getName().equalsIgnoreCase(((SlotRef) expr).getColumnName())) {
-                    throw new DdlException("Generated column[" + item.getName() + "] of range synchronous materialized "
-                            + "view[" + mvName + "] conflicts with base column[" + item.getName() + "]");
-                }
+        // toMVColumn copies a same-named base column, discarding the analyzed expression and
+        // reusing its uniqueId. Reject generated-name collisions before converting ANY column.
+        for (MVColumnItem item : mvColumnItemList) {
+            if (olapTable.getBaseColumn(item.getName()) == null) {
+                continue;
             }
+            Expr expr = item.getDefineExpr();
+            if (!(expr instanceof SlotRef) ||
+                    !item.getName().equalsIgnoreCase(((SlotRef) expr).getColumnName())) {
+                throw new DdlException("Generated column[" + item.getName() + "] of synchronous materialized "
+                        + "view[" + mvName + "] conflicts with base column[" + item.getName() + "]");
+            }
+        }
+        if (isRangeRollupRoutable(olapTable)) {
             // A computed column is evaluated in the load plan before the sink assigns the AUTO_INCREMENT
             // value, so a load that omits the AUTO_INCREMENT column would compute the view column from NULL.
             String autoIncrementColumnName = olapTable.getBaseSchema().stream()
@@ -1023,6 +1028,9 @@ public class MaterializedViewHandler extends AlterHandler {
                     rollupSchema.add(oneColumn);
                 }
             }
+        }
+        if (rollupSchema.stream().map(Column::getType).anyMatch(type -> type.isGeoType() || type.hasNestedGeoType())) {
+            throw new DdlException("Native GEO columns are not supported in rollups");
         }
         return rollupSchema;
     }

@@ -106,7 +106,7 @@ PLAN FRAGMENT 1
     UNPARTITIONED
 
   6:AGGREGATE (update serialize)
-  |  output: sum(6: L_EXTENDEDPRICE * 1.0 - 7: L_DISCOUNT)
+  |  output: sum(6: L_EXTENDEDPRICE * (1.0 - 7: L_DISCOUNT))
   |  group by: 
   |  
   5:Project

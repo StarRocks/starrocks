@@ -29,9 +29,11 @@
 namespace starrocks::lake {
 
 SpillMemTableSink::SpillMemTableSink(LoadSpillBlockManager* block_manager, TabletWriter* writer,
-                                     RuntimeProfile* profile, bool keep_op_column)
+                                     RuntimeProfile* profile, bool keep_op_column,
+                                     std::optional<AdaptiveLoadSpillMerge> adaptive_merge)
         : _writer(writer),
           _keep_op_column(keep_op_column),
+          _adaptive_merge(adaptive_merge),
           _pipeline_merge_context(std::make_unique<LoadSpillPipelineMergeContext>(_writer)),
           _load_chunk_spiller(
                   std::make_unique<LoadChunkSpiller>(block_manager, profile, _pipeline_merge_context.get())) {
@@ -131,7 +133,7 @@ Status SpillMemTableSink::_spill_and_maybe_eager_merge(const Chunk& chunk, int64
         // final_round=false means this merges to intermediate blocks, not final tablet.
         LoadSpillPipelineMergeIterator task_iterator(_load_chunk_spiller.get(), _writer,
                                                      _pipeline_merge_context->quit_flag(), false /* final_round */,
-                                                     _op_aware);
+                                                     _op_aware, _adaptive_merge);
         task_iterator.init();
         if (task_iterator.has_more()) {
             auto current_task = task_iterator.current_task();
@@ -202,10 +204,10 @@ Status SpillMemTableSink::merge_blocks_to_segments() {
     // dynamic load balancing and memory control.
     LoadSpillPipelineMergeIterator task_iterator(_load_chunk_spiller.get(), _writer,
                                                  _pipeline_merge_context->quit_flag(), true /* final_round */,
-                                                 _op_aware);
+                                                 _op_aware, _adaptive_merge);
 
     // PIPELINE EXECUTION MODEL: Generate tasks on-demand and submit for parallel execution.
-    // Each task processes a batch of block groups (up to load_spill_max_merge_bytes).
+    // Each task processes a batch of block groups (up to merge_target_bytes()).
     // This approach balances parallelism (multiple tasks running concurrently) with
     // memory efficiency (not creating all tasks upfront).
     for (task_iterator.init(); task_iterator.has_more(); task_iterator.next()) {

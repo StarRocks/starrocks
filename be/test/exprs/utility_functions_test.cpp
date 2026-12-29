@@ -23,6 +23,7 @@
 #include "base/random/random.h"
 #include "base/testutil/assert.h"
 #include "base/time/time.h"
+#include "column/column_builder.h"
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
 #include "common/statusor.h"
@@ -78,6 +79,41 @@ TEST_F(UtilityFunctionsTest, sleepTest) {
 
         auto v = ColumnHelper::get_const_value<TYPE_BOOLEAN>(result);
         ASSERT_TRUE(v);
+    }
+}
+
+// enable_sleep_function=false: sleep() returns its usual result without sleeping, even for many rows.
+TEST_F(UtilityFunctionsTest, sleepDisabledTest) {
+    FunctionContext* ctx = FunctionContext::create_test_context();
+    auto ptr = std::unique_ptr<FunctionContext>(ctx);
+    TQueryOptions query_options;
+    query_options.__set_enable_sleep_function(false);
+    RuntimeState state(TUniqueId(), query_options, TQueryGlobals(), nullptr);
+    ptr->set_runtime_state(&state);
+
+    const size_t num_rows = 4096;
+    ColumnBuilder<TYPE_INT> seconds(num_rows);
+    for (size_t i = 0; i < num_rows; ++i) {
+        if (i % 2) {
+            seconds.append_null();
+        } else {
+            seconds.append(30);
+        }
+    }
+    Columns columns;
+    columns.emplace_back(seconds.build(false));
+
+    const auto start = MonotonicMillis();
+    ColumnPtr result = UtilityFunctions::sleep(ctx, columns).value();
+    ASSERT_LT(MonotonicMillis() - start, 1000);
+
+    ASSERT_EQ(num_rows, result->size());
+    ColumnViewer<TYPE_BOOLEAN> viewer(result);
+    for (size_t i = 0; i < num_rows; ++i) {
+        ASSERT_EQ(i % 2 == 1, viewer.is_null(i));
+        if (i % 2 == 0) {
+            ASSERT_TRUE(viewer.value(i));
+        }
     }
 }
 

@@ -70,6 +70,8 @@ public class TableFunction extends Function {
     // not serialized
     private boolean isLeftJoin = false;
 
+    private boolean isArrayJoin = false;
+
     protected TableFunction() {
     }
 
@@ -107,6 +109,8 @@ public class TableFunction extends Function {
         defaultColumnNames = other.defaultColumnNames;
         tableFnReturnTypes = other.tableFnReturnTypes;
         symbolName = other.symbolName;
+        isLeftJoin = other.isLeftJoin;
+        isArrayJoin = other.isArrayJoin;
     }
 
     @Override
@@ -221,7 +225,13 @@ public class TableFunction extends Function {
         return this.isLeftJoin;
     }
 
+    public void setIsArrayJoin(boolean isArrayJoin) {
+        this.isArrayJoin = isArrayJoin;
+    }
 
+    public boolean isArrayJoin() {
+        return this.isArrayJoin;
+    }
 
     @Override
     public TFunction toThrift() {
@@ -230,6 +240,7 @@ public class TableFunction extends Function {
         tableFn.setSymbol(symbolName);
         tableFn.setRet_types(tableFnReturnTypes.stream().map(TypeSerializer::toThrift).collect(Collectors.toList()));
         tableFn.setIs_left_join(isLeftJoin);
+        tableFn.setIs_array_join(isArrayJoin);
         fn.setTable_fn(tableFn);
         return fn;
     }
@@ -262,6 +273,7 @@ public class TableFunction extends Function {
         if (getInputType() != null && !getInputType().isEmpty()) {
             props.put(CreateFunctionStmt.INPUT_TYPE, getInputType());
         }
+        addStrictProperty(props);
         return props;
     }
 
@@ -273,6 +285,7 @@ public class TableFunction extends Function {
         properties.put(CreateFunctionStmt.MD5_CHECKSUM, checksum);
         properties.put(CreateFunctionStmt.SYMBOL_KEY, symbolName);
         properties.put(CreateFunctionStmt.TYPE_KEY, getBinaryType().name());
+        addStrictProperty(properties);
         return new Gson().toJson(properties);
     }
 

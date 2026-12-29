@@ -1443,6 +1443,8 @@ public class LakeTableIndexFastPathJobBaseTest {
         when(prepared.getTransactionId()).thenReturn(4L);
         when(prepared.getLabel()).thenReturn("prepared_load");
         when(prepared.getTransactionStatus()).thenReturn(TransactionStatus.PREPARED);
+        // A load into the table, so the cancel message gives its label.
+        when(prepared.getTableIdList()).thenReturn(List.of(3L));
         when(txnMgr.getOldestPreviousRunningTransaction(eq(5L), eq(2L), any())).thenReturn(prepared);
         when(gsm.getGlobalTransactionMgr()).thenReturn(txnMgr);
         when(gsm.getCompactionMgr()).thenReturn(compactionMgr);
@@ -1505,6 +1507,8 @@ public class LakeTableIndexFastPathJobBaseTest {
         when(prepared.getTransactionId()).thenReturn(4L);
         when(prepared.getLabel()).thenReturn("prepared_load");
         when(prepared.getTransactionStatus()).thenReturn(TransactionStatus.PREPARED);
+        // A load into the table, so the cancel message gives its label.
+        when(prepared.getTableIdList()).thenReturn(List.of(3L));
         when(txnMgr.getOldestPreviousRunningTransaction(eq(5L), eq(2L), any())).thenReturn(prepared);
         when(gsm.getGlobalTransactionMgr()).thenReturn(txnMgr);
         when(gsm.getCompactionMgr()).thenReturn(compactionMgr);

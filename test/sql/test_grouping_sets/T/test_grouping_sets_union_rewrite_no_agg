@@ -1,0 +1,16 @@
+-- name: test_grouping_sets_union_rewrite_no_agg
+-- With enable_rewrite_groupingsets_to_union_all, a ROLLUP / CUBE without aggregate functions made the empty grouping
+-- set an aggregation with neither keys nor aggregations and failed with "Unknown error".
+CREATE DATABASE test_grouping_sets_union_rewrite_no_agg_${uuid0};
+USE test_grouping_sets_union_rewrite_no_agg_${uuid0};
+CREATE TABLE t1 (a INT NOT NULL, b INT NULL) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+SET enable_rewrite_groupingsets_to_union_all = true;
+SELECT row_number() OVER (ORDER BY a) AS rn FROM t1 GROUP BY ROLLUP (a, b) ORDER BY rn;
+SELECT a FROM t1 GROUP BY ROLLUP (a, b) ORDER BY a;
+SELECT a, b FROM t1 GROUP BY CUBE (a, b) ORDER BY a, b;
+SELECT a FROM t1 GROUP BY ROLLUP (a) ORDER BY a;
+SELECT a, sum(b) FROM t1 GROUP BY ROLLUP (a, b) ORDER BY a, 2;
+SET enable_rewrite_groupingsets_to_union_all = false;
+SELECT a, b FROM t1 GROUP BY CUBE (a, b) ORDER BY a, b;
+DROP DATABASE test_grouping_sets_union_rewrite_no_agg_${uuid0} FORCE;

@@ -105,7 +105,7 @@ static bool may_decode_seek_range(const TabletMetadataPB& tablet_metadata, int r
     if (!tablet_metadata.has_range() && !tablet_metadata.rowsets(rowset_index).has_range()) {
         return false;
     }
-    return !(rowset_schema.keys_type() == KeysType::PRIMARY_KEYS && rowset_schema.has_separate_sort_key());
+    return !rowset_schema.has_separate_primary_sort_key();
 }
 
 std::vector<RowsetPtr> Rowset::get_rowsets(TabletManager* tablet_mgr, const TabletMetadataPtr& tablet_metadata) {
@@ -246,7 +246,7 @@ StatusOr<std::optional<SeekRange>> Rowset::get_seek_range(const TabletSchemaCSPt
     // boundaries in PK space while segment pages are ordered by the independent sort key.
     // Such a boundary is not a contiguous segment seek range. Parent-tablet reads therefore
     // read a deduplicated shared segment in full; UNSHARE applies the PK range row-by-row.
-    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && _tablet_schema->has_separate_sort_key()) {
+    if (_tablet_schema->has_separate_primary_sort_key()) {
         return std::optional<SeekRange>{};
     }
 
@@ -573,8 +573,7 @@ Status Rowset::set_segment_tablet_range(size_t segment_idx, const std::optional<
     // restriction on a shared segment, and the parent tablet keeps serving reads until the de-share
     // compaction has rewritten each child's data privately. Whatever relaxes the restriction owes that
     // cutover; this guard only makes sure the undefined conversion can never reach a segment meanwhile.
-    if (_tablet_schema != nullptr && _tablet_schema->keys_type() == KeysType::PRIMARY_KEYS &&
-        _tablet_schema->has_separate_sort_key()) {
+    if (_tablet_schema != nullptr && _tablet_schema->has_separate_primary_sort_key()) {
         if (shared_segment_range.has_value()) {
             LOG(WARNING) << "withhold tablet range from shared segment: primary-key tablet orders its segments by "
                             "a separate sort key, so the range has no rowid interval. tablet="

@@ -30,6 +30,9 @@
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/scan/glm_manager.h"
 #include "exprs/column_access_path_resolver.h"
+#include "fs/remote_read_context.h"
+#include "runtime/current_thread.h"
+#include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/extends_column_utils.h"
@@ -37,6 +40,7 @@
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
 #include "storage/lake/tablet.h"
+#include "storage/lake/tablet_reader.h"
 #include "storage/lake/versioned_tablet.h"
 #include "storage/metadata_util.h"
 #include "storage/rowset/rowid_range_option.h"
@@ -183,7 +187,21 @@ public:
 
     StatusOr<ChunkIteratorPtr> get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range) override;
 
+    bool warms_index_pages() const override { return config::lake_scan_warm_index && remote_io_scheduler_enabled(); }
+    void warm(int64_t rssid, std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) override;
+    void warm_rows(int64_t rssid, const SparseRange<rowid_t>& rows,
+                   std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) override;
+
 private:
+    // Resolves |rssid| to its rowset and the position of its segment in |segments|. Only that segment is
+    // loaded when the rowset can hold prepared segments; get_iterator() then reads it through
+    // read_prepared_segment().
+    Status _find_segment(int64_t rssid, lake::RowsetPtr* rowset, std::vector<lake::SegmentPtr>* segments,
+                         int32_t* segment_idx);
+    // The read columns to warm in the segment |rssid|. A column that a column-mode partial update rewrote is read
+    // from its `.cols` file, not from the segment: warming its segment pages would fetch pages that the read skips.
+    std::vector<ColumnId> _warm_column_ids(int64_t rssid) const;
+
     lake::VersionedTablet _tablet;
     int64_t _tablet_id = 0;
     TabletSchemaCSPtr _tablet_schema;
@@ -353,8 +371,69 @@ Status LakeScanTabletAdaptor::init_read_columns(const std::vector<SlotDescriptor
     return init_read_schema(_tablet_schema, slots, &_read_schema);
 }
 
-auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range)
-        -> StatusOr<ChunkIteratorPtr> {
+void LakeScanTabletAdaptor::warm(int64_t rssid, std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) {
+    if (!lake::should_warm_lookup_pages(_lake_io_opts)) {
+        return; // before resolving the segment, which may read the footers of the rowset
+    }
+    lake::RowsetPtr rowset;
+    std::vector<lake::SegmentPtr> segments;
+    int32_t segment_idx = -1;
+    if (!_find_segment(rssid, &rowset, &segments, &segment_idx).ok()) {
+        return; // get_iterator() reports it
+    }
+    const std::vector<ColumnId> cids = _warm_column_ids(rssid);
+    if (cids.empty()) {
+        return;
+    }
+    ScopedRemoteReadContext remote_read_scope(_lake_io_opts.remote_read);
+    lake::warm_column_index_pages(segments[segment_idx], *_tablet_schema, cids, _lake_io_opts, handles);
+}
+
+void LakeScanTabletAdaptor::warm_rows(int64_t rssid, const SparseRange<rowid_t>& rows,
+                                      std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) {
+    if (!lake::should_warm_lookup_pages(_lake_io_opts)) {
+        return; // before resolving the segment, which may read the footers of the rowset
+    }
+    lake::RowsetPtr rowset;
+    std::vector<lake::SegmentPtr> segments;
+    int32_t segment_idx = -1;
+    if (!_find_segment(rssid, &rowset, &segments, &segment_idx).ok()) {
+        return; // get_iterator() reports it
+    }
+    const std::vector<ColumnId> cids = _warm_column_ids(rssid);
+    if (cids.empty()) {
+        return;
+    }
+    ScopedRemoteReadContext remote_read_scope(_lake_io_opts.remote_read);
+    lake::warm_column_row_pages(segments[segment_idx], *_tablet_schema, cids, rows, _lake_io_opts, handles);
+}
+
+std::vector<ColumnId> LakeScanTabletAdaptor::_warm_column_ids(int64_t rssid) const {
+    std::unordered_set<uint32_t> rewritten;
+    const auto& metadata = _tablet.metadata();
+    if (metadata != nullptr && metadata->has_dcg_meta()) {
+        auto it = metadata->dcg_meta().dcgs().find(static_cast<uint32_t>(rssid));
+        if (it != metadata->dcg_meta().dcgs().end()) {
+            for (const auto& ids : it->second.unique_column_ids()) {
+                rewritten.insert(ids.column_ids().begin(), ids.column_ids().end());
+            }
+        }
+    }
+    std::vector<ColumnId> cids;
+    cids.reserve(_read_schema.num_fields());
+    for (const auto& field : _read_schema.fields()) {
+        const ColumnId cid = field->id();
+        if (!rewritten.empty() && cid < _tablet_schema->num_columns() &&
+            rewritten.count(_tablet_schema->column(cid).unique_id()) > 0) {
+            continue;
+        }
+        cids.push_back(cid);
+    }
+    return cids;
+}
+
+Status LakeScanTabletAdaptor::_find_segment(int64_t rssid, lake::RowsetPtr* rowset,
+                                            std::vector<lake::SegmentPtr>* segments_out, int32_t* segment_idx) {
     if (rssid < 0 || rssid > std::numeric_limits<uint32_t>::max()) {
         return Status::InternalError(fmt::format("invalid lake rssid:{}", rssid));
     }
@@ -376,11 +455,54 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
         return Status::InternalError(fmt::format("not found lake rssid:{} in tablet_id:{}", rssid, _tablet_id));
     }
 
-    ASSIGN_OR_RETURN(auto segments, target->segments(_lake_io_opts));
+    // The locator resolves to a position in segment_metas(). Only a full rowset uses those
+    // positions in its prepared segment vector. Partial compaction and segment ranges can
+    // shift the positions, so keep the regular rowset read for them.
+    const bool prepare_segment = target->can_hold_segments();
+    std::vector<lake::SegmentPtr> segments;
+    if (prepare_segment) {
+#if !defined(BE_TEST) && !defined(BUILD_FORMAT_LIB)
+        // Match the memory check in Rowset::load_segments() that this path bypasses.
+        RETURN_IF_ERROR(tls_thread_status.mem_tracker()->check_mem_limit("LoadSegments"));
+#endif
+        segments.resize(target->num_segments());
+    } else {
+        ASSIGN_OR_RETURN(segments, target->segments(_lake_io_opts));
+    }
     if (target_segment_idx < 0 || target_segment_idx >= segments.size()) {
         return Status::InternalError(
                 fmt::format("invalid segment index:{} for lake rssid:{}", target_segment_idx, rssid));
     }
+    if (prepare_segment) {
+        ASSIGN_OR_RETURN(segments[target_segment_idx],
+                         target->load_segment_at(target_segment_idx, _lake_io_opts, &_stats));
+    }
+    // A GLM point-lookup must return exactly the rows at the requested locators: the consumer accumulates
+    // the fetched rows and materializes them by a permutation built over the full locator set. Yielding no
+    // row would leave the accumulated chunk shorter than the permutation (silent wrong rows, or a
+    // null-chunk deref when every locator is lost). So a null segment -- which, unlike a scan, this path
+    // cannot tolerate -- must fail cleanly here whether or not experimental_lake_ignore_lost_segment is on.
+    if (segments[target_segment_idx] == nullptr) {
+        return Status::InternalError(fmt::format(
+                "null segment (index:{}) for lake rssid:{}{}", target_segment_idx, rssid,
+                config::experimental_lake_ignore_lost_segment
+                        ? " (a segment lost + tolerated by experimental_lake_ignore_lost_segment; a point lookup "
+                          "cannot locate rows in it)"
+                        : " (unexpected: experimental_lake_ignore_lost_segment is off)"));
+    }
+    *rowset = std::move(target);
+    *segments_out = std::move(segments);
+    *segment_idx = target_segment_idx;
+    return Status::OK();
+}
+
+auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row_id_range)
+        -> StatusOr<ChunkIteratorPtr> {
+    lake::RowsetPtr target;
+    std::vector<lake::SegmentPtr> segments;
+    int32_t target_segment_idx = -1;
+    RETURN_IF_ERROR(_find_segment(rssid, &target, &segments, &target_segment_idx));
+    const bool prepare_segment = target->can_hold_segments();
 
     auto rowid_range = std::make_shared<SparseRange<>>();
     *rowid_range = std::move(row_id_range);
@@ -400,23 +522,11 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
         rs_opts.version = _glm_ctx->get_rowsets_version(_tablet_id);
     }
 
-    const auto* segment = segments[target_segment_idx].get();
-    // A GLM point-lookup must return exactly the rows at the requested locators: the consumer accumulates
-    // the fetched rows and materializes them by a permutation built over the full locator set. Yielding no
-    // row would leave the accumulated chunk shorter than the permutation (silent wrong rows, or a
-    // null-chunk deref when every locator is lost). So a null segment -- which, unlike a scan, this path
-    // cannot tolerate -- must fail cleanly here whether or not experimental_lake_ignore_lost_segment is on.
-    if (segment == nullptr) {
-        return Status::InternalError(fmt::format(
-                "null segment (index:{}) for lake rssid:{}{}", target_segment_idx, rssid,
-                config::experimental_lake_ignore_lost_segment
-                        ? " (a segment lost + tolerated by experimental_lake_ignore_lost_segment; a point lookup "
-                          "cannot locate rows in it)"
-                        : " (unexpected: experimental_lake_ignore_lost_segment is off)"));
-    }
-    rs_opts.rowid_range_option->add(target.get(), segment, rowid_range, true);
+    rs_opts.rowid_range_option->add(target.get(), segments[target_segment_idx].get(), rowid_range, true);
 
-    ASSIGN_OR_RETURN(auto iters, target->read(_read_schema, rs_opts));
+    ASSIGN_OR_RETURN(auto iters, prepare_segment ? target->read_prepared_segment(_read_schema, rs_opts, segments,
+                                                                                 target_segment_idx, nullptr)
+                                                 : target->read(_read_schema, rs_opts));
     DCHECK_EQ(1, iters.size());
     if (iters.size() != 1) {
         return Status::InternalError("unexpected iterators from lake rowset");

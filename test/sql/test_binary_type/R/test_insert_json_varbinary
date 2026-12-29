@@ -1,0 +1,107 @@
+-- name: test_insert_json_varbinary
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (
+    id int not null,
+    v varchar(100) null default 'x'
+) duplicate key(id)
+distributed by hash(id) buckets 1
+properties ('replication_num'='1');
+-- result:
+-- !result
+insert into t values (1, parse_json('42')), (2, to_binary('410042', 'hex'));
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Incompatible return types 'JSON' and 'VARBINARY'.")
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+insert into t values (3, to_binary('410042', 'hex')), (4, parse_json('42'));
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Incompatible return types 'VARBINARY' and 'JSON'.")
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+insert into t values
+    (1, cast(parse_json('42') as varchar(100))),
+    (2, cast(to_binary('410042', 'hex') as varchar(100)));
+-- result:
+-- !result
+select id, length(v), hex(v) from t order by id;
+-- result:
+1	2	3432
+2	3	410042
+-- !result
+truncate table t;
+-- result:
+-- !result
+insert into t values (1, default), (2, parse_json('42')), (3, to_binary('410042', 'hex'));
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Incompatible return types 'JSON' and 'VARBINARY'.")
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+insert into t values (1, default), (3, to_binary('410042', 'hex')), (2, parse_json('42'));
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Incompatible return types 'VARBINARY' and 'JSON'.")
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+insert into t values (2, parse_json('42')), (1, default), (3, to_binary('410042', 'hex'));
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Incompatible return types 'JSON' and 'VARBINARY'.")
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+insert into t values (2, parse_json('42')), (3, to_binary('410042', 'hex')), (1, default);
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Incompatible return types 'JSON' and 'VARBINARY'.")
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+insert into t values (3, to_binary('410042', 'hex')), (1, default), (2, parse_json('42'));
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Incompatible return types 'VARBINARY' and 'JSON'.")
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+insert into t values (3, to_binary('410042', 'hex')), (2, parse_json('42')), (1, default);
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Incompatible return types 'VARBINARY' and 'JSON'.")
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+insert into t values
+    (1, default),
+    (2, cast(parse_json('42') as varchar(100))),
+    (3, cast(to_binary('410042', 'hex') as varchar(100)));
+-- result:
+-- !result
+select id, length(v), hex(v) from t order by id;
+-- result:
+1	1	78
+2	2	3432
+3	3	410042
+-- !result
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP

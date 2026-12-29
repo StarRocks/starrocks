@@ -15,12 +15,16 @@
 package com.starrocks.connector.paimon;
 
 import com.google.common.base.Preconditions;
+import com.starrocks.catalog.Catalog;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.connector.ColumnTypeConverter;
+import com.starrocks.connector.ConnectorType;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.CatalogMgr;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.expression.BoolLiteral;
@@ -118,14 +122,39 @@ public class PaimonUtils {
         }
         return tPaimonSchemaField;
     }
+    public static PaimonTable prepareDmlWriteTarget(PaimonTable paimonTable, ConnectContext session,
+                                                    String targetBranch, String dmlName) {
+        if (CatalogMgr.isInternalCatalog(paimonTable.getCatalogName())) {
+            throw new SemanticException("Paimon writes require an external Paimon catalog");
+        }
+        Catalog catalog = GlobalStateMgr.getCurrentState().getCatalogMgr()
+                .getCatalogByName(paimonTable.getCatalogName());
+        if (catalog != null && !ConnectorType.PAIMON.getName().equalsIgnoreCase(catalog.getType())) {
+            throw new SemanticException("Paimon %s is not supported in %s catalog. Use a Paimon catalog instead",
+                    dmlName, catalog.getType());
+        }
+        if (session.getTxnId() != 0) {
+            throw new SemanticException("Paimon writes are not supported in an explicit transaction");
+        }
+        if (targetBranch != null) {
+            throw new SemanticException("Only an Iceberg table can be written on a branch");
+        }
+        validateWriteTarget(paimonTable);
+        return paimonTable.hasNativeWriteIdentity() ? paimonTable : paimonTable.copyForWrite();
+    }
+
     public static void validateWriteTarget(InsertStmt statement, PaimonTable table) {
+        validateWriteTarget(table);
+        if (statement.usePartialUpdate()) {
+            throw new SemanticException("Paimon writes do not support partial-update mode");
+        }
+    }
+
+    public static void validateWriteTarget(PaimonTable table) {
         try {
             PaimonWriteCapabilities.validateWrite(table.getNativeTable());
         } catch (StarRocksConnectorException e) {
             throw new SemanticException(e.getMessage());
-        }
-        if (statement.usePartialUpdate()) {
-            throw new SemanticException("Paimon writes do not support partial-update mode");
         }
         List<org.apache.paimon.types.DataField> nativeFields = table.getNativeTable().rowType().getFields();
         List<Column> schema = table.getFullSchema();

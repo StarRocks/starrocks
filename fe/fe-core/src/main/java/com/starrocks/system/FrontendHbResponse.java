@@ -37,6 +37,7 @@ package com.starrocks.system;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.io.Writable;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.memory.ProcessMemoryStats;
 
 /**
  * Frontend heartbeat response contains Frontend's query port, rpc port and current replayed journal id.
@@ -66,6 +67,9 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
     private boolean rebuildsLakeIndexPayload;
 
     private float heapUsedPercent;
+    // The heap_memory_ratio metric of the FE; unknown if the FE does not report it. Not persisted, like
+    // heapUsedPercent: only the leader, which sends the heartbeats, needs it.
+    private double heapMemoryRatio = ProcessMemoryStats.UNKNOWN;
 
     public FrontendHbResponse() {
         super(HeartbeatResponse.Type.FRONTEND);
@@ -125,6 +129,14 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
 
     public void setHeapUsedPercent(float heapUsedPercent) {
         this.heapUsedPercent = heapUsedPercent;
+    }
+
+    public double getHeapMemoryRatio() {
+        return heapMemoryRatio;
+    }
+
+    public void setHeapMemoryRatio(double heapMemoryRatio) {
+        this.heapMemoryRatio = heapMemoryRatio;
     }
 
     public int getCpuCores() {

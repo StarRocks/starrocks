@@ -1263,8 +1263,13 @@ public:
     static ColumnPtr process(FunctionContext* ctx, const Columns& columns) {
         DCHECK_EQ(columns.size(), 2);
 
-        if (columns[0]->only_null() || columns[1]->only_null()) {
+        if (columns[0]->only_null()) {
             return columns[0];
+        }
+        if (columns[1]->only_null()) {
+            // columns[0] may be a column of the input chunk, and the caller may wrap the result in a NullableColumn
+            // or filter it in place, so hand back a column of its own.
+            return columns[0]->clone();
         }
 
         size_t chunk_size = columns[0]->size();

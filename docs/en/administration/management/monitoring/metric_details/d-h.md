@@ -472,6 +472,34 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Labels: `is_leader`
 - Description: How far the gtid generator's last timestamp is ahead of the local wall clock on the Leader FE (`max(0, lastTimestamp - now)`). A positive value means the generator is ahead of this FE's clock. After failover this is normally at most `gtid_batch_window_ms` and falls back to `0` as wall-clock time catches up. A value that stays much larger than the window means a previously issued timestamp was far ahead of this FE's clock and has been persisted. Reported only by the Leader FE (`is_leader="true"`). Returns `0` before any gtid has been issued, and when the wall clock has caught up.
 
+## `heap_actual_size_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Memory that the old generation of the FE JVM still held at the end of the last garbage collection that collected it. The current usage of the old generation (`jvm_old_size_bytes` with `type="used"` in the FE metrics) also counts the garbage that has accumulated since that collection, while this metric does not, so it is closer to the memory the FE really needs. It is for diagnosis and is not meant to be alerted on.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_heap_actual_size_bytes`. In `information_schema.fe_metrics`, it is named `heap_actual_size_bytes`.
+  - How often the value is refreshed depends on the garbage collector. G1 starts to collect the old generation only after its occupancy reaches the threshold that triggers concurrent marking, so the value is not refreshed before that. After that, it is refreshed at the end of every concurrent marking cycle and after every mixed or full collection.
+  - With a garbage collector that has no generations, such as ZGC or Shenandoah in non-generational mode, the value is the usage of the whole heap after the last collection.
+  - The value is `0` until the first such collection after the FE starts, and `-1` if the JVM does not report it.
+
+## `heap_memory_ratio`
+
+- Unit: Percent
+- Type: Instantaneous
+- Description: `heap_actual_size_bytes` as a percentage of the maximum heap size of the FE JVM (the value of `-Xmx`), from 0 to 100, rounded to two decimal places. It shows how much of the heap is taken by what the old generation still held after its last garbage collection.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_heap_memory_ratio`. In `information_schema.fe_metrics`, it is named `heap_memory_ratio`.
+  - The value is refreshed only when `heap_actual_size_bytes` is.
+  - Memory outside the Java heap, such as direct buffers and Metaspace, is not counted.
+  - The value is `0` until the first garbage collection of the old generation after the FE starts, and `-1` if the JVM does not report the values it is calculated from.
+
+## `historical_object_num`
+
+- Unit: Count
+- Type: Gauge
+- Labels:
+  - `module` (`txn`)
+- Description: Number of historical objects that the FE keeps in memory. With `module="txn"`, it is the number of finished (`VISIBLE` or `ABORTED`) transactions. A finished transaction is kept under the retention policy until the periodic cleanup removes it: once it is older than `label_keep_max_second`, or when its database holds more than `label_keep_max_num` transactions. The value is therefore not zero on a healthy FE. A value that keeps growing from one cleanup round to the next indicates that the cleanup cannot keep up or has stopped.
+
 ## `hive_write_bytes`
 
 - Unit: Bytes

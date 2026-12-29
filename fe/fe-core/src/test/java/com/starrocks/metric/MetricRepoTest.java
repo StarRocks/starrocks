@@ -26,6 +26,7 @@ import com.starrocks.common.Version;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.http.rest.MetricsAction;
 import com.starrocks.journal.JournalType;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.rpc.BrpcProxy;
@@ -33,6 +34,8 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TNetworkAddress;
+import mockit.Mock;
+import mockit.MockUp;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
@@ -41,6 +44,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MetricRepoTest extends PlanTestBase {
 
@@ -92,6 +96,79 @@ public class MetricRepoTest extends PlanTestBase {
         Assertions.assertTrue(StringUtils.isNotEmpty(json));
         Assertions.assertTrue(json.contains("test_metric"));
         Assertions.assertTrue(json.contains("brpc_pool_numactive"));
+        Assertions.assertTrue(json.contains("\"metric\":\"heap_actual_size_bytes\""));
+        Assertions.assertTrue(json.contains("\"metric\":\"heap_memory_ratio\""));
+        Assertions.assertTrue(json.contains("\"metric\":\"process_memory_bytes\""));
+        Assertions.assertTrue(json.contains("\"metric\":\"process_memory_ratio\""));
+
+        String prometheus = MetricRepo.getMetric(new PrometheusMetricVisitor("starrocks_fe"), params);
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_heap_actual_size_bytes "));
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_heap_memory_ratio "));
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_process_memory_bytes "));
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_process_memory_ratio "));
+    }
+
+    @Test
+    public void testMemoryIsReadOncePerScrape() {
+        final long gb = 1024L * 1024 * 1024;
+        AtomicInteger oldGenReads = new AtomicInteger();
+        AtomicInteger heapMaxReads = new AtomicInteger();
+        AtomicInteger rssReads = new AtomicInteger();
+        AtomicInteger memoryLimitReads = new AtomicInteger();
+        new MockUp<ProcessMemoryStats>() {
+            @Mock
+            public long getOldGenUsedAfterGcBytes() {
+                // a GC that ends between two readings would change the value
+                return (2L + oldGenReads.getAndIncrement()) * gb;
+            }
+
+            @Mock
+            public long getHeapMaxBytes() {
+                heapMaxReads.incrementAndGet();
+                return 8 * gb;
+            }
+
+            @Mock
+            public long getRssBytes() {
+                // and so would the process growing between two readings
+                return (10L + 2 * rssReads.getAndIncrement()) * gb;
+            }
+
+            @Mock
+            public long getMemoryLimitBytes() {
+                memoryLimitReads.incrementAndGet();
+                return 16 * gb;
+            }
+        };
+        MetricsAction.RequestParams params = new MetricsAction.RequestParams(false, false, false, false, false);
+
+        String prometheus = MetricRepo.getMetric(new PrometheusMetricVisitor("starrocks_fe"), params);
+        Assertions.assertEquals(1, oldGenReads.get());
+        Assertions.assertEquals(1, heapMaxReads.get());
+        Assertions.assertEquals(1, rssReads.get());
+        Assertions.assertEquals(1, memoryLimitReads.get());
+        // the bytes and the ratio of the scrape come from that one reading: 2 GB of 8 GB, 10 GB of 16 GB
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_heap_actual_size_bytes 2147483648\n"), prometheus);
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_heap_memory_ratio 25.0\n"), prometheus);
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_process_memory_bytes 10737418240\n"), prometheus);
+        Assertions.assertTrue(prometheus.contains("\nstarrocks_fe_process_memory_ratio 62.5\n"), prometheus);
+
+        // the next scrape reads again, once: 3 GB of 8 GB, 12 GB of 16 GB
+        JsonMetricVisitor jsonVisitor = new JsonMetricVisitor("starrocks_fe");
+        MetricRepo.getMetric(jsonVisitor, params);
+        String json = jsonVisitor.build();
+        Assertions.assertEquals(2, oldGenReads.get());
+        Assertions.assertEquals(2, heapMaxReads.get());
+        Assertions.assertEquals(2, rssReads.get());
+        Assertions.assertEquals(2, memoryLimitReads.get());
+        Assertions.assertTrue(json.contains("{\"tags\":{\"metric\":\"heap_actual_size_bytes\"},"
+                + "\"unit\":\"bytes\",\"value\":3221225472}"), json);
+        Assertions.assertTrue(json.contains("{\"tags\":{\"metric\":\"heap_memory_ratio\"},"
+                + "\"unit\":\"percent\",\"value\":37.5}"), json);
+        Assertions.assertTrue(json.contains("{\"tags\":{\"metric\":\"process_memory_bytes\"},"
+                + "\"unit\":\"bytes\",\"value\":12884901888}"), json);
+        Assertions.assertTrue(json.contains("{\"tags\":{\"metric\":\"process_memory_ratio\"},"
+                + "\"unit\":\"percent\",\"value\":75.0}"), json);
     }
 
     @Test

@@ -16,7 +16,7 @@ ai_embed(input[, provider[, model[, options]]])
 
 ## Arguments
 
-- `input`: A `VARCHAR` expression for text or a `FILE` expression for one image or video. See [FILE input support](ai_functions.mdx#file-input).
+- `input`: A `VARCHAR` expression for text or a `FILE` expression for one image or video. See [FILE input support](ai_functions.mdx#file-input-support).
 - `options`: An optional constant JSON object. To override the Provider's `dimensions` setting with the native `dashscope` protocol, use `dimension`, for example `json_object('dimension', 512)`. With the `openai` protocol (including Model Studio's OpenAI-compatible endpoint), use `dimensions`. The model and service must support the requested dimension.
 
 For the types and default behavior of `provider` and `model`, see [Common calling rules](ai_functions.mdx#common-calling-rules).
@@ -39,7 +39,7 @@ SELECT ai_embed(
 );
 ```
 
-Both calls use the [`vision_embedding` Provider](ai_functions.mdx#video-embedding). Pass `url` directly to embed the URL string (`url_text_embedding`), or wrap it in a FILE with `to_file` to embed the image at that URL (`image_embedding`).
+Both calls use the [`vision_embedding` Provider](ai_functions.mdx#embed-a-video-from-object-storage). Pass `url` directly to embed the URL string (`url_text_embedding`), or wrap it in a FILE with `to_file` to embed the image at that URL (`image_embedding`).
 
 ```sql
 WITH media AS (

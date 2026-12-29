@@ -20,6 +20,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.planner.OlapScanNode;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.dump.QueryDumpSerializer;
@@ -41,6 +42,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class LowCardinalityTest2 extends PlanTestBase {
     @BeforeAll
@@ -204,7 +207,6 @@ public class LowCardinalityTest2 extends PlanTestBase {
         connectContext.getSessionVariable().setSqlMode(2);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         connectContext.getSessionVariable().setCboCteReuse(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         connectContext.getSessionVariable().setEnableEliminateAgg(false);
         connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(false);
     }
@@ -213,7 +215,6 @@ public class LowCardinalityTest2 extends PlanTestBase {
     public static void afterClass() {
         connectContext.getSessionVariable().setSqlMode(0);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
     }
 
     // Query-dump capture path: enabling the dump makes buildPlan install a real QueryDumpInfo (shouldDumpQuery()
@@ -1498,23 +1499,25 @@ public class LowCardinalityTest2 extends PlanTestBase {
 
         sql = "SELECT S_ADDRESS, MAX(S_SUPPKEY) over(partition by concat(S_COMMENT, 'a') order by S_NAME) FROM supplier_nullable";
         plan = getCostExplain(sql);
+        assertContains(plan, "  5:Decode\n" +
+                "  |  <dict id 22> : <string id 11>");
         assertContains(plan, "  3:ANALYTIC\n" +
                 "  |  functions: [, max[([9: S_SUPPKEY, INT, false]); " +
                 "args: INT; result: INT; args nullable: false; result nullable: true], ]\n" +
-                "  |  partition by: [20: concat, INT, true]\n" +
+                "  |  partition by: [21: concat, INT, true]\n" +
                 "  |  order by: [2: S_NAME, VARCHAR, false] ASC\n" +
                 "  |  window: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
         assertContains(plan, "  2:SORT\n" +
-                "  |  order by: [20, INT, true] ASC, [2, VARCHAR, false] ASC\n" +
-                "  |  analytic partition by: [20: concat, INT, true]");
+                "  |  order by: [21, INT, true] ASC, [2, VARCHAR, false] ASC\n" +
+                "  |  analytic partition by: [21: concat, INT, true]");
 
         assertContains(plan, "  1:Project\n" +
                 "  |  output columns:\n" +
                 "  |  2 <-> [2: S_NAME, CHAR, false]\n" +
                 "  |  9 <-> [1: S_SUPPKEY, INT, false]\n" +
-                "  |  11 <-> [3: S_ADDRESS, VARCHAR, true]\n" +
-                "  |  20 <-> DictDefine([19: S_COMMENT, INT, false], [concat[(<place-holder>, 'a'); " +
-                "args: VARCHAR; result: VARCHAR; args nullable: false; result nullable: true]])\n");
+                "  |  21 <-> DictDefine([20: S_COMMENT, INT, false], [concat[(<place-holder>, 'a'); " +
+                "args: VARCHAR; result: VARCHAR; args nullable: false; result nullable: true]])\n" +
+                "  |  22 <-> DictDefine([19: S_ADDRESS, INT, true], [<place-holder>])\n");
 
         // partition column is not dict column
         sql = "SELECT S_ADDRESS, MAX(S_SUPPKEY) over(partition by S_NAME order by S_COMMENT) FROM supplier_nullable";
@@ -2590,6 +2593,11 @@ public class LowCardinalityTest2 extends PlanTestBase {
                     int localAggregate = plan.indexOf("AGGREGATE (update serialize)");
                     Assertions.assertTrue(localTopN > plan.indexOf("TOP-N"), plan);
                     Assertions.assertTrue(localTopN < localAggregate, plan);
+                    // The per-pipeline TopN without merge needs each group key once from the local agg, so its
+                    // forced pre-aggregation must not hand the hash table off when it grows over budget.
+                    String thriftPlan = getThriftPlan(sql);
+                    assertContains(thriftPlan, "bound_force_preaggregation:false");
+                    Assertions.assertFalse(thriftPlan.contains("bound_force_preaggregation:true"), thriftPlan);
                 } finally {
                     starRocksAssert.dropTable(tableName);
                 }
@@ -3113,8 +3121,10 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  output exprs:\n" +
                 "  |      [21, VARCHAR(50), true]\n" +
                 "  |  child exprs:\n" +
-                "  |      [9: cast, VARCHAR, false]\n" +
+                "  |      [9: cast, VARCHAR(50), true]\n" +
                 "  |      [11: c_user, VARCHAR(50), true]", plan);
+        assertContains(plan, "  4:Decode\n" +
+                "  |  <dict id 24> : <string id 9>");
     }
 
     @Test
@@ -3286,13 +3296,13 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  child exprs:\n" +
                 "  |      [12: cast, VARCHAR, true]\n" +
                 "  |      [14: expr, VARCHAR, true]");
-        assertContains(plan, "  9:Project\n" +
+        assertContains(plan, "  10:Project\n" +
                 "  |  output columns:\n" +
                 "  |  14 <-> [14: expr, VARCHAR, true]\n" +
                 "  |  hasNullableGenerateChild: true\n" +
                 "  |  cardinality: 1\n" +
                 "  |  \n" +
-                "  8:NESTLOOP JOIN\n" +
+                "  9:NESTLOOP JOIN\n" +
                 "  |  join op: LEFT OUTER JOIN");
     }
 
@@ -3638,6 +3648,82 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  3:SELECT\n" +
                 "  |  predicates: DictDecode(16: c_user, [<place-holder> = 'str'])\n" +
                 "  |  cardinality: 1", plan);
+    }
+
+    // Every column a dict expression of a CTE producer's fragment refers to must be read or computed in that fragment;
+    // otherwise it was inherited from the fragment holding the CTE anchor. The FE check in
+    // PlanFragment.toThrift only rejects dict expressions in a fragment without any dict, so a producer with dicts of
+    // its own hides such a leak; check the plan text instead. Returns the number of CTE producers.
+    private static int assertCteProducersOnlyCarryTheirOwnDictExprs(String plan) {
+        int producers = 0;
+        for (String fragment : plan.split("(?=PLAN FRAGMENT )")) {
+            if (!fragment.contains("MultiCastDataSinks")) {
+                continue;
+            }
+            producers++;
+            int start = fragment.indexOf("Global Dict Exprs:");
+            if (start < 0) {
+                continue;
+            }
+            int end = fragment.indexOf("\n\n", start);
+            String exprs = fragment.substring(start, end < 0 ? fragment.length() : end);
+            String rest = fragment.substring(0, start) + (end < 0 ? "" : fragment.substring(end));
+            // "<id>: DictDefine(<column id>: <column>, ...)": the fragment uses the expression if it reads the column or
+            // refers to the expression's own id, e.g. in a Decode node ("<dict id <id>>") or as a slot ("[<id>: ")
+            Matcher matcher = Pattern.compile("(\\d+): Dict\\w+\\((?:\\d+: )?(\\w+)").matcher(exprs);
+            while (matcher.find()) {
+                String id = matcher.group(1);
+                String column = matcher.group(2);
+                Assertions.assertTrue(Pattern.compile("\\b" + column + "\\b|dict id " + id + ">|\\[" + id + ": ")
+                                .matcher(rest).find(),
+                        "CTE producer carries a dict expression on " + column + " that it does not use:\n" + fragment);
+            }
+        }
+        return producers;
+    }
+
+    @Test
+    public void testCteProducersOnlyCarryTheirOwnDictExprs() throws Exception {
+        // The shapes that make a CTE producer, with and without a dict of the producer's own (which hides a leaked
+        // dict expression from the FE check), in one- and two-phase aggregation.
+        List<String> sqls = List.of(
+                // an explicit WITH referenced twice
+                "with c as (select S_COMMENT, max(S_NAME) n from supplier group by S_COMMENT) " +
+                        "select upper(S_ADDRESS) from supplier join c on supplier.S_COMMENT = c.S_COMMENT union all " +
+                        "select lower(S_ADDRESS) from supplier join c on supplier.S_NAME = c.n",
+                // nested CTEs: the inner producer must not inherit the outer producer's dict columns either
+                "with a as (select S_COMMENT, S_NAME from supplier where S_SUPPKEY > 1), " +
+                        "b as (select max(S_COMMENT) m from a union all select min(S_NAME) from a) " +
+                        "select S_ADDRESS from supplier where S_COMMENT in (select m from b) union all " +
+                        "select S_PHONE from supplier where S_NAME in (select m from b)",
+                // NOT IN builds its CTE by itself
+                "select S_ADDRESS not in (select S_COMMENT from supplier group by S_COMMENT), " +
+                        "S_ADDRESS = (select max(S_COMMENT) from supplier) from supplier",
+                // the producer outputs dict columns that the consumers compute on
+                "with c as (select S_ADDRESS, S_COMMENT from supplier where S_SUPPKEY > 1) " +
+                        "select upper(S_ADDRESS) from c where S_COMMENT = 'a' union all select lower(S_COMMENT) from c");
+        SessionVariable sv = connectContext.getSessionVariable();
+        boolean cteReuse = sv.isCboCteReuse();
+        double cteReuseRatio = sv.getCboCTERuseRatio();
+        int aggStage = sv.getNewPlannerAggStage();
+        sv.setCboCteReuse(true);
+        sv.setCboCTERuseRatio(0);
+        try {
+            for (int stage : List.of(1, 2)) {
+                sv.setNewPlanerAggStage(stage);
+                for (String sql : sqls) {
+                    String plan = getVerboseExplain(sql);
+                    Assertions.assertTrue(assertCteProducersOnlyCarryTheirOwnDictExprs(plan) > 0,
+                            "no CTE producer for " + sql + "\n" + plan);
+                    Assertions.assertTrue(plan.contains("Dict"), "no dict optimization for " + sql + "\n" + plan);
+                    getThriftPlan(sql);
+                }
+            }
+        } finally {
+            sv.setCboCteReuse(cteReuse);
+            sv.setCboCTERuseRatio(cteReuseRatio);
+            sv.setNewPlanerAggStage(aggStage);
+        }
     }
 
     // A CTE whose consumers are self-joined with a shuffle join on its string columns (TPC-DS Q47/Q57 shape):
