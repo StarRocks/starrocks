@@ -141,11 +141,6 @@ StatusOr<size_t> LoadChunkSpiller::spill(const Chunk& chunk, int64_t slot_idx) {
     // 2. spill
     Status st = _do_spill(chunk, output);
     // 3. flush
-<<<<<<< HEAD:be/src/storage/load_chunk_spiller.cpp
-    RETURN_IF_ERROR(output->flush());
-    if (_pipeline_merge_context) {
-        _pipeline_merge_context->mark_slot_ready(slot_idx);
-=======
     if (st.ok()) {
         st = output->flush();
     }
@@ -154,9 +149,8 @@ StatusOr<size_t> LoadChunkSpiller::spill(const Chunk& chunk, int64_t slot_idx) {
         _block_manager->block_container()->remove_block_group(block_group);
         return st;
     }
-    if (_slot_tracker) {
-        _slot_tracker->mark_slot_ready(slot_idx);
->>>>>>> c6d0601 ([BugFix] Keep the slot ids when a connector sink splits a sorted chunk (#88677)):be/src/compute_env/load_spill/load_chunk_spiller.cpp
+    if (_pipeline_merge_context) {
+        _pipeline_merge_context->mark_slot_ready(slot_idx);
     }
     return output->append_bytes();
 }
