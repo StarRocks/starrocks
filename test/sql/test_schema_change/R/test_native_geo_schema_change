@@ -52,15 +52,15 @@ unchanged geometry
 ALTER TABLE geo RENAME COLUMN g TO geog;
 -- result:
 -- !result
-function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:03857') NULL", "Cannot change native GEO column")
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:03857') NULL", "Can not change GEOMETRY('EPSG:3857') to GEOMETRY('EPSG:03857')")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN geog VARCHAR(128)", "Cannot change native GEO column")
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN geog VARCHAR(128)", "Can not change GEOGRAPHY to VARCHAR(128)")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN v GEOGRAPHY", "Cannot change native GEO column")
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN v GEOGRAPHY", "Can not change INT to GEOGRAPHY")
 -- result:
 None
 -- !result
@@ -111,11 +111,11 @@ function: alter_and_wait("ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NUL
 -- result:
 None
 -- !result
-function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NOT NULL", "Cannot change nullability of native GEO column 'g'")
+function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NOT NULL", "Can not change from nullable to non-nullable")
 -- result:
 None
 -- !result
-function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN p GEOMETRY('EPSG:03857')", "Cannot change native GEO column")
+function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN p GEOMETRY('EPSG:03857')", "Can not change GEOMETRY('EPSG:3857') to GEOMETRY('EPSG:03857')")
 -- result:
 None
 -- !result

@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.alter.AlterJobException;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
@@ -34,6 +35,7 @@ import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeDeserializer;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -369,18 +371,24 @@ class CreateTableGeoColumnTest {
                 "Generated columns cannot");
         rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY KEY", "Invalid data type of key column");
 
-        for (String modification : List.of(
-                "id GEOGRAPHY NULL",
-                "location GEOMETRY('OGC:CRS84')",
-                "shape GEOGRAPHY",
-                "shape GEOMETRY('EPSG:3857')",
-                "shape VARBINARY",
-                "shape VARCHAR(100)",
-                "shape INT AS (id + 1)")) {
-            rejectAnalysis("ALTER TABLE geo_reject MODIFY COLUMN " + modification, "Cannot change native GEO column");
-        }
+        String modify = "ALTER TABLE geo_reject MODIFY COLUMN ";
+        rejectAlter(modify + "id GEOGRAPHY NULL", "No key column left. index[geo_reject]");
+        rejectAlter(modify + "location GEOMETRY('OGC:CRS84')",
+                "Can not change GEOGRAPHY to GEOMETRY('OGC:CRS84')");
+        rejectAlter(modify + "shape GEOGRAPHY", "Can not change GEOMETRY('EPSG:03857') to GEOGRAPHY");
+        rejectAlter(modify + "shape GEOMETRY('EPSG:3857')",
+                "Can not change GEOMETRY('EPSG:03857') to GEOMETRY('EPSG:3857')");
+        rejectAlter(modify + "shape GEOMETRY('EPSG:4326')",
+                "Can not change GEOMETRY('EPSG:03857') to GEOMETRY('EPSG:4326')");
+        rejectAlter(modify + "shape VARBINARY",
+                "Can not change GEOMETRY('EPSG:03857') to VARBINARY(" + TypeFactory.getOlapMaxVarcharLength() + ")");
+        rejectAlter(modify + "shape VARCHAR(100)", "Can not change GEOMETRY('EPSG:03857') to VARCHAR(100)");
+        rejectAnalysis(modify + "shape INT AS (id + 1)",
+                "Illegal expression type for Generated Column Column Type: INT, Expression Type: BIGINT");
+        rejectAlter(modify + "shape BIGINT AS (id + 1)", "Can not modify a non-generated column to a generated column");
         rejectAnalysis("ALTER TABLE geo_reject MODIFY COLUMN shape GEOMETRY('EPSG:03857') DEFAULT 'x'",
                 "only support DEFAULT NULL");
+        assertTrue(show("SHOW ALTER TABLE COLUMN WHERE TableName = 'geo_reject'").isEmpty());
 
         Config.enable_experimental_geo_table = false;
         rejectAnalysis("ALTER TABLE geo_reject ADD COLUMN g GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
@@ -397,7 +405,10 @@ class CreateTableGeoColumnTest {
         OlapTable table = (OlapTable) table("geo_nullability");
         int uid = table.getBaseColumn("g").getUniqueId();
         rejectAnalysis("ALTER TABLE geo_nullability ADD COLUMN (v INT, n GEOGRAPHY NOT NULL)", "must be nullable");
-        rejectAnalysis("ALTER TABLE geo_nullability MODIFY COLUMN p GEOGRAPHY NOT NULL", "Cannot change nullability");
+        rejectAlter("ALTER TABLE geo_nullability MODIFY COLUMN p GEOGRAPHY NOT NULL",
+                "Can not change from nullable to non-nullable");
+        assertTrue(show("SHOW ALTER TABLE COLUMN WHERE TableName = 'geo_nullability'").isEmpty());
+        assertTrue(table.getBaseColumn("p").isAllowNull());
         rejectAnalysis("ALTER TABLE geo_nullability MODIFY COLUMN g GEOGRAPHY NOT NULL DEFAULT NULL",
                 "Invalid default value for 'g'");
 
@@ -416,6 +427,11 @@ class CreateTableGeoColumnTest {
     private static void alter(String ddl) throws Exception {
         AlterTableStmt statement = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(ddl, context);
         context.getGlobalStateMgr().getLocalMetastore().alterTable(context, statement);
+    }
+
+    private static void rejectAlter(String ddl, String message) {
+        AlterJobException exception = assertThrows(AlterJobException.class, () -> alter(ddl));
+        assertEquals(message, exception.getMessage());
     }
 
     private static void rejectCreate(Class<? extends Exception> error, String ddl, String message) {

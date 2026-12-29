@@ -37,7 +37,6 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.RangePartitionInfo;
-import com.starrocks.catalog.SchemaChangeTypeCompatibility;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.TableProperty;
@@ -1118,8 +1117,6 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), columnDef.getPos());
         }
 
-        validateNativeGeoColumnModification(columnDef);
-
         if (columnDef.getType().isTime()) {
             throw new SemanticException("Unsupported data type: TIME");
         }
@@ -1193,24 +1190,6 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
 
         clause.setRollupName(Strings.emptyToNull(clause.getRollupName()));
         return null;
-    }
-
-    private void validateNativeGeoColumnModification(ColumnDef columnDef) {
-        if (!table.isOlapOrCloudNativeTable()) {
-            return;
-        }
-        Column original = ((OlapTable) table).getBaseColumn(columnDef.getName());
-        if (original == null || (!original.getType().isGeoType() && !columnDef.getType().isGeoType())) {
-            return;
-        }
-        if (!SchemaChangeTypeCompatibility.isSchemaChangeAllowed(original.getType(), columnDef.getType())) {
-            throw new SemanticException(String.format("Cannot change native GEO column '%s' from %s to %s",
-                    columnDef.getName(), original.getType().toSql(), columnDef.getType().toSql()), columnDef.getPos());
-        }
-        if (original.isAllowNull() && !columnDef.isAllowNull()) {
-            throw new SemanticException("Cannot change nullability of native GEO column '" + columnDef.getName() + "'",
-                    columnDef.getPos());
-        }
     }
 
     @Override

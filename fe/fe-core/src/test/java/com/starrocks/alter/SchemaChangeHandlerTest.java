@@ -1348,10 +1348,12 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         int uid = original.getUniqueId();
         Type geoType = GeoType.createGeometryType("EPSG:3857");
 
-        SemanticException error = Assertions.assertThrows(SemanticException.class,
-                () -> analyzeGeoAlter(alter + "MODIFY COLUMN x GEOMETRY('EPSG:03857') NOT NULL"));
-        Assertions.assertEquals("Cannot change native GEO column 'x' from GEOMETRY('EPSG:3857') "
-                + "to GEOMETRY('EPSG:03857')", error.getDetailMsg());
+        AlterJobException error = Assertions.assertThrows(AlterJobException.class,
+                () -> DDLStmtExecutor.execute(
+                        analyzeGeoAlter(alter + "MODIFY COLUMN x GEOMETRY('EPSG:03857') NOT NULL"), connectContext));
+        Assertions.assertEquals("Can not change GEOMETRY('EPSG:3857') to GEOMETRY('EPSG:03857')", error.getMessage());
+        Assertions.assertEquals(original, table.getBaseColumn("x"));
+        Assertions.assertFalse(hasAlterJobOf(state.getSchemaChangeHandler(), table));
         DDLStmtExecutor.execute(analyzeGeoAlter(alter + "MODIFY COLUMN x " + type + " NOT NULL COMMENT 'renamed'"),
                 connectContext);
         Column published = table.getBaseColumn("x");

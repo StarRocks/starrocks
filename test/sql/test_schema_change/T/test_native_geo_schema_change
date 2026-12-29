@@ -20,9 +20,9 @@ ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:3857') NULL COMMENT 'unchanged ge
 SELECT column_comment FROM information_schema.columns
 WHERE table_schema = DATABASE() AND table_name = 'geo' AND column_name = 'p';
 ALTER TABLE geo RENAME COLUMN g TO geog;
-function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:03857') NULL", "Cannot change native GEO column")
-function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN geog VARCHAR(128)", "Cannot change native GEO column")
-function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN v GEOGRAPHY", "Cannot change native GEO column")
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:03857') NULL", "Can not change GEOMETRY('EPSG:3857') to GEOMETRY('EPSG:03857')")
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN geog VARCHAR(128)", "Can not change GEOGRAPHY to VARCHAR(128)")
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN v GEOGRAPHY", "Can not change INT to GEOGRAPHY")
 function: assert_query_error_contains("ALTER TABLE geo DROP COLUMN p, ADD COLUMN p GEOMETRY('EPSG:3857')", "already exists")
 SELECT id, v, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(p)), HEX(ST_AsBinary(l)) FROM geo ORDER BY id;
 
@@ -38,8 +38,8 @@ DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num
 INSERT INTO required_geo VALUES
     (1, 10, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (3 4)', 'EPSG:3857'));
 function: alter_and_wait("ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NULL COMMENT 'optional' AFTER id, MODIFY COLUMN p GEOMETRY('EPSG:3857')")
-function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NOT NULL", "Cannot change nullability of native GEO column 'g'")
-function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN p GEOMETRY('EPSG:03857')", "Cannot change native GEO column")
+function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NOT NULL", "Can not change from nullable to non-nullable")
+function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN p GEOMETRY('EPSG:03857')", "Can not change GEOMETRY('EPSG:3857') to GEOMETRY('EPSG:03857')")
 INSERT INTO required_geo (id, v, g, p) VALUES
     (2, 20, NULL, NULL),
     (3, 30, ST_GeogFromText('POINT EMPTY'), ST_GeomFromText('POINT EMPTY', 'EPSG:3857'));
