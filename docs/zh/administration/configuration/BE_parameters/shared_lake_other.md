@@ -457,7 +457,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Int
 - 单位：-
 - 是否动态：是
-- 描述：存算分离集群中，查询 Fragment 并行读取 Tablet 行数的 Tablet 数阈值。Lake 扫描会从 Tablet 元数据中读取各 Tablet 的行数，用来决定是否把 Tablet 拆分成更小的扫描范围。Tablet 数达到该值时，这些读取在 Segment 加载线程池（线程数由 `load_segment_thread_pool_num_max` 控制）中并行执行，不再逐个串行读取。节点上没有缓存元数据时，可以缩短 Fragment 的准备时间。设为 `0` 或负数时始终串行读取。
+- 描述：存算分离集群中，查询 Fragment 并行读取 Tablet 行数的 Tablet 数阈值。Lake 扫描会从 Tablet 元数据中读取各 Tablet 的行数，用来决定是否把 Tablet 拆分成更小的扫描范围。这里统计整个 Fragment 的 Tablet 数，即使这些 Tablet 分别分配给了 Fragment 的各个 Driver。Tablet 数达到该值时，未命中节点元数据缓存的读取在 Segment 加载线程池（线程数由 `load_segment_thread_pool_num_max` 控制）中并行执行，不再逐个串行读取，可以缩短冷节点上 Fragment 的准备时间。已在元数据缓存中的行数直接在当前线程读取。设为 `0` 或负数时始终串行读取。
 - 引入版本：-
 
 ### lake_vacuum_enable_task_timeout

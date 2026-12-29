@@ -460,7 +460,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Type: Int
 - Unit: -
 - Is mutable: Yes
-- Description: In a shared-data cluster, the number of tablets at which a query fragment reads the row counts of its tablets in parallel. A lake scan reads these row counts from the tablet metadata to decide whether to split its tablets into smaller scan ranges. With at least this many tablets, the reads run in parallel on the load segment thread pool (sized by `load_segment_thread_pool_num_max`) instead of one after another, which shortens fragment preparation when the metadata is not cached on the node. A value of `0` or less keeps the reads serial.
+- Description: In a shared-data cluster, the number of tablets at which a query fragment reads the row counts of its tablets in parallel. A lake scan reads these row counts from the tablet metadata to decide whether to split its tablets into smaller scan ranges. The tablets of the whole fragment are counted, also when they are assigned to the fragment's drivers separately. With at least this many tablets, the reads that miss the metadata cache of the node run in parallel on the load segment thread pool (sized by `load_segment_thread_pool_num_max`) instead of one after another, which shortens fragment preparation on a cold node. Row counts already in the metadata cache are read on the calling thread. A value of `0` or less keeps the reads serial.
 - Introduced in: -
 
 ### lake_vacuum_enable_task_timeout

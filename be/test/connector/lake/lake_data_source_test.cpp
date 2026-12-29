@@ -916,11 +916,30 @@ TEST_F(LakeDataSourceTest, get_tablet_num_rows_serial_and_parallel) {
 
     auto saved_threshold = config::lake_tablet_num_rows_parallel_load_threshold;
     DeferOp restore([&]() { config::lake_tablet_num_rows_parallel_load_threshold = saved_threshold; });
+    // Empty the metadata cache first: a cached tablet is read inline, without a task.
     for (int32_t threshold : {0, 1, 100}) { // serial, parallel, serial (below the threshold)
         config::lake_tablet_num_rows_parallel_load_threshold = threshold;
+        _tablet_mgr->prune_metacache();
         std::vector<int64_t> rows;
-        ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, &rows));
+        ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, scan_ranges.size(), &rows));
         EXPECT_EQ(expected, rows) << "threshold=" << threshold;
+    }
+    // Every metadata cached now: the parallel mode reads them all inline.
+    config::lake_tablet_num_rows_parallel_load_threshold = 1;
+    {
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, scan_ranges.size(), &rows));
+        EXPECT_EQ(expected, rows);
+    }
+    // One driver's slice of a fragment whose ranges are assigned per driver: the threshold counts the fragment's
+    // ranges, so a 3-range slice of 10 is read in parallel.
+    {
+        config::lake_tablet_num_rows_parallel_load_threshold = 8;
+        _tablet_mgr->prune_metacache();
+        std::vector<TScanRangeParams> slice(scan_ranges.begin(), scan_ranges.begin() + 3);
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(slice, scan_ranges.size(), &rows));
+        EXPECT_EQ(std::vector<int64_t>(expected.begin(), expected.begin() + 3), rows);
     }
 
     // With partition ids, the first tablet of each partition is read before the others; the counts do not change.
@@ -930,8 +949,9 @@ TEST_F(LakeDataSourceTest, get_tablet_num_rows_serial_and_parallel) {
     }
     for (int32_t threshold : {0, 1}) {
         config::lake_tablet_num_rows_parallel_load_threshold = threshold;
+        _tablet_mgr->prune_metacache();
         std::vector<int64_t> rows;
-        ASSERT_OK(provider._get_tablet_num_rows(with_partitions, &rows));
+        ASSERT_OK(provider._get_tablet_num_rows(with_partitions, with_partitions.size(), &rows));
         EXPECT_EQ(expected, rows) << "threshold=" << threshold;
     }
 
@@ -940,8 +960,9 @@ TEST_F(LakeDataSourceTest, get_tablet_num_rows_serial_and_parallel) {
     missing[5].scan_range.internal_scan_range.__set_version(std::to_string(metas[5]->version() + 100));
     for (int32_t threshold : {0, 1}) {
         config::lake_tablet_num_rows_parallel_load_threshold = threshold;
+        _tablet_mgr->prune_metacache();
         std::vector<int64_t> rows;
-        auto st = provider._get_tablet_num_rows(missing, &rows);
+        auto st = provider._get_tablet_num_rows(missing, missing.size(), &rows);
         EXPECT_TRUE(st.is_lake_meta_version_not_found()) << "threshold=" << threshold << " " << st;
     }
 }

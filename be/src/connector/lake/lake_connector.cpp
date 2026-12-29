@@ -58,6 +58,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
 #include "storage/flat_json_metrics.h"
+#include "storage/lake/metacache.h"
 #include "storage/lake/parallel_task_runner.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
@@ -2354,7 +2355,7 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     }
 
     std::vector<int64_t> tablet_num_rows;
-    RETURN_IF_ERROR(_get_tablet_num_rows(scan_ranges, &tablet_num_rows));
+    RETURN_IF_ERROR(_get_tablet_num_rows(scan_ranges, num_total_scan_ranges, &tablet_num_rows));
     int64_t num_table_rows = 0;
     int64_t max_tablet_rows = 0;
     for (int64_t rows : tablet_num_rows) {
@@ -2407,6 +2408,7 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
 }
 
 Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRangeParams>& scan_ranges,
+                                                    size_t num_total_scan_ranges,
                                                     std::vector<int64_t>* tablet_num_rows) const {
     tablet_num_rows->assign(scan_ranges.size(), 0);
     auto read_one = [&](size_t i) -> Status {
@@ -2422,8 +2424,29 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
     const int32_t threshold = config::lake_tablet_num_rows_parallel_load_threshold;
     ThreadPool* pool =
             RuntimeEnv::GetInstance() != nullptr ? RuntimeEnv::GetInstance()->load_segment_thread_pool() : nullptr;
-    if (threshold <= 0 || scan_ranges.size() < static_cast<size_t>(threshold) || pool == nullptr) {
+    // The threshold counts the tablets of the whole fragment: when FE assigns the ranges per driver, this runs once
+    // per driver sequence with only that driver's slice, one slice after another.
+    if (threshold <= 0 || num_total_scan_ranges < static_cast<size_t>(threshold) || pool == nullptr) {
         for (size_t i = 0; i < scan_ranges.size(); ++i) {
+            RETURN_IF_ERROR(read_one(i));
+        }
+        return Status::OK();
+    }
+    // A tablet whose metadata is cached is read here, without a task, so that a hot query never waits in the pool
+    // behind other queries' reads.
+    std::vector<size_t> misses;
+    for (size_t i = 0; i < scan_ranges.size(); ++i) {
+        const auto& range = scan_ranges[i].scan_range.internal_scan_range;
+        const auto location = _tablet_manager->tablet_metadata_location(range.tablet_id, std::stoll(range.version));
+        if (_tablet_manager->metacache()->lookup_tablet_metadata(MetacacheKey::tablet_metadata(location),
+                                                                 /*count_stats=*/false) != nullptr) {
+            RETURN_IF_ERROR(read_one(i));
+        } else {
+            misses.push_back(i);
+        }
+    }
+    if (misses.size() <= 1) {
+        for (size_t i : misses) {
             RETURN_IF_ERROR(read_one(i));
         }
         return Status::OK();
@@ -2440,7 +2463,7 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
     std::vector<size_t> first_of_partition;
     std::vector<size_t> others;
     std::set<std::pair<bool, int64_t>> seen_partitions;
-    for (size_t i = 0; i < scan_ranges.size(); ++i) {
+    for (size_t i : misses) {
         const auto& range = scan_ranges[i].scan_range.internal_scan_range;
         auto key = range.__isset.partition_id ? std::make_pair(true, range.partition_id)
                                               : std::make_pair(false, range.tablet_id);
