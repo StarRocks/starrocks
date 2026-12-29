@@ -310,6 +310,10 @@ bool parse_resource_str(const string& str, string* value) {
     }
 }
 
+int32_t put_aggregate_metadata_max_threads(int32_t worker_count) {
+    return std::max(1, worker_count > 0 ? worker_count : CpuInfo::num_cores());
+}
+
 ExecEnv* ExecEnv::GetInstance() {
     static ExecEnv s_exec_env;
     return &s_exec_env;
@@ -567,13 +571,10 @@ Status ExecEnv::init(const std::vector<StorePath>& store_paths, bool as_cn) {
     }
     setenv(staros::starlet::fslib::kFslibCacheDir.c_str(), config::starlet_cache_dir.c_str(), 1);
 
-    int32_t max_thread_count = config::transaction_publish_version_worker_count;
-    if (max_thread_count <= 0) {
-        max_thread_count = CpuInfo::num_cores();
-    }
     RETURN_IF_ERROR(ThreadPoolBuilder("put_aggregate_metadata")
                             .set_min_threads(1)
-                            .set_max_threads(std::max(1, max_thread_count))
+                            .set_max_threads(put_aggregate_metadata_max_threads(
+                                    config::transaction_publish_version_worker_count))
                             .set_max_queue_size(std::numeric_limits<int>::max())
                             .build(&_put_aggregate_metadata_thread_pool));
     REGISTER_THREAD_POOL_METRICS(put_aggregate_metadata, _put_aggregate_metadata_thread_pool);

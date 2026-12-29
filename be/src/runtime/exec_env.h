@@ -238,6 +238,10 @@ private:
     std::map<MemTrackerType, std::shared_ptr<MemTracker>> _mem_tracker_map;
 };
 
+// Max threads of the put_aggregate_metadata pool for a transaction_publish_version_worker_count: 0 or a negative value
+// means the number of cores. Used both at startup and when the config is changed online.
+int32_t put_aggregate_metadata_max_threads(int32_t worker_count);
+
 // Execution environment for queries/plan fragments.
 // Contains all required global structures, and handles to
 // singleton services. Clients must call StartServices exactly

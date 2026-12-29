@@ -246,10 +246,10 @@ Status UpdateConfigAction::update_config(const std::string& name, const std::str
             Status st1 = ExecEnv::GetInstance()
                                  ->agent_server()
                                  ->get_thread_pool(TTaskType::PUBLISH_VERSION)
-                                 ->update_max_threads(std::max(MIN_TRANSACTION_PUBLISH_WORKER_COUNT,
-                                                               config::transaction_publish_version_worker_count));
+                                 ->update_max_threads(
+                                         publish_version_max_threads(config::transaction_publish_version_worker_count));
             Status st2 = ExecEnv::GetInstance()->put_aggregate_metadata_thread_pool()->update_max_threads(
-                    std::max(MIN_TRANSACTION_PUBLISH_WORKER_COUNT, config::transaction_publish_version_worker_count));
+                    put_aggregate_metadata_max_threads(config::transaction_publish_version_worker_count));
             if (!st1.ok() || !st2.ok()) {
                 return Status::InvalidArgument("Failed to update transaction_publish_version_worker_count.");
             }
