@@ -17,12 +17,6 @@
 #include <atomic>
 #include <thread>
 
-<<<<<<< HEAD:be/test/storage/load_spill_pipeline_merge_test.cpp
-=======
-#include "base/testutil/assert.h"
-#include "base/testutil/sync_point.h"
-#include "base/utility/defer_op.h"
->>>>>>> c6d0601 ([BugFix] Keep the slot ids when a connector sink splits a sorted chunk (#88677)):be/test/compute_env/load_spill/load_chunk_spiller_test.cpp
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
 #include "column/schema.h"
@@ -38,6 +32,8 @@
 #include "storage/load_spill_pipeline_merge_context.h"
 #include "storage/load_spill_pipeline_merge_iterator.h"
 #include "testutil/assert.h"
+#include "testutil/sync_point.h"
+#include "util/defer_op.h"
 #include "util/raw_container.h"
 #include "util/runtime_profile.h"
 
@@ -116,7 +112,7 @@ TEST_F(LoadSpillPipelineMergeTest, test_spill_without_query_context_uses_local_s
 }
 
 // The caller of a failed spill still has the whole chunk, so no part of it may be left to merge.
-TEST_F(LoadChunkSpillerTest, test_failed_spill_leaves_no_block) {
+TEST_F(LoadSpillPipelineMergeTest, test_failed_spill_leaves_no_block) {
     spill_chunks_with_slot_idx({{0, 0}});
     auto* container = _block_manager->block_container();
     const auto kept_group = container->block_groups()[0].block_group;
