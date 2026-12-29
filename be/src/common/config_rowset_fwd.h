@@ -187,6 +187,12 @@ CONF_mBool(enable_index_bitmap_filter, "true");
 
 CONF_mBool(apply_del_vec_after_all_index_filter, "true");
 
+// Convert a roaring bitmap such as a delete vector to row ranges by reading CRoaring's containers directly
+// (roaring2range). That depends on CRoaring's internal container layout. false falls back to CRoaring's public
+// iterator: the same result, but every row is decoded. Turn it off if the container walk is suspected to be wrong,
+// for example after a CRoaring upgrade.
+CONF_mBool(enable_roaring_container_walk, "true");
+
 // some internal parameters are used to control the execution strategy of join runtime filter pushdown.
 // Do not modify them unless necessary.
 CONF_mInt64(rf_sample_rows, "1024");

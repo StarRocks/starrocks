@@ -659,6 +659,9 @@ public abstract class TabletReshardJob implements Writable {
 
     public abstract long getDbId();
 
+    // 0 until the job has drawn its transaction id
+    public abstract long getTransactionId();
+
     public abstract Map<Long, ReshardingPhysicalPartition> getReshardingPhysicalPartitions();
 
     protected abstract void initLocked(OlapTable table) throws StarRocksException;

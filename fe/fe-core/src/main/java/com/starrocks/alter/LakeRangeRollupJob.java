@@ -30,7 +30,7 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
-import com.starrocks.catalog.SyncMaterializedViewDefinition;
+import com.starrocks.catalog.SyncMvDefinitionRecord;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
@@ -46,14 +46,16 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.OriginStatement;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TStorageType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -94,12 +96,15 @@ public class LakeRangeRollupJob extends LakeOnlineRewriteJobBase implements Gson
     private OriginStatementInfo syncMvOriginStatement;
     @SerializedName("viewDefineSql")
     private String viewDefineSql;
-    @SerializedName("syncMvDefinition")
-    private SyncMaterializedViewDefinition syncMvDefinition;
+    @SerializedName("syncMvRecord")
+    private SyncMvDefinitionRecord syncMvRecord;
 
     // Sampling seam. Production samples a partition's base by the rollup sort key; tests inject a stub.
     // Not serialized.
     private transient Sampler sampler;
+    // A synchronous MV's definition resolved against the base schema before the shadow index is built, which the
+    // sampler projects the sort key with. Not serialized: a job resumed past that point resolves it again.
+    private transient MaterializedIndexMeta syncMvCandidate;
 
     // for deserialization
     public LakeRangeRollupJob() {
@@ -132,20 +137,25 @@ public class LakeRangeRollupJob extends LakeOnlineRewriteJobBase implements Gson
         this.shadowShortKeyColumnCount = other.shadowShortKeyColumnCount;
         this.syncMvOriginStatement = other.syncMvOriginStatement;
         this.viewDefineSql = other.viewDefineSql;
-        this.syncMvDefinition = other.syncMvDefinition;
+        this.syncMvRecord = other.syncMvRecord;
         resolveSortKeyColumns();
     }
 
-    public void setSyncMaterializedView(OriginStatement statement, String viewDefineSql,
-                                        SyncMaterializedViewDefinition definition) {
-        this.syncMvOriginStatement = statement == null ? null
-                : new OriginStatementInfo(statement.getOrigStmt(), statement.getIdx());
+    public void setSyncMaterializedView(OriginStatement statement, String viewDefineSql) {
+        this.syncMvOriginStatement = new OriginStatementInfo(statement.getOrigStmt(), statement.getIdx());
         this.viewDefineSql = viewDefineSql;
-        this.syncMvDefinition = Preconditions.checkNotNull(definition);
+    }
+
+    public SyncMvDefinitionRecord getSyncMvRecord() {
+        return syncMvRecord;
+    }
+
+    public void setSyncMvRecord(SyncMvDefinitionRecord syncMvRecord) {
+        this.syncMvRecord = syncMvRecord;
     }
 
     public boolean isSyncMaterializedView() {
-        return syncMvDefinition != null;
+        return syncMvOriginStatement != null;
     }
 
     private void resolveSortKeyColumns() {
@@ -155,27 +165,22 @@ public class LakeRangeRollupJob extends LakeOnlineRewriteJobBase implements Gson
     }
 
     @Override
-    public void gsonPostProcess() throws IOException {
-        try {
-            if (isSyncMaterializedView()) {
-                syncMvDefinition.restore(rollupSchema);
-            }
-            resolveSortKeyColumns();
-        } catch (RuntimeException e) {
-            throw new IOException("Cannot restore range rollup job " + jobId, e);
-        }
+    public void gsonPostProcess() {
+        resolveSortKeyColumns();
     }
 
-    private MaterializedIndexMeta restoredSyncIndexMeta(OlapTable table) {
+    // Resolves the synchronous MV's definition against the base schema into a meta the table does not hold, and
+    // cancels the job unless the definition is usable.
+    private MaterializedIndexMeta resolveSyncMvCandidate(OlapTable table) throws AlterCancelException {
         MaterializedIndexMeta meta = new MaterializedIndexMeta(shadowIndexMetaId, rollupSchema, 0, 0,
                 shadowShortKeyColumnCount, TStorageType.COLUMN, rollupKeysType, syncMvOriginStatement,
                 rollupSortKeyIdxes, rollupSortKeyUniqueIds);
-        meta.setSyncMvDefinition(syncMvDefinition);
         meta.setDbId(dbId);
         meta.setViewDefineSql(viewDefineSql);
-        table.analyzeRollupIndexMeta(meta);
-        resolveSortKeyColumns();
-        return meta;
+        meta.setSyncMvRecord(syncMvRecord);
+        MaterializedIndexMeta candidate = table.resolveDetachedSyncMvDefinition(meta, shadowIndexName);
+        RollupJobV2.checkRollupIndexUsable(candidate, shadowIndexName);
+        return candidate;
     }
 
     @Override
@@ -189,10 +194,8 @@ public class LakeRangeRollupJob extends LakeOnlineRewriteJobBase implements Gson
                 validateRewritePartitionShape(partition);
             }
             if (isSyncMaterializedView()) {
-                restoredSyncIndexMeta(table);
+                syncMvCandidate = resolveSyncMvCandidate(table);
             }
-        } catch (RuntimeException e) {
-            throw new AlterCancelException("Cannot restore range rollup job " + jobId + ": " + e.getMessage());
         }
     }
 
@@ -336,9 +339,14 @@ public class LakeRangeRollupJob extends LakeOnlineRewriteJobBase implements Gson
 
     private SampleSet sampleByRollupSortKey(String dbName, String tableName, String partitionName,
                                              long partitionDataSize) throws StarRocksException {
-        List<String> sortKeySourceColumnNames =
-                rollupSortKeyColumns.stream().map(column -> isSyncMaterializedView()
-                        ? syncMvDefinition.projectionSql(column) : column.getName()).collect(Collectors.toList());
+        List<String> sortKeySourceColumnNames;
+        if (isSyncMaterializedView()) {
+            List<Column> schema = syncMvCandidate().getSchema();
+            sortKeySourceColumnNames = rollupSortKeyIdxes.stream()
+                    .map(idx -> sortKeyProjection(schema.get(idx))).collect(Collectors.toList());
+        } else {
+            sortKeySourceColumnNames = rollupSortKeyColumns.stream().map(Column::getName).collect(Collectors.toList());
+        }
         // The sample sub-query addresses the logical partition by name; physical partitions are not
         // directly addressable in SQL. Boundaries only need to be representative, so sampling the
         // parent partition is sufficient.
@@ -353,6 +361,31 @@ public class LakeRangeRollupJob extends LakeOnlineRewriteJobBase implements Gson
         SampleRequest request = new SampleRequest(
                 scanContext, rollupSortKeyColumns, Config.tablet_pre_split_sample_byte_limit, jobId);
         return getSampler().sample(request);
+    }
+
+    // The definition beforeShadowBuild resolved. A running job always samples after it; resolving here serves the
+    // planBoundaries test entry, which samples without running the job.
+    private MaterializedIndexMeta syncMvCandidate() throws AlterCancelException {
+        if (syncMvCandidate == null) {
+            try (AutoCloseableLock ignore = new AutoCloseableLock(dbId, List.of(tableId), LockType.READ)) {
+                syncMvCandidate = resolveSyncMvCandidate(getTableOrThrow());
+            }
+        }
+        return syncMvCandidate;
+    }
+
+    // Projects a sort key column of a synchronous MV from the base table: a derived column by its expression without
+    // table qualifiers, a source column by its name.
+    private static String sortKeyProjection(Column column) {
+        Expr expr = column.getDefineExpr();
+        if (expr == null) {
+            return ParseUtil.backquote(Column.removeNamePrefix(column.getName()));
+        }
+        Expr projection = expr.clone();
+        List<SlotRef> slots = new ArrayList<>();
+        projection.collect(SlotRef.class, slots);
+        slots.forEach(slot -> slot.setTblName(null));
+        return AstToSQLBuilder.toSQL(projection);
     }
 
     @Override
@@ -425,18 +458,32 @@ public class LakeRangeRollupJob extends LakeOnlineRewriteJobBase implements Gson
      */
     @Override
     protected void registerShadowIndexMeta(@NotNull OlapTable table) {
-        MaterializedIndexMeta candidate = isSyncMaterializedView() ? restoredSyncIndexMeta(table) : null;
         table.setIndexMeta(shadowIndexMetaId, shadowIndexName, rollupSchema, 0, 0, shadowShortKeyColumnCount,
                 TStorageType.COLUMN, rollupKeysType, null, rollupSortKeyIdxes, rollupSortKeyUniqueIds);
         MaterializedIndexMeta meta = Preconditions.checkNotNull(table.getIndexMetaByMetaId(shadowIndexMetaId));
-        if (candidate != null) {
+        if (isSyncMaterializedView()) {
             meta.setDefineStmt(syncMvOriginStatement);
             meta.setDbId(dbId);
             meta.setViewDefineSql(viewDefineSql);
-            meta.setSyncMvDefinition(syncMvDefinition);
-            meta.setWhereClause(candidate.getWhereClause());
-            table.rebuildFullSchema();
+            meta.setSyncMvRecord(syncMvRecord);
+            // A definition that does not resolve leaves the view unusable; the live job cancels before it backfills.
+            table.resolveSyncMvDefinition(shadowIndexMetaId);
         }
+    }
+
+    /**
+     * The backfill computes the rows of a synchronous MV with its registered definition, so the job cancels unless
+     * that definition is usable.
+     */
+    @Override
+    protected void runRunningJob() throws AlterCancelException {
+        if (isSyncMaterializedView()) {
+            try (AutoCloseableLock ignore = new AutoCloseableLock(dbId, List.of(tableId), LockType.READ)) {
+                RollupJobV2.checkRollupIndexUsable(getTableOrThrow().getIndexMetaByMetaId(shadowIndexMetaId),
+                        shadowIndexName);
+            }
+        }
+        super.runRunningJob();
     }
 
     /**
@@ -542,7 +589,7 @@ public class LakeRangeRollupJob extends LakeOnlineRewriteJobBase implements Gson
             this.shadowShortKeyColumnCount = other.shadowShortKeyColumnCount;
             this.syncMvOriginStatement = other.syncMvOriginStatement;
             this.viewDefineSql = other.viewDefineSql;
-            this.syncMvDefinition = other.syncMvDefinition;
+            this.syncMvRecord = other.syncMvRecord;
             resolveSortKeyColumns();
         }
         super.replay(replayedJob);

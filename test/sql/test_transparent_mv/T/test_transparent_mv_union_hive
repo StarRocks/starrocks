@@ -3,18 +3,12 @@
 -- Method: Assert every refresh, plan markers, complete partition results and rewrite-disabled Hive oracles.
 -- Scope: Hive partition compensation; union rewrite mode 2.
 
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 
 set new_planner_optimize_timeout=10000;
 -- create hive table
 set catalog mv_hive_${uuid0};
-create database mv_hive_db_${uuid0};
+function: create_hive_database("mv_hive_db_${uuid0}")
 use mv_hive_db_${uuid0};
 
 CREATE TABLE mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 (
@@ -183,24 +177,11 @@ SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 jo
 SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt GROUP BY t2.dt having sum(t2.num) > 10 order by 1, 2 limit 3;
 SELECT * FROM (SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt where t2.dt > '2020-06-20' GROUP BY t2.dt having sum(t2.num) > 10 UNION ALL SELECT t2.dt, sum(t2.num) as num FROM mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 join mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 on t1.dt = t2.dt where t2.dt > '2020-06-20' GROUP BY t2.dt having sum(t2.num) > 10) t order by 1, 2 limit 3;
 
-DROP MATERIALIZED VIEW test_mv1;
-drop database db_${uuid0};
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
-drop table mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
-drop database mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
-drop catalog mv_hive_${uuid0};
-
 CLEANUP {
-  set catalog default_catalog;
-  create database if not exists db_${uuid0};
-  drop materialized view if exists db_${uuid0}.test_mv1;
-  drop database if exists db_${uuid0} force;
-  -- Recreate only the invocation-owned handle so external cleanup also works after normal catalog removal.
-  create external catalog if not exists mv_hive_${uuid0}
-  properties ("type"="hive", "hive.catalog.type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
-  create database if not exists mv_hive_${uuid0}.mv_hive_db_${uuid0};
-  drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
-  drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
-  drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
-  drop catalog if exists mv_hive_${uuid0};
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t1 force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_${uuid0}.t2 force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
 } END CLEANUP

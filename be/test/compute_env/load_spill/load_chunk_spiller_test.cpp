@@ -179,6 +179,34 @@ TEST_F(LoadChunkSpillerTest, test_spill_without_query_context_uses_local_spill_c
     ASSERT_NE(nullptr, _spiller->spiller()->metrics().total_spill_bytes);
 }
 
+// The caller of a failed spill still has the whole chunk, so no part of it may be left to merge.
+TEST_F(LoadChunkSpillerTest, test_failed_spill_leaves_no_block) {
+    spill_chunks_with_slot_idx({{0, 0}});
+    auto* container = _block_manager->block_container();
+    const auto kept_group = container->block_groups()[0].block_group;
+
+    // Spill one row at a time. The local disk is full from the second row on, and the remote block fails too.
+    DeferOp restore_config([old = config::load_spill_max_chunk_bytes]() { config::load_spill_max_chunk_bytes = old; });
+    config::load_spill_max_chunk_bytes = 1;
+    int writes = 0;
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("PosixFileSystem::appendv", [&](void* arg) {
+        if (++writes >= 2) {
+            *static_cast<Status*>(arg) = Status::CapacityLimitExceed("injected appendv error");
+        }
+    });
+    DeferOp disable_error([]() {
+        SyncPoint::GetInstance()->ClearCallBack("PosixFileSystem::appendv");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    auto st = _spiller->spill(*gen_data(3, 100), 1).status();
+    ASSERT_TRUE(st.is_capacity_limit_exceeded()) << st;
+    ASSERT_EQ(3, writes);
+
+    ASSERT_EQ(1, container->block_groups().size());
+    EXPECT_EQ(kept_group, container->block_groups()[0].block_group);
+}
+
 // Test basic pipeline merge task generation
 TEST_F(LoadChunkSpillerTest, test_generate_merge_input_batch_basic) {
     // Spill chunks with continuous slot indices

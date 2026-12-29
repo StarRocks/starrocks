@@ -243,8 +243,8 @@ public class StatisticsCollectJobFactory {
                                                                          StatsConstants.AnalyzeType analyzeType,
                                                                          StatsConstants.ScheduleType scheduleType,
                                                                          Map<String, String> properties) {
-        List<Type> columnTypes =
-                columnNames.stream().map(col -> table.getColumn(col).getType()).collect(Collectors.toList());
+        List<Type> columnTypes = columnNames.stream()
+                .map(col -> StatisticUtils.resolveQueryStatisticsColumnType(table, col)).collect(Collectors.toList());
         return buildExternalStatisticsCollectJob(catalogName, db, table, partitionNames, columnNames, columnTypes,
                 analyzeType, scheduleType, properties);
     }
@@ -277,14 +277,21 @@ public class StatisticsCollectJobFactory {
         // refresh table to get latest table/partition info
         GlobalStateMgr.getCurrentState().getMetadataMgr().refreshTable(catalogName,
                 db.getFullName(), table, Lists.newArrayList(), true);
+        // refreshTable above may have moved the connector's cache past the snapshot this table object is bound to
+        table = ExternalStatsCollectTraits.build(table).reloadAfterRefresh(catalogName, db.getOriginName());
+        final Table currentTable = table;
 
         if (columnNames == null || columnNames.isEmpty()) {
             columnNames = StatisticUtils.getCollectibleColumns(table);
-            columnTypes = columnNames.stream().map(col -> table.getColumn(col).getType()).collect(Collectors.toList());
+            columnTypes = columnNames.stream().map(col -> currentTable.getColumn(col).getType())
+                    .collect(Collectors.toList());
         }
-        // for compatibility, if columnTypes is null, we will get column types from table
+        // for compatibility, if columnTypes is null, we will get column types from table; a name can be a STRUCT
+        // subfield path (s.a) taken from the predicate columns
         if (columnTypes == null || columnTypes.isEmpty()) {
-            columnTypes = columnNames.stream().map(col -> table.getColumn(col).getType()).collect(Collectors.toList());
+            columnTypes = columnNames.stream()
+                    .map(col -> StatisticUtils.resolveQueryStatisticsColumnType(currentTable, col))
+                    .collect(Collectors.toList());
         }
 
         List<String> allPartitionNames = null;
@@ -477,8 +484,9 @@ public class StatisticsCollectJobFactory {
             return;
         }
 
-        List<Type> needCollectStatsColumnTypes = needCollectStatsColumns.stream().map(col ->
-                table.getColumn(col).getType()).collect(Collectors.toList());
+        // a scheduled job's columns can name a STRUCT subfield or VARIANT path (meta.n), not only table columns
+        List<Type> needCollectStatsColumnTypes = needCollectStatsColumns.stream()
+                .map(col -> StatisticUtils.resolveQueryStatisticsColumnType(table, col)).collect(Collectors.toList());
 
         // compute the earliest last collect time of columns
         LocalDateTime collectColumnStatsTimeMin;
@@ -516,7 +524,11 @@ public class StatisticsCollectJobFactory {
                 StatisticUtils.getUpdatedAndAllPartitionNames(table, statisticsUpdateTime);
         Set<String> updatedPartitions = partitions.updated();
         LOG.info("[ExternalStats] create full job | table={} partitions={}",
-                table.getName(), updatedPartitions);
+                table.getName(), StatisticUtils.summarizeNamesForLog(updatedPartitions));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("[ExternalStats] create full job | table={} all partitions={}",
+                    table.getName(), updatedPartitions);
+        }
         allTableJobMap.add(buildExternalStatisticsCollectJob(job.getCatalogName(), db, table,
                 updatedPartitions == null ? null : Lists.newArrayList(updatedPartitions),
                 columnNames, columnTypes, StatsConstants.AnalyzeType.FULL, job.getScheduleType(), Maps.newHashMap(),
@@ -529,7 +541,11 @@ public class StatisticsCollectJobFactory {
         // get updated partitions
         Set<String> updatedPartitions = StatisticUtils.getUpdatedPartitionNames(table, statisticsUpdateTime);
         LOG.info("[ExternalStats] create sample job | table={} partitions={}",
-                table.getName(), updatedPartitions);
+                table.getName(), StatisticUtils.summarizeNamesForLog(updatedPartitions));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("[ExternalStats] create sample job | table={} all partitions={}",
+                    table.getName(), updatedPartitions);
+        }
         allTableJobMap.add(buildExternalStatisticsCollectJob(job.getCatalogName(), db, table,
                 null, columnNames, columnTypes, StatsConstants.AnalyzeType.SAMPLE, job.getScheduleType(),
                 Maps.newHashMap()));

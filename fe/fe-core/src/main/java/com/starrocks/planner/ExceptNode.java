@@ -49,6 +49,12 @@ public class ExceptNode extends SetOperationNode {
 
     @Override
     public boolean canUseRuntimeAdaptiveDop() {
+        // The first child builds the hash set that every other child probes.
+        for (int i = 1; i < getChildren().size(); i++) {
+            if (!AdaptiveDopStartGroup.buildCreatedBeforeProbe(getChild(0), getChild(i))) {
+                return false;
+            }
+        }
         return getChildren().stream().allMatch(PlanNode::canUseRuntimeAdaptiveDop);
     }
 }

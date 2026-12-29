@@ -158,7 +158,7 @@ public class ExecutionFragment {
             rf.setNumDriversPerInstance(planFragment.getPipelineDop());
 
             if (bucketSeqAssignment == null) {
-                return;
+                continue;
             }
             rf.setBucketSeqToInstance(bucketSeqAssignment.bucketSeqToInstance);
             rf.setBucketSeqToDriverSeq(bucketSeqAssignment.bucketSeqToDriverSeq);

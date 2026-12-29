@@ -762,6 +762,13 @@ StatusOr<std::vector<RowsetNode>> group_rowsets(const std::vector<TabletMetadata
 // compaction output keeps its first input's slot but carries the newest version, and a batch publish gives several
 // rowsets one version). So the merged order is a linear extension of every source's own array order; among rowsets
 // left unconstrained the smallest key goes first, version first. Sources that disagree have no linear extension.
+//
+// A delete predicate that one source still has may be gone from another, whose compaction applied it to every rowset
+// before it. What that source holds from the predicate's version on is not covered by the predicate and goes behind it.
+// The keys do not see to that: in a source that still has the predicate, a rewritten rowset in front of it carries a
+// newer version than the predicate and holds it back.
+// These edges close no cycle: a compaction drops a predicate only together with everything before it, so a source without
+// a predicate has no older one either, and every path from one predicate to another leads to a newer one.
 StatusOr<std::vector<size_t>> order_rowsets(const std::vector<TabletMetadataPtr>& sources,
                                             const std::vector<RowsetNode>& nodes) {
     std::vector<std::vector<int>> node_of(sources.size());
@@ -770,6 +777,11 @@ StatusOr<std::vector<size_t>> order_rowsets(const std::vector<TabletMetadataPtr>
         for (const auto& ref : nodes[n].refs) node_of[ref.source][ref.rowset] = static_cast<int>(n);
     }
     std::vector<std::vector<size_t>> successors(nodes.size());
+    std::vector<size_t> predicates;
+    for (size_t n = 0; n < nodes.size(); ++n) {
+        const auto& ref = nodes[n].refs.front();
+        if (sources[ref.source]->rowsets(ref.rowset).has_delete_predicate()) predicates.push_back(n);
+    }
     for (size_t s = 0; s < sources.size(); ++s) {
         // A source can visit one predicate node twice (DELETE, INSERT, DELETE in one batch publish). Its later
         // position is the one that holds: that delete covers the first one's rows plus the write between them.
@@ -778,10 +790,21 @@ StatusOr<std::vector<size_t>> order_rowsets(const std::vector<TabletMetadataPtr>
         std::unordered_map<int, size_t> last_visit;
         for (size_t i = 0; i < walk.size(); ++i) last_visit[walk[i]] = i;
         int previous = -1;
+        // Each rowset with a newer version than all the rowsets before it, by version.
+        std::map<int64_t, int> newest;
         for (size_t i = 0; i < walk.size(); ++i) {
             if (last_visit[walk[i]] != i) continue;
             if (previous >= 0) successors[previous].push_back(walk[i]);
             previous = walk[i];
+            const int64_t version = sources[s]->rowsets(static_cast<int>(i)).version();
+            if (newest.empty() || version > newest.rbegin()->first) newest.emplace(version, walk[i]);
+        }
+        for (size_t predicate : predicates) {
+            if (last_visit.contains(static_cast<int>(predicate))) continue;
+            const auto& ref = nodes[predicate].refs.front();
+            // The first rowset from the predicate's version on. Those behind it follow it through the edges above.
+            const auto first = newest.lower_bound(sources[ref.source]->rowsets(ref.rowset).version());
+            if (first != newest.end()) successors[predicate].push_back(first->second);
         }
     }
     std::vector<size_t> indegree(nodes.size(), 0);

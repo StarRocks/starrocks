@@ -64,7 +64,13 @@ public class ExecCaseWhen extends ExecExpr {
     @Override
     public void toThrift(TExprNode node) {
         node.case_expr = new TCaseExpr(hasCase, hasElse);
-        node.setChild_type(TypeSerializer.toThrift(children.get(0).getType().getPrimitiveType()));
+        Type childType = children.get(0).getType();
+        node.setChild_type(TypeSerializer.toThrift(childType.getPrimitiveType()));
+        if (hasCase && childType.isComplexType()) {
+            // child_type cannot name an ARRAY / MAP / STRUCT case value, so send its full type too. A BE that
+            // does not read child_type_desc still sees INVALID_TYPE and rejects the CASE as it always did.
+            node.setChild_type_desc(TypeSerializer.toThrift(childType));
+        }
     }
 
     @Override

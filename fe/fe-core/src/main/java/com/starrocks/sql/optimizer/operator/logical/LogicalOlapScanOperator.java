@@ -49,6 +49,9 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
     private List<Long> hintsReplicaIds;
 
     private List<ScalarOperator> prunedPartitionPredicates;
+    // The partition expression conjuncts (e.g. concat(y, m) = '202609') the LIST partition pruner applied exactly: the
+    // selected partitions hold exactly their rows. They stay in the predicate; the row count estimate leaves them out.
+    private List<ScalarOperator> fullyAppliedPartitionConjuncts = List.of();
     private boolean usePkIndex;
     private TableSampleClause sample;
 
@@ -180,6 +183,10 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
         return prunedPartitionPredicates;
     }
 
+    public List<ScalarOperator> getFullyAppliedPartitionConjuncts() {
+        return fullyAppliedPartitionConjuncts;
+    }
+
     public boolean isFromSplitOR() {
         return fromSplitOR;
     }
@@ -269,6 +276,7 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
             builder.hintsTabletIds = scanOperator.hintsTabletIds;
             builder.hintsReplicaIds = scanOperator.hintsReplicaIds;
             builder.prunedPartitionPredicates = scanOperator.prunedPartitionPredicates;
+            builder.fullyAppliedPartitionConjuncts = scanOperator.fullyAppliedPartitionConjuncts;
             builder.usePkIndex = scanOperator.usePkIndex;
             builder.fromSplitOR = scanOperator.fromSplitOR;
             builder.vectorSearchOptions = scanOperator.vectorSearchOptions;
@@ -317,6 +325,11 @@ public final class LogicalOlapScanOperator extends LogicalScanOperator {
 
         public Builder setPrunedPartitionPredicates(List<ScalarOperator> prunedPartitionPredicates) {
             builder.prunedPartitionPredicates = ImmutableList.copyOf(prunedPartitionPredicates);
+            return this;
+        }
+
+        public Builder setFullyAppliedPartitionConjuncts(List<ScalarOperator> conjuncts) {
+            builder.fullyAppliedPartitionConjuncts = ImmutableList.copyOf(conjuncts);
             return this;
         }
 

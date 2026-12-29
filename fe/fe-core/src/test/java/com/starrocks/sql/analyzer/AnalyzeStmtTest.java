@@ -21,6 +21,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.AlreadyExistsException;
@@ -53,6 +54,10 @@ import com.starrocks.sql.ast.ShowMultiColumnStatsMetaStmt;
 import com.starrocks.sql.ast.ShowUserPropertyStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.statistic.AnalyzeMgr;
 import com.starrocks.statistic.AnalyzeStatus;
@@ -396,6 +401,14 @@ public class AnalyzeStmtTest {
         sql = "analyze full table db.tbl partition(`tbl`) with async mode";
         analyzeStmt = (AnalyzeStmt) analyzeSuccess(sql);
         Assertions.assertTrue(analyzeStmt.isAsync());
+    }
+
+    @Test
+    public void testHistogramWeightedSampleProperty() {
+        analyzeSuccess("analyze table hive0.tpch.customer update histogram on c_name " +
+                "properties('histogram_weighted_sample' = 'false')");
+        analyzeFail("analyze table db.tbl update histogram on kk1 properties('histogram_weighted_sample' = 'false')",
+                "Property 'histogram_weighted_sample' is only supported for external tables");
     }
 
     @Test
@@ -885,6 +898,30 @@ public class AnalyzeStmtTest {
     }
 
     @Test
+    public void testIcebergHistogram() throws Exception {
+        // mocking a catalog replaces the metadata manager the other tests' hive0 lives in: restore it afterwards
+        MetadataMgr metadataMgr = GlobalStateMgr.getCurrentState().getMetadataMgr();
+        ConnectorPlanTestBase.mockCatalog(getConnectContext(), "iceberg0");
+        try {
+            AnalyzeStmt analyzeStmt = (AnalyzeStmt) analyzeSuccess(
+                    "analyze table iceberg0.unpartitioned_db.t0 update histogram on id with 64 buckets " +
+                            "properties('scan_rows_cap' = '1000')");
+            Assertions.assertTrue(analyzeStmt.getAnalyzeTypeDesc() instanceof AnalyzeHistogramDesc);
+            Assertions.assertEquals(64, ((AnalyzeHistogramDesc) analyzeStmt.getAnalyzeTypeDesc()).getBuckets());
+            Assertions.assertEquals("1000",
+                    analyzeStmt.getProperties().get(StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP));
+            // a partitioned table: the sample ratio comes from the snapshot's record count, no partition listing
+            analyzeSuccess("analyze table iceberg0.partitioned_db.t1 update histogram on id with 64 buckets");
+            // a scheduled job would run as a SAMPLE column statistics job
+            analyzeFail("create analyze table iceberg0.unpartitioned_db.t0 update histogram on id with 64 buckets",
+                    "Can't create a scheduled histogram job on table type is ICEBERG");
+        } finally {
+            ConnectorPlanTestBase.dropCatalog("iceberg0");
+            GlobalStateMgr.getCurrentState().setMetadataMgr(metadataMgr);
+        }
+    }
+
+    @Test
     public void testHistogramUnsupportedColumnType() {
         String msg = "Can't create histogram statistics on column type is";
         // complex types
@@ -1206,7 +1243,8 @@ public class AnalyzeStmtTest {
         new MockUp<StmtExecutor>() {
             @Mock
             private void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus,
-                                        Database db, Table table) throws InterruptedException {
+                                        Database db, Table table, long warehouseId, String warehouseName,
+                                        int statisticCollectParallelism) throws InterruptedException {
                 Thread.sleep(100000);
             }
         };
@@ -1256,4 +1294,32 @@ public class AnalyzeStmtTest {
         Assertions.assertEquals("delete from histogram_statistics where table_id in (100)", histogramSql);
     }
 
+    // The rows cap limits what a histogram collection reads: the sample ratio is sized on what is left of the table
+    @Test
+    public void testHistogramSampleRatioWithRowsCap() {
+        Table table = connectContext.getGlobalStateMgr().getMetadataMgr()
+                .getTable(getConnectContext(), "hive0", "tpch", "customer");
+        TableName name = new TableName("hive0", "tpch", "customer");
+        Assertions.assertEquals(0.1, histogramSampleRatio(name, table, 2_000_000_000L, "10000000"), 1e-9);
+        // no cap: on the whole table
+        Assertions.assertEquals(0.005, histogramSampleRatio(name, table, 2_000_000_000L, "-1"), 1e-9);
+        // a table smaller than the sample is read whole
+        Assertions.assertEquals(1, histogramSampleRatio(name, table, 100_000L, "10000000"), 1e-9);
+    }
+
+    private static double histogramSampleRatio(TableName name, Table table, long rows, String rowsCap) {
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate) {
+                return Statistics.builder().setOutputRowCount(rows).build();
+            }
+        };
+        Map<String, String> properties = new HashMap<>();
+        properties.put(StatsConstants.HISTOGRAM_SAMPLE_RATIO, "0.1");
+        properties.put(StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP, rowsCap);
+        AnalyzeStmtAnalyzer.resolveHistogramSampleRatio(getConnectContext(), name, table, properties);
+        return Double.parseDouble(properties.get(StatsConstants.HISTOGRAM_SAMPLE_RATIO));
+    }
 }

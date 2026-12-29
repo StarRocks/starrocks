@@ -15,6 +15,7 @@
 package com.starrocks.qe;
 
 import com.google.api.client.util.Lists;
+import com.starrocks.common.Config;
 import com.starrocks.common.ConfigBase;
 import com.starrocks.common.FeConstants;
 import com.starrocks.qe.scheduler.assignment.RemoteFragmentAssignmentStrategy;
@@ -42,7 +43,9 @@ public class AdaptiveChooseNodesTest extends DistributedEnvPlanTestBase {
 
     @BeforeAll
     public static void beforeAll() throws Exception {
-        DistributedEnvPlanTestBase.beforeClass();
+        // JUnit already ran the inherited beforeClass(). Restore the 1 ms interval set by
+        // PlanTestNoneDBBase, which UtFrameUtils overrides to 100 ms on first cluster startup.
+        Config.alter_scheduler_interval_millisecond = 1;
         FeConstants.runningUnitTest = true;
     }
 

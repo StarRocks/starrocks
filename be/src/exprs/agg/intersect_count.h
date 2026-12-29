@@ -15,7 +15,10 @@
 #pragma once
 
 #include <cmath>
+#include <string>
+#include <vector>
 
+#include "column/array_column.h"
 #include "column/column_helper.h"
 #include "column/object_column.h"
 #include "column/runtime_type_traits.h"
@@ -27,9 +30,6 @@
 #include "types/bitmap_value.h"
 
 namespace starrocks {
-template <LogicalType LT, typename = guard::Guard>
-inline constexpr LogicalType IntersectCountResultLT = TYPE_BIGINT;
-
 template <typename T>
 struct BitmapIntersectAggregateState {
     mutable BitmapIntersect<T> intersect;
@@ -54,14 +54,28 @@ struct BitmapIntersectInternalKey<TYPE_CHAR> {
 template <LogicalType LT>
 using BitmapRuntimeCppType = typename BitmapIntersectInternalKey<LT>::InternalKeyType;
 
-template <LogicalType LT, typename T = BitmapRuntimeCppType<LT>, LogicalType ResultLT = IntersectCountResultLT<LT>,
-          typename TResult = RunTimeCppType<ResultLT>>
-class IntersectCountAggregateFunction final
+// What a BitmapIntersect state finalizes to. All of these share the same input layout
+// (bitmap_column, column_to_filter, filter_value...) and the same intermediate format; only the result differs.
+enum class BitmapIntersectResult {
+    // intersect_count: cardinality of the intersection of all filter values' bitmaps.
+    COUNT,
+    // orthogonal_bitmap_intersect: the intersection itself.
+    INTERSECT,
+    // orthogonal_bitmap_difference: bitmap of the first filter value minus the intersection.
+    DIFFERENCE,
+    // bitmap_intersect_count_each_column: [count(v1), count(v1 & v2), ..., count(v1 & vn)].
+    INTERSECT_COUNT_EACH,
+    // bitmap_difference_count_each_column: [count(v1), count(v1 - v2), ..., count(v1 - vn)].
+    DIFFERENCE_COUNT_EACH,
+};
+
+template <LogicalType LT, BitmapIntersectResult Result>
+class KeyedBitmapIntersectAggregateFunction final
         : public AggregateFunctionBatchHelper<BitmapIntersectAggregateState<BitmapRuntimeCppType<LT>>,
-                                              IntersectCountAggregateFunction<LT, T, ResultLT, TResult>> {
+                                              KeyedBitmapIntersectAggregateFunction<LT, Result>> {
 public:
+    using T = BitmapRuntimeCppType<LT>;
     using InputColumnType = RunTimeColumnType<LT>;
-    using ResultColumnType = RunTimeColumnType<ResultLT>;
 
     void reset(FunctionContext* ctx, const Columns& args, AggDataPtr state) const override {}
 
@@ -72,14 +86,7 @@ public:
         auto& intersect = this->data(state).intersect;
         if (!this->data(state).initial) {
             for (int i = 2; i < ctx->get_num_constant_columns(); ++i) {
-                auto arg_column = ctx->get_constant_column(i);
-                auto arg_value = ColumnHelper::get_const_value<LT>(arg_column);
-                if constexpr (lt_is_string_or_binary<LT>) {
-                    std::string key(arg_value.data, arg_value.size);
-                    intersect.add_key(key);
-                } else {
-                    intersect.add_key(arg_value);
-                }
+                intersect.add_key(_to_key(ColumnHelper::get_const_value<LT>(ctx->get_constant_column(i))));
             }
             this->data(state).initial = true;
         }
@@ -89,15 +96,9 @@ public:
         // based on NullableAggregateFunctionVariadic.
         const auto* key_column = down_cast<const InputColumnType*>(columns[1]);
 
-        auto bimtap_value = bitmap_column->get_pool()[row_num];
+        auto bitmap_value = bitmap_column->get_pool()[row_num];
         auto key_value = GetContainer<LT>::get_data(key_column)[row_num];
-
-        if constexpr (lt_is_string_or_binary<LT>) {
-            std::string key(key_value.data, key_value.size);
-            intersect.update(key, bimtap_value);
-        } else {
-            intersect.update(key_value, bimtap_value);
-        }
+        intersect.update(_to_key(key_value), bitmap_value);
     }
 
     void merge(FunctionContext* ctx, const Column* column, AggDataPtr __restrict state, size_t row_num) const override {
@@ -127,15 +128,9 @@ public:
         DCHECK(src[0]->is_object());
 
         // initial keys in BitmapIntersect.
-        BitmapIntersect<BitmapRuntimeCppType<LT>> intersect;
+        BitmapIntersect<T> intersect;
         for (int i = 2; i < src.size(); ++i) {
-            auto arg_value = ColumnHelper::get_const_value<LT>(src[i]);
-            if constexpr (lt_is_string_or_binary<LT>) {
-                std::string key(arg_value.data, arg_value.size);
-                intersect.add_key(key);
-            } else {
-                intersect.add_key(arg_value);
-            }
+            intersect.add_key(_to_key(ColumnHelper::get_const_value<LT>(src[i])));
         }
 
         const auto* bitmap_column = down_cast<const BitmapColumn*>(src[0].get());
@@ -143,20 +138,14 @@ public:
 
         // compute bytes for serialization for this chunk.
         size_t new_size = 0;
-        std::vector<BitmapIntersect<BitmapRuntimeCppType<LT>>> intersect_chunks;
+        std::vector<BitmapIntersect<T>> intersect_chunks;
         intersect_chunks.reserve(chunk_size);
         for (int i = 0; i < chunk_size; ++i) {
-            BitmapIntersect<BitmapRuntimeCppType<LT>> intersect_per_row(intersect);
+            BitmapIntersect<T> intersect_per_row(intersect);
 
-            auto bimtap_value = bitmap_column->get_pool()[i];
+            auto bitmap_value = bitmap_column->get_pool()[i];
             auto key_value = GetContainer<LT>::get_data(key_column)[i];
-
-            if constexpr (lt_is_string_or_binary<LT>) {
-                std::string key(key_value.data, key_value.size);
-                intersect_per_row.update(key, bimtap_value);
-            } else {
-                intersect_per_row.update(key_value, bimtap_value);
-            }
+            intersect_per_row.update(_to_key(key_value), bitmap_value);
 
             new_size += intersect_per_row.size();
 
@@ -183,11 +172,85 @@ public:
     }
 
     void finalize_to_column(FunctionContext* ctx, ConstAggDataPtr __restrict state, Column* to) const override {
-        auto& intersect = this->data(state).intersect;
-        down_cast<ResultColumnType*>(to)->append(intersect.intersect_count());
+        const auto& intersect = this->data(state).intersect;
+        if constexpr (Result == BitmapIntersectResult::COUNT) {
+            down_cast<Int64Column*>(to)->append(intersect.intersect_count());
+        } else if constexpr (Result == BitmapIntersectResult::INTERSECT) {
+            down_cast<BitmapColumn*>(to)->append(intersect.intersect());
+        } else {
+            // These results depend on the order of the filter values, which the state (a map keyed by filter
+            // value) does not keep, so read them back from the constant arguments.
+            const int first = _first_filter_value_index(ctx);
+            const int num_constants = ctx->get_num_constant_columns();
+            if (first >= num_constants) {
+                DCHECK(false) << get_name() << " finalized without its filter values";
+                to->append_default();
+                return;
+            }
+            BitmapValue head = _bitmap_of_constant(ctx, intersect, first);
+
+            if constexpr (Result == BitmapIntersectResult::DIFFERENCE) {
+                head -= intersect.intersect();
+                down_cast<BitmapColumn*>(to)->append(std::move(head));
+            } else {
+                const int64_t head_count = head.cardinality();
+                DatumArray result;
+                result.reserve(num_constants - first);
+                result.emplace_back(head_count);
+                for (int i = first + 1; i < num_constants; ++i) {
+                    BitmapValue common = head;
+                    common &= _bitmap_of_constant(ctx, intersect, i);
+                    const int64_t common_count = common.cardinality();
+                    if constexpr (Result == BitmapIntersectResult::INTERSECT_COUNT_EACH) {
+                        result.emplace_back(common_count);
+                    } else {
+                        result.emplace_back(head_count - common_count);
+                    }
+                }
+                down_cast<ArrayColumn*>(to)->append_datum(result);
+            }
+        }
     }
 
-    std::string get_name() const override { return "intersect count"; }
+    std::string get_name() const override {
+        switch (Result) {
+        case BitmapIntersectResult::COUNT:
+            return "intersect count";
+        case BitmapIntersectResult::INTERSECT:
+            return "orthogonal bitmap intersect";
+        case BitmapIntersectResult::DIFFERENCE:
+            return "orthogonal bitmap difference";
+        case BitmapIntersectResult::INTERSECT_COUNT_EACH:
+            return "bitmap intersect count each column";
+        case BitmapIntersectResult::DIFFERENCE_COUNT_EACH:
+            return "bitmap difference count each column";
+        }
+        return "";
+    }
+
+private:
+    static T _to_key(const RunTimeCppType<LT>& value) {
+        if constexpr (lt_is_string_or_binary<LT>) {
+            return std::string(value.data, value.size);
+        } else {
+            return value;
+        }
+    }
+
+    // The constant columns follow the argument list of the phase that runs this function. The update phase sees
+    // (bitmap_column, column_to_filter, v1, ..., vn); the merge phase sees (intermediate, v1, ..., vn) because the
+    // planner re-appends only the constant arguments after the intermediate column. column_to_filter is never a
+    // constant (the analyzer rejects it), so a constant at index 1 means this is the merge phase.
+    static int _first_filter_value_index(FunctionContext* ctx) { return ctx->is_constant_column(1) ? 1 : 2; }
+
+    static BitmapValue _bitmap_of_constant(FunctionContext* ctx, const BitmapIntersect<T>& intersect, int index) {
+        const BitmapValue* bitmap =
+                intersect.find(_to_key(ColumnHelper::get_const_value<LT>(ctx->get_constant_column(index))));
+        return bitmap == nullptr ? BitmapValue() : *bitmap;
+    }
 };
+
+template <LogicalType LT>
+using IntersectCountAggregateFunction = KeyedBitmapIntersectAggregateFunction<LT, BitmapIntersectResult::COUNT>;
 
 } // namespace starrocks

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -123,6 +124,8 @@ public:
     uint32_t pk_rowsetid = 0; // for pk table
     RowsetId rowsetid;        // for non-pk table
     int64_t rss_id = 0;
+    // The number of rows of the segment that belong to the tablet, set when it can be less than the whole segment.
+    std::optional<uint32_t> owned_num_rows;
 };
 
 class SegmentMetaCollecter {
@@ -186,6 +189,7 @@ private:
     const SegmentMetaCollecterParams* _params = nullptr;
     int32_t _tablet_id;
     int32_t _rss_id;
+    std::optional<uint32_t> _owned_num_rows;
     OlapReaderStatistics _stats;
     // For delta column group
     DeltaColumnGroupList _dcgs;

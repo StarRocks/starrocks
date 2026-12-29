@@ -8,6 +8,10 @@ products: [oss, enterprise, cloud, anywhere]
 
 列出已注册的 AI provider，每个 provider 一行。`api_key` 列始终以掩码显示。可按名称模式或类型过滤。
 
+## 权限
+
+仅返回当前用户拥有任意权限（`USAGE`、`ALTER` 或 `DROP`）的 AI provider。
+
 ## 语法
 
 ```SQL

@@ -72,7 +72,8 @@ select k, label,
        cast(variant_query(cast(j as variant), '$.v') as decimal(20,0)) as as_decimal_20_0
   from t1_${uuid0} order by k;
 -- A target that cannot hold the value stays NULL rather than erroring, at both the integer and the
--- fractional end, and this change does not move that.
+-- fractional end, and this change does not move that. DECIMAL(18,0) holds 18 digits, so k=1, 2 and 11, which
+-- have 19, are NULL too, although the storage type of the column could keep them.
 select k, label,
        cast(variant_query(cast(j as variant), '$.v') as decimal(18,0)) as as_decimal_18_0,
        cast(variant_query(cast(j as variant), '$.v') as decimal(38,20)) as as_decimal_38_20,
@@ -86,10 +87,9 @@ select k, label,
        cast(get_variant_double(cast(j as variant), '$.v') as varchar) as get_double,
        get_variant_string(cast(j as variant), '$.v') as get_string
   from t1_${uuid0} order by k;
--- Narrowing to BIGINT is out of range for every row above INT64_MAX and silently produces a
--- wrapped value both before and after this change: the DOUBLE branch produced the BIGINT minimum
--- and the DECIMAL16 branch produces the low 64 bits. Neither is the value and neither raises, and
--- deciding which one to report, or whether to raise instead, is deliberately left alone here.
+-- Narrowing to BIGINT is out of range for every row above INT64_MAX. Like an ordinary numeric CAST,
+-- it reads as NULL (k=4..10) instead of a wrapped value, whether the VARIANT holds a DECIMAL16 or a
+-- DOUBLE.
 select k, label,
        cast(variant_query(cast(j as variant), '$.v') as bigint) as as_bigint,
        get_variant_int(cast(j as variant), '$.v') as get_int

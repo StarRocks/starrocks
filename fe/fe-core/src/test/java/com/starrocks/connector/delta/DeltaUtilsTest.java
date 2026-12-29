@@ -95,10 +95,19 @@ public class DeltaUtilsTest {
         DeltaLakeTable deltaLakeTable = DeltaUtils.convertDeltaSnapshotToSRTable("catalog0",
                 new DeltaLakeSnapshot("db0", "table0", null, snapshot,
                         new MetastoreTable("db1", "table1", "s3://bucket/path/to/table", 123)));
-        Assertions.assertEquals(2, deltaLakeTable.getFullSchema().size());
+        // The two table columns plus the hidden _file meta column.
+        Assertions.assertEquals(3, deltaLakeTable.getFullSchema().size());
+        Assertions.assertTrue(deltaLakeTable.getColumn("_file").isHidden());
+        // User-visible schema hides the synthetic column; it stays reachable by name for internal SQL.
+        Assertions.assertEquals(2, deltaLakeTable.getBaseSchema().size());
+        Assertions.assertNotNull(deltaLakeTable.getColumn("_file"));
+        long visibleWidth = deltaLakeTable.getFullSchema().stream().filter(c -> !c.isHidden())
+                .mapToInt(c -> c.getType().getTypeSize()).sum();
+        Assertions.assertEquals(visibleWidth, deltaLakeTable.getRowSizeForEstimation());
         Assertions.assertEquals("catalog0", deltaLakeTable.getCatalogName());
         Assertions.assertEquals("db0", deltaLakeTable.getCatalogDBName());
         Assertions.assertEquals("table0", deltaLakeTable.getCatalogTableName());
+        Assertions.assertEquals("catalog0.db0.table0.123", deltaLakeTable.getUUID());
     }
 
     @Test

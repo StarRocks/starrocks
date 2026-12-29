@@ -130,6 +130,10 @@ public class ExpressionMapping {
         return outerScopeRelationId;
     }
 
+    public void setOuterScopeRelationId(RelationId outerScopeRelationId) {
+        this.outerScopeRelationId = outerScopeRelationId;
+    }
+
     public void setFieldMappings(List<ColumnRefOperator> fieldMappings) {
         this.fieldMappings = new ColumnRefOperator[fieldMappings.size()];
         fieldMappings.toArray(this.fieldMappings);

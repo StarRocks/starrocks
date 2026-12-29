@@ -138,6 +138,15 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                 maxSize, enableListNamesCache, avroSchemaResolver);
     }
 
+    /** The metastore under this cache and those it wraps: for a background read that must not fill them. */
+    IHiveMetastore uncached() {
+        IHiveMetastore uncached = metastore;
+        while (uncached instanceof CachingHiveMetastore caching) {
+            uncached = caching.metastore;
+        }
+        return uncached;
+    }
+
     public static class PartitionStatisticsLoader implements AsyncCacheLoader<HivePartitionName, HivePartitionStats> {
         protected final CachingHiveMetastore metastore;
 
@@ -328,6 +337,46 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
             return PartitionUtil.getFilteredPartitionKeys(allPartitionNames, partitionValues);
         }
         return get(partitionKeysCache, hivePartitionValue);
+    }
+
+    @Override
+    public boolean hasCachedAllPartitionKeys(String dbName, String tableName) {
+        if (!useMetadataCache()) {
+            return false;
+        }
+        DatabaseTableName databaseTableName = DatabaseTableName.of(dbName, tableName);
+        HivePartitionValue allPartitionValue =
+                HivePartitionValue.of(databaseTableName, HivePartitionValue.ALL_PARTITION_VALUES);
+        if (partitionKeysCache.getIfPresent(allPartitionValue) != null) {
+            return true;
+        }
+        return metastore.hasCachedAllPartitionKeys(dbName, tableName);
+    }
+
+    @Override
+    public Optional<Map<String, Partition>> getPartitionsByFilter(String dbName, String tableName,
+                                                                  List<String> partitionColumnNames, String filter,
+                                                                  int maxPartitions) {
+        DatabaseTableName databaseTableName = DatabaseTableName.of(dbName, tableName);
+        if (!useMetadataCache()) {
+            if (metastore instanceof CachingHiveMetastore catalogLevel) {
+                return catalogLevel.metastore.getPartitionsByFilter(
+                        dbName, tableName, partitionColumnNames, filter, maxPartitions);
+            }
+            return metastore.getPartitionsByFilter(dbName, tableName, partitionColumnNames, filter, maxPartitions);
+        }
+
+        lastAccessTimeMap.put(databaseTableName, System.currentTimeMillis());
+        Optional<Map<String, Partition>> partitions =
+                metastore.getPartitionsByFilter(dbName, tableName, partitionColumnNames, filter, maxPartitions);
+        partitions.ifPresent(result -> {
+            Map<HivePartitionName, Partition> cachedPartitions = result.entrySet().stream()
+                    .collect(Collectors.toMap(
+                            entry -> HivePartitionName.of(dbName, tableName, entry.getKey()),
+                            Map.Entry::getValue));
+            partitionCache.putAll(cachedPartitions);
+        });
+        return partitions;
     }
 
     @Override

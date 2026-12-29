@@ -251,7 +251,7 @@ public class JobSpec {
             return new Builder()
                     .queryId(queryId)
                     .fragments(Collections.emptyList())
-                    .scanNodes(null)
+                    .scanNodes(Collections.emptyList())
                     .execPlan(null)
                     .descTable(null)
                     .isBlockQuery(true)

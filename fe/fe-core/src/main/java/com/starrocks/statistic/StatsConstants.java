@@ -107,6 +107,8 @@ public class StatsConstants {
     public static final String EXTERNAL_ANALYZE_SCAN_BYTES_CAP = "scan_bytes_cap";
     public static final String EXTERNAL_ANALYZE_SCAN_FILES_CAP = "scan_files_cap";
     public static final String EXTERNAL_ANALYZE_SCAN_ROWS_CAP = "scan_rows_cap";
+    // Iceberg histograms: under a scan cap, read the largest files for certain and weight the rest (default true).
+    public static final String EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE = "histogram_weighted_sample";
     // Reported in SHOW ANALYZE STATUS properties when the scan budget truncated the sample.
     public static final String EXTERNAL_ANALYZE_SCAN_TRUNCATED_PARTITIONS = "scan_truncated_partitions";
     public static final String EXTERNAL_ANALYZE_SCANNED_ROWS = "scanned_rows";

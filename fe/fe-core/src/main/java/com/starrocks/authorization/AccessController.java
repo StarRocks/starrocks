@@ -44,6 +44,16 @@ public interface AccessController {
         throw new AccessDeniedException();
     }
 
+    default void checkAIProviderAction(ConnectContext context, String providerName, PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        throw new AccessDeniedException();
+    }
+
+    default void checkAnyActionOnAIProvider(ConnectContext context, String providerName)
+            throws AccessDeniedException {
+        throw new AccessDeniedException();
+    }
+
     default void checkUserAction(ConnectContext context, UserIdentity impersonateUser,
                                  PrivilegeType privilegeType) throws AccessDeniedException {
         throw new AccessDeniedException();

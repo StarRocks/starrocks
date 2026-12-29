@@ -112,6 +112,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -549,6 +550,44 @@ public class LocalMetastoreSimpleOpsEditLogTest {
                 "the temporary table must be registered before the database lock is released");
         Assertions.assertEquals(Long.valueOf(table.getId()),
                 temporaryTableMgr.getTable(sessionId, DB_ID, tableName));
+    }
+
+    // A version that registered the temporary tables of an image under random sessions could journal a second table
+    // of one name in a session while the first still existed: its leader had loaded the first one from an image and
+    // did not find it under the session. Replaying that must not stop the FE. The session keeps the newer table, as
+    // that leader did, and replaying the drop of the older one leaves the newer one registered.
+    @Test
+    public void testReplayCreateTemporaryTableOfANameTheSessionHas() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        String tableName = "test_replay_temp_table_same_name";
+        UUID sessionId = UUID.randomUUID();
+        OlapTable older = createOlapTable(GlobalStateMgr.getCurrentState().getNextId(), tableName);
+        older.setSessionId(sessionId);
+        OlapTable newer = createOlapTable(GlobalStateMgr.getCurrentState().getNextId(), tableName);
+        newer.setSessionId(sessionId);
+
+        LocalMetastore followerMetastore = new LocalMetastore(
+                GlobalStateMgr.getCurrentState(), new CatalogRecycleBin(),
+                new com.starrocks.catalog.ColocateTableIndex());
+        followerMetastore.unprotectCreateDb(new Database(db.getId(), db.getFullName()));
+        followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), older, null));
+        followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), newer, null));
+
+        TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
+        Assertions.assertEquals(Long.valueOf(newer.getId()), temporaryTableMgr.getTable(sessionId, DB_ID, tableName));
+        // The older table is kept under a session of its own, which no FE reports as alive, for the cleaner to drop.
+        UUID olderSessionId = temporaryTableMgr.getAllTemporaryTables(Set.of(DB_ID)).get(DB_ID, older.getId());
+        Assertions.assertNotNull(olderSessionId);
+        Assertions.assertNotEquals(sessionId, olderSessionId);
+
+        Database followerDb = followerMetastore.getDb(DB_NAME);
+        followerMetastore.replayDropTable(followerDb, older.getId(), false);
+        Assertions.assertEquals(Long.valueOf(newer.getId()), temporaryTableMgr.getTable(sessionId, DB_ID, tableName));
+        followerMetastore.replayDropTable(followerDb, newer.getId(), false);
+        Assertions.assertNull(temporaryTableMgr.getTable(sessionId, DB_ID, tableName));
+
+        temporaryTableMgr.removeTemporaryTables(sessionId);
+        temporaryTableMgr.removeTemporaryTables(olderSessionId);
     }
 
     @Test

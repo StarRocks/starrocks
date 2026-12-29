@@ -26,6 +26,7 @@
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
 #include "butil/time.h"
+#include "column/array_column.h"
 #include "column/column.h"
 #include "column/const_column.h"
 #include "column/flat_json/json_flattener.h"
@@ -1711,6 +1712,32 @@ INSTANTIATE_TEST_SUITE_P(JsonKeysTest, JsonKeysTestFixture,
 
 // clang-format on
 
+// A JSON argument that is NULL for the whole chunk arrives as an only-null const column, whose data column is no
+// JsonColumn, e.g. a CASE that folds to NULL on one fragment.
+TEST(JsonKeysOnlyNullTest, only_null_json_argument) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    ASSERT_OK(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    DeferOp close([&] {
+        ASSERT_OK(
+                JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    });
+
+    Columns with_path{ColumnHelper::create_const_null_column(3),
+                      ColumnHelper::create_const_column<TYPE_VARCHAR>("$.k1", 3)};
+    ASSIGN_OR_ABORT(auto result, JsonFunctions::json_keys(ctx.get(), with_path));
+    ASSERT_EQ(3, result->size());
+    for (size_t i = 0; i < result->size(); i++) {
+        EXPECT_TRUE(result->is_null(i));
+    }
+
+    Columns without_path{ColumnHelper::create_const_null_column(2)};
+    ASSIGN_OR_ABORT(result, JsonFunctions::json_keys(ctx.get(), without_path));
+    ASSERT_EQ(2, result->size());
+    for (size_t i = 0; i < result->size(); i++) {
+        EXPECT_TRUE(result->is_null(i));
+    }
+}
+
 // 1: JSON Input
 // 2. Path
 // 3. get_json_int execpted result
@@ -1875,6 +1902,81 @@ TEST_F(JsonFunctionsTest, struct_to_json) {
     Datum json2 = ptr->get(1);
     ASSERT_FALSE(json2.is_null());
     ASSERT_EQ(R"({"id": 2, "name": "menlo"})", json2.get_json()->to_string_uncheck());
+}
+
+TEST_F(JsonFunctionsTest, array_to_json) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto elements = NullableColumn::create(Int32Column::create(), NullColumn::create());
+    auto array_column = ArrayColumn::create(std::move(elements), UInt32Column::create());
+    array_column->append_datum(DatumArray{Datum(int32_t(1)), Datum(), Datum(int32_t(3))});
+    array_column->append_datum(DatumArray{});
+
+    Columns input_columns{array_column};
+    auto maybe_res = JsonFunctions::to_json(ctx.get(), input_columns);
+    ASSERT_TRUE(maybe_res.ok());
+    ColumnPtr result = maybe_res.value();
+
+    ASSERT_EQ(2, result->size());
+    ASSERT_EQ(R"([1, null, 3])", result->get(0).get_json()->to_string_uncheck());
+    ASSERT_EQ(R"([])", result->get(1).get_json()->to_string_uncheck());
+}
+
+TEST_F(JsonFunctionsTest, const_nested_array_to_json) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto inner_elements = NullableColumn::create(Int32Column::create(), NullColumn::create());
+    auto outer_elements = NullableColumn::create(ArrayColumn::create(std::move(inner_elements), UInt32Column::create()),
+                                                 NullColumn::create());
+    auto outer_arrays = ArrayColumn::create(std::move(outer_elements), UInt32Column::create());
+    outer_arrays->append_datum(DatumArray{Datum(DatumArray{Datum(int32_t(1)), Datum(), Datum(int32_t(3))}), Datum(),
+                                          Datum(DatumArray{Datum(int32_t(4)), Datum(int32_t(5))})});
+
+    Columns input_columns{ConstColumn::create(std::move(outer_arrays), 3)};
+    auto maybe_res = JsonFunctions::to_json(ctx.get(), input_columns);
+    ASSERT_TRUE(maybe_res.ok());
+    ColumnPtr result = maybe_res.value();
+
+    ASSERT_TRUE(result->is_constant());
+    ASSERT_EQ(3, result->size());
+    ASSERT_EQ(R"([[1, null, 3], null, [4, 5]])", result->get(0).get_json()->to_string_uncheck());
+    ASSERT_EQ(R"([[1, null, 3], null, [4, 5]])", result->get(1).get_json()->to_string_uncheck());
+    ASSERT_EQ(R"([[1, null, 3], null, [4, 5]])", result->get(2).get_json()->to_string_uncheck());
+}
+
+TEST_F(JsonFunctionsTest, const_array_to_json_respects_allow_throw_exception) {
+    auto map_keys = NullableColumn::create(Int32Column::create(), NullColumn::create());
+    auto map_values = NullableColumn::create(Int32Column::create(), NullColumn::create());
+    auto map_elements = MapColumn::create(std::move(map_keys), std::move(map_values), UInt32Column::create());
+    auto arrays = ArrayColumn::create(NullableColumn::create(std::move(map_elements), NullColumn::create()),
+                                      UInt32Column::create());
+
+    DatumMap invalid_map;
+    invalid_map[std::monostate{}] = int32_t(1);
+    arrays->append_datum(DatumArray{Datum(invalid_map)});
+    Columns input_columns{ConstColumn::create(std::move(arrays), 2)};
+
+    {
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        auto result = JsonFunctions::to_json(ctx.get(), input_columns);
+        ASSERT_TRUE(result.ok()) << result.status();
+        ASSERT_TRUE(result.value()->is_constant());
+        ASSERT_EQ(2, result.value()->size());
+        ASSERT_EQ(2, ColumnHelper::count_nulls(result.value()));
+    }
+
+    {
+        TQueryOptions query_options;
+        query_options.__set_allow_throw_exception(true);
+        TQueryGlobals query_globals;
+        RuntimeState state(TUniqueId(), query_options, query_globals, nullptr);
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        ctx->set_runtime_state(&state);
+
+        auto result = JsonFunctions::to_json(ctx.get(), input_columns);
+        ASSERT_FALSE(result.ok());
+        ASSERT_EQ("key of Map should not be null", result.status().message());
+    }
 }
 
 TEST_F(JsonFunctionsTest, map_to_json) {

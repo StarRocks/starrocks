@@ -371,6 +371,48 @@ TEST(PaimonGlobalIndexEvaluatorTest, PropagatesNullSkipResultsThroughCompoundPre
     EXPECT_EQ(1, right_calls);
 }
 
+TEST(PaimonGlobalIndexEvaluatorTest, ExactModeRejectsUnprunedLeafBeforeCompoundMerge) {
+    auto skipped = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({paimon::Range(0, 0)}));
+    skipped->set_return_null(true);
+    auto matched = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({paimon::Range(1, 2)}));
+
+    int right_calls = 0;
+    auto make_exact_evaluator = [&](const std::shared_ptr<paimon::GlobalIndexReader>& left_reader,
+                                    const std::shared_ptr<paimon::GlobalIndexReader>& right_reader) {
+        return PaimonGlobalIndexEvaluator(
+                [&, left_reader,
+                 right_reader](std::string_view column) -> StatusOr<std::shared_ptr<paimon::GlobalIndexReader>> {
+                    if (column == "left") {
+                        return left_reader;
+                    }
+                    ++right_calls;
+                    return right_reader;
+                },
+                [](std::string_view) -> StatusOr<std::string> { return "int"; }, /*require_exact=*/true);
+    };
+
+    auto leaf_pred =
+            parse_json(R"({"o":"b","b":"GT","c":[{"o":"cr","t":"int","n":"left"},{"o":"co","t":"int","v":1}]})");
+    EXPECT_TRUE(make_exact_evaluator(skipped, matched).evaluate(leaf_pred).status().is_not_supported());
+
+    auto and_pred = parse_json(
+            R"({"o":"cp","ct":"AND","c":[{"o":"b","b":"GT","c":[{"o":"cr","t":"int","n":"left"},{"o":"co","t":"int","v":1}]},{"o":"b","b":"EQ","c":[{"o":"cr","t":"int","n":"right"},{"o":"co","t":"int","v":1}]}]})");
+    right_calls = 0;
+    EXPECT_TRUE(make_exact_evaluator(skipped, matched).evaluate(and_pred).status().is_not_supported());
+    EXPECT_EQ(0, right_calls);
+    EXPECT_TRUE(make_exact_evaluator(matched, skipped).evaluate(and_pred).status().is_not_supported());
+    EXPECT_EQ(1, right_calls);
+
+    auto or_pred = parse_json(
+            R"({"o":"cp","ct":"OR","c":[{"o":"b","b":"GT","c":[{"o":"cr","t":"int","n":"left"},{"o":"co","t":"int","v":1}]},{"o":"b","b":"EQ","c":[{"o":"cr","t":"int","n":"right"},{"o":"co","t":"int","v":1}]}]})");
+    EXPECT_TRUE(make_exact_evaluator(skipped, matched).evaluate(or_pred).status().is_not_supported());
+    EXPECT_TRUE(make_exact_evaluator(matched, skipped).evaluate(or_pred).status().is_not_supported());
+
+    auto exact_ok = make_exact_evaluator(matched, matched).evaluate(and_pred);
+    ASSERT_TRUE(exact_ok.ok()) << exact_ok.status();
+    ASSERT_NE(nullptr, exact_ok.value());
+}
+
 TEST(PaimonGlobalIndexEvaluatorTest, RejectsSchemaMismatchesAndOutOfRangeBeforeReaderAccess) {
     int lookups = 0;
     auto getter = [&](std::string_view) -> StatusOr<std::shared_ptr<paimon::GlobalIndexReader>> {

@@ -134,6 +134,10 @@ starrocks_set_default_packages() {
     if [[ "${LANCE_SUPPORTED:-0}" == "1" ]]; then
         STARROCKS_THIRDPARTY_ALL_PACKAGES+=(lance)
     fi
+    # Likewise, installing wasmtime does not enable WebAssembly UDFs (WITH_WASM_UDF).
+    if [[ "${WASMTIME_SUPPORTED:-0}" == "1" ]]; then
+        STARROCKS_THIRDPARTY_ALL_PACKAGES+=(wasmtime)
+    fi
 
     if [[ "$(uname -s)" == "Darwin" ]]; then
         starrocks_filter_default_packages "${DARWIN_UNSUPPORTED_PACKAGES:-}"

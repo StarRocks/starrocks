@@ -33,7 +33,12 @@ env:
 jobs:
   INFO:
     runs-on: [self-hosted, quick]
+    # not for CI PIPELINE: it runs on AWS, whose report is ci-report-aws.yml (the other jobs of this file need INFO, so they are off for it
+    # too). This one reads the pr_num artifact and the reports of the Aliyun side, which that pipeline does not write any more.
+    # CI PIPELINE - BRANCH is reported here for the branches whose pipeline still runs on Aliyun (the older three-digit ones); for branch-4.2,
+    # 4.1, 4.0, 4.2.2 and 4.1.10 it runs on AWS, and PR DETAILS gives no PR number for them, which turns off the other jobs (see there).
     if: >
+      github.event.workflow_run.name != 'CI PIPELINE' &&
       github.event.workflow_run.event == 'pull_request' &&
       (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
     outputs:
@@ -95,6 +100,15 @@ jobs:
           pr_title=$(echo ${pr_info} | jq -r .title)
           synced_from_cd=$(echo ${pr_info} | jq -r '[.labels[].name] | index("PAI-contributed") != null')
           synced_from_ms=$(echo ${pr_info} | jq -r '[.labels[].name] | index("MS-contributed") != null')
+
+          # The pipeline of these release branches runs on AWS (their ci-pipeline-branch.yml) and writes nothing this report reads. Without a PR
+          # number every other job of this report is off. None of their checks are required on those branches.
+          case " branch-4.2 branch-4.1 branch-4.0 branch-4.2.2 branch-4.1.10 " in
+            *" ${base_ref} "*)
+              echo "${base_ref}: its pipeline runs on AWS, not reported here"
+              exit 0
+              ;;
+          esac
           echo "BASE_REF=${base_ref}" >> $GITHUB_OUTPUT
           echo "HEAD_REF=${head_ref}" >> $GITHUB_OUTPUT
           echo "PR_STATE=${pr_state}" >> $GITHUB_OUTPUT

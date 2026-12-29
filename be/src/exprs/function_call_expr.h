@@ -25,6 +25,8 @@ class BloomFilter;
 
 class VectorizedFunctionCallExpr final : public Expr {
 public:
+    bool returns_random_value() const override { return _is_random_generator; }
+
     explicit VectorizedFunctionCallExpr(const TExprNode& node);
 
     ~VectorizedFunctionCallExpr() override = default;
@@ -62,6 +64,7 @@ private:
     const FunctionDescriptor* _fn_desc{nullptr};
 
     bool _is_returning_random_value = false;
+    bool _is_random_generator = false;
 
     // only set when it's a agg state combinator function to track its lifecycle be with the expr
     StateCombinatorPtr _agg_state_func = nullptr;

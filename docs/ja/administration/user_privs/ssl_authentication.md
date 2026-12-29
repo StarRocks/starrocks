@@ -88,6 +88,10 @@ useSSL=true
 verifyServerCertificate=false
 ```
 
+## TLS 鍵交換の設定 {/* #configure-tls-key-exchange */}
+
+FE パラメータ `ssl_named_groups` を使用して、FE が TLS 接続で受け入れる鍵交換グループを制限できます。FE で脆弱なアルゴリズムを排除する方法については、[FE ノードの TLS 強化](./tls_hardening.md) を参照してください。
+
 ## SSL 認証を無効にする
 
 SSL認証を無効にするには、以下の手順に従う：

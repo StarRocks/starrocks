@@ -84,6 +84,8 @@ public class RuntimeFilterDescription {
     private boolean equalForNull;
 
     private long buildCardinality;
+    // the estimated build rows are unknown or above global_runtime_filter_build_max_size
+    private boolean buildSizeUncertain = false;
     private SessionVariable sessionVariable;
 
     // TODO: remove me
@@ -154,6 +156,10 @@ public class RuntimeFilterDescription {
 
     public void setBuildCardinality(long value) {
         buildCardinality = value;
+    }
+
+    public void setBuildSizeUncertain(boolean value) {
+        buildSizeUncertain = value;
     }
 
     public RuntimeFilterType runtimeFilterType() {
@@ -285,6 +291,12 @@ public class RuntimeFilterDescription {
             } else {
                 return false;
             }
+        }
+        // A node of the builder's own fragment waits for the builder to finish. On the build side of another join this
+        // makes two builds that could run in parallel run one after the other, which is lost time if the BE gives the
+        // filter up in the end. A node behind an exchange waits for a bounded time only.
+        if (buildSizeUncertain && inLocalFragmentInstance() && rfPushCtx.inJoinBuildSide()) {
+            return false;
         }
         // colocate runtime filter couldn't apply to other exec groups
         if (isBuildFromColocateGroup && joinMode.equals(COLOCATE)) {
@@ -496,9 +508,18 @@ public class RuntimeFilterDescription {
         return broadcastGRFDestinations;
     }
 
-    // Only use partition_by_exprs when the grf is remote and joinMode is partitioned.
+    // Only use partition_by_exprs when joinMode is partitioned, and the grf is remote or the local filter has a hash
+    // partition per driver.
     private boolean isCanUsePartitionByExprs() {
-        return hasRemoteTargets && joinMode != BROADCAST;
+        return (hasRemoteTargets || isLocalFilterPartitioned()) && joinMode != BROADCAST;
+    }
+
+    // Whether the filter that a build instance applies locally has a hash partition per driver, see computeLocalLayout.
+    // A probe row then has to be routed to its partition by all the partition-by exprs, not by the probe expr alone.
+    public boolean isLocalFilterPartitioned() {
+        return sessionVariable.isEnablePipelineLevelMultiPartitionedRf() &&
+                (joinMode == PARTITIONED || joinMode == SHUFFLE_HASH_BUCKET ||
+                        joinMode == COLOCATE || joinMode == LOCAL_HASH_BUCKET);
     }
 
     public String toExplainString(int probeNodeId) {
@@ -684,6 +705,9 @@ public class RuntimeFilterDescription {
         t.setIs_broad_cast_join_in_skew(isBroadCastInSkew);
         if (isBroadCastInSkew) {
             t.setSkew_shuffle_filter_id(skew_shuffle_filter_id);
+        }
+        if (buildSizeUncertain) {
+            t.setBuild_size_uncertain(true);
         }
 
         return t;

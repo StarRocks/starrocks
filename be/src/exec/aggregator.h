@@ -225,6 +225,8 @@ struct AggregatorParams {
     int64_t limit;
     bool enable_pipeline_share_limit;
     TStreamingPreaggregationMode::type streaming_preaggregation_mode;
+    // Whether FORCE_PREAGGREGATION may hand an over-budget hash table to the source (see TAggregationNode).
+    bool bound_force_preaggregation = false;
     TupleId intermediate_tuple_id;
     TupleId output_tuple_id;
     std::string sql_grouping_keys;
@@ -319,6 +321,7 @@ public:
 
     TStreamingPreaggregationMode::type& streaming_preaggregation_mode() { return _streaming_preaggregation_mode; }
     TStreamingPreaggregationMode::type streaming_preaggregation_mode() const { return _streaming_preaggregation_mode; }
+    bool bound_force_preaggregation() const { return _params->bound_force_preaggregation; }
     const AggHashMapVariant& hash_map_variant() { return _hash_map_variant; }
     const AggHashSetVariant& hash_set_variant() { return _hash_set_variant; }
     std::any& it_hash() { return _it_hash; }
@@ -530,6 +533,9 @@ protected:
     bool _is_passthrough = false;
     bool _is_pending_reset_state = false;
     Filter _streaming_selection;
+    // scratch buffer for the row indexes selected by _streaming_selection, only valid inside
+    // _filter_columns_by_streaming_selection()
+    std::vector<uint32_t> _streaming_selection_indexes;
 
     // Agg functions whose state keeps only the first value it sees (AggregateFunction::is_first_value_only, e.g.
     // any_value). While there is one, build_hash_map marks the rows that created a group in `_new_group_selection`
@@ -579,6 +585,12 @@ public:
 
     void build_hash_set(size_t chunk_size);
     void build_hash_set_with_selection(size_t chunk_size);
+    // Inserts the group by keys of the current chunk into the hash set and, through streaming_selection(),
+    // marks the rows whose key was not in the set before.
+    void build_hash_set_with_new_keys(size_t chunk_size);
+    // Builds the result chunk of a DISTINCT aggregation from the rows build_hash_set_with_new_keys() marked.
+    // The group by columns are filtered in place.
+    Status output_new_distinct_keys(ChunkPtr* chunk);
     void convert_hash_set_to_chunk(int32_t chunk_size, ChunkPtr* chunk);
 
     bool is_pre_cache() { return _aggr_mode == AM_BLOCKING_PRE_CACHE || _aggr_mode == AM_STREAMING_PRE_CACHE; }
@@ -630,6 +642,9 @@ protected:
 
     void _reset_exprs();
     Status _evaluate_group_by_exprs(Chunk* chunk);
+    // Replaces the group-by columns and the evaluated argument columns by new columns holding only the rows selected
+    // by _streaming_selection (rows passed through by streaming pre-aggregation); never changes them in place.
+    void _filter_columns_by_streaming_selection(size_t num_input_rows);
 
     // Choose different agg hash map/set by different group by column's count, type, nullable
     template <typename HashVariantType>
@@ -709,12 +724,18 @@ public:
 
     std::atomic<int64_t>& get_shared_limit_countdown() { return _shared_limit_countdown; }
 
+    // The sinks that share _shared_limit_countdown. When one of them uses the countdown up, the others have to
+    // finish too, but a sink that gets no more input never runs push_chunk to notice, and with the event scheduler
+    // its driver sleeps until something notifies it. See AggregateDistinctBlockingSinkOperator.
+    pipeline::Observable& shared_limit_observable() { return _shared_limit_observable; }
+
 private:
     const TPlanNode& _tnode;
     AggregatorParamsPtr _aggregator_param;
     std::unordered_map<size_t, Ptr> _aggregators;
     AggrMode _aggr_mode = AggrMode::AM_DEFAULT;
     std::atomic<int64_t> _shared_limit_countdown;
+    pipeline::Observable _shared_limit_observable;
 };
 
 } // namespace starrocks

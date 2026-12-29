@@ -250,6 +250,22 @@ public class CatalogConnectorMetadataTest {
     }
 
     @Test
+    void testContextualAbortSinkDelegatesToNormal(@Mocked ConnectorMetadata connectorMetadata,
+                                                  @Mocked InformationSchemaMetadata informationSchemaMetadata,
+                                                  @Mocked TableMetaMetadata metaMetadata) {
+        // A connector that only implements the contextual abort, such as Paimon, must receive it
+        Object extra = new Object();
+        new Expectations() {
+            {
+                connectorMetadata.abortSink("test_db", "test_tbl", null, extra, null);
+                times = 1;
+            }
+        };
+        new CatalogConnectorMetadata(connectorMetadata, informationSchemaMetadata, metaMetadata)
+                .abortSink("test_db", "test_tbl", null, extra, null);
+    }
+
+    @Test
     void testGetCatalogPropertiesDelegatesToNormal(@Mocked ConnectorMetadata connectorMetadata) {
         Map<String, String> expectedProperties = Map.of(
                 "uri", "http://rest-catalog:8181",

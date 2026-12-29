@@ -15,8 +15,10 @@
 
 package com.starrocks.sql.ast;
 
+import com.starrocks.catalog.Column;
 import com.starrocks.sql.parser.NodePosition;
 
+import java.util.List;
 import java.util.Map;
 
 public class CreateTableLikeStmt extends DdlStmt {
@@ -29,6 +31,9 @@ public class CreateTableLikeStmt extends DdlStmt {
     private final Map<String, String> properties;
 
     private CreateTableStmt createTableStmt;
+    // The source table's partition columns, when the statement names no PARTITION BY: kept apart from the parsed
+    // DDL so cloning an existing table's partition layout skips the validation of a user-written clause.
+    private List<Column> inheritedPartitionColumns = List.of();
 
     public CreateTableLikeStmt(boolean ifNotExists, TableRef tableRef,
                                TableRef existedTableRef,
@@ -95,6 +100,14 @@ public class CreateTableLikeStmt extends DdlStmt {
 
     public void setCreateTableStmt(CreateTableStmt createTableStmt) {
         this.createTableStmt = createTableStmt;
+    }
+
+    public List<Column> getInheritedPartitionColumns() {
+        return inheritedPartitionColumns;
+    }
+
+    public void setInheritedPartitionColumns(List<Column> inheritedPartitionColumns) {
+        this.inheritedPartitionColumns = inheritedPartitionColumns;
     }
 
     public PartitionDesc getPartitionDesc() {

@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <thread>
 
@@ -724,10 +725,21 @@ TEST(GeoCoverageTest, DensePointCellRetainsNodeInsideRemovalTriangle) {
     }
 }
 
+// Set STARROCKS_GEO_COVERAGE_STRESS=1 to replay both original large partitions.
+bool full_coverage_stress() {
+    const char* value = std::getenv("STARROCKS_GEO_COVERAGE_STRESS");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
 TEST(GeoCoverageTest, LongChordsAfterSubdivisionKeepBytes) {
     // Initially short edges fit the grid. Removing collinear vertices creates
     // chords spanning more than 64 cells and repeatedly replaces overflow edges.
-    constexpr size_t count = 64, segments = 16 * count, vertical = 8;
+    // Keep the 1/16 and 1/4 subdivisions. With 10400 edges in a 41 by 29 box,
+    // Grid::layout starts with short edges but a 32-unit chord crosses over 64 cells.
+    const bool full = full_coverage_stress();
+    const size_t count = full ? 64 : 10;
+    const size_t width = full ? 64 : 32;
+    const size_t segments = 16 * width, vertical = 8;
     std::vector<std::string> inputs, expected;
     WkbGeometry polygon;
     polygon.type = WkbGeometryType::POLYGON;
@@ -736,14 +748,14 @@ TEST(GeoCoverageTest, LongChordsAfterSubdivisionKeepBytes) {
         std::vector<WkbCoordinate> ring{{x, y}};
         ring.reserve(2 * segments + 2 * vertical + 1);
         for (size_t j = 1; j <= vertical; ++j) ring.push_back({x, y + 2.0 * j / vertical});
-        for (size_t j = 1; j <= segments; ++j) ring.push_back({x + double(count) * j / segments, y + 2});
-        for (size_t j = 1; j <= vertical; ++j) ring.push_back({x + count, y + 2 - 2.0 * j / vertical});
-        for (size_t j = 1; j <= segments; ++j) ring.push_back({x + count - double(count) * j / segments, y});
+        for (size_t j = 1; j <= segments; ++j) ring.push_back({x + double(width) * j / segments, y + 2});
+        for (size_t j = 1; j <= vertical; ++j) ring.push_back({x + width, y + 2 - 2.0 * j / vertical});
+        for (size_t j = 1; j <= segments; ++j) ring.push_back({x + width - double(width) * j / segments, y});
         polygon.rings = {std::move(ring)};
         std::string bytes;
         ASSERT_TRUE(WkbCodec::to_wkb(polygon, &bytes, kCartesian).ok());
         inputs.push_back(std::move(bytes));
-        polygon.rings = {{{x, y}, {x, y + 2}, {x + count, y + 2}, {x + count, y}, {x, y}}};
+        polygon.rings = {{{x, y}, {x, y + 2}, {x + width, y + 2}, {x + width, y}, {x, y}}};
         ASSERT_TRUE(WkbCodec::to_wkb(polygon, &bytes, kCartesian).ok());
         expected.push_back(std::move(bytes));
     }
@@ -760,15 +772,22 @@ TEST(GeoCoverageTest, LongChordsAfterSubdivisionKeepBytes) {
 TEST(GeoCoverageTest, SparseWideRectanglesKeepBytes) {
     // Disjoint staggered rectangles with split vertical sides: long-edge
     // queries cross many sparsely occupied short-edge cells (Copilot case).
-    constexpr size_t count = 64000, step = 39553; // floor(0.61803 * count).
+    // Keep the 64000-unit span. With 6144 edges and a maximum extent of 72184,
+    // each horizontal edge spans at least 70 cells. The 2048 long edges exceed the
+    // 16-entry overflow limit. The odd stride permutes all 1024 starting positions.
+    const bool full = full_coverage_stress();
+    constexpr size_t width = 64000;
+    const size_t count = full ? 64000 : 1024;
+    const size_t step = full ? 39553 : 633;
+    const size_t dx = full ? 1 : 8, dy = full ? 3 : 64;
     std::vector<std::string> inputs;
     inputs.reserve(count);
     WkbGeometry polygon;
     polygon.type = WkbGeometryType::POLYGON;
     for (size_t i = 0; i < count; ++i) {
-        const double x = (step * i) % count, y = 3 * i;
+        const double x = dx * ((step * i) % count), y = dy * i;
         polygon.rings = {
-                {{x, y}, {x, y + 1}, {x, y + 2}, {x + count, y + 2}, {x + count, y + 1}, {x + count, y}, {x, y}}};
+                {{x, y}, {x, y + 1}, {x, y + 2}, {x + width, y + 2}, {x + width, y + 1}, {x + width, y}, {x, y}}};
         std::string bytes;
         ASSERT_TRUE(WkbCodec::to_wkb(polygon, &bytes, kCartesian).ok());
         inputs.push_back(std::move(bytes));

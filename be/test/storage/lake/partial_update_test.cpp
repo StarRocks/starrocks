@@ -70,6 +70,7 @@
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
+#include "storage/protobuf_file.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
@@ -1271,6 +1272,60 @@ TEST_P(LakePartialUpdateTest, test_bundled_orphan_segment_marked_shared) {
     }
     EXPECT_EQ(checked, static_cast<int>(bundled_segments.size()))
             << "every bundled segment should have been orphaned by the rewrite";
+}
+
+// Rolling upgrade: this BE writes a row-mode partial update, and a BE that does not know the file attributes in
+// segment_metas publishes it. That BE names the complete segment in the legacy arrays only, and carries along the
+// segment_metas of the load, which name the segment without c2.
+TEST_P(LakePartialUpdateTest, test_read_row_mode_partial_update_published_by_pre_feature_be) {
+    if (GetParam().partial_update_mode != PartialUpdateMode::ROW_MODE) {
+        GTEST_SKIP() << "Only row mode replaces the loaded segment";
+    }
+
+    std::vector<uint32_t> indexes(kChunkSize);
+    std::iota(indexes.begin(), indexes.end(), 0);
+    const auto tablet_id = _tablet_metadata->id();
+    SegmentMetadataPB loaded_segment;
+    auto write_and_publish = [&](bool partial, int64_t new_version) {
+        auto chunk = generate_data(kChunkSize, 0, partial, partial ? 5 : 3);
+        const auto txn_id = next_id();
+        DeltaWriterBuilder builder;
+        builder.set_tablet_manager(_tablet_mgr.get())
+                .set_tablet_id(tablet_id)
+                .set_txn_id(txn_id)
+                .set_partition_id(_partition_id)
+                .set_mem_tracker(_mem_tracker.get())
+                .set_schema_id(_tablet_schema->id());
+        if (partial) {
+            builder.set_slot_descriptors(&_slot_pointers).set_partial_update_mode(PartialUpdateMode::ROW_MODE);
+        }
+        ASSIGN_OR_ABORT(auto delta_writer, builder.build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+        ASSERT_EQ(1, txn_log->op_write().rowset().segment_metas_size());
+        loaded_segment = txn_log->op_write().rowset().segment_metas(0);
+        ASSERT_OK(publish_single_version(tablet_id, new_version, txn_id).status());
+    };
+    write_and_publish(/*partial=*/false, 2);
+    write_and_publish(/*partial=*/true, 3);
+
+    // Save version 3 again the way the pre-feature BE does it.
+    ASSIGN_OR_ABORT(auto published, _tablet_mgr->get_tablet_metadata(tablet_id, 3));
+    ASSERT_EQ(2, published->rowsets_size());
+    TabletMetadataPB metadata = *published;
+    auto* rowset = metadata.mutable_rowsets(1);
+    ASSERT_EQ(1, rowset->segment_metas_size());
+    ASSERT_NE(loaded_segment.filename(), rowset->segment_metas(0).filename());
+    rowset->add_deprecated_segments(rowset->segment_metas(0).filename());
+    rowset->add_deprecated_segment_size(rowset->segment_metas(0).size());
+    rowset->mutable_segment_metas(0)->CopyFrom(loaded_segment);
+    ASSERT_OK(ProtobufFile(_tablet_mgr->tablet_metadata_location(tablet_id, 3)).save(metadata));
+    _tablet_mgr->prune_metacache();
+
+    EXPECT_EQ(kChunkSize, check(3, [](int c0, int c1, int c2) { return c0 * 5 == c1 && c0 * 4 == c2; }));
 }
 
 // This test case covers the following logic:

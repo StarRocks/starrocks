@@ -10,7 +10,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 查看当前用户，指定用户，或指定角色的权限信息。
 
-AI 权限沿用相同输出格式：`USAGE ON AI FUNCTION`、`USAGE ON ALL AI FUNCTIONS`、`USAGE ON AI PROVIDER` 和 `USAGE ON ALL AI PROVIDERS`。Provider 名称使用引号，已删除 Provider 的授权不再展示。Provider 授权绑定 UUID，因此同名重建不会恢复旧授权。
+AI 权限沿用相同输出格式：`CREATE AI PROVIDER ON SYSTEM`、`USAGE ON AI FUNCTION`、`USAGE ON ALL AI FUNCTIONS`，以及 `AI PROVIDER` / `ALL AI PROVIDERS` 上的 `USAGE`、`ALTER`、`DROP` 权限。Provider 名称使用引号，已删除 Provider 的授权不再展示。Provider 授权绑定 UUID，因此同名重建不会恢复旧授权。
 
 :::tip
 

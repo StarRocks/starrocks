@@ -1,0 +1,74 @@
+-- name: test_native_geo_routine_load
+CREATE DATABASE geo_pr6_${uuid0};
+USE geo_pr6_${uuid0};
+
+CREATE TABLE csv_geo (
+    id INT NOT NULL, g_text GEOGRAPHY NULL, p_text GEOMETRY('EPSG:4326') NULL,
+    g_bin GEOGRAPHY NULL, p_bin GEOMETRY('EPSG:4326') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1");
+-- Topic native-geo-csv is preloaded in the CI Kafka with one partition and these messages:
+--   1|POINT (3 4)|0101000000000000000000f03f0000000000000040|AQEAAAAAAAAAAADwPwAAAAAAAABA
+--   2|POINT EMPTY|000000000140000000000000004008000000000000|AAAAAAFAAAAAAAAAAEAIAAAAAAAA
+--   3|\N|00000000017ff80000000000007ff8000000000000|AAAAAAF/+AAAAAAAAH/4AAAAAAAA
+--   4|\N|\N|\N
+-- WKB rows use little-endian POINT, big-endian POINT and big-endian POINT EMPTY.
+CREATE ROUTINE LOAD geo_csv ON csv_geo COLUMNS TERMINATED BY "|",
+COLUMNS (id, wkt, hex_wkb, b64_wkb, g_text=ST_GeogFromText(wkt), p_text=ST_GeomFromText(wkt,'EPSG:4326'),
+         g_bin=ST_GeogFromWKB(HEX_DECODE_BINARY(hex_wkb)), p_bin=ST_GeomFromWKB(BASE64_DECODE_BINARY(b64_wkb),'EPSG:4326'))
+PROPERTIES ("format"="csv", "max_batch_interval"="5")
+FROM KAFKA ("kafka_broker_list"="${broker_list}", "kafka_topic"="native-geo-csv", "property.kafka_default_offsets"="OFFSET_BEGINNING");
+function: check_routine_load_progress(4, "geo_pr6_${uuid0}.geo_csv", "geo_pr6_${uuid0}", "csv_geo")
+SELECT id, HEX(ST_AsBinary(g_text)), HEX(ST_AsBinary(p_text)), HEX(ST_AsBinary(g_bin)), HEX(ST_AsBinary(p_bin)), ST_SRID(p_text), ST_SRID(p_bin) FROM csv_geo ORDER BY id;
+CREATE TABLE csv_control (id INT NOT NULL, g_text GEOGRAPHY NULL, p_text GEOMETRY('EPSG:4326') NULL,
+    g_bin GEOGRAPHY NULL, p_bin GEOMETRY('EPSG:4326') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1");
+INSERT INTO csv_control VALUES
+    (1, ST_GeogFromText('POINT (3 4)'), ST_GeomFromText('POINT (3 4)','EPSG:4326'), ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (1 2)','EPSG:4326')),
+    (2, ST_GeogFromText('POINT EMPTY'), ST_GeomFromText('POINT EMPTY','EPSG:4326'), ST_GeogFromText('POINT (2 3)'), ST_GeomFromText('POINT (2 3)','EPSG:4326')),
+    (3, NULL, NULL, ST_GeogFromText('POINT EMPTY'), ST_GeomFromText('POINT EMPTY','EPSG:4326')),
+    (4, NULL, NULL, NULL, NULL);
+function: assert_equal_result("SELECT id, HEX(ST_AsBinary(g_text)), HEX(ST_AsBinary(p_text)), HEX(ST_AsBinary(g_bin)), HEX(ST_AsBinary(p_bin)), ST_SRID(p_text), ST_SRID(p_bin) FROM csv_geo ORDER BY id", "SELECT id, HEX(ST_AsBinary(g_text)), HEX(ST_AsBinary(p_text)), HEX(ST_AsBinary(g_bin)), HEX(ST_AsBinary(p_bin)), ST_SRID(p_text), ST_SRID(p_bin) FROM csv_control ORDER BY id")
+
+CREATE TABLE json_geo (
+    id INT NOT NULL, g_text GEOGRAPHY NULL, p_text GEOMETRY('LOCAL:CITY') NULL,
+    g_bin GEOGRAPHY NULL, p_bin GEOMETRY('LOCAL:CITY') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1");
+-- Topic native-geo-json is preloaded in the CI Kafka with two partitions and these messages:
+--   partition 0: {"id":11,"nested":{"wkt":"POINT (3 4)","hex":"0101000000000000000000f03f0000000000000040","b64":"AQEAAAAAAAAAAADwPwAAAAAAAABA"}}
+--   partition 1: {"id":12,"nested":{"wkt":"POINT EMPTY","hex":"00000000017ff80000000000007ff8000000000000","b64":"AAAAAAF/+AAAAAAAAH/4AAAAAAAA"}}
+--   partition 0: {"id":13,"nested":{"wkt":null,"hex":null,"b64":null}}
+--   partition 1: {"id":14,"nested":{}}
+CREATE ROUTINE LOAD geo_json ON json_geo
+COLUMNS (id, wkt, hex_wkb, b64_wkb, g_text=ST_GeogFromText(wkt), p_text=ST_GeomFromText(wkt,'LOCAL:CITY'),
+         g_bin=ST_GeogFromWKB(HEX_DECODE_BINARY(hex_wkb)), p_bin=ST_GeomFromWKB(BASE64_DECODE_BINARY(b64_wkb),'LOCAL:CITY'))
+PROPERTIES ("format"="json", "jsonpaths"='["$.id","$.nested.wkt","$.nested.hex","$.nested.b64"]',
+            "max_batch_interval"="5", "desired_concurrent_number"="2")
+FROM KAFKA ("kafka_broker_list"="${broker_list}", "kafka_topic"="native-geo-json", "property.kafka_default_offsets"="OFFSET_BEGINNING");
+function: check_routine_load_progress(4, "geo_pr6_${uuid0}.geo_json", "geo_pr6_${uuid0}", "json_geo")
+SELECT STATE, get_json_string(PROGRESS, '$."0"'), get_json_string(PROGRESS, '$."1"') FROM information_schema.routine_load_jobs WHERE DB_NAME='geo_pr6_${uuid0}' AND NAME='geo_json';
+-- Resuming must continue from the committed offsets without loading the messages again.
+PAUSE ROUTINE LOAD FOR geo_json;
+function: check_routine_load_state("geo_pr6_${uuid0}.geo_json", "PAUSED", "", 30)
+SELECT STATE, get_json_string(PROGRESS, '$."0"'), get_json_string(PROGRESS, '$."1"') FROM information_schema.routine_load_jobs WHERE DB_NAME='geo_pr6_${uuid0}' AND NAME='geo_json';
+RESUME ROUTINE LOAD FOR geo_json;
+function: check_routine_load_state("geo_pr6_${uuid0}.geo_json", "RUNNING", "", 30)
+SELECT sleep(10);
+SELECT STATE, get_json_string(PROGRESS, '$."0"'), get_json_string(PROGRESS, '$."1"') FROM information_schema.routine_load_jobs WHERE DB_NAME='geo_pr6_${uuid0}' AND NAME='geo_json';
+SELECT id, count(*) FROM json_geo GROUP BY id ORDER BY id;
+SELECT id, HEX(ST_AsBinary(g_text)), HEX(ST_AsBinary(p_text)), HEX(ST_AsBinary(g_bin)), HEX(ST_AsBinary(p_bin)), ST_SRID(p_text), ST_SRID(p_bin) FROM json_geo ORDER BY id;
+SELECT ST_Distance(p_text, ST_GeomFromText('POINT (6 8)','LOCAL:CITY')),
+       ST_Distance(p_bin, ST_GeomFromText('POINT (4 6)','LOCAL:CITY')) FROM json_geo WHERE id=11;
+CREATE TABLE json_control (id INT NOT NULL, g_text GEOGRAPHY NULL, p_text GEOMETRY('LOCAL:CITY') NULL,
+    g_bin GEOGRAPHY NULL, p_bin GEOMETRY('LOCAL:CITY') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1");
+INSERT INTO json_control VALUES
+    (11, ST_GeogFromText('POINT (3 4)'), ST_GeomFromText('POINT (3 4)','LOCAL:CITY'), ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (1 2)','LOCAL:CITY')),
+    (12, ST_GeogFromText('POINT EMPTY'), ST_GeomFromText('POINT EMPTY','LOCAL:CITY'), ST_GeogFromText('POINT EMPTY'), ST_GeomFromText('POINT EMPTY','LOCAL:CITY')),
+    (13, NULL, NULL, NULL, NULL), (14, NULL, NULL, NULL, NULL);
+function: assert_equal_result("SELECT id, HEX(ST_AsBinary(g_text)), HEX(ST_AsBinary(p_text)), HEX(ST_AsBinary(g_bin)), HEX(ST_AsBinary(p_bin)), ST_SRID(p_text), ST_SRID(p_bin) FROM json_geo ORDER BY id", "SELECT id, HEX(ST_AsBinary(g_text)), HEX(ST_AsBinary(p_text)), HEX(ST_AsBinary(g_bin)), HEX(ST_AsBinary(p_bin)), ST_SRID(p_text), ST_SRID(p_bin) FROM json_control ORDER BY id")
+
+CLEANUP {
+STOP ROUTINE LOAD FOR geo_pr6_${uuid0}.geo_json;
+STOP ROUTINE LOAD FOR geo_pr6_${uuid0}.geo_csv;
+DROP DATABASE IF EXISTS default_catalog.geo_pr6_${uuid0} FORCE;
+} END CLEANUP

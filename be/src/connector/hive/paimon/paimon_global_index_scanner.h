@@ -24,6 +24,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "base/string/slice.h"
 #include "connector/hive/paimon/paimon_file_system.h"
 #include "connector/hive/scanner/hdfs_scanner.h"
 
@@ -32,14 +33,15 @@ namespace starrocks {
 class PaimonFileSystem;
 struct PaimonGlobalIndexOperation;
 class PaimonGlobalIndexScannerTestAccessor;
+class TPaimonGlobalIndexRequest;
 class TPaimonGlobalIndexScanRange;
 
 // Executes one snapshot-bound Paimon global-index row-id range and emits one
-// serialized GlobalIndexResult row for FE aggregation.
+// serialized scalar bitmap or ANN scored row for FE aggregation.
 class PaimonGlobalIndexScanner final : public HdfsScanner {
 public:
-    PaimonGlobalIndexScanner() = default;
-    ~PaimonGlobalIndexScanner() override = default;
+    PaimonGlobalIndexScanner();
+    ~PaimonGlobalIndexScanner() override;
 
     Status do_init(RuntimeState* runtime_state, const HdfsScannerContext& scanner_ctx) override;
     Status do_open(RuntimeState* runtime_state) override;
@@ -52,19 +54,27 @@ private:
     friend class PaimonGlobalIndexScannerTestAccessor;
 
     Status _parse_request();
-    static Status _parse_request(const TPaimonGlobalIndexScanRange& scan_range, rapidjson::Document* request);
-    StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> _evaluate(RuntimeState* runtime_state);
+    static Status _parse_request(const TPaimonGlobalIndexScanRange& scan_range,
+                                 const TPaimonGlobalIndexRequest* request, rapidjson::Document* predicate,
+                                 bool* ann_is_diskann = nullptr, std::vector<float>* decoded_query_vector = nullptr);
+    StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> _evaluate(RuntimeState* runtime_state,
+                                                                   bool require_exact = false);
+    StatusOr<std::shared_ptr<paimon::ScoredGlobalIndexResult>> _evaluate_vector(RuntimeState* runtime_state);
+    Status _emit_result(Slice bytes, ChunkPtr* chunk);
+    Status _open_vector_reader(RuntimeState* runtime_state);
 
+    const TPaimonGlobalIndexRequest* _request = nullptr;
     bool _emitted = false;
+    bool _ann_is_diskann = false;
     int64_t _open_ns = 0;
     int64_t _evaluate_ns = 0;
     int64_t _serialize_ns = 0;
     int64_t _serialized_bytes = 0;
-    rapidjson::Document _request;
+    std::vector<float> _decoded_query_vector;
+    rapidjson::Document _predicate;
     std::shared_ptr<paimon::MemoryPool> _memory_pool;
     std::shared_ptr<PaimonFileSystem> _paimon_file_system;
     std::unordered_map<int32_t, std::shared_ptr<paimon::GlobalIndexReader>> _readers;
-    std::unordered_map<int32_t, std::string> _field_types;
     std::shared_ptr<PaimonGlobalIndexOperation> _operation;
     PaimonFileSystemStats::Snapshot _io_stats;
 };

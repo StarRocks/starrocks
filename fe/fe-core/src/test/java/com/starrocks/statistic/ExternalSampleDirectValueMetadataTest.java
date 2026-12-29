@@ -20,6 +20,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.Config;
+import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.TableTestBase;
 import com.starrocks.connector.partitiontraits.IcebergPartitionTraits;
 import com.starrocks.qe.SessionVariable;
@@ -44,6 +45,7 @@ import static com.starrocks.type.StringType.STRING;
 // VALUES list instead of scanning every partition (see ExternalSampleStatisticsCollectJob#buildDirectValueTasks).
 public class ExternalSampleDirectValueMetadataTest extends TableTestBase {
     private static final String SCAN_MARKER = "SCAN ";
+    private static final List<String> ICEBERG_NULLS = List.of(IcebergApiConverter.PARTITION_NULL_VALUE);
 
     private int savedSampleSize;
     // Partitions handed to the scan path, per column.
@@ -166,21 +168,33 @@ public class ExternalSampleDirectValueMetadataTest extends TableTestBase {
     @Test
     public void testValuesRow() {
         Assertions.assertEquals("('k2=17', cast(17 as INT), 5)",
-                ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", 5L, 0, 1, INT));
+                ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", 5L, 0, 1, ICEBERG_NULLS, INT));
         Assertions.assertEquals("('k2=null', cast(NULL as INT), 5)",
-                ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=null", 5L, 0, 1, INT));
+                ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=null", 5L, 0, 1, ICEBERG_NULLS, INT));
         Assertions.assertEquals("('a=x/b=it''s', 'it''s', 5)",
-                ExternalSampleStatisticsCollectJob.metadataValuesRow("a=x/b=it's", 5L, 1, 2, STRING));
+                ExternalSampleStatisticsCollectJob.metadataValuesRow("a=x/b=it's", 5L, 1, 2, ICEBERG_NULLS,
+                        STRING));
         // '/' and '%' are escaped in an Iceberg partition name and decoded back; '=' inside a value stays
         Assertions.assertEquals("('a=x/b=p%2Fq=r%25', 'p/q=r%', 5)",
-                ExternalSampleStatisticsCollectJob.metadataValuesRow("a=x/b=p%2Fq=r%25", 5L, 1, 2, STRING));
+                ExternalSampleStatisticsCollectJob.metadataValuesRow("a=x/b=p%2Fq=r%25", 5L, 1, 2, ICEBERG_NULLS,
+                        STRING));
         // a backslash in a name or value is escaped too, so the parsed literal is the name itself
         Assertions.assertEquals("('a=x/b=c\\\\n', 'c\\\\n', 5)",
-                ExternalSampleStatisticsCollectJob.metadataValuesRow("a=x/b=c\\n", 5L, 1, 2, STRING));
+                ExternalSampleStatisticsCollectJob.metadataValuesRow("a=x/b=c\\n", 5L, 1, 2, ICEBERG_NULLS,
+                        STRING));
+        // a partition name too long for the statistics key is written hashed, its value still read from the name
+        String longName = "a=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES) + "/b=v";
+        Assertions.assertEquals("('" + StatisticUtils.toStoredPartitionName(longName) + "', 'v', 5)",
+                ExternalSampleStatisticsCollectJob.metadataValuesRow(longName, 5L, 1, 2, ICEBERG_NULLS,
+                        STRING));
         // unknown or empty row count, a value that is not the column's type, a name that does not match the spec
-        Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", null, 0, 1, INT));
-        Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", 0L, 0, 1, INT));
-        Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=1.5", 5L, 0, 1, INT));
-        Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", 5L, 0, 2, INT));
+        Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", null, 0, 1, ICEBERG_NULLS,
+                INT));
+        Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", 0L, 0, 1, ICEBERG_NULLS,
+                INT));
+        Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=1.5", 5L, 0, 1, ICEBERG_NULLS,
+                INT));
+        Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", 5L, 0, 2, ICEBERG_NULLS,
+                INT));
     }
 }

@@ -836,9 +836,18 @@ static TExpr match_expr(const std::string& query) {
 
 // `leaves[0] OR leaves[1] OR ...`, a left-deep tree of binary ORs as the FE sends it.
 static TExpr any_of_exprs(const std::vector<TExpr>& leaves) {
-    TExpr expr = leaves[0];
-    for (size_t k = 1; k < leaves.size(); k++) {
-        expr = either(expr, leaves[k]);
+    // In preorder a left-deep binary OR has all its OR nodes first, then the leaves in input order.
+    TExpr expr;
+    size_t node_count = leaves.size() - 1;
+    for (const auto& leaf : leaves) {
+        node_count += leaf.nodes.size();
+    }
+    expr.nodes.reserve(node_count);
+    for (size_t k = 1; k < leaves.size(); ++k) {
+        expr.nodes.push_back(create_compound_pred_node(TExprOpcode::COMPOUND_OR));
+    }
+    for (const auto& leaf : leaves) {
+        expr.nodes.insert(expr.nodes.end(), leaf.nodes.begin(), leaf.nodes.end());
     }
     return expr;
 }

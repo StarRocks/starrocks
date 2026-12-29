@@ -33,7 +33,7 @@ StarRocks クラスターには、5 つのビルトインロールがありま�
 
 | 権限レベル        | 権限項目 |
 | ----------------- | --------- |
-| SYSTEM            | <ul><li>CREATE RESOURCE</li><li>PLUGIN</li><li>FILE</li><li>BLACKLIST</li><li>OPERATE</li><li>CREATE EXTERNAL CATALOG</li><li>REPOSITORY</li><li>CREATE RESOURCE GROUP</li><li>CREATE GLOBAL FUNCTION</li><li>CREATE STORAGE VOLUME</li><li>SECURITY</li></ul> |
+| SYSTEM            | <ul><li>CREATE RESOURCE</li><li>PLUGIN</li><li>FILE</li><li>BLACKLIST</li><li>OPERATE</li><li>CREATE EXTERNAL CATALOG</li><li>REPOSITORY</li><li>CREATE RESOURCE GROUP</li><li>CREATE GLOBAL FUNCTION</li><li>CREATE STORAGE VOLUME</li><li>CREATE AI PROVIDER</li><li>SECURITY</li></ul> |
 | CATALOG           | <ul><li>USAGE</li><li>DROP</li><li>ALTER</li><li>CREATE DATABASE</li></ul> |
 | DATABASE          | <ul><li>DROP</li><li>ALTER</li><li>CREATE TABLE</li><li>CREATE VIEW</li><li>CREATE MATERIALIZED VIEW</li><li>CREATE FUNCTION</li><li>CREATE PIPE</li><li>CREATE MASKING POLICY</li><li>CREATE ROW ACCESS POLICY</li></ul> |
 | TABLE             | <ul><li>DROP</li><li>ALTER</li><li>INSERT</li><li>UPDATE</li><li>DELETE</li><li>SELECT</li><li>EXPORT</li></ul> |
@@ -44,6 +44,8 @@ StarRocks クラスターには、5 つのビルトインロールがありま�
 | FUNCTION          | <ul><li>USAGE</li><li>DROP</li></ul> |
 | GLOBAL FUNCTION   | <ul><li>USAGE</li><li>DROP</li></ul> |
 | STORAGE VOLUME    | <ul><li>USAGE</li><li>DROP</li><li>ALTER</li></ul> |
+| AI FUNCTION       | <ul><li>USAGE</li></ul> |
+| AI PROVIDER       | <ul><li>USAGE</li><li>ALTER</li><li>DROP</li></ul> |
 | PIPE              | <ul><li>USAGE</li><li>DROP</li><li>ALTER</li></ul> |
 
 ## `cluster_admin`

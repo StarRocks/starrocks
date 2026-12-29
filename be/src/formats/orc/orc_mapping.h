@@ -143,6 +143,15 @@ public:
     static std::optional<std::vector<std::string>> iceberg_column_names(const orc::Type& root_orc_type,
                                                                         const TIcebergSchema& schema);
 
+    // A file without field ids is matched by name, so a column renamed after the file was written is stored under
+    // an older name. The table's name mapping keeps those names in TIcebergSchemaField::mapped_names. Returns the name
+    // of each top-level ORC column with such an older name replaced by the current one, for use as positional
+    // hive_column_names; the other columns keep the names they are stored under. Returns nullopt when no column needs
+    // a new name. Subfields are still matched by name.
+    static std::optional<std::vector<std::string>> iceberg_mapped_column_names(const orc::Type& root_orc_type,
+                                                                               const TIcebergSchema& schema,
+                                                                               bool case_sensitive);
+
 private:
     static Status _check_orc_type_can_convert_2_logical_type(const orc::Type* orc_source_type,
                                                              const TypeDescriptor& slot_target_type,

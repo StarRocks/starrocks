@@ -169,7 +169,7 @@ StatusOr<TypeInfoPtr> get_geo_type_info(const TypeDescriptor& type) {
 const GeoTypeDescriptor* get_geo_type_descriptor(const TypeInfo* type_info) {
     if (type_info != nullptr) {
         const auto type = type_info->type();
-        if (type == TYPE_GEOGRAPHY || type == TYPE_GEOMETRY) {
+        if (is_geo_type(type)) {
             return &down_cast<const GeoTypeInfo*>(type_info)->descriptor();
         }
     }

@@ -15,7 +15,11 @@
 package com.starrocks.statistic;
 
 import com.google.common.collect.ImmutableList;
+import com.starrocks.server.RunMode;
+import com.starrocks.thrift.TStatisticData;
 import com.starrocks.type.IntegerType;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -204,5 +208,123 @@ class StatisticSQLBuilderTest {
         Assertions.assertTrue(histogramSql.contains("db_name = 'd''b'"), histogramSql);
         Assertions.assertTrue(histogramSql.contains("table_name = 'o''brien'"), histogramSql);
         Assertions.assertTrue(histogramSql.contains("column_name in ('c''1')"), histogramSql);
+    }
+
+    // The full and partition statistics queries for one column, both read column_statistics.
+    private static List<String> columnStatsSqls(String name) {
+        return ImmutableList.of(
+                StatisticSQLBuilder.buildQueryFullStatisticsSQL(1L, ImmutableList.of(name),
+                        ImmutableList.of(IntegerType.INT)),
+                StatisticSQLBuilder.buildQueryPartitionStatisticsSQL(1L, ImmutableList.of(2L), ImmutableList.of(name)));
+    }
+
+    // The histogram query and drop for one column, both on histogram_statistics.
+    private static List<String> histogramSqls(String name) {
+        return ImmutableList.of(
+                StatisticSQLBuilder.buildQueryHistogramStatisticsSQL(1L, ImmutableList.of(name)),
+                StatisticSQLBuilder.buildDropHistogramSQL(1L, ImmutableList.of(name)));
+    }
+
+    @Test
+    void shortColumnNamesArePlainInPredicates() {
+        List<String> names = ImmutableList.of("c1", "c2");
+        String full = StatisticSQLBuilder.buildQueryFullStatisticsSQL(1L, names,
+                ImmutableList.of(IntegerType.INT, IntegerType.INT));
+        Assertions.assertTrue(full.contains("table_id = 1 and column_name in (\"c1\", \"c2\")"), full);
+
+        String partition = StatisticSQLBuilder.buildQueryPartitionStatisticsSQL(1L, ImmutableList.of(2L), names);
+        Assertions.assertTrue(partition.contains("`column_name` in ('c1','c2')"), partition);
+
+        String histogram = StatisticSQLBuilder.buildQueryHistogramStatisticsSQL(1L, names);
+        Assertions.assertTrue(histogram.contains("table_id = 1 and column_name in ('c1', 'c2')"), histogram);
+
+        Assertions.assertEquals("delete from histogram_statistics where table_id = 1 and column_name in ('c1', 'c2')",
+                StatisticSQLBuilder.buildDropHistogramSQL(1L, names));
+    }
+
+    // Names are stored hashed above the PK limit of their table, so the read and drop predicates must match that.
+    @Test
+    void longColumnNamesAreHashedInPredicate() {
+        String atColumnLimit = "c".repeat(StatisticUtils.COLUMN_NAME_PK_MAX_BYTES);
+        String overColumnLimit = "c".repeat(StatisticUtils.COLUMN_NAME_PK_MAX_BYTES + 1);
+        String overHistogramLimit = "c".repeat(StatisticUtils.HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES + 1);
+
+        columnStatsSqls(atColumnLimit).forEach(sql -> Assertions.assertTrue(sql.contains(atColumnLimit), sql));
+        histogramSqls(atColumnLimit).forEach(sql -> Assertions.assertTrue(sql.contains(atColumnLimit), sql));
+
+        String hash = StatisticUtils.toStoredColumnName(overColumnLimit);
+        Assertions.assertNotEquals(overColumnLimit, hash);
+        columnStatsSqls(overColumnLimit).forEach(sql -> Assertions.assertFalse(sql.contains(overColumnLimit), sql));
+        columnStatsSqls(overColumnLimit).forEach(sql -> Assertions.assertTrue(sql.contains(hash), sql));
+        // still within the limit of histogram_statistics
+        histogramSqls(overColumnLimit).forEach(sql -> Assertions.assertTrue(sql.contains(overColumnLimit), sql));
+
+        String histogramHash = StatisticUtils.toStoredHistogramColumnName(overHistogramLimit);
+        Assertions.assertNotEquals(overHistogramLimit, histogramHash);
+        histogramSqls(overHistogramLimit).forEach(sql -> Assertions.assertFalse(sql.contains(overHistogramLimit), sql));
+        histogramSqls(overHistogramLimit).forEach(sql -> Assertions.assertTrue(sql.contains(histogramHash), sql));
+    }
+
+    @Test
+    void emptyColumnListOmitsColumnPredicate() {
+        List<String> none = ImmutableList.of();
+        String partition = StatisticSQLBuilder.buildQueryPartitionStatisticsSQL(1L, ImmutableList.of(2L), none);
+        Assertions.assertFalse(partition.contains("`column_name` in"), partition);
+
+        String histogram = StatisticSQLBuilder.buildQueryHistogramStatisticsSQL(1L, none);
+        Assertions.assertFalse(histogram.contains("`column_name` in"), histogram);
+    }
+
+    @Test
+    void restoreColumnNamesMapsHashesBackToRequestedNames() {
+        TStatisticData shortRow = row(StatisticUtils.toStoredColumnName("c1"));
+        String longName = "c".repeat(StatisticUtils.COLUMN_NAME_PK_MAX_BYTES + 1);
+        TStatisticData longRow = row(StatisticUtils.toStoredColumnName(longName));
+
+        StatisticUtils.restoreColumnNames(ImmutableList.of(shortRow, longRow),
+                ImmutableList.of("c1", longName), false);
+
+        Assertions.assertEquals("c1", shortRow.getColumnName());
+        Assertions.assertEquals(longName, longRow.getColumnName());
+    }
+
+    // In shared-data the stats tables have no key size limit and keep the raw names they always stored.
+    @Test
+    void sharedDataReadsRawLongColumnNames() {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+        String longName = "c".repeat(StatisticUtils.HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES + 1);
+        columnStatsSqls(longName).forEach(sql -> Assertions.assertTrue(sql.contains(longName), sql));
+        histogramSqls(longName).forEach(sql -> Assertions.assertTrue(sql.contains(longName), sql));
+        columnStatsSqls(longName).forEach(sql ->
+                Assertions.assertFalse(sql.contains(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), sql));
+        histogramSqls(longName).forEach(sql ->
+                Assertions.assertFalse(sql.contains(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), sql));
+    }
+
+    // A column whose name equals the stored hash of another column must not pick up that column's row.
+    @Test
+    void restoreColumnNamesSameHashNoCollision() {
+        String longName = "c".repeat(StatisticUtils.COLUMN_NAME_PK_MAX_BYTES + 1);
+        String hash = StatisticUtils.toStoredColumnName(longName);
+        TStatisticData longRow = row(StatisticUtils.toStoredColumnName(longName));
+        TStatisticData hashRow = row(StatisticUtils.toStoredColumnName(hash));
+        Assertions.assertNotEquals(longRow.getColumnName(), hashRow.getColumnName());
+
+        StatisticUtils.restoreColumnNames(ImmutableList.of(longRow, hashRow),
+                ImmutableList.of(longName, hash), false);
+
+        Assertions.assertEquals(longName, longRow.getColumnName());
+        Assertions.assertEquals(hash, hashRow.getColumnName());
+    }
+
+    private static TStatisticData row(String columnName) {
+        TStatisticData data = new TStatisticData();
+        data.setColumnName(columnName);
+        return data;
     }
 }

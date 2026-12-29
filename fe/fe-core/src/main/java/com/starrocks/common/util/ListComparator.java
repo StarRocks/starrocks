@@ -19,6 +19,7 @@ package com.starrocks.common.util;
 
 import com.google.common.base.Preconditions;
 import com.starrocks.sql.ast.OrderByPair;
+import org.apache.commons.lang3.ObjectUtils;
 
 import java.util.Comparator;
 import java.util.List;
@@ -59,7 +60,9 @@ public class ListComparator<T extends List<Comparable>> implements Comparator<T>
         for (int i = 0; i < indicesLen; ++i) {
             if (i < minLen) {
                 orderByPair = orderByPairs[i];
-                int ret = firstList.get(orderByPair.getIndex()).compareTo(secondList.get(orderByPair.getIndex()));
+                // A null is the smallest value, so it comes first ascending and last descending, as in SQL.
+                int ret = ObjectUtils.compare(firstList.get(orderByPair.getIndex()),
+                        secondList.get(orderByPair.getIndex()));
                 if (ret != 0) {
                     return orderByPair.isDesc() ? -ret : ret;
                 }

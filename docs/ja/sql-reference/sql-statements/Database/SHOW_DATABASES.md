@@ -10,6 +10,10 @@ products: [oss, enterprise, cloud, anywhere]
 
 現在の StarRocks クラスターまたは外部データソース内のデータベースを表示します。StarRocks は v2.3 以降、外部データソースのデータベースの表示をサポートしています。
 
+> **注意**
+>
+> v4.2 以降、external catalog に対して SHOW DATABASES を実行するには、その catalog に対する任意の権限（USAGE など）が必要です。権限要件は [SET CATALOG](../Catalog/SET_CATALOG.md) と同じです。catalog 内のデータベースまたはテーブルに対する権限のみを持つ場合、catalog 自体へのアクセス権限がないため、実行時に Access denied エラーが返されます。
+
 ## 構文
 
 ```SQL

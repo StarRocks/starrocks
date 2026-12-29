@@ -672,6 +672,8 @@ public class DistributedEnvPlanWithCostTest extends DistributedEnvPlanTestBase {
         assertContains(plan, "6:HASH JOIN\n" +
                 "  |  join op: INNER JOIN (PARTITIONED)\n" +
                 "  |  equal join conjunct: [29: cast, BIGINT, false] = [30: add, BIGINT, false]\n" +
+                "  |  build runtime filters:\n" +
+                "  |  - filter_id = 0, build_expr = (30: add), remote = true\n" +
                 "  |  output columns: 14, 15, 20, 22\n" +
                 "  |  cardinality: 600000000");
         assertContains(plan, "  |----5:EXCHANGE\n" +
@@ -689,8 +691,10 @@ public class DistributedEnvPlanWithCostTest extends DistributedEnvPlanTestBase {
         plan = getCostExplain(sql);
         Assertions.assertTrue(
                 plan.contains("equal join conjunct: [29: multiply, BIGINT, false] = [30: add, BIGINT, false]\n" +
+                        "  |  build runtime filters:\n" +
+                        "  |  - filter_id = 0, build_expr = (30: add), remote = true\n" +
                         "  |  output columns: 14, 15, 20, 22\n" +
-                        "  |  cardinality: 600000000"));
+                        "  |  cardinality: 600000000"), plan);
     }
 
     @Test
@@ -1055,12 +1059,12 @@ public class DistributedEnvPlanWithCostTest extends DistributedEnvPlanTestBase {
         String plan = getCostExplain(sql);
         // check L_SHIPDATE is not unknown
         Assertions.assertTrue(
-                plan.contains("* L_SHIPDATE-->[6.941952E8, 6.941952E8, 0.0, 4.0, 360.85714285714283] ESTIMATE"));
+                plan.contains("* L_SHIPDATE-->[6.941952E8, 6.941952E8, 0.0, 4.0, 1.0] ESTIMATE"));
 
         sql = "select count(1) from lineitem_partition where l_shipdate = '1992-01-01'";
         plan = getCostExplain(sql);
         Assertions.assertTrue(
-                plan.contains("* L_SHIPDATE-->[6.941952E8, 6.941952E8, 0.0, 4.0, 360.85714285714283] ESTIMATE"));
+                plan.contains("* L_SHIPDATE-->[6.941952E8, 6.941952E8, 0.0, 4.0, 1.0] ESTIMATE"));
     }
 
     @Test
@@ -1803,7 +1807,7 @@ public class DistributedEnvPlanWithCostTest extends DistributedEnvPlanTestBase {
         String sql = "select count(*) from customer where C_NAME = 'b' or C_NATIONKEY = 1";
         String plan = getCostExplain(sql);
         assertCContains(plan, "C_NAME-->[-Infinity, Infinity, 0.0, 25.0, 600000.0] ESTIMATE",
-                "C_NATIONKEY-->[0.0, 24.0, 0.0, 4.0, 25.0] ESTIMATE");
+                "C_NATIONKEY-->[0.0, 24.0, 0.0, 4.0, 2.0] ESTIMATE");
     }
 
     @Test

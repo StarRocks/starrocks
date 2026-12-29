@@ -42,7 +42,9 @@ import com.starrocks.authentication.AuthenticationException;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authentication.AuthenticationProvider;
 import com.starrocks.authentication.PlainPasswordAuthenticationProvider;
+import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
+import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.Config;
@@ -68,8 +70,10 @@ import com.starrocks.plugin.AuditEvent.AuditEventBuilder;
 import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
+import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectProcessor;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
+import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.DDLTestBase;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.PrepareStmt;
@@ -530,6 +534,58 @@ public class ConnectProcessorTest extends DDLTestBase {
         processor.processOnce();
         Assertions.assertEquals(MysqlCommand.COM_INIT_DB, myContext.getCommand());
         Assertions.assertFalse(myContext.getState().toResponsePacket() instanceof MysqlErrPacket);
+    }
+
+    // A driver that switches with COM_INIT_DB "warehouse <name>" (pymysql select_db, mysql_select_db) needs the
+    // same USAGE as SET WAREHOUSE, and none for the default warehouse.
+    @Test
+    public void testInitWarehouseChecksUsage() throws IOException {
+        List<String> checked = new ArrayList<>();
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public boolean warehouseExists(String name) {
+                return true;
+            }
+        };
+        new MockUp<Authorizer>() {
+            @Mock
+            public void checkWarehouseAction(ConnectContext context, String name, PrivilegeType privilegeType)
+                    throws AccessDeniedException {
+                checked.add(name);
+                throw new AccessDeniedException();
+            }
+        };
+        UserIdentity user = UserIdentity.createAnalyzedUserIdentWithIp("wh_user", "%");
+
+        MysqlSerializer serializer = MysqlSerializer.newInstance();
+        serializer.writeInt1(2);
+        serializer.writeEofString("warehouse wh_secret");
+        ConnectContext denied = initMockContext(mockChannel(serializer.toByteBuffer()),
+                GlobalStateMgr.getCurrentState());
+        denied.setCurrentUserIdentity(user);
+        denied.setQualifiedUser("wh_user");
+        Mockito.doNothing().when(denied).setCurrentWarehouse(Mockito.anyString());
+        new ConnectProcessor(denied).processOnce();
+        Assertions.assertEquals(MysqlCommand.COM_INIT_DB, myContext.getCommand());
+        Assertions.assertTrue(myContext.getState().isError());
+        Assertions.assertTrue(myContext.getState().getErrorMessage().contains("USAGE"),
+                myContext.getState().getErrorMessage());
+        Assertions.assertEquals(List.of("wh_secret"), checked);
+        Mockito.verify(denied, Mockito.never()).setCurrentWarehouse(Mockito.anyString());
+
+        serializer = MysqlSerializer.newInstance();
+        serializer.writeInt1(2);
+        serializer.writeEofString("warehouse default_warehouse");
+        ConnectContext toDefault = initMockContext(mockChannel(serializer.toByteBuffer()),
+                GlobalStateMgr.getCurrentState());
+        toDefault.setCurrentUserIdentity(user);
+        toDefault.setQualifiedUser("wh_user");
+        Mockito.doNothing().when(toDefault).setCurrentWarehouse(Mockito.anyString());
+        new ConnectProcessor(toDefault).processOnce();
+        Assertions.assertTrue(myContext.getState().toResponsePacket() instanceof MysqlOkPacket,
+                myContext.getState().getErrorMessage());
+        Assertions.assertEquals(List.of("wh_secret"), checked);
+        Mockito.verify(toDefault).setCurrentWarehouse(WarehouseManager.DEFAULT_WAREHOUSE_NAME);
     }
 
     @Test
@@ -2168,9 +2224,17 @@ public class ConnectProcessorTest extends DDLTestBase {
                 // A flagged statement followed by one that is not flagged, in one request.
                 Arguments.of("SELECT * FROM " + AUDIT_TEST_FILES + "; SELECT 1"),
                 Arguments.of("PREPARE s1 FROM 'SELECT * FROM " + AUDIT_TEST_FILES.replace('\'', '"') + "'"),
-                // The line separators are folded before the credentials are redacted.
+                // The credentials are redacted before the line separators are folded.
                 Arguments.of("SELECT *\nFROM t0\nJOIN " + AUDIT_TEST_FILES.replace(", ", ",\n") +
                         " f\nON t0.k1 = f.k1"),
+                Arguments.of("SELECT * FROM t0 JOIN " + AUDIT_TEST_FILES.replace("'='", "'=/* c */\n'") +
+                        " f ON t0.k1 = f.k1"),
+                // Folding the line separators takes the quote in "it's" for the end of the first literal and joins
+                // the next line to the comment.
+                Arguments.of("SELECT 'C:\\\\temp\\\\' AS dir -- it's a path\n" +
+                        ", http_request(url => 'http://x/', password => '" + AUDIT_TEST_SECRET_KEY + "')"),
+                Arguments.of("SELECT http_request(url => 'http://x/', body => '\"password\"=abc', password => '" +
+                        AUDIT_TEST_SECRET_KEY + "')"),
                 // Credential keys that AuditEncryptionChecker does not look for, in a plain FROM.
                 Arguments.of("SELECT * FROM FILES('path'='gs://bucket/dir/*.parquet', 'format'='parquet', " +
                         "'gcp.gcs.service_account_email'='sa@example.iam.gserviceaccount.com', " +

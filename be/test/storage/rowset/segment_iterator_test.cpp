@@ -1629,11 +1629,11 @@ protected:
         return make_expr_pred(t_expr, TYPE_INT, cid);
     }
 
-    // `c2 MATCH 'error'`.
-    const ColumnPredicate* match_expr(bool monotonic) {
+    // `[NOT] c2 <op> 'error'`, `op` one of the MATCH operators.
+    const ColumnPredicate* match_expr(bool monotonic, TExprOpcode::type op = TExprOpcode::MATCH, bool negate = false) {
         TExprNode match;
         match.node_type = TExprNodeType::MATCH_EXPR;
-        match.__set_opcode(TExprOpcode::MATCH);
+        match.__set_opcode(op);
         match.type = gen_type_desc(TPrimitiveType::BOOLEAN);
         match.num_children = 2;
         match.is_nullable = false;
@@ -1646,6 +1646,15 @@ protected:
         literal.__set_string_literal(string_literal);
         literal.is_nullable = false;
         TExpr t_expr;
+        if (negate) {
+            TExprNode not_node;
+            not_node.node_type = TExprNodeType::COMPOUND_PRED;
+            not_node.__set_opcode(TExprOpcode::COMPOUND_NOT);
+            not_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+            not_node.num_children = 1;
+            not_node.is_nullable = false;
+            t_expr.nodes.emplace_back(not_node);
+        }
         t_expr.nodes.emplace_back(match);
         t_expr.nodes.emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, _slots[2]->id(), false));
         t_expr.nodes.emplace_back(literal);
@@ -1677,6 +1686,36 @@ protected:
     ObjectPool _pool;
     std::vector<SlotDescriptor*> _slots;
 };
+
+// The index reads exactly the rows of a MATCH, negated or not; for a MATCH_PHRASE it reads only the rows holding every
+// term of the phrase, which the scan must still check. A predicate that is not a MATCH is answered exactly.
+TEST_F(ZoneMapTreeTest, InvertedIndexAnswer) {
+    for (bool negate : {false, true}) {
+        for (auto op : {TExprOpcode::MATCH, TExprOpcode::MATCH_ANY, TExprOpcode::MATCH_ALL}) {
+            EXPECT_EQ(InvertedIndexAnswer::kExact, match_expr(false, op, negate)->inverted_index_answer(nullptr))
+                    << "op=" << op << " negate=" << negate;
+        }
+        EXPECT_EQ(InvertedIndexAnswer::kCandidates,
+                  match_expr(false, TExprOpcode::MATCH_PHRASE, negate)->inverted_index_answer(nullptr))
+                << "negate=" << negate;
+    }
+    EXPECT_EQ(InvertedIndexAnswer::kExact, int_eq_expr(0, 1, false)->inverted_index_answer(nullptr));
+    const auto* eq = _pool.add(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 2, "error"));
+    EXPECT_EQ(InvertedIndexAnswer::kExact, eq->inverted_index_answer(nullptr));
+}
+
+TEST_F(ZoneMapTreeTest, TokenizedGinRequiresMatch) {
+    TabletIndex index;
+    const auto* eq = _pool.add(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 2, "error"));
+    EXPECT_TRUE(Segment::can_use_builtin_inverted_index(index, {eq}));
+
+    index.add_index_properties(INVERTED_INDEX_PARSER_KEY, "English");
+    EXPECT_FALSE(Segment::can_use_builtin_inverted_index(index, {eq}));
+    EXPECT_FALSE(Segment::can_use_builtin_inverted_index(index, {int_eq_expr(0, 1, false)}));
+    const auto* match = match_expr(false);
+    EXPECT_TRUE(Segment::can_use_builtin_inverted_index(index, {match}));
+    EXPECT_TRUE(Segment::can_use_builtin_inverted_index(index, {eq, match}));
+}
 
 // A MATCH keeps every page whatever the zone map holds: not monotonic, it is not evaluated; monotonic, evaluating it
 // on min/max fails. So leaving it out of the zone map tree changes no result.

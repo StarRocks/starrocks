@@ -621,7 +621,8 @@ public class SchemaChangeJobV2 extends AlterJobV2 {
             rebuildMaterializedIndexMeta(orgIndexMeta, indexMeta);
         }
 
-        tbl.rebuildFullSchema();
+        // Once every shadow is registered, so a shadow MV binds to the base shadow whatever the order.
+        tbl.resolveSyncMvDefinitions();
     }
 
     /**

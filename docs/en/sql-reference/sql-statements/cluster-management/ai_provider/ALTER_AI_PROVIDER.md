@@ -10,6 +10,10 @@ Updates the `PROPERTIES` of an existing AI provider. Supplied keys are merged in
 current properties (existing keys are overwritten, unmentioned keys are kept). The provider `TYPE`
 cannot be changed.
 
+## Privileges
+
+Requires the `ALTER` privilege on the target `AI PROVIDER` (or on `ALL AI PROVIDERS`).
+
 ## Syntax
 
 ```SQL

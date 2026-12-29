@@ -59,11 +59,6 @@ public:
     VectorIndexReader() = default;
     virtual ~VectorIndexReader() = default;
 
-    // Whether the reader can restrict the ANN search to a candidate id set efficiently (filtered
-    // search), which enables true pre-filtering. Readers that cannot should be queried via
-    // post-filtering (oversample + filter the result). Conservative default: false.
-    virtual bool supports_efficient_filtered_search() const { return false; }
-
 #ifdef WITH_TENANN
     // `vi_file` describes the .vi file: path, the FileSystem that owns it, and its size once
     // resolved. A null `vi_file.fs` means read the path from the local filesystem. The

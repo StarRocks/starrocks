@@ -17,6 +17,8 @@ package com.starrocks.load;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.alter.AlterJobV2;
+import com.starrocks.alter.LakeTableSchemaChangeJob;
 import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
@@ -27,6 +29,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.VirtualColumnRegistry;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -56,6 +59,8 @@ import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.thrift.PlanNodesConstants;
 import com.starrocks.thrift.TBrokerScanRangeParams;
 import com.starrocks.thrift.TFileFormatType;
 import com.starrocks.thrift.TOpType;
@@ -66,8 +71,14 @@ import com.starrocks.type.ArrayType;
 import com.starrocks.type.BitmapType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.FloatType;
+import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.JsonType;
+import com.starrocks.type.MapType;
+import com.starrocks.type.PercentileType;
 import com.starrocks.type.StringType;
+import com.starrocks.type.StructField;
+import com.starrocks.type.StructType;
 import com.starrocks.type.VarcharType;
 import mockit.Expectations;
 import mockit.Mocked;
@@ -826,16 +837,15 @@ public class LoadTest {
         Assertions.assertNull(slotDescByName.get(Load.LOAD_OP_COLUMN));
     }
 
-    // A flexible partial update declares the hidden per-row column-set id as a source field, typed as a
-    // materialized SMALLINT, so that the json scanner has a slot to fill and the destination slot maps to it.
+    // A flexible partial update has no columns list: it reads every base column. It also declares the hidden
+    // per-row column-set id as a source field, typed as a materialized SMALLINT, so that the json scanner has a slot
+    // to fill and the destination slot maps to it.
     @Test
     public void testInitColumnsFlexible() throws StarRocksException {
         String c0Name = "c0";
         columns.add(new Column(c0Name, IntegerType.INT, true, null, true, null, ""));
-        columnExprs.add(new ImportColumnDesc(c0Name, null));
         String c1Name = "c1";
         columns.add(new Column(c1Name, IntegerType.INT, false, null, true, null, ""));
-        columnExprs.add(new ImportColumnDesc(c1Name, null));
 
         new Expectations() {
             {
@@ -864,6 +874,452 @@ public class LoadTest {
         Assertions.assertTrue(csetSlot.isMaterialized());
         Assertions.assertNotNull(slotDescByName.get(c0Name));
         Assertions.assertNotNull(slotDescByName.get(c1Name));
+    }
+
+    // A column a flexible partial update cannot write (HLL, BITMAP, PERCENTILE, also nested, or one with a vector index)
+    // keeps a source slot, read as text, so that the json scanner sees the key and rejects the row that names it. The
+    // other columns keep their own type.
+    @Test
+    public void testInitColumnsFlexibleUnwritableColumns() throws StarRocksException {
+        Column k = new Column("k", IntegerType.BIGINT, true, null, false, null, "");
+        Column v = new Column("v", IntegerType.INT, false, AggregateType.REPLACE, true, null, "");
+        Column h = new Column("h", HLLType.HLL, false, AggregateType.REPLACE, true, null, "");
+        Column b = new Column("b", BitmapType.BITMAP, false, AggregateType.REPLACE, true, null, "");
+        Column p = new Column("p", PercentileType.PERCENTILE, false, AggregateType.REPLACE, true, null, "");
+        Column nested = new Column("nested", new StructType(Lists.newArrayList(
+                new StructField("f", PercentileType.PERCENTILE))), false, AggregateType.REPLACE, true, null, "");
+        Column emb = new Column("emb", new ArrayType(FloatType.FLOAT), false, AggregateType.REPLACE, false, null, "");
+        Index vectorIndex = new Index("vidx", Lists.newArrayList(ColumnId.create("emb")), IndexDef.IndexType.VECTOR,
+                "", Map.of("dim", "2"));
+        columns.addAll(Lists.newArrayList(k, v, h, b, p, nested, emb));
+
+        new Expectations() {
+            {
+                table.getBaseSchema();
+                result = columns;
+                minTimes = 0;
+                table.getIndexes();
+                result = Lists.newArrayList(vectorIndex);
+                minTimes = 0;
+                table.getIdToColumn();
+                result = Map.of(ColumnId.create("emb"), emb);
+                minTimes = 0;
+                table.getColumn("k");
+                result = k;
+                minTimes = 0;
+                table.getColumn("v");
+                result = v;
+                minTimes = 0;
+                table.getColumn("h");
+                result = h;
+                minTimes = 0;
+                table.getColumn("b");
+                result = b;
+                minTimes = 0;
+                table.getColumn("p");
+                result = p;
+                minTimes = 0;
+                table.getColumn("nested");
+                result = nested;
+                minTimes = 0;
+                table.getColumn("emb");
+                result = emb;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_OP_COLUMN);
+                result = null;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_CSET_COLUMN);
+                result = null;
+                minTimes = 0;
+            }
+        };
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        Assertions.assertEquals(IntegerType.BIGINT, slotDescByName.get("k").getType());
+        Assertions.assertEquals(IntegerType.INT, slotDescByName.get("v").getType());
+        for (String name : List.of("h", "b", "p", "nested", "emb")) {
+            SlotDescriptor slot = slotDescByName.get(name);
+            Assertions.assertNotNull(slot, name);
+            Assertions.assertTrue(slot.getType().isVarchar(), name);
+            Assertions.assertTrue(slot.isMaterialized(), name);
+        }
+    }
+
+    // A flexible partial update plans every base column it can write; the columns a row updates come from its keys.
+    @Test
+    public void testGetFlexiblePartialUpdateColumns(@Mocked OlapTable tbl) {
+        Column k = new Column("k", IntegerType.BIGINT, true, null, false, null, "");
+        Column v = new Column("v", IntegerType.INT, false, AggregateType.REPLACE, true, null, "");
+        Column s = new Column("s", VarcharType.VARCHAR, false, AggregateType.REPLACE, true, null, "");
+        Column array = new Column("array", new ArrayType(IntegerType.INT), false, AggregateType.REPLACE, true, null, "");
+        Column h = new Column("h", HLLType.HLL, false, AggregateType.REPLACE, true, null, "");
+        Column b = new Column("b", BitmapType.BITMAP, false, AggregateType.REPLACE, true, null, "");
+        Column p = new Column("p", PercentileType.PERCENTILE, false, AggregateType.REPLACE, true, null, "");
+        Column structOfMetric = new Column("sp", new StructType(Lists.newArrayList(
+                new StructField("f", PercentileType.PERCENTILE))), false, AggregateType.REPLACE, true, null, "");
+        Column mapOfMetric = new Column("mp", new MapType(IntegerType.INT, PercentileType.PERCENTILE), false,
+                AggregateType.REPLACE, true, null, "");
+        Column arrayOfStructOfMetric = new Column("ash", new ArrayType(new StructType(Lists.newArrayList(
+                new StructField("f", HLLType.HLL)))), false, AggregateType.REPLACE, true, null, "");
+        Column emb = new Column("emb", new ArrayType(FloatType.FLOAT), false, AggregateType.REPLACE, false, null, "");
+        Index vectorIndex = new Index("vidx", Lists.newArrayList(ColumnId.create("emb")), IndexDef.IndexType.VECTOR,
+                "", Map.of("dim", "2"));
+        new Expectations() {
+            {
+                tbl.getBaseSchema();
+                result = Lists.newArrayList(k, v, h, s, b, p, array, structOfMetric, mapOfMetric, arrayOfStructOfMetric,
+                        emb);
+                minTimes = 0;
+                tbl.getIndexes();
+                result = Lists.newArrayList(vectorIndex);
+                minTimes = 0;
+                tbl.getIdToColumn();
+                result = Map.of(ColumnId.create("emb"), emb);
+                minTimes = 0;
+            }
+        };
+        Assertions.assertEquals(Lists.newArrayList(k, v, s, array), Load.getFlexiblePartialUpdateColumns(tbl));
+
+        // A columns mapping writes an HLL or BITMAP column, which is then planned. A column the mappings leave alone
+        // stays out, and so does the vector index column (checkFlexiblePartialUpdate refuses a mapping to it).
+        List<ImportColumnDesc> mappings = Lists.newArrayList(new ImportColumnDesc("k"), new ImportColumnDesc("src"),
+                new ImportColumnDesc("h", new FunctionCallExpr(FunctionSet.HLL_HASH,
+                        Lists.newArrayList(new SlotRef(null, "src")))),
+                new ImportColumnDesc("b", new FunctionCallExpr(FunctionSet.TO_BITMAP,
+                        Lists.newArrayList(new SlotRef(null, "src")))));
+        Assertions.assertEquals(Lists.newArrayList(k, v, h, s, b, array),
+                Load.getFlexiblePartialUpdateColumns(tbl, mappings));
+    }
+
+    // A flexible partial update with a columns parameter still reads every column of the table from the JSON key of
+    // its name. The parameter adds a source field (src) and mappings: a mapped column (h, w) is computed by its
+    // mapping, so no source field takes its name, and a source field that a mapping reads is materialized.
+    @Test
+    public void testInitColumnsFlexibleWithColumnsParameter() throws StarRocksException {
+        Column k = new Column("k", IntegerType.BIGINT, true, null, false, null, "");
+        Column v = new Column("v", IntegerType.INT, false, AggregateType.REPLACE, true, null, "");
+        Column h = new Column("h", HLLType.HLL, false, AggregateType.REPLACE, true, null, "");
+        Column w = new Column("w", IntegerType.INT, false, AggregateType.REPLACE, true, null, "");
+        columns.addAll(Lists.newArrayList(k, v, h, w));
+        columnExprs.add(new ImportColumnDesc("k"));
+        columnExprs.add(new ImportColumnDesc("src"));
+        columnExprs.add(new ImportColumnDesc("h", new FunctionCallExpr(FunctionSet.HLL_HASH,
+                Lists.newArrayList(new SlotRef(null, "src")))));
+        columnExprs.add(new ImportColumnDesc("w", new IntLiteral(7, IntegerType.INT)));
+
+        new Expectations() {
+            {
+                table.getBaseSchema();
+                result = columns;
+                minTimes = 0;
+                table.getColumn("k");
+                result = k;
+                minTimes = 0;
+                table.getColumn("v");
+                result = v;
+                minTimes = 0;
+                table.getColumn("h");
+                result = h;
+                minTimes = 0;
+                table.getColumn("w");
+                result = w;
+                minTimes = 0;
+                table.getColumn("src");
+                result = null;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_OP_COLUMN);
+                result = null;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_CSET_COLUMN);
+                result = null;
+                minTimes = 0;
+            }
+        };
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        for (String name : List.of("k", "src", "v", Load.LOAD_CSET_COLUMN)) {
+            Assertions.assertNotNull(slotDescByName.get(name), name);
+        }
+        Assertions.assertNull(slotDescByName.get("h"));
+        Assertions.assertNull(slotDescByName.get("w"));
+        Assertions.assertTrue(slotDescByName.get("src").isMaterialized());
+        Assertions.assertTrue(exprsByName.containsKey("h"));
+        Assertions.assertTrue(exprsByName.containsKey("w"));
+    }
+
+    // A table column that the columns parameter names plainly is still read under the table's name: "K" is the key k,
+    // whose source field is "k". A column named both plainly and in a mapping (c2, c2=7) is computed by the mapping and
+    // has no source field, so a row's key "c2" is not read, rather than taken for a column the load cannot write.
+    @Test
+    public void testInitColumnsFlexibleReadsTableColumnsUnderTheirNames() throws StarRocksException {
+        Column k = new Column("k", IntegerType.BIGINT, true, null, false, null, "");
+        Column c2 = new Column("c2", IntegerType.INT, false, AggregateType.REPLACE, true, null, "");
+        columns.addAll(Lists.newArrayList(k, c2));
+        columnExprs.add(new ImportColumnDesc("K"));
+        columnExprs.add(new ImportColumnDesc("c2"));
+        columnExprs.add(new ImportColumnDesc("c2", new IntLiteral(7, IntegerType.INT)));
+
+        new Expectations() {
+            {
+                table.getBaseSchema();
+                result = columns;
+                minTimes = 0;
+                table.getColumn("K");
+                result = k;
+                minTimes = 0;
+                table.getColumn("k");
+                result = k;
+                minTimes = 0;
+                table.getColumn("c2");
+                result = c2;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_OP_COLUMN);
+                result = null;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_CSET_COLUMN);
+                result = null;
+                minTimes = 0;
+            }
+        };
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        Assertions.assertNotNull(slotDescByName.get("k"));
+        Assertions.assertNull(slotDescByName.get("K"));
+        Assertions.assertNull(slotDescByName.get("c2"));
+        Assertions.assertTrue(exprsByName.containsKey("c2"));
+    }
+
+    // The table (k, v), whose getColumn also finds the virtual column _tablet_id_, as an OlapTable's does.
+    private void expectTableWithVirtualColumn() {
+        Column k = new Column("k", IntegerType.BIGINT, true, null, false, null, "");
+        Column v = new Column("v", IntegerType.BIGINT, false, AggregateType.REPLACE, true, null, "");
+        Column tabletId = VirtualColumnRegistry.getColumn(PlanNodesConstants.TABLET_ID_COLUMN_NAME);
+        Assertions.assertNotNull(tabletId);
+        columns.addAll(Lists.newArrayList(k, v));
+
+        new Expectations() {
+            {
+                table.getBaseSchema();
+                result = columns;
+                minTimes = 0;
+                table.getColumn("k");
+                result = k;
+                minTimes = 0;
+                table.getColumn("v");
+                result = v;
+                minTimes = 0;
+                table.getColumn(PlanNodesConstants.TABLET_ID_COLUMN_NAME);
+                result = tabletId;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_OP_COLUMN);
+                result = null;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_CSET_COLUMN);
+                result = null;
+                minTimes = 0;
+            }
+        };
+    }
+
+    // A field of the columns parameter may have the name of a virtual column: getColumn finds _tablet_id_, but it is no
+    // column of the base schema, so the field stays a source field, which the mapping of v reads.
+    @Test
+    public void testInitColumnsFlexibleKeepsFieldNamedLikeVirtualColumn() throws StarRocksException {
+        String field = PlanNodesConstants.TABLET_ID_COLUMN_NAME;
+        expectTableWithVirtualColumn();
+        columnExprs.add(new ImportColumnDesc(field));
+        columnExprs.add(new ImportColumnDesc("v", new SlotRef(null, field)));
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        Assertions.assertNotNull(slotDescByName.get(field));
+        Assertions.assertTrue(slotDescByName.get(field).isMaterialized());
+        Assertions.assertNotNull(slotDescByName.get("k"));
+        Assertions.assertNull(slotDescByName.get("v"));
+        Assertions.assertTrue(exprsByName.containsKey("v"));
+    }
+
+    // A field named like a virtual column that no mapping reads is a temporary source field, not materialized, so the
+    // scan does not read its key: a row that carries the key still updates v, instead of being rejected for naming a
+    // column the load cannot write.
+    @Test
+    public void testInitColumnsFlexibleDoesNotReadUnusedFieldNamedLikeVirtualColumn() throws StarRocksException {
+        String field = PlanNodesConstants.TABLET_ID_COLUMN_NAME;
+        expectTableWithVirtualColumn();
+        columnExprs.add(new ImportColumnDesc(field));
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        Assertions.assertNotNull(slotDescByName.get(field));
+        Assertions.assertFalse(slotDescByName.get(field).isMaterialized());
+        Assertions.assertTrue(slotDescByName.get("v").isMaterialized());
+    }
+
+    // The table (k, c3) of the temporary-field tests, where getColumn finds no other name.
+    private void expectTableForTemporaryFields() {
+        Column k = new Column("k", IntegerType.BIGINT, true, null, false, null, "");
+        Column c3 = new Column("c3", IntegerType.BIGINT, false, AggregateType.REPLACE, true, null, "");
+        columns.addAll(Lists.newArrayList(k, c3));
+        // As in the planners, source fields bind case-insensitively.
+        slotDescByName = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+
+        new Expectations() {
+            {
+                table.getBaseSchema();
+                result = columns;
+                minTimes = 0;
+                table.getColumn("k");
+                result = k;
+                minTimes = 0;
+                table.getColumn("c3");
+                result = c3;
+                minTimes = 0;
+                // Recorded last so the named columns above win.
+                table.getColumn(anyString);
+                result = null;
+                minTimes = 0;
+            }
+        };
+    }
+
+    // A temporary field keeps the name the columns parameter declares it with: the mapping reads src as SRC, which binds
+    // case-insensitively, and the cast the analysis adds for SRC + 1 does not rename the slot, so the scan still reads
+    // the key src.
+    @Test
+    public void testInitColumnsFlexibleKeepsDeclaredFieldName() throws StarRocksException {
+        expectTableForTemporaryFields();
+        columnExprs.addAll(SqlParser.parseImportColumns("COLUMNS (src, c3 = SRC + 1)", SqlModeHelper.MODE_DEFAULT)
+                .getColumns());
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        SlotDescriptor src = slotDescByName.get("src");
+        Assertions.assertNotNull(src);
+        Assertions.assertTrue(src.isMaterialized());
+        Assertions.assertEquals("src", src.getColumn().getName());
+    }
+
+    // A temporary field that no analyzed mapping reads is not materialized: if(false, ..., 7) folds to 7, so the scan
+    // does not read the key src, and a row that carries it is not rejected for naming a column the load cannot write.
+    @Test
+    public void testInitColumnsFlexibleDropsFieldTheAnalysisSimplifiesAway() throws StarRocksException {
+        expectTableForTemporaryFields();
+        columnExprs.addAll(SqlParser.parseImportColumns("COLUMNS (src, c3 = if(false, cast(src as bigint), 7))",
+                SqlModeHelper.MODE_DEFAULT).getColumns());
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        Assertions.assertNotNull(slotDescByName.get("src"));
+        Assertions.assertFalse(slotDescByName.get("src").isMaterialized());
+        Assertions.assertTrue(slotDescByName.get("k").isMaterialized());
+        Assertions.assertTrue(exprsByName.containsKey("c3"));
+    }
+
+    // The source of a column a mapping computes is materialized only when an analyzed expression reads it: c3 names
+    // itself only in a branch that folds away, so the scan does not read the key c3, which nothing would take.
+    @Test
+    public void testInitColumnsFlexibleDropsComputedColumnSourceTheAnalysisSimplifiesAway()
+            throws StarRocksException {
+        expectTableForTemporaryFields();
+        columnExprs.addAll(SqlParser.parseImportColumns("COLUMNS (c3 = if(false, cast(c3 as bigint), 7))",
+                SqlModeHelper.MODE_DEFAULT).getColumns());
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        Assertions.assertNotNull(slotDescByName.get("c3"));
+        Assertions.assertFalse(slotDescByName.get("c3").isMaterialized());
+        Assertions.assertTrue(exprsByName.containsKey("c3"));
+    }
+
+    // A column written from its key that no analyzed expression reads is read as the table types it: j, named only in a
+    // branch that folds away, is read as JSON again rather than as text, which would re-parse a JSON string as JSON.
+    @Test
+    public void testInitColumnsFlexibleRestoresTypeOfColumnTheAnalysisNoLongerReads() throws StarRocksException {
+        Column k = new Column("k", IntegerType.BIGINT, true, null, false, null, "");
+        Column j = new Column("j", JsonType.JSON, false, AggregateType.REPLACE, true, null, "");
+        Column c3 = new Column("c3", IntegerType.BIGINT, false, AggregateType.REPLACE, true, null, "");
+        columns.addAll(Lists.newArrayList(k, j, c3));
+        slotDescByName = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        columnExprs.addAll(SqlParser.parseImportColumns("COLUMNS (c3 = if(false, length(j), 7))",
+                SqlModeHelper.MODE_DEFAULT).getColumns());
+
+        new Expectations() {
+            {
+                table.getBaseSchema();
+                result = columns;
+                minTimes = 0;
+                table.getColumn("k");
+                result = k;
+                minTimes = 0;
+                table.getColumn("j");
+                result = j;
+                minTimes = 0;
+                table.getColumn("c3");
+                result = c3;
+                minTimes = 0;
+                // Recorded last so the named columns above win.
+                table.getColumn(anyString);
+                result = null;
+                minTimes = 0;
+            }
+        };
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        SlotDescriptor jSlot = slotDescByName.get("j");
+        Assertions.assertNotNull(jSlot);
+        Assertions.assertTrue(jSlot.isMaterialized());
+        Assertions.assertTrue(jSlot.getType().isJsonType());
+    }
+
+    // replace_value(null, 9) reads the column it computes, so c2 stays a source field: a row that carries the key c2
+    // updates c2, to 9 when the value is null, instead of the load failing to plan.
+    @Test
+    public void testInitColumnsFlexibleReplaceValueReadsItsColumn() throws StarRocksException {
+        Column k = new Column("k", IntegerType.BIGINT, true, null, false, null, "");
+        Column c2 = new Column("c2", IntegerType.INT, false, AggregateType.REPLACE, true, null, "");
+        columns.addAll(Lists.newArrayList(k, c2));
+        columnExprs.addAll(SqlParser.parseImportColumns("COLUMNS (c2, c2 = replace_value(null, 9))",
+                SqlModeHelper.MODE_DEFAULT).getColumns());
+
+        new Expectations() {
+            {
+                table.getBaseSchema();
+                result = columns;
+                minTimes = 0;
+                table.getColumn("k");
+                result = k;
+                minTimes = 0;
+                table.getColumn("c2");
+                result = c2;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_OP_COLUMN);
+                result = null;
+                minTimes = 0;
+                table.getColumn(Load.LOAD_CSET_COLUMN);
+                result = null;
+                minTimes = 0;
+            }
+        };
+
+        Load.initColumns(table, columnExprs, null, exprsByName, new DescriptorTable(), srcTupleDesc,
+                slotDescByName, params, true, true, columnsFromPath, true, true, true, null, null);
+
+        Assertions.assertNotNull(slotDescByName.get("c2"));
+        Assertions.assertTrue(slotDescByName.get("c2").isMaterialized());
+        Assertions.assertTrue(exprsByName.containsKey("c2"));
     }
 
     // Without the flag the source tuple is exactly what it was before flexible partial update existed.
@@ -897,9 +1353,10 @@ public class LoadTest {
                                                @Mocked OlapTable cnDup, @Mocked OlapTable cnRange,
                                                @Mocked OlapTable cnAi, @Mocked OlapTable cnCset,
                                                @Mocked OlapTable cnGenerated, @Mocked OlapTable cnSortKey,
-                                               @Mocked OlapTable cnPkSortKey) {
+                                               @Mocked OlapTable cnPkSortKey, @Mocked OlapTable cnHll) {
         Column pk = new Column("pk", IntegerType.BIGINT, true, null, false, null, "");
         Column v = new Column("v", IntegerType.INT, false, null, true, null, "");
+        Column h = new Column("h", HLLType.HLL, false, AggregateType.REPLACE, true, null, "");
         Column ai = new Column("id", IntegerType.BIGINT, false, null, false, null, "");
         ai.setIsAutoIncrement(true);
         // Upper case on purpose: column names are case-insensitive.
@@ -996,40 +1453,96 @@ public class LoadTest {
                 result = new MaterializedIndexMeta(1L, Lists.newArrayList(pk, v), 0, 0, (short) 1,
                         TStorageType.COLUMN, KeysType.PRIMARY_KEYS, null, Lists.newArrayList(0));
                 minTimes = 0;
+
+                cnHll.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                cnHll.getKeysType();
+                result = KeysType.PRIMARY_KEYS;
+                minTimes = 0;
+                cnHll.getBaseSchema();
+                result = Lists.newArrayList(pk, v, h);
+                minTimes = 0;
             }
         };
 
-        List<ImportColumnDesc> plain = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("v"));
-        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnValid, null, plain));
-        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnValid, "", null));
-        // The hidden __op mapping targets the op slot, not a value column.
-        List<ImportColumnDesc> withOp = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("v"),
-                new ImportColumnDesc(Load.LOAD_OP_COLUMN, new IntLiteral(0)));
-        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnValid, null, withOp));
+        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnValid, null, null, null));
+        ExceptionChecker.expectThrowsNoException(
+                () -> Load.checkFlexiblePartialUpdate(cnValid, "", Lists.newArrayList(), null));
 
         // Not cloud-native (an unstubbed mock), or not a primary key table.
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "shared-data primary key",
-                () -> Load.checkFlexiblePartialUpdate(localTbl, null, plain));
+                () -> Load.checkFlexiblePartialUpdate(localTbl, null, null, null));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "shared-data primary key",
-                () -> Load.checkFlexiblePartialUpdate(cnDup, null, plain));
+                () -> Load.checkFlexiblePartialUpdate(cnDup, null, null, null));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "range-distributed",
-                () -> Load.checkFlexiblePartialUpdate(cnRange, null, plain));
+                () -> Load.checkFlexiblePartialUpdate(cnRange, null, null, null));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "merge_condition",
-                () -> Load.checkFlexiblePartialUpdate(cnValid, "v", plain));
+                () -> Load.checkFlexiblePartialUpdate(cnValid, "v", null, null));
+        // The columns parameter adds source fields and mappings to the columns a row takes from its keys: a plain
+        // list, a mapping and a constant __op pass. The name of the hidden per-row column-set column is refused in it.
+        List<ImportColumnDesc> plain = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("v"));
         List<ImportColumnDesc> derived = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("tmp"),
                 new ImportColumnDesc("v", new ArithmeticExpr(ArithmeticExpr.Operator.ADD, new SlotRef(null, "tmp"),
                         new IntLiteral(1))));
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "column mappings or expressions",
-                () -> Load.checkFlexiblePartialUpdate(cnValid, null, derived));
+        List<ImportColumnDesc> constantDelete = Lists.newArrayList(new ImportColumnDesc("pk"),
+                new ImportColumnDesc(Load.LOAD_OP_COLUMN, new StringLiteral("delete")));
+        for (List<ImportColumnDesc> columnDescs : List.of(plain, derived, constantDelete)) {
+            ExceptionChecker.expectThrowsNoException(
+                    () -> Load.checkFlexiblePartialUpdate(cnValid, null, columnDescs, null));
+        }
+        List<ImportColumnDesc> namesCset = Lists.newArrayList(new ImportColumnDesc("pk"),
+                new ImportColumnDesc(Load.LOAD_CSET_COLUMN.toUpperCase()));
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "does not take " + Load.LOAD_CSET_COLUMN,
+                () -> Load.checkFlexiblePartialUpdate(cnValid, null, namesCset, null));
+        // A lambda argument named like a table column (V: names are case-insensitive), a field of the parameter (tmp)
+        // or __op would be given that field's slot, and the mapped column would be updated only by the rows that carry
+        // the field: refused. An argument of a name of its own passes.
+        for (String argument : List.of("V", "tmp", Load.LOAD_OP_COLUMN)) {
+            List<ImportColumnDesc> lambdaNamedLikeField = SqlParser.parseImportColumns("COLUMNS (pk, tmp, v = array_sum("
+                    + "array_map(" + argument + " -> " + argument + " + 1, [1, 2])))", SqlModeHelper.MODE_DEFAULT)
+                    .getColumns();
+            ExceptionChecker.expectThrowsWithMsg(DdlException.class, "lambda parameter '" + argument + "'",
+                    () -> Load.checkFlexiblePartialUpdate(cnValid, null, lambdaNamedLikeField, null));
+        }
+        List<ImportColumnDesc> lambdaOfItsOwnName = SqlParser.parseImportColumns(
+                "COLUMNS (pk, tmp, v = array_sum(array_map(x -> x * 3, [1, 2])))", SqlModeHelper.MODE_DEFAULT)
+                .getColumns();
+        ExceptionChecker.expectThrowsNoException(
+                () -> Load.checkFlexiblePartialUpdate(cnValid, null, lambdaOfItsOwnName, null));
+        // A mapping cannot read __cset__ either: no row carries the key, so the mapped column would never be updated.
+        List<ImportColumnDesc> readsCset = SqlParser.parseImportColumns("COLUMNS (pk, v = __CSET__ + 1)",
+                SqlModeHelper.MODE_DEFAULT).getColumns();
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "does not take " + Load.LOAD_CSET_COLUMN,
+                () -> Load.checkFlexiblePartialUpdate(cnValid, null, readsCset, null));
+        // Nor a column a flexible row cannot write, such as the HLL column h that no mapping computes: the key h of a
+        // row names a column the load cannot write. A mapping that computes h may read the key h.
+        List<ImportColumnDesc> readsUnwritable = SqlParser.parseImportColumns("COLUMNS (pk, v = hll_cardinality(h))",
+                SqlModeHelper.MODE_DEFAULT).getColumns();
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "cannot read column 'h' in the mapping of column 'v'",
+                () -> Load.checkFlexiblePartialUpdate(cnHll, null, readsUnwritable, null));
+        List<ImportColumnDesc> computesH = SqlParser.parseImportColumns("COLUMNS (pk, h = hll_hash(h))",
+                SqlModeHelper.MODE_DEFAULT).getColumns();
+        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnHll, null, computesH, null));
+        // A mapping computes a column of the table or __op: getColumn also finds the virtual column _tablet_id_, which
+        // no destination takes.
+        List<ImportColumnDesc> mapsVirtual = SqlParser.parseImportColumns("COLUMNS (pk, tmp, _tablet_id_ = tmp)",
+                SqlModeHelper.MODE_DEFAULT).getColumns();
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "cannot take the mapping of '_tablet_id_': it is not a column of the table",
+                () -> Load.checkFlexiblePartialUpdate(cnValid, null, mapsVirtual, null));
+        // A where filter would see the NULL placeholder of a column a row omits.
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "where parameter",
+                () -> Load.checkFlexiblePartialUpdate(cnValid, null, null, new SlotRef(null, "v")));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "generated column",
-                () -> Load.checkFlexiblePartialUpdate(cnGenerated, null, plain));
+                () -> Load.checkFlexiblePartialUpdate(cnGenerated, null, null, null));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "auto-increment",
-                () -> Load.checkFlexiblePartialUpdate(cnAi, null, plain));
+                () -> Load.checkFlexiblePartialUpdate(cnAi, null, null, null));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, Load.LOAD_CSET_COLUMN,
-                () -> Load.checkFlexiblePartialUpdate(cnCset, null, plain));
+                () -> Load.checkFlexiblePartialUpdate(cnCset, null, null, null));
         // A sort key that holds a value column is accepted: the BE checks each upsert row for the sort key columns.
-        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnSortKey, null, plain));
-        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnPkSortKey, null, plain));
+        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnSortKey, null, null, null));
+        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnPkSortKey, null, null, null));
     }
 
     // A schema change that rewrites a column installs a shadow column, which a load fills through a mapping, so no
@@ -1058,18 +1571,18 @@ public class LoadTest {
             }
         };
 
-        List<ImportColumnDesc> plain = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("v"));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "schema change is rewriting column 'v'",
-                () -> Load.checkFlexiblePartialUpdate(cnShadow, null, plain));
+                () -> Load.checkFlexiblePartialUpdate(cnShadow, null, null, null));
     }
 
-    // A flexible row may omit any value column, so a vector index column with no valid default vector is rejected
-    // even when the columns header names it: a new key omitting it would get an empty vector, which the vector
-    // index rejects at publish. A default that is a valid vector for the index (dim elements) passes.
+    // A flexible row may omit any value column, so a vector index column with no valid default vector is rejected: a
+    // new key omitting it would get an empty vector, which the vector index rejects at publish. A default that is a
+    // valid vector for the index (dim elements) passes.
     @Test
     public void testCheckFlexiblePartialUpdateVectorIndex(@Mocked OlapTable cnNoDefault,
                                                           @Mocked OlapTable cnValidDefault) {
         Column pk = new Column("pk", IntegerType.BIGINT, true, null, false, null, "");
+        Column v = new Column("v", IntegerType.INT, false, null, true, null, "");
         ArrayType vectorType = new ArrayType(FloatType.FLOAT);
         Column emb = new Column("emb", vectorType, false, null, false, null, "");
         Column embWithDefault = new Column("emb", vectorType, false, null, false,
@@ -1109,7 +1622,7 @@ public class LoadTest {
                 result = "t_vec_default";
                 minTimes = 0;
                 cnValidDefault.getBaseSchema();
-                result = Lists.newArrayList(pk, embWithDefault);
+                result = Lists.newArrayList(pk, embWithDefault, v);
                 minTimes = 0;
                 cnValidDefault.getIndexes();
                 result = Lists.newArrayList(vectorIndex);
@@ -1121,27 +1634,72 @@ public class LoadTest {
         };
 
         String rejected = "Flexible partial update is not supported on a table with a vector index column";
-        List<ImportColumnDesc> plain = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("emb"));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, rejected,
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, plain));
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, rejected,
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, null));
-        // A per-row __op read from the data may upsert some rows.
-        List<ImportColumnDesc> perRowOp = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("emb"),
-                new ImportColumnDesc(Load.LOAD_OP_COLUMN));
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, rejected,
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, perRowOp));
-        ExceptionChecker.expectThrowsNoException(() -> Load.checkFlexiblePartialUpdate(cnValidDefault, null, plain));
-
-        // As in getPartialUpateColumns, a constant delete writes no rows, so it cannot leave a new key without a vector.
-        List<ImportColumnDesc> deleteByName = Lists.newArrayList(new ImportColumnDesc("pk"),
-                new ImportColumnDesc(Load.LOAD_OP_COLUMN, new StringLiteral("delete")));
+                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, null, null));
         ExceptionChecker.expectThrowsNoException(
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, deleteByName));
+                () -> Load.checkFlexiblePartialUpdate(cnValidDefault, null, null, null));
+
+        // A load whose __op is the constant delete writes no rows, so it skips this check, as a plain partial update
+        // does.
         List<ImportColumnDesc> deleteByValue = Lists.newArrayList(new ImportColumnDesc("pk"),
                 new ImportColumnDesc(Load.LOAD_OP_COLUMN, new IntLiteral(TOpType.DELETE.getValue())));
         ExceptionChecker.expectThrowsNoException(
-                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, deleteByValue));
+                () -> Load.checkFlexiblePartialUpdate(cnNoDefault, null, deleteByValue, null));
+
+        // No flexible row writes the vector column, so a mapping to it is refused, even with a valid default vector.
+        // Naming it in the columns parameter only declares the source field, like the key of a row.
+        List<ImportColumnDesc> mapsVector = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("src"),
+                new ImportColumnDesc("emb", new SlotRef(null, "src")));
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "cannot write column 'emb' through a columns mapping",
+                () -> Load.checkFlexiblePartialUpdate(cnValidDefault, null, mapsVector, null));
+        // Nor can a mapping read it.
+        List<ImportColumnDesc> readsVector = SqlParser.parseImportColumns("COLUMNS (pk, v = array_length(emb))",
+                SqlModeHelper.MODE_DEFAULT).getColumns();
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "cannot read column 'emb'",
+                () -> Load.checkFlexiblePartialUpdate(cnValidDefault, null, readsVector, null));
+        List<ImportColumnDesc> namesVector = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("emb"));
+        ExceptionChecker.expectThrowsNoException(
+                () -> Load.checkFlexiblePartialUpdate(cnValidDefault, null, namesVector, null));
+    }
+
+    // A schema change that adds a vector index puts it on the shadow tablets before the table has it, so a flexible
+    // load is refused until it finishes. A job that leaves the vector indexes as they are does not refuse the load.
+    @Test
+    public void testCheckNoVectorIndexBeingAdded(@Mocked OlapTable tbl, @Mocked LakeTableSchemaChangeJob addsVector,
+                                                 @Mocked LakeTableSchemaChangeJob keepsVector,
+                                                 @Mocked LakeTableSchemaChangeJob addsBitmap,
+                                                 @Mocked LakeTableSchemaChangeJob noIndexChange,
+                                                 @Mocked AlterJobV2 otherJob) {
+        Index existing = new Index("vold", Lists.newArrayList(ColumnId.create("e1")), IndexDef.IndexType.VECTOR, "",
+                Map.of("dim", "2"));
+        Index added = new Index("vnew", Lists.newArrayList(ColumnId.create("e2")), IndexDef.IndexType.VECTOR, "",
+                Map.of("dim", "2"));
+        Index bitmap = new Index("bm", Lists.newArrayList(ColumnId.create("v")), IndexDef.IndexType.BITMAP, "");
+        new Expectations() {
+            {
+                tbl.getIndexes();
+                result = Lists.newArrayList(existing);
+                minTimes = 0;
+                addsVector.getIndexesAfterChange();
+                result = Lists.newArrayList(existing, added);
+                minTimes = 0;
+                keepsVector.getIndexesAfterChange();
+                result = Lists.newArrayList(existing);
+                minTimes = 0;
+                addsBitmap.getIndexesAfterChange();
+                result = Lists.newArrayList(existing, bitmap);
+                minTimes = 0;
+                noIndexChange.getIndexesAfterChange();
+                result = null;
+                minTimes = 0;
+            }
+        };
+
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "vector index 'vnew' is being added",
+                () -> Load.checkNoVectorIndexBeingAdded(tbl, Lists.newArrayList(keepsVector, addsVector)));
+        ExceptionChecker.expectThrowsNoException(() -> Load.checkNoVectorIndexBeingAdded(tbl,
+                Lists.newArrayList(keepsVector, addsBitmap, noIndexChange, otherJob)));
+        ExceptionChecker.expectThrowsNoException(() -> Load.checkNoVectorIndexBeingAdded(tbl, Lists.newArrayList()));
     }
 
     // resolveFlexiblePartialUpdate either plans the flexible bit or fails the load; it never drops the bit.
@@ -1164,26 +1722,32 @@ public class LoadTest {
             }
         };
         List<ImportColumnDesc> plain = Lists.newArrayList(new ImportColumnDesc("pk"), new ImportColumnDesc("v"));
+        Expr where = new SlotRef(null, "v");
 
         boolean saved = Config.enable_flexible_partial_update;
         try {
             for (boolean enabled : new boolean[] {false, true}) {
                 Config.enable_flexible_partial_update = enabled;
                 // Not requested: never flexible, whatever the config and the table.
-                Assertions.assertFalse(Load.resolveFlexiblePartialUpdate(cnValid, false, null, plain));
-                Assertions.assertFalse(Load.resolveFlexiblePartialUpdate(localTbl, false, "v", plain));
+                Assertions.assertFalse(Load.resolveFlexiblePartialUpdate(cnValid, false, null, plain, null));
+                Assertions.assertFalse(Load.resolveFlexiblePartialUpdate(localTbl, false, "v", plain, where));
             }
 
+            // The config is reported first, so a load that also has a columns list learns the feature is off.
             Config.enable_flexible_partial_update = false;
             ExceptionChecker.expectThrowsWithMsg(DdlException.class, "enable_flexible_partial_update",
-                    () -> Load.resolveFlexiblePartialUpdate(cnValid, true, null, plain));
+                    () -> Load.resolveFlexiblePartialUpdate(cnValid, true, null, plain, null));
 
             Config.enable_flexible_partial_update = true;
-            Assertions.assertTrue(Load.resolveFlexiblePartialUpdate(cnValid, true, null, plain));
+            Assertions.assertTrue(Load.resolveFlexiblePartialUpdate(cnValid, true, null, null, null));
+            Assertions.assertTrue(Load.resolveFlexiblePartialUpdate(cnValid, true, null, Lists.newArrayList(), null));
             ExceptionChecker.expectThrowsWithMsg(DdlException.class, "shared-data primary key",
-                    () -> Load.resolveFlexiblePartialUpdate(localTbl, true, null, plain));
+                    () -> Load.resolveFlexiblePartialUpdate(localTbl, true, null, null, null));
             ExceptionChecker.expectThrowsWithMsg(DdlException.class, "merge_condition",
-                    () -> Load.resolveFlexiblePartialUpdate(cnValid, true, "v", plain));
+                    () -> Load.resolveFlexiblePartialUpdate(cnValid, true, "v", null, null));
+            Assertions.assertTrue(Load.resolveFlexiblePartialUpdate(cnValid, true, null, plain, null));
+            ExceptionChecker.expectThrowsWithMsg(DdlException.class, "where parameter",
+                    () -> Load.resolveFlexiblePartialUpdate(cnValid, true, null, null, where));
         } finally {
             Config.enable_flexible_partial_update = saved;
         }

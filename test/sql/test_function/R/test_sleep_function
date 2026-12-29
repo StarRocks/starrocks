@@ -1,0 +1,41 @@
+-- name: test_sleep_function
+CREATE TABLE t_sleep (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3
+  PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_sleep SELECT generate_series, generate_series FROM TABLE(generate_series(1, 1000));
+-- result:
+-- !result
+SET query_timeout = 20;
+-- result:
+-- !result
+SET enable_sleep_function = false;
+-- result:
+-- !result
+SELECT sleep(60);
+-- result:
+1
+-- !result
+SELECT count(*) FROM t_sleep WHERE k = -1 OR sleep(60) IS NOT NULL;
+-- result:
+1000
+-- !result
+SELECT count(*), count(sleep(v)) FROM t_sleep;
+-- result:
+1000	1000
+-- !result
+SET enable_sleep_function = true;
+-- result:
+-- !result
+SELECT sleep(1);
+-- result:
+1
+-- !result
+SELECT count(*) FROM t_sleep WHERE k = -1 OR (SELECT sleep(1)) IS NOT NULL;
+-- result:
+1000
+-- !result
+SELECT count(*) FROM t_sleep WHERE sleep(NULL) IS NULL;
+-- result:
+1000
+-- !result

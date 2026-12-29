@@ -17,64 +17,78 @@
 
 package com.starrocks.common.util.concurrent;
 
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.starrocks.common.util.LogUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 public class QueryableReentrantLockTest {
-
-    private QueryableReentrantLock lock = new QueryableReentrantLock(true);
+    private static final int TIMEOUT_SECONDS = 10;
 
     @Test
-    public void test() throws InterruptedException {
+    public void test() throws Exception {
+        QueryableReentrantLock lock = new QueryableReentrantLock(true);
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        FutureTask<Void> holder = new FutureTask<>(() -> {
+            lock.lockInterruptibly();
+            try {
+                locked.countDown();
+                if (!release.await(2 * TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                    throw new TimeoutException("Timed out waiting for lock inspection");
+                }
+                return null;
+            } finally {
+                lock.unlock();
+            }
+        });
+        Thread thread1 = new Thread(holder, "thread1");
+        try (AutoCloseable cleanup = () -> {
+            release.countDown();
+            holder.cancel(true);
+            Uninterruptibles.joinUninterruptibly(thread1, TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Interrupted joining thread1, still alive: " + thread1.isAlive());
+            }
+            Assertions.assertFalse(thread1.isAlive(), "Lock holder did not terminate");
+        }) {
+            thread1.start();
+            Assertions.assertTrue(locked.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                    "Timed out waiting for thread1 to acquire the lock");
 
-        Thread t1 = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                lock.lock();
+            boolean acquired = lock.tryLock(10, TimeUnit.MILLISECONDS);
+            if (acquired) {
+                lock.unlock();
+            }
+            Assertions.assertFalse(acquired, "Acquired the lock while thread1 should hold it");
+            Thread owner = lock.getOwner();
+            Assertions.assertSame(thread1, owner);
+            Assertions.assertEquals("thread1", owner.getName());
+            Assertions.assertFalse(LogUtil.dumpThread(owner, 10).isEmpty(), "Expected a lock owner dump");
+
+            release.countDown();
+            holder.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            Assertions.assertFalse(lock.isLocked());
+        } catch (Exception | AssertionError failure) {
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            // An early exit by the holder can also cause a timeout or an unexpected acquisition.
+            if (!(failure instanceof ExecutionException) && holder.isDone() && !holder.isCancelled()) {
                 try {
-                    try {
-                        Thread.sleep(5000);
-                    } catch (InterruptedException e) {
-                        e.printStackTrace();
-                    }
-                } finally {
-                    lock.unlock();
+                    Futures.getDone(holder);
+                } catch (ExecutionException e) {
+                    failure.addSuppressed(e);
                 }
             }
-        }, "thread1");
-
-        Thread t2 = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    e.printStackTrace();
-                }
-
-                try {
-                    if (!lock.tryLock(1000, TimeUnit.MILLISECONDS)) {
-                        Thread owner = lock.getOwner();
-                        Assertions.assertEquals("thread1", owner.getName());
-
-                        System.out.println(LogUtil.dumpThread(owner, 10));
-
-                    }
-                } catch (InterruptedException e) {
-                    e.printStackTrace();
-                }
-
-            }
-        }, "thread2");
-
-        t1.start();
-        t2.start();
-
-        t1.join();
-        t2.join();
+            throw failure;
+        }
     }
-
 }

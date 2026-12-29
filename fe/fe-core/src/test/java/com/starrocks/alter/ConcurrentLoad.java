@@ -31,17 +31,24 @@ import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.OlapTableSink;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.TupleDescriptor;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.txn.BeginStmt;
+import com.starrocks.sql.ast.txn.CommitStmt;
+import com.starrocks.sql.ast.txn.RollbackStmt;
+import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.thrift.TOlapTableIndexSchema;
 import com.starrocks.thrift.TOlapTableIndexTablets;
 import com.starrocks.thrift.TOlapTablePartition;
 import com.starrocks.thrift.TOlapTablePartitionParam;
 import com.starrocks.thrift.TOlapTableSchemaParam;
+import com.starrocks.transaction.ExplicitTxnState;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.PartitionCommitInfo;
 import com.starrocks.transaction.PublishVersionDaemon;
 import com.starrocks.transaction.TabletCommitInfo;
 import com.starrocks.transaction.TransactionState;
+import com.starrocks.transaction.TransactionStmtExecutor;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -211,6 +218,54 @@ public class ConcurrentLoad {
                 Assertions.assertEquals(schemaIndexIds, partitionIndexIds,
                         "a load would be rejected: partition " + partition.getId() + " lists other indexes than the schema");
             }
+        }
+    }
+
+    /**
+     * Begins an explicit transaction in a session of its own, as BEGIN WITH LABEL does: the transaction draws its id
+     * now and writes no table yet. Returns the session; {@link ConnectContext#getTxnId()} is the transaction's id.
+     */
+    public static ConnectContext beginExplicit(String label) {
+        ConnectContext session = new ConnectContext();
+        session.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+        session.setExecutionId(UUIDUtil.genTUniqueId());
+        TransactionStmtExecutor.beginStmt(session, new BeginStmt(NodePosition.ZERO, label));
+        Assertions.assertFalse(session.getState().isError(), session.getState().getErrorMessage());
+        Assertions.assertNotEquals(0, session.getTxnId());
+        return session;
+    }
+
+    /**
+     * Does what an INSERT into the table does inside the session's explicit transaction: registers the transaction
+     * with the database, adds the table to its table list, and records a load that COMMIT commits on every tablet of
+     * the table.
+     */
+    public static void loadExplicit(ConnectContext session, Database db, OlapTable table) throws StarRocksException {
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        txnMgr.registerExplicitTransactionState(session.getTxnId(), db.getId());
+        ExplicitTxnState explicitTxnState =
+                txnMgr.activateExplicitTransactionTable(session.getTxnId(), db.getId(), table.getId());
+        ExplicitTxnState.ExplicitTxnStateItem item = new ExplicitTxnState.ExplicitTxnStateItem();
+        item.setTabletCommitInfos(commitInfos(table));
+        item.setTabletFailInfos(new ArrayList<>());
+        item.setLoadId(UUIDUtil.genTUniqueId());
+        explicitTxnState.addTransactionItem(item);
+    }
+
+    /**
+     * Commits the session's explicit transaction as COMMIT does.
+     */
+    public static void commitExplicit(ConnectContext session) {
+        TransactionStmtExecutor.commitStmt(session, new CommitStmt(NodePosition.ZERO));
+        Assertions.assertFalse(session.getState().isError(), session.getState().getErrorMessage());
+    }
+
+    /**
+     * Rolls the session's explicit transaction back as ROLLBACK does, unless it has already ended.
+     */
+    public static void rollbackExplicit(ConnectContext session) {
+        if (session.getTxnId() != 0) {
+            TransactionStmtExecutor.rollbackStmt(session, new RollbackStmt(NodePosition.ZERO));
         }
     }
 

@@ -1,0 +1,183 @@
+-- name: test_native_geo_iceberg_insert_select
+shell: python3 sql/test_native_geo_iceberg_insert_select/stage_fixture.py ${storage_cli} "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}"
+-- result:
+0
+
+-- !result
+function: create_catalog("ice_geo_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/warehouse"})
+-- result:
+None
+-- !result
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "mixed", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/mixed.metadata.json");
+-- result:
+-- !result
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "defaults", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/defaults.metadata.json");
+-- result:
+-- !result
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "explicit_g", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/explicit_g.metadata.json");
+-- result:
+-- !result
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "custom_crs", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/custom_crs.metadata.json");
+-- result:
+-- !result
+CALL ice_geo_${uuid0}.system.register_table("fixtures", "rollback", "${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/bootstrap/rollback.metadata.json");
+-- result:
+-- !result
+SELECT COUNT(*) FROM ice_geo_${uuid0}.fixtures.mixed;
+-- result:
+0
+-- !result
+ALTER TABLE ice_geo_${uuid0}.fixtures.mixed EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/mixed", file_format="parquet");
+-- result:
+-- !result
+ALTER TABLE ice_geo_${uuid0}.fixtures.defaults EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/defaults", file_format="parquet");
+-- result:
+-- !result
+ALTER TABLE ice_geo_${uuid0}.fixtures.explicit_g EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/explicit_g", file_format="parquet");
+-- result:
+-- !result
+ALTER TABLE ice_geo_${uuid0}.fixtures.custom_crs EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/custom_crs", file_format="parquet");
+-- result:
+-- !result
+ALTER TABLE ice_geo_${uuid0}.fixtures.rollback EXECUTE add_files(location="${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/data/rollback", file_format="parquet");
+-- result:
+-- !result
+CREATE DATABASE olap_geo_${uuid0};
+-- result:
+-- !result
+USE default_catalog.olap_geo_${uuid0};
+-- result:
+-- !result
+CREATE TABLE dst (
+    id BIGINT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL,
+    z GEOMETRY('EPSG:03857') NULL, omitted GEOGRAPHY NULL, crs84 GEOMETRY('OGC:CRS84') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+function: assert_explain_verbose_contains("INSERT INTO dst SELECT id,g,p,z,all_null,CAST(NULL AS GEOMETRY('OGC:CRS84')) FROM ice_geo_${uuid0}.fixtures.mixed", "IcebergScanNode", "OLAP TABLE SINK")
+-- result:
+None
+-- !result
+INSERT INTO dst SELECT id,g,p,z,all_null,CAST(NULL AS GEOMETRY('OGC:CRS84')) FROM ice_geo_${uuid0}.fixtures.mixed;
+-- result:
+-- !result
+INSERT INTO dst (p,id,g) SELECT p,id+100,g FROM ice_geo_${uuid0}.fixtures.mixed WHERE id IN (1,8,15);
+-- result:
+-- !result
+INSERT INTO dst (id,g) SELECT id+200,g FROM ice_geo_${uuid0}.fixtures.explicit_g;
+-- result:
+-- !result
+INSERT INTO dst (id,crs84) SELECT id+300,p FROM ice_geo_${uuid0}.fixtures.defaults;
+-- result:
+-- !result
+[ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), HEX(ST_AsBinary(z)), HEX(ST_AsBinary(crs84)), omitted IS NULL
+FROM dst ORDER BY id;
+-- result:
+1	0101000000000000000000F43F0000000000000440	01010000000000008082842E410000000000000440	01010000000000008082842E410000000000000440	None	1
+2	010200000004000000000000000000F43F00000000000004400000000000000C40000000000000114000000000000013400000000000000440000000000000F43F0000000000000440	0102000000040000000000008082842E4100000000000004400000000087842E4100000000000011400000008089842E4100000000000004400000008082842E410000000000000440	0102000000040000000000008082842E4100000000000004400000000087842E4100000000000011400000008089842E4100000000000004400000008082842E410000000000000440	None	1
+3	01030000000100000004000000000000000000F43F00000000000004400000000000000C40000000000000114000000000000013400000000000000440000000000000F43F0000000000000440	010300000001000000040000000000008082842E4100000000000004400000000087842E4100000000000011400000008089842E4100000000000004400000008082842E410000000000000440	010300000001000000040000000000008082842E4100000000000004400000000087842E4100000000000011400000008089842E4100000000000004400000008082842E410000000000000440	None	1
+4	0104000000010000000101000000000000000000F43F0000000000000440	01040000000100000001010000000000008082842E410000000000000440	01040000000100000001010000000000008082842E410000000000000440	None	1
+5	010500000001000000010200000004000000000000000000F43F00000000000004400000000000000C40000000000000114000000000000013400000000000000440000000000000F43F0000000000000440	0105000000010000000102000000040000000000008082842E4100000000000004400000000087842E4100000000000011400000008089842E4100000000000004400000008082842E410000000000000440	0105000000010000000102000000040000000000008082842E4100000000000004400000000087842E4100000000000011400000008089842E4100000000000004400000008082842E410000000000000440	None	1
+6	01060000000100000001030000000100000004000000000000000000F43F00000000000004400000000000000C40000000000000114000000000000013400000000000000440000000000000F43F0000000000000440	010600000001000000010300000001000000040000000000008082842E4100000000000004400000000087842E4100000000000011400000008089842E4100000000000004400000008082842E410000000000000440	010600000001000000010300000001000000040000000000008082842E4100000000000004400000000087842E4100000000000011400000008089842E4100000000000004400000008082842E410000000000000440	None	1
+7	0107000000010000000101000000000000000000F43F0000000000000440	01070000000100000001010000000000008082842E410000000000000440	01070000000100000001010000000000008082842E410000000000000440	None	1
+8	0101000000000000000000F87F000000000000F87F	0101000000000000000000F87F000000000000F87F	None	None	1
+9	010200000000000000	010200000000000000	None	None	1
+10	010300000000000000	010300000000000000	None	None	1
+11	010400000000000000	010400000000000000	None	None	1
+12	010500000000000000	010500000000000000	None	None	1
+13	010600000000000000	010600000000000000	None	None	1
+14	010700000000000000	010700000000000000	None	None	1
+15	None	None	None	None	1
+101	0101000000000000000000F43F0000000000000440	01010000000000008082842E410000000000000440	None	None	1
+108	0101000000000000000000F87F000000000000F87F	0101000000000000000000F87F000000000000F87F	None	None	1
+115	None	None	None	None	1
+201	0101000000000000000000F43F0000000000000440	None	None	None	1
+301	None	None	None	0101000000000000000000F43F0000000000000440	1
+-- !result
+SELECT ST_X(g), ST_Y(g), ST_X(p), ST_Y(p), ST_SRID(p), ST_SRID(z) FROM dst WHERE id=1;
+-- result:
+1.25	2.5	1000001.25	2.5	3857	3857
+-- !result
+SELECT ST_SRID(crs84) FROM dst WHERE id=301;
+-- result:
+4326
+-- !result
+[ORDER]SELECT column_name,column_type,is_nullable FROM information_schema.columns
+WHERE table_schema=DATABASE() AND table_name='dst' ORDER BY ordinal_position;
+-- result:
+id	bigint(20)	NO
+g	GEOGRAPHY	YES
+p	GEOMETRY('EPSG:3857')	YES
+z	GEOMETRY('EPSG:03857')	YES
+omitted	GEOGRAPHY	YES
+crs84	GEOMETRY('OGC:CRS84')	YES
+-- !result
+function: assert_query_error_contains("INSERT INTO dst (id,p) SELECT id+400,z FROM ice_geo_${uuid0}.fixtures.mixed", "GEOMETRY('EPSG:03857')", "GEOMETRY('EPSG:3857')", "native geo assignments require identical types")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("INSERT INTO dst (id,g) SELECT id+400,p FROM ice_geo_${uuid0}.fixtures.mixed", "native geo assignments require identical types")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("INSERT INTO dst (id,p) SELECT id+400,g FROM ice_geo_${uuid0}.fixtures.mixed", "native geo assignments require identical types")
+-- result:
+None
+-- !result
+SELECT COUNT(*), COUNT(IF(id>=400, 1, NULL)) FROM dst;
+-- result:
+20	0
+-- !result
+CREATE TABLE aux (id BIGINT NOT NULL, g GEOGRAPHY NULL, x DOUBLE NULL,
+    same_crs GEOMETRY('LOCAL:CITY') NULL, other_crs GEOMETRY('LOCAL:OTHER') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+SELECT id FROM ice_geo_${uuid0}.fixtures.custom_crs;
+-- result:
+1
+-- !result
+function: assert_query_error_contains("INSERT INTO aux (id,same_crs) SELECT id,p FROM ice_geo_${uuid0}.fixtures.custom_crs", "Datatype of external table column [p] is not supported")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("INSERT INTO aux (id,other_crs) SELECT id,p FROM ice_geo_${uuid0}.fixtures.custom_crs", "Datatype of external table column [p] is not supported")
+-- result:
+None
+-- !result
+SET chunk_size=128;
+-- result:
+-- !result
+SET pipeline_dop=1;
+-- result:
+-- !result
+INSERT INTO aux (id,g,x) SELECT id,g,ST_X(g) FROM ice_geo_${uuid0}.fixtures.rollback WHERE id=1;
+-- result:
+-- !result
+function: assert_query_error_contains("INSERT INTO aux WITH LABEL geo_pr2b_abort_${uuid0} (id,g,x) SELECT id+10000,g,ST_X(g) FROM ice_geo_${uuid0}.fixtures.rollback", "ST_X requires a non-empty POINT GEOGRAPHY")
+-- result:
+None
+-- !result
+[ORDER]SELECT id, HEX(ST_AsBinary(g)), x FROM aux ORDER BY id;
+-- result:
+1	0101000000000000000000F43F0000000000000440	1.25
+-- !result
+INSERT INTO aux (id,g,x) SELECT id+1,g,ST_X(g) FROM ice_geo_${uuid0}.fixtures.rollback WHERE id=1;
+-- result:
+-- !result
+[ORDER]SELECT id, HEX(ST_AsBinary(g)), x FROM aux ORDER BY id;
+-- result:
+1	0101000000000000000000F43F0000000000000440	1.25
+2	0101000000000000000000F43F0000000000000440	1.25
+-- !result
+CLEANUP {
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.mixed FORCE;
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.defaults FORCE;
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.explicit_g FORCE;
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.custom_crs FORCE;
+    DROP TABLE IF EXISTS ice_geo_${uuid0}.fixtures.rollback FORCE;
+    SET CATALOG default_catalog;
+    DROP DATABASE IF EXISTS default_catalog.olap_geo_${uuid0} FORCE;
+    DROP CATALOG IF EXISTS ice_geo_${uuid0};
+    shell: ${storage_cli} rm -rf ${storage_root}/test_native_geo_iceberg_insert_select/${uuid0}/ > /dev/null
+} END CLEANUP

@@ -33,16 +33,25 @@ products: [oss, enterprise, cloud, anywhere]
 | OPERATE                 | 管理副本、配置项、变量、transaction等。                      |
 | CREATE GLOBAL FUNCTION  | 创建一个全局 UDF。                                           |
 | CREATE STORAGE VOLUME   | 为远程存储系统创建存储卷 (Storage Volume)。                     |
+| CREATE AI PROVIDER      | 创建 AI Provider。                                           |
 | SECURITY                | 创建或管理安全集成以及 Group Provider。                      |
 
-### AI FUNCTION / AI PROVIDER {/* #ai-function-privileges */}
+### AI FUNCTION
 
-| 对象 | 权限 | 用途 |
-| --- | --- | --- |
-| AI FUNCTION | USAGE | 使用指定的 AI 函数。 |
-| AI PROVIDER | USAGE | 使用指定的 AI Provider。 |
+| 权限  | 用途                 |
+| ----- | -------------------- |
+| USAGE | 使用指定的 AI 函数。 |
 
-> 说明：调用 AI 函数需要同时具备函数和所选 Provider 的 USAGE 权限，包括默认 Provider。管理 Provider 需要 SYSTEM OPERATE 权限。
+### AI PROVIDER
+
+| 权限  | 用途                                                             |
+| ----- | ---------------------------------------------------------------- |
+| USAGE | 使用指定的 AI Provider，并查看其脱敏后的配置信息。               |
+| ALTER | 修改指定 AI Provider 的属性。                                    |
+| DROP  | 删除指定的 AI Provider。                                         |
+| ALL   | 拥有对该 AI Provider 的上述所有权限（`USAGE`、`ALTER`、`DROP`）。 |
+
+> 说明：调用 AI 函数需要同时具备函数和所选 Provider 的 `USAGE` 权限，包括默认 Provider。创建 Provider 需要 `SYSTEM` 级别的 `CREATE AI PROVIDER` 权限；设置集群默认 Provider 需要 `SYSTEM` 级别的 `OPERATE` 权限；通过 `SHOW AI PROVIDERS` 或 `DESC AI PROVIDER` 查看 Provider 需要具备该 Provider 的任意权限（`USAGE`、`ALTER` 或 `DROP`）。
 
 ### 资源组权限 (RESOURCE GROUP)
 

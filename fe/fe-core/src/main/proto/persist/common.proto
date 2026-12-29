@@ -44,3 +44,16 @@ message StringListPB {
 message StringMapPB {
   map<string, string> values = 1;
 }
+
+message Int32ListPB {
+  repeated int32 values = 1;
+}
+
+message Int64ListPB {
+  repeated int64 values = 1;
+}
+
+message TableNamePB {
+  optional string tbl = 1;
+  optional string db = 2;
+}

@@ -93,7 +93,7 @@ OutPut Exchange Id: 03
 |  9 <-> [9: L_RETURNFLAG, CHAR, false]
 |  10 <-> [10: L_LINESTATUS, CHAR, false]
 |  18 <-> [29: multiply, DOUBLE, false]
-|  19 <-> [29: multiply, DOUBLE, false] * 1.0 + [8: L_TAX, DOUBLE, false]
+|  19 <-> [29: multiply, DOUBLE, false] * (1.0 + [8: L_TAX, DOUBLE, false])
 |  common expressions:
 |  28 <-> 1.0 - [7: L_DISCOUNT, DOUBLE, false]
 |  29 <-> [6: L_EXTENDEDPRICE, DOUBLE, false] * [28: subtract, DOUBLE, false]

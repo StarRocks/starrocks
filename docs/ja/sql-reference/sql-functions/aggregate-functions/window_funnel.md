@@ -19,16 +19,16 @@ products: [oss, enterprise, cloud, anywhere]
 ## 構文
 
 ```Plain
-BIGINT window_funnel(BIGINT window, DATE|DATETIME time, INT mode, array[cond1, cond2, ..., condN])
+BIGINT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, array[cond1, cond2, ..., condN])
 ```
 
 ## パラメータ
 
-- `window`: スライディングウィンドウの長さ。サポートされるデータ型は BIGINT です。単位は `time` パラメータに依存します。`time` のデータ型が DATE の場合、単位は日です。`time` のデータ型が DATETIME の場合、単位は秒です。
+- `window`: スライディングウィンドウの長さ。サポートされるデータ型は BIGINT です。単位は `time` パラメータに依存します。`time` のデータ型が DATE の場合、単位は日です。`time` のデータ型が DATETIME の場合、単位は秒です。`time` のデータ型が INT または BIGINT の場合、単位は `time` の値と同じです。
 
-- `time`: タイムスタンプを含む列。DATE と DATETIME 型がサポートされています。
+- `time`: タイムスタンプを含む列。DATE、DATETIME、INT、BIGINT 型がサポートされています。
 
-- `mode`: イベントチェーンがフィルタリングされるモード。サポートされるデータ型は INT です。値の範囲: 0, 1, 2。
+- `mode`: イベントチェーンがフィルタリングされるモード。サポートされるデータ型は INT です。値の範囲: 0 から 7。`1`、`2`、`4` はビットフラグで、足し合わせてモードを組み合わせることができます。たとえば、`3` は `DEDUPLICATION` と `FIXED` を、`5` は `DEDUPLICATION` と `INCREASE` を組み合わせます。
   - `0` はデフォルト値で、一般的なファネル計算を示します。
   - `1` は `DEDUPLICATION` モードを示し、フィルタリングされたイベントチェーンには重複したイベントが含まれません。`array` パラメータが `[event_type = 'A', event_type = 'B', event_type = 'C', event_type = 'D']` で、元のイベントチェーンが "A-B-C-B-D" の場合、イベント B は重複しており、フィルタリングされたイベントチェーンは "A-B-C" です。
   - `2` は `FIXED` モードを示し、フィルタリングされたイベントチェーンには指定された順序を乱すイベントが含まれません。前述の `array` パラメータが使用され、元のイベントチェーンが "A-B-D-C" の場合、イベント D は順序を乱し、フィルタリングされたイベントチェーンは "A-B" です。

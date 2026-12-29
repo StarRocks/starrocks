@@ -32,7 +32,7 @@ struct ThetaSketchState {
 
 template <LogicalType LT, typename T = RunTimeCppType<LT>>
 class ThetaSketchAggregateFunction final
-        : public AggregateFunctionBatchHelper<ThetaSketchState, ThetaSketchAggregateFunction<LT, T>> {
+        : public UnaryAggregateFunctionBatchHelper<LT, ThetaSketchState, ThetaSketchAggregateFunction<LT, T>> {
 public:
     // ds_theta_count_distinct returns a cardinality (0, never NULL), even over a nullable input or an empty frame.
     bool is_result_non_nullable() const override { return true; }
@@ -52,12 +52,10 @@ public:
         ctx->add_mem_usage(this->data(state).theta_sketch->mem_usage() - prev_memory);
     }
 
-    void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
-                size_t row_num) const override {
+    void update_value(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state, const auto& v) const {
         // init state if needed
         _init_if_needed(state);
 
-        const auto& v = GetContainer<LT>::get_data(columns[0], row_num);
         uint64_t value = HashUtil::murmur_hash64A<T>(v, HashUtil::MURMUR_SEED);
 
         update_state(ctx, state, value);

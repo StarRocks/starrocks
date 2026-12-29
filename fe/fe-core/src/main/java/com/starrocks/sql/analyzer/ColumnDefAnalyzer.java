@@ -67,6 +67,10 @@ public class ColumnDefAnalyzer {
     }
 
     public static void analyze(ColumnDef columnDef, boolean isOlap) throws AnalysisException {
+        analyze(columnDef, isOlap, false);
+    }
+
+    static void analyze(ColumnDef columnDef, boolean isOlap, boolean allowNativeGeo) throws AnalysisException {
         final String name = columnDef.getName();
         final TypeDef typeDef = columnDef.getTypeDef();
         final Boolean isPartitionColumn = columnDef.isPartitionColumn();
@@ -129,7 +133,7 @@ public class ColumnDefAnalyzer {
             typeDef.setType(extendedPrecision(typeDef.getType(), Config.enable_legacy_compatibility_for_replication));
         }
 
-        TypeDefAnalyzer.analyze(typeDef);
+        TypeDefAnalyzer.analyze(typeDef, true, allowNativeGeo);
 
         Type type = typeDef.getType();
 

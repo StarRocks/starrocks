@@ -6,9 +6,6 @@ None
 set enable_query_trigger_analyze = false;
 -- result:
 -- !result
-set enable_iceberg_column_statistics = true;
--- result:
--- !result
 set new_planner_optimize_timeout = 30000;
 -- result:
 -- !result

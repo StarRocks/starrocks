@@ -36,13 +36,16 @@ package com.starrocks.planner;
 
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionName;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.Index;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.ScalarFunction;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Table.TableType;
+import com.starrocks.catalog.TableName;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
@@ -52,7 +55,11 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ImportColumnDesc;
+import com.starrocks.sql.ast.IndexDef;
+import com.starrocks.sql.ast.expression.ArithmeticExpr;
+import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.parser.AstBuilder;
 import com.starrocks.sql.parser.ParsingException;
 import com.starrocks.sql.parser.SqlParser;
@@ -69,9 +76,15 @@ import com.starrocks.thrift.TPrimitiveType;
 import com.starrocks.thrift.TSlotDescriptor;
 import com.starrocks.thrift.TStreamLoadPutRequest;
 import com.starrocks.thrift.TTypeNode;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.BitmapType;
 import com.starrocks.type.DecimalType;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PercentileType;
+import com.starrocks.type.StructField;
+import com.starrocks.type.StructType;
 import com.starrocks.type.TypeFactory;
 import mockit.Expectations;
 import mockit.Injectable;
@@ -83,6 +96,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -189,6 +204,16 @@ public class StreamLoadScanNodeTest {
         return scanNode;
     }
 
+    // The same node on the given path: stream load plans on the vectorized one (StreamLoadPlanner), while the
+    // constructor default, which the older tests of this class run on, is the other.
+    private StreamLoadScanNode getStreamLoadScanNode(TupleDescriptor dstDesc, TStreamLoadPutRequest request,
+                                                     boolean useVectorizedLoad)
+            throws StarRocksException {
+        StreamLoadScanNode scanNode = getStreamLoadScanNode(dstDesc, request);
+        scanNode.setUseVectorizedLoad(useVectorizedLoad);
+        return scanNode;
+    }
+
     @Test
     public void testNormal() throws StarRocksException {
         
@@ -290,6 +315,188 @@ public class StreamLoadScanNodeTest {
         TBrokerScanRangeParams plainParams = planJsonPartialUpdateScan(false);
         Assertions.assertFalse(plainParams.isSetFlexible_partial_update());
         Assertions.assertFalse(plainParams.isSetTxn_id());
+    }
+
+    // A flexible partial update plans only the columns it can write. An HLL, BITMAP or PERCENTILE column, also nested,
+    // and a column with a vector index are not destinations, so the plan neither fails on them nor casts a JSON value
+    // to them. Their source slots are read as text and copied nowhere, which is how the json scanner tells that a row
+    // names a column the load cannot write.
+    @Test
+    public void testFlexiblePartialUpdateScanOfUnwritableColumns() throws StarRocksException {
+        Column emb = new Column("emb", new ArrayType(FloatType.FLOAT), false, AggregateType.REPLACE, false, null, "");
+        Index vectorIndex = new Index("vidx", Lists.newArrayList(ColumnId.create("emb")), IndexDef.IndexType.VECTOR,
+                "", Map.of("dim", "2"));
+        List<Column> columns = Lists.newArrayList(
+                new Column("k1", IntegerType.BIGINT, true, null, false, null, ""),
+                new Column("v1", IntegerType.BIGINT, false, AggregateType.REPLACE, true, null, ""),
+                new Column("h", HLLType.HLL, false, AggregateType.REPLACE, true, null, ""),
+                new Column("b", BitmapType.BITMAP, false, AggregateType.REPLACE, true, null, ""),
+                new Column("p", PercentileType.PERCENTILE, false, AggregateType.REPLACE, true, null, ""),
+                new Column("nested", new StructType(Lists.newArrayList(new StructField("f", PercentileType.PERCENTILE))),
+                        false, AggregateType.REPLACE, true, null, ""),
+                emb);
+        new Expectations() {{
+            dstTable.getBaseSchema();
+            result = columns;
+            minTimes = 0;
+            dstTable.getFullSchema();
+            result = columns;
+            minTimes = 0;
+            dstTable.getIndexes();
+            result = Lists.newArrayList(vectorIndex);
+            minTimes = 0;
+            dstTable.getIdToColumn();
+            result = Map.of(ColumnId.create("emb"), emb);
+            minTimes = 0;
+            for (Column column : columns) {
+                dstTable.getColumn(column.getName());
+                result = column;
+                minTimes = 0;
+            }
+            // Recorded last so the named columns above win: "__op" and "__cset__" are not table columns.
+            dstTable.getColumn(anyString);
+            result = null;
+            minTimes = 0;
+            dstTable.getKeysType();
+            result = KeysType.PRIMARY_KEYS;
+            minTimes = 0;
+        }};
+
+        DescriptorTable descTbl = new DescriptorTable();
+        TupleDescriptor dstDesc = descTbl.createTupleDescriptor("DstTableDesc");
+        for (Column column : Load.getFlexiblePartialUpdateColumns(dstTable)) {
+            SlotDescriptor slot = descTbl.addSlotDescriptor(dstDesc);
+            slot.setColumn(column);
+            slot.setIsMaterialized(true);
+            slot.setIsNullable(column.isAllowNull());
+        }
+        Assertions.assertEquals(2, dstDesc.getSlots().size());
+
+        TStreamLoadPutRequest request = getBaseRequest();
+        request.setTxnId(1234);
+        request.setFormatType(TFileFormatType.FORMAT_JSON);
+        request.setPartial_update(true);
+        request.setPartial_update_mode(TPartialUpdateMode.ROW_MODE);
+        request.setFlexible_partial_update(true);
+        StreamLoadScanNode scanNode = getStreamLoadScanNode(dstDesc, request, true);
+        scanNode.init(descTbl);
+        scanNode.finalizeStats();
+
+        TBrokerScanRangeParams params =
+                scanNode.getScanRangeLocations(0).get(0).getScan_range().getBroker_scan_range().getParams();
+        TupleDescriptor srcDesc = descTbl.getTupleDesc(new TupleId(params.getSrc_tuple_id()));
+        Set<Integer> copiedSrcSlots = Set.copyOf(params.getDest_sid_to_src_sid_without_trans().values());
+        for (String name : List.of("k1", "v1")) {
+            Assertions.assertTrue(copiedSrcSlots.contains(srcDesc.getColumnSlot(name).getId().asInt()), name);
+        }
+        for (String name : List.of("h", "b", "p", "nested", "emb")) {
+            SlotDescriptor srcSlot = srcDesc.getColumnSlot(name);
+            Assertions.assertNotNull(srcSlot, name);
+            Assertions.assertTrue(srcSlot.getType().isVarchar(), name);
+            Assertions.assertTrue(srcSlot.isMaterialized(), name);
+            Assertions.assertTrue(params.getSrc_slot_ids().contains(srcSlot.getId().asInt()), name);
+            Assertions.assertFalse(copiedSrcSlots.contains(srcSlot.getId().asInt()), name);
+        }
+        Assertions.assertFalse(params.isSetFlexible_dest_sid_to_src_sids());
+    }
+
+    // A flexible partial update with a columns parameter. The scan params list each column a mapping computes with the
+    // source fields its expression reads, none for a constant, so the json scanner puts the column in a row's set when
+    // the row carries them all. A column the parameter leaves alone is still copied from the key of its name. The
+    // source field the mapping reads is materialized, and no source field takes the name of a mapped column.
+    @Test
+    public void testFlexiblePartialUpdateScanOfMappedColumns() throws StarRocksException {
+        List<Column> columns = Lists.newArrayList(
+                new Column("k1", IntegerType.BIGINT, true, null, false, null, ""),
+                new Column("v1", IntegerType.BIGINT, false, AggregateType.REPLACE, true, null, ""),
+                new Column("v2", IntegerType.BIGINT, false, AggregateType.REPLACE, true, null, ""),
+                new Column("h", HLLType.HLL, false, AggregateType.REPLACE, true, null, ""));
+        new Expectations() {{
+            globalStateMgr.getFunction((Function) any, (Function.CompareMode) any);
+            result = new ScalarFunction(new FunctionName(FunctionSet.HLL_HASH), Lists.newArrayList(), IntegerType.BIGINT,
+                    false);
+            minTimes = 0;
+            dstTable.getBaseSchema();
+            result = columns;
+            minTimes = 0;
+            dstTable.getFullSchema();
+            result = columns;
+            minTimes = 0;
+            for (Column column : columns) {
+                dstTable.getColumn(column.getName());
+                result = column;
+                minTimes = 0;
+            }
+            // Recorded last so the named columns above win: "src", "__op" and "__cset__" are not table columns.
+            dstTable.getColumn(anyString);
+            result = null;
+            minTimes = 0;
+            dstTable.getKeysType();
+            result = KeysType.PRIMARY_KEYS;
+            minTimes = 0;
+        }};
+
+        TStreamLoadPutRequest request = getBaseRequest();
+        request.setTxnId(1234);
+        request.setFormatType(TFileFormatType.FORMAT_JSON);
+        request.setPartial_update(true);
+        request.setPartial_update_mode(TPartialUpdateMode.ROW_MODE);
+        request.setFlexible_partial_update(true);
+        request.setColumns("k1, src, h=" + FunctionSet.HLL_HASH + "(src), v2=7");
+        List<ImportColumnDesc> columnDescs =
+                StreamLoadInfo.fromTStreamLoadPutRequest(request, null).getColumnExprDescs();
+
+        DescriptorTable descTbl = new DescriptorTable();
+        TupleDescriptor dstDesc = descTbl.createTupleDescriptor("DstTableDesc");
+        for (Column column : Load.getFlexiblePartialUpdateColumns(dstTable, columnDescs)) {
+            SlotDescriptor slot = descTbl.addSlotDescriptor(dstDesc);
+            slot.setColumn(column);
+            slot.setIsMaterialized(true);
+            slot.setIsNullable(column.isAllowNull());
+        }
+        Assertions.assertEquals(4, dstDesc.getSlots().size());
+
+        StreamLoadScanNode scanNode = getStreamLoadScanNode(dstDesc, request, true);
+        scanNode.init(descTbl);
+        scanNode.finalizeStats();
+
+        TBrokerScanRangeParams params =
+                scanNode.getScanRangeLocations(0).get(0).getScan_range().getBroker_scan_range().getParams();
+        TupleDescriptor srcDesc = descTbl.getTupleDesc(new TupleId(params.getSrc_tuple_id()));
+        SlotDescriptor srcSlot = srcDesc.getColumnSlot("src");
+        Assertions.assertNotNull(srcSlot);
+        Assertions.assertTrue(srcSlot.isMaterialized());
+        Assertions.assertNull(srcDesc.getColumnSlot("h"));
+        Assertions.assertNull(srcDesc.getColumnSlot("v2"));
+
+        Map<Integer, List<Integer>> mapped = params.getFlexible_dest_sid_to_src_sids();
+        Assertions.assertEquals(2, mapped.size());
+        Assertions.assertEquals(List.of(srcSlot.getId().asInt()),
+                mapped.get(dstDesc.getColumnSlot("h").getId().asInt()));
+        Assertions.assertEquals(List.of(), mapped.get(dstDesc.getColumnSlot("v2").getId().asInt()));
+        for (String name : List.of("k1", "v1")) {
+            Assertions.assertEquals(Integer.valueOf(srcDesc.getColumnSlot(name).getId().asInt()),
+                    params.getDest_sid_to_src_sid_without_trans().get(dstDesc.getColumnSlot(name).getId().asInt()),
+                    name);
+        }
+    }
+
+    // A lambda argument in a mapping is a slot of the expression, not a source field of the scan: analysis may give it
+    // a slot of the source tuple, which the scan does not read. Only the scan's source slots are listed for the mapped
+    // column, or the json scanner would refuse the plan.
+    @Test
+    public void testSourceSlotIdsOfSkipsLambdaArguments() {
+        DescriptorTable descTbl = new DescriptorTable();
+        TupleDescriptor srcDesc = descTbl.createTupleDescriptor("SrcTableDesc");
+        SlotDescriptor read = descTbl.addSlotDescriptor(srcDesc);
+        read.setType(IntegerType.INT);
+        SlotDescriptor lambdaSlot = descTbl.addSlotDescriptor(srcDesc);
+        lambdaSlot.setType(IntegerType.INT);
+        Expr expr = new ArithmeticExpr(ArithmeticExpr.Operator.ADD, new SlotRef(read),
+                new ArithmeticExpr(ArithmeticExpr.Operator.ADD,
+                        new SlotRef(new TableName(null, TableName.LAMBDA_FUNC_TABLE), "x"), new SlotRef(lambdaSlot)));
+        Assertions.assertEquals(List.of(read.getId().asInt()),
+                StreamLoadScanNode.sourceSlotIdsOf(expr, Set.of(read.getId().asInt())));
     }
 
     @Test

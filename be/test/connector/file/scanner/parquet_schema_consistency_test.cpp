@@ -94,18 +94,24 @@ std::string inferred_shape(const TypeDescriptor& type) {
 using Shapes = std::vector<std::pair<std::string, std::string>>; // (column name, shape)
 
 StatusOr<Shapes> resolve_native(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (data.size() < 12 || data.compare(data.size() - 4, 4, "PAR1") != 0) {
+    // The native resolver needs the footer only, even for files with large data pages.
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = in.tellg();
+    if (size < 12) return Status::Corruption("not a parquet file");
+    char trailer[8];
+    in.seekg(size - 8);
+    if (!in.read(trailer, 8) || std::memcmp(trailer + 4, "PAR1", 4) != 0) {
         return Status::Corruption("not a parquet file");
     }
     uint32_t metadata_length = 0;
-    memcpy(&metadata_length, data.data() + data.size() - 8, 4);
-    if (metadata_length > data.size() - 8) return Status::Corruption("bad footer length");
+    std::memcpy(&metadata_length, trailer, 4);
+    if (metadata_length > size - 8) return Status::Corruption("bad footer length");
+    std::string footer(metadata_length, '\0');
+    in.seekg(size - 8 - metadata_length);
+    if (!in.read(footer.data(), metadata_length)) return Status::Corruption("short footer read");
     tparquet::FileMetaData t_metadata;
-    RETURN_IF_ERROR(
-            deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(data.data()) + data.size() - 8 - metadata_length,
-                                   &metadata_length, TProtocolType::COMPACT, &t_metadata));
+    RETURN_IF_ERROR(deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(footer.data()), &metadata_length,
+                                           TProtocolType::COMPACT, &t_metadata));
     parquet::SchemaDescriptor schema;
     RETURN_IF_ERROR(schema.from_thrift(t_metadata.schema, true));
     Shapes shapes;

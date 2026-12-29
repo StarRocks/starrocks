@@ -74,7 +74,6 @@ public:
 
     int64_t get_written_rows() const { return _written_rows; }
 
-protected:
     // used in pipeline engine,
     // the former transform input chunk into multiple TFetchDataResult, the latter add TFetchDataResult
     // to queue whose consumers are rpc threads that invoke fetch_data rpc.

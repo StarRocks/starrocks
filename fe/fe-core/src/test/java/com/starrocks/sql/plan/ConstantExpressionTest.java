@@ -429,8 +429,8 @@ public class ConstantExpressionTest extends PlanTestBase {
         sql = "select (rand()+1)+1, (rand()+1)+1";
         plan = getFragmentPlan(sql);
         Assertions.assertTrue(plan.contains("  1:Project\n" +
-                "  |  <slot 2> : rand() + 1.0 + 1.0\n" +
-                "  |  <slot 3> : rand() + 1.0 + 1.0"));
+                "  |  <slot 2> : (rand() + 1.0) + 1.0\n" +
+                "  |  <slot 3> : (rand() + 1.0) + 1.0"));
 
         sql = "select rand() from t0 where rand() > 0";
         plan = getFragmentPlan(sql);

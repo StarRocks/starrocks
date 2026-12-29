@@ -828,39 +828,23 @@ TEST_F(ZoneMapIndexQualityJudgerTest, CompleteOverlap) {
 }
 
 TEST_F(ZoneMapIndexQualityJudgerTest, DifferentDataTypes) {
-    // Test with different data types to ensure the judger works correctly
+    // The quality judger copies string bounds from the serialized zone map as Slices.
+    for (LogicalType type : {TYPE_CHAR, TYPE_VARCHAR, TYPE_VARBINARY}) {
+        SCOPED_TRACE(type);
+        auto type_info = get_type_info(type);
+        auto disjoint = ZoneMapIndexQualityJudger::create(type_info.get(), 0.3, 3);
+        disjoint->feed(create_zone_map_pb("01", "10"));
+        disjoint->feed(create_zone_map_pb("11", "20"));
+        disjoint->feed(create_zone_map_pb("21", "30"));
+        ASSERT_EQ(CreateIndexDecision::Good, disjoint->make_decision());
 
-    // Test with INT type
-    TabletColumn int_column = create_int_key(0);
-    TypeInfoPtr int_type_info = get_type_info(int_column);
-    auto int_judger = ZoneMapIndexQualityJudger::create(int_type_info.get(), 0.3, 3);
-
-    // Create int zones with no overlap
-    ZoneMapPB int_zone1;
-    int_zone1.set_min("1");
-    int_zone1.set_max("10");
-    int_zone1.set_has_null(false);
-    int_zone1.set_has_not_null(true);
-
-    ZoneMapPB int_zone2;
-    int_zone2.set_min("11");
-    int_zone2.set_max("20");
-    int_zone2.set_has_null(false);
-    int_zone2.set_has_not_null(true);
-
-    ZoneMapPB int_zone3;
-    int_zone3.set_min("21");
-    int_zone3.set_max("30");
-    int_zone3.set_has_null(false);
-    int_zone3.set_has_not_null(true);
-
-    int_judger->feed(int_zone1);
-    int_judger->feed(int_zone2);
-    int_judger->feed(int_zone3);
-
-    // These int zones have no overlap, so overlap ratio = 0
-    // Since 0 <= 0.3, this should be a good index
-    ASSERT_EQ(CreateIndexDecision::Good, int_judger->make_decision());
+        // One overlapping pair out of three exceeds the 0.3 threshold.
+        auto overlapping = ZoneMapIndexQualityJudger::create(type_info.get(), 0.3, 3);
+        overlapping->feed(create_zone_map_pb("01", "10"));
+        overlapping->feed(create_zone_map_pb("09", "20"));
+        overlapping->feed(create_zone_map_pb("21", "30"));
+        ASSERT_EQ(CreateIndexDecision::Bad, overlapping->make_decision());
+    }
 }
 
 TEST_F(ZoneMapIndexQualityJudgerTest, BoundaryConditions) {

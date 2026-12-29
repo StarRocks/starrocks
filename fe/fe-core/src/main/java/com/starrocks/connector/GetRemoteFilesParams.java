@@ -47,6 +47,7 @@ public class GetRemoteFilesParams {
     // once a cap is reached, turning an oversized (partition, column) statistics scan into a bounded one.
     private long scanBytesCap = -1;
     private long scanFilesCap = -1;
+    private boolean scanWeighted = false;
     private long scanRowsCap = -1;
 
     // The scan node asking, -1 if none (statistics, metadata preparation). Only names the request in the profile;
@@ -70,6 +71,7 @@ public class GetRemoteFilesParams {
         this.usedForDelete = builder.usedForDelete;
         this.scanBytesCap = builder.scanBytesCap;
         this.scanFilesCap = builder.scanFilesCap;
+        this.scanWeighted = builder.scanWeighted;
         this.scanRowsCap = builder.scanRowsCap;
         this.scanNodeId = builder.scanNodeId;
     }
@@ -105,6 +107,7 @@ public class GetRemoteFilesParams {
                 .setUsedForDelete(usedForDelete)
                 .setScanBytesCap(scanBytesCap)
                 .setScanFilesCap(scanFilesCap)
+                .setScanWeighted(scanWeighted)
                 .setScanRowsCap(scanRowsCap)
                 .setScanNodeId(scanNodeId);
         if (isRecursive.isPresent()) {
@@ -219,6 +222,12 @@ public class GetRemoteFilesParams {
         return scanBytesCap > 0 || scanFilesCap > 0 || scanRowsCap > 0;
     }
 
+    // True when a capped statistics scan should pick a size-aware weighted sample (the external histogram job):
+    // the largest files are read for certain and every read row carries its weight in the sample weight column.
+    public boolean isScanWeighted() {
+        return scanWeighted;
+    }
+
     public static class Builder {
         private List<PartitionKey> partitionKeys;
         private List<String> partitionNames;
@@ -236,6 +245,7 @@ public class GetRemoteFilesParams {
         private boolean usedForDelete = false;
         private long scanBytesCap = -1;
         private long scanFilesCap = -1;
+        private boolean scanWeighted = false;
         private long scanRowsCap = -1;
         private int scanNodeId = -1;
 
@@ -311,6 +321,11 @@ public class GetRemoteFilesParams {
 
         public Builder setScanBytesCap(long scanBytesCap) {
             this.scanBytesCap = scanBytesCap;
+            return this;
+        }
+
+        public Builder setScanWeighted(boolean scanWeighted) {
+            this.scanWeighted = scanWeighted;
             return this;
         }
 

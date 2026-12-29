@@ -27,7 +27,7 @@ SQL AI 函数使用的 `openai` 和 `dashscope` Provider 均支持 HTTP 和 HTTP
 
 ## 权限
 
-创建或管理 Provider 需要 SYSTEM `OPERATE` 权限。通过 AI 函数调用 Provider，同时需要相应的 [AI 函数权限](../../../sql-functions/ai-functions/ai_functions.mdx#ai-function-privileges)和该 AI PROVIDER 的 `USAGE` 权限。创建 Provider 不会自动授予普通用户使用权限。
+创建 Provider 需要 `SYSTEM` 级别的 `CREATE AI PROVIDER` 权限；修改和删除 Provider 分别需要对应 `AI PROVIDER` 上的 `ALTER` 和 `DROP` 权限；设置默认 Provider 需要 `SYSTEM` 级别的 `OPERATE` 权限。通过 AI 函数调用 Provider，同时需要相应的 [AI 函数权限](../../../sql-functions/ai-functions/ai_functions.mdx#ai-函数权限)和该 AI PROVIDER 的 `USAGE` 权限。创建 Provider 不会自动授予普通用户使用权限。
 
 ## 语法
 
@@ -49,7 +49,7 @@ PROPERTIES (
 
 | 参数            | 说明                                                                                                |
 | --------------- | --------------------------------------------------------------------------------------------------- |
-| `provider_name` | provider 名称。用于 `SET ... AS DEFAULT AI PROVIDER`，并显示在 `SHOW AI PROVIDERS` 中。              |
+| `provider_name` | provider 名称。用于 `SET ... AS DEFAULT AI PROVIDER`，并显示在 `SHOW AI PROVIDERS` 中。有关命名要求，参见[系统限制](../../../System_limit.md)。 |
 | `TYPE`          | `embedding` 或 `chat`。决定允许哪些属性，以及该 provider 可成为哪个类型的默认值。          |
 | `COMMENT`       | 可选注释。                                                                                          |
 | `PROPERTIES`    | `"key" = "value"` 形式的配置。允许的 key 取决于 `TYPE`（见下）。其它 key 会被拒绝。                  |
@@ -78,7 +78,7 @@ PROPERTIES (
 | `embedding` | 文本向量 | `/api/v1/services/embeddings/text-embedding/text-embedding` |
 | `embedding` | 多模态向量 | `/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding` |
 
-各端点可接受的输入见[媒体支持表](../../../sql-functions/ai-functions/ai_functions.mdx#file-input)。多模态向量模型的格式限制见[百炼多模态向量 API](https://help.aliyun.com/zh/model-studio/multimodal-embedding-api-reference)。
+各端点可接受的输入见[媒体支持表](../../../sql-functions/ai-functions/ai_functions.mdx#file-输入支持范围)。多模态向量模型的格式限制见[百炼多模态向量 API](https://help.aliyun.com/zh/model-studio/multimodal-embedding-api-reference)。
 
 ## 示例
 

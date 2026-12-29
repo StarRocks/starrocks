@@ -208,6 +208,14 @@ else
         fi
 
         # set trimStackTrace to false to show full stack when debugging specified class or case
-        ${MVN_CMD} verify -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DtrimStackTrace=false -D test="$TEST_NAME" -T $PARALLEL
+        # The wrapper runs the same Maven command, then prints one FE_UT_CASE line per test case
+        # from the Surefire reports written by this run. It always exits with Maven's exit code.
+        FE_UT_CASE_TIMING="${STARROCKS_HOME}/build-support/fe_ut_case_timing.py"
+        if [ -f "${FE_UT_CASE_TIMING}" ] && command -v ${PYTHON:-python3} >/dev/null 2>&1; then
+            ${PYTHON:-python3} "${FE_UT_CASE_TIMING}" --root "${STARROCKS_HOME}/fe" -- \
+                ${MVN_CMD} verify -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DtrimStackTrace=false -D test="$TEST_NAME" -T $PARALLEL
+        else
+            ${MVN_CMD} verify -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DtrimStackTrace=false -D test="$TEST_NAME" -T $PARALLEL
+        fi
     fi
 fi

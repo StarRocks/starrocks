@@ -540,7 +540,7 @@ Status BinaryPlainPageDecoder<Type>::read_by_rowids(const ordinal_t first_ordina
     SliceContainerAdaptor adaptor(slices, total);
     if (column->append_strings(adaptor)) {
         *count = total;
-        if constexpr (Type == TYPE_GEOGRAPHY || Type == TYPE_GEOMETRY) {
+        if constexpr (lt_is_geo<Type>) {
             if (total != 0) {
                 TEST_SYNC_POINT_CALLBACK("BinaryPlainPageDecoder::read_by_rowids:geo", count);
             }
@@ -552,7 +552,7 @@ Status BinaryPlainPageDecoder<Type>::read_by_rowids(const ordinal_t first_ordina
 
 template <LogicalType Type>
 bool BinaryPlainPageDecoder<Type>::supports_read_by_rowids() const {
-    return Type == TYPE_VARCHAR || Type == TYPE_GEOGRAPHY || Type == TYPE_GEOMETRY;
+    return Type == TYPE_VARCHAR || lt_is_geo<Type>;
 }
 
 template class BinaryPlainPageDecoder<TYPE_CHAR>;

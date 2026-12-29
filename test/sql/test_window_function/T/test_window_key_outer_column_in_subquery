@@ -1,0 +1,24 @@
+-- name: test_window_key_outer_column_in_subquery
+CREATE TABLE t (
+  k INT NOT NULL,
+  g INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE u (
+  k INT NOT NULL,
+  h INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 1);
+INSERT INTO u VALUES (1, 5), (2, 6);
+
+-- an outer-query column in a window key of a subquery is a correlation outside the WHERE clause
+SELECT k FROM t WHERE k IN (SELECT row_number() OVER (ORDER BY t.g) FROM u);
+SELECT k, k IN (SELECT row_number() OVER (ORDER BY t.g) FROM u) FROM t;
+SELECT k, (SELECT max(h) OVER (PARTITION BY t.g) FROM u ORDER BY h LIMIT 1) FROM t ORDER BY k;
+SELECT k, k IN (SELECT row_number() OVER (PARTITION BY t.g ORDER BY u.h) FROM u) FROM t ORDER BY k;
+SELECT k FROM t WHERE (k, g) IN (SELECT DISTINCT row_number() OVER (ORDER BY g), 1);
+
+-- a local window key still works
+SELECT k, k IN (SELECT row_number() OVER (ORDER BY u.h) FROM u) FROM t ORDER BY k;
+
+DROP TABLE t;
+DROP TABLE u;

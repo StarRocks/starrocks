@@ -31,6 +31,7 @@
 #include <thread>
 #include <unordered_set>
 
+#include "base/concurrency/await.h"
 #include "base/concurrency/countdown_latch.h"
 #include "base/failpoint/fail_point.h"
 #include "base/utility/defer_op.h"
@@ -40,6 +41,20 @@
 namespace starrocks {
 
 namespace {
+
+// Each cleanup test populates a single endpoint. A lookup would renew its deadline.
+template <typename Cache>
+void wait_for_eviction(Cache& cache) {
+    const auto expiry = std::chrono::steady_clock::now() + std::chrono::seconds(config::brpc_stub_expire_s);
+    // Eviction is only a wakeup hint. Even on timeout, check the original lookup below.
+    Awaitility().timeout(2 * 1000 * 1000).until([&] {
+        if (std::chrono::steady_clock::now() < expiry) {
+            return false;
+        }
+        std::unique_lock lock(cache._lock, std::try_to_lock);
+        return lock.owns_lock() && cache._stub_map.empty();
+    });
+}
 
 // Binds a local port without listening on it, so that connections to the port are refused.
 class RefusingPort {
@@ -208,7 +223,7 @@ TEST_F(BrpcStubCacheTest, test_cleanup) {
     auto stub2 = cache.get_stub(address);
     ASSERT_EQ(stub2, stub1);
 
-    sleep(2);
+    wait_for_eviction(cache);
     auto stub3 = cache.get_stub(address);
     ASSERT_NE(stub3, stub1);
 }
@@ -226,7 +241,7 @@ TEST_F(BrpcStubCacheTest, test_lake_cleanup) {
     ASSERT_TRUE(stub1.ok());
     ASSERT_EQ(*stub2, *stub1);
 
-    sleep(2);
+    wait_for_eviction(cache);
     auto stub3 = cache.get_stub(hostname, port);
     ASSERT_NE(*stub3, *stub1);
 }
@@ -243,7 +258,7 @@ TEST_F(BrpcStubCacheTest, test_http_cleanup) {
     auto stub2 = cache.get_http_stub(address);
     ASSERT_EQ(*stub2, *stub1);
 
-    sleep(2);
+    wait_for_eviction(cache);
     auto stub3 = cache.get_http_stub(address);
     ASSERT_NE(*stub3, *stub1);
 }
@@ -761,7 +776,7 @@ TEST_F(BrpcStubCacheTest, idle_pool_is_evicted_after_expiry) {
 
     // Hold no reference to the pool (a stub does not reference its pool). After the idle window the cleanup task
     // evicts the map entry, so a fresh lookup builds an empty pool.
-    sleep(2);
+    wait_for_eviction(cache);
     auto fresh = cache.get_or_create_pool(endpoint);
     ASSERT_NE(nullptr, fresh);
     ASSERT_TRUE(fresh->snapshot_stubs().empty());

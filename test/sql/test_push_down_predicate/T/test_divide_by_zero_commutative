@@ -1,0 +1,12 @@
+-- name: test_divide_by_zero_commutative
+create table t_div0 (
+    k int NULL,
+    v bigint NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num' = '1');
+insert into t_div0 values (1, 0), (2, 1), (3, 6), (4, NULL);
+select k from t_div0 where v / 0 = 0 order by k;
+select k from t_div0 where v / 0 > -1 order by k;
+select k from t_div0 where v / -0.0 = 0 order by k;
+select k from t_div0 where v / 0 is null order by k;
+select k from t_div0 where v / 2 = 3 order by k;
+select k from t_div0 where v / -2 < 0 order by k;

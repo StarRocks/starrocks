@@ -16,7 +16,6 @@ package com.starrocks.connector.iceberg;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.connector.exception.StarRocksConnectorException;
-import com.starrocks.connector.iceberg.cost.IcebergFileStats;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.SlotId;
 import com.starrocks.qe.ConnectContext;
@@ -81,14 +80,10 @@ public class IcebergUtilTest {
                 Map.of(1, upperBounds.get(1), 2, Conversions.toByteBuffer(Types.IntegerType.get(), 9)),
                 Map.of(1, (long) 0, 2, (long) 0), Map.of(1, (long) 10, 2, (long) 10),
                 List.of(idSlot, slot)).isEmpty());
-        Assertions.assertTrue(IcebergFileStats.toMap(
-                Map.of(1, Types.TimestampType.withoutZone()), lowerBounds).isEmpty());
 
         // 8-byte timestamp bounds and 4-byte int->long bounds are still decoded.
         var tsBound = Conversions.toByteBuffer(Types.TimestampType.withoutZone(), 1_700_000_000_000_000L);
         Assertions.assertFalse(IcebergUtil.isPromotedDateBound(Types.TimestampType.withoutZone(), tsBound));
-        Assertions.assertEquals(1_700_000_000_000_000L, IcebergFileStats.toMap(
-                Map.of(1, Types.TimestampType.withoutZone()), Map.of(1, tsBound)).get(1));
         Assertions.assertFalse(IcebergUtil.isPromotedDateBound(Types.LongType.get(),
                 Conversions.toByteBuffer(Types.IntegerType.get(), 7)));
     }

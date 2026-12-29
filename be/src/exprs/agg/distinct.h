@@ -691,8 +691,8 @@ template <LogicalType LT, LogicalType SumLT, int compute_bits,
           template <LogicalType X, LogicalType Y, bool, typename = guard::Guard> class TDistinctAggState,
           typename T = RunTimeCppType<LT>>
 struct TFusedMultiDistinctFunction final
-        : public AggregateFunctionBatchHelper<
-                  TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>,
+        : public UnaryAggregateFunctionBatchHelper<
+                  LT, TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>,
                   TFusedMultiDistinctFunction<LT, SumLT, compute_bits, TDistinctAggState, T>> {
     using State = TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>;
     using InputColumn = RunTimeColumnType<LT>;
@@ -765,8 +765,8 @@ struct TFusedMultiDistinctFunction final
         }
     }
 
-    void update(FunctionContext* ctx, const Column** columns, AggDataPtr state, size_t row_num) const override {
-        this->data(state).update(ctx->mem_pool(), GetContainer<LT>::get_data(columns[0], row_num));
+    void update_value(FunctionContext* ctx, const Column** columns, AggDataPtr state, const auto& value) const {
+        this->data(state).update(ctx->mem_pool(), value);
     }
 
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,

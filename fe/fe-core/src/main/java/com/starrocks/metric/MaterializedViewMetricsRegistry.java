@@ -20,11 +20,16 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvId;
+import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.Task;
@@ -182,6 +187,58 @@ public class MaterializedViewMetricsRegistry {
             gauge.setValue(entry.getValue());
             visitor.visit(gauge);
         }
+    }
+
+    // Count the visible synchronous materialized views that queries cannot use, by state; a definition that has not
+    // been resolved yet counts as unresolvable, as loads treat it. Only tables with more than one index can have such
+    // a view, and each is read under its own READ lock because resolving a definition replaces its index meta. Like
+    // the per-MV gauges, a table whose lock is not free at once is skipped, so a writer never stalls the scrape.
+    public static void collectSyncMvInactiveCount(MetricVisitor visitor) {
+        long definitionChanged = 0;
+        long unresolvable = 0;
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        for (String dbName : globalStateMgr.getLocalMetastore().listDbNames(new ConnectContext())) {
+            Database db = globalStateMgr.getLocalMetastore().getDb(dbName);
+            if (db == null) {
+                continue;
+            }
+            for (Table table : globalStateMgr.getLocalMetastore().getTables(db.getId())) {
+                if (!table.isOlapOrCloudNativeTable() || ((OlapTable) table).getIndexMetaIdToMeta().size() <= 1) {
+                    continue;
+                }
+                OlapTable olapTable = (OlapTable) table;
+                Locker locker = new Locker();
+                if (!locker.tryLockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ, 1,
+                        TimeUnit.MILLISECONDS)) {
+                    continue;
+                }
+                try {
+                    for (MaterializedIndexMeta meta : olapTable.getVisibleIndexMetas()) {
+                        if (meta.getIndexMetaId() == olapTable.getBaseIndexMetaId() || meta.isSyncMvUsable()) {
+                            continue;
+                        }
+                        MaterializedIndexMeta.SyncMvStatus status = meta.getSyncMvStatus();
+                        if (status != null && status.state() == MaterializedIndexMeta.SyncMvState.DEFINITION_CHANGED) {
+                            definitionChanged++;
+                        } else {
+                            unresolvable++;
+                        }
+                    }
+                } finally {
+                    locker.unLockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ);
+                }
+            }
+        }
+        visitSyncMvInactiveCount(visitor, "definition_changed", definitionChanged);
+        visitSyncMvInactiveCount(visitor, "unresolvable", unresolvable);
+    }
+
+    private static void visitSyncMvInactiveCount(MetricVisitor visitor, String state, long count) {
+        GaugeMetricImpl<Long> gauge = new GaugeMetricImpl<>("mv_sync_inactive_count", Metric.MetricUnit.NOUNIT,
+                "current number of synchronous materialized views that queries cannot use, by state");
+        gauge.addLabel(new MetricLabel("state", state));
+        gauge.setValue(count);
+        visitor.visit(gauge);
     }
 
     // Fleet-level aggregate of the per-MV refresh counters, bumped at the same job-terminal hook so it equals

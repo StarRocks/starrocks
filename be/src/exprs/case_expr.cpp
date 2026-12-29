@@ -42,7 +42,10 @@ namespace starrocks {
 
 Expr* VectorizedCaseExprFactory::from_thrift(const starrocks::TExprNode& node) {
     LogicalType resultType = TypeDescriptor::from_thrift(node.type).type;
-    LogicalType whenType = thrift_to_type(node.child_type);
+    // child_type has no value for an ARRAY / MAP / STRUCT case value, whose type comes in child_type_desc.
+    // An FE that does not send child_type_desc leaves child_type INVALID_TYPE, which is rejected below.
+    LogicalType whenType = node.__isset.child_type_desc ? TypeDescriptor::from_thrift(node.child_type_desc).type
+                                                        : thrift_to_type(node.child_type);
     if (resultType == TYPE_NULL) {
         resultType = TYPE_BOOLEAN;
     }

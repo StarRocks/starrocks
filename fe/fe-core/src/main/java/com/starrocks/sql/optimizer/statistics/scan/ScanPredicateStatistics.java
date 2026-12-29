@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.google.common.collect.ImmutableList;
+import com.starrocks.common.Pair;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
@@ -27,12 +28,15 @@ import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.statistic.StatisticUtils;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
@@ -85,13 +89,73 @@ public final class ScanPredicateStatistics {
             return estimator.apply(ImmutableList.of(selectivityPredicate),
                     narrowRemovedPredicateColumns(predicate, selectivityPredicate, statistics));
         }
-        Statistics estimated = estimator.apply(ImmutableList.of(selectivityPredicate), statistics);
         if (selectivityPredicate == predicate) {
-            return estimated;
+            return estimator.apply(ImmutableList.of(selectivityPredicate), statistics);
         }
+        Statistics estimated = estimator.apply(ImmutableList.of(selectivityPredicate),
+                withHistogramsInRemovedRanges(predicate, selectivityPredicate, statistics));
         ScalarOperator refinePredicate = withoutFullyAppliedExpressions(predicate, selectivityPredicate, operator);
         return refinePredicate == null ? estimated
                 : keepRemovedPredicateColumnStatistics(refinePredicate, selectivityPredicate, statistics, estimated);
+    }
+
+    // The scan statistics with each column that both a removed range (column op constant) and a kept conjunct fall on
+    // narrowed to that range, its histogram clipped to it: the row count holds the rows of the range only, so a kept
+    // conjunct (e.g. ts NOT IN (...) next to an applied ts >= ...) takes its share of those, not of the whole table's.
+    // The range dropped the NULLs of the column too. Row count and NDV stay.
+    private static Statistics withHistogramsInRemovedRanges(ScalarOperator predicate, ScalarOperator kept,
+                                                            Statistics scanStatistics) {
+        List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
+        ColumnRefSet keptColumns = kept.getUsedColumns();
+        Map<ColumnRefOperator, Pair<Double, Double>> ranges = new HashMap<>();
+        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+            if (keptConjuncts.contains(conjunct) || !isRange(conjunct)
+                    || !(conjunct.getChild(0) instanceof ColumnRefOperator column) || !keptColumns.contains(column)
+                    || !(conjunct.getChild(1) instanceof ConstantOperator constant)) {
+                continue;
+            }
+            Optional<Double> value =
+                    StatisticUtils.convertStatisticsToDouble(constant.getType(), constant.toString());
+            if (value.isEmpty()) {
+                continue;
+            }
+            // an open end is the closest value inside it, so the rows of the constant itself are clipped
+            Pair<Double, Double> range = switch (((BinaryPredicateOperator) conjunct).getBinaryType()) {
+                case GE -> Pair.create(value.get(), Double.POSITIVE_INFINITY);
+                case GT -> Pair.create(Math.nextUp(value.get()), Double.POSITIVE_INFINITY);
+                case LE -> Pair.create(Double.NEGATIVE_INFINITY, value.get());
+                default -> Pair.create(Double.NEGATIVE_INFINITY, Math.nextDown(value.get()));
+            };
+            ranges.merge(column, range,
+                    (a, b) -> Pair.create(Math.max(a.first, b.first), Math.min(a.second, b.second)));
+        }
+        Statistics.Builder builder = null;
+        for (Map.Entry<ColumnRefOperator, Pair<Double, Double>> entry : ranges.entrySet()) {
+            ColumnRefOperator column = entry.getKey();
+            ColumnStatistic statistic = scanStatistics.getColumnStatistics().get(column);
+            if (statistic == null || statistic.getHistogram() == null) {
+                continue;
+            }
+            double min = Math.max(statistic.getMinValue(), entry.getValue().first);
+            double max = Math.min(statistic.getMaxValue(), entry.getValue().second);
+            if (column.getType().isFixedPointType()) {
+                // the ends an integer column can take: id < 100 ends at 99
+                min = Math.ceil(min);
+                max = Math.floor(max);
+            }
+            if (!(min <= max)) {
+                continue;
+            }
+            Histogram clipped = ScanStatsCombiner.clipHistogram(statistic.getHistogram(), min, max, column.getType());
+            if (builder == null) {
+                builder = Statistics.buildFrom(scanStatistics);
+            }
+            builder.addColumnStatistic(column, ColumnStatistic.buildFrom(statistic).setNullsFraction(0)
+                    .setMinValue(min).setMaxValue(max)
+                    .setHistogram(ScanStatsCombiner.histogramForRows(clipped, scanStatistics.getOutputRowCount(), 0))
+                    .build());
+        }
+        return builder == null ? scanStatistics : builder.build();
     }
 
     // The removed conjuncts whose refinement of their columns the estimator can derive, null when none is left:

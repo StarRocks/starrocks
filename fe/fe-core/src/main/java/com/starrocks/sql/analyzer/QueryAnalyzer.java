@@ -104,6 +104,7 @@ import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CaseWhenClause;
+import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
 import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.ast.expression.Expr;
@@ -213,6 +214,8 @@ public class QueryAnalyzer {
     public void preResolvePaimonWriteTarget(StatementBase statement) {
         if (statement instanceof InsertStmt insertStmt) {
             preResolvePaimonInsertTarget(insertStmt);
+        } else if (statement instanceof UpdateStmt updateStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(updateStmt.getTableRef(), true, true);
         } else if (statement instanceof DeleteStmt deleteStmt) {
             new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(deleteStmt.getTableRef(), true, true);
         }
@@ -1382,6 +1385,11 @@ public class QueryAnalyzer {
                 // similarly, we can join on table_a.col_map['a'] = table_b.col_map['a'],
                 // and table_a.col_struct.a = table_b.col_struct.a
                 checkJoinEqual(joinEqual);
+
+                if (HintNode.HINT_JOIN_SKEW.equals(join.getJoinHint()) &&
+                        session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1()) {
+                    checkSkewColumnInJoinEquality(join, joinEqual, joinScope);
+                }
             } else {
                 if (!isFullOuterJoinUsing) {
                     if (join.getJoinOp().isOuterJoin() || join.getJoinOp().isSemiAntiJoin() || join.getJoinOp().isAsofJoin()) {
@@ -1424,6 +1432,10 @@ public class QueryAnalyzer {
                 RelationFields joinedFields = leftScope.getRelationFields().joinWith(rightScope.getRelationFields());
                 scope = new Scope(RelationId.of(join), createJoinRelationFields(joinedFields, join, leftScope, rightScope));
             }
+            if (join.getRight() instanceof TableFunctionRelation tableFunctionRelation
+                    && tableFunctionRelation.getIsArrayJoin()) {
+                scope = shadowArrayJoinedColumns(join, scope, leftScope, rightScope);
+            }
             scope.setParent(parentScope);
             join.setScope(scope);
 
@@ -1431,6 +1443,26 @@ public class QueryAnalyzer {
             collector.process(join, scope);
 
             return scope;
+        }
+
+        // In ClickHouse, `SELECT arr FROM t ARRAY JOIN arr` (or `ARRAY JOIN arr AS arr`) reads the expanded
+        // element: an ARRAY JOIN output hides the left-side column of the same name from unqualified references
+        // and from an unqualified *. The join scope lists the left fields first, then the ARRAY JOIN outputs.
+        // The hidden fields are copies, so the left relation's own scope is left as it was.
+        private Scope shadowArrayJoinedColumns(JoinRelation join, Scope scope, Scope leftScope, Scope rightScope) {
+            Set<String> outputNames = rightScope.getRelationFields().getAllFields().stream()
+                    .map(field -> field.getName().toLowerCase())
+                    .collect(Collectors.toSet());
+            List<Field> fields = scope.getRelationFields().getAllFields();
+            int leftFieldCount = leftScope.getRelationFields().size();
+            Preconditions.checkState(fields.size() == leftFieldCount + rightScope.getRelationFields().size());
+            List<Field> shadowed = new ArrayList<>(fields.size());
+            for (int i = 0; i < fields.size(); i++) {
+                Field field = fields.get(i);
+                boolean hidden = i < leftFieldCount && outputNames.contains(field.getName().toLowerCase());
+                shadowed.add(hidden ? field.shadowedByArrayJoin() : field);
+            }
+            return new Scope(RelationId.of(join), new RelationFields(shadowed));
         }
 
         private List<Field> getFieldsWithNullable(Scope scope) {
@@ -1604,6 +1636,40 @@ public class QueryAnalyzer {
             return resultType;
         }
 
+        /**
+         * The salting skew join rewrite (enable_optimize_skew_join_v1) salts the join on the ON equality whose one
+         * side is the skew column, and fails in the optimizer when there is none. Check here that there is such an
+         * equality (a cast around the column is allowed), so that an unusable hint is reported the same way
+         * whatever the optimizer later does to the join. The broadcast-based skew join
+         * (enable_optimize_skew_join_v2) is not checked: it plans a plain shuffle join when the hint cannot be used.
+         */
+        private void checkSkewColumnInJoinEquality(JoinRelation join, Expr onPredicate, Scope joinScope) {
+            SlotRef skewColumn = (SlotRef) join.getSkewColumn();
+            for (Expr conjunct : AnalyzerUtils.extractConjuncts(onPredicate)) {
+                if (!(conjunct instanceof BinaryPredicate predicate) || !predicate.getOp().isEquivalence()) {
+                    continue;
+                }
+                for (Expr side : predicate.getChildren()) {
+                    while (side instanceof CastExpr) {
+                        side = side.getChild(0);
+                    }
+                    if (side instanceof SlotRef slot && isSameColumn(slot, skewColumn, joinScope)) {
+                        return;
+                    }
+                }
+            }
+            // name the column as written: the analyzed form is qualified with the database
+            String columnName = skewColumn.getQualifiedName() != null ?
+                    skewColumn.getQualifiedName().toString() : skewColumn.getColumnName();
+            throw new SemanticException(String.format("Skew join column %s must be one side of an equality in the " +
+                    "ON clause: the skew join is salted on that equality", columnName), skewColumn.getPos());
+        }
+
+        private boolean isSameColumn(SlotRef slot, SlotRef column, Scope scope) {
+            return scope.resolveField(slot).getField() == scope.resolveField(column).getField() &&
+                    Objects.equals(slot.getUsedStructFieldPos(), column.getUsedStructFieldPos());
+        }
+
         private void analyzeJoinHints(JoinRelation join, Scope leftScope, Scope rightScope) {
             if (HintNode.HINT_JOIN_BROADCAST.equals(join.getJoinHint())) {
                 if (join.getJoinOp() == JoinOperator.RIGHT_OUTER_JOIN
@@ -1612,10 +1678,10 @@ public class QueryAnalyzer {
                         || join.getJoinOp() == JoinOperator.RIGHT_ANTI_JOIN) {
                     throw new SemanticException(join.getJoinOp().toString() + " does not support BROADCAST.");
                 }
-            } else if (HintNode.HINT_JOIN_SHUFFLE.equals(join.getJoinHint())) {
+            } else if (HintNode.isShuffleJoinHint(join.getJoinHint())) {
                 if (join.getJoinOp() == JoinOperator.CROSS_JOIN ||
                         (join.getJoinOp() == JoinOperator.INNER_JOIN && join.getOnPredicate() == null)) {
-                    throw new SemanticException("CROSS JOIN does not support SHUFFLE.");
+                    throw new SemanticException("CROSS JOIN does not support " + join.getJoinHint() + ".");
                 }
             } else if (HintNode.HINT_JOIN_BUCKET.equals(join.getJoinHint()) ||
                     HintNode.HINT_JOIN_COLOCATE.equals(join.getJoinHint())) {
@@ -1660,6 +1726,12 @@ public class QueryAnalyzer {
             }
 
             Scope queryOutputScope = process(subquery.getQueryStatement(), context);
+            // An ORDER BY without LIMIT does not change what a derived table returns, so it is dropped -- after the
+            // query has been analyzed with it, so that an ORDER BY on an unknown column is still an error
+            QueryRelation subqueryRelation = subquery.getQueryStatement().getQueryRelation();
+            if (!subqueryRelation.hasLimit() && subqueryRelation.hasOrderByClause()) {
+                subqueryRelation.setOrderBy(new ArrayList<>());
+            }
 
             ImmutableList.Builder<Field> outputFields = ImmutableList.builder();
 
@@ -1702,7 +1774,22 @@ public class QueryAnalyzer {
                 return;
             }
             List<Expr> outputExpressions = query.getOutputExpression();
-            for (OrderByElement orderByElement : query.getOrderBy()) {
+            List<OrderByElement> orderByElements = query.getOrderBy();
+            if (orderByElements.stream().anyMatch(OrderByElement::isOrderByAll)) {
+                // ORDER BY ALL is ORDER BY 1, ..., n over the output columns, as SelectAnalyzer expands it for a SELECT
+                if (orderByElements.size() > 1) {
+                    throw new SemanticException("ORDER BY ALL cannot be used with other ORDER BY elements",
+                            orderByElements.get(0).getPos());
+                }
+                OrderByElement all = orderByElements.get(0);
+                orderByElements = new ArrayList<>();
+                for (int i = 1; i <= outputExpressions.size(); i++) {
+                    orderByElements.add(new OrderByElement(new IntLiteral(i, all.getPos()), all.getIsAsc(),
+                            all.getNullsFirstParam(), all.getPos()));
+                }
+                query.setOrderBy(orderByElements);
+            }
+            for (OrderByElement orderByElement : orderByElements) {
                 Expr expression = orderByElement.getExpr();
                 AnalyzerUtils.verifyNoGroupingFunctions(expression, "ORDER BY");
                 // like the ORDER BY of a SELECT: this ORDER BY is translated without a plan to attach a subquery to
@@ -1977,12 +2064,18 @@ public class QueryAnalyzer {
                 }
             }
 
+            List<String> columnNames = node.getColumnOutputNames();
+            if (columnNames.size() != outputTypes.length) {
+                throw new SemanticException("In definition of view, derived table or common table expression, " +
+                        "VALUES list and column names list have different column counts", node.getPos());
+            }
+
             List<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
                 Expr firstValue = rows.isEmpty() ? null : rows.get(0).get(fieldIdx);
                 // A column containing only DEFAULT keeps the placeholder's analyzed type until INSERT planning.
                 Type outputType = outputTypes[fieldIdx] == null ? firstValue.getType() : outputTypes[fieldIdx];
-                fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputType,
+                fields.add(new Field(columnNames.get(fieldIdx), outputType,
                         node.getResolveTableName(), firstValue,
                         true, nullableColumns[fieldIdx]));
             }
@@ -2199,8 +2292,9 @@ public class QueryAnalyzer {
                         Arrays.stream(argTypes).map(Object::toString).collect(Collectors.joining(",")));
             }
 
-            TableFunction tableFunction = (TableFunction) fn;
+            TableFunction tableFunction = (TableFunction) fn.copy();
             tableFunction.setIsLeftJoin(node.getIsLeftJoin());
+            tableFunction.setIsArrayJoin(node.getIsArrayJoin());
             node.setTableFunction(tableFunction);
             node.setChildExpressions(childExpressions);
 
@@ -2466,7 +2560,7 @@ public class QueryAnalyzer {
          */
         @Override
         public Void visitUpdateStatement(UpdateStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitUpdateStatement(node, context);
             }
@@ -2966,6 +3060,11 @@ public class QueryAnalyzer {
                     Pair<Table, MaterializedIndexMeta> materializedIndex =
                             materializedIndexes.isEmpty() ? null : materializedIndexes.get(0);
                     if (materializedIndex != null) {
+                        if (!materializedIndex.second.isSyncMvUsable()) {
+                            // No reason here: analysis runs before authorization. SHOW MATERIALIZED VIEWS has it.
+                            throw new SemanticException("Synchronous materialized view %s is not available; "
+                                    + "see SHOW MATERIALIZED VIEWS", indexName);
+                        }
                         Table mvTable = materializedIndex.first;
                         Preconditions.checkState(mvTable != null);
                         Preconditions.checkState(mvTable instanceof OlapTable);
@@ -3083,7 +3182,7 @@ public class QueryAnalyzer {
     // eg: select trim(c1) as a, trim(c2) as b, concat(a,',', b) from t1
     // Note: alias in where clause is not handled now
     // eg: select trim(c1) as a, trim(c2) as b, concat(a,',', b) from t1 where a != 'x'
-    private static class RewriteAliasVisitor implements AstVisitorExtendInterface<Expr, Void> {
+    static class RewriteAliasVisitor implements AstVisitorExtendInterface<Expr, Void> {
         private final Map<String, Expr> aliases = new HashMap<>();
         private final Set<String> aliasesMaybeAmbiguous = new HashSet<>();
         private final Map<String, Expr> resolvedAliases = new HashMap<>();

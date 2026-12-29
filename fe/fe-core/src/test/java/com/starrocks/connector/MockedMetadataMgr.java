@@ -20,14 +20,20 @@ import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.server.TemporaryTableMgr;
+import com.starrocks.sql.optimizer.dump.ExternalScanStatsRecord;
+import com.starrocks.sql.optimizer.dump.ReplayScanStatsSources;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 public class MockedMetadataMgr extends MetadataMgr {
     private final Map<String, ConnectorMetadata> metadatas = new HashMap<>();
     private final LocalMetastore localMetastore;
+    // what the statistics sources answered per external scan in the query dump being replayed; empty otherwise
+    private Map<String, List<ExternalScanStatsRecord>> replayScanStatistics = Map.of();
 
     public MockedMetadataMgr(LocalMetastore localMetastore, ConnectorMgr connectorMgr) {
         super(localMetastore, new TemporaryTableMgr(), connectorMgr, new ConnectorTblMetaInfoMgr());
@@ -40,6 +46,16 @@ public class MockedMetadataMgr extends MetadataMgr {
 
     public void unregisterMockedMetadata(String catalogName) {
         metadatas.remove(catalogName);
+    }
+
+    public void setReplayScanStatistics(Map<String, List<ExternalScanStatsRecord>> records) {
+        this.replayScanStatistics = records == null ? Map.of() : records;
+    }
+
+    @Override
+    protected ScanStatsSources scanStatsSources() {
+        ScanStatsSources sources = super.scanStatsSources();
+        return replayScanStatistics.isEmpty() ? sources : new ReplayScanStatsSources(sources, replayScanStatistics);
     }
 
     @Override

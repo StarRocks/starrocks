@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/concurrency/once.h"
 #include "cache/mem_cache/page_handle.h"
@@ -56,6 +57,7 @@
 namespace starrocks {
 
 class ColumnAccessPath;
+class ColumnPredicate;
 class TabletSchema;
 class ShortKeyIndexDecoder;
 
@@ -233,8 +235,14 @@ public:
     // True only after a successful footer open; a metadata cache entry may still be opening.
     bool has_opened() const { return invoked(_open_once); }
 
-    Status new_inverted_index_iterator(uint32_t cid, InvertedIndexIterator** iter, const SegmentReadOptions& opts,
-                                       const IndexReadOptions& index_opt);
+    // Use the same predicate check when warming GIN roots and opening the scan iterator.
+    static bool can_use_builtin_inverted_index(const TabletIndex& index,
+                                               const std::vector<const ColumnPredicate*>& predicates);
+
+    // Pass all predicates on this column for a scan. Direct postings readers have no predicates.
+    Status new_inverted_index_iterator(uint32_t ucid, InvertedIndexIterator** iter, const SegmentReadOptions& opts,
+                                       const IndexReadOptions& index_opt,
+                                       const std::vector<const ColumnPredicate*>& predicates = {});
 
     const ShortKeyIndexDecoder* decoder() const { return _sk_index_decoder.get(); }
 

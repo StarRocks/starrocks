@@ -54,6 +54,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -472,6 +473,14 @@ public class TabletReshardJobMgr extends LeaderDaemon implements GsonPostProcess
             }
         }
         return null;
+    }
+
+    /** The minimum transaction id across the table's unfinished jobs, or empty if none of them has drawn one yet. */
+    public Optional<Long> getActiveTxnIdOfTable(long tableId) {
+        return tabletReshardJobs.values().stream()
+                .filter(job -> job.getTableId() == tableId && !job.isDone() && job.getTransactionId() > 0)
+                .map(TabletReshardJob::getTransactionId)
+                .min(Long::compare);
     }
 
     /** Caller holds this table's READ or WRITE lock. */

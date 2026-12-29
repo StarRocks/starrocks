@@ -11,12 +11,16 @@ on:
 
 jobs:
   sync:
-    runs-on: [self-hosted, sync]
+    runs-on: [self-hosted, aws-sync]
     if: github.event.pull_request.merged == true && github.repository == 'StarRocks/starrocks'
     env:
       PR_NUMBER: ${{ github.event.number }}
       GH_TOKEN: ${{ secrets.PAT2 }}
       MS_PAT: ${{ secrets.MS_PAT }}
+      # run-repo-sync.sh waits on ci_robot's check_free_sync_queue with no bound. ci-tool's
+      # conf/ci_robot_url still names the ci_robot of the Aliyun CI, which the AWS runners
+      # cannot reach, so point it at the ci_robot of the AWS CI (as cloud/aws/lib/job.sh does).
+      CI_ROBOT_URL: https://ci-robot.celerbase.com
     steps:
       - name: commit_sha
         id: commit_sha

@@ -226,6 +226,46 @@ public class UDFTest extends PlanTestBase {
         }
     }
 
+    private static void createPythonUdf(String name, String strict) throws Exception {
+        starRocksAssert.ddl("CREATE FUNCTION " + name + "(bigint) RETURNS bigint\n"
+                + "strict = '" + strict + "'\n"
+                + "type = 'Python'\n"
+                + "symbol = 'identity'\n"
+                + "AS $$\n"
+                + "def identity(x):\n"
+                + "   return x\n"
+                + "$$");
+    }
+
+    @Test
+    public void testStrictUdfIsNullForNull() throws Exception {
+        boolean oldEnableUdf = Config.enable_udf;
+        Config.enable_udf = true;
+        try {
+            createPythonUdf("strict_udf", "true");
+            createPythonUdf("called_udf", "false");
+
+            // A NULL argument makes a strict UDF NULL without calling it.
+            String plan = getFragmentPlan("select strict_udf(NULL) from t0");
+            Assertions.assertFalse(plan.contains("strict_udf("), plan);
+            plan = getFragmentPlan("select called_udf(NULL) from t0");
+            Assertions.assertTrue(plan.contains("called_udf(NULL)"), plan);
+
+            // So a predicate on a strict UDF of the inner side rejects the NULL rows of an outer join.
+            plan = getFragmentPlan("select * from t0 left join t1 on v1 = v4 where strict_udf(v5) > 0");
+            Assertions.assertTrue(plan.contains("INNER JOIN"), plan);
+            plan = getFragmentPlan("select * from t0 left join t1 on v1 = v4 where called_udf(v5) > 0");
+            Assertions.assertTrue(plan.contains("LEFT OUTER JOIN"), plan);
+        } finally {
+            try {
+                starRocksAssert.ddl("DROP FUNCTION IF EXISTS strict_udf(bigint)");
+                starRocksAssert.ddl("DROP FUNCTION IF EXISTS called_udf(bigint)");
+            } finally {
+                Config.enable_udf = oldEnableUdf;
+            }
+        }
+    }
+
     @Test
     public void testSqlFunctionWithNestedGeo() throws Exception {
         boolean oldEnableUdf = Config.enable_udf;

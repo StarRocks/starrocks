@@ -1092,9 +1092,6 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
 
             Table table = tableInfo.getTable();
             db.registerTableUnlocked(table);
-            if (table instanceof OlapTable olapTable) {
-                olapTable.analyzeRollupIndexMetasBestEffort();
-            }
             LOG.info("Recovered table '{}' to database '{}'. tableId: {} dbId: {}", table.getName(),
                     db.getOriginName(), table.getId(), dbId);
             iterator.remove();
@@ -1139,7 +1136,7 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
         GlobalStateMgr.getCurrentState().getEditLog().logRecoverTable(recoverInfo, wal -> {
             db.registerTableUnlocked(table);
             if (table instanceof OlapTable olapTable) {
-                olapTable.analyzeRollupIndexMetasBestEffort();
+                olapTable.resolveSyncMvDefinitions();
             }
             nameToTableInfoDbLevel.remove(tableName);
             idToTableInfo.row(dbId).remove(table.getId());
@@ -1158,7 +1155,7 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
         Table table = tableInfo.getTable();
         db.registerTableUnlocked(table);
         if (table instanceof OlapTable olapTable) {
-            olapTable.analyzeRollupIndexMetasBestEffort();
+            olapTable.resolveSyncMvDefinitions();
         }
         nameToTableInfo.row(dbId).remove(table.getName());
         idToTableInfoDbLevel.remove(tableId);
@@ -1666,6 +1663,10 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
 
     public synchronized List<Long> getAllDbIds() {
         return Lists.newArrayList(idToDatabase.keySet());
+    }
+
+    public synchronized Set<Long> getAllTableIds() {
+        return new HashSet<>(idToTableInfo.columnKeySet());
     }
 
     public void save(ImageWriter imageWriter) throws IOException, SRMetaBlockException {

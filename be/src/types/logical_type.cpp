@@ -315,10 +315,10 @@ LogicalType scalar_field_type_to_logical_type(LogicalType field_type) {
 }
 
 const std::vector<LogicalType>& sortable_types() {
-    const static std::vector<LogicalType> kTypes{TYPE_BOOLEAN,   TYPE_TINYINT,   TYPE_SMALLINT,  TYPE_INT,
-                                                 TYPE_BIGINT,    TYPE_LARGEINT,  TYPE_FLOAT,     TYPE_DOUBLE,
-                                                 TYPE_VARCHAR,   TYPE_CHAR,      TYPE_DATE,      TYPE_DATETIME,
-                                                 TYPE_DECIMALV2, TYPE_DECIMAL32, TYPE_DECIMAL64, TYPE_DECIMAL128};
+    const static std::vector<LogicalType> kTypes{
+            TYPE_BOOLEAN,   TYPE_TINYINT,   TYPE_SMALLINT,  TYPE_INT,        TYPE_BIGINT,    TYPE_LARGEINT,
+            TYPE_FLOAT,     TYPE_DOUBLE,    TYPE_VARCHAR,   TYPE_CHAR,       TYPE_DATE,      TYPE_DATETIME,
+            TYPE_DECIMALV2, TYPE_DECIMAL32, TYPE_DECIMAL64, TYPE_DECIMAL128, TYPE_DECIMAL256};
     return kTypes;
 }
 

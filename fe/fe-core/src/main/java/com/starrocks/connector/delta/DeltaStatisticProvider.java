@@ -74,7 +74,7 @@ public class DeltaStatisticProvider {
             }
 
             String colName = entry.getValue().getName();
-            if (schema.get(colName) == null) {
+            if (schema.indexOf(colName) < 0) {
                 columnStatistics.put(entry.getKey(), ColumnStatistic.unknown());
                 continue;
             }

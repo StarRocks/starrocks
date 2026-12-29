@@ -382,7 +382,11 @@ public class ShowMaterializedViewStatus {
         // refresh_type
         status.setRefreshType("SYNC");
         // is_active
-        status.setActive(true);
+        boolean usable = indexMeta.isSyncMvUsable();
+        status.setActive(usable);
+        if (!usable) {
+            status.setInactiveReason(indexMeta.getSyncMvReason());
+        }
         // partition type
         if (olapTable.getPartitionInfo() != null && olapTable.getPartitionInfo().getType() != null) {
             status.setPartitionType(olapTable.getPartitionInfo().getType().toString());

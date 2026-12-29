@@ -484,7 +484,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         return expBuilder.toString();
     }
 
-    // Emit the per-scan StatsSource line (NONE / ANALYZE / TABLE_METADATA) in `explain verbose`
+    // Emit the per-scan StatsSource line (NONE / TABLE_METADATA / TABLE_METADATA_WITH_ANALYZE / ANALYZE / ...) in `explain verbose`
     // and `explain costs`. Only external/connector scan nodes carry a meaningful source. OlapScanNode
     // is always ANALYZE and emitting it would churn a large number of existing plan tests, so skip it;
     // derived (non-scan) operators are skipped as well.

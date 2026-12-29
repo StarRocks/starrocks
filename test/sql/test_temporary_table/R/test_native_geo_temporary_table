@@ -1,0 +1,78 @@
+-- name: test_native_geo_temporary_table
+CREATE DATABASE geo_temp_${uuid0};
+-- result:
+-- !result
+USE geo_temp_${uuid0};
+-- result:
+-- !result
+CREATE TABLE places (id INT NOT NULL, g GEOGRAPHY NOT NULL, p GEOMETRY('EPSG:03857') NOT NULL)
+    DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO places VALUES (9, ST_GeogFromText('POINT (9 9)'), ST_GeomFromText('POINT (9 9)', 'EPSG:03857'));
+-- result:
+-- !result
+CREATE TEMPORARY TABLE copied PROPERTIES ('replication_num'='1') AS SELECT id,g,p FROM places;
+-- result:
+-- !result
+function: assert_query_contains("SHOW CREATE TABLE copied", "GEOGRAPHY NULL", "GEOMETRY('EPSG:03857') NULL")
+-- result:
+None
+-- !result
+SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM copied;
+-- result:
+9	010100000000000000000022400000000000002240	010100000000000000000022400000000000002240	3857
+-- !result
+CREATE TEMPORARY TABLE places (id INT NOT NULL, g GEOGRAPHY DEFAULT NULL, p GEOMETRY('EPSG:03857') NOT NULL)
+    DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO places VALUES
+    (1, DEFAULT, ST_GeomFromWKB(X'00000000013FF00000000000004000000000000000', 'EPSG:03857')),
+    (2, ST_GeogFromText('LINESTRING EMPTY'), ST_GeomFromText('POINT EMPTY', 'EPSG:03857')),
+    (3, ST_GeogFromWKB(X'00'), ST_GeomFromText('POINT (3 3)', 'EPSG:03857'));
+-- result:
+-- !result
+SET insert_max_filter_ratio=0;
+-- result:
+-- !result
+function: assert_query_error_contains("INSERT INTO places VALUES (4, DEFAULT, ST_GeomFromWKB(X'00','EPSG:03857'))", "Insert has filtered data")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("INSERT INTO places VALUES (5, DEFAULT, ST_GeomFromText('POINT (1 2)','EPSG:3857'))", "from GEOMETRY('EPSG:3857') to GEOMETRY('EPSG:03857')")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("ALTER TABLE places ADD COLUMN v INT", "temporary table doesn't support alter table statement")
+-- result:
+None
+-- !result
+[ORDER]SELECT id, g IS NULL, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM places ORDER BY id;
+-- result:
+1	1	None	0101000000000000000000F03F0000000000000040	3857
+2	0	010200000000000000	0101000000000000000000F87F000000000000F87F	3857
+3	1	None	010100000000000000000008400000000000000840	3857
+-- !result
+DROP TEMPORARY TABLE places;
+-- result:
+-- !result
+function: assert_query_contains("SHOW CREATE TABLE places", "GEOGRAPHY NOT NULL", "GEOMETRY('EPSG:03857') NOT NULL")
+-- result:
+None
+-- !result
+SELECT id FROM places;
+-- result:
+9
+-- !result
+CREATE TEMPORARY TABLE places PROPERTIES ('replication_num'='1') AS
+    SELECT id, ST_GeogFromText('POINT EMPTY') AS g, p FROM copied;
+-- result:
+-- !result
+SELECT id, ST_AsText(g), ST_SRID(p) FROM places;
+-- result:
+9	POINT EMPTY	3857
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_temp_${uuid0} FORCE;
+} END CLEANUP

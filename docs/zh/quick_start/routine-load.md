@@ -1,103 +1,104 @@
 ---
-sidebar_position: 60
-description: Kafka Routine Load 使用存算分离存储
 displayed_sidebar: docs
+sidebar_position: 60
+toc_max_heading_level: 2
+description: "使用 Routine Load 将数据从 Kafka 流式导入到采用存算分离存储的 StarRocks 的快速入门指南。"
 products: [oss]
 ---
 
-# 通过 Routine Load 向 StarRocks 存算分离集群导入 Kafka 数据
+# 使用存算分离存储的 Kafka Routine Load StarRocks
 
 import Clients from '../_assets/quick-start/_clientsCompose.mdx'
 import SQL from '../_assets/quick-start/_SQL.mdx'
 import AIStorLicense from '../_assets/commonMarkdown/aistor_license.mdx'
 
-## 关于 Routine Load
+## 关于 Routine Load {/* #about-routine-load */}
 
-Routine load 是一种使用 Apache Kafka 或在本实验中使用 Redpanda，将数据持续流式传输到 StarRocks 的方法。数据被流式传输到 Kafka 主题中，然后由 Routine Load 作业将数据导入到 StarRocks。更多关于 Routine Load 的详细信息将在实验结束时提供。
+Routine Load 是一种使用 Apache Kafka（在本实验中为 Redpanda）将数据持续流式导入 StarRocks 的方法。数据被流式写入 Kafka 的一个 topic 中，然后由 Routine Load 作业将数据消费到 StarRocks 中。有关 Routine Load 的更多详细信息将在本实验的最后提供。
 
-## 关于存算分离
+## 关于存算分离 {/* #about-shared-data */}
 
-在存算分离系统中，数据存储在低成本可靠的远端存储系统中，如 Amazon S3、Google Cloud Storage、Azure Blob Storage 和其他兼容 S3 的存储如 MinIO。热数据会被本地缓存，当缓存命中时，查询性能与存算一体架构相当。计算节点（CN）可以在几秒钟内按需添加或移除。这种架构降低了存储成本，确保了更好的资源隔离，并提供了弹性和可扩展性。
+在存储与计算分离的系统中，数据存储在低成本、可靠的远端存储系统中，例如 Amazon S3、Google Cloud Storage、Azure Blob Storage，以及其他兼容 S3 的存储，如 MinIO。热数据会在本地缓存，当命中缓存时，查询性能与存算一体架构相当。计算节点（CN）可以在几秒钟内按需添加或删除。这种架构降低了存储成本，确保了更好的资源隔离，并提供了弹性和可扩展性。
 
-本教程涵盖：
+本教程涵盖以下内容：
 
 - 使用 Docker Compose 运行 StarRocks、Redpanda 和 MinIO
 - 使用 MinIO 作为 StarRocks 的存储层
-- 配置 StarRocks 以使用 shared-data
-- 添加一个 Routine Load 作业以从 Redpanda 消费数据
+- 为存算分离配置 StarRocks
+- 添加一个 Routine Load 作业以消费来自 Redpanda 的数据
 
 所使用的数据是合成数据。
 
-本文档中包含大量信息，内容以步骤形式呈现于开头，技术细节在结尾。这是为了按以下顺序服务于这些目的：
+本文档包含大量信息，开头呈现的是分步内容，技术细节则放在最后。这样安排的目的依次是：
 
 1. 配置 Routine Load。
-2. 允许读者在 shared-data 部署中导入数据并分析这些数据。
-3. 提供 shared-data 部署的配置细节。
+2. 让读者能够在存算分离部署中导入数据并对其进行分析。
+3. 提供存算分离部署的配置细节。
 
----
+***
 
-## 前提条件
+## 前提条件 {/* #prerequisites */}
 
-### Docker
+### Docker {/* #docker */}
 
 - [Docker](https://docs.docker.com/engine/install/)
-- 为 Docker 分配 4 GB RAM
-- 为 Docker 分配 20 GB 可用磁盘空间
+- 分配给 Docker 的 4 GB 内存
+- 分配给 Docker 的 20 GB 可用磁盘空间
 
-### SQL 客户端
+### SQL 客户端 {/* #sql-client */}
 
-您可以使用 Docker 环境中提供的 SQL 客户端，或者使用系统上的客户端。许多 MySQL 兼容的客户端都可以使用，本指南涵盖了 DBeaver 和 MySQL Workbench 的配置。
+你可以使用 Docker 环境中提供的 SQL 客户端，也可以使用你系统上的客户端。许多兼容 MySQL 的客户端都可以使用，本指南涵盖了 DBeaver 和 MySQL Workbench 的配置方法。
 
-### curl
+### curl {/* #curl */}
 
-`curl` 用于下载 Compose 文件和生成数据的脚本。通过在操作系统提示符下运行 `curl` 或 `curl.exe` 检查是否已安装 curl。如果未安装 curl，[在此获取 curl](https://curl.se/)。
+`curl` 用于下载 Compose 文件以及生成数据的脚本。请在你的操作系统提示符下运行 `curl` 或 `curl.exe`，检查是否已安装该工具。如果未安装 curl，请[在此获取 curl](https://curl.se/)。
 
-### MinIO AIStor 许可证
+### MinIO AIStor 许可证 {/* #minio-aistor-license */}
 
-本指南使用 MinIO AIStor 作为对象存储，它需要许可证。免费版许可证即可满足需求。获取许可证的说明将在本指南后面提供。
+本指南使用 MinIO AIStor 作为对象存储，这需要一个许可证。免费套餐的许可证即可满足需求。获取许可证的说明将在本指南后面提供。
 
-### Python
+### Python {/* #python */}
 
-需要 Python 3 和 Apache Kafka 的 Python 客户端 `kafka-python`。
+需要 Python 3 以及 Apache Kafka 的 Python 客户端 `kafka-python`。
 
 - [Python](https://www.python.org/)
 - [`kafka-python`](https://pypi.org/project/kafka-python/)
 
----
+***
 
-## 术语
+## 术语 {/* #terminology */}
 
-### FE
+### FE {/* #fe */}
 
-前端节点负责元数据管理、客户端连接管理、查询计划和查询调度。每个 FE 在其内存中存储和维护完整的元数据副本，确保 FEs 之间的服务无差异。
+Frontend 节点负责元数据管理、客户端连接管理、查询规划和查询调度。每个 FE 都会在内存中存储并维护一份完整的元数据副本，这保证了各个 FE 之间提供无差别的服务。
 
-### CN
+### CN {/* #cn */}
 
-计算节点负责在 shared-data 部署中执行查询计划。
+计算节点（Compute Node）负责在存算分离部署中执行查询计划。
 
-### BE
+### BE {/* #be */}
 
-后端节点负责在 shared-nothing 部署中进行数据存储和执行查询计划。
+Backend 节点负责在存算一体部署中同时承担数据存储和执行查询计划的工作。
 
 :::note
-本指南不使用 BEs，此信息仅为帮助您理解 BEs 和 CNs 之间的区别。
+本指南不使用 BE，此处提供这些信息是为了让你了解 BE 和 CN 之间的区别。
 :::
 
----
+***
 
-## 启动 StarRocks
+## 启动 StarRocks {/* #launch-starrocks */}
 
-要使用对象存储运行 StarRocks 的 shared-data，您需要：
+要使用对象存储以存算分离方式运行 StarRocks，你需要：
 
-- 一个前端引擎（FE）
+- 一个 frontend 引擎（FE）
 - 一个计算节点（CN）
 - 对象存储
 
-本指南使用 MinIO AIStor，它是兼容 S3 的对象存储。MinIO AIStor 需要许可证。
+本指南使用兼容 S3 的对象存储 MinIO AIStor。MinIO AIStor 需要许可证。
 
-### 下载实验文件
+### 下载实验文件 {/* #download-the-lab-files */}
 
-#### `docker-compose.yml`
+#### `docker-compose.yml` {/* #docker-composeyml */}
 
 ```bash
 mkdir routineload
@@ -105,27 +106,27 @@ cd routineload
 curl -O https://raw.githubusercontent.com/StarRocks/demo/master/documentation-samples/routine-load-shared-data/docker-compose.yml
 ```
 
-#### `gen.py`
+#### `gen.py` {/* #genpy */}
 
-`gen.py` 是一个使用 Apache Kafka 的 Python 客户端将数据发布（生产）到 Kafka 主题的脚本。该脚本已写入 Redpanda 容器的地址和端口。
+`gen.py` 是一个脚本，使用适用于 Apache Kafka 的 Python 客户端向 Kafka 主题发布（生产）数据。该脚本已编写好 Redpanda 容器的地址和端口。
 
 ```bash
 curl -O https://raw.githubusercontent.com/StarRocks/demo/master/documentation-samples/routine-load-shared-data/gen.py
 ```
 
-### 获取 MinIO AIStor 许可证
+### 获取 MinIO AIStor 许可证 {/* #acquire-a-minio-aistor-license */}
 
 <AIStorLicense />
 
-## 启动 StarRocks、MinIO 和 Redpanda
+## 启动 StarRocks、MinIO 和 Redpanda {/* #start-starrocks-minio-and-redpanda */}
 
 ```bash
 docker compose up --detach --wait --wait-timeout 120
 ```
 
-检查服务的进度。容器变为健康状态可能需要 30 秒或更长时间。`routineload-minio_mc-1` 容器不会显示健康指示器，并将在配置 MinIO 以供 StarRocks 使用访问密钥后退出。等待 `routineload-minio_mc-1` 以 `0` 代码退出，其余服务为 `Healthy`。
+检查服务的进度。容器变得健康可能需要 30 秒或更长时间。`routineload-minio_mc-1` 容器不会显示健康指示器，并且在使用 StarRocks 将要使用的访问密钥配置完 MinIO 后会自动退出。请等待 `routineload-minio_mc-1` 以 `0` 代码退出，并等待其余服务变为 `Healthy`。
 
-运行 `docker compose ps` 直到服务健康：
+运行 `docker compose ps` 直到服务变为健康状态：
 
 ```bash
 docker compose ps
@@ -144,67 +145,67 @@ WARN[0000] /Users/droscign/routineload/docker-compose.yml: `version` is obsolete
 container routineload-minio_mc-1 exited (0)
 ```
 
----
+***
 
-## 检查 MinIO 凭证
+## 检查 MinIO 凭据 {/* #examine-minio-credentials */}
 
-为了使用 MinIO 作为 StarRocks 的对象存储，StarRocks 需要一个 MinIO 访问密钥。访问密钥是在 Docker 服务启动期间生成的。为了帮助您更好地理解 StarRocks 如何连接到 MinIO，您应该验证密钥是否存在。
+为了让 StarRocks 使用 MinIO 作为对象存储，StarRocks 需要一个 MinIO 访问密钥。该访问密钥是在启动 Docker 服务期间生成的。为了帮助您更好地理解 StarRocks 连接到 MinIO 的方式，您应该验证该密钥是否存在。
 
-### 打开 MinIO Web UI
+### 打开 MinIO 网页 UI {/* #open-the-minio-web-ui */}
 
-浏览到 http://localhost:9001/console/identity 用户名和密码在 Docker compose 文件中指定，分别是 `miniouser` 和 `miniopassword`。您应该看到有一个访问密钥。密钥是 `AAAAAAAAAAAAAAAAAAAA`，您无法在 MinIO 控制台中看到密钥，但它在 Docker compose 文件中，是 `BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB`：
+浏览至 http://localhost:9001/console/identity。用户名和密码在 Docker compose 文件中指定，分别为 `miniouser` 和 `miniopassword`。您应该会看到有一个访问密钥。该密钥为 `AAAAAAAAAAAAAAAAAAAA`，您无法在 MinIO 控制台中看到密钥的 secret，但它在 Docker compose 文件中，为 `BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB`：
 
-![查看 MinIO 访问密钥](../_assets/quick-start/MinIO-view-key.png)
+![查看 MinIO access key](../_assets/quick-start/MinIO-view-key.png)
 
----
+***
 
-### 为您的数据创建一个 bucket
+### 为您的数据创建一个 bucket {/* #create-a-bucket-for-your-data */}
 
-当您在 StarRocks 中创建一个存储卷时，您将指定数据的 `LOCATION`：
+当您在 StarRocks 中创建存储卷时，您将为数据指定 `LOCATION`：
 
 ```sh
     LOCATIONS = ("s3://my-starrocks-bucket/")
 ```
 
-打开 [http://localhost:9001/console/buckets](http://localhost:9001/console/buckets) 并为存储卷添加一个 bucket。将 bucket 命名为 `my-starrocks-bucket`。接受列出的三个选项的默认值。
+打开 [http://localhost:9001/console/buckets](http://localhost:9001/console/buckets)，并为存储卷添加一个 bucket。将该 bucket 命名为 `my-starrocks-bucket`。接受列出的三个选项的默认值。
 
----
+***
 
-## SQL 客户端
+## SQL 客户端 {/* #sql-clients */}
 
 <Clients />
 
----
+***
 
-## StarRocks 的 shared-data 配置
+## StarRocks 存算分离配置 {/* #starrocks-configuration-for-shared-data */}
 
-此时您已经运行了 StarRocks，并且 MinIO 也在运行。MinIO 访问密钥用于连接 StarRocks 和 MinIO。
+此时您已经运行了 StarRocks，并且运行了 MinIO。MinIO 访问密钥用于连接 StarRocks 和 MinIO。
 
-这是 `FE` 配置的一部分，指定了 StarRocks 部署将使用 shared data。这是在 Docker Compose 创建部署时添加到文件 `fe.conf` 中的。
+这是 `FE` 配置中指定 StarRocks 部署将使用存算分离的部分。这是在 Docker Compose 创建部署时添加到文件 `fe.conf` 中的。
 
 ```sh
-# enable the shared data run mode
+# 启用存算分离运行模式
 run_mode = shared_data
 cloud_native_storage_type = S3
 ```
 
 :::info
-您可以通过从 `quickstart` 目录运行此命令并查看文件末尾来验证这些设置：
+您可以通过在 `quickstart` 目录下运行此命令并查看文件末尾来验证这些设置：
 :::
 
 ```sh
 docker compose exec starrocks-fe \
   cat /opt/starrocks/fe/conf/fe.conf
 ```
+
 :::
 
-### 使用 SQL 客户端连接到 StarRocks
+### 使用 SQL 客户端连接到 StarRocks {/* #connect-to-starrocks-with-a-sql-client */}
 
 :::tip
+在包含 `docker-compose.yml` 文件的目录中运行此命令。
 
-从包含 `docker-compose.yml` 文件的目录运行此命令。
-
-如果您使用的是 mysql CLI 以外的客户端，请立即打开它。
+如果您使用的是 mysql CLI 以外的客户端，请现在打开它。
 :::
 
 ```sql
@@ -212,23 +213,23 @@ docker compose exec starrocks-fe \
 mysql -P9030 -h127.0.0.1 -uroot --prompt="StarRocks > "
 ```
 
-#### 检查存储卷
+#### 检查存储卷 {/* #examine-the-storage-volumes */}
 
 ```sql
 SHOW STORAGE VOLUMES;
 ```
 
 :::tip
-应该没有存储卷，您将接下来创建一个。
+此时应该没有存储卷，您接下来将创建一个。
 :::
 
 ```sh
 Empty set (0.04 sec)
 ```
 
-#### 创建一个 shared-data 存储卷
+#### 创建存算分离存储卷 {/* #create-a-shared-data-storage-volume */}
 
-早些时候，您在 MinIO 中创建了一个名为 `my-starrocks-volume` 的 bucket，并验证了 MinIO 有一个名为 `AAAAAAAAAAAAAAAAAAAA` 的访问密钥。以下 SQL 将使用访问密钥和密钥在 MinIO bucket 中创建一个存储卷。
+之前您已在 MinIO 中创建了一个名为 `my-starrocks-volume` 的 bucket，并验证了 MinIO 有一个名为 `AAAAAAAAAAAAAAAAAAAA` 的访问密钥。以下 SQL 将使用该访问密钥和 secret 在 MinIO bucket 中创建一个存储卷。
 
 ```sql
 CREATE STORAGE VOLUME s3_volume
@@ -245,7 +246,7 @@ CREATE STORAGE VOLUME s3_volume
      );
 ```
 
-现在您应该看到一个存储卷列出，之前它是一个空集：
+现在您应该会看到一个存储卷列表，之前它是一个空集：
 
 ```
 SHOW STORAGE VOLUMES;
@@ -260,16 +261,16 @@ SHOW STORAGE VOLUMES;
 1 row in set (0.02 sec)
 ```
 
-查看存储卷的详细信息，并注意这还不是默认卷，并且它被配置为使用您的 bucket：
+查看存储卷的详细信息，注意它尚不是默认卷，并且已配置为使用您的 bucket：
 
 ```
 DESC STORAGE VOLUME s3_volume\G
 ```
 
 :::tip
-本文档中的一些 SQL，以及 StarRocks 文档中的许多其他文档，以 `\G` 结尾而不是分号。`\G` 使 mysql CLI 垂直呈现查询结果。
+本文档以及 StarRocks 文档中许多其他文档中的部分 SQL 使用 `\G` 代替分号。`\G` 会使 mysql CLI 以垂直方式渲染查询结果。
 
-许多 SQL 客户端不解释垂直格式输出，因此您应该将 `\G` 替换为 `;`。
+许多 SQL 客户端无法解释垂直格式输出，因此您应该将 `\G` 替换为 `;`。
 :::
 
 ```sh
@@ -286,7 +287,7 @@ IsDefault: false
 1 row in set (0.02 sec)
 ```
 
-## 设置默认存储卷
+## 设置默认存储卷 {/* #set-the-default-storage-volume */}
 
 ```
 SET s3_volume AS DEFAULT STORAGE VOLUME;
@@ -309,9 +310,9 @@ IsDefault: true
 1 row in set (0.02 sec)
 ```
 
----
+***
 
-## 创建一个表
+## 创建表 {/* #create-a-table */}
 
 这些 SQL 命令在您的 SQL 客户端中运行。
 
@@ -319,7 +320,7 @@ IsDefault: true
 CREATE DATABASE IF NOT EXISTS quickstart;
 ```
 
-验证数据库 `quickstart` 是否使用存储卷 `s3_volume`：
+验证数据库 `quickstart` 正在使用存储卷 `s3_volume`：
 
 ```
 SHOW CREATE DATABASE quickstart \G
@@ -347,37 +348,39 @@ DISTRIBUTED BY HASH(`uid`)
 PROPERTIES("replication_num"="1");
 ```
 
----
+***
 
-### 打开 Redpanda 控制台
+### 打开 Redpanda 控制台 {/* #open-the-redpanda-console */}
 
 目前还没有主题，下一步将创建一个主题。
 
 http://localhost:8080/overview
 
-### 将数据发布到 Redpanda 主题
+### 将数据发布到 Redpanda 主题 {/* #publish-data-to-a-redpanda-topic */}
 
-在 `routineload/` 文件夹中的命令行中运行此命令以生成数据：
+在 `routineload/` 文件夹中的命令行中运行以下命令生成数据：
 
 ```python
-python gen.py 5
+python3 -m venv ./.venv
+source ./.venv/bin/activate
+python3 -m pip install kafka-python
+python3 gen.py 5
 ```
 
 :::tip
+在您的系统上，可能需要在命令中使用 `python` 替代 `python3`。
 
-在您的系统上，您可能需要在命令中使用 `python3` 代替 `python`。
-
-如果缺少 `kafka-python`，请尝试：
-
-```
-pip install kafka-python
-```
- 或
+如果您缺少 `kafka-python`，请尝试：
 
 ```
-pip3 install kafka-python
+python3 -m pip install kafka-python
 ```
 
+或
+
+```
+python -m pip install kafka-python
+```
 :::
 
 ```plaintext
@@ -388,22 +391,22 @@ b'{ "uid": 7273, "site": "https://docs.starrocks.io/", "vtime": 1718034794 } '
 b'{ "uid": 4666, "site": "https://www.starrocks.io/", "vtime": 1718034794 } '
 ```
 
-### 在 Redpanda 控制台中验证
+### 在 Redpanda Console 中验证 {/* #verify-in-the-redpanda-console */}
 
-导航到 http://localhost:8080/topics 在 Redpanda 控制台中，您将看到一个名为 `test2` 的主题。选择该主题，然后选择 **Messages** 选项卡，您将看到五条与 `gen.py` 输出匹配的消息。
+在 Redpanda Console 中导航到 http://localhost:8080/topics，您将看到一个名为 `test2` 的主题。选择该主题，然后选择 **Messages** 标签页，您将看到与 `gen.py` 的输出相匹配的五条消息。
 
-## 消费消息
+## 消费消息 {/* #consume-the-messages */}
 
-在 StarRocks 中，您将创建一个 Routine Load 作业来：
+在 StarRocks 中，您将创建一个 Routine Load 作业，以：
 
-1. 从 Redpanda 主题 `test2` 消费消息
-2. 将这些消息加载到表 `site_clicks` 中
+1. 从 Redpanda 主题 `test2` 中消费消息
+2. 将这些消息导入到表 `site_clicks` 中
 
-StarRocks 被配置为使用 MinIO 进行存储，因此插入到 `site_clicks` 表中的数据将存储在 MinIO 中。
+StarRocks 已配置为使用 MinIO 进行存储，因此插入到 `site_clicks` 表中的数据将存储在 MinIO 中。
 
-### 创建一个 Routine Load 作业
+### 创建一个 Routine Load 作业 {/* #create-a-routine-load-job */}
 
-在 SQL 客户端中运行此命令以创建 Routine Load 作业，命令将在实验结束时详细解释。
+在 SQL 客户端中运行以下命令来创建 Routine Load 作业，该命令将在本实验结束时详细说明。
 
 ```SQL
 CREATE ROUTINE LOAD quickstart.clicks ON site_clicks
@@ -421,17 +424,17 @@ FROM KAFKA
 );
 ```
 
-### 验证 Routine Load 作业
+### 验证 Routine Load 作业 {/* #verify-the-routine-load-job */}
 
 ```SQL
 SHOW ROUTINE LOAD\G
 ```
 
-验证三个高亮行：
+验证三行高亮内容：
 
 1. 状态应为 `RUNNING`
-2. 主题应为 `test2`，代理应为 `redpanda:2092`
-3. 统计信息应显示 0 或 5 行已加载，具体取决于您运行 `SHOW ROUTINE LOAD` 命令的时间。如果有 0 行已加载，请再次运行。
+2. 主题应为 `test2`，broker 应为 `redpanda:2092`
+3. 统计信息会显示 0 或 5 行已加载，具体取决于您运行 `SHOW ROUTINE LOAD` 命令的时间。如果显示 0 行已加载，请再次运行该命令。
 
 ```SQL
 *************************** 1. row ***************************
@@ -494,15 +497,15 @@ LatestSourcePosition: {"0":"5"}
 1 row in set (0.00 sec)
 ```
 
----
+***
 
-## 验证数据是否存储在 MinIO 中
+## 验证数据是否存储在 MinIO 中 {/* #verify-that-data-is-stored-in-minio */}
 
-打开 MinIO [http://localhost:9001/console/browser/](http://localhost:9001/console/browser/) 并验证 `my-starrocks-bucket` 下是否存储了对象。
+打开 MinIO [http://localhost:9001/console/browser/](http://localhost:9001/console/browser/)，并验证在 `my-starrocks-bucket` 下是否存储了对象。
 
----
+***
 
-## 从 StarRocks 查询数据
+## 从 StarRocks 查询数据 {/* #query-the-data-from-starrocks */}
 
 ```SQL
 USE quickstart;
@@ -522,21 +525,21 @@ SELECT * FROM site_clicks;
 5 rows in set (0.07 sec)
 ```
 
-## 发布更多数据
+## 发布额外数据 {/* #publish-additional-data */}
 
 再次运行 `gen.py` 将向 Redpanda 发布另外五条记录。
 
 ```bash
-python gen.py 5
+python3 gen.py 5
 ```
 
-### 验证数据是否已添加
+### 验证数据已添加 {/* #verify-that-data-is-added */}
 
-由于 Routine Load 作业按计划运行（默认每 10 秒），数据将在几秒钟内加载。
+由于 Routine Load 作业按计划运行（默认每 10 秒一次），数据将在几秒钟内被加载。
 
 ```SQL
 SELECT * FROM site_clicks;
-````
+```
 
 ```
 +------+--------------------------------------------+------------+
@@ -556,20 +559,20 @@ SELECT * FROM site_clicks;
 10 rows in set (0.02 sec)
 ```
 
----
+***
 
-## 配置详情
+## 配置详情 {/* #configuration-details */}
 
-现在您已经体验了使用 StarRocks 的 shared-data，了解配置非常重要。
+在体验了使用存算分离的 StarRocks 之后，了解相关配置非常重要。
 
-### CN 配置
+### CN 配置 {/* #cn-configuration */}
 
-此处使用的 CN 配置是默认配置，因为 CN 设计用于 shared-data 使用。默认配置如下所示。您无需进行任何更改。
+此处使用的 CN 配置为默认配置，因为 CN 本身就是为存算分离场景设计的。默认配置如下所示，您无需进行任何更改。
 
 ```bash
 sys_log_level = INFO
 
-# ports for admin, web, heartbeat service
+# admin、web、heartbeat 服务对应的端口
 be_port = 9060
 be_http_port = 8040
 heartbeat_service_port = 9050
@@ -577,11 +580,11 @@ brpc_port = 8060
 starlet_port = 9070
 ```
 
-### FE 配置
+### FE 配置 {/* #fe-configuration */}
 
-FE 配置与默认配置略有不同，因为 FE 必须配置为期望数据存储在对象存储中，而不是存储在 BE 节点的本地磁盘上。
+FE 配置与默认配置略有不同，因为必须将 FE 配置为预期数据存储在对象存储中，而不是存储在 BE 节点的本地磁盘上。
 
-`docker-compose.yml` 文件在 `command` 中生成 FE 配置。
+`docker-compose.yml` 文件会在 `command` 中生成 FE 配置。
 
 ```plaintext
 # enable shared data, set storage type, set endpoint
@@ -590,24 +593,24 @@ cloud_native_storage_type = S3
 ```
 
 :::note
-此配置文件不包含 FE 的默认条目，仅显示 shared-data 配置。
+此配置文件不包含 FE 的默认条目，仅显示了存算分离相关的配置。
 :::
 
-非默认 FE 配置设置：
+非默认的 FE 配置项：
 
 :::note
-许多配置参数以 `s3_` 为前缀。此前缀用于所有 Amazon S3 兼容的存储类型（例如：S3、GCS 和 MinIO）。使用 Azure Blob Storage 时，前缀为 `azure_`。
+许多配置参数都以 `s3_` 为前缀。该前缀用于 all 兼容 Amazon S3 的存储类型（例如：S3、GCS 和 MinIO）。使用 Azure Blob Storage 时，前缀为 `azure_`。
 :::
 
-#### `run_mode=shared_data`
+#### `run_mode=shared_data` {/* #run_modeshared_data */}
 
-这启用 shared-data 使用。
+这将启用存算分离模式。
 
-#### `cloud_native_storage_type=S3`
+#### `cloud_native_storage_type=S3` {/* #cloud_native_storage_types3 */}
 
-这指定使用 S3 兼容存储或 Azure Blob Storage。对于 MinIO，这始终是 S3。
+这指定了使用的是兼容 S3 的存储还是 Azure Blob Storage。对于 MinIO，该值始终为 S3。
 
-### `CREATE storage volume` 的详细信息
+### `CREATE storage volume` 的详情 {/* #details-of-create-storage-volume */}
 
 ```sql
 CREATE STORAGE VOLUME s3_volume
@@ -624,35 +627,35 @@ CREATE STORAGE VOLUME s3_volume
      );
 ```
 
-#### `aws_s3_endpoint=minio:9000`
+#### `aws_s3_endpoint=minio:9000` {/* #aws_s3_endpointminio9000 */}
 
-MinIO 端点，包括端口号。
+MinIO 终端节点，包含端口号。
 
-#### `aws_s3_path=starrocks`
+#### `aws_s3_path=starrocks` {/* #aws_s3_pathstarrocks */}
 
-bucket 名称。
+存储桶名称。
 
-#### `aws_s3_access_key=AAAAAAAAAAAAAAAAAAAA`
+#### `aws_s3_access_key=AAAAAAAAAAAAAAAAAAAA` {/* #aws_s3_access_keyaaaaaaaaaaaaaaaaaaaa */}
 
 MinIO 访问密钥。
 
-#### `aws_s3_secret_key=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB`
+#### `aws_s3_secret_key=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB` {/* #aws_s3_secret_keybbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb */}
 
-MinIO 访问密钥密钥。
+MinIO 访问密钥密码。
 
-#### `aws_s3_use_instance_profile=false`
+#### `aws_s3_use_instance_profile=false` {/* #aws_s3_use_instance_profilefalse */}
 
-使用 MinIO 时使用访问密钥，因此 MinIO 不使用实例配置文件。
+使用 MinIO 时需要用到访问密钥，因此 MinIO 不使用实例配置文件。
 
-#### `aws_s3_use_aws_sdk_default_behavior=false`
+#### `aws_s3_use_aws_sdk_default_behavior=false` {/* #aws_s3_use_aws_sdk_default_behaviorfalse */}
 
-使用 MinIO 时，此参数始终设置为 false。
+使用 MinIO 时，该参数始终设置为 false。
 
----
+***
 
-## 关于 Routine Load 命令的说明
+## 关于 Routine Load 命令的说明 {/* #notes-on-the-routine-load-command */}
 
-StarRocks Routine Load 接受许多参数。这里只描述了本教程中使用的参数，其余将在更多信息部分中链接。
+StarRocks 的 Routine Load 接受许多参数。此处仅介绍本教程中用到的参数，其余参数将在“更多信息”部分提供链接。
 
 ```SQL
 CREATE ROUTINE LOAD quickstart.clicks ON site_clicks
@@ -670,51 +673,52 @@ FROM KAFKA
 );
 ```
 
-### 参数
+### 参数 {/* #parameters */}
 
 ```
 CREATE ROUTINE LOAD quickstart.clicks ON site_clicks
 ```
 
-`CREATE ROUTINE LOAD ON` 的参数为：
+`CREATE ROUTINE LOAD ON` 的参数如下：
+
 - database_name.job_name
 - table_name
 
-`database_name` 是可选的。在本实验中，它是 `quickstart` 并被指定。
+`database_name` 是可选的。在本实验中，指定为 `quickstart`。
 
 `job_name` 是必需的，为 `clicks`
 
 `table_name` 是必需的，为 `site_clicks`
 
-### 作业属性
+### 作业属性 {/* #job-properties */}
 
-#### 属性 `format`
+#### 属性 `format` {/* #property-format */}
 
 ```
 "format" = "JSON",
 ```
 
-在这种情况下，数据是 JSON 格式的，因此属性设置为 `JSON`。其他有效格式为：`CSV`、`JSON` 和 `Avro`。`CSV` 是默认格式。
+在本例中，数据为 JSON 格式，因此该属性设置为 `JSON`。其他有效格式包括：`CSV`、`JSON` 和 `Avro`。默认值为 `CSV`。
 
-#### 属性 `jsonpaths`
+#### 属性 `jsonpaths` {/* #property-jsonpaths */}
 
 ```
 "jsonpaths" ="[\"$.uid\",\"$.site\",\"$.vtime\"]"
 ```
 
-您希望从 JSON 格式数据中加载的字段名称。此参数的值是一个有效的 JsonPath 表达式。更多信息可在页面末尾获得。
+要从 JSON 格式数据中导入的字段名称。该参数的值是一个有效的 JsonPath 表达式。更多信息请参阅本页末尾。
 
-### 数据源属性
+### 数据源属性 {/* #data-source-properties */}
 
-#### `kafka_broker_list`
+#### `kafka_broker_list` {/* #kafka_broker_list */}
 
 ```
 "kafka_broker_list" = "redpanda:29092",
 ```
 
-Kafka 的代理连接信息。格式为 `<kafka_broker_name_or_ip>:<broker_ port>`。多个代理用逗号分隔。
+Kafka 的 broker 连接信息，格式为 `<kafka_broker_name_or_ip>:<broker_ port>`。多个 broker 之间用逗号分隔。
 
-#### `kafka_topic`
+#### `kafka_topic` {/* #kafka_topic */}
 
 ```
 "kafka_topic" = "test2",
@@ -722,34 +726,33 @@ Kafka 的代理连接信息。格式为 `<kafka_broker_name_or_ip>:<broker_ port
 
 要消费的 Kafka 主题。
 
-#### `kafka_partitions` 和 `kafka_offsets`
+#### `kafka_partitions` 和 `kafka_offsets` {/* #kafka_partitions-and-kafka_offsets */}
 
 ```
 "kafka_partitions" = "0",
 "kafka_offsets" = "OFFSET_BEGINNING"
 ```
 
-这些属性一起呈现，因为每个 `kafka_partitions` 条目需要一个 `kafka_offset`。
+这两个属性一并介绍，因为每个 `kafka_partitions` 条目都需要对应一个 `kafka_offset`。
 
-`kafka_partitions` 是要消费的一个或多个分区的列表。如果未设置此属性，则消费所有分区。
+`kafka_partitions` 是要消费的一个或多个分区的列表。如果未设置此属性，则会消费 all 分区。
 
-`kafka_offsets` 是一个偏移量列表，每个分区在 `kafka_partitions` 中列出。在这种情况下，值为 `OFFSET_BEGINNING`，这会导致消费所有数据。默认情况下仅消费新数据。
+`kafka_offsets` 是一个偏移量列表，为 `kafka_partitions` 中列出的每个分区指定一个偏移量。在本例中，该值为 `OFFSET_BEGINNING`，这会导致消费 all 数据。默认情况下只会消费新数据。
 
----
+***
 
-## 总结
+## 总结 {/* #summary */}
 
-在本教程中，您：
+在本教程中，您完成了以下操作：
 
-- 在 Docker 中部署了 StarRocks、Redpanda 和 Minio
-- 创建了一个 Routine Load 作业以从 Kafka 主题消费数据
+- 在 Docker 中部署了 StarRocks、Redpanda 和 MinIO
+- 创建了一个 Routine Load 作业，用于从 Kafka 主题中消费数据
 - 学习了如何配置使用 MinIO 的 StarRocks 存储卷
 
-## 更多信息
+## 更多信息 {/* #more-information */}
 
 [StarRocks 架构](../introduction/Architecture.md)
 
-本实验使用的示例非常简单。Routine Load 具有更多选项和功能。[了解更多](../loading/kafka/RoutineLoad.md)。
+本实验所用的示例非常简单。Routine Load 还有更多的选项和功能。[了解更多](../loading/kafka/RoutineLoad.md)。
 
 [JSONPath](https://goessner.net/articles/JsonPath/)
-```

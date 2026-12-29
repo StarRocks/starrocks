@@ -63,6 +63,20 @@ TEST_F(HiveConnectorTest, test_open_no_data) {
     EXPECT_TRUE(status.ok());
 }
 
+#if !WITH_CONNECTOR_KUDU
+TEST_F(HiveConnectorTest, test_kudu_not_included) {
+    THdfsScanNode scan_node;
+    HiveDataSourceProvider provider(0, scan_node);
+    THdfsScanRange scan_range;
+    scan_range.__set_use_kudu_jni_reader(true);
+    HiveDataSource data_source(&provider, scan_range);
+
+    auto status = data_source.open(nullptr);
+    EXPECT_TRUE(status.is_not_supported());
+    EXPECT_NE(status.message().find("Kudu is not included in this build"), std::string::npos);
+}
+#endif
+
 // Test bucket properties constructor
 TEST_F(HiveConnectorTest, test_bucket_properties) {
     THdfsScanNode hdfs_scan_node;
@@ -110,6 +124,35 @@ TEST_F(HiveConnectorTest, test_scan_range_indicate_const_column_index) {
     EXPECT_EQ(data_source->scan_range_indicate_const_column_index(10), 1);
     EXPECT_EQ(data_source->scan_range_indicate_const_column_index(15), 2);
     EXPECT_EQ(data_source->scan_range_indicate_const_column_index(99), -1); // Not found
+}
+
+TEST_F(HiveConnectorTest, test_can_estimate_mem_usage_by_reader) {
+    THdfsScanNode scan_node;
+    HiveDataSourceProvider provider(0, scan_node);
+    auto can_estimate = [&](const HiveDataSourceProvider& p, THdfsFileFormat::type format, auto&& set) {
+        THdfsScanRange range;
+        range.__set_file_format(format);
+        set(range);
+        return HiveDataSource(&p, range).can_estimate_mem_usage();
+    };
+    auto none = [](THdfsScanRange&) {};
+    EXPECT_TRUE(can_estimate(provider, THdfsFileFormat::PARQUET, none));
+    EXPECT_TRUE(can_estimate(provider, THdfsFileFormat::ORC, none));
+    EXPECT_FALSE(can_estimate(provider, THdfsFileFormat::TEXT, none));
+    EXPECT_FALSE(can_estimate(provider, THdfsFileFormat::AVRO, none));
+    EXPECT_FALSE(can_estimate(provider, THdfsFileFormat::RC_FILE, none));
+
+    // the JNI readers read Parquet files too
+    EXPECT_FALSE(can_estimate(provider, THdfsFileFormat::PARQUET, [](auto& r) { r.__set_use_hudi_jni_reader(true); }));
+    EXPECT_TRUE(can_estimate(provider, THdfsFileFormat::PARQUET, [](auto& r) { r.__set_use_hudi_jni_reader(false); }));
+    EXPECT_FALSE(
+            can_estimate(provider, THdfsFileFormat::PARQUET, [](auto& r) { r.__set_use_paimon_jni_reader(true); }));
+    EXPECT_TRUE(
+            can_estimate(provider, THdfsFileFormat::UNKNOWN, [](auto& r) { r.__set_use_paimon_native_reader(true); }));
+
+    scan_node.__set_use_partition_column_value_only(true);
+    HiveDataSourceProvider partition_provider(0, scan_node);
+    EXPECT_FALSE(can_estimate(partition_provider, THdfsFileFormat::PARQUET, none));
 }
 
 // An older FE may still plan a global dict on a lake scan during a rolling upgrade: the scan must reject it

@@ -237,7 +237,7 @@ public class SimpleExecutor {
      * would let a lookup triggered inside an existing bypass scope skip the SELECT / Ranger
      * checks this method exists to enforce. The internal context keeps its default (false).
      */
-    private static void inheritIdentity(ConnectContext context, ConnectContext caller) {
+    public static void inheritIdentity(ConnectContext context, ConnectContext caller) {
         context.setQualifiedUser(caller.getQualifiedUser());
         context.setCurrentUserIdentity(caller.getCurrentUserIdentity());
         context.setCurrentRoleIds(caller.getCurrentRoleIds());

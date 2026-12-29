@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 public class Locker {
     private static final Logger LOG = LogManager.getLogger(Locker.class);
@@ -291,6 +292,23 @@ public class Locker {
      */
     public boolean tryLockTablesWithIntensiveDbLock(Long dbId, List<Long> tableList, LockType lockType,
                                                     long timeout, TimeUnit unit) {
+        long timeoutMs = toLockTimeoutMs(timeout, unit);
+        return tryLockTablesWithIntensiveDbLock(dbId, tableList, lockType, () -> timeoutMs);
+    }
+
+    /**
+     * As above, but all the acquisitions together wait until {@code deadlineNs}, a {@link System#nanoTime} value,
+     * instead of each for the whole timeout.
+     */
+    public boolean tryLockTablesWithIntensiveDbLockUntil(Long dbId, List<Long> tableList, LockType lockType,
+                                                         long deadlineNs) {
+        // At least 1 ms: 0 would wait without bound, and a lock that is free is taken even at the deadline.
+        return tryLockTablesWithIntensiveDbLock(dbId, tableList, lockType,
+                () -> Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())));
+    }
+
+    private boolean tryLockTablesWithIntensiveDbLock(Long dbId, List<Long> tableList, LockType lockType,
+                                                     LongSupplier timeoutMs) {
         Preconditions.checkState(lockType.equals(LockType.READ) || lockType.equals(LockType.WRITE));
         LockTargetValidator.validateTableIds(tableList);
         List<Long> tableListClone = new ArrayList<>(tableList);
@@ -300,14 +318,13 @@ public class Locker {
         boolean dbLockHeld = false;
         List<Long> ridLockedList = new ArrayList<>();
         boolean success = false;
-        long timeoutMs = toLockTimeoutMs(timeout, unit);
         try {
-            this.lock(dbId, intentionType, timeoutMs);
+            this.lock(dbId, intentionType, timeoutMs.getAsLong());
             dbLockHeld = true;
 
             Collections.sort(tableListClone);
             for (Long rid : tableListClone) {
-                this.lock(rid, lockType, timeoutMs);
+                this.lock(rid, lockType, timeoutMs.getAsLong());
                 ridLockedList.add(rid);
             }
             success = true;

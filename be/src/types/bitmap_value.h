@@ -115,7 +115,7 @@ public:
             _bitmap->add(value);
             break;
         case SET:
-            if (_set->size() < 32) {
+            if (_set->size() < kMaxSetSize) {
                 _set->insert(value);
             } else {
                 _from_set_to_bitmap();
@@ -228,6 +228,8 @@ public:
     }
 
 private:
+    static constexpr size_t kMaxSetSize = 32;
+
     void _from_bitmap_to_smaller_type();
     void _from_set_to_bitmap();
 

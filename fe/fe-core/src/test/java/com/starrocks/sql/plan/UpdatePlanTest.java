@@ -16,8 +16,11 @@ package com.starrocks.sql.plan;
 
 import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.DefaultExpr;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.common.Config;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergMetadata;
@@ -40,12 +43,14 @@ import com.starrocks.sql.UpdatePlanner;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.UpdateStmt;
+import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
 import com.starrocks.thrift.TIcebergWriteMode;
+import com.starrocks.thrift.TPartialUpdateMode;
 import com.starrocks.thrift.TPartitionType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.ScalarType;
@@ -78,6 +83,303 @@ public class UpdatePlanTest extends PlanTestBase {
                 "PRIMARY KEY (pk)\n" +
                 "DISTRIBUTED BY HASH (pk) BUCKETS 1\n" +
                 "PROPERTIES (\"replication_num\" = \"1\");");
+        starRocksAssert.withTable("CREATE TABLE update_where_generated (\n" +
+                "  pk bigint NOT NULL,\n" +
+                "  a int NOT NULL,\n" +
+                "  b int NOT NULL,\n" +
+                "  g bigint NULL AS (b + 1)\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY (pk)\n" +
+                "DISTRIBUTED BY HASH (pk) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        starRocksAssert.withTable("CREATE TABLE update_where_sort_key (\n" +
+                "  pk bigint NOT NULL,\n" +
+                "  s int NOT NULL,\n" +
+                "  v int NOT NULL,\n" +
+                "  w int NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY (pk)\n" +
+                "DISTRIBUTED BY HASH (pk) BUCKETS 1\n" +
+                "ORDER BY (s)\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        starRocksAssert.withTable("CREATE TABLE update_where_generated_inputs (\n" +
+                "  pk bigint NOT NULL,\n" +
+                "  a int NOT NULL,\n" +
+                "  b int NOT NULL,\n" +
+                "  c int NOT NULL,\n" +
+                "  d int NOT NULL,\n" +
+                "  g0 bigint NULL AS (pk * 2),\n" +
+                "  g1 bigint NULL AS (a + b),\n" +
+                "  g2 bigint NULL AS (b + c)\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY (pk)\n" +
+                "DISTRIBUTED BY HASH (pk) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        starRocksAssert.withTable("CREATE TABLE update_where_auto_increment (\n" +
+                "  pk bigint NOT NULL,\n" +
+                "  v int NOT NULL,\n" +
+                "  id bigint NOT NULL AUTO_INCREMENT,\n" +
+                "  w int NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY (pk)\n" +
+                "DISTRIBUTED BY HASH (pk) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        // A column_with_row primary key table can only be created with the experimental row store enabled.
+        boolean oldEnableRowStore = Config.enable_experimental_rowstore;
+        Config.enable_experimental_rowstore = true;
+        try {
+            starRocksAssert.withTable("CREATE TABLE update_where_row_store (\n" +
+                    "  pk bigint NOT NULL,\n" +
+                    "  v1 int NOT NULL,\n" +
+                    "  v2 int NOT NULL\n" +
+                    ") ENGINE=OLAP\n" +
+                    "PRIMARY KEY (pk)\n" +
+                    "DISTRIBUTED BY HASH (pk) BUCKETS 1\n" +
+                    "PROPERTIES (\"replication_num\" = \"1\", \"storage_type\" = \"column_with_row\");");
+        } finally {
+            Config.enable_experimental_rowstore = oldEnableRowStore;
+        }
+    }
+
+    // StarRocksTest#12779: an auto-mode UPDATE with a WHERE clause wrote whole rows, taking every column it did not
+    // set from its read snapshot, so its publish reverted what other transactions had committed to those columns
+    // since. It now writes the keys and the set columns as a row mode partial update, whose publish takes the other
+    // columns from the rows as they are then.
+    @Test
+    public void testAutoModeWhereUpdateWritesOnlyTheSetColumns() throws Exception {
+        String oldMode = connectContext.getSessionVariable().getPartialUpdateMode();
+        connectContext.getSessionVariable().setPartialUpdateMode("auto");
+        try {
+            assertUpdateSink("update tprimary set v1 = 'aaa' where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "v1"));
+            assertUpdateSink("update tprimary set v2 = v2 + 1 where v1 = 'aaa'",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "v2"));
+            assertUpdateSink("update tprimary set v2 = tprimary1.v4 from tprimary1 where tprimary.pk = tprimary1.pk1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "v2"));
+            // A generated column that reads only set columns is recomputed and written with them.
+            assertUpdateSink("update update_where_generated set b = 2 where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "b", "g"));
+            // A generated column that reads an unwritten non-key column is filled from the row, like that column.
+            // g0 reads only the key, so it is recomputed and written: publish would leave it NULL for a key that no
+            // longer exists.
+            assertUpdateSink("update update_where_generated set a = 2 where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "a"));
+            assertUpdateSink("update update_where_generated_inputs set d = 2 where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "d", "g0"));
+            // The statement sets every sort key column, which a row mode partial update must carry.
+            assertUpdateSink("update update_where_sort_key set s = 2 where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "s"));
+        } finally {
+            connectContext.getSessionVariable().setPartialUpdateMode(oldMode);
+        }
+    }
+
+    // The unset columns that a row mode partial update must write with the set ones, which take the values the
+    // statement read: the sort key columns, the generated columns that read a written column with every column they
+    // read, and the auto-increment columns. The columns left are filled from the rows at publish.
+    @Test
+    public void testAutoModeWhereUpdateWritesTheColumnsThatGoWithTheSetOnes() throws Exception {
+        String oldMode = connectContext.getSessionVariable().getPartialUpdateMode();
+        connectContext.getSessionVariable().setPartialUpdateMode("auto");
+        try {
+            // A row mode partial update orders its rows by the sort key column s.
+            assertUpdateSink("update update_where_sort_key set v = 2 where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "s", "v"));
+            // g1 reads the set column a and b; b brings in g2, which reads c too. Only d is filled at publish.
+            assertUpdateSink("update update_where_generated_inputs set a = 2 where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "a", "b", "c", "g0", "g1", "g2"));
+            assertUpdateSink("update update_where_generated_inputs set c = 2 where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "a", "b", "c", "g0", "g1", "g2"));
+            // For a key that no longer exists, publish would write 0 into an unset auto-increment column.
+            assertUpdateSink("update update_where_auto_increment set v = 2 where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "v", "id"));
+        } finally {
+            connectContext.getSessionVariable().setPartialUpdateMode(oldMode);
+        }
+    }
+
+    @Test
+    public void testAutoModeWhereUpdateKeepsWholeRowsWhereAPartialUpdateDoesNotFit() throws Exception {
+        String oldMode = connectContext.getSessionVariable().getPartialUpdateMode();
+        connectContext.getSessionVariable().setPartialUpdateMode("auto");
+        try {
+            // Every value column is set: publish would have nothing to fill.
+            assertUpdateSink("update tprimary set v1 = 'aaa', v2 = 1 where pk = 1",
+                    TPartialUpdateMode.UNKNOWN_MODE, List.of("pk", "v1", "v2"));
+            // Every value column is set or must go with the set ones, here the auto-increment column v2.
+            assertUpdateSink("update tprimary_auto_increment set v1 = 1 where pk = 1",
+                    TPartialUpdateMode.UNKNOWN_MODE, List.of("pk", "v1", "v2"));
+            // A shared-nothing row mode partial update rebuilds the row column of a column_with_row table from
+            // positions that a dropped column shifts.
+            assertUpdateSink("update update_where_row_store set v1 = 2 where pk = 1",
+                    TPartialUpdateMode.UNKNOWN_MODE, List.of("pk", "v1", "v2"));
+
+            connectContext.getSessionVariable().setPartialUpdateMode("row");
+            assertUpdateSink("update tprimary set v1 = 'aaa' where pk = 1",
+                    TPartialUpdateMode.UNKNOWN_MODE, List.of("pk", "v1", "v2"));
+
+            connectContext.getSessionVariable().setPartialUpdateMode("column");
+            assertUpdateSink("update tprimary set v1 = 'aaa' where pk = 1",
+                    TPartialUpdateMode.COLUMN_UPDATE_MODE, List.of("pk", "v1"));
+        } finally {
+            connectContext.getSessionVariable().setPartialUpdateMode(oldMode);
+        }
+    }
+
+    // For a key that no longer exists, publish writes the row with the type's default value in a column whose default
+    // is a variable expression, such as uuid(): an UPDATE that does not set such a column writes it with the value it
+    // read. FE passes the value of a CURRENT_TIMESTAMP default along, so that column is filled at publish.
+    @Test
+    public void testAutoModeWhereUpdateWithDefaultExpressions() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE IF NOT EXISTS update_where_default_expr (\n" +
+                "  pk bigint NOT NULL,\n" +
+                "  v int NOT NULL,\n" +
+                "  u varchar(36) NOT NULL DEFAULT (uuid()),\n" +
+                "  ts datetime NOT NULL DEFAULT CURRENT_TIMESTAMP\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY (pk)\n" +
+                "DISTRIBUTED BY HASH (pk) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        String oldMode = connectContext.getSessionVariable().getPartialUpdateMode();
+        connectContext.getSessionVariable().setPartialUpdateMode("auto");
+        try {
+            assertUpdateSink("update update_where_default_expr set v = 2 where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "v", "u"));
+            assertUpdateSink("update update_where_default_expr set v = 2, u = 'x' where pk = 1",
+                    TPartialUpdateMode.ROW_MODE, List.of("pk", "v", "u"));
+        } finally {
+            connectContext.getSessionVariable().setPartialUpdateMode(oldMode);
+        }
+    }
+
+    // A time function default with a precision is a variable default however it is written. On the FE that ran the DDL,
+    // DEFAULT now(6) and DEFAULT (current_timestamp(6)) are constant defaults until it reads the metadata back, as a
+    // restart does: the UPDATE goes by their text, so it writes the same columns before and after.
+    @Test
+    public void testAutoModeWhereUpdateWithTimeDefaultsWrittenAsExpressions() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE IF NOT EXISTS update_where_time_default (\n" +
+                "  pk bigint NOT NULL,\n" +
+                "  v int NOT NULL,\n" +
+                "  t1 datetime NOT NULL DEFAULT now(6),\n" +
+                "  t2 datetime NOT NULL DEFAULT (current_timestamp(6)),\n" +
+                "  t3 datetime NOT NULL DEFAULT CURRENT_TIMESTAMP(6),\n" +
+                "  t4 datetime NOT NULL DEFAULT now()\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY (pk)\n" +
+                "DISTRIBUTED BY HASH (pk) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getDb(connectContext.getDatabase()).getTable("update_where_time_default");
+        String sql = "update update_where_time_default set v = 2 where pk = 1";
+        List<String> written = List.of("pk", "v", "t1", "t2", "t3");
+        String oldMode = connectContext.getSessionVariable().getPartialUpdateMode();
+        connectContext.getSessionVariable().setPartialUpdateMode("auto");
+        try {
+            assertUpdateSink(sql, TPartialUpdateMode.ROW_MODE, written);
+            // The defaults as gsonPostProcess reads them back.
+            for (String name : List.of("t1", "t2")) {
+                Column column = table.getColumn(name);
+                Deencapsulation.setField(column, "defaultExpr", new DefaultExpr(column.getDefaultExpr().getExpr(), true));
+                assertEquals(Column.DefaultValueType.VARY, column.getDefaultValueType(), name);
+            }
+            assertUpdateSink(sql, TPartialUpdateMode.ROW_MODE, written);
+        } finally {
+            connectContext.getSessionVariable().setPartialUpdateMode(oldMode);
+        }
+    }
+
+    // During a schema change the sink also writes the shadow index, whose renamed columns and sort key a partial update
+    // of the base columns does not cover.
+    @Test
+    public void testAutoModeWhereUpdateKeepsWholeRowsDuringSchemaChange() throws Exception {
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getDb(connectContext.getDatabase()).getTable("update_where_generated");
+        OlapTable.OlapTableState originalState = table.getState();
+        String oldMode = connectContext.getSessionVariable().getPartialUpdateMode();
+        connectContext.getSessionVariable().setPartialUpdateMode("auto");
+        table.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+        try {
+            assertUpdateSink("update update_where_generated set b = 2 where pk = 1",
+                    TPartialUpdateMode.UNKNOWN_MODE, List.of("pk", "a", "b", "g"));
+        } finally {
+            table.setState(originalState);
+            connectContext.getSessionVariable().setPartialUpdateMode(oldMode);
+        }
+    }
+
+    // A plan retry analyzes the same statement again (StatementPlanner#reAnalyzeStmt) against the metadata as it is
+    // then: the partial update chosen by the first analysis must not stay when the second one does not choose it.
+    @Test
+    public void testReanalysisDecidesThePartialUpdateAgain() throws Exception {
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getDb(connectContext.getDatabase()).getTable("tprimary");
+        OlapTable.OlapTableState originalState = table.getState();
+        String oldMode = connectContext.getSessionVariable().getPartialUpdateMode();
+        connectContext.getSessionVariable().setPartialUpdateMode("auto");
+        try {
+            String sql = "update tprimary set v1 = 'aaa' where pk = 1";
+            connectContext.setQueryId(UUIDUtil.genUUID());
+            connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
+            connectContext.setDumpInfo(new QueryDumpInfo(connectContext));
+            connectContext.getDumpInfo().setOriginStmt(sql);
+            UpdateStmt updateStmt = (UpdateStmt) com.starrocks.sql.parser.SqlParser
+                    .parse(sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+            Analyzer.analyze(updateStmt, connectContext);
+            assertTrue(updateStmt.usePartialUpdate(), sql);
+
+            table.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+            Analyzer.analyze(updateStmt, connectContext);
+            assertFalse(updateStmt.usePartialUpdate(), sql);
+            OlapTableSink sink = (OlapTableSink) new UpdatePlanner().plan(updateStmt, connectContext)
+                    .getFragments().get(0).getSink();
+            assertEquals(TPartialUpdateMode.UNKNOWN_MODE, sink.getPartialUpdateMode(), sql);
+            assertEquals(3, sink.getTupleDescriptor().getSlots().size(), sql);
+        } finally {
+            table.setState(originalState);
+            connectContext.getSessionVariable().setPartialUpdateMode(oldMode);
+        }
+    }
+
+    // StatementPlanner can plan off a copy of the table that it took after releasing the lock and taking it again: a
+    // schema change started in between leaves the copy in SCHEMA_CHANGE while the analysis chose a partial update for
+    // a NORMAL table. The statement fails, to be analyzed again, rather than leave the shadow index out of the sink.
+    @Test
+    public void testPlanningRejectsAPartialUpdateOfATableThatLeftNormal() throws Exception {
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getDb(connectContext.getDatabase()).getTable("tprimary");
+        OlapTable.OlapTableState originalState = table.getState();
+        String oldMode = connectContext.getSessionVariable().getPartialUpdateMode();
+        connectContext.getSessionVariable().setPartialUpdateMode("auto");
+        try {
+            String sql = "update tprimary set v1 = 'aaa' where pk = 1";
+            connectContext.setQueryId(UUIDUtil.genUUID());
+            connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
+            connectContext.setDumpInfo(new QueryDumpInfo(connectContext));
+            connectContext.getDumpInfo().setOriginStmt(sql);
+            UpdateStmt updateStmt = (UpdateStmt) com.starrocks.sql.parser.SqlParser
+                    .parse(sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+            Analyzer.analyze(updateStmt, connectContext);
+            assertTrue(updateStmt.usePartialUpdate(), sql);
+
+            table.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+            StarRocksPlannerException e = assertThrows(StarRocksPlannerException.class,
+                    () -> new UpdatePlanner().plan(updateStmt, connectContext));
+            assertTrue(e.getMessage().contains("please retry"), e.getMessage());
+        } finally {
+            table.setState(originalState);
+            connectContext.getSessionVariable().setPartialUpdateMode(oldMode);
+        }
+    }
+
+    private static void assertUpdateSink(String sql, TPartialUpdateMode expectedMode, List<String> expectedColumns)
+            throws Exception {
+        OlapTableSink sink = (OlapTableSink) getUpdateExecPlanObject(sql).getFragments().get(0).getSink();
+        assertEquals(expectedMode, sink.getPartialUpdateMode(), sql);
+        List<String> columns = new ArrayList<>();
+        for (SlotDescriptor slot : sink.getTupleDescriptor().getSlots()) {
+            columns.add(slot.getColumn().getName());
+        }
+        assertEquals(expectedColumns, columns, sql);
     }
 
     @Test

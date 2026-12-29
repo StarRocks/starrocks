@@ -174,6 +174,8 @@ public class PruneAggregateNodeRule implements TreeRewriteRule {
                     .setInputs(localExpr.getInputs())
                     .setLogicalProperty(globalExpr.getLogicalProperty())
                     .setRequiredProperties(globalExpr.getRequiredProperties())
+                    // the merged node replaces the global aggregation and outputs what it did
+                    .setOutputProperty(globalExpr.getOutputProperty())
                     .setStatistics(localExpr.getStatistics())
                     .setCost(localExpr.getCost() + globalExpr.getCost())
                     .build();

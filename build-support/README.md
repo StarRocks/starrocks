@@ -29,3 +29,27 @@ Brief notes on helper scripts in this directory.
 - `build-support/run_clang_format.py`: Run clang-format in check or fix mode for given dirs. Usage: `python3 build-support/run_clang_format.py --help`
 - `build-support/schema_compatibility_waivers.json`: Reviewed compatibility exceptions for deliberate thrift or protobuf removals or other schema waivers. Keep entries narrow and delete them once no longer needed.
 - `build-support/sync_pom_to_gradle.py`: Sync Maven POM settings into Gradle config. Usage: `python3 build-support/sync_pom_to_gradle.py --help`
+
+## Optional Kudu catalog build
+
+Kudu support is enabled by default. Use the same setting for FE and BE:
+
+```bash
+./build.sh --fe --be -j 20 --without-connector-kudu
+./build.sh --fe --be -j 20 --with-connector-kudu
+```
+
+Disabling Kudu leaves the client available for FE compilation but excludes it
+from the FE runtime package. The BE build skips the `kudu-reader` Maven module
+and its JNI package. Existing Kudu catalogs remain listed and can be dropped;
+using them reports that Kudu is not included in the build. Unified catalogs
+continue to serve other table formats. Kudu tables reached through Hive or
+unified catalogs and Kudu scan ranges sent to BE report the same limitation.
+
+For BE unit tests, `run-be-ut.sh` accepts the same two flags. Direct CMake builds
+can set `-DWITH_CONNECTOR_KUDU=OFF` (default `ON`).
+
+FE Kudu table, operator, optimizer, and planner classes still compile into the
+FE package's `fe-core` JAR. Metadata access rejects Kudu queries when the client is
+absent, before those queries reach scan planning. The switch controls runtime
+dependencies and reader packaging; the FE classes remain compiled and packaged.

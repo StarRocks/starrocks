@@ -17,6 +17,7 @@ package com.starrocks.sql.optimizer.statistics.scan;
 import com.starrocks.sql.ExpressionPrinter;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 
 import java.util.ArrayList;
@@ -29,7 +30,8 @@ import java.util.stream.Collectors;
  * Keys a file-level statistics collection by its predicate, and maps the conjuncts a cached result reports onto the
  * conjuncts of the scan that reuses it. Columns are rendered by name, so another scan of the table (a self-join) that
  * filters alike renders alike; every AND / OR / NOT is grouped, so that two predicate trees that only group alike (the
- * operators' toString drops the grouping) never share a key.
+ * operators' toString drops the grouping) never share a key. Names and string constants carry their length, as both
+ * are printed unescaped and could otherwise run into the punctuation around them.
  */
 public final class ScanStatsReportKey {
     private static final ExpressionPrinter<Void> PRINTER = new ExpressionPrinter<>() {
@@ -42,6 +44,18 @@ public final class ScanStatsReportKey {
         @Override
         public String visitVariableReference(ColumnRefOperator variable, Void context) {
             return variable.getName().length() + ":" + variable.getName();
+        }
+
+        @Override
+        public String visitConstant(ConstantOperator literal, Void context) {
+            if (!literal.getType().isStringType()) {
+                return super.visitConstant(literal, context);
+            }
+            if (literal.isNull()) {
+                return "NULL";
+            }
+            String value = String.valueOf(literal.getValue());
+            return value.length() + ":'" + value + "'";
         }
     };
 

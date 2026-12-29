@@ -178,6 +178,9 @@ public class RangeRollupPrunerTest {
             partition.getSubPartitions();
             result = Arrays.asList(physicalPartition);
 
+            physicalPartition.hasStorageData();
+            result = true;
+
             physicalPartition.getQueryableIndex(anyLong);
             result = index;
 

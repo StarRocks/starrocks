@@ -19,6 +19,7 @@ import com.starrocks.persist.proto.StringMapPB;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.BiConsumer;
 
 /**
  * Helpers for copying Java maps into proto map fields.
@@ -32,18 +33,26 @@ public final class ProtoMaps {
      * entries from a V2 image.
      */
     public static <K, V> Map<K, V> withoutNullValues(Map<K, V> map) {
-        Map<K, V> result = new LinkedHashMap<>(map.size());
-        for (Map.Entry<K, V> entry : map.entrySet()) {
-            if (entry.getKey() != null && entry.getValue() != null) {
-                result.put(entry.getKey(), entry.getValue());
-            }
-        }
+        Map<K, V> result = new LinkedHashMap<>(map == null ? 0 : map.size());
+        forEachNonNull(map, result::put);
         return result;
+    }
+
+    public static <K, V> void forEachNonNull(Map<K, V> map, BiConsumer<? super K, ? super V> consumer) {
+        if (map != null) {
+            map.forEach((key, value) -> {
+                if (key != null && value != null) {
+                    consumer.accept(key, value);
+                }
+            });
+        }
     }
 
     /** A Java string map as its wrapper message; a null value is dropped, a proto map cannot hold one. */
     public static StringMapPB toStringMapProto(Map<String, String> map) {
-        return StringMapPB.newBuilder().putAllValues(withoutNullValues(map)).build();
+        StringMapPB.Builder builder = StringMapPB.newBuilder();
+        forEachNonNull(map, builder::putValues);
+        return builder.build();
     }
 
     public static Map<String, String> fromStringMapProto(StringMapPB pb) {

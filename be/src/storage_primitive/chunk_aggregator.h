@@ -74,6 +74,9 @@ public:
 
     size_t merged_rows() const { return _merged_rows; }
 
+    // The rows of the chunk passed to the last update_source() that aggregate into the row before them.
+    size_t source_merged_rows() const { return _source_merged_rows; }
+
     size_t bytes_usage();
 
     void close();
@@ -121,6 +124,7 @@ private:
     bool _has_aggregate;
 
     size_t _merged_rows = 0;
+    size_t _source_merged_rows = 0;
 
     // element memory usage and bytes usage calculation cost of object column is high,
     // so cache calculated element memory usage and bytes usage to avoid repeated calculation.

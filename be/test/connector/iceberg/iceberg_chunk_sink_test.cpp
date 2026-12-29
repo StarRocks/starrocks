@@ -269,6 +269,33 @@ TEST_F(IcebergChunkSinkTest, test_factory_with_encryption) {
     EXPECT_TRUE(sink_ctx->options.empty());
 }
 
+TEST_F(IcebergChunkSinkTest, test_factory_passes_column_encoding) {
+    SCOPED_UPDATE(bool, config::enable_connector_sink_spill, false);
+
+    // Per-column dictionary and value-encoding config must be forwarded from the pipeline
+    // builder's context to the Parquet writer factory.
+    auto sink_ctx = std::make_shared<connector::IcebergChunkSinkContext>();
+    sink_ctx->path = "/path/to/directory/";
+    sink_ctx->column_names = {"k1", "k2"};
+    sink_ctx->executor = nullptr;
+    sink_ctx->format = formats::PARQUET;
+    sink_ctx->compression_type = TCompressionType::NO_COMPRESSION;
+    sink_ctx->options = {};
+    sink_ctx->parquet_field_ids = {};
+    sink_ctx->max_file_size = 1 << 30;
+    sink_ctx->column_evaluators = ColumnSlotIdEvaluator::from_types({TYPE_VARCHAR_DESC, TYPE_INT_DESC});
+    sink_ctx->runtime_state = _runtime_state.get();
+    sink_ctx->column_dictionary_enabled = {{"k2", false}};
+    sink_ctx->column_encoding = {{"k2", "DELTA_BINARY_PACKED"}};
+    IcebergChunkSinkProvider provider(sink_ctx);
+    formats::AsyncFlushStreamPoller poller;
+    SinkMemoryManager mgr(nullptr, nullptr);
+    ASSIGN_OR_ABORT(auto sink, provider.create_sink(0));
+    EXPECT_OK(sink->init(&poller, nullptr, &mgr));
+    // The per-column maps are consumed by the factory, not written back into the shared context.
+    EXPECT_EQ(1, sink_ctx->column_encoding.size());
+}
+
 // A row-delta data sub-sink still reports its file but leaves row counting to the composite sink.
 TEST_F(IcebergChunkSinkTest, test_callback_without_row_count) {
     SCOPED_UPDATE(bool, config::enable_connector_sink_spill, false);

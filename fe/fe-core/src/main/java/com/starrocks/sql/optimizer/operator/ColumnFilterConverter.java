@@ -47,6 +47,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -787,22 +788,22 @@ public class ColumnFilterConverter {
             try {
                 switch (predicate.getBinaryType()) {
                     case EQ:
-                        filter.setLowerBound(convertLiteral(column.getType(), child), true);
-                        filter.setUpperBound(convertLiteral(column.getType(), child), true);
+                        filter.setLowerBound(convertFilterLiteral(column.getType(), child), true);
+                        filter.setUpperBound(convertFilterLiteral(column.getType(), child), true);
                         break;
                     case LE:
-                        filter.setUpperBound(convertLiteral(column.getType(), child), true);
+                        filter.setUpperBound(convertFilterLiteral(column.getType(), child), true);
                         filter.lowerBoundInclusive = true;
                         break;
                     case LT:
-                        filter.setUpperBound(convertLiteral(column.getType(), child), false);
+                        filter.setUpperBound(convertFilterLiteral(column.getType(), child), false);
                         filter.lowerBoundInclusive = true;
                         break;
                     case GE:
-                        filter.setLowerBound(convertLiteral(column.getType(), child), true);
+                        filter.setLowerBound(convertFilterLiteral(column.getType(), child), true);
                         break;
                     case GT:
-                        filter.setLowerBound(convertLiteral(column.getType(), child), false);
+                        filter.setLowerBound(convertFilterLiteral(column.getType(), child), false);
                         break;
                     default:
                         break;
@@ -834,10 +835,17 @@ public class ColumnFilterConverter {
             List<LiteralExpr> list = Lists.newArrayList();
             try {
                 for (int i = 1; i < predicate.getChildren().size(); i++) {
-                    list.add(convertLiteral(column.getType(), (ConstantOperator) predicate.getChild(i)));
+                    list.add(convertFilterLiteral(column.getType(), (ConstantOperator) predicate.getChild(i)));
                 }
 
                 PartitionColumnFilter filter = context.getOrDefault(column.getName(), new PartitionColumnFilter());
+                // The listed values are the column's own values for the column or an integer cast of it, but not for
+                // a partition expression such as date_trunc('day', dt), which holds for every dt in a day.
+                ScalarOperator left = predicate.getChild(0);
+                if (!left.isColumnRef() && !(left instanceof CastOperator)) {
+                    filter.setFromFunctionCall();
+                    filter.setInPredicateFromFunctionCall();
+                }
                 if (null != filter.getInPredicateLiterals()) {
                     filter.getInPredicateLiterals().addAll(list);
                 } else {
@@ -877,6 +885,14 @@ public class ColumnFilterConverter {
 
             return predicate;
         }
+    }
+
+    // A filter on a VARBINARY column keeps the value's bytes, which tablet pruning orders and hashes the way the BE does.
+    private static LiteralExpr convertFilterLiteral(Type type, ConstantOperator constant) throws AnalysisException {
+        if (constant.getType().isBinaryType() && !constant.isNull()) {
+            return new VarBinaryLiteral(constant.getBinary());
+        }
+        return convertLiteral(type, constant);
     }
 
     public static LiteralExpr convertLiteral(ConstantOperator operator) throws AnalysisException {
@@ -928,7 +944,7 @@ public class ColumnFilterConverter {
             case VARCHAR:
             case HLL:
                 boolean isConvertToDate = PartitionUtil.isConvertToDate(definedType, operator.getType());
-                literalExpr = new StringLiteral(operator.getVarchar());
+                literalExpr = StringLiteral.forColumnType(operator.getVarchar(), definedType);
                 if (isConvertToDate) {
                     literalExpr = PartitionUtil.convertToDateLiteral(literalExpr);
                 }

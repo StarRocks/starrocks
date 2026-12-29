@@ -18,7 +18,7 @@ ai_complete(prompt, file[, provider[, model[, options]]])
 ## 参数
 
 - `prompt`：VARCHAR 表达式，描述希望模型完成的任务，可使用文本列。
-- `file`：提供一张图片或一个视频的 FILE 表达式。参见 [FILE 输入支持范围](ai_functions.mdx#file-input)。
+- `file`：提供一张图片或一个视频的 FILE 表达式。参见 [FILE 输入支持范围](ai_functions.mdx#file-输入支持范围)。
 - `options`：可选常量 JSON 对象，规则见 [JSON options](ai_functions.mdx#json-options)。
 
 `provider`、`model` 的类型及默认行为见 [公共调用规则](ai_functions.mdx#公共调用规则)。
@@ -40,7 +40,7 @@ SELECT ai_complete(
 );
 ```
 
-图片用法见 [OpenAI 兼容 Chat 示例](ai_functions.mdx#vision-chat)。下面用 [CREATE AI PROVIDER](../../sql-statements/cluster-management/ai_provider/CREATE_AI_PROVIDER.md) 中的百炼原生多模态 Provider `dashscope_chat` 描述一段视频。
+图片用法见 [OpenAI 兼容 Chat 示例](ai_functions.mdx#用视觉模型描述图片)。下面用 [CREATE AI PROVIDER](../../sql-statements/cluster-management/ai_provider/CREATE_AI_PROVIDER.md) 中的百炼原生多模态 Provider `dashscope_chat` 描述一段视频。
 
 ```sql
 SELECT ai_complete(

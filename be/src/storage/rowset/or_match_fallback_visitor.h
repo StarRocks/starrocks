@@ -50,9 +50,8 @@ namespace starrocks {
 //      branches without standing up a full SegmentIterator.
 //
 // The visitor's lifetime is bounded by a single
-// SegmentIterator::_wrap_or_match_predicates_for_fallback() call; references
-// it holds (iterators, pool, rowid_buffer, has_fallback_predicates) must
-// outlive that call.
+// InvertedIndexEvaluator::evaluate() call; references it holds (iterators,
+// pool, rowid_buffer, has_fallback_predicates) must outlive that call.
 struct OrMatchFallbackVisitor {
     const std::vector<InvertedIndexIterator*>& iterators;
     ObjectPool& pool;
@@ -70,16 +69,22 @@ struct OrMatchFallbackVisitor {
             return Status::OK();
         }
         InvertedIndexIterator* iter = iterators[pred->column_id()];
-        if (iter == nullptr) {
+        // An index that cannot answer the MATCH exactly leaves it to be evaluated per row; asked first, so that no
+        // index is read for it.
+        if (iter == nullptr || expr_pred->inverted_index_answer(iter) != InvertedIndexAnswer::kExact) {
             return Status::OK();
         }
-        // Seed with the whole segment and let seek_inverted_index narrow it to the
+        // Seed with the whole segment and let the index narrow it to the
         // rows where the predicate is TRUE (intersecting matches for a plain MATCH,
         // subtracting both matches and NULLs for a negated MATCH).
         roaring::Roaring bitmap;
         bitmap.addRange(0, num_rows);
         std::string col_name(expr_pred->slot_desc()->col_name());
-        RETURN_IF_ERROR(expr_pred->seek_inverted_index(col_name, iter, &bitmap));
+        ASSIGN_OR_RETURN(const InvertedIndexAnswer answer,
+                         expr_pred->narrow_by_inverted_index(col_name, iter, &bitmap));
+        if (answer != InvertedIndexAnswer::kExact) {
+            return Status::OK();
+        }
         auto* wrapper = pool.add(new InvertedIndexFallbackPredicate(expr_pred, std::move(bitmap), rowid_buffer));
         node.set_col_pred(wrapper);
         *has_fallback_predicates = true;

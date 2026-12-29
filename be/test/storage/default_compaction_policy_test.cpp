@@ -34,6 +34,7 @@
 #include "storage/compaction_context.h"
 #include "storage/compaction_manager.h"
 #include "storage/compaction_task_factory.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/compaction_utils.h"
 #include "storage/cumulative_compaction.h"
 #include "storage/rowset/rowset_factory.h"
@@ -47,6 +48,12 @@
 namespace starrocks {
 
 class DefaultCompactionPolicyTest : public testing::Test {
+    CompactionTestGuard<config::min_cumulative_compaction_num_singleton_deltas,
+                        config::max_cumulative_compaction_num_singleton_deltas, config::max_compaction_concurrency,
+                        config::min_base_compaction_num_singleton_deltas, config::storage_root_path,
+                        config::max_segment_file_size>
+            _config_guard;
+
 public:
     ~DefaultCompactionPolicyTest() override {
         if (_engine) {
@@ -323,7 +330,6 @@ public:
         config::min_base_compaction_num_singleton_deltas = 10;
         Compaction::init(config::max_compaction_concurrency);
 
-        _default_storage_root_path = config::storage_root_path;
         config::storage_root_path = std::filesystem::current_path().string() + "/default_compaction_policy";
         fs::remove_all(config::storage_root_path);
         ASSERT_TRUE(fs::create_directories(config::storage_root_path).ok());
@@ -357,7 +363,6 @@ public:
         if (fs::path_exist(config::storage_root_path)) {
             ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
         }
-        config::storage_root_path = _default_storage_root_path;
     }
 
 protected:
@@ -367,7 +372,6 @@ protected:
     std::unique_ptr<MemTracker> _metadata_mem_tracker;
     std::unique_ptr<MemTracker> _compaction_mem_tracker;
     std::unique_ptr<MemPool> _mem_pool;
-    std::string _default_storage_root_path;
 
     int64_t _rowset_id;
     int64_t _version;
@@ -962,7 +966,6 @@ TEST_F(DefaultCompactionPolicyTest, test_multi_segment_cumulative_compaction) {
     create_tablet_schema(UNIQUE_KEYS);
 
     config::max_segment_file_size = 128;
-    DeferOp defer([&] { config::max_segment_file_size = 1073741824; });
 
     TabletMetaSharedPtr tablet_meta = std::make_shared<TabletMeta>();
     create_tablet_meta(tablet_meta.get());

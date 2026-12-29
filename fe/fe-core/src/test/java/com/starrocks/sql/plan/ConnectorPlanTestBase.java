@@ -106,6 +106,15 @@ public class ConnectorPlanTestBase extends PlanTestBase {
         mockKuduCatalogImpl(metadataMgr);
     }
 
+    static void mockScanResourceReleaseCatalogs(ConnectContext ctx) throws Exception {
+        GlobalStateMgr gsmMgr = ctx.getGlobalStateMgr();
+        MockedMetadataMgr metadataMgr = new MockedMetadataMgr(gsmMgr.getLocalMetastore(), gsmMgr.getConnectorMgr());
+        gsmMgr.setMetadataMgr(metadataMgr);
+        mockHiveCatalogImpl(metadataMgr);
+        mockIcebergCatalogImpl(metadataMgr);
+        mockDeltaLakeCatalog(metadataMgr);
+    }
+
     public static void mockCatalog(ConnectContext ctx, String catalogName) throws Exception {
         mockCatalog(ctx, catalogName, "");
     }

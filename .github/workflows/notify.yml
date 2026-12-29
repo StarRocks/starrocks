@@ -11,8 +11,11 @@ on:
 
 jobs:
   notification-checker:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-quick]
     name: RUN
+    env:
+      # reads the issue / pull request (lib/notify_outer_issue_pr.py takes it as GH_TOKEN); the Aliyun runners had a token of their own
+      GITHUB_ACCESS_TOKEN: ${{ github.token }}
 
     steps:
       - name: outer issue notification

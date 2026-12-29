@@ -44,6 +44,10 @@
 
 #include "base/string/utf8.h"
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
+#include "cache/datacache.h"
+#include "cache/mem_cache/lrucache_engine.h"
+#include "cache/mem_cache/page_cache.h"
 #include "column/chunk_factory.h"
 #include "column/column_viewer.h"
 #include "column/schema.h"
@@ -205,6 +209,29 @@ protected:
         std::vector<int64_t> values(kPrefetchRows);
         for (int row = 0; row < kPrefetchRows; row++) {
             values[row] = prefetch_value(row);
+        }
+        std::string filename = kTestDir + "/" + name;
+        write_index_file<TYPE_BIGINT>(filename, values.data(), values.size(), 1, meta);
+        ASSERT_FALSE(meta->bitmap_index().dict_column().value_index_meta().is_root_data_page());
+        ASSERT_FALSE(meta->bitmap_index().bitmap_column().ordinal_index_meta().is_root_data_page());
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(filename));
+        *stream = std::make_unique<RecordingBitmapInputStream>(rfile->stream());
+        _opts.read_file = stream->get();
+        _opts.use_page_cache = false;
+        _opts.prefetch_bitmap_index_pages = true;
+        ASSIGN_OR_ABORT(auto first_load, reader->load(_opts, meta->bitmap_index()));
+        ASSERT_TRUE(first_load);
+        (*stream)->events.clear();
+    }
+
+    // The cap and opt-out checks only need a multi-page index. Spread adjacent keys across the writer's
+    // hash buckets while keeping 41-bit deltas. Keep the lookup tests' original page layout separate.
+    static int64_t policy_value(int64_t row) { return row * ((int64_t{1} << 40) + 129); }
+    void open_policy_index(const std::string& name, ColumnIndexMetaPB* meta,
+                           std::unique_ptr<RecordingBitmapInputStream>* stream, BitmapIndexReader* reader) {
+        std::vector<int64_t> values(kPrefetchRows);
+        for (int row = 0; row < kPrefetchRows; row++) {
+            values[row] = policy_value(row);
         }
         std::string filename = kTestDir + "/" + name;
         write_index_file<TYPE_BIGINT>(filename, values.data(), values.size(), 1, meta);
@@ -738,6 +765,118 @@ TEST_F(BitmapIndexTest, test_seek_dictionary_by_predicate) {
     }
 }
 
+// The dictionary of long values spans several data pages (1 MB each). A key just after a value is found at the next
+// value, also when the two are on different pages (the value index keys each page by its first value), instead of
+// NotFound ("past the last value"), which range predicates on the index read as an empty or a full range. With an
+// ordinal index (gram_num > 0, as a builtin inverted index writes it), reads by ordinal after a seek past the last
+// value return the right values.
+TEST_F(BitmapIndexTest, test_seek_dictionary_between_pages) {
+    std::vector<std::string> values;
+    for (int i = 0; i < 600; ++i) {
+        char key[8];
+        snprintf(key, sizeof(key), "k%03d", i);
+        values.emplace_back(std::string(key) + std::string(10000, static_cast<char>('a' + i % 26)));
+    }
+    std::vector<Slice> slices(values.begin(), values.end());
+
+    for (int32_t gram_num : {-1, 3}) {
+        std::string file_name = kTestDir + "/seek_between_pages_" + std::to_string(gram_num);
+        ColumnIndexMetaPB meta;
+        if (gram_num > 0) {
+            ASSERT_NO_FATAL_FAILURE(write_index_file_use_by_gin(gram_num, file_name, values, &meta));
+        } else {
+            ASSERT_NO_FATAL_FAILURE(write_index_file<TYPE_VARCHAR>(file_name, slices.data(), slices.size(), 0, &meta));
+        }
+        BitmapIndexReader* reader = nullptr;
+        SegmentBitmapIndexIterator* iter = nullptr;
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+        ASSERT_NO_FATAL_FAILURE(get_bitmap_reader_iter(rfile.get(), meta, &reader, &iter, gram_num));
+        std::unique_ptr<BitmapIndexReader> reader_guard(reader);
+        std::unique_ptr<SegmentBitmapIndexIterator> iter_guard(iter);
+
+        for (int i = 0; i < 600; ++i) {
+            // values[i] followed by '\0' sorts after values[i] and before values[i + 1], wherever the pages end
+            std::string key = values[i] + std::string(1, '\0');
+            Slice key_slice(key);
+            bool exact_match = true;
+            Status st = iter->seek_dictionary(&key_slice, &exact_match);
+            if (i + 1 < 600) {
+                ASSERT_TRUE(st.ok()) << i << ", gram_num " << gram_num << ": " << st;
+                ASSERT_FALSE(exact_match) << i;
+                ASSERT_EQ(i + 1, iter->current_ordinal()) << i << ", gram_num " << gram_num;
+            } else {
+                ASSERT_TRUE(st.is_not_found()) << st;
+            }
+            // an exact key is found where it is
+            Slice value_slice(values[i]);
+            ASSERT_TRUE(iter->seek_dictionary(&value_slice, &exact_match).ok()) << i;
+            ASSERT_TRUE(exact_match) << i;
+            ASSERT_EQ(i, iter->current_ordinal()) << i;
+        }
+        if (gram_num <= 0) {
+            continue; // no ordinal index on the dictionary
+        }
+        // A failed seek must not leave a page whose position no longer matches its decoder.
+        std::string past_end = "z";
+        Slice past_end_slice(past_end);
+        for (int ordinal : {599, 598, 597, 0, 300, 599}) {
+            bool exact_match = true;
+            ASSERT_TRUE(iter->seek_dictionary(&past_end_slice, &exact_match).is_not_found());
+            ASSERT_OK(iter->_dict_column_iter->seek_to_ordinal(ordinal));
+            auto column = BinaryColumn::create();
+            size_t n = 1;
+            ASSERT_OK(iter->_dict_column_iter->next_batch(&n, column.get()));
+            ASSERT_EQ(1, n);
+            // a read from where the failed search left the decoder returns no value, although it reports one
+            ASSERT_EQ(1, column->size()) << ordinal;
+            ASSERT_EQ(values[ordinal], column->get_slice(0).to_string()) << ordinal;
+        }
+    }
+}
+
+// An IN list seeks the dictionary once per value and goes on after a value past the last entry (NotFound). The
+// dictionary page stays loaded across those misses instead of being read again for every value after one.
+TEST_F(BitmapIndexTest, test_in_list_misses_keep_the_dictionary_page) {
+    std::vector<int32_t> values(1000);
+    std::iota(values.begin(), values.end(), 0);
+    std::string file_name = kTestDir + "/in_list_misses";
+    ColumnIndexMetaPB meta;
+    write_index_file<TYPE_INT>(file_name, values.data(), values.size(), 0, &meta);
+    // one value of the dictionary and 1023 past its last one: the most values an IN list pushes down
+    std::vector<std::string> in_values{"500"};
+    for (int i = 0; i < 1023; ++i) {
+        in_values.push_back(std::to_string(1000 + i));
+    }
+    std::unique_ptr<ColumnPredicate> in(new_column_in_predicate(get_type_info(TYPE_INT), 0, in_values));
+    LRUCacheEngine lru_cache;
+    ASSERT_OK(lru_cache.init(MemCacheOptions{.mem_space_size = 10 * 1024 * 1024}));
+    auto prev_page_cache = DataCache::GetInstance()->page_cache_ptr();
+    DataCache::GetInstance()->set_page_cache(std::make_shared<StoragePageCache>(&lru_cache));
+    DeferOp restore_page_cache([&] { DataCache::GetInstance()->set_page_cache(prev_page_cache); });
+    for (bool use_page_cache : {false, true}) {
+        _opts.use_page_cache = use_page_cache;
+        BitmapIndexReader* reader = nullptr;
+        SegmentBitmapIndexIterator* iter = nullptr;
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+        ASSERT_NO_FATAL_FAILURE(get_bitmap_reader_iter(rfile.get(), meta, &reader, &iter));
+        std::unique_ptr<BitmapIndexReader> reader_guard(reader);
+        std::unique_ptr<SegmentBitmapIndexIterator> iter_guard(iter);
+        const int64_t pages_before = _stats.total_pages_num;
+        const auto* metrics = PageCacheMetrics::instance();
+        const int64_t index_lookups_before = metrics->page_cache_index_lookup_count.value();
+        const int64_t data_lookups_before = metrics->page_cache_data_lookup_count.value();
+        SparseRange<> range;
+        ASSERT_OK(in->seek_bitmap_dictionary(iter, &range));
+        ASSERT_EQ(1, range.span_size());
+        ASSERT_EQ(500, range.begin());
+        // the dictionary's one data page, read (or taken from the page cache) once
+        ASSERT_EQ(1, _stats.total_pages_num - pages_before) << "use_page_cache " << use_page_cache;
+        // it counts as an index page, although its footer says DATA_PAGE
+        ASSERT_EQ(use_page_cache ? 1 : 0, metrics->page_cache_index_lookup_count.value() - index_lookups_before);
+        ASSERT_EQ(0, metrics->page_cache_data_lookup_count.value() - data_lookups_before);
+    }
+}
+
 TEST_F(BitmapIndexTest, test_reader_load_twice) {
     size_t num_rows = 10;
     int* val = new int[num_rows];
@@ -1021,7 +1160,7 @@ TEST_F(BitmapIndexTest, prefetch_caps_the_bitmap_pages_of_a_long_range) {
     ColumnIndexMetaPB meta;
     std::unique_ptr<RecordingBitmapInputStream> stream;
     BitmapIndexReader reader;
-    open_prefetch_index("prefetch_long_range", &meta, &stream, &reader);
+    open_policy_index("prefetch_long_range", &meta, &stream, &reader);
     SegmentBitmapIndexIterator* raw = nullptr;
     ASSERT_OK(reader.new_iterator(_opts, &raw));
     std::unique_ptr<SegmentBitmapIndexIterator> iter(raw);
@@ -1073,12 +1212,12 @@ TEST_F(BitmapIndexTest, prefetch_is_off_unless_the_options_allow_it) {
     ColumnIndexMetaPB meta;
     std::unique_ptr<RecordingBitmapInputStream> stream;
     BitmapIndexReader reader;
-    open_prefetch_index("prefetch_off", &meta, &stream, &reader);
+    open_policy_index("prefetch_off", &meta, &stream, &reader);
     _opts.prefetch_bitmap_index_pages = false;
     SegmentBitmapIndexIterator* raw = nullptr;
     ASSERT_OK(reader.new_iterator(_opts, &raw));
     std::unique_ptr<SegmentBitmapIndexIterator> iter(raw);
-    int64_t value = prefetch_value(3);
+    int64_t value = policy_value(3);
     iter->prefetch_dictionary_page(&value);
     iter->prefetch_bitmap_pages(SparseRange<>(3, 4));
     EXPECT_EQ(0, stream->count('w'));

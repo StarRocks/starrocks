@@ -25,6 +25,7 @@ import com.starrocks.catalog.PartitionType;
 import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.persist.ColumnIdExpr;
@@ -39,6 +40,7 @@ import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
@@ -50,6 +52,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarbinaryType;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
@@ -62,9 +65,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ColumnFilterConverterTest {
@@ -225,6 +231,30 @@ public class ColumnFilterConverterTest {
         assertEquals(0, resultYear.size());
     }
 
+    // An IN on the partition expression lists values of the expression, so the filter is marked for both tablet
+    // pruners; an IN on the column itself is not.
+    @Test
+    public void testInOnPartitionExpressionIsMarkedFromFunctionCall() {
+        OlapTable olapTable = buildOlapTable("day");
+        ColumnRefOperator dateCol = new ColumnRefOperator(2, DateType.DATE, "date_col", true);
+        ScalarOperator day = ConstantOperator.createDate(LocalDateTime.of(2022, 12, 23, 0, 0, 0));
+        ScalarOperator dateTrunc = new CallOperator("date_trunc", DateType.DATE,
+                Lists.newArrayList(ConstantOperator.createVarchar("day"), dateCol));
+
+        PartitionColumnFilter filter = ColumnFilterConverter.convertColumnFilter(
+                List.of(new InPredicateOperator(false, dateTrunc, day)), olapTable).get("date_col");
+        assertNotNull(filter);
+        assertEquals(1, filter.getInPredicateLiterals().size());
+        assertTrue(filter.isFromFunctionCall());
+        assertTrue(filter.isInPredicateFromFunctionCall());
+
+        filter = ColumnFilterConverter.convertColumnFilter(
+                List.of(new InPredicateOperator(false, dateCol, day)), olapTable).get("date_col");
+        assertNotNull(filter);
+        assertFalse(filter.isFromFunctionCall());
+        assertFalse(filter.isInPredicateFromFunctionCall());
+    }
+
     private List<ScalarOperator> buildOperator(String timeKey, BinaryType binaryType) {
         List<ScalarOperator> arguments = new ArrayList<>(2);
         arguments.add(ConstantOperator.createVarchar(timeKey));
@@ -359,6 +389,70 @@ public class ColumnFilterConverterTest {
         assertInstanceOf(IntLiteral.class, firstChild);
         IntLiteral intLiteral = (IntLiteral) firstChild;
         assertEquals(1640995200000L, intLiteral.getValue());
+    }
+
+    private static ScalarOperator binaryPredicate(BinaryType type, ColumnRefOperator col, byte[] value) {
+        return new BinaryPredicateOperator(type, col, ConstantOperator.createBinary(value, VarbinaryType.VARBINARY));
+    }
+
+    @Test
+    public void testVarbinaryColumnFilter() {
+        ColumnRefOperator col = new ColumnRefOperator(1, VarbinaryType.VARBINARY, "vb", true);
+
+        // point filter keeps the raw bytes
+        PartitionColumnFilter point = ColumnFilterConverter.convertColumnFilter(
+                Lists.newArrayList(binaryPredicate(BinaryType.EQ, col, new byte[] {0x00, (byte) 0x80, (byte) 0xFF})))
+                .get("vb");
+        assertNotNull(point);
+        assertInstanceOf(VarBinaryLiteral.class, point.getLowerBound());
+        assertArrayEquals(new byte[] {0x00, (byte) 0x80, (byte) 0xFF},
+                ((VarBinaryLiteral) point.getLowerBound()).getValue());
+        assertArrayEquals(new byte[] {0x00, (byte) 0x80, (byte) 0xFF},
+                ((VarBinaryLiteral) point.getUpperBound()).getValue());
+        assertTrue(point.isPoint());
+
+        // empty value
+        PartitionColumnFilter empty = ColumnFilterConverter.convertColumnFilter(
+                Lists.newArrayList(binaryPredicate(BinaryType.EQ, col, new byte[0]))).get("vb");
+        assertNotNull(empty);
+        assertTrue(empty.isPoint());
+        assertEquals(0, ((VarBinaryLiteral) empty.getLowerBound()).getValue().length);
+
+        // IN list
+        ScalarOperator in = new InPredicateOperator(col,
+                ConstantOperator.createBinary(new byte[] {0x00}, VarbinaryType.VARBINARY),
+                ConstantOperator.createBinary(new byte[] {(byte) 0xFF}, VarbinaryType.VARBINARY));
+        PartitionColumnFilter inFilter = ColumnFilterConverter.convertColumnFilter(Lists.newArrayList(in)).get("vb");
+        assertNotNull(inFilter);
+        assertEquals(2, inFilter.getInPredicateLiterals().size());
+        assertArrayEquals(new byte[] {0x00},
+                ((VarBinaryLiteral) inFilter.getInPredicateLiterals().get(0)).getValue());
+        assertArrayEquals(new byte[] {(byte) 0xFF},
+                ((VarBinaryLiteral) inFilter.getInPredicateLiterals().get(1)).getValue());
+
+        // repeated bounds merge to the tightest range
+        PartitionColumnFilter range = ColumnFilterConverter.convertColumnFilter(Lists.newArrayList(
+                binaryPredicate(BinaryType.GE, col, new byte[] {0x10}),
+                binaryPredicate(BinaryType.GE, col, new byte[] {0x20}),
+                binaryPredicate(BinaryType.LT, col, new byte[] {(byte) 0x90}),
+                binaryPredicate(BinaryType.LT, col, new byte[] {(byte) 0x80}))).get("vb");
+        assertNotNull(range);
+        assertArrayEquals(new byte[] {0x20}, ((VarBinaryLiteral) range.getLowerBound()).getValue());
+        assertArrayEquals(new byte[] {(byte) 0x80}, ((VarBinaryLiteral) range.getUpperBound()).getValue());
+        assertTrue(range.lowerBoundInclusive);
+        assertFalse(range.upperBoundInclusive);
+
+        // NULL constant
+        PartitionColumnFilter nul = ColumnFilterConverter.convertColumnFilter(Lists.newArrayList(
+                new BinaryPredicateOperator(BinaryType.EQ, col, ConstantOperator.createNull(VarbinaryType.VARBINARY))))
+                .get("vb");
+        assertNotNull(nul);
+        assertEquals(new NullLiteral(), nul.getLowerBound());
+        assertEquals(new NullLiteral(), nul.getUpperBound());
+
+        // the public conversion is unchanged
+        assertThrows(AnalysisException.class, () -> ColumnFilterConverter.convertLiteral(
+                ConstantOperator.createBinary(new byte[] {0x01}, VarbinaryType.VARBINARY)));
     }
 
 }

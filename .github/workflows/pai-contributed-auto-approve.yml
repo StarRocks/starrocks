@@ -43,7 +43,7 @@ jobs:
         contains(github.event.pull_request.labels.*.name, 'MS-contributed') ||
         contains(github.event.pull_request.labels.*.name, 'cd-contributed')
       )
-    runs-on: [self-hosted, normal]
+    runs-on: ${{ fromJSON(vars.RUNNER_NORMAL_BOT || '["self-hosted","normal"]') }}
     steps:
       - name: Auto approve
         env:

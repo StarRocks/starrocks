@@ -244,6 +244,11 @@ public class SparkLoadPendingTask extends LoadTask {
     }
 
     private List<EtlIndex> createEtlIndexes(OlapTable table) throws LoadException {
+        try {
+            table.checkSyncMvsWritable();
+        } catch (SemanticException e) {
+            throw new LoadException(e.getDetailMsg());
+        }
         List<EtlIndex> etlIndexes = Lists.newArrayList();
 
         for (Map.Entry<Long, List<Column>> entry : table.getIndexMetaIdToSchema().entrySet()) {

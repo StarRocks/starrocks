@@ -33,6 +33,14 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.AnalyzeTestUtil;
 import com.starrocks.sql.ast.CreateTableLikeStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
+import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
@@ -507,5 +515,23 @@ public class MetadataMgrTest {
             AnalyzeTestUtil.getStarRocksAssert().dropCatalog(catalogName);
         } catch (Exception ignored) {
         }
+    }
+
+    @Test
+    public void testDescribeAppliedConjuncts() {
+        ColumnRefOperator c1 = new ColumnRefOperator(1, IntegerType.INT, "c1", true);
+        ColumnRefOperator c2 = new ColumnRefOperator(2, IntegerType.INT, "c2", true);
+        ScalarOperator onC1 = new BinaryPredicateOperator(BinaryType.EQ, c1, ConstantOperator.createInt(1));
+        ScalarOperator onC2 = new BinaryPredicateOperator(BinaryType.GT, c2, ConstantOperator.createInt(2));
+        ScalarOperator predicate = Utils.compoundAnd(onC1, onC2);
+        Statistics.Builder reported = Statistics.builder().setOutputRowCount(10);
+        reported.setAppliedConjuncts(List.of(onC1));
+
+        Assertions.assertEquals(" | applied: [" + onC1 + "] | not applied: [" + onC2 + "]",
+                MetadataMgr.describeAppliedConjuncts(predicate, reported.build()));
+        // statistics that report nothing include none
+        Assertions.assertEquals(" | applied: [] | not applied: [" + onC1 + ", " + onC2 + "]",
+                MetadataMgr.describeAppliedConjuncts(predicate, Statistics.builder().setOutputRowCount(10).build()));
+        Assertions.assertEquals("", MetadataMgr.describeAppliedConjuncts(null, reported.build()));
     }
 }

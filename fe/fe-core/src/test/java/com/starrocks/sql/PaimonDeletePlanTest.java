@@ -49,7 +49,6 @@ import com.starrocks.sql.ast.DmlStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.common.UnsupportedException;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -216,6 +215,15 @@ public class PaimonDeletePlanTest extends PlanTestBase {
                 .primaryKey("p", "ts")
                 .option("bucket", "2")
                 .option("sequence.field", "seq_ts")
+                .build());
+        register("pk_dv", Schema.newBuilder()
+                .column("p", DataTypes.DATE().notNull())
+                .column("id", DataTypes.INT().notNull())
+                .column("value", DataTypes.STRING())
+                .partitionKeys("p")
+                .primaryKey("p", "id")
+                .option("bucket", "2")
+                .option("deletion-vectors.enabled", "true")
                 .build());
 
         PaimonMetadata paimonDelegate = mock(PaimonMetadata.class);
@@ -401,11 +409,6 @@ public class PaimonDeletePlanTest extends PlanTestBase {
                 "does not support `using` clause");
         assertAnalysisError("with cte as (select 1 as c) delete from " + target("pk_part") + " where id = 1",
                 "does not support `with` clause");
-        StatementBase updateStmt = SqlParser.parse("update " + target("pk_part") + " set value = 'x' where id = 1",
-                connectContext.getSessionVariable()).get(0);
-        UnsupportedException unsupported = Assertions.assertThrows(UnsupportedException.class,
-                () -> Analyzer.analyze(updateStmt, connectContext));
-        Assertions.assertTrue(unsupported.getMessage().contains("does not support update"), unsupported.getMessage());
 
         connectContext.setTxnId(1234);
         assertAnalysisError("delete from " + target("pk_part") + " where id = 1", "explicit transaction");
@@ -471,6 +474,18 @@ public class PaimonDeletePlanTest extends PlanTestBase {
         // TIMESTAMP(6) PK + sequence.field remains supported for row-level DELETE.
         Planned allowed = planSink("delete from " + target("pk_ts6_seq") + " where ts = '2026-10-29 12:00:00'");
         Assertions.assertEquals(TPaimonDmlType.DELETE, allowed.sink().getPaimonSinkExtra().getDmlType());
+    }
+
+    @Test
+    public void testRowLevelDeleteRejectsDeletionVectorsButAllowsMetadataDelete() {
+        ExecPlan wholePlan = planRaw("delete from " + target("pk_dv"));
+        Assertions.assertTrue(wholePlan.isPaimonMetadataDelete());
+        ExecPlan partPlan = planRaw("delete from " + target("pk_dv") + " where p = date '2026-10-29'");
+        Assertions.assertTrue(partPlan.isPaimonMetadataDelete());
+
+        SemanticException err = Assertions.assertThrows(SemanticException.class,
+                () -> planRaw("delete from " + target("pk_dv") + " where id = 1"));
+        Assertions.assertTrue(err.getMessage().contains("deletion-vectors.enabled"), err.getMessage());
     }
 
     @Test

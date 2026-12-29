@@ -55,6 +55,10 @@ public class SimpleSelector implements Selector {
     }
 
     private boolean isReadyForCompaction(PartitionStatistics statistics, long currentTs) {
+        // A tablet split waits for its UNSHARE, which is needed however few versions came after the last compaction.
+        if (statistics.getPriority() == PartitionStatistics.CompactionPriority.UNSHARE) {
+            return true;
+        }
         if (statistics.getDeltaVersions() < minVersionsToCompact) {
             return false;
         }

@@ -802,4 +802,113 @@ public class HistogramStatisticsTest {
         Assertions.assertTrue(buckets.get(0).getRowCountInBucket(42D, 0L, 10D, false).isEmpty());
         Assertions.assertEquals(303L, histogram.getTotalRows());
     }
+    // A skewed string column: 'whale' in the MCV with 6000 rows, 100 other values with 10 rows each behind the
+    // string placeholder bucket.
+    private static ColumnStatistic skewedStringColumn() {
+        List<Bucket> buckets = new ArrayList<>();
+        buckets.add(new Bucket(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 1000L, 0L));
+        Map<String, Long> mcv = new HashMap<>();
+        mcv.put("whale", 6000L);
+        return ColumnStatistic.builder()
+                .setNullsFraction(0)
+                .setAverageRowSize(8)
+                .setDistinctValuesCount(101)
+                .setHistogram(new Histogram(buckets, mcv))
+                .build();
+    }
+
+    @Test
+    public void testEqualToMcvValueLeavesOneDistinctValue() {
+        ColumnRefOperator tenant = new ColumnRefOperator(0, VarcharType.VARCHAR, "tenant", true);
+        ColumnStatistic columnStatistic = skewedStringColumn();
+        Statistics statistics = Statistics.builder().setOutputRowCount(7000)
+                .addColumnStatistic(tenant, columnStatistic).build();
+        ConstantOperator whale = ConstantOperator.createVarchar("whale");
+        Statistics filtered = BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(
+                Optional.of(tenant), columnStatistic, new BinaryPredicateOperator(BinaryType.EQ, tenant, whale),
+                Optional.of(whale), statistics);
+        Assertions.assertEquals(6000, filtered.getOutputRowCount(), 0.001);
+        ColumnStatistic filteredTenant = filtered.getColumnStatistic(tenant);
+        Assertions.assertEquals(1, filteredTenant.getDistinctValuesCount(), 0.001);
+        Assertions.assertEquals(Map.of("whale", 6000L), filteredTenant.getHistogram().getMCV());
+
+        // joined to one dimension row of the same tenant: every filtered row matches
+        ColumnRefOperator dimTenant = new ColumnRefOperator(1, VarcharType.VARCHAR, "dim_tenant", true);
+        ColumnStatistic dimStatistic = ColumnStatistic.builder().setNullsFraction(0).setAverageRowSize(8)
+                .setDistinctValuesCount(1).build();
+        Statistics crossJoin = Statistics.buildFrom(filtered).setOutputRowCount(6000)
+                .addColumnStatistic(dimTenant, dimStatistic).build();
+        Statistics joined = BinaryPredicateStatisticCalculator.estimateColumnEqualToColumn(
+                tenant, filteredTenant, dimTenant, dimStatistic, crossJoin, false);
+        Assertions.assertEquals(6000, joined.getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testEqualToValueOutsideHistogramKeepsOnlyThatValue() {
+        ColumnRefOperator tenant = new ColumnRefOperator(0, VarcharType.VARCHAR, "tenant", true);
+        ColumnStatistic columnStatistic = skewedStringColumn();
+        Statistics statistics = Statistics.builder().setOutputRowCount(7000)
+                .addColumnStatistic(tenant, columnStatistic).build();
+        ConstantOperator other = ConstantOperator.createVarchar("t042");
+        Statistics filtered = BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(
+                Optional.of(tenant), columnStatistic, new BinaryPredicateOperator(BinaryType.EQ, tenant, other),
+                Optional.of(other), statistics);
+        // the rows outside the MCV shared by the values outside it
+        Assertions.assertEquals(10, filtered.getOutputRowCount(), 0.001);
+        ColumnStatistic filteredTenant = filtered.getColumnStatistic(tenant);
+        Assertions.assertEquals(1, filteredTenant.getDistinctValuesCount(), 0.001);
+        // the input MCV ('whale') no longer describes the column: only the constant is left
+        Assertions.assertEquals(Map.of("t042", 10L), filteredTenant.getHistogram().getMCV());
+
+        // another value on top of it finds nothing (an OR estimates its branches' overlap this way)
+        ConstantOperator third = ConstantOperator.createVarchar("t043");
+        Statistics overlap = BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(
+                Optional.of(tenant), filteredTenant, new BinaryPredicateOperator(BinaryType.EQ, tenant, third),
+                Optional.of(third), filtered);
+        Assertions.assertTrue(overlap.getOutputRowCount() <= 1, overlap.getOutputRowCount() + "");
+        // the same value keeps every row
+        Statistics again = BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(
+                Optional.of(tenant), filteredTenant, new BinaryPredicateOperator(BinaryType.EQ, tenant, other),
+                Optional.of(other), filtered);
+        Assertions.assertEquals(10, again.getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testInStringValuesOutsideMcvShareNonMcvRows() {
+        ColumnRefOperator tenant = new ColumnRefOperator(0, VarcharType.VARCHAR, "tenant", true);
+        ColumnStatistic columnStatistic = skewedStringColumn();
+        Statistics statistics = Statistics.builder().setOutputRowCount(7000)
+                .addColumnStatistic(tenant, columnStatistic).build();
+        Statistics filtered = HistogramStatisticsUtils.estimateInPredicateWithHistogram(tenant, columnStatistic,
+                List.of(ConstantOperator.createVarchar("t001"), ConstantOperator.createVarchar("t002")),
+                false, statistics);
+        // 10 rows each, as col = 't001' estimates; 'whale' rows are not spread over the other values
+        Assertions.assertEquals(20, filtered.getOutputRowCount(), 0.001);
+
+        filtered = HistogramStatisticsUtils.estimateInPredicateWithHistogram(tenant, columnStatistic,
+                List.of(ConstantOperator.createVarchar("whale"), ConstantOperator.createVarchar("t001")),
+                false, statistics);
+        Assertions.assertEquals(6010, filtered.getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testInStringValuesOutsideMcvHoldAtMostNonMcvRows() {
+        // 'whale' 6000 rows in the MCV and one more value with 1000 rows behind the placeholder bucket
+        List<Bucket> buckets = new ArrayList<>();
+        buckets.add(new Bucket(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 1000L, 0L));
+        ColumnStatistic columnStatistic = ColumnStatistic.builder().setNullsFraction(0).setAverageRowSize(8)
+                .setDistinctValuesCount(2).setHistogram(new Histogram(buckets, Map.of("whale", 6000L))).build();
+        ColumnRefOperator tenant = new ColumnRefOperator(0, VarcharType.VARCHAR, "tenant", true);
+        Statistics statistics = Statistics.builder().setOutputRowCount(7000)
+                .addColumnStatistic(tenant, columnStatistic).build();
+        // each value outside the MCV alone gets the 1000 rows outside it, together they still hold only those
+        Statistics filtered = HistogramStatisticsUtils.estimateInPredicateWithHistogram(tenant, columnStatistic,
+                List.of(ConstantOperator.createVarchar("t1"), ConstantOperator.createVarchar("t2"),
+                        ConstantOperator.createVarchar("t3")), false, statistics);
+        Assertions.assertEquals(1000, filtered.getOutputRowCount(), 0.001);
+        filtered = HistogramStatisticsUtils.estimateInPredicateWithHistogram(tenant, columnStatistic,
+                List.of(ConstantOperator.createVarchar("whale"), ConstantOperator.createVarchar("t1"),
+                        ConstantOperator.createVarchar("t2")), false, statistics);
+        Assertions.assertEquals(7000, filtered.getOutputRowCount(), 0.001);
+    }
 }

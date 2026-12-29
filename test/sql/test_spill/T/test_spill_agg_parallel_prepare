@@ -1,0 +1,35 @@
+-- name: test_spill_agg_parallel_prepare
+create database db_${uuid0};
+use db_${uuid0};
+set enable_spill = true;
+set spill_mode = 'force';
+set spillable_operator_mask = 2;
+set spill_partitionwise_agg = false;
+set spill_mem_table_size = 4096;
+set enable_agg_spill_preaggregation = false;
+set enable_query_cache = false;
+set enable_sort_aggregate = false;
+set new_planner_agg_stage = 2;
+set pipeline_dop = 8;
+set enable_profile = true;
+set enable_async_profile = false;
+create table t0 (
+    c0 int,
+    c1 bigint,
+    c2 int
+) duplicate key(c0)
+distributed by hash(c0) buckets 8
+properties('replication_num' = '1');
+insert into t0 select generate_series, generate_series * 2, generate_series % 1000 from table(generate_series(1, 100000));
+create view assert_spill_readback as
+select assert_true(coalesce(max(cast(nullif(regexp_extract(line,
+           'BytesFlushTo(LocalDisk|RemoteStorage): ([0-9.]+)', 2), '') as double)), 0) > 0) as spilled,
+       assert_true(coalesce(max(cast(nullif(regexp_extract(line,
+           'BytesRestoreFrom(LocalDisk|RemoteStorage): ([0-9.]+)', 2), '') as double)), 0) > 0) as restored
+from table(unnest(split(coalesce(get_query_profile(last_query_id()), ''), '\n'))) p(line);
+select count(*), sum(cnt), sum(s0), sum(s1), max(mx), min(mn), sum(rng)
+from (select c2, cast(c2 as varchar) as k, count(*) as cnt, sum(c0) as s0, sum(c1) as s1,
+             max(c0) as mx, min(c0) as mn, max(c1) - min(c1) as rng
+      from t0 group by c2, cast(c2 as varchar)) t;
+select * from assert_spill_readback;
+drop database db_${uuid0};

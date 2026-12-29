@@ -31,6 +31,7 @@ public:
     void close() override;
     StatusOr<BlockPtr> acquire_block(const AcquireBlockOptions& opts) override;
     Status release_block(BlockPtr block) override;
+    Status release_affinity_group(const BlockAffinityGroup affinity_group) override;
 
 private:
     std::unique_ptr<BlockManager> _local_block_manager;

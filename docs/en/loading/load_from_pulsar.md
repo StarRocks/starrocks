@@ -95,7 +95,7 @@ Routine Load supports the following custom parameters for Pulsar.
 | Parameter                                | Required | Description                                                  |
 | ---------------------------------------- | -------- | ------------------------------------------------------------ |
 | property.pulsar_default_initial_position | No       | The default initial positions when the topic's partitions are subscribed. The parameter takes effect when `pulsar_initial_positions` is not specified. Its valid values are the same as the valid values of `pulsar_initial_positions`.Example: `"``property.pulsar_default_initial_position" = "POSITION_EARLIEST"` |
-| property.auth.token                      | No       | If Pulsar enables authenticating clients using security tokens, you need the token string to verify your identity.Example: `"p``roperty.auth.token" = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUJzdWIiOiJqaXV0aWFuY2hlbiJ9.lulGngOC72vE70OW54zcbyw7XdKSOxET94WT_hIqD"` |
+| property.auth.token                      | No       | If Pulsar enables authenticating clients using security tokens, you need the token string to verify your identity.Example: `"property.auth.token" = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUJzdWIiOiJqaXV0aWFuY2hlbiJ9.lulGngOC72vE70OW54zcbyw7XdKSOxET94WT_hIqD"` |
 
 ## Check a load job and task
 
@@ -146,5 +146,5 @@ When Routine Load is used to consume data from Pulsar, most returned parameters 
 **Take note of the following points**:
 
 - Among the `data_source_properties` related parameters, only `pulsar_partitions`, `pulsar_initial_positions`, and custom Pulsar parameters `property.pulsar_default_initial_position` and `property.auth.token` are currently supported to be modified.  The parameters `pulsar_service_url`, `pulsar_topic`, and `pulsar_subscription` cannot be modified.
-- If you need to modify the partition to be consumed and the matched initilal position, you need to make sure that you specify the partition using `pulsar_partitions` when you create the Routine Load job, and only the intial position `pulsar_initial_positions` of the specified partition can be modified.
+- If you need to modify the partition to be consumed and the matched initial position, you need to make sure that you specify the partition using `pulsar_partitions` when you create the Routine Load job, and only the initial position `pulsar_initial_positions` of the specified partition can be modified.
 - If you specify only Topic `pulsar_topic` when creating a Routine Load job, but not partitions `pulsar_partitions`, you can modify the starting position of all partitions under topic via `pulsar_default_initial_position`.

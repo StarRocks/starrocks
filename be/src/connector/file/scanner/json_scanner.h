@@ -200,6 +200,36 @@ private:
     // ColumnId, i.e. the tablet-schema name, which RENAME COLUMN leaves unchanged). Empty for "__op",
     // "__cset__" and a source column no destination copies. Built once at open.
     std::vector<std::string> _cset_mask_col_names;
+    // A destination column that a `columns` mapping computes, named as in _cset_mask_col_names, with the chunk
+    // column indices of the source columns its expression reads
+    // (TBrokerScanRangeParams.flexible_dest_sid_to_src_sids). A row updates it only when it carries all of them;
+    // one that reads none, a constant, is updated by every row.
+    struct FlexibleMappedColumn {
+        std::string name;
+        std::vector<int> source_indices;
+    };
+    std::vector<FlexibleMappedColumn> _cset_mapped_cols;
+    // Chunk-column-index -> whether a mapping reads the source column. Such a column has no name in
+    // _cset_mask_col_names, but a row that carries it is not naming a column the load cannot write.
+    std::vector<uint8_t> _cset_read_by_mapping;
+    // A flexible row puts a value only into the columns of its keys. Its cells in the other columns are
+    // placeholders that no writer applies, added in runs instead of one per row and column: to a column right
+    // before it takes its next value, and to every column when read_chunk() returns. A wide table's rows would
+    // otherwise each append a NULL to every column they omit. The columns that take a value in every row are
+    // still filled per row (_per_row_fill_cols), and so is "__cset__". Only for a flexible partial update.
+    bool _lazy_null_fill = false;
+    // The rows of the chunk read_chunk() fills, when _lazy_null_fill: the columns may hold fewer until it
+    // returns, so Chunk::num_rows() does not tell.
+    size_t _num_rows = 0;
+    // The chunk column indices of the keys of the current row, when _lazy_null_fill.
+    std::vector<int> _row_parsed_indices;
+    // The chunk column indices that take a value in a row that has no key for them: "__op" and the metadata
+    // columns. Built once, when _lazy_null_fill.
+    std::vector<int> _per_row_fill_cols;
+    // Appends NULLs to every column of `chunk` that holds fewer than _num_rows rows.
+    void _pad_columns(Chunk* chunk);
+    // Drops the cells beyond the first `num_rows` rows from every column of `chunk`, which a failed row left.
+    void _truncate_columns(Chunk* chunk, size_t num_rows);
 
     ByteBufferPtr _file_stream_buffer;
 

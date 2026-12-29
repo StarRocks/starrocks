@@ -15,9 +15,9 @@ products: [oss, enterprise, cloud, anywhere]
 | MATERIALIZED_VIEW_ID                 | マテリアライズドビューの ID。                                |
 | TABLE_SCHEMA                         | マテリアライズドビューが存在するデータベース。               |
 | TABLE_NAME                           | マテリアライズドビューの名前。                               |
-| REFRESH_TYPE                         | マテリアライズドビューのリフレッシュタイプ。有効な値: `SYNC` (同期マテリアライズドビュー) および `ASYNC` (非同期マテリアライズドビュー。リフレッシュのトリガー方法に関係なく)。値が `SYNC` の場合、アクティベーションステータスとリフレッシュに関連するすべてのフィールドは空です。非同期マテリアライズドビューのリフレッシュ方法については `REFRESH_TRIGGER` と `REFRESH_POLICY` を参照してください。 |
-| IS_ACTIVE                            | マテリアライズドビューがアクティブかどうかを示します。 非アクティブなマテリアライズドビューはリフレッシュまたはクエリできません。 |
-| INACTIVE_REASON                      | マテリアライズドビューが非アクティブである理由。             |
+| REFRESH_TYPE                         | マテリアライズドビューのリフレッシュタイプ。有効な値: `SYNC` (同期マテリアライズドビュー) および `ASYNC` (非同期マテリアライズドビュー。リフレッシュのトリガー方法に関係なく)。値が `SYNC` の場合、リフレッシュに関連するすべてのフィールドは空です。非同期マテリアライズドビューのリフレッシュ方法については `REFRESH_TRIGGER` と `REFRESH_POLICY` を参照してください。 |
+| IS_ACTIVE                            | マテリアライズドビューがアクティブかどうかを示します。 非アクティブなマテリアライズドビューはリフレッシュまたはクエリできません。同期マテリアライズドビューは、定義が変更された場合、またはベーステーブルの現在のスキーマでは定義を解析できなくなった場合に非アクティブになります。詳細は [CREATE MATERIALIZED VIEW](../sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability) を参照してください。 |
+| INACTIVE_REASON                      | マテリアライズドビューが非アクティブである理由。同期マテリアライズドビューの例: `the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`。 |
 | PARTITION_TYPE                       | マテリアライズドビューのパーティショニング戦略のタイプ。     |
 | TASK_ID                              | マテリアライズドビューをリフレッシュするタスクの ID。        |
 | TASK_NAME                            | マテリアライズドビューをリフレッシュするタスクの名前。       |

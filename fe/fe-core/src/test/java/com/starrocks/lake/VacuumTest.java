@@ -16,6 +16,7 @@ package com.starrocks.lake;
 
 import com.starrocks.alter.MaterializedViewHandler;
 import com.starrocks.alter.SchemaChangeHandler;
+import com.starrocks.alter.reshard.TabletReshardJobMgr;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.GlobalStateMgrTestUtil;
 import com.starrocks.catalog.MaterializedIndex;
@@ -889,6 +890,7 @@ public class VacuumTest {
      * 1. Database-level minimum active transaction ID
      * 2. Schema change handler's active transaction ID
      * 3. Rollup handler's active transaction ID
+     * 4. Tablet reshard jobs' active transaction ID
      */
     @Test
     public void testLakeTableHelperComputeMinActiveTxnId() throws Exception {
@@ -907,10 +909,14 @@ public class VacuumTest {
         MaterializedViewHandler rollupHandler = mock(MaterializedViewHandler.class);
         when(rollupHandler.getActiveTxnIdOfTable(tableId)).thenReturn(java.util.Optional.of(rollupTxnId));
 
+        TabletReshardJobMgr tabletReshardJobMgr = mock(TabletReshardJobMgr.class);
+        when(tabletReshardJobMgr.getActiveTxnIdOfTable(tableId)).thenReturn(java.util.Optional.empty());
+
         GlobalStateMgr globalStateMgr = mock(GlobalStateMgr.class);
         when(globalStateMgr.getGlobalTransactionMgr()).thenReturn(globalTransactionMgr);
         when(globalStateMgr.getSchemaChangeHandler()).thenReturn(schemaChangeHandler);
         when(globalStateMgr.getRollupHandler()).thenReturn(rollupHandler);
+        when(globalStateMgr.getTabletReshardJobMgr()).thenReturn(tabletReshardJobMgr);
 
         try (MockedStatic<GlobalStateMgr> mockGlobalStateMgr = mockStatic(GlobalStateMgr.class)) {
             mockGlobalStateMgr.when(GlobalStateMgr::getCurrentState).thenReturn(globalStateMgr);
@@ -941,16 +947,21 @@ public class VacuumTest {
             result = LakeTableHelper.computeMinActiveTxnId(dbId, tableId);
             Assertions.assertEquals(50L, result);
 
+            // Case 6: the tablet reshard job's transaction ID is smallest
+            when(tabletReshardJobMgr.getActiveTxnIdOfTable(tableId)).thenReturn(java.util.Optional.of(40L));
+            result = LakeTableHelper.computeMinActiveTxnId(dbId, tableId);
+            Assertions.assertEquals(40L, result);
+
             // Verify that AutovacuumDaemon and FullVacuumDaemon delegate to LakeTableHelper correctly
             // by calling their methods and checking results are consistent
             java.lang.reflect.Method autovacuumMethod = AutovacuumDaemon.class.getDeclaredMethod(
                     "computeMinActiveTxnId", Database.class, Table.class);
             autovacuumMethod.setAccessible(true);
             long autovacuumResult = (long) autovacuumMethod.invoke(null, db, olapTable);
-            Assertions.assertEquals(50L, autovacuumResult);
+            Assertions.assertEquals(40L, autovacuumResult);
 
             long fullVacuumResult = FullVacuumDaemon.computeMinActiveTxnId(db, olapTable);
-            Assertions.assertEquals(50L, fullVacuumResult);
+            Assertions.assertEquals(40L, fullVacuumResult);
         }
     }
 

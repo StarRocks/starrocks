@@ -104,7 +104,7 @@ PLAN FRAGMENT 2
   |  <slot 9> : 9: L_RETURNFLAG
   |  <slot 10> : 10: L_LINESTATUS
   |  <slot 18> : 29: multiply
-  |  <slot 19> : 29: multiply * 1.0 + 8: L_TAX
+  |  <slot 19> : 29: multiply * (1.0 + 8: L_TAX)
   |  common expressions:
   |  <slot 28> : 1.0 - 7: L_DISCOUNT
   |  <slot 29> : 6: L_EXTENDEDPRICE * 28: subtract

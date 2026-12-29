@@ -65,7 +65,7 @@ bool is_all_null_column(const Column& column) {
 }
 
 static Status check_remaining_size(const uint8_t* current, const uint8_t* end, size_t expected_remains) {
-    if (expected_remains > static_cast<size_t>(end - current)) {
+    if (current > end || expected_remains > static_cast<size_t>(end - current)) {
         if (config::enable_dcheck_on_serde_failure) {
             DCHECK(false);
         }
@@ -391,12 +391,14 @@ public:
         uint32_t num_objects = 0;
 
         ASSIGN_OR_RETURN(buff, read_little_endian_32(buff, end, &num_objects));
+        RETURN_IF_ERROR(check_remaining_size(buff, end, static_cast<size_t>(num_objects) * sizeof(uint64_t)));
         column->reset_column();
         auto& pool = column->get_pool();
         pool.reserve(num_objects);
-        for (int i = 0; i < num_objects; i++) {
+        for (uint32_t i = 0; i < num_objects; i++) {
             uint64_t serialized_size = 0;
             ASSIGN_OR_RETURN(buff, read_little_endian_64(buff, end, &serialized_size));
+            RETURN_IF_ERROR(check_remaining_size(buff, end, serialized_size));
             pool.emplace_back(Slice(buff, serialized_size));
             buff += serialized_size;
         }
@@ -443,13 +445,15 @@ public:
         ASSIGN_OR_RETURN(buff, read_little_endian_32(buff, end, &actual_version));
         RETURN_IF_DCHECK_EQ_FAILED(actual_version, kJsonMetaDefaultFormatVersion);
         ASSIGN_OR_RETURN(buff, read_little_endian_32(buff, end, &num_objects));
+        RETURN_IF_ERROR(check_remaining_size(buff, end, static_cast<size_t>(num_objects) * sizeof(uint64_t)));
 
         column->reset_column();
         auto& pool = column->get_pool();
         pool.reserve(num_objects);
-        for (int i = 0; i < num_objects; i++) {
+        for (uint32_t i = 0; i < num_objects; i++) {
             uint64_t serialized_size = 0;
             ASSIGN_OR_RETURN(buff, read_little_endian_64(buff, end, &serialized_size));
+            RETURN_IF_ERROR(check_remaining_size(buff, end, serialized_size));
             pool.emplace_back(Slice(buff, serialized_size));
             buff += serialized_size;
         }

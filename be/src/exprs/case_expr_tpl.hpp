@@ -733,6 +733,17 @@ private:
     //   If ALL `WHEN` is null, return NULL
     //   If `CASE` equals `WHEN`, return `THEN`
     //   If `CASE` can't match ANY `WHEN`, return NULL
+    // An ARRAY / MAP / STRUCT value matches a WHEN the way v = w is true, as in CASE WHEN v = w: a NULL element
+    // makes the comparison NULL, which does not match, so the result does not depend on how many WHENs there
+    // are (a single WHEN is planned as if(v = w, ...)). Other row-wise types keep the null-safe comparison.
+    static bool _when_matches(const Column& when_column, const Column& case_data, size_t row) {
+        if constexpr (lt_is_collection<WhenType>) {
+            return when_column.equals(row, case_data, row, false) == Column::EQUALS_TRUE;
+        } else {
+            return when_column.equals(row, case_data, row);
+        }
+    }
+
     StatusOr<ColumnPtr> evaluate_case(ExprContext* context, Chunk* chunk) {
         ColumnPtr else_column = nullptr;
         if (!_has_else_expr) {
@@ -805,7 +816,7 @@ private:
             for (auto row = 0; row < size; ++row) {
                 int i = 0;
                 while ((i < when_num) && ((case_nulls != nullptr && case_nulls->immutable_data()[row]) ||
-                                          !when_columns[i]->equals(row, *case_data, row))) {
+                                          !_when_matches(*when_columns[i], *case_data, row))) {
                     ++i;
                 }
                 if (then_columns[i]->is_null(row)) {

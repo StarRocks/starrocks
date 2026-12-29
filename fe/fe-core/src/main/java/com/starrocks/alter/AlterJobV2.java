@@ -55,7 +55,6 @@ import com.starrocks.persist.ReleaseAlterJobHistorySchemaLog;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
-import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.warehouse.WarehouseIdleChecker;
 import com.starrocks.warehouse.cngroup.CRAcquireContext;
@@ -65,7 +64,6 @@ import org.apache.hadoop.util.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -291,13 +289,22 @@ public abstract class AlterJobV2 implements Writable {
         boolean expired = true;
         try {
             GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+            // Throws once the database is erased, which removes its transaction manager
+            // (LocalMetastore#onEraseDatabase): no transaction can be bound to the history schema after that, not
+            // even an explicit one that belongs to no database yet, which the check below would still wait for.
+            // A dropped database keeps its manager until it is erased, as it may still be recovered, and is checked
+            // like a live one.
+            txnMgr.getDatabaseTransactionMgr(dbId);
             // isPreviousTransactionsFinished scans only DatabaseTransactionMgr.idToRunningTransactionState.
             // A multi-statement Stream Load is missing from it while its first sub-task runs, yet that
             // sub-task's sink is already bound to a schema id -- releasing the payload here would strand its
             // publish exactly like StarRocksTest#12167. Hold the snapshot until it is registered too.
-            expired = txnMgr.isPreviousTransactionsFinished(historySchema.getHistoryTxnIdThreshold(), dbId,
-                            Lists.newArrayList(tableId))
-                    && !txnMgr.hasRunningExplicitTransactionBefore(historySchema.getHistoryTxnIdThreshold(), dbId);
+            // The explicit transactions are checked first: one that is gone from them has ended its statements
+            // and its table list is complete, so the second scan still sees it while it is COMMITTED. The other
+            // order misses a transaction that attaches the table after the first scan and COMMITs before the second.
+            expired = !txnMgr.hasRunningExplicitTransactionBefore(historySchema.getHistoryTxnIdThreshold(), dbId)
+                    && txnMgr.isPreviousTransactionsFinished(historySchema.getHistoryTxnIdThreshold(), dbId,
+                            Lists.newArrayList(tableId));
         } catch (Exception e) {
             // As isPreviousTransactionsFinished said, exception happens only when db does not exist,
             // so could clean the history schema safely
@@ -809,25 +816,7 @@ public abstract class AlterJobV2 implements Writable {
         indexMeta.setDefineStmt(orgIndexMeta.getDefineStmt());
         indexMeta.setDbId(orgIndexMeta.getDbId());
         indexMeta.setSyncMvRequiredTxnId(orgIndexMeta.getSyncMvRequiredTxnId());
-        if (orgIndexMeta.getSyncMvDefinition() != null) {
-            indexMeta.setSyncMvDefinition(orgIndexMeta.getSyncMvDefinition().withSchema(indexMeta.getSchema()));
-            // New definitions must fail closed; legacy recovery below remains best effort.
-            try {
-                indexMeta.gsonPostProcess();
-            } catch (IOException e) {
-                throw new SemanticException("Failed to rebuild synchronous MV definition for index " +
-                        indexMeta.getIndexMetaId(), e);
-            }
-            return;
-        }
-        if (indexMeta.getDefineStmt() != null) {
-            try {
-                indexMeta.gsonPostProcess();
-            } catch (IOException e) {
-                LOG.warn("rebuild defined stmt of index meta {}(org)/{}(new) failed :",
-                        orgIndexMeta.getIndexMetaId(), indexMeta.getIndexMetaId(), e);
-            }
-        }
+        indexMeta.setSyncMvRecord(orgIndexMeta.getSyncMvRecord());
     }
 
     public void addTabletIdMap(long partitionId, long rollupTabletId, long baseTabletId) {

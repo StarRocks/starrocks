@@ -18,6 +18,7 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * The file-level scan statistics collected in one query, by what they were computed from, for the scans planned
@@ -29,6 +30,8 @@ public final class ExternalScanStatsCache {
     private final Map<String, Statistics> collected = new HashMap<>();
     // The scans whose collection ran out of time, with the budget they had.
     private final Map<String, Long> timedOut = new HashMap<>();
+    // The source a statistics provider chose for a table version the first time the query asked, by its key.
+    private final Map<String, Object> pinned = new HashMap<>();
 
     public synchronized Statistics collected(String key) {
         return key == null ? null : collected.get(key);
@@ -49,5 +52,14 @@ public final class ExternalScanStatsCache {
         if (key != null) {
             timedOut.put(key, budget);
         }
+    }
+
+    /**
+     * The source chosen for {@code key} earlier in the query, or the one {@code first} chooses now and every later
+     * scan of the query gets: the scans of one query see one source even when another becomes available meanwhile.
+     */
+    @SuppressWarnings("unchecked")
+    public synchronized <T> T pin(String key, Supplier<T> first) {
+        return (T) pinned.computeIfAbsent(key, k -> first.get());
     }
 }

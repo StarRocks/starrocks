@@ -42,6 +42,7 @@ import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.proto.PScanRuntimeFilterSummary;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.NullLiteral;
@@ -57,6 +58,7 @@ import com.starrocks.thrift.TParquetEncryptionInfo;
 import com.starrocks.thrift.TScanRange;
 import com.starrocks.thrift.TScanRangeLocation;
 import com.starrocks.thrift.TScanRangeLocations;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.StringType;
@@ -106,6 +108,7 @@ import static com.starrocks.catalog.IcebergTable.FILE_PATH;
 import static com.starrocks.catalog.IcebergTable.LAST_UPDATED_SEQUENCE_NUMBER;
 import static com.starrocks.catalog.IcebergTable.PARTITION_KEY;
 import static com.starrocks.catalog.IcebergTable.ROW_ID;
+import static com.starrocks.catalog.IcebergTable.SAMPLE_WEIGHT;
 import static com.starrocks.catalog.IcebergTable.SPEC_ID;
 import static com.starrocks.common.profile.Tracers.Module.EXTERNAL;
 import static com.starrocks.connector.iceberg.IcebergUtil.checkFileFormatSupportedDelete;
@@ -667,6 +670,9 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
                 setExtendedColumns(slot, extendedColumns, value);
             } else if (name.equalsIgnoreCase(FILE_PATH)) {
                 value = LiteralExprFactory.create(file.location(), StringType.STRING);
+                setExtendedColumns(slot, extendedColumns, value);
+            } else if (name.equalsIgnoreCase(SAMPLE_WEIGHT)) {
+                value = new FloatLiteral(IcebergSampledScanTask.weightOf(task), FloatType.DOUBLE);
                 setExtendedColumns(slot, extendedColumns, value);
             }
         }

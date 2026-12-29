@@ -68,7 +68,8 @@ public:
     // |data| is readonly.
     virtual void aggregate_batch_impl(int start, int end, const ColumnPtr& data) = 0;
 
-    virtual bool need_deep_copy() const { return false; };
+    // Called before an exhausted input column can be reset or overwritten.
+    virtual void preserve_source_value() {}
 };
 
 using ColumnAggregatorPtr = std::unique_ptr<ColumnAggregatorBase>;
@@ -105,14 +106,9 @@ public:
         CHECK(nums > 0);
         // last row just aggregate, not finalize
         int end = start + aggregate_loops[nums - 1];
-        int size = end - start;
-        if (need_deep_copy() && end == _source_column->size()) {
-            // copy the last rows of same key to prevent to be overwritten or reset by get_next in aggregate iterator.
-            MutableColumnPtr column = _source_column->clone_empty();
-            column->append(*_source_column, start, size);
-            aggregate_batch_impl(0, size, column);
-        } else {
-            aggregate_batch_impl(start, start + aggregate_loops[nums - 1], _source_column);
+        aggregate_batch_impl(start, end, _source_column);
+        if (end == _source_column->size()) {
+            preserve_source_value();
         }
     }
 
@@ -167,6 +163,7 @@ public:
             row_nums += aggregate_loops[i];
         }
 
+        const int end = start + implicit_cast<int>(row_nums);
         size_t zeros = SIMD::count_zero(_source_nulls_data + start, row_nums);
 
         if (zeros == 0) {
@@ -194,16 +191,7 @@ public:
             CHECK(nums >= 1);
 
             _row_is_null &= 0u;
-            int end = start + implicit_cast<int>(aggregate_loops[nums - 1]);
-            int size = end - start;
-            if (_child->need_deep_copy() && end == _child->_source_column->size()) {
-                // copy the last rows of same key to prevent to be overwritten or reset by get_next in aggregate iterator.
-                MutableColumnPtr column = _child->_source_column->clone_empty();
-                column->append(*_child->_source_column, start, size);
-                _child->aggregate_batch_impl(0, size, column);
-            } else {
-                _child->aggregate_batch_impl(start, end, _child->_source_column);
-            }
+            _child->aggregate_batch_impl(start, end, _child->_source_column);
         } else {
             for (int i = 0; i < nums - 1; ++i) {
                 for (int j = start; j < start + aggregate_loops[i]; ++j) {
@@ -219,27 +207,17 @@ public:
             }
 
             CHECK(nums >= 1);
-            int end = start + aggregate_loops[nums - 1];
-            int size = end - start;
-
-            if (_child->need_deep_copy() && end == _child->_source_column->size()) {
-                // copy the last rows of same key to prevent to be overwritten or reset by get_next in aggregate iterator.
-                MutableColumnPtr column = _child->_source_column->clone_empty();
-                column->append(*_child->_source_column, start, size);
-                for (int j = 0; j < size; ++j) {
-                    if (_source_nulls_data[start + j] != 1) {
-                        _row_is_null &= 0u;
-                        _child->aggregate_impl(j, column);
-                    }
-                }
-            } else {
-                for (int j = start; j < end; ++j) {
-                    if (_source_nulls_data[j] != 1) {
-                        _row_is_null &= 0u;
-                        _child->aggregate_impl(j, _child->_source_column);
-                    }
+            for (int j = start; j < end; ++j) {
+                if (_source_nulls_data[j] != 1) {
+                    _row_is_null &= 0u;
+                    _child->aggregate_impl(j, _child->_source_column);
                 }
             }
+        }
+
+        // An earlier call on this source may have selected the value before a NULL-only suffix.
+        if (end == _child->_source_column->size()) {
+            _child->preserve_source_value();
         }
     }
 

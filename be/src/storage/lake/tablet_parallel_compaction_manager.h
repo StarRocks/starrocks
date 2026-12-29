@@ -113,8 +113,8 @@ struct TabletParallelCompactionState {
     int64_t txn_id = 0;
     int64_t version = 0;
     bool is_unshare = false;
-    // An UNSHARE that also rewrites the index files the tablet cannot keep: false when the tablet's sort key is not
-    // its primary key, whose UNSHARE rewrites shared data files only.
+    // An UNSHARE that also rewrites the index files the tablet cannot keep: false when the tablet has no primary key, or
+    // a sort key that is not its primary key, whose UNSHARE rewrites shared data files only.
     bool unshare_rewrites_index = false;
     bool is_base_compaction = false;
 

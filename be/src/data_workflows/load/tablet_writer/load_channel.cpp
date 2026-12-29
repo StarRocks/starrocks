@@ -227,9 +227,7 @@ void LoadChannel::add_chunk(const PTabletWriterAddChunkRequest& request, PTablet
     faststring uncompressed_buffer;
     Chunk chunk;
     if (request.has_chunk()) {
-        auto& pchunk = request.chunk();
-        RETURN_RESPONSE_IF_ERROR(_build_chunk_meta(pchunk), response);
-        RETURN_RESPONSE_IF_ERROR(_deserialize_chunk(pchunk, chunk, &uncompressed_buffer), response);
+        RETURN_RESPONSE_IF_ERROR(_deserialize_request_chunk(request, chunk, &uncompressed_buffer), response);
         _add_chunk(&chunk, nullptr, request, response);
     } else {
         _add_chunk(nullptr, nullptr, request, response);
@@ -265,9 +263,7 @@ void LoadChannel::add_chunks(const PTabletWriterAddChunksRequest& req, PTabletWr
 
         if (i == 0 && request.has_chunk()) {
             chunk = std::make_unique<Chunk>();
-            auto& pchunk = request.chunk();
-            RETURN_RESPONSE_IF_ERROR(_build_chunk_meta(pchunk), response);
-            RETURN_RESPONSE_IF_ERROR(_deserialize_chunk(pchunk, *chunk, &uncompressed_buffer), response);
+            RETURN_RESPONSE_IF_ERROR(_deserialize_request_chunk(request, *chunk, &uncompressed_buffer), response);
         }
         _add_chunk(chunk.get(), &watch, request, response);
 
@@ -406,12 +402,39 @@ Status LoadChannel::_build_chunk_meta(const ChunkPB& pb_chunk) {
     return Status::OK();
 }
 
-Status LoadChannel::_deserialize_chunk(const ChunkPB& pchunk, Chunk& chunk, faststring* uncompressed_buffer) {
+Status LoadChannel::_deserialize_request_chunk(const PTabletWriterAddChunkRequest& request, Chunk& chunk,
+                                               faststring* uncompressed_buffer) {
+    const ChunkPB& pchunk = request.chunk();
+    if (!request.flexible_column_subset()) {
+        RETURN_IF_ERROR(_build_chunk_meta(pchunk));
+        return _deserialize_chunk(_chunk_meta, pchunk, chunk, uncompressed_buffer);
+    }
+    // Flexible partial update: each chunk holds its own subset of the load's columns, so each is read with the
+    // meta it carries. The types come from the schema of the channel, like those of the first chunk's meta.
+    if (!_has_slot_types.load(std::memory_order_acquire)) {
+        std::lock_guard l(_chunk_meta_lock);
+        if (!_has_slot_types.load(std::memory_order_acquire)) {
+            if (_record_desc == nullptr) {
+                return Status::InternalError(
+                        fmt::format("load channel not open yet, load id: {}", _load_id.to_string()));
+            }
+            for (const SlotDescriptor* slot : _record_desc->slots()) {
+                _slot_types.emplace(slot->id(), slot->type());
+            }
+            _has_slot_types.store(true, std::memory_order_release);
+        }
+    }
+    ASSIGN_OR_RETURN(auto meta, serde::build_protobuf_chunk_meta(_slot_types, pchunk));
+    return _deserialize_chunk(meta, pchunk, chunk, uncompressed_buffer);
+}
+
+Status LoadChannel::_deserialize_chunk(const serde::ProtobufChunkMeta& meta, const ChunkPB& pchunk, Chunk& chunk,
+                                       faststring* uncompressed_buffer) {
     COUNTER_UPDATE(_deserialize_chunk_count, 1);
     SCOPED_TIMER(_deserialize_chunk_timer);
     if (pchunk.compress_type() == CompressionTypePB::NO_COMPRESSION) {
         TRY_CATCH_BAD_ALLOC({
-            serde::ProtobufChunkDeserializer des(_chunk_meta, &pchunk, supported_chunk_encode_level(),
+            serde::ProtobufChunkDeserializer des(meta, &pchunk, supported_chunk_encode_level(),
                                                  /*all_null_negotiated=*/true);
             StatusOr<Chunk> res = des.deserialize(pchunk.data());
             if (!res.ok()) return res.status();
@@ -430,7 +453,7 @@ Status LoadChannel::_deserialize_chunk(const ChunkPB& pchunk, Chunk& chunk, fast
         {
             TRY_CATCH_BAD_ALLOC({
                 std::string_view buff(reinterpret_cast<const char*>(uncompressed_buffer->data()), uncompressed_size);
-                serde::ProtobufChunkDeserializer des(_chunk_meta, &pchunk, supported_chunk_encode_level(),
+                serde::ProtobufChunkDeserializer des(meta, &pchunk, supported_chunk_encode_level(),
                                                      /*all_null_negotiated=*/true);
                 StatusOr<Chunk> res = Status::OK();
                 TRY_CATCH_BAD_ALLOC(res = des.deserialize(buff));

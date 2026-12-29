@@ -17,6 +17,7 @@ package com.starrocks.sql.optimizer.rule.transformation;
 import com.google.common.collect.Lists;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.Operator;
@@ -24,6 +25,7 @@ import com.starrocks.sql.optimizer.operator.OperatorBuilderFactory;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -97,12 +99,30 @@ public class PullUpScanPredicateRule extends TransformationRule {
         ScalarOperator predicates = logicalScanOperator.getPredicate();
         TableScanPredicateExtractor tableScanPredicateExtractor =
                 new TableScanPredicateExtractor(logicalScanOperator.getColRefToColumnMetaMap());
+        // The conjuncts the partition pruning applied exactly stay in the scan: its row count estimate leaves them out,
+        // while a filter above it would apply their selectivity to the pruned partitions' rows again.
+        List<ScalarOperator> fullyApplied = logicalScanOperator instanceof LogicalOlapScanOperator olapScan
+                ? olapScan.getFullyAppliedPartitionConjuncts() : List.of();
+        List<ScalarOperator> scanConjuncts = Lists.newArrayList();
+        if (!fullyApplied.isEmpty()) {
+            List<ScalarOperator> rest = Utils.extractConjuncts(predicates);
+            rest.stream().filter(fullyApplied::contains).forEach(scanConjuncts::add);
+            predicates = Utils.compoundAnd(rest.stream().filter(c -> !fullyApplied.contains(c)).toList());
+            if (predicates == null) {
+                return Lists.newArrayList();
+            }
+        }
         tableScanPredicateExtractor.extract(predicates);
         ScalarOperator pushedPredicates = tableScanPredicateExtractor.getPushedPredicates();
         ScalarOperator reservedPredicates = tableScanPredicateExtractor.getReservedPredicates();
         boolean newScanPredicateIsSame = Objects.equals(pushedPredicates, predicates);
         if (newScanPredicateIsSame || reservedPredicates == null) {
             return Lists.newArrayList();
+        }
+
+        if (!scanConjuncts.isEmpty()) {
+            scanConjuncts.addAll(Utils.extractConjuncts(pushedPredicates));
+            pushedPredicates = Utils.compoundAnd(scanConjuncts);
         }
 
         Operator.Builder builder = OperatorBuilderFactory.build(logicalScanOperator);

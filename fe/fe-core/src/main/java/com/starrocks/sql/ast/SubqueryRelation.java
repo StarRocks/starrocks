@@ -34,11 +34,6 @@ public class SubqueryRelation extends QueryRelation {
         super(pos);
         this.queryStatement = queryStatement;
         this.assertRows = assertRows;
-        QueryRelation queryRelation = this.queryStatement.getQueryRelation();
-        // The order by is meaningless in subquery
-        if (!queryRelation.hasLimit()) {
-            queryRelation.clearOrder();
-        }
     }
 
     public boolean isAssertRows() {

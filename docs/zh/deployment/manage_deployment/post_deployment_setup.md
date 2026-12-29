@@ -15,6 +15,8 @@ products: [oss]
 
 创建 StarRocks 集群后，系统会自动生成集群的初始 `root` 用户。`root` 用户拥有 `root` 权限，即集群内所有权限的集合。我们建议您修改 `root` 用户密码并避免在生产中使用该用户，以避免误用。
 
+如果您要部署新集群，并希望 FE 在接受连接之前就设置好 `root` 用户的密码，请参阅[设置 root 用户的初始密码](../../administration/user_privs/authentication/native_authentication.md#设置-root-用户的初始密码)。否则，请按照以下步骤修改密码：
+
 1. 使用用户名 `root` 和空密码通过 MySQL 客户端连接到 StarRocks。
 
    ```sh

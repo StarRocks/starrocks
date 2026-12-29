@@ -61,6 +61,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <utility>
@@ -378,6 +379,12 @@ void TDigest::add(Value x) {
     add(x, 1);
 }
 
+void TDigest::add_batch(const double* values, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        add(static_cast<Value>(values[i]), 1);
+    }
+}
+
 void TDigest::compress() {
     process();
 }
@@ -410,6 +417,7 @@ uint64_t TDigest::serialize_size() const {
 }
 
 size_t TDigest::serialize(uint8_t* writer) const {
+    uint8_t* const begin = writer;
     memcpy(writer, &_compression, sizeof(Value));
     writer += sizeof(Value);
     memcpy(writer, &_min, sizeof(Value));
@@ -449,7 +457,11 @@ size_t TDigest::serialize(uint8_t* writer) const {
         writer += sizeof(Weight);
     }
 
-    return serialize_size();
+    // serialize_size() counts each of the three array sizes as a size_t, but serialize() writes them as
+    // uint32_t. Zero the bytes left over so that the same digest always serializes to the same bytes.
+    const size_t total = serialize_size();
+    memset(writer, 0, total - (writer - begin));
+    return total;
 }
 
 void TDigest::deserialize(const char* type_reader) {

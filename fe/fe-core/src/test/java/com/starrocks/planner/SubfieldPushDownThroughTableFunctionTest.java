@@ -201,7 +201,7 @@ public class SubfieldPushDownThroughTableFunctionTest extends PlanTestNoneDBBase
         String plan = UtFrameUtils.getFragmentPlan(connectContext, sql);
         assertCContains(plan, "  1:Project\n" +
                 "  |  <slot 11> : concat(4: col_project.col_id[true], CAST(rand() AS VARCHAR))\n" +
-                "  |  <slot 12> : CAST(3: col_header.col_timestamp[true] AS DOUBLE) + rand() * 10000.0\n" +
+                "  |  <slot 12> : CAST(3: col_header.col_timestamp[true] AS DOUBLE) + (rand() * 10000.0)\n" +
                 "  |  <slot 32> : 4: col_project.col_title[false]\n" +
                 "  |  <slot 37> : 4: col_project.col_batches[false]\n" +
                 "  |  \n" +

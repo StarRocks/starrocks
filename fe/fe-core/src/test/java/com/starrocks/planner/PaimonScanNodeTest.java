@@ -21,6 +21,7 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.connector.CatalogConnector;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfo;
+import com.starrocks.connector.StatisticsScanCaps;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.paimon.PaimonGlobalIndexMode;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo;
@@ -29,6 +30,7 @@ import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo.Result;
 import com.starrocks.connector.paimon.PaimonReaderSelector.Reader;
 import com.starrocks.connector.paimon.PaimonRemoteFileDesc;
 import com.starrocks.connector.paimon.PaimonScanRangeParams;
+import com.starrocks.connector.paimon.PaimonSplitUtils;
 import com.starrocks.connector.paimon.PaimonSplitsInfo;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.CloudConfigurationFactory;
@@ -70,9 +72,11 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.OptionalLong;
 
 import static org.apache.paimon.io.DataFileMeta.DUMMY_LEVEL;
@@ -229,6 +233,45 @@ public class PaimonScanNodeTest {
         }
         node.setupScanRangeLocations(desc, null, 10);
         return node;
+    }
+
+    // the caps bound a statistics scan only; the splits kept do not depend on the order they are listed in
+    @Test
+    public void testStatisticsScanCap(@Mocked GlobalStateMgr globalStateMgr, @Mocked MetadataMgr metadataMgr,
+                                      @Mocked PaimonTable table) {
+        List<Split> splits = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            splits.add(dataSplit(i, true, List.of(dataFile("data-" + i + ".parquet", 100, 10))));
+        }
+        ConnectContext context = new ConnectContext();
+        context.setSessionVariable(new SessionVariable());
+        context.getSessionVariable().setExternalStatsScanFilesCap(3);
+        context.setThreadLocalInfo();
+        try {
+            assertScanMetrics(planScan(table, metadataMgr, splits), 20, 20, 2000, 200);
+
+            context.setStatisticsConnection(true);
+            assertScanMetrics(planScan(table, metadataMgr, splits), 3, 3, 300, 30);
+
+            List<Split> sampled = StatisticsScanCaps.sample(splits, PaimonSplitUtils::sampleTask, context);
+            List<Split> reversed = new ArrayList<>(splits);
+            Collections.reverse(reversed);
+            Assertions.assertEquals(Set.copyOf(sampled),
+                    Set.copyOf(StatisticsScanCaps.sample(reversed, PaimonSplitUtils::sampleTask, context)));
+
+            // a split counts for each file it opens
+            List<Split> merged = new ArrayList<>();
+            for (int i = 0; i < 20; i++) {
+                merged.add(dataSplit(i, false, List.of(dataFile("a-" + i + ".parquet", 100, 10),
+                        dataFile("b-" + i + ".parquet", 100, 10))));
+            }
+            Assertions.assertEquals(2, StatisticsScanCaps.sample(merged, PaimonSplitUtils::sampleTask, context).size());
+
+            context.getSessionVariable().setExternalStatsScanFilesCap(0);
+            Assertions.assertSame(splits, StatisticsScanCaps.sample(splits, PaimonSplitUtils::sampleTask, context));
+        } finally {
+            ConnectContext.remove();
+        }
     }
 
     private static DataFileMeta dataFile(String name, long bytes, long rows) {

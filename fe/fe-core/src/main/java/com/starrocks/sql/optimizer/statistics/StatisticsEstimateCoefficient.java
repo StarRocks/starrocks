@@ -52,6 +52,9 @@ public class StatisticsEstimateCoefficient {
     public static final double DEFAULT_ANTI_JOIN_SELECTIVITY_COEFFICIENT = 0.4;
     // default shuffle column row count limit
     public static final double DEFAULT_PRUNE_SHUFFLE_COLUMN_ROWS_LIMIT = 200000;
+    // a join key with more nulls than this on either side is not used as the only shuffle column:
+    // all its nulls hash to the same instance
+    public static final double PRUNE_SHUFFLE_COLUMN_MAX_NULLS_FRACTION = 0.05;
 
     public static final long TINY_SCALE_ROWS_LIMIT = 50000;
 

@@ -20,6 +20,8 @@
 
 #include "base/container/raw_container.h"
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/datum_tuple.h"
 #include "column/fixed_length_column.h"
@@ -38,6 +40,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/lake/general_tablet_writer.h"
 #include "storage/lake/load_spill_pipeline_merge_context.h"
+#include "storage/lake/load_spill_pipeline_merge_iterator.h"
 #include "storage/lake/pk_tablet_writer.h"
 #include "storage/lake/tablet_internal_parallel_merge_task.h"
 #include "storage/lake/tablet_metadata.h"
@@ -527,6 +530,79 @@ TEST_P(SpillMemTableSinkTest, test_merge_task_results_orders_by_slot) {
     EXPECT_EQ(static_cast<int64_t>(1 * kChunkSize), static_cast<int64_t>(parent->segments()[0].num_rows));
     EXPECT_EQ(static_cast<int64_t>(2 * kChunkSize), static_cast<int64_t>(parent->segments()[1].num_rows));
     EXPECT_EQ(static_cast<int64_t>(3 * kChunkSize), static_cast<int64_t>(parent->segments()[2].num_rows));
+}
+
+TEST_P(SpillMemTableSinkTest, test_merge_target_bytes) {
+    constexpr size_t kMB = 1UL << 20;
+    constexpr size_t kGB = 1UL << 30;
+    ConfigResetGuard<int64_t> max_merge_guard(&config::load_spill_max_merge_bytes, kGB);
+
+    auto target = [](size_t spilled_bytes, int64_t min_bytes, int32_t tasks) {
+        return LoadSpillPipelineMergeIterator::merge_target_bytes(
+                spilled_bytes, AdaptiveLoadSpillMerge{.min_bytes = min_bytes, .tasks = tasks});
+    };
+    for (size_t spilled_bytes : {0UL, 100 * kMB, 50 * kGB}) {
+        EXPECT_EQ(kGB, LoadSpillPipelineMergeIterator::merge_target_bytes(spilled_bytes, std::nullopt));
+    }
+    EXPECT_EQ(256 * kMB, target(0, 256 * kMB, 8));
+    EXPECT_EQ(256 * kMB, target(2 * kGB, 256 * kMB, 8));
+    EXPECT_EQ(512 * kMB, target(4 * kGB, 256 * kMB, 8));
+    EXPECT_EQ(kGB, target(8 * kGB, 256 * kMB, 8));
+    EXPECT_EQ(kGB, target(50 * kGB, 256 * kMB, 8));
+    EXPECT_EQ(128 * kMB, target(kGB, 128 * kMB, 8));
+    EXPECT_EQ(kGB, target(4 * kGB, 256 * kMB, 4));
+    // Values a session cannot set.
+    EXPECT_EQ(512 * kMB, target(512 * kMB, 0, 0));
+    EXPECT_EQ(1, target(0, -1, -1));
+
+    config::load_spill_max_merge_bytes = 64 * kMB;
+    EXPECT_EQ(64 * kMB, target(0, 256 * kMB, 8));
+    EXPECT_EQ(64 * kMB, target(50 * kGB, 256 * kMB, 8));
+}
+
+TEST_P(SpillMemTableSinkTest, test_adaptive_merge_size) {
+    ConfigResetGuard<int64_t> max_merge_guard(&config::load_spill_max_merge_bytes, 1L << 30);
+    ConfigResetGuard<int64_t> eager_threshold_guard(&config::pk_index_eager_build_threshold_bytes, 1);
+
+    std::vector<size_t> target_bytes;
+    SyncPoint::GetInstance()->SetCallBack("LoadSpillPipelineMergeIterator::target_bytes",
+                                          [&](void* arg) { target_bytes.push_back(*static_cast<size_t*>(arg)); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("LoadSpillPipelineMergeIterator::target_bytes");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    int64_t tablet_id = 1;
+    int64_t txn_id = 1;
+    for (bool adaptive : {false, true}) {
+        const size_t expected = adaptive ? 128UL << 20 : 1UL << 30;
+        const auto adaptive_merge =
+                adaptive ? std::make_optional(AdaptiveLoadSpillMerge{.min_bytes = 128L << 20, .tasks = 8})
+                         : std::nullopt;
+        txn_id++;
+        auto block_manager = std::make_unique<LoadSpillBlockManager>(
+                TUniqueId(), UniqueId(tablet_id, txn_id).to_thrift(), kTestDir, nullptr, _local_spill_dir_mgr.get());
+        ASSERT_OK(block_manager->init());
+        auto tablet_writer = std::make_unique<HorizontalGeneralTabletWriter>(_tablet_mgr.get(), tablet_id,
+                                                                             _tablet_schema, txn_id, false);
+        SpillMemTableSink sink(block_manager.get(), tablet_writer.get(), &_dummy_runtime_profile,
+                               /*keep_op_column=*/false, adaptive_merge);
+
+        target_bytes.clear();
+        for (int i = 0; i < 2; i++) {
+            starrocks::SegmentPB segment;
+            ASSERT_OK(sink.flush_chunk(*gen_data(kChunkSize, i), &segment, false, nullptr, i));
+        }
+        // The eager merge of each flush.
+        EXPECT_EQ(std::vector<size_t>(GetParam().enable_load_spill_parallel_merge ? 2 : 0, expected), target_bytes);
+
+        target_bytes.clear();
+        ASSERT_OK(sink.merge_blocks_to_segments());
+        // The final merge: one task, then the end of the iteration.
+        EXPECT_EQ(std::vector<size_t>(2, expected), target_bytes);
+        EXPECT_EQ(1, tablet_writer->segments().size());
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(SpillMemTableSinkTest, SpillMemTableSinkTest,

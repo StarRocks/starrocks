@@ -8,7 +8,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## 説明
 
-すべてまたは特定の非同期マテリアライズドビューを表示します。
+すべてまたは特定のマテリアライズドビューを表示します。
 
 バージョン 3.0 以降、このステートメントの名前は SHOW MATERIALIZED VIEW から SHOW MATERIALIZED VIEWS に変更されました。
 
@@ -50,7 +50,8 @@ WHERE NAME { = "mv_name" | LIKE "mv_name_matcher"}
 | database_name              | マテリアライズドビューが存在するデータベースの名前。 |
 | name                       | マテリアライズドビューの名前。                           |
 | refresh_type               | マテリアライズドビューのリフレッシュタイプ。有効な値: `SYNC` (同期マテリアライズドビュー) および `ASYNC` (非同期マテリアライズドビュー。リフレッシュのトリガー方法に関係なく)。 |
-| is_active                  | マテリアライズドビューの状態がアクティブかどうか。 有効な値: `true` と `false`。 |
+| is_active                  | マテリアライズドビューの状態がアクティブかどうか。 有効な値: `true` と `false`。同期マテリアライズドビューは、定義が変更された場合、またはベーステーブルの現在のスキーマでは定義を解析できなくなった場合に `false` になります。詳細は [CREATE MATERIALIZED VIEW](CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability) を参照してください。 |
+| inactive_reason            | マテリアライズドビューが非アクティブである理由。同期マテリアライズドビューの例: `the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`。 |
 | partition_type             | マテリアライズドビューのパーティションタイプ。RANGE と UNPARTITIONED があります。                |
 | task_id                    | マテリアライズドビューのリフレッシュタスクのID。                  |
 | task_name                  | マテリアライズドビューのリフレッシュタスクの名前。                |

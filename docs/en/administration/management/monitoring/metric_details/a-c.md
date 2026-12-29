@@ -432,6 +432,14 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Count
 - Description: Memory chunk allocation/cache metrics.
 
+## `cleanup_failed_total`
+
+- Unit: Count
+- Type: Counter
+- Labels:
+  - `module` (`txn`, `load`)
+- Description: Number of failures in the periodic cleanup of historical objects. With `module="txn"`, one is counted for each finished transaction that could not be cleaned up, and one for each database whose cleanup round was aborted. With `module="load"`, one is counted for each finished load job (Broker Load, Spark Load, or INSERT) that could not be removed. Each FE counts its own failures. A growing value indicates that the cleanup is hitting errors; check the FE log for the cause.
+
 ## `clone_mem_bytes`
 
 - Unit: Bytes

@@ -16,6 +16,7 @@ package com.starrocks.connector.paimon;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.starrocks.common.VectorIndexParams;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
@@ -26,15 +27,19 @@ import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.BooleanType;
+import com.starrocks.type.DateType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
 import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryRowWriter;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
@@ -44,17 +49,22 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
@@ -97,11 +107,17 @@ class PaimonGlobalIndexPlannerTest {
     private static IndexManifestEntry index(int fieldId, String provider) {
         GlobalIndexMeta global = new GlobalIndexMeta(0, 99, fieldId, new int[0], new byte[0]);
         IndexFileMeta file = new IndexFileMeta(provider, "index-" + fieldId, 100L, 100L, global, null);
-        return new IndexManifestEntry(FileKind.ADD, BinaryRow.EMPTY_ROW, 0, file);
+        return new IndexManifestEntry(FileKind.ADD, BinaryRow.singleColumn(5), 0, file);
+    }
+
+    private static IndexManifestEntry partitionIndex(String type, BinaryRow partition) {
+        return new IndexManifestEntry(FileKind.ADD, partition, 0, index(7, type).indexFile());
     }
 
     private static void discover(FileStoreTable table, List<IndexManifestEntry> indexes) {
         Snapshot snapshot = mock(Snapshot.class);
+        long schemaId = table.schema().id();
+        when(snapshot.schemaId()).thenReturn(schemaId);
         SnapshotManager snapshots = mock(SnapshotManager.class);
         FileStore<?> store = mock(FileStore.class);
         IndexFileHandler handler = mock(IndexFileHandler.class);
@@ -110,7 +126,10 @@ class PaimonGlobalIndexPlannerTest {
         doReturn(store).when(table).store();
         when(store.newIndexFileHandler()).thenReturn(handler);
         when(handler.scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any()))
-                .thenReturn(indexes);
+                .thenAnswer(call -> {
+                    Filter<IndexManifestEntry> filter = call.getArgument(1);
+                    return indexes.stream().filter(filter::test).toList();
+                });
     }
 
     private static void assertNoDiscovery(FileStoreTable table) {
@@ -118,15 +137,18 @@ class PaimonGlobalIndexPlannerTest {
         verify(table, never()).store();
     }
 
-    private static JsonObject json(PaimonGlobalIndexRequest request) {
+    private static JsonObject predicateJson(PaimonGlobalIndexRequest request) {
         assertNotNull(request);
-        return JsonParser.parseString(request.toJson()).getAsJsonObject();
+        assertNotNull(request.getPredicateJson());
+        return JsonParser.parseString(request.getPredicateJson()).getAsJsonObject();
     }
 
     @Test
     void testPartitionOnlySkipsDiscovery() {
         FileStoreTable table = table();
-        assertNull(PaimonGlobalIndexPlanner.request(table, 1, equal(PART), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.plan(table, 1, null, equal(PART), COLUMNS, () -> {
+            throw new AssertionError("An ineligible lookup must not start an internal query");
+        }));
         assertNoDiscovery(table);
     }
 
@@ -144,7 +166,7 @@ class PaimonGlobalIndexPlannerTest {
                 new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, equal(KEY)));
         for (ScalarOperator predicate : unsupported) {
             FileStoreTable table = table();
-            assertNull(PaimonGlobalIndexPlanner.request(table, 1, predicate, COLUMNS), predicate.toString());
+            assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, predicate, COLUMNS), predicate.toString());
             assertNoDiscovery(table);
         }
     }
@@ -154,7 +176,7 @@ class PaimonGlobalIndexPlannerTest {
         for (ScalarOperator residual : List.of(equal(PART),
                 new LikePredicateOperator(TEXT, ConstantOperator.createVarchar("a%")))) {
             FileStoreTable table = table();
-            assertNull(PaimonGlobalIndexPlanner.request(table, 1, or(equal(KEY), residual), COLUMNS));
+            assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, or(equal(KEY), residual), COLUMNS));
             assertNoDiscovery(table);
         }
     }
@@ -166,11 +188,12 @@ class PaimonGlobalIndexPlannerTest {
         ScalarOperator predicate = Utils.compoundAnd(equal(KEY), equal(PART),
                 new LikePredicateOperator(TEXT, ConstantOperator.createVarchar("a%")));
         String original = predicate.toString();
-        var request = PaimonGlobalIndexPlanner.request(table, 1, predicate, COLUMNS);
+        var request = PaimonGlobalIndexPlanner.discover(table, 1, null, predicate, COLUMNS).request();
         assertEquals(Set.of(7), request.getRequiredFieldIds());
-        assertEquals(json(PaimonGlobalIndexRequest.create(table.location().toString(), "main", 1,
-                table.schema().id(), table.schema().timeMillis(), equal(KEY), Map.of(101, 7))).get("predicate"),
-                json(request).get("predicate"));
+        var expected = PaimonGlobalIndexRequest.builder()
+                .withScalarPredicate(equal(KEY), Map.of(101, table.schema().idToFieldMap().get(7)))
+                .build();
+        assertEquals(predicateJson(expected), predicateJson(request));
         assertEquals(original, predicate.toString());
         assertEquals(3, Utils.extractConjuncts(predicate).size());
         verify(table.snapshotManager()).snapshot(1L);
@@ -190,7 +213,7 @@ class PaimonGlobalIndexPlannerTest {
         for (ScalarOperator predicate : supported) {
             FileStoreTable table = table();
             discover(table, List.of(index(7, "btree"), index(9, "btree")));
-            var request = PaimonGlobalIndexPlanner.request(table, 1, predicate, COLUMNS);
+            var request = PaimonGlobalIndexPlanner.discover(table, 1, null, predicate, COLUMNS).request();
             assertNotNull(request, predicate.toString());
             request.validatePredicate(table.schema());
         }
@@ -201,11 +224,11 @@ class PaimonGlobalIndexPlannerTest {
         FileStoreTable table = table();
         discover(table, List.of(index(7, "btree")));
         ScalarOperator partiallyIndexed = or(equal(KEY), new IsNullPredicateOperator(false, TEXT));
-        assertNull(PaimonGlobalIndexPlanner.request(table, 1, partiallyIndexed, COLUMNS));
-        var request = PaimonGlobalIndexPlanner.request(table, 1,
-                Utils.compoundAnd(equal(KEY), partiallyIndexed), COLUMNS);
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, partiallyIndexed, COLUMNS));
+        var request = PaimonGlobalIndexPlanner.discover(table, 1, null,
+                Utils.compoundAnd(equal(KEY), partiallyIndexed), COLUMNS).request();
         assertEquals(Set.of(7), request.getRequiredFieldIds());
-        assertEquals("b", json(request).getAsJsonObject("predicate").get("o").getAsString());
+        assertEquals("b", predicateJson(request).get("o").getAsString());
     }
 
     @Test
@@ -214,7 +237,7 @@ class PaimonGlobalIndexPlannerTest {
                 List.of(index(7, "btree"), index(7, "bitmap")))) {
             FileStoreTable table = table();
             discover(table, indexes);
-            assertNull(PaimonGlobalIndexPlanner.request(table, 1, equal(KEY), COLUMNS));
+            assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(KEY), COLUMNS));
         }
     }
 
@@ -225,10 +248,10 @@ class PaimonGlobalIndexPlannerTest {
         // An alias that happens to match the partition column must still bind to the actual data column.
         ColumnRefOperator alias = new ColumnRefOperator(101, IntegerType.INT, "part", true);
         ScalarOperator predicate = equal(alias);
-        var request = PaimonGlobalIndexPlanner.request(table, 1, predicate, COLUMNS);
+        var request = PaimonGlobalIndexPlanner.discover(table, 1, null, predicate, COLUMNS).request();
         assertEquals(Set.of(7), request.getRequiredFieldIds());
-        assertEquals(Set.of("key"), json(request).getAsJsonObject("indexes").keySet());
-        assertEquals("key", json(request).getAsJsonObject("predicate").getAsJsonArray("c")
+        assertEquals(List.of("key"), request.getIndexedColumns());
+        assertEquals("key", predicateJson(request).getAsJsonArray("c")
                 .get(0).getAsJsonObject().get("n").getAsString());
         assertEquals("part", ((ColumnRefOperator) predicate.getChild(0)).getName());
         assertEquals("part", alias.getName());
@@ -238,28 +261,163 @@ class PaimonGlobalIndexPlannerTest {
     void testSelfJoinColumnRequiresItsOwnScanBinding() {
         FileStoreTable table = table();
         ColumnRefOperator otherScan = new ColumnRefOperator(201, IntegerType.INT, "key", true);
-        assertNull(PaimonGlobalIndexPlanner.request(table, 1, equal(otherScan), COLUMNS));
-        assertNull(PaimonGlobalIndexPlanner.request(table, 1, or(equal(KEY), equal(otherScan)), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(otherScan), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, or(equal(KEY), equal(otherScan)), COLUMNS));
         assertNoDiscovery(table);
         discover(table, List.of(index(7, "btree")));
-        assertNotNull(PaimonGlobalIndexPlanner.request(table, 1, equal(otherScan), Map.of(201, "key")));
+        assertNotNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(otherScan), Map.of(201, "key")));
     }
 
     @Test
     void testRenameUsesCurrentSchemaNameAndStableFieldId() {
         FileStoreTable table = table("renamed", 7);
-        assertNull(PaimonGlobalIndexPlanner.request(table, 1, equal(KEY), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(KEY), COLUMNS));
         assertNoDiscovery(table);
         discover(table, List.of(index(7, "btree")));
-        var request = PaimonGlobalIndexPlanner.request(table, 1, equal(KEY), Map.of(101, "renamed"));
+        var request = PaimonGlobalIndexPlanner.discover(table, 1, null, equal(KEY), Map.of(101, "renamed")).request();
         assertEquals(Set.of(7), request.getRequiredFieldIds());
-        assertEquals(Set.of("renamed"), json(request).getAsJsonObject("indexes").keySet());
+        assertEquals(List.of("renamed"), request.getIndexedColumns());
     }
 
     @Test
     void testRecreatedColumnCannotUseOldFieldIndex() {
         FileStoreTable table = table("key", 11);
         discover(table, List.of(index(7, "btree")));
-        assertNull(PaimonGlobalIndexPlanner.request(table, 1, equal(KEY), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(KEY), COLUMNS));
+    }
+
+    @Test
+    void testPartitionFilterAppliesBeforeProviderSelection() {
+        var first = BinaryRow.singleColumn(5);
+        var other = BinaryRow.singleColumn(6);
+        var table = table();
+        discover(table, List.of(partitionIndex("btree", first), partitionIndex("bitmap", other), index(9, "btree")));
+        for (var partition : List.of(equal(PART),
+                new BinaryPredicateOperator(BinaryType.GT, ConstantOperator.createInt(6), PART),
+                or(equal(PART), new IsNullPredicateOperator(false, PART)),
+                new InPredicateOperator(true, PART, ConstantOperator.createInt(6), ConstantOperator.createInt(7)))) {
+            var selection = PaimonGlobalIndexPlanner.discover(table, 1, null,
+                    Utils.compoundAnd(equal(KEY), partition), COLUMNS);
+            assertEquals(Set.of(7), selection.request().getRequiredFieldIds());
+            assertTrue(selection.partitionFilter().test(first));
+            assertFalse(selection.partitionFilter().test(other));
+            assertEquals(2, selection.entries().size());
+        }
+        var both = new InPredicateOperator(false, PART, ConstantOperator.createInt(5), ConstantOperator.createInt(6));
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, Utils.compoundAnd(both, equal(KEY)), COLUMNS));
+        var usable = PaimonGlobalIndexPlanner.discover(table, 1, null,
+                Utils.compoundAnd(both, equal(KEY), new IsNullPredicateOperator(false, TEXT)), COLUMNS);
+        assertEquals(Set.of(9), usable.request().getRequiredFieldIds());
+    }
+
+    @Test
+    void testUnconvertiblePartitionConjunctKeepsBTree() {
+        var table = table();
+        discover(table, List.of(index(7, "btree")));
+        for (var residual : List.of(equal(new CallOperator("abs", IntegerType.INT, List.of(PART))),
+                new LargeInPredicateOperator("1,2", List.of(1, 2), 2, false, IntegerType.INT, List.of(PART)),
+                or(equal(PART), equal(KEY)))) {
+            var selected = PaimonGlobalIndexPlanner.discover(table, 1, null, Utils.compoundAnd(equal(KEY), residual), COLUMNS);
+            assertNull(selected.partitionFilter());
+            assertEquals(Set.of(7), selected.request().getRequiredFieldIds());
+        }
+    }
+
+    @Test
+    void testUnsupportedPartitionTypeDoesNotDisableIndependentIntFilter() {
+        for (var type : List.of(DataTypes.CHAR(8), new LocalZonedTimestampType(3))) {
+            var table = table();
+            var schema = new TableSchema(3, List.of(DataTypes.FIELD(7, "key", DataTypes.INT()),
+                    DataTypes.FIELD(8, "part", DataTypes.INT()), DataTypes.FIELD(9, "other", type)),
+                    20, List.of("part", "other"), List.of(), Map.of("data-evolution.enabled", "true"), "");
+            when(table.schema()).thenReturn(schema);
+            var match = intAndNull(5);
+            discover(table, List.of(partitionIndex("btree", match), partitionIndex("bitmap", intAndNull(6))));
+            // This would exclude both partitions if IS NOT NULL were pushed on the unsupported column.
+            var other = new ColumnRefOperator(103, type instanceof LocalZonedTimestampType
+                    ? DateType.DATETIME : VarcharType.VARCHAR, "other", true);
+            var predicate = Utils.compoundAnd(equal(KEY), equal(PART), new IsNullPredicateOperator(true, other));
+            var selected = PaimonGlobalIndexPlanner.discover(table, 1, null, predicate,
+                    Map.of(101, "key", 102, "part", 103, "other"));
+            assertEquals(List.of(match), selected.entries().stream().map(IndexManifestEntry::partition).toList());
+        }
+    }
+
+    private static BinaryRow intAndNull(int value) {
+        var row = new BinaryRow(2);
+        var writer = new BinaryRowWriter(row);
+        writer.writeInt(0, value);
+        writer.setNullAt(1);
+        writer.complete();
+        return row;
+    }
+
+    @Test
+    void testDateAndStringUsePartitionRowPositions() {
+        var day = LocalDate.of(2026, 12, 1);
+        var date = new ColumnRefOperator(102, DateType.DATE, "alias", true);
+        var table = table();
+        var schema = new TableSchema(3, List.of(DataTypes.FIELD(7, "key", DataTypes.INT()),
+                DataTypes.FIELD(8, "dt", DataTypes.DATE()), DataTypes.FIELD(9, "region", DataTypes.STRING())),
+                20, List.of("region", "dt"), List.of(), Map.of("data-evolution.enabled", "true"), "");
+        when(table.schema()).thenReturn(schema);
+        var match = regionDay("us-east", day);
+        discover(table, List.of(partitionIndex("btree", match),
+                partitionIndex("bitmap", regionDay("eu-west", day)),
+                partitionIndex("bitmap", regionDay("us-east", day.minusDays(1)))));
+        var dateFilter = new BinaryPredicateOperator(BinaryType.EQ, date, ConstantOperator.createDate(day.atStartOfDay()));
+        for (var prefix : List.of(new LikePredicateOperator(TEXT, ConstantOperator.createVarchar("us%")),
+                new CallOperator("starts_with", BooleanType.BOOLEAN, List.of(TEXT, ConstantOperator.createVarchar("us"))))) {
+            var selected = PaimonGlobalIndexPlanner.discover(table, 1, null,
+                    Utils.compoundAnd(equal(KEY), dateFilter, prefix), Map.of(101, "key", 102, "dt", 103, "region"));
+            assertEquals(List.of(match), selected.entries().stream().map(IndexManifestEntry::partition).toList());
+            assertEquals("alias", date.getName());
+        }
+    }
+
+    private static BinaryRow regionDay(String region, LocalDate day) {
+        var row = new BinaryRow(2);
+        var writer = new BinaryRowWriter(row);
+        writer.writeString(0, BinaryString.fromString(region));
+        writer.writeInt(1, (int) day.toEpochDay());
+        writer.complete();
+        return row;
+    }
+
+    @Test
+    void testResidualOrderPreservesBTreeWhenAnnIsUnavailable() {
+        var table = table();
+        var schema = new TableSchema(3, List.of(DataTypes.FIELD(7, "key", DataTypes.INT()),
+                DataTypes.FIELD(8, "part", DataTypes.INT()), DataTypes.FIELD(9, "text", DataTypes.STRING()),
+                DataTypes.FIELD(11, "vec", DataTypes.ARRAY(DataTypes.FLOAT().notNull()).notNull())),
+                20, List.of("part"), List.of(),
+                Map.of("data-evolution.enabled", "true", "row-tracking.enabled", "true"), "");
+        when(table.schema()).thenReturn(schema);
+        discover(table, List.of(index(7, "btree"), partitionIndex("bitmap", BinaryRow.singleColumn(6)),
+                index(11, "lumina")));
+        var vector = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1.0f), 10);
+        for (var residual : List.of(new LikePredicateOperator(TEXT, ConstantOperator.createVarchar("a_")),
+                equal(new CallOperator("abs", IntegerType.INT, List.of(PART))))) {
+            for (var predicate : List.of(Utils.compoundAnd(residual, equal(PART), equal(KEY)),
+                    Utils.compoundAnd(equal(PART), equal(KEY), residual))) {
+                var selection = PaimonGlobalIndexPlanner.discover(table, 1, vector, predicate, COLUMNS);
+                assertFalse(selection.request().isAnn());
+                assertTrue(selection.partitionFilter().test(BinaryRow.singleColumn(5)));
+                assertFalse(selection.partitionFilter().test(BinaryRow.singleColumn(6)));
+            }
+        }
+    }
+
+    @Test
+    void testOversizedScalarPredicateDoesNotRetryUnprunedDiscovery() {
+        var table = table();
+        discover(table, List.of(index(9, "btree")));
+        var low = new BinaryPredicateOperator(BinaryType.GE, TEXT, ConstantOperator.createVarchar("a".repeat(34000)));
+        var high = new BinaryPredicateOperator(BinaryType.LE, TEXT, ConstantOperator.createVarchar("b".repeat(34000)));
+        var error = assertThrows(IllegalArgumentException.class, () -> PaimonGlobalIndexPlanner.discover(
+                table, 1, null, Utils.compoundAnd(equal(PART), low, high), COLUMNS));
+        assertTrue(error.getMessage().contains("predicate JSON is too large"));
+        verify(table.store().newIndexFileHandler()).scan(any(Snapshot.class),
+                org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any());
     }
 }

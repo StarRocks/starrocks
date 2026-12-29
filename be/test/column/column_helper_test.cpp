@@ -15,6 +15,7 @@
 #include "column/column_helper.h"
 
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/adaptive_nullable_column.h"
 #include "column/array_column.h"
 #include "column/column_builder.h"
@@ -22,6 +23,7 @@
 #include "column/map_column.h"
 #include "column/nullable_column.h"
 #include "column/struct_column.h"
+#include "common/config_cow_fwd.h"
 #include "gtest/gtest.h"
 #include "gutil/casts.h"
 #include "testutil/column_test_helper.h"
@@ -66,6 +68,38 @@ protected:
         return builder.build(true);
     }
 };
+
+// release_nullable_column() hands over the builder's own columns, while build_nullable_column() copies them when
+// enable_cow_optimization is off.
+TEST_F(ColumnHelperTest, ColumnBuilderReleaseNullableColumnDoesNotCopy) {
+    const bool saved = config::enable_cow_optimization;
+    DeferOp restore([saved] { config::enable_cow_optimization = saved; });
+    config::enable_cow_optimization = false;
+
+    ColumnBuilder<TYPE_VARCHAR> builder(2);
+    builder.append(Slice("v1"));
+    builder.append_null();
+    const auto* data = builder.data_column_raw_ptr();
+    const auto* nulls = builder.null_column_raw_ptr();
+    auto released = std::move(builder).release_nullable_column();
+    ASSERT_TRUE(released->is_nullable());
+    const auto* nullable = down_cast<const NullableColumn*>(released.get());
+    EXPECT_EQ(data, nullable->data_column().get());
+    EXPECT_EQ(nulls, nullable->null_column().get());
+    ASSERT_EQ(2, released->size());
+    EXPECT_EQ("v1", released->get(0).get_slice().to_string());
+    EXPECT_TRUE(released->is_null(1));
+    EXPECT_TRUE(released->has_null());
+
+    ColumnBuilder<TYPE_VARCHAR> copied(1);
+    copied.append(Slice("v2"));
+    const auto* copied_data = copied.data_column_raw_ptr();
+    auto built = copied.build_nullable_column();
+    const auto* built_nullable = down_cast<const NullableColumn*>(built.get());
+    EXPECT_NE(copied_data, built_nullable->data_column().get());
+    EXPECT_EQ("v2", built->get(0).get_slice().to_string());
+    EXPECT_FALSE(built->has_null());
+}
 
 // A const column may report size 1 for a chunk of N rows; the row count comes from a non-const column (RB-1379).
 TEST_F(ColumnHelperTest, num_packed_rows_with_size_one_const) {

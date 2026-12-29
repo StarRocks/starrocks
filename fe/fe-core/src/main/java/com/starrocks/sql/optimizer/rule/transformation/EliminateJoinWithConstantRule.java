@@ -65,12 +65,27 @@ public class EliminateJoinWithConstantRule extends TransformationRule {
         if (!isTransformable((LogicalJoinOperator) input.getOp(), constantIndex)) {
             return false;
         }
-        OptExpression child = input.inputAt(constantIndex);
+        OptExpression constantOpt = input.inputAt(constantIndex);
+        OptExpression child = constantOpt;
         if (child.getOp().getOpType() == OperatorType.LOGICAL_PROJECT) {
             child = child.inputAt(0);
         }
         Preconditions.checkState(child.getOp().getOpType() != OperatorType.LOGICAL_PROJECT);
-        return checkValuesOptExpression(child);
+        return checkValuesOptExpression(child) && !hasNonDeterministicValue(constantOpt, child);
+    }
+
+    // The single row is computed once, but the rewrite inlines its values into every row of the other side, where a
+    // non-deterministic value (sleep, rand, uuid, ...) would be computed per row instead.
+    private static boolean hasNonDeterministicValue(OptExpression constantOpt, OptExpression valuesOpt) {
+        LogicalValuesOperator values = valuesOpt.getOp().cast();
+        if (values.getRows().get(0).stream().anyMatch(Utils::hasNonDeterministicFunc)) {
+            return true;
+        }
+        if (constantOpt == valuesOpt) {
+            return false;
+        }
+        LogicalProjectOperator project = constantOpt.getOp().cast();
+        return project.getColumnRefMap().values().stream().anyMatch(Utils::hasNonDeterministicFunc);
     }
 
     public boolean checkValuesOptExpression(OptExpression valuesOpt) {

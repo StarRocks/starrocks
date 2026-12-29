@@ -101,6 +101,7 @@ public class KuduConnector implements Connector {
 
     @Override
     public ConnectorMetadata getMetadata() {
+        KuduSupport.checkAvailable();
         return new KuduMetadata(catalogName, hdfsEnvironment, kuduMaster, schemaEmulationEnabled, schemaEmulationPrefix,
                 hiveMetastoreClient);
     }

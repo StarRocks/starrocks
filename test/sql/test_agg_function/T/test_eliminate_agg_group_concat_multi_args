@@ -1,0 +1,34 @@
+-- name: test_eliminate_agg_group_concat_multi_args
+set enable_eliminate_agg = true;
+set enable_ukfk_opt = true;
+create table t_gc (
+    k int NULL,
+    a int NULL,
+    b varchar(10) NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES('replication_num' = '1');
+insert into t_gc values (1, 1, 'x'), (2, 2, NULL), (3, NULL, 'y'), (4, 4, 'z'), (5, 4, 'z'), (6, 6, '');
+select a, b, group_concat(a, b) from (select a, b from t_gc group by a, b) t group by a, b order by a, b;
+select a, b, group_concat(b, a, b order by a separator '-') from (select a, b from t_gc group by a, b) t group by a, b order by a, b;
+select a, b, group_concat(b) from (select a, b from t_gc group by a, b) t group by a, b order by a, b;
+set enable_eliminate_agg = false;
+select a, b, group_concat(a, b) from (select a, b from t_gc group by a, b) t group by a, b order by a, b;
+select a, b, group_concat(b, a, b order by a separator '-') from (select a, b from t_gc group by a, b) t group by a, b order by a, b;
+-- group_concat truncates to group_concat_max_len bytes (at least 4) even for a single row, without cutting a
+-- UTF-8 character; eliminating the aggregate keeps that
+create table t_gc_len (
+    k int NULL,
+    s varchar(64) NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES('replication_num' = '1');
+insert into t_gc_len values (1, 'abcdefgh'), (2, '你好世界'), (3, 'abc'), (4, NULL);
+set group_concat_max_len = 7;
+set enable_eliminate_agg = true;
+select k, s, group_concat(s) from (select k, s from t_gc_len group by k, s) t group by k, s order by k;
+select k, s, group_concat(k, s) from (select k, s from t_gc_len group by k, s) t group by k, s order by k;
+set enable_eliminate_agg = false;
+select k, s, group_concat(s) from (select k, s from t_gc_len group by k, s) t group by k, s order by k;
+select k, s, group_concat(k, s) from (select k, s from t_gc_len group by k, s) t group by k, s order by k;
+set group_concat_max_len = 1;
+set enable_eliminate_agg = true;
+select k, s, group_concat(s, k) from (select k, s from t_gc_len group by k, s) t group by k, s order by k;
+set enable_eliminate_agg = false;
+select k, s, group_concat(s, k) from (select k, s from t_gc_len group by k, s) t group by k, s order by k;

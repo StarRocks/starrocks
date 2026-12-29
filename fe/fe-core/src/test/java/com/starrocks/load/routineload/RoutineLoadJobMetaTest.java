@@ -28,12 +28,19 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.streamload.AbstractStreamLoadTask;
 import com.starrocks.load.streamload.StreamLoadMgr;
+import com.starrocks.planner.StreamLoadPlanner;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.DefaultCoordinator;
+import com.starrocks.qe.QeProcessorImpl;
+import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.TLoadJobType;
+import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TRoutineLoadTask;
 import com.starrocks.thrift.TUniqueId;
+import com.starrocks.transaction.DatabaseTransactionMgr;
+import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
@@ -102,6 +109,55 @@ public class RoutineLoadJobMetaTest {
 
         Assertions.assertThrows(StarRocksException.class,
                 () -> routineLoadJob.plan(new TUniqueId(1, 2), 1, "", -1L));
+    }
+
+    @Test
+    public void testPlanRegistersNothingWhenTheTxnIsGoneAfterPlanning() throws Exception {
+        // plan looks the txn up twice: OlapTableSink does while planning, then plan itself does. A txn aborted by its
+        // timeout while plan waited for the table lock can be evicted by LoadLabelCleaner between the two lookups; the
+        // failed plan must then leave nothing registered, since nothing would unregister it. The eviction here removes
+        // every finished txn of database test: the other tests of this class only read txns they begin themselves.
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "site_access_auto");
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        DatabaseTransactionMgr dbTxnMgr = txnMgr.getDatabaseTransactionMgr(db.getId());
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(105L, "txn_gone_rl_job", db.getId(),
+                table.getId(), "localhost:9092", "topic1") {
+            @Override
+            Coordinator.Factory getCoordinatorFactory() {
+                return new DefaultCoordinator.Factory() {
+                    @Override
+                    public DefaultCoordinator createSyncStreamLoadScheduler(StreamLoadPlanner planner,
+                                                                            TNetworkAddress address) {
+                        // Planning is done and OlapTableSink found the txn: evict it before plan looks it up again.
+                        DefaultCoordinator coord = super.createSyncStreamLoadScheduler(planner, address);
+                        Config.label_keep_max_num = 0;
+                        dbTxnMgr.removeExpiredTxns(System.currentTimeMillis());
+                        return coord;
+                    }
+                };
+            }
+        };
+        String label = "txn_gone_rl_label";
+        long txnId = txnMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()), label, null,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "localhost"),
+                TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, job.getId(),
+                60, job.getComputeResource());
+        txnMgr.abortTransaction(db.getId(), txnId, DatabaseTransactionMgr.TXN_TIMEOUT_BY_MANAGER);
+
+        TUniqueId loadId = UUIDUtil.genTUniqueId();
+        int savedLabelKeepMaxNum = Config.label_keep_max_num;
+        try {
+            StarRocksException e = Assertions.assertThrows(StarRocksException.class,
+                    () -> job.plan(loadId, txnId, label, -1L));
+            Assertions.assertEquals("txn does not exist: " + txnId, e.getMessage());
+        } finally {
+            Config.label_keep_max_num = savedLabelKeepMaxNum;
+        }
+        Assertions.assertNull(txnMgr.getTransactionState(db.getId(), txnId));
+        Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(loadId));
+        Assertions.assertNull(GlobalStateMgr.getCurrentState().getStreamLoadMgr().getTaskByLabel(label));
     }
 
     @Test

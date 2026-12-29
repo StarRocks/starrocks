@@ -219,6 +219,15 @@ This topic introduces the following types of BE configurations:
   - The default value of this item has been changed from `true` to `false` since StarRocks v2.4.
 - Introduced in: -
 
+### enable_distinct_agg_output_new_keys
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted into the hash set, instead of outputting the whole hash set after all input has arrived. It applies only when the aggregation has no LIMIT or HAVING predicate and does not use spill, query cache, or per-bucket processing. A running query keeps the value it read when it started. When it takes effect, the query profile of the aggregation shows `OutputNewKeys: true`.
+- Introduced in: -
+
 ### enable_bitmap_index_memory_page_cache
 
 - Default: true 
@@ -265,6 +274,15 @@ This topic introduces the following types of BE configurations:
 - Description: Whether to prune data by constant-folding the value of a column that is physically absent from a segment. A column added by fast schema evolution (`ALTER TABLE ... ADD COLUMN`) is not written into pre-existing segments, so every row of it holds the column default (or `NULL`). When this is `true`, a predicate on such a column is evaluated against that constant and the segment is skipped entirely when nothing can match. When set to `false`, those segments are read in full and every batch is re-checked against the delete condition, which is the behavior before this option existed. Set it to `false` to roll back if a query returns unexpected results on a table that has had columns added. This option is deliberately separate from `enable_index_page_level_zonemap_filter`, which does not cover the runtime filter path.
 - Introduced in: v4.2.0
 
+### enable_exchange_eager_delivery_under_limit
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether an exchange below a LIMIT passes rows on as soon as they arrive. When this is `true`, an exchange whose rows a LIMIT above it can use directly (with only projections, UNION, global dictionary decoding, an aggregation that has its own LIMIT and no aggregate functions or HAVING, or the probe side of a join in between) hands each received chunk to the operator above it at once instead of waiting for several chunks to queue up. A query with a small LIMIT, such as `SELECT DISTINCT ... LIMIT 1`, then returns as soon as it has enough rows instead of after the scans below it finish. Set it to `false` to restore the previous behavior. The value is read when a fragment is prepared, so a change applies only to queries that start afterwards.
+- Introduced in: -
+
 ### enable_json_flat
 
 - Default: true
@@ -290,6 +308,15 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to enable memory cache for ordinal index. Ordinal index is a mapping from row IDs to data page positions, and it can be used to accelerate scans.
+- Introduced in: -
+
+### enable_roaring_container_walk
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to convert a Roaring Bitmap to row ranges by reading the CRoaring containers directly. Scans perform this conversion when they apply the delete vector of a Primary Key table and when they read the rows matched by a bitmap, inverted, or vector index. When enabled, the conversion reads each container (runs, arrays, or bitset words) instead of decoding every row, which reduces the CPU cost of scanning segments that have deleted rows. When set to `false`, the conversion falls back to the public iterator of CRoaring, which returns the same rows but decodes them one by one. Set this item to `false` only if the container walk is suspected to return wrong rows, for example after CRoaring is upgraded.
 - Introduced in: -
 
 ### enable_spill_sort_events
@@ -1107,7 +1134,7 @@ This topic introduces the following types of BE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether a top-level vector index cache miss makes the current query fall back to brute-force search while the index is loaded into the cache in the background. Concurrent misses for the same index share one background load and continue to use brute-force search until the index is ready. When this item is `false`, a cache miss loads the index synchronously. Enable it only when the expected cold-load latency is higher than the brute-force search cost and the cache has enough capacity for the query working set. A runtime change affects vector index readers initialized after the change.
+- Description: Whether a top-level vector index cache miss makes the current query fall back to brute-force search while the index is loaded into the cache in the background. Concurrent misses for the same index share one background load and continue to use brute-force search until the index is ready. When this item is `false`, a cache miss loads the index synchronously, but only when the query searches the index: if the filters leave few enough candidates for StarRocks to score them exactly (no more than the query `k`, or no more than the `vector_index_brute_selectivity_threshold` fraction of the Segment), the query does not load the index into the cache. Enable it only when the expected cold-load latency is higher than the brute-force search cost and the cache has enough capacity for the query working set. A runtime change affects vector index readers initialized after the change.
 - Introduced in: v4.2.0
 
 ### vector_index_cache_async_load_threads
@@ -1161,7 +1188,7 @@ This topic introduces the following types of BE configurations:
 - Type: Double
 - Unit: Ratio
 - Is mutable: Yes
-- Description: Selectivity threshold for routing a vector query with residual scalar filters to exact scoring instead of a filtered HNSW traversal. If the matched rows are no more than this fraction of the Segment, StarRocks scores the filtered candidates directly. Set to `0` to disable this ratio check. The separate short circuit for a candidate count no greater than the query `k` remains enabled.
+- Description: Selectivity threshold for routing a filtered vector query to exact scoring instead of a filtered HNSW traversal. It applies when scalar filters, delete conditions, or inverted index (full-text) filters narrow the candidates. If the matched rows are no more than this fraction of the Segment, StarRocks scores the filtered candidates directly. Set to `0` to disable this ratio check. The separate short circuit for a candidate count no greater than the query `k` remains enabled.
 - Introduced in: v4.2.0
 
 ### enable_vector_index_topk_underfill_fallback
@@ -1282,6 +1309,15 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: Controls whether to allow object-storage LIST fallback when lake metadata cache misses during random bucketing size checks. `true` means fallback to LIST metadata files to compute base size (historical behavior, more accurate size estimation). `false` means skip LIST and use `base_size = 0`, which reduces LIST object requests but may delay immutable marking due to less accurate size estimation.
 - Introduced in: 4.1.0, 4.0.7, 3.5.15
+
+### enable_check_char_bytes_after_nul
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether a load rejects a row whose CHAR value has a byte other than NUL (0x00) after its first NUL byte, for example `'b\0x'`. A CHAR value ends at its first NUL byte. When this item is `false`, a load keeps the bytes before the first NUL and drops the rest. When it is `true`, such a row is filtered out as a row with invalid data, and `max_filter_ratio` (for INSERT, `enable_insert_strict` and `insert_max_filter_ratio`) decides whether the load fails. A value whose bytes after the first NUL are all NUL is accepted whether this item is `true` or `false`, as long as it fits the column length, and those NUL bytes are dropped. This item applies to INSERT, Stream Load, Broker Load, Routine Load, `FILES()`, and Pipe. It does not apply to Spark Load. Each BE or CN uses its own value. A change takes effect for the data validated after it, so a load that runs during the change can check part of its data with the old value and the rest with the new one.
+- Introduced in: -
 
 ### enable_simd_csv
 

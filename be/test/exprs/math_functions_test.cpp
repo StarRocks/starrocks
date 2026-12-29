@@ -25,6 +25,7 @@
 #include "column/const_column.h"
 #include "column/nullable_column.h"
 #include "exprs/binary_functions.h"
+#include "exprs/builtin_functions.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "exprs/time_functions.h"
 #include "gen_cpp/InternalService_types.h"
@@ -2197,6 +2198,117 @@ TEST_F(VecMathFunctionsTest, intToByteArray) {
     Bytes int128_max(16, 0xFF);
     int128_max[0] = 0x7F;
     ASSERT_EQ(int128_max, MathFunctions::int_to_byte_array<int128_t>(std::numeric_limits<int128_t>::max()));
+}
+
+// DECIMAL256 has its own round / round_up_to / truncate, which keep the 256-bit width of the argument.
+static ColumnPtr decimal256_column(const std::vector<std::string>& values, int scale) {
+    auto column = DecimalV3Column<int256_t>::create(decimal_precision_limit<int256_t>, scale);
+    for (const auto& value : values) {
+        int256_t v;
+        CHECK(!DecimalV3Cast::from_string<int256_t>(&v, decimal_precision_limit<int256_t>, scale, value.data(),
+                                                    value.size()))
+                << value;
+        column->append(v);
+    }
+    return column;
+}
+
+static std::vector<std::string> decimal256_strings(const ColumnPtr& column, int scale) {
+    std::vector<std::string> res;
+    ColumnPtr data = FunctionHelper::get_data_column_of_const(column);
+    const NullColumn* nulls = nullptr;
+    if (data->is_nullable()) {
+        nulls = down_cast<const NullableColumn*>(data.get())->null_column().get();
+        data = FunctionHelper::get_data_column_of_nullable(data);
+    }
+    const auto& values = ColumnHelper::cast_to_raw<TYPE_DECIMAL256>(data)->get_data();
+    for (size_t i = 0; i < column->size(); i++) {
+        size_t row = column->is_constant() ? 0 : i;
+        if (nulls != nullptr && nulls->get_data()[row]) {
+            res.emplace_back("NULL");
+        } else {
+            res.emplace_back(DecimalV3Cast::to_string<int256_t>(values[row], decimal_precision_limit<int256_t>, scale));
+        }
+    }
+    return res;
+}
+
+static std::unique_ptr<FunctionContext> decimal256_context(int scale) {
+    FunctionContext::TypeDesc return_type;
+    return_type.type = TYPE_DECIMAL256;
+    return_type.precision = decimal_precision_limit<int256_t>;
+    return_type.scale = scale;
+    return std::unique_ptr<FunctionContext>(
+            FunctionContext::create_test_context(std::vector<FunctionContext::TypeDesc>(), return_type));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256RoundUpToTest) {
+    // 60 integer digits, more than DECIMAL128 can hold
+    const std::string big = "123456789012345678901234567890123456789012345678901234567890";
+    Columns columns{
+            decimal256_column({big + ".1250000000", "-" + big + ".1250000000", "0.0049999999", "-1.0050000000"}, 10),
+            ColumnHelper::create_const_column<TYPE_INT>(2, 4)};
+    auto ctx = decimal256_context(2);
+    auto res = MathFunctions::round_up_to_decimal256(ctx.get(), columns).value();
+    ASSERT_EQ((std::vector<std::string>{big + ".13", "-" + big + ".13", "0.00", "-1.01"}), decimal256_strings(res, 2));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256RoundTest) {
+    Columns columns{decimal256_column({"2.5", "-2.5", "2.4", "99999999999999999999999999999999999999999999.5"}, 1)};
+    auto ctx = decimal256_context(0);
+    auto res = MathFunctions::round_decimal256(ctx.get(), columns).value();
+    ASSERT_EQ((std::vector<std::string>{"3", "-3", "2", "100000000000000000000000000000000000000000000"}),
+              decimal256_strings(res, 0));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256TruncateTest) {
+    // a negative scale truncates digits left of the point
+    Columns columns{decimal256_column({"12345.6789", "-12399.9999"}, 4),
+                    ColumnHelper::create_const_column<TYPE_INT>(-2, 2)};
+    auto ctx = decimal256_context(0);
+    auto res = MathFunctions::truncate_decimal256(ctx.get(), columns).value();
+    ASSERT_EQ((std::vector<std::string>{"12300", "-12300"}), decimal256_strings(res, 0));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256TruncateByColTest) {
+    // a non-constant scale keeps the scale of the argument
+    auto scales = Int32Column::create();
+    scales->append(1);
+    scales->append(3);
+    Columns columns{decimal256_column({"1.2345678900", "-1.2345678900"}, 10), std::move(scales)};
+    auto ctx = decimal256_context(10);
+    auto res = MathFunctions::truncate_decimal256(ctx.get(), columns).value();
+    ASSERT_EQ((std::vector<std::string>{"1.2000000000", "-1.2340000000"}), decimal256_strings(res, 10));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256RoundUpToOverflowTest) {
+    // scaling a 60-digit value up by 10^66 does not fit in 256 bits, the row becomes NULL
+    const std::string big = "123456789012345678901234567890123456789012345678901234567890";
+    auto c0 = decimal256_column({big + ".0000000000", "1.5000000000"}, 10);
+    Columns columns{c0, ColumnHelper::create_const_column<TYPE_INT>(76, 2)};
+    auto ctx = decimal256_context(76);
+    auto res = MathFunctions::round_up_to_decimal256(ctx.get(), columns).value();
+    ASSERT_TRUE(res->is_nullable());
+    ASSERT_TRUE(res->is_null(0));
+    ASSERT_FALSE(res->is_null(1));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256RoundRegistryTest) {
+    // the ids the FE resolves round / dround / truncate on a DECIMAL256 argument to
+    using FnPtr = StatusOr<ColumnPtr> (*)(FunctionContext*, const Columns&);
+    const std::vector<std::tuple<uint64_t, uint8_t, FnPtr>> expected{
+            {101253, 1, &MathFunctions::round_decimal256},    {101263, 2, &MathFunctions::round_up_to_decimal256},
+            {101273, 1, &MathFunctions::round_decimal256},    {101283, 2, &MathFunctions::round_up_to_decimal256},
+            {101293, 2, &MathFunctions::truncate_decimal256},
+    };
+    for (const auto& [id, args, fn] : expected) {
+        const auto* descriptor = BuiltinFunctions::find_builtin_function(id);
+        ASSERT_NE(nullptr, descriptor) << id;
+        EXPECT_EQ(args, descriptor->args_nums) << id;
+        const auto* target = descriptor->scalar_function.target<FnPtr>();
+        ASSERT_NE(nullptr, target) << id;
+        EXPECT_EQ(fn, *target) << id;
+    }
 }
 
 } // namespace starrocks

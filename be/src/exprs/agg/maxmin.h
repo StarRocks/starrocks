@@ -265,53 +265,23 @@ public:
 
 template <LogicalType LT, typename State, class OP>
 class MaxMinAggregateFunction<LT, State, OP, RunTimeCppType<LT>, StringLTGuard<LT>> final
-        : public AggregateFunctionBatchHelper<State, MaxMinAggregateFunction<LT, State, OP, RunTimeCppType<LT>>> {
+        : public UnaryAggregateFunctionBatchHelper<LT, State,
+                                                   MaxMinAggregateFunction<LT, State, OP, RunTimeCppType<LT>>> {
 public:
     void reset(FunctionContext* ctx, const Columns& args, AggDataPtr __restrict state) const override {
         this->data(state).reset();
     }
 
-    void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
-                size_t row_num) const override {
-        auto value = GetContainer<LT>::get_data(columns[0], row_num);
+    void update_value(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
+                      const auto& value) const {
         OP()(this->data(state), value);
-    }
-
-    // The batch updates look up the input column once. update() goes through GetContainer::get_data(column, row),
-    // which unwraps the column with virtual calls for every row. The callers of the batch updates materialize a
-    // constant first argument, so it is never a ConstColumn here.
-    void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
-                      AggDataPtr* states) const override {
-        DCHECK(!columns[0]->is_constant());
-        const auto& datas = GetContainer<LT>::get_data(columns[0]);
-        for (size_t i = 0; i < chunk_size; ++i) {
-            OP()(this->data(states[i] + state_offset), datas[i]);
-        }
-    }
-
-    void update_batch_selectively(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
-                                  AggDataPtr* states, const Filter& filter) const override {
-        DCHECK(!columns[0]->is_constant());
-        const auto& datas = GetContainer<LT>::get_data(columns[0]);
-        agg_selective::for_each_selected(filter, chunk_size, [&](size_t i) {
-            OP()(this->data(states[i] + state_offset), datas[i]);
-        });
-    }
-
-    void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
-                                   AggDataPtr __restrict state) const override {
-        DCHECK(!columns[0]->is_constant());
-        const auto& datas = GetContainer<LT>::get_data(columns[0]);
-        for (size_t i = 0; i < chunk_size; ++i) {
-            OP()(this->data(state), datas[i]);
-        }
     }
 
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
                                               int64_t peer_group_start, int64_t peer_group_end, int64_t frame_start,
                                               int64_t frame_end) const override {
         for (size_t i = frame_start; i < frame_end; ++i) {
-            update(ctx, columns, state, i);
+            this->update(ctx, columns, state, i);
         }
     }
 
@@ -336,7 +306,7 @@ public:
                     const auto& f_data = null_column->immutable_data();
                     for (size_t i = frame_start; i < frame_end; ++i) {
                         if (f_data[i] == 0) {
-                            update(ctx, columns, state, i);
+                            this->update(ctx, columns, state, i);
                         }
                     }
                 } else {
@@ -349,7 +319,7 @@ public:
 
         if (!ignore_addition && current_frame_last_position >= partition_start &&
             current_frame_last_position < partition_end) {
-            update(ctx, columns, state, current_frame_last_position);
+            this->update(ctx, columns, state, current_frame_last_position);
         }
     }
 

@@ -30,6 +30,14 @@ function: assert_equal_result("select id, get_variant_int(v, '$.i'), get_variant
 function: assert_equal_result("select id from mixed where get_variant_int(v, '$.i') between 5 and 160 order by id", "select id from plain where get_variant_int(v, '$.i') between 5 and 160 order by id")
 function: assert_equal_result("select id from mixed where get_variant_string(v, '$.s') in ('alpha', 'r150', 'ten') order by id", "select id from plain where get_variant_string(v, '$.s') in ('alpha', 'r150', 'ten') order by id")
 function: assert_equal_result("select id from mixed where variant_query(v, '$.i') is null order by id", "select id from plain where variant_query(v, '$.i') is null order by id")
+-- The same predicates with the path rewrite on. In shred_05_inference `$.i` is shredded for the first 100 rows only, the
+-- later rows keep it in the residual value, so the manifest records no bound for it (a bound that covers only the typed
+-- rows would drop a file with matching rows); `$.s` has a bound. Every answer must equal the one of the plain table.
+set cbo_variant_path_rewrite = true;
+function: assert_equal_result("select id from mixed where get_variant_int(v, '$.i') between 5 and 160 order by id", "select id from plain where get_variant_int(v, '$.i') between 5 and 160 order by id")
+function: assert_equal_result("select id from mixed where get_variant_string(v, '$.s') in ('alpha', 'r150', 'ten') order by id", "select id from plain where get_variant_string(v, '$.s') in ('alpha', 'r150', 'ten') order by id")
+function: assert_equal_result("select id from mixed where variant_query(v, '$.i') is null order by id", "select id from plain where variant_query(v, '$.i') is null order by id")
+set cbo_variant_path_rewrite = false;
 function: assert_equal_result("select variant_typeof(variant_query(v, '$.i')), count(*), sum(get_variant_int(v, '$.i')) from mixed group by 1 order by 1", "select variant_typeof(variant_query(v, '$.i')), count(*), sum(get_variant_int(v, '$.i')) from plain group by 1 order by 1")
 select variant_typeof(variant_query(v, '$.i')), count(*), sum(get_variant_int(v, '$.i')) from mixed group by 1 order by 1;
 
@@ -110,9 +118,43 @@ function: assert_equal_result("select id from evo where get_variant_int(v, '$.a'
 function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') between 9007199254742993 and 9007199254742995 order by id", "select id from evo_plain where get_variant_int(v, '$.a') between 9007199254742993 and 9007199254742995 order by id")
 set cbo_variant_path_rewrite = false;
 function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id")
+-- With the path rewrite on, a file is skipped when the manifest bounds of a shredded field exclude the comparison: `a` has the
+-- INT8 bound 0 .. 99 in evo_e1_int, the INT64 bound 9007199254742993 .. 9007199254743092 in evo_e2_bigint and the STRING
+-- bound a5000 .. a5099 in evo_e5_string; evo_e7_mixed has no bound and is always read. The rows must not change.
+set cbo_variant_path_rewrite = true;
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 5 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 5 order by id")
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') between 20 and 30 order by id", "select id from evo_plain where get_variant_int(v, '$.a') between 20 and 30 order by id")
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') > 100000 order by id", "select id from evo_plain where get_variant_int(v, '$.a') > 100000 order by id")
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') = 9007199254742993 order by id", "select id from evo_plain where get_variant_int(v, '$.a') = 9007199254742993 order by id")
+function: assert_equal_result("select id from evo where get_variant_int(v, '$.a') < 0 order by id", "select id from evo_plain where get_variant_int(v, '$.a') < 0 order by id")
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') = 'a5001' order by id", "select id from evo_plain where get_variant_string(v, '$.a') = 'a5001' order by id")
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(v, '$.a') in ('a5001', 'a7001') order by id")
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.a') > 'a5050' order by id", "select id from evo_plain where get_variant_string(v, '$.a') > 'a5050' order by id")
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.b') = 'b1050' order by id", "select id from evo_plain where get_variant_string(v, '$.b') = 'b1050' order by id")
+function: assert_equal_result("select id from evo where get_variant_string(v, '$.b') >= 'b4090' order by id", "select id from evo_plain where get_variant_string(v, '$.b') >= 'b4090' order by id")
+set cbo_variant_path_rewrite = false;
 -- Rows of all files in one chunk, read in an order that interleaves the files.
 function: assert_equal_result("select id, cast(v as string) from evo order by id % 7, id", "select id, cast(v as string) from evo_plain order by id % 7, id")
 function: assert_equal_result("select * from (select id, v from evo union all select id, v from evo_plain) t order by id, cast(v as string)", "select * from (select id, v from evo_plain union all select id, v from evo_plain) t order by id, cast(v as string)")
+-- A time travel after a schema change. A query on a tag binds its paths to the schema of the tag's snapshot, and the
+-- bounds of the files are looked up by field id: after `v` is renamed to `w` and a new, empty variant column takes the
+-- name `v`, a query on the tag still reads, and skips by, the bounds of the renamed field, and a query on the current
+-- snapshot finds them under `w`. evo_e1_int holds a = 0 .. 99 for the ids 1000 .. 1099, so 20 .. 30 is 11 rows.
+alter table evo create tag tag_before_rename;
+alter table evo_plain create tag tag_before_rename;
+alter table evo rename column v to w;
+alter table evo_plain rename column v to w;
+alter table evo add column v variant;
+alter table evo_plain add column v variant;
+set cbo_variant_path_rewrite = true;
+select count(*), min(id), max(id) from evo for version as of 'tag_before_rename' where get_variant_int(v, '$.a') between 20 and 30;
+select count(*), min(id), max(id) from evo where get_variant_int(w, '$.a') between 20 and 30;
+select count(*) from evo where get_variant_int(v, '$.a') between 20 and 30;
+function: assert_equal_result("select id from evo for version as of 'tag_before_rename' where get_variant_int(v, '$.a') between 20 and 30 order by id", "select id from evo_plain for version as of 'tag_before_rename' where get_variant_int(v, '$.a') between 20 and 30 order by id")
+function: assert_equal_result("select id from evo for version as of 'tag_before_rename' where get_variant_string(v, '$.a') > 'a5050' order by id", "select id from evo_plain for version as of 'tag_before_rename' where get_variant_string(v, '$.a') > 'a5050' order by id")
+function: assert_equal_result("select id from evo where get_variant_int(w, '$.a') > 100000 order by id", "select id from evo_plain where get_variant_int(w, '$.a') > 100000 order by id")
+function: assert_equal_result("select id from evo where get_variant_string(w, '$.a') in ('a5001', 'a7001') order by id", "select id from evo_plain where get_variant_string(w, '$.a') in ('a5001', 'a7001') order by id")
+set cbo_variant_path_rewrite = false;
 
 drop table evo force;
 drop table evo_plain force;

@@ -135,6 +135,10 @@ where not (json_string(f.j) <=> json_string(p.j)) or not (json_string(f.nn) <=> 
 -- result:
 0
 -- !result
+function: wait_no_running_compaction("flat_${uuid0}")
+-- result:
+None
+-- !result
 alter table flat_${uuid0} compact;
 -- result:
 -- !result

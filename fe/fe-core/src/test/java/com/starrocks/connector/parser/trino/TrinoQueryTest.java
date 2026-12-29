@@ -88,7 +88,7 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 4> : CAST(1: v1 AS DECIMAL128(22,0)) + 1.234");
 
         sql = "select v1 - v2 * 10 / 5 from t0";
-        assertPlanContains(sql, "<slot 4> : CAST(1: v1 AS DOUBLE) - CAST(2: v2 * 10 AS DOUBLE) / 5.0");
+        assertPlanContains(sql, "<slot 4> : CAST(1: v1 AS DOUBLE) - (CAST(2: v2 * 10 AS DOUBLE) / 5.0)");
     }
 
     @Test
@@ -495,6 +495,9 @@ public class TrinoQueryTest extends TrinoTestBase {
 
         sql = "select map(array[1,2,3],array['a','b','c']);";
         assertPlanContains(sql, "map_from_arrays([1,2,3], ['a','b','c'])");
+
+        sql = "select map_from_entries(array[row(1, 'a'), row(2, 'b')]);";
+        assertPlanContains(sql, "map_from_entries([row(1, 'a'),row(2, 'b')])");
 
         sql = "select map_filter(map(array[10, 20, 30], array['a', NULL, 'c']), (k, v) -> v IS NOT NULL);";
         assertPlanContains(sql, "map_filter(map_from_arrays([10,20,30], ['a',NULL,'c']), " +
@@ -1325,7 +1328,7 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 2> : floor(random() * 100.0)");
 
         sql = "select rand(10, 100);";
-        assertPlanContains(sql, "floor(random() * 90.0 + 10.0)");
+        assertPlanContains(sql, "floor((random() * 90.0) + 10.0)");
 
         sql = "select random();";
         assertPlanContains(sql, "<slot 2> : random()");
@@ -1334,7 +1337,7 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 2> : floor(random() * 100.0)");
 
         sql = "select rand(10, 100);";
-        assertPlanContains(sql, "<slot 2> : floor(random() * 90.0 + 10.0)");
+        assertPlanContains(sql, "<slot 2> : floor((random() * 90.0) + 10.0)");
     }
 
     @Test

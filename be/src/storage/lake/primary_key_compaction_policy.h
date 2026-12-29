@@ -194,6 +194,8 @@ private:
 // rewritten in full. This deliberately bypasses every normal score, size and
 // input-count gate. Rowset readers apply the child tablet range only to shared
 // segments; private segments in a mixed rowset are already child-local.
+//
+// A tablet that is not a primary-key one gets one run of adjacent rowsets, see pick_adjacent_rowsets().
 class UnshareCompactionPolicy final : public CompactionPolicy {
 public:
     explicit UnshareCompactionPolicy(TabletManager* tablet_mgr, std::shared_ptr<const TabletMetadataPB> tablet_metadata)
@@ -205,6 +207,9 @@ public:
     // Whether an UNSHARE of this tablet rewrites anything: a rowset it picks or, without a separate sort key, an
     // index file the tablet cannot keep.
     static StatusOr<bool> has_work(const TabletMetadataPB& metadata);
+
+private:
+    std::vector<RowsetPtr> pick_adjacent_rowsets();
 };
 
 } // namespace starrocks::lake

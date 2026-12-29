@@ -100,6 +100,7 @@ PROPERTIES (property [,property]);
 | histogram_mcv_size             | INT      | 100               | ヒストグラムの最も一般的な値 (MCV) の数。                    |
 | histogram_sample_ratio         | FLOAT    | 0.1               | ヒストグラムのサンプリング比率。                             |
 | histogram_max_sample_row_count | LONG     | 10000000          | ヒストグラムのために収集する最大行数。                       |
+| histogram_weighted_sample      | BOOLEAN  | true              | Iceberg テーブルのみ。スキャン予算がテーブルのファイルをサンプリングする場合、行の大部分を持つファイルを優先して読み取り（各スキャン上限の半分まで）、各ファイルの行に重みを付けて、少数の大きなファイルに集中する値を比例して数えます。ファイルサイズがほぼ同じテーブルでは、読み取るファイルは `false` の場合と同じです。 |
 
 ヒストグラムのために収集する行数は、複数のパラメーターによって制御されます。それは `statistic_sample_collect_rows` とテーブル行数 * `histogram_sample_ratio` の間の大きい方の値です。この数は `histogram_max_sample_row_count` で指定された値を超えることはできません。値が超えた場合、`histogram_max_sample_row_count` が優先されます。
 

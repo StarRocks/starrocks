@@ -76,6 +76,13 @@ public class ColumnStatsMeta {
     @SerializedName("sampleNullCountEstimate")
     private double sampleNullCountEstimate;
 
+    // How many of the table's partitions still have no statistics rows for this column, written by the
+    // query-triggered sample that accumulates partitions over several collections (see
+    // ExternalSampleBatchPlanner). > 0: another collection can add partitions; 0: every partition has rows;
+    // null: not written by such a collection, and the entry means what it did before.
+    @SerializedName("remainingPartitionCount")
+    private Integer remainingPartitionCount;
+
     public ColumnStatsMeta(String columnName, StatsConstants.AnalyzeType type, LocalDateTime updateTime) {
         this(columnName, type, updateTime, new HashSet<>(), -1);
     }
@@ -156,6 +163,34 @@ public class ColumnStatsMeta {
         this.sampleNullCountEstimate = sampleNullCountEstimate;
     }
 
+    public Integer getRemainingPartitionCount() {
+        return remainingPartitionCount;
+    }
+
+    public void setRemainingPartitionCount(Integer remainingPartitionCount) {
+        this.remainingPartitionCount = remainingPartitionCount;
+    }
+
+    /**
+     * Whether another collection can still add partitions to this sampled column, given that at most
+     * `maxPartitions` of them are to be covered (<= 0: no limit). An entry written before the remaining count
+     * existed answers from the partitions it recorded.
+     */
+    public boolean isSampleExtendable(int maxPartitions) {
+        if (type != StatsConstants.AnalyzeType.SAMPLE || allPartitionSize <= 0) {
+            return false;
+        }
+        int covered;
+        if (remainingPartitionCount != null) {
+            covered = allPartitionSize - remainingPartitionCount;
+        } else if (sampledPartitionsHashValue != null && !sampledPartitionsHashValue.isEmpty()) {
+            covered = sampledPartitionsHashValue.size();
+        } else {
+            return false;
+        }
+        return covered < allPartitionSize && (maxPartitions <= 0 || covered < maxPartitions);
+    }
+
     /**
      * Whether the collection that wrote this entry left partitions of its own request uncollected, so the
      * column should be collected again even if nothing about the table has changed since.
@@ -179,16 +214,22 @@ public class ColumnStatsMeta {
      * actually come from. Everything except the read path treats such a column like a FULL one - dropped
      * partition cleanup, and keeping it when a later run covers only part of it. A collected SAMPLE entry
      * always records the partitions it sampled, so an empty set with a known partition count tells the two
-     * apart without a new field.
+     * apart without a new field. The accumulating sample records no set either, and says itself how many
+     * partitions it still misses.
      */
     public boolean isFullCoverageByRows() {
         return type == StatsConstants.AnalyzeType.FULL
                 || (type == StatsConstants.AnalyzeType.SAMPLE && allPartitionSize > 0 && requestedPartitionCount == 0
+                && (remainingPartitionCount == null || remainingPartitionCount == 0)
                 && (sampledPartitionsHashValue == null || sampledPartitionsHashValue.isEmpty()));
     }
 
     public String simpleString(boolean isExternalTable) {
-        if (isExternalTable && type == StatsConstants.AnalyzeType.SAMPLE && sampledPartitionsHashValue != null) {
+        if (isExternalTable && type == StatsConstants.AnalyzeType.SAMPLE && remainingPartitionCount != null) {
+            return String.format("(%s,%s,sampled_partition_size=%d,all_partition_size=%d,remaining_partition_size=%d)",
+                    columnName, type, allPartitionSize - remainingPartitionCount, allPartitionSize,
+                    remainingPartitionCount);
+        } else if (isExternalTable && type == StatsConstants.AnalyzeType.SAMPLE && sampledPartitionsHashValue != null) {
             // The requested count is only worth showing when it says the collection fell short of it -
             // that is the one case an operator has to act on, or at least understand.
             String incomplete = isCoverageIncomplete()

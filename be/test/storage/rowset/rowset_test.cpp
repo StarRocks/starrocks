@@ -86,6 +86,22 @@ namespace starrocks {
 static StorageEngine* k_engine = nullptr;
 
 class RowsetTest : public testing::Test {
+    const decltype(config::storage_root_path) _storage_root_path = config::storage_root_path;
+    const decltype(config::tablet_map_shard_size) _tablet_map_shard_size = config::tablet_map_shard_size;
+    const decltype(config::txn_map_shard_size) _txn_map_shard_size = config::txn_map_shard_size;
+    const decltype(config::txn_shard_size) _txn_shard_size = config::txn_shard_size;
+    const decltype(config::vertical_compaction_max_columns_per_group) _vertical_compaction_max_columns_per_group =
+            config::vertical_compaction_max_columns_per_group;
+
+public:
+    ~RowsetTest() override {
+        config::storage_root_path = _storage_root_path;
+        config::tablet_map_shard_size = _tablet_map_shard_size;
+        config::txn_map_shard_size = _txn_map_shard_size;
+        config::txn_shard_size = _txn_shard_size;
+        config::vertical_compaction_max_columns_per_group = _vertical_compaction_max_columns_per_group;
+    }
+
 protected:
     OlapReaderStatistics _stats;
 
@@ -95,7 +111,6 @@ protected:
         config::txn_shard_size = 1;
 
         static int i = 0;
-        _default_storage_root_path = config::storage_root_path;
         config::storage_root_path = std::filesystem::current_path().string() + "/data_test_" + std::to_string(i);
 
         ASSERT_OK(fs::remove_all(config::storage_root_path));
@@ -117,13 +132,14 @@ protected:
     }
 
     void TearDown() override {
-        k_engine->stop();
-        delete k_engine;
-        k_engine = nullptr;
+        if (k_engine != nullptr) {
+            k_engine->stop();
+            delete k_engine;
+            k_engine = nullptr;
+        }
         if (fs::path_exist(config::storage_root_path)) {
             ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
         }
-        config::storage_root_path = _default_storage_root_path;
     }
 
     std::shared_ptr<TabletSchema> create_primary_tablet_schema() {
@@ -252,7 +268,6 @@ protected:
     void test_final_merge(bool has_merge_condition);
 
 private:
-    std::string _default_storage_root_path;
 };
 
 static ChunkIteratorPtr create_tablet_iterator(TabletReader& reader, Schema& schema) {

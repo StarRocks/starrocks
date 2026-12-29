@@ -26,6 +26,7 @@ import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.statistic.ColumnStatsMeta;
 import com.starrocks.statistic.ExternalBasicStatsMeta;
+import com.starrocks.statistic.ExternalSampleBatchPlanner;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TTriggerExternalAnalyzeRequest;
@@ -53,6 +54,7 @@ public class ConnectorTableTriggerAnalyzeMgr {
     private static final Logger LOG = LogManager.getLogger(ConnectorTableTriggerAnalyzeMgr.class);
 
     private final ConnectorAnalyzeTaskQueue connectorAnalyzeTaskQueue = new ConnectorAnalyzeTaskQueue();
+    private final ConnectorHistogramTaskQueue histogramTaskQueue = new ConnectorHistogramTaskQueue();
     private final ScheduledExecutorService dispatchScheduler = Executors.newScheduledThreadPool(1);
     private final AtomicBoolean isStart = new AtomicBoolean(false);
 
@@ -65,6 +67,9 @@ public class ConnectorTableTriggerAnalyzeMgr {
     // it, so the RPC handler does no metadata IO. Bounded like the pending queue: a request that does not fit, or
     // is lost on the way, is dropped, and the next query that sees the statistics missing raises it again.
     private final Map<String, Set<String>> triggeredColumns = new LinkedHashMap<>();
+    // The same, for the columns due for a query-triggered histogram (ConnectorHistogramTask). Guarded by
+    // triggeredColumns' monitor, so a forward drains both buffers at once.
+    private final Map<String, Set<String>> triggeredHistogramColumns = new LinkedHashMap<>();
 
     public void start() {
         if (isStart.compareAndSet(false, true)) {
@@ -81,6 +86,7 @@ public class ConnectorTableTriggerAnalyzeMgr {
             if (GlobalStateMgr.getCurrentState().isLeader()) {
                 queueTriggeredColumns();
                 connectorAnalyzeTaskQueue.schedulePendingTask();
+                histogramTaskQueue.schedulePendingTask();
             } else {
                 forwardTriggeredColumnsToLeader();
             }
@@ -95,6 +101,8 @@ public class ConnectorTableTriggerAnalyzeMgr {
         }
 
         Set<String> analyzeColumns = Sets.newHashSet();
+        // columns that have statistics, and whose values are not nearly unique: the histogram candidates
+        Set<String> histogramCandidates = Sets.newLinkedHashSet();
         LocalDateTime now = LocalDateTime.now();
         ExternalBasicStatsMeta statsMeta = null;
         Triple<String, Database, Table> tableTriple = null;
@@ -128,6 +136,11 @@ public class ConnectorTableTriggerAnalyzeMgr {
             } else {
                 // check column stats last update time
                 ConnectorTableColumnStats columnStatsValue = columnStatsOptional.get();
+                if (Config.enable_connector_query_trigger_histogram && ConnectorHistogramTask.isLowNdv(
+                        ConnectorHistogramTask.estimate(tableTriple.getRight(), columnKey.column, columnStatsValue,
+                                statsMeta))) {
+                    histogramCandidates.add(columnKey.column);
+                }
                 LocalDateTime lastUpdateTime = lastCollectionTime(statsMeta, columnKey.column, columnStatsValue);
                 if (lastUpdateTime == null) {
                     // No usable timestamp, so there is no interval this column can be inside: it is due.
@@ -138,11 +151,15 @@ public class ConnectorTableTriggerAnalyzeMgr {
                     analyzeColumns.add(columnKey.column);
                     continue;
                 }
-                long rowCount = columnStatsValue.getRowCount();
-                long timeInterval = rowCount < Config.connector_table_query_trigger_analyze_small_table_rows ?
-                        Config.connector_table_query_trigger_analyze_small_table_interval :
-                        Config.connector_table_query_trigger_analyze_large_table_interval;
-                if (!lastUpdateTime.plusSeconds(timeInterval).isAfter(now)) {
+                double rowCount = columnStatsValue.getRowCount();
+                boolean extendable = false;
+                ColumnStatsMeta columnMeta = statsMeta == null ? null : statsMeta.getColumnStatsMeta(columnKey.column);
+                if (Config.enable_connector_query_trigger_extend_sample && columnMeta != null) {
+                    // a sample still short of partitions does not wait for the interval to get more of them
+                    extendable = columnMeta.isSampleExtendable(Config.connector_table_query_trigger_max_sample_partitions);
+                    rowCount = Math.max(rowCount, columnMeta.getSampleRowCountEstimate());
+                }
+                if (extendable || ExternalSampleBatchPlanner.isRefreshDue(lastUpdateTime, rowCount, now)) {
                     analyzeColumns.add(columnKey.column);
                 }
             }
@@ -156,6 +173,42 @@ public class ConnectorTableTriggerAnalyzeMgr {
             } else {
                 addTriggeredColumns(tableUUID, analyzeColumns);
             }
+        }
+
+        // In memory only, like everything above: the task resolves the predicate columns and the rest in the
+        // background. Columns without statistics yet are left to a later query, once their statistics exist.
+        if (!histogramCandidates.isEmpty() && Config.enable_connector_query_trigger_histogram) {
+            Set<String> histogramColumns = ConnectorHistogramTask.dueColumns(tableTriple.getLeft(),
+                    tableTriple.getMiddle(), tableTriple.getRight(), histogramCandidates);
+            if (!histogramColumns.isEmpty()) {
+                if (GlobalStateMgr.getCurrentState().isLeader()) {
+                    histogramTaskQueue.addPendingTask(tableUUID,
+                            new ConnectorHistogramTask(tableTriple, histogramColumns));
+                } else {
+                    addTriggeredHistogramColumns(tableUUID, histogramColumns);
+                }
+            }
+        }
+    }
+
+    // Buffers columns due for a histogram, see triggeredHistogramColumns. Also the entry point of a follower's
+    // request.
+    public void addTriggeredHistogramColumns(String tableUUID, Collection<String> columns) {
+        if (tableUUID == null || columns == null || columns.isEmpty()) {
+            return;
+        }
+        synchronized (triggeredColumns) {
+            Set<String> existing = triggeredHistogramColumns.get(tableUUID);
+            if (existing != null) {
+                existing.addAll(columns);
+                return;
+            }
+            if (triggeredHistogramColumns.size() >= Config.connector_query_trigger_histogram_max_pending_task_num) {
+                LOG.warn("[ExternalStats] trigger histogram drop | table_uuid={} reason=forward_buffer_full " +
+                        "buffer_size={}", tableUUID, triggeredHistogramColumns.size());
+                return;
+            }
+            triggeredHistogramColumns.put(tableUUID, new HashSet<>(columns));
         }
     }
 
@@ -187,22 +240,52 @@ public class ConnectorTableTriggerAnalyzeMgr {
         }
     }
 
+    private Map<String, Set<String>> drainTriggeredHistogramColumns() {
+        synchronized (triggeredColumns) {
+            Map<String, Set<String>> drained = new LinkedHashMap<>(triggeredHistogramColumns);
+            triggeredHistogramColumns.clear();
+            return drained;
+        }
+    }
+
     // Leader: queues what followers sent (and what this FE buffered before it became leader).
     @VisibleForTesting
     void queueTriggeredColumns() {
         for (Map.Entry<String, Set<String>> entry : drainTriggeredColumns().entrySet()) {
             String tableUUID = entry.getKey();
-            Triple<String, Database, Table> tableTriple;
-            try {
-                tableTriple = StatisticsUtils.getTableTripleByUUID(new ConnectContext(), tableUUID);
-                if (!tableTriple.getRight().isAnalyzableExternalTable()) {
-                    continue;
-                }
-            } catch (Exception e) {
-                LOG.warn("[ExternalStats] trigger skip | table_uuid={} reason=table_not_found", tableUUID, e);
+            Triple<String, Database, Table> tableTriple = resolveTriggeredTable(tableUUID);
+            if (tableTriple == null) {
                 continue;
             }
             connectorAnalyzeTaskQueue.addPendingTask(tableUUID, new ConnectorAnalyzeTask(tableTriple, entry.getValue()));
+        }
+        Map<String, Set<String>> histogramTables = drainTriggeredHistogramColumns();
+        if (!Config.enable_connector_query_trigger_histogram) {
+            return;
+        }
+        for (Map.Entry<String, Set<String>> entry : histogramTables.entrySet()) {
+            String tableUUID = entry.getKey();
+            Triple<String, Database, Table> tableTriple = resolveTriggeredTable(tableUUID);
+            if (tableTriple == null) {
+                continue;
+            }
+            // decided again here: the follower's view of the histogram metadata may lag the leader's
+            Set<String> histogramColumns = ConnectorHistogramTask.dueColumns(tableTriple.getLeft(),
+                    tableTriple.getMiddle(), tableTriple.getRight(), entry.getValue());
+            if (!histogramColumns.isEmpty()) {
+                histogramTaskQueue.addPendingTask(tableUUID, new ConnectorHistogramTask(tableTriple, histogramColumns));
+            }
+        }
+    }
+
+    private static Triple<String, Database, Table> resolveTriggeredTable(String tableUUID) {
+        try {
+            Triple<String, Database, Table> tableTriple =
+                    StatisticsUtils.getTableTripleByUUID(new ConnectContext(), tableUUID);
+            return tableTriple.getRight().isAnalyzableExternalTable() ? tableTriple : null;
+        } catch (Exception e) {
+            LOG.warn("[ExternalStats] trigger skip | table_uuid={} reason=table_not_found", tableUUID, e);
+            return null;
         }
     }
 
@@ -211,26 +294,37 @@ public class ConnectorTableTriggerAnalyzeMgr {
     @VisibleForTesting
     void forwardTriggeredColumnsToLeader() {
         Map<String, Set<String>> drained = drainTriggeredColumns();
-        if (drained.isEmpty()) {
+        Map<String, Set<String>> drainedHistogram = drainTriggeredHistogramColumns();
+        if (drained.isEmpty() && drainedHistogram.isEmpty()) {
             return;
         }
-        TTriggerExternalAnalyzeRequest request = new TTriggerExternalAnalyzeRequest();
+        Map<String, TTriggerExternalAnalyzeTable> tables = new LinkedHashMap<>();
         for (Map.Entry<String, Set<String>> entry : drained.entrySet()) {
-            TTriggerExternalAnalyzeTable t = new TTriggerExternalAnalyzeTable();
-            t.setTable_uuid(entry.getKey());
-            t.setColumns(new ArrayList<>(entry.getValue()));
-            request.addToTables(t);
+            tables.computeIfAbsent(entry.getKey(), ConnectorTableTriggerAnalyzeMgr::newTriggerTable)
+                    .setColumns(new ArrayList<>(entry.getValue()));
         }
+        for (Map.Entry<String, Set<String>> entry : drainedHistogram.entrySet()) {
+            tables.computeIfAbsent(entry.getKey(), ConnectorTableTriggerAnalyzeMgr::newTriggerTable)
+                    .setHistogram_columns(new ArrayList<>(entry.getValue()));
+        }
+        TTriggerExternalAnalyzeRequest request = new TTriggerExternalAnalyzeRequest();
+        tables.values().forEach(request::addToTables);
         try {
             TTriggerExternalAnalyzeResponse response = sendToLeader(request);
             TStatus status = response.getStatus();
             if (status != null && status.getStatus_code() != TStatusCode.OK) {
-                LOG.warn("[ExternalStats] trigger forward rejected | tables={} error={}", drained.size(),
+                LOG.warn("[ExternalStats] trigger forward rejected | tables={} error={}", tables.size(),
                         status.getError_msgs());
             }
         } catch (Exception e) {
-            LOG.warn("[ExternalStats] trigger forward failed | tables={} error={}", drained.size(), e.getMessage());
+            LOG.warn("[ExternalStats] trigger forward failed | tables={} error={}", tables.size(), e.getMessage());
         }
+    }
+
+    private static TTriggerExternalAnalyzeTable newTriggerTable(String tableUUID) {
+        TTriggerExternalAnalyzeTable table = new TTriggerExternalAnalyzeTable();
+        table.setTable_uuid(tableUUID);
+        return table;
     }
 
     @VisibleForTesting
@@ -274,6 +368,18 @@ public class ConnectorTableTriggerAnalyzeMgr {
                     updateTime, e);
             return null;
         }
+    }
+
+    @VisibleForTesting
+    int getTriggeredHistogramColumnsSize() {
+        synchronized (triggeredColumns) {
+            return triggeredHistogramColumns.size();
+        }
+    }
+
+    @VisibleForTesting
+    public ConnectorHistogramTaskQueue getHistogramTaskQueue() {
+        return histogramTaskQueue;
     }
 
     @VisibleForTesting

@@ -23,6 +23,7 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Pair;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -100,7 +101,8 @@ public class VariantPathRewriteRule extends TransformationRule {
 
         ColumnRefFactory columnRefFactory = optimizerContext.getColumnRefFactory();
         try {
-            VariantPathRewriteVisitor visitor = new VariantPathRewriteVisitor(columnRefFactory);
+            boolean allowThrowException = (variables.getSqlMode() & SqlModeHelper.MODE_ALLOW_THROW_EXCEPTION) != 0;
+            VariantPathRewriteVisitor visitor = new VariantPathRewriteVisitor(columnRefFactory, allowThrowException);
             root = root.getOp().accept(visitor, root, null);
             optimizerContext.getTaskContext().getRequiredColumns().union(root.getOutputColumns());
             return List.of(root);
@@ -185,9 +187,11 @@ public class VariantPathRewriteRule extends TransformationRule {
 
     private static class VariantPathRewriteVisitor extends OptExpressionVisitor<OptExpression, Void> {
         private final ColumnRefFactory columnRefFactory;
+        private final boolean allowThrowException;
 
-        public VariantPathRewriteVisitor(ColumnRefFactory factory) {
+        public VariantPathRewriteVisitor(ColumnRefFactory factory, boolean allowThrowException) {
             this.columnRefFactory = factory;
+            this.allowThrowException = allowThrowException;
         }
 
         @Override
@@ -215,7 +219,7 @@ public class VariantPathRewriteRule extends TransformationRule {
 
             VariantPathRewriteContext context = new VariantPathRewriteContext(columnRefFactory);
             context.setScanTable(scanOperator.getTable());
-            VariantPathExpressionRewriter rewriter = new VariantPathExpressionRewriter(context);
+            VariantPathExpressionRewriter rewriter = new VariantPathExpressionRewriter(context, allowThrowException);
 
             builder.setPredicate(rewriteScalar(scanOperator.getPredicate(), context, rewriter));
 
@@ -280,9 +284,15 @@ public class VariantPathRewriteRule extends TransformationRule {
 
     private static class VariantPathExpressionRewriter extends BottomUpScalarOperatorRewriteRule {
         private final VariantPathRewriteContext context;
+        // A rewritten CAST is read through a virtual column, whose value is converted leniently (a failed
+        // conversion reads as NULL). Under ALLOW_THROW_EXCEPTION an explicit CAST must raise instead, so it is
+        // kept as an expression. get_variant_* functions return NULL on failure in either mode and are still
+        // rewritten.
+        private final boolean allowThrowException;
 
-        public VariantPathExpressionRewriter(VariantPathRewriteContext context) {
+        public VariantPathExpressionRewriter(VariantPathRewriteContext context, boolean allowThrowException) {
             this.context = context;
+            this.allowThrowException = allowThrowException;
         }
 
         public Map<ColumnRefOperator, Column> getExtendedColumns() {
@@ -299,6 +309,9 @@ public class VariantPathRewriteRule extends TransformationRule {
 
         @Override
         public ScalarOperator visitCastOperator(CastOperator operator, ScalarOperatorRewriteContext context) {
+            if (allowThrowException) {
+                return operator;
+            }
             if (!(operator.getChild(0) instanceof CallOperator call)) {
                 return operator;
             }

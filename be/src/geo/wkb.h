@@ -22,19 +22,9 @@
 #include "base/string/slice.h"
 #include "common/status.h"
 #include "geo/geo_common.h"
+#include "types/geo_wkb.h"
 
 namespace starrocks {
-
-// Values match the OGC Simple Features WKB geometry type numbers.
-enum class WkbGeometryType : uint32_t {
-    POINT = 1,
-    LINESTRING = 2,
-    POLYGON = 3,
-    MULTIPOINT = 4,
-    MULTILINESTRING = 5,
-    MULTIPOLYGON = 6,
-    GEOMETRYCOLLECTION = 7,
-};
 
 struct WkbCoordinate {
     double x = 0;

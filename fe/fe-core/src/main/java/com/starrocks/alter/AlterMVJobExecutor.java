@@ -28,6 +28,7 @@ import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.SyncMvDefinitionRecord;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.TableProperty;
@@ -44,6 +45,7 @@ import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DynamicPartitionUtil;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
@@ -64,9 +66,11 @@ import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.AlterMVClauseAnalyzerVisitor;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.analyzer.SetStmtAnalyzer;
+import com.starrocks.sql.analyzer.SyncMvResolution;
 import com.starrocks.sql.ast.AddColumnsClause;
 import com.starrocks.sql.ast.AddMVColumnClause;
 import com.starrocks.sql.ast.AlterClause;
@@ -75,6 +79,7 @@ import com.starrocks.sql.ast.AsyncRefreshSchemeDesc;
 import com.starrocks.sql.ast.DropMVColumnClause;
 import com.starrocks.sql.ast.GroupByClause;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.sql.ast.MVColumnItem;
 import com.starrocks.sql.ast.ModifyTablePropertiesClause;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryStatement;
@@ -87,6 +92,7 @@ import com.starrocks.sql.ast.SetListItem;
 import com.starrocks.sql.ast.SetStmt;
 import com.starrocks.sql.ast.SystemVariable;
 import com.starrocks.sql.ast.TableRenameClause;
+import com.starrocks.sql.ast.expression.CollectionElementExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -105,6 +111,8 @@ import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
+import com.starrocks.type.StructField;
+import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.warehouse.Warehouse;
 import org.apache.commons.lang3.StringUtils;
@@ -119,6 +127,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import static com.starrocks.alter.AlterJobMgr.MANUAL_INACTIVE_MV_REASON;
 
@@ -1756,21 +1765,29 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
         checkColumnsWithMaterializedViews(olapTable, modifiedColumns, false);
     }
 
-    /** Reject renames that would leave authoritative synchronous MV definitions bound to old names. */
-    public static void checkRenamedColumnWithMaterializedViews(OlapTable olapTable,
-                                                              Set<String> renamedColumns) throws DdlException {
+    /** Reject renaming {@code colName} to {@code newColName} when it would change what a synchronous MV reads. */
+    public static void checkRenamedColumnWithMaterializedViews(OlapTable olapTable, String colName,
+                                                              String newColName) throws DdlException {
+        Set<String> renamedColumns = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        renamedColumns.add(colName);
         checkColumnsWithMaterializedViews(olapTable, renamedColumns, true);
-        if (renamedColumns != null && !renamedColumns.isEmpty()) {
-            Set<String> names = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-            names.addAll(renamedColumns);
-            List<Column> remainingSources = olapTable.getBaseSchema().stream()
-                    .filter(column -> !names.contains(column.getName())).collect(Collectors.toList());
-            checkMaterializedViewDefinitionsWithSchema(olapTable,
-                    Map.of(olapTable.getBaseIndexMetaId(), remainingSources), "rename column");
-        }
+        List<Column> sources = olapTable.getBaseSchema().stream().map(column -> {
+            if (!column.getName().equalsIgnoreCase(colName)) {
+                return column;
+            }
+            Column renamed = new Column(column);
+            renamed.setName(newColName);
+            return renamed;
+        }).collect(Collectors.toList());
+        checkMaterializedViewDefinitionsWithSchema(olapTable, Map.of(olapTable.getBaseIndexMetaId(), sources),
+                "rename column");
     }
 
-    /** Validate surviving definitions against final candidate schemas before any catalog/WAL update. */
+    /**
+     * Rejects a schema change, before any catalog or journal update, when it would change what a synchronous
+     * materialized view of the table computes: every one is resolved against the proposed base and MV schemas and
+     * compared with its current definition.
+     */
     public static void checkMaterializedViewDefinitionsWithSchema(OlapTable table,
             Map<Long, ? extends List<Column>> schemas, String operation) throws DdlException {
         List<Column> sources = schemas.get(table.getBaseIndexMetaId());
@@ -1778,28 +1795,146 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
             sources = table.getBaseSchema();
         }
         for (MaterializedIndexMeta meta : table.getIndexMetaIdToMeta().values()) {
-            if (meta.getIndexMetaId() == table.getBaseIndexMetaId() || meta.getSyncMvDefinition() == null) {
+            if (meta.getIndexMetaId() == table.getBaseIndexMetaId() || !meta.isSyncMaterializedView()) {
                 continue;
             }
-            try {
-                MaterializedIndexMeta candidate = meta.shallowCopy();
-                List<Column> schema = schemas.get(meta.getIndexMetaId());
-                candidate.setSchema(copyColumnsForDefinitionValidation(schema == null ? meta.getSchema() : schema));
-                table.analyzeRollupIndexMeta(candidate, copyColumnsForDefinitionValidation(sources));
-            } catch (SemanticException e) {
-                throw new DdlException("Can not " + operation + ": related rollup "
-                        + table.getIndexNameByMetaId(meta.getIndexMetaId())
-                        + " would have an invalid define expr or WHERE clause: " + e.getMessage(), e);
-            }
+            List<Column> schema = schemas.get(meta.getIndexMetaId());
+            checkSyncMvDefinitionWithSchema(table, meta, sources, schema == null ? meta.getSchema() : schema,
+                    operation);
         }
     }
 
-    private static List<Column> copyColumnsForDefinitionValidation(List<Column> schema) {
-        return schema.stream().map(column -> {
-            Column copy = new Column(column);
-            copy.setType(column.getType().clone());
-            return copy;
-        }).collect(Collectors.toList());
+    private static void checkSyncMvDefinitionWithSchema(OlapTable table, MaterializedIndexMeta meta,
+                                                        List<Column> sources, List<Column> schema, String operation)
+            throws DdlException {
+        String mvName = Column.removeNamePrefix(table.getIndexNameByMetaId(meta.getIndexMetaId()));
+        MaterializedIndexMeta.SyncMvStatus status = meta.getSyncMvStatus();
+        // Without a current definition there are no bindings to compare the proposed ones with.
+        if (status == null || status.state() == MaterializedIndexMeta.SyncMvState.UNRESOLVABLE) {
+            throw new DdlException(String.format("Can not %s: synchronous materialized view %s on table %s is not "
+                    + "available. Drop the materialized view first.", operation, mvName, table.getName()));
+        }
+        // A definition-changed view already differs from its record or hides a column, so the comparisons below
+        // would reject any schema change and name the wrong cause.
+        if (status.state() == MaterializedIndexMeta.SyncMvState.DEFINITION_CHANGED) {
+            throw new DdlException(String.format("Can not %s: synchronous materialized view %s on table %s no longer "
+                    + "matches its definition (%s). Drop and re-create the materialized view before altering the "
+                    + "table.", operation, mvName, table.getName(), status.reason()));
+        }
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(meta.getDbId());
+        SyncMvResolution resolution = CreateSyncMVStmtAnalyzer.resolve(meta.getDefineStmt(), meta.getViewDefineSql(),
+                meta.getSyncMvRecord(), sources, schema, db == null ? null : db.getFullName());
+        SyncMvResolution.Mapping mapping = resolution.isResolvable() ? resolution.mapTo(schema, sources) : null;
+        if (mapping == null || !mapping.getMissingColumns().isEmpty()) {
+            LOG.warn("Synchronous materialized view {} on table {} would no longer analyze after {}: {}", mvName,
+                    table.getName(), operation, mapping == null ? LogUtil.desensitizeText(resolution.getError())
+                            : "no definition for columns " + mapping.getMissingColumns());
+            throw new DdlException(String.format("Can not %s: synchronous materialized view %s on table %s would no "
+                    + "longer analyze. Drop the materialized view first.", operation, mvName, table.getName()));
+        }
+
+        // A proposed column changed by the schema change carries the shadow prefix; match and name columns without it.
+        Map<String, Column> currentColumns = columnsByBaseName(meta.getSchema());
+        Map<String, Column> sourceColumns = columnsByBaseName(sources);
+        for (Column column : schema) {
+            String name = Column.removeNamePrefix(column.getName());
+            Column current = currentColumns.get(name);
+            Column source = sourceColumns.get(name);
+            boolean derived = (current != null && current.getDefineExpr() != null)
+                    || mapping.getHiddenColumns().contains(column.getName());
+            if (derived && source != null) {
+                throw new DdlException(String.format("Can not %s: column %s would hide column %s of synchronous "
+                                + "materialized view %s. Drop the materialized view first.", operation,
+                        Column.removeNamePrefix(source.getName()), name, mvName));
+            }
+        }
+
+        SyncMvDefinitionRecord record = meta.getSyncMvRecord();
+        Map<String, MVColumnItem> items = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        resolution.getItems().forEach(item -> items.put(item.getName(), item));
+        for (Column column : schema) {
+            Expr proposed = mapping.getExprs().get(column.getName());
+            if (proposed == null) {
+                continue;
+            }
+            String name = Column.removeNamePrefix(column.getName());
+            Column current = currentColumns.get(name);
+            Expr currentExpr = current == null ? null : current.getDefineExpr();
+            String recorded = record != null ? record.getResultType(name)
+                    : currentExpr == null ? null : SyncMvDefinitionRecord.recordedType(currentExpr.getType());
+            String proposedType = SyncMvDefinitionRecord.recordedType(proposed.getType());
+            if (recorded != null && !recorded.equals(proposedType)) {
+                throw new DdlException(String.format("Can not %s: it changes the type of column %s of synchronous "
+                                + "materialized view %s from %s to %s. Drop the materialized view first.", operation,
+                        name, mvName, recorded, proposedType));
+            }
+            // The load writes the computed value into the stored column as it is.
+            MVColumnItem item = items.get(name);
+            if (item != null && item.getAggregationType() == null) {
+                String stored = SyncMvDefinitionRecord.recordedType(column.getType());
+                String computed = SyncMvDefinitionRecord.recordedType(item.getType());
+                if (!stored.equals(computed)) {
+                    throw new DdlException(String.format("Can not %s: column %s of synchronous materialized view %s "
+                                    + "would store %s values as %s. Drop the materialized view first.", operation,
+                            name, mvName, computed, stored));
+                }
+                if (!column.isAllowNull() && proposed.isNullable() && (currentExpr == null
+                        || !currentExpr.isNullable())) {
+                    throw new DdlException(String.format("Can not %s: column %s of synchronous materialized view %s "
+                            + "is NOT NULL, but its expression could then be NULL. Drop the materialized view first.",
+                            operation, name, mvName));
+                }
+            }
+            if (!referencedColumns(currentExpr).equals(referencedColumns(proposed))) {
+                throw changesReadColumns(operation, name, mvName);
+            }
+        }
+        if (!referencedColumns(meta.getWhereClause()).equals(referencedColumns(resolution.getWhereClause()))) {
+            throw changesReadColumns(operation, "WHERE", mvName);
+        }
+        // For example a view without a definition record whose column type the schema change itself changes.
+        if (resolution.getDefinitionChange() != null) {
+            throw new DdlException(String.format("Can not %s: synchronous materialized view %s on table %s would no "
+                            + "longer match its definition (%s). Drop the materialized view first.", operation, mvName,
+                    table.getName(), resolution.getDefinitionChange()));
+        }
+    }
+
+    // Columns keyed case-insensitively by their name without the shadow prefix.
+    private static Map<String, Column> columnsByBaseName(List<Column> columns) {
+        Map<String, Column> byName = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        columns.forEach(column -> byName.put(Column.removeNamePrefix(column.getName()), column));
+        return byName;
+    }
+
+    private static DdlException changesReadColumns(String operation, String reader, String mvName) {
+        return new DdlException(String.format("Can not %s: it changes the columns that %s of synchronous materialized "
+                + "view %s reads. Drop the materialized view first.", operation, reader, mvName));
+    }
+
+    // The names of the source columns an analyzed definition expression reads, and, for each positional subscript in
+    // turn, the struct field it reads: dropping or adding a field can move another one of the same type to a position.
+    private static Set<String> referencedColumns(@Nullable Expr expr) {
+        Set<String> names = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        if (expr != null) {
+            List<SlotRef> slots = new ArrayList<>();
+            expr.collect(SlotRef.class, slots);
+            slots.forEach(slot -> names.add(slot.getColumnName()));
+            List<CollectionElementExpr> subscripts = new ArrayList<>();
+            expr.<Expr, CollectionElementExpr>collectAll(e -> e instanceof CollectionElementExpr, subscripts);
+            for (int i = 0; i < subscripts.size(); i++) {
+                CollectionElementExpr subscript = subscripts.get(i);
+                if (subscript.getChild(0).getType() instanceof StructType struct
+                        && subscript.getChild(1) instanceof IntLiteral position) {
+                    List<StructField> fields = struct.getFields();
+                    long index = position.getValue();
+                    StructField field = fields.get((int) (index > 0 ? index - 1 : fields.size() + index));
+                    names.add("subscript " + i + ": " + ExprToSql.toSqlWithoutTbl(subscript.getChild(0)) + "."
+                            + field.getName());
+                }
+            }
+        }
+        return names;
     }
 
     private static void checkColumnsWithMaterializedViews(OlapTable olapTable, Set<String> modifiedColumns,
@@ -1820,16 +1955,21 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                 MaterializedIndexMeta meta = entry.getValue();
                 List<Column> schema = meta.getSchema();
                 String indexName = olapTable.getIndexNameByMetaId(indexMetaId);
+                // Renaming a column that any synchronous materialized view uses is rejected, and the error names it
+                // as a materialized view; the other errors keep the rollup wording.
+                boolean renameSyncMv = isRename && meta.isSyncMaterializedView();
+                String usedIn = (renameSyncMv ? "the synchronous materialized view " : "the related rollup ") + indexName;
+                String dropFirst = renameSyncMv ? "please drop the materialized view first."
+                        : "please drop the rollup index first.";
                 // ignore agg_keys type because it's like duplicated without agg functions
                 boolean hasAggregateFunction = olapTable.getKeysType() != KeysType.AGG_KEYS &&
                         schema.stream().anyMatch(x -> x.isAggregated());
-                if (hasAggregateFunction || (isRename && meta.getSyncMvDefinition() != null)) {
+                if (hasAggregateFunction || renameSyncMv) {
                     for (Column rollupCol : schema) {
                         String colName = rollupCol.getName();
                         if (modifiedColumns.contains(colName)) {
                             throw new DdlException(String.format("Can not %s the column %s, " +
-                                    "because the column is used in the related rollup %s, " +
-                                    "please drop the rollup index first.", operation, colName, indexName));
+                                    "because the column is used in %s, %s", operation, colName, usedIn, dropFirst));
                         }
                         if (rollupCol.getRefColumns() != null) {
                             for (SlotRef refColumn : rollupCol.getRefColumns()) {
@@ -1838,9 +1978,8 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                                     String defineExprSql = rollupCol.getDefineExpr() == null ? "" :
                                             ExprToSql.toSql(rollupCol.getDefineExpr());
                                     throw new DdlException(String.format("Can not %s the column %s, " +
-                                                    "because the column is used in the related rollup %s " +
-                                                    "with the define expr:%s, please drop the rollup index first.",
-                                            operation, refColName, indexName, defineExprSql));
+                                                    "because the column is used in %s with the define expr:%s, %s",
+                                            operation, refColName, usedIn, defineExprSql, dropFirst));
                                 }
                             }
                         }
@@ -1855,9 +1994,8 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                         if (modifiedColumns.contains(colName)) {
                             String whereExprSql = ExprToSql.toSql(whereExpr);
                             throw new DdlException(String.format("Can not %s the column %s, " +
-                                            "because the column is used in the related rollup %s " +
-                                            "with the where expr:%s, please drop the rollup index first.",
-                                    operation, colName, indexName, whereExprSql));
+                                            "because the column is used in %s with the where expr:%s, %s",
+                                    operation, colName, usedIn, whereExprSql, dropFirst));
                         }
                     }
                 }

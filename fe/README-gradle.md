@@ -43,6 +43,24 @@ This repository still ships a Maven build, but you can use the included Gradle s
    ```
    Bind the generated sources to `compileJava` (via `dependsOn`), so those updates happen automatically during `build`.
 
+## Optional Kudu support
+
+Kudu is enabled by default. To omit `kudu-client` from the FE runtime libraries,
+use the same dependency scope property as Maven:
+
+```sh
+./gradlew :fe-server:build -x test -Pkudu.dependency.scope=provided
+```
+
+The client remains available for compiling FE and running its tests. Kudu table,
+operator, and planner classes remain in the FE core JAR. Runtime metadata access
+reports that Kudu is unavailable, while other unified catalog formats still work.
+The `copyDependencies` task removes stale jars when switching settings without a
+clean build. Omit the property, or set it to `compile`, to include Kudu again.
+
+Gradle builds FE only. Build BE with the matching `build.sh` option:
+`--without-connector-kudu` for `provided`, or `--with-connector-kudu` for `compile`.
+
 ## Running unit tests
 
 - **Module-level tests**: Most modules still “behave like Maven,” meaning they incorporate the same JMockit agent arguments and `fe_ut_parallel` tuning flags.

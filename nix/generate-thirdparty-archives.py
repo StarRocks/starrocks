@@ -58,6 +58,7 @@ ARCHIVE_EXCLUDES = {
     # paimon-cpp's bundled deps are downloaded by its own cmake at build
     # time, which cannot work inside the sandboxed (no-network) Nix build.
     "PAIMON_CPP",
+    "PAIMON_LUMINA",
     "PPROF",
     "STARCACHE",
     "TENANN",

@@ -78,6 +78,7 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -89,6 +90,12 @@ public class CheckpointController extends LeaderDaemon {
     private static final int CONNECT_TIMEOUT_SECOND = 1;
     private static final int READ_TIMEOUT_SECOND = 1;
     private static final ReentrantReadWriteLock RW_LOCK = new ReentrantReadWriteLock();
+
+    // The kind of checkpoint that is waiting for a node, and the time since which it has been waiting: the rounds of
+    // its controller since then have ended without a worker, because a node that could take the checkpoint was doing
+    // the other kind. Null if neither kind is waiting. The controller of the other kind reads it to give way. Only
+    // one kind is recorded: if both are refused, the first one stays and the other gives way to it.
+    private static final AtomicReference<Pair<JournalType, Long>> WAITING = new AtomicReference<>();
 
     private final Journal journal;
     // subDir comes after base imageDir, to distinguish different module's image dir
@@ -104,6 +111,9 @@ public class CheckpointController extends LeaderDaemon {
     private volatile String workerNodeName;
     private volatile long workerSelectedTime;
     private volatile long journalId;
+    // The number of journals that no image covered in the first of the rounds that this controller has run in a
+    // row without finding a worker; -1 after a round that found one. See isOverdue().
+    private volatile long journalCountAtFirstTry = -1;
     private volatile BlockingQueue<CheckpointCompletionStatus> result;
 
     // save the cluster snapshot info getted from the checkpoint worker.
@@ -194,6 +204,10 @@ public class CheckpointController extends LeaderDaemon {
         } finally {
             RW_LOCK.writeLock().unlock();
         }
+        // The next leader starts its own count. Left behind, the record would make the other controller give way
+        // if this node is elected again.
+        clearWaiting();
+        journalCountAtFirstTry = -1;
     }
 
     /**
@@ -237,7 +251,11 @@ public class CheckpointController extends LeaderDaemon {
         Pair<Boolean, String> createImageRet = Pair.create(false, "");
         if (imageJournalId < maxJournalId) {
             this.journalId = maxJournalId;
-            createImageRet = createImage(needClusterSnapshotInfo);
+            createImageRet = createImage(needClusterSnapshotInfo, maxJournalId - imageJournalId);
+        } else {
+            // Nothing to checkpoint, so nothing to wait for.
+            clearWaiting();
+            journalCountAtFirstTry = -1;
         }
         if (createImageRet.first) {
             // Push the image file to all other nodes
@@ -282,12 +300,27 @@ public class CheckpointController extends LeaderDaemon {
         return createImageRet;
     }
 
-    private Pair<Boolean, String> createImage(boolean needClusterSnapshotInfo) {
+    private Pair<Boolean, String> createImage(boolean needClusterSnapshotInfo, long journalCount) {
         // reset the cluster snapshot info before sending the checkpoint request
         this.clusterSnapshotInfo = null;
 
+        // A checkpoint of the cluster snapshot job is not a round of this daemon: it is not counted here, does not
+        // give way, and is not recorded as waiting. Giving way would fail the job. The job holds the exclusive
+        // lock, so no round of a daemon sends a checkpoint while it runs, and a node still does one kind of
+        // checkpoint at a time. A node that has not finished a checkpoint of the other kind yet refuses the one of
+        // the job, which fails the job.
+        boolean byClusterSnapshotJob = isCalledByClusterSnapshotJob();
+        if (!byClusterSnapshotJob && journalCountAtFirstTry < 0) {
+            journalCountAtFirstTry = journalCount;
+        }
+        boolean ignoreNodeBusy = ignoreNodeBusy(journalCount);
+        // A checkpoint that does not wait for a busy node does not give way either.
+        if (!byClusterSnapshotJob && !ignoreNodeBusy && shouldGiveWay()) {
+            return Pair.create(false, null);
+        }
+
         result = new ArrayBlockingQueue<>(1);
-        workerNodeName = selectWorker(needClusterSnapshotInfo);
+        workerNodeName = selectWorker(needClusterSnapshotInfo, ignoreNodeBusy);
         if (workerNodeName == null) {
             LOG.warn("Failed to select worker to do checkpoint, journalId: {}", journalId);
             return Pair.create(false, workerNodeName);
@@ -387,15 +420,145 @@ public class CheckpointController extends LeaderDaemon {
         cleaner.clean();
     }
 
-    private String selectWorker(boolean needClusterSnapshotInfo) {
+    private String selectWorker(boolean needClusterSnapshotInfo, boolean ignoreNodeBusy) {
+        String selfName = GlobalStateMgr.getServingState().getNodeMgr().getNodeName();
+        boolean hasBusyNode = false;
         for (Frontend frontend : getWorkers(needClusterSnapshotInfo)) {
-            if (frontend.isAlive() && doCheckpoint(frontend, needClusterSnapshotInfo)) {
+            if (!frontend.isAlive()) {
+                continue;
+            }
+            // A busy node is free again once its checkpoint of the other kind ends. Retry in the next round
+            // rather than put the checkpoint on the leader.
+            if (hasBusyNode && frontend.getNodeName().equals(selfName)) {
+                LOG.info("skip the leader itself, because a node is busy with the other kind of checkpoint");
+                continue;
+            }
+            TStatusCode code = doCheckpoint(frontend, needClusterSnapshotInfo, ignoreNodeBusy);
+            if (code == TStatusCode.OK) {
                 LOG.info("select worker: {} to do checkpoint", frontend.getNodeName());
+                clearWaiting();
+                journalCountAtFirstTry = -1;
                 return frontend.getNodeName();
+            }
+            if (code == TStatusCode.RESOURCE_BUSY) {
+                hasBusyNode = true;
             }
         }
 
+        if (hasBusyNode) {
+            // Only this daemon retries every round. The checkpoint of the cluster snapshot job fails its job if it
+            // is refused.
+            if (!isCalledByClusterSnapshotJob()) {
+                markWaiting();
+            }
+        } else if (!ignoreNodeBusy) {
+            // A round that ignores busy nodes cannot tell whether one is still busy, and keeps the record, so that
+            // the next round ignores them as well.
+            clearWaiting();
+        }
         return null;
+    }
+
+    // Returns true if this kind of checkpoint is overdue: the journals that no image covers yet have doubled since
+    // the first of the rounds in a row that found no worker for it, and are at least twice what the edit log lets
+    // pile up before it rolls, which is edit_log_roll_num journals, or edit_log_roll_bytes if that is set. The
+    // journals are compared with the first round and not with the configs alone, because a cluster that writes
+    // journals fast has more than twice edit_log_roll_num of them at the start of every round.
+    private boolean isOverdue(long journalCount) {
+        if (journalCountAtFirstTry < 0 || journalCount < 2 * journalCountAtFirstTry) {
+            return false;
+        }
+        // The two configs can be changed at any time. Read each once, so that the checks and the logs see one value.
+        long rollNum = Config.edit_log_roll_num;
+        long rollBytes = Config.edit_log_roll_bytes;
+        if (journalCount >= 2 * rollNum) {
+            LOG.info("the {} checkpoint is overdue, send it without regard to the other kind of checkpoint:"
+                    + " {} journals since the last image, {} when it first found no worker, edit_log_roll_num is {}",
+                    journalType, journalCount, journalCountAtFirstTry, rollNum);
+            return true;
+        }
+        if (rollBytes <= 0) {
+            return false;
+        }
+        // The size is known only as an estimate, and only for all the journals that are kept, which can be more
+        // than the ones since the last image. Take the same share of it.
+        long retainedJournals = MetricRepo.getEditLogRetainedCount(journalType);
+        long retainedBytes = MetricRepo.getEditLogRetainedBytesEstimate(journalType);
+        if (retainedJournals <= 0 || retainedBytes <= 0) {
+            return false;
+        }
+        double bytes = (double) retainedBytes / retainedJournals * journalCount;
+        if (bytes < 2.0 * rollBytes) {
+            return false;
+        }
+        LOG.info("the {} checkpoint is overdue, send it without regard to the other kind of checkpoint:"
+                + " {} journals of about {} bytes since the last image, {} journals when it first found no worker,"
+                + " edit_log_roll_bytes is {}",
+                journalType, journalCount, (long) bytes, journalCountAtFirstTry, rollBytes);
+        return true;
+    }
+
+    // Returns true if this round sends the checkpoint as it was sent before a node was limited to one kind of
+    // checkpoint at a time, so that a node takes it even while it does the other kind. That is the case if
+    // checkpoint_busy_wait_timeout_seconds turns the limit off, if the checkpoint is overdue, or if this kind of
+    // checkpoint has waited for a busy node for checkpoint_busy_wait_timeout_seconds.
+    private boolean ignoreNodeBusy(long journalCount) {
+        long timeoutMs = Config.checkpoint_busy_wait_timeout_seconds * 1000L;
+        if (timeoutMs <= 0 || isOverdue(journalCount)) {
+            return true;
+        }
+        Pair<JournalType, Long> waiting = WAITING.get();
+        if (waiting == null || waiting.first != journalType) {
+            return false;
+        }
+        long waitedMs = System.currentTimeMillis() - waiting.second;
+        // A wait that cannot be measured, which is the case when the clock has been set back, counts as over.
+        if (waitedMs >= 0 && waitedMs < timeoutMs) {
+            return false;
+        }
+        LOG.info("the {} checkpoint has been waiting for a busy node for {} ms, send it without regard to the other"
+                + " kind of checkpoint", journalType, waitedMs);
+        return true;
+    }
+
+    // Returns true if the cluster snapshot job sends this checkpoint, and not a round of this daemon. The job runs
+    // its checkpoints, the GlobalStateMgr one and then the StarMgr one, from its own thread under the exclusive
+    // lock, see ClusterSnapshotJobScheduler. A round of a daemon holds the shared lock.
+    private static boolean isCalledByClusterSnapshotJob() {
+        return RW_LOCK.isWriteLockedByCurrentThread();
+    }
+
+    // Records that this kind of checkpoint is waiting for a node, unless a kind is already recorded.
+    private void markWaiting() {
+        WAITING.compareAndSet(null, Pair.create(journalType, System.currentTimeMillis()));
+    }
+
+    // Clears the record if it is the one of this kind of checkpoint.
+    private void clearWaiting() {
+        Pair<JournalType, Long> waiting = WAITING.get();
+        if (waiting != null && waiting.first == journalType) {
+            WAITING.compareAndSet(waiting, null);
+        }
+    }
+
+    // Returns true if this round must not send a checkpoint, because the other kind of checkpoint is waiting for a
+    // node. A new checkpoint of this kind could take the node as soon as it is free, or be queued on it behind a
+    // running one of this kind, and keep the other kind out for one more checkpoint.
+    private boolean shouldGiveWay() {
+        Pair<JournalType, Long> waiting = WAITING.get();
+        if (waiting == null || waiting.first == journalType) {
+            return false;
+        }
+        long waitedMs = System.currentTimeMillis() - waiting.second;
+        // Do not give way if the wait cannot be measured, which is the case when the clock has been set back, or if
+        // it has lasted checkpoint_busy_wait_timeout_seconds: the other kind then no longer waits for a busy node,
+        // see ignoreNodeBusy().
+        if (waitedMs < 0 || waitedMs >= Config.checkpoint_busy_wait_timeout_seconds * 1000L) {
+            return false;
+        }
+        LOG.info("skip this round of the {} checkpoint, because the {} checkpoint has been waiting for a busy node"
+                + " for {} ms", journalType, waiting.first, waitedMs);
+        return true;
     }
 
     protected List<Frontend> getWorkers(boolean needClusterSnapshotInfo) {
@@ -436,20 +599,22 @@ public class CheckpointController extends LeaderDaemon {
         return workers;
     }
 
-    private boolean doCheckpoint(Frontend frontend, boolean needClusterSnapshotInfo) {
+    // Returns OK if the node takes the checkpoint, RESOURCE_BUSY if it refuses because it is doing the other kind
+    // of checkpoint, and CANCELLED for any other failure.
+    private TStatusCode doCheckpoint(Frontend frontend, boolean needClusterSnapshotInfo, boolean ignoreNodeBusy) {
         if (isStopRequested()) {
-            return false;
+            return TStatusCode.CANCELLED;
         }
         String selfName = GlobalStateMgr.getServingState().getNodeMgr().getNodeName();
         long epoch = GlobalStateMgr.getCurrentState().getEpoch();
         if (selfName.equals(frontend.getNodeName())) {
             CheckpointWorker worker = getCheckpointWorker();
             try {
-                worker.setNextCheckpoint(epoch, journalId, needClusterSnapshotInfo);
-                return true;
+                worker.setNextCheckpoint(epoch, journalId, needClusterSnapshotInfo, ignoreNodeBusy);
+                return TStatusCode.OK;
             } catch (CheckpointException e) {
                 LOG.warn("set next checkpoint failed", e);
-                return false;
+                return e.isNodeBusy() ? TStatusCode.RESOURCE_BUSY : TStatusCode.CANCELLED;
             }
         } else {
             try {
@@ -458,6 +623,7 @@ public class CheckpointController extends LeaderDaemon {
                 request.setEpoch(epoch);
                 request.setJournal_id(journalId);
                 request.setIs_global_state_mgr(belongToGlobalStateMgr);
+                request.setIgnore_node_busy(ignoreNodeBusy);
                 TStartCheckpointResponse response = ThriftRPCRequestExecutor.call(
                         ThriftConnectionPool.frontendPool,
                         new TNetworkAddress(frontend.getHost(), frontend.getRpcPort()),
@@ -471,13 +637,14 @@ public class CheckpointController extends LeaderDaemon {
                     }
                     LOG.warn("call doCheckpoint failed for node: {}, error message: {}",
                             frontend.getNodeName(), errMessage);
-                    return false;
+                    return status.getStatus_code() == TStatusCode.RESOURCE_BUSY
+                            ? TStatusCode.RESOURCE_BUSY : TStatusCode.CANCELLED;
                 } else {
-                    return true;
+                    return TStatusCode.OK;
                 }
             } catch (TException e) {
                 LOG.warn("call doCheckpoint failed for node: {}", frontend.getNodeName(), e);
-                return false;
+                return TStatusCode.CANCELLED;
             }
         }
     }

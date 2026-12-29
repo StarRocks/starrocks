@@ -3246,4 +3246,68 @@ TEST_F(FlatJsonColumnRWTest, testDeepFieldUnderJsonAncestorSubColumn) {
     }
 }
 
+// flat_json.zero.null.slots travels in TFlatJsonConfig and FlatJsonConfigPB. A config that does not carry it -- from an
+// FE, a tablet meta or a tablet metadata written before the property existed -- means false.
+TEST(FlatJsonConfigZeroNullSlotsTest, round_trip_and_default) {
+    TFlatJsonConfig old_thrift;
+    old_thrift.__set_flat_json_enable(true);
+    FlatJsonConfig from_old_thrift;
+    from_old_thrift.set_zero_null_slots(true);
+    from_old_thrift.update(old_thrift);
+    ASSERT_FALSE(from_old_thrift.zero_null_slots());
+
+    TFlatJsonConfig thrift = old_thrift;
+    thrift.__set_zero_null_slots(true);
+    FlatJsonConfig from_thrift;
+    from_thrift.update(thrift);
+    ASSERT_TRUE(from_thrift.zero_null_slots());
+
+    FlatJsonConfigPB pb;
+    from_thrift.to_pb(&pb);
+    ASSERT_TRUE(pb.has_zero_null_slots());
+    ASSERT_TRUE(pb.zero_null_slots());
+    FlatJsonConfig from_pb;
+    from_pb.update(pb);
+    ASSERT_TRUE(from_pb.zero_null_slots());
+
+    FlatJsonConfigPB old_pb;
+    old_pb.set_flat_json_enable(true);
+    FlatJsonConfig from_old_pb;
+    from_old_pb.set_zero_null_slots(true);
+    from_old_pb.update(old_pb);
+    ASSERT_FALSE(from_old_pb.zero_null_slots());
+
+    FlatJsonConfig updated;
+    updated.update(from_pb);
+    ASSERT_TRUE(updated.zero_null_slots());
+    FlatJsonConfig assigned;
+    assigned = from_pb;
+    ASSERT_TRUE(assigned.zero_null_slots());
+    FlatJsonConfig copied(from_pb);
+    ASSERT_TRUE(copied.zero_null_slots());
+
+    // Left at the default, the config serializes byte for byte as one written before the field existed, so tablet
+    // merge, which compares the serialized configs of its source tablets, sees the two as the same.
+    FlatJsonConfig by_default(true, 0.25, 0.75, 12);
+    ASSERT_FALSE(by_default.zero_null_slots());
+    FlatJsonConfigPB default_pb;
+    by_default.to_pb(&default_pb);
+    ASSERT_FALSE(default_pb.has_zero_null_slots());
+    FlatJsonConfigPB written_before;
+    written_before.set_flat_json_enable(true);
+    written_before.set_flat_json_null_factor(0.25);
+    written_before.set_flat_json_sparsity_factor(0.75);
+    written_before.set_flat_json_max_column_max(12);
+    written_before.set_version(0);
+    ASSERT_EQ(written_before.SerializeAsString(), default_pb.SerializeAsString());
+
+    // Written over a message that held true, a config back at the default leaves no field behind.
+    FlatJsonConfigPB reused;
+    from_thrift.to_pb(&reused);
+    ASSERT_TRUE(reused.has_zero_null_slots());
+    by_default.to_pb(&reused);
+    ASSERT_FALSE(reused.has_zero_null_slots());
+    ASSERT_EQ(written_before.SerializeAsString(), reused.SerializeAsString());
+}
+
 } // namespace starrocks

@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <set>
 #include <sstream>
 #include <utility>
 
@@ -55,7 +56,9 @@ protected:
             const std::vector<TypeDescriptor>& types, const std::vector<TBrokerRangeDesc>& ranges,
             const std::vector<std::string>& col_names, size_t file_size_limit = 1024 * 1024,
             const std::vector<TRoutineLoadMetaColumn>& meta_cols = {}, int64_t flexible_partial_update_txn_id = -1,
-            const std::vector<std::string>& dest_col_names = {}, const std::vector<bool>& dest_nullables = {}) {
+            const std::vector<std::string>& dest_col_names = {}, const std::vector<bool>& dest_nullables = {},
+            const std::set<int>& src_slots_without_dest = {},
+            const std::map<TSlotId, std::vector<TSlotId>>& flexible_dest_sid_to_src_sids = {}) {
         /// Init DescriptorTable
         TDescriptorTableBuilder desc_tbl_builder;
         TTupleDescriptorBuilder tuple_desc_builder;
@@ -125,9 +128,16 @@ protected:
             params->__set_txn_id(flexible_partial_update_txn_id);
             std::map<TSlotId, TSlotId> dest_sid_to_src_sid;
             for (int i = 0; i < types.size(); i++) {
-                dest_sid_to_src_sid[dest_slot_id_base + i] = i;
+                // A column the load cannot write is a source slot that no destination copies.
+                if (src_slots_without_dest.count(i) == 0) {
+                    dest_sid_to_src_sid[dest_slot_id_base + i] = i;
+                }
             }
             params->__set_dest_sid_to_src_sid_without_trans(dest_sid_to_src_sid);
+            // A destination a columns mapping computes, with the source slots its expression reads.
+            if (!flexible_dest_sid_to_src_sids.empty()) {
+                params->__set_flexible_dest_sid_to_src_sids(flexible_dest_sid_to_src_sids);
+            }
         }
 
         TBrokerScanRange* broker_scan_range = _pool.add(new TBrokerScanRange());
@@ -559,6 +569,219 @@ TEST_F(JsonScannerTest, test_flexible_partial_update_not_null_columns) {
     auto dict = FlexiblePartialUpdateRegistry::instance()->get(txn_id);
     ASSERT_TRUE(dict != nullptr);
     const std::vector<std::vector<std::string>> expected_sets = {{"c2", "k"}, {"c1", "k"}, {"k"}};
+    EXPECT_EQ(expected_sets, dict->snapshot());
+
+    scanner.reset();
+    FlexiblePartialUpdateRegistry::instance()->erase(txn_id);
+}
+
+// Flexible partial update of a table with a column it cannot write (HLL, BITMAP, PERCENTILE): FE plans the column
+// as a source slot that no destination copies. A row that does not name it loads as usual. A row that names it,
+// even with null, is rejected and logged rather than loaded with the key ignored, which would report success with
+// the column unchanged. A rejected row adds no column set.
+TEST_F(JsonScannerTest, test_flexible_partial_update_rejects_unwritable_column) {
+    std::string filename = "./be/test/exec/test_data/json_scanner/flexible_partial_update_unwritable_test.json";
+    std::string json_data = R"(
+        {"k": 1, "c1": 10}
+        {"k": 2, "h": "a", "c1": 20}
+        {"k": 3, "h": null}
+        {"k": 4}
+    )";
+    write_json_to_file(filename, json_data);
+    DeferOp defer([&] { std::remove(filename.c_str()); });
+
+    std::vector<TypeDescriptor> types;
+    types.emplace_back(TYPE_INT);          // k
+    types.emplace_back(TYPE_INT);          // c1
+    types.emplace_back(TYPE_VARCHAR_DESC); // h, no destination
+    types.emplace_back(TYPE_SMALLINT);     // __cset__
+    types.emplace_back(TYPE_TINYINT);      // __op
+
+    std::vector<TBrokerRangeDesc> ranges;
+    TBrokerRangeDesc range;
+    range.format_type = TFileFormatType::FORMAT_JSON;
+    range.file_type = TFileType::FILE_LOCAL;
+    range.__set_path(filename);
+    ranges.emplace_back(range);
+
+    const int64_t txn_id = 987654324;
+    const std::vector<std::string> col_names = {"k", "c1", "h", LOAD_CSET_COLUMN, "__op"};
+    auto scanner = create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, txn_id, col_names, {}, {2});
+    ASSERT_OK(scanner->open());
+
+    auto st = scanner->get_next();
+    ASSERT_OK(st);
+    ChunkPtr chunk = st.value();
+    ASSERT_EQ(2, chunk->num_rows());
+    EXPECT_EQ(2, scanner->TEST_scanner_counter()->num_rows_filtered);
+    EXPECT_EQ("[1, 10, NULL, 0, 0]", chunk->debug_row(0));
+    EXPECT_EQ("[4, NULL, NULL, 1, 0]", chunk->debug_row(1));
+
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(txn_id);
+    ASSERT_TRUE(dict != nullptr);
+    const std::vector<std::vector<std::string>> expected_sets = {{"c1", "k"}, {"k"}};
+    EXPECT_EQ(expected_sets, dict->snapshot());
+
+    scanner.reset();
+    FlexiblePartialUpdateRegistry::instance()->erase(txn_id);
+}
+
+// Flexible partial update with columns mappings: m = f(c1, tmp) and cst = a constant. A row puts m in its set only when
+// it carries both c1 and tmp, and every row puts cst in it. tmp, which only the mapping reads, is not a column the load
+// cannot write, so a row that carries it alone loads; a key that no destination reads at all ("m_in") still rejects
+// the row.
+TEST_F(JsonScannerTest, test_flexible_partial_update_mapped_columns) {
+    std::string filename = "./be/test/exec/test_data/json_scanner/flexible_partial_update_mapped_test.json";
+    std::string json_data = R"(
+        {"k": 1, "c1": 10}
+        {"k": 2, "c1": 20, "tmp": 7}
+        {"k": 3, "tmp": 8}
+        {"k": 4, "m_in": 5}
+    )";
+    write_json_to_file(filename, json_data);
+    DeferOp defer([&] { std::remove(filename.c_str()); });
+
+    std::vector<TypeDescriptor> types;
+    types.emplace_back(TYPE_INT);      // k
+    types.emplace_back(TYPE_INT);      // c1
+    types.emplace_back(TYPE_INT);      // tmp, read only by the mapping of m
+    types.emplace_back(TYPE_INT);      // m, computed by its mapping
+    types.emplace_back(TYPE_INT);      // cst, a constant mapping
+    types.emplace_back(TYPE_SMALLINT); // __cset__
+    types.emplace_back(TYPE_TINYINT);  // __op
+
+    std::vector<TBrokerRangeDesc> ranges;
+    TBrokerRangeDesc range;
+    range.format_type = TFileFormatType::FORMAT_JSON;
+    range.file_type = TFileType::FILE_LOCAL;
+    range.__set_path(filename);
+    ranges.emplace_back(range);
+
+    const int64_t txn_id = 987654325;
+    const std::vector<std::string> src_names = {"k", "c1", "tmp", "m_in", "cst_in", LOAD_CSET_COLUMN, "__op"};
+    const std::vector<std::string> dest_names = {"k", "c1", "tmp_out", "m", "cst", LOAD_CSET_COLUMN, "__op"};
+    // Destination slot ids start after the 7 source slots: m is slot 10, cst is slot 11.
+    const std::map<TSlotId, std::vector<TSlotId>> mapped = {{10, {1, 2}}, {11, {}}};
+    auto scanner =
+            create_json_scanner(types, ranges, src_names, 1024 * 1024, {}, txn_id, dest_names, {}, {2, 3, 4}, mapped);
+    ASSERT_OK(scanner->open());
+
+    auto st = scanner->get_next();
+    ASSERT_OK(st);
+    ChunkPtr chunk = st.value();
+    ASSERT_EQ(3, chunk->num_rows());
+    EXPECT_EQ(1, scanner->TEST_scanner_counter()->num_rows_filtered);
+    // Set 0 = {c1, cst, k}, set 1 = {c1, cst, k, m}, set 2 = {cst, k}.
+    EXPECT_EQ("[1, 10, NULL, NULL, NULL, 0, 0]", chunk->debug_row(0));
+    EXPECT_EQ("[2, 20, 7, NULL, NULL, 1, 0]", chunk->debug_row(1));
+    EXPECT_EQ("[3, NULL, 8, NULL, NULL, 2, 0]", chunk->debug_row(2));
+
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(txn_id);
+    ASSERT_TRUE(dict != nullptr);
+    const std::vector<std::vector<std::string>> expected_sets = {
+            {"c1", "cst", "k"}, {"c1", "cst", "k", "m"}, {"cst", "k"}};
+    EXPECT_EQ(expected_sets, dict->snapshot());
+
+    scanner.reset();
+    FlexiblePartialUpdateRegistry::instance()->erase(txn_id);
+}
+
+// A mapping that names a source slot the scan does not read is a planning error: the readers could not tell whether a
+// row carries it, and would leave the column out of every set.
+TEST_F(JsonScannerTest, test_flexible_partial_update_mapping_of_unknown_source_slot) {
+    std::vector<TypeDescriptor> types;
+    types.emplace_back(TYPE_INT);      // k
+    types.emplace_back(TYPE_INT);      // m
+    types.emplace_back(TYPE_SMALLINT); // __cset__
+    types.emplace_back(TYPE_TINYINT);  // __op
+
+    std::vector<TBrokerRangeDesc> ranges;
+    TBrokerRangeDesc range;
+    range.format_type = TFileFormatType::FORMAT_JSON;
+    range.file_type = TFileType::FILE_LOCAL;
+    range.__set_path("./be/test/exec/test_data/json_scanner/flexible_partial_update_unknown_slot_test.json");
+    ranges.emplace_back(range);
+
+    const std::vector<std::string> col_names = {"k", "m", LOAD_CSET_COLUMN, "__op"};
+    // m is destination slot 5; source slot 99 does not exist.
+    const std::map<TSlotId, std::vector<TSlotId>> mapped = {{5, {99}}};
+    auto scanner =
+            create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, 987654326, col_names, {}, {1}, mapped);
+    Status st = scanner->open();
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.message().find("which the scan does not read") != std::string::npos) << st.to_string();
+}
+
+// Flexible partial update: a row puts a value only into the columns of its keys, and the reader adds the NULL
+// placeholders of the others in runs, before a column's next value and when read_chunk() returns. Every column
+// still holds one cell per row: a column only the first row names ("first"), one only the last row names
+// ("last"), one some rows name ("alt"), one no row names ("never"), one only the second row names ("def"), and a
+// row that fails after it put values into some columns: it names "h", which the load cannot write. Two rows per
+// chunk, so that the runs of one chunk stay in it.
+TEST_F(JsonScannerTest, test_flexible_partial_update_fills_placeholders_in_runs) {
+    std::string filename = "./be/test/exec/test_data/json_scanner/flexible_partial_update_runs_test.json";
+    std::string json_data = R"(
+        {"k": 1, "first": 11, "alt": 101}
+        {"k": 2, "def": 22}
+        {"k": 3, "alt": 103, "h": "x", "first": 13}
+        {"k": 4, "alt": 104, "__op": 1}
+        {"k": 5, "last": 55}
+    )";
+    write_json_to_file(filename, json_data);
+    DeferOp defer([&] { std::remove(filename.c_str()); });
+
+    std::vector<TypeDescriptor> types;
+    types.emplace_back(TYPE_INT);          // k
+    types.emplace_back(TYPE_INT);          // first
+    types.emplace_back(TYPE_INT);          // alt
+    types.emplace_back(TYPE_INT);          // last
+    types.emplace_back(TYPE_INT);          // never
+    types.emplace_back(TYPE_INT);          // def
+    types.emplace_back(TYPE_VARCHAR_DESC); // h, no destination
+    types.emplace_back(TYPE_SMALLINT);     // __cset__
+    types.emplace_back(TYPE_TINYINT);      // __op
+
+    std::vector<TBrokerRangeDesc> ranges;
+    TBrokerRangeDesc range;
+    range.format_type = TFileFormatType::FORMAT_JSON;
+    range.file_type = TFileType::FILE_LOCAL;
+    range.__set_path(filename);
+    ranges.emplace_back(range);
+
+    _state->set_chunk_size(2);
+    const int64_t txn_id = 987654327;
+    std::vector<std::string> col_names = {"k", "first", "alt", "last", "never", "def", "h"};
+    col_names.emplace_back(LOAD_CSET_COLUMN);
+    col_names.emplace_back("__op");
+    auto scanner = create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, txn_id, col_names, {}, {6});
+    ASSERT_OK(scanner->open());
+
+    std::vector<std::string> rows;
+    while (true) {
+        auto st = scanner->get_next();
+        if (st.status().is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(st.status());
+        ChunkPtr chunk = st.value();
+        for (size_t i = 0; i < chunk->num_columns(); ++i) {
+            ASSERT_EQ(chunk->num_rows(), chunk->get_column_by_index(i)->size()) << "column " << col_names[i];
+        }
+        for (size_t r = 0; r < chunk->num_rows(); ++r) {
+            rows.emplace_back(chunk->debug_row(r));
+        }
+    }
+    EXPECT_EQ(1, scanner->TEST_scanner_counter()->num_rows_filtered);
+    // Set 0 = {alt, first, k}, set 1 = {def, k}, set 2 = {alt, k}, set 3 = {k, last}.
+    const std::vector<std::string> expected_rows = {
+            "[1, 11, 101, NULL, NULL, NULL, NULL, 0, 0]", "[2, NULL, NULL, NULL, NULL, 22, NULL, 1, 0]",
+            "[4, NULL, 104, NULL, NULL, NULL, NULL, 2, 1]", "[5, NULL, NULL, 55, NULL, NULL, NULL, 3, 0]"};
+    EXPECT_EQ(expected_rows, rows);
+
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(txn_id);
+    ASSERT_TRUE(dict != nullptr);
+    const std::vector<std::vector<std::string>> expected_sets = {
+            {"alt", "first", "k"}, {"def", "k"}, {"alt", "k"}, {"k", "last"}};
     EXPECT_EQ(expected_sets, dict->snapshot());
 
     scanner.reset();

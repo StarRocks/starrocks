@@ -34,7 +34,8 @@ namespace starrocks::lake {
 
 // Walk every nested RowsetMetadataPB / OpWrite carrier in a TabletMetadataPB or TxnLogPB
 // and normalize it. After-load merges the legacy arrays into the structured fields (structured
-// wins; never errors). Before-save rebuilds the legacy arrays from the structured fields; it
+// wins, except for a segment that a pre-feature BE changed after a newer BE wrote it; never
+// errors). Before-save rebuilds the legacy arrays from the structured fields; it
 // returns an error if it cannot do so without losing data: Corruption on a mix of bundled and
 // standalone segments, or when un-normalized input (legacy arrays longer than the structured
 // fields, i.e. after-load was skipped) would otherwise be silently truncated.

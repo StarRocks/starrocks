@@ -58,6 +58,7 @@ import com.starrocks.load.LoadJobRedaction;
 import com.starrocks.load.LoadJobVisibility;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.AlterLoadJobOperationLog;
 import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
@@ -357,7 +358,7 @@ public class LoadMgr implements MemoryTrackable {
             LOG.info("remove expired job: {}", job);
             writeLock();
             try {
-                unprotectedRemoveJobReleatedMeta(job);
+                unprotectedRemoveJobRelatedMeta(job);
             } finally {
                 writeUnlock();
             }
@@ -378,7 +379,7 @@ public class LoadMgr implements MemoryTrackable {
             LOG.info("remove expired job: {}", job);
             writeLock();
             try {
-                unprotectedRemoveJobReleatedMeta(job);
+                unprotectedRemoveJobRelatedMeta(job);
             } finally {
                 writeUnlock();
             }
@@ -416,7 +417,7 @@ public class LoadMgr implements MemoryTrackable {
                 .count();
     }
 
-    private void unprotectedRemoveJobReleatedMeta(LoadJob job) {
+    private void unprotectedRemoveJobRelatedMeta(LoadJob job) {
         long dbId = job.getDbId();
         String label = job.getLabel();
 
@@ -536,6 +537,9 @@ public class LoadMgr implements MemoryTrackable {
     public void removeOldLoadJob() {
         // clean expired load job
         long currentTimeMs = System.currentTimeMillis();
+        int numFailed = 0;
+        LoadJob firstFailedJob = null;
+        Exception firstFailure = null;
 
         writeLock();
         try {
@@ -555,8 +559,16 @@ public class LoadMgr implements MemoryTrackable {
                 }
                 if (isJobExpired(job, currentTimeMs)) {
                     // remove expired job
-                    LOG.info("remove expired job: {}", job.getLabel());
-                    unprotectedRemoveJobReleatedMeta(job);
+                    LOG.debug("remove expired job: {}", job.getLabel());
+                    try {
+                        unprotectedRemoveJobRelatedMeta(job);
+                    } catch (Exception e) {
+                        // One job that cannot be removed must not end the round for the ones after it.
+                        if (numFailed++ == 0) {
+                            firstFailedJob = job;
+                            firstFailure = e;
+                        }
+                    }
                 } else {
                     jobs.add(job);
                 }
@@ -583,7 +595,16 @@ public class LoadMgr implements MemoryTrackable {
                         removedUnsynced++;
                     }
                     LOG.debug("remove redundant job: {}", job.getLabel());
-                    unprotectedRemoveJobReleatedMeta(job);
+                    try {
+                        unprotectedRemoveJobRelatedMeta(job);
+                    } catch (Exception e) {
+                        if (numFailed++ == 0) {
+                            firstFailedJob = job;
+                            firstFailure = e;
+                        }
+                    }
+                    // A job whose removal failed has left idToLoadJob as well, so it counts as removed. Counting
+                    // only the successes would remove one more job for every failure.
                     removed++;
                 }
                 if (removedUnsynced > 0) {
@@ -594,6 +615,18 @@ public class LoadMgr implements MemoryTrackable {
             }
         } finally {
             writeUnlock();
+        }
+
+        if (numFailed > 0) {
+            // One line per round however many failed, so a failure that repeats cannot flood the log.
+            LOG.warn("failed to remove {} old load job(s), the first one is {}-{}. What is left of them stays in " +
+                            "memory until this FE restarts.",
+                    numFailed, firstFailedJob.getLabel(), firstFailedJob.getId(), firstFailure);
+            // The checkpoint worker runs this on a throwaway copy of the jobs: the serving LoadMgr still holds them
+            // and reports its own failures.
+            if (!GlobalStateMgr.isCheckpointThread() && MetricRepo.hasInit) {
+                MetricRepo.COUNTER_LOAD_CLEANUP_FAILED.increase((long) numFailed);
+            }
         }
     }
 
@@ -613,7 +646,7 @@ public class LoadMgr implements MemoryTrackable {
             // Remove each job
             for (LoadJob job : jobsToRemove) {
                 LOG.info("remove load job {} of database {}", job.getLabel(), dbId);
-                unprotectedRemoveJobReleatedMeta(job);
+                unprotectedRemoveJobRelatedMeta(job);
             }
         } finally {
             writeUnlock();
