@@ -1009,7 +1009,8 @@ public class QueryAnalyzer {
                 // and table_a.col_struct.a = table_b.col_struct.a
                 checkJoinEqual(joinEqual);
 
-                if (HintNode.HINT_JOIN_SKEW.equals(join.getJoinHint())) {
+                if (HintNode.HINT_JOIN_SKEW.equals(join.getJoinHint()) &&
+                        session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1()) {
                     checkSkewColumnInJoinEquality(join, joinEqual, joinScope);
                 }
             } else {
@@ -1235,15 +1236,14 @@ public class QueryAnalyzer {
         }
 
         /**
-         * The skew join rewrite salts the join on the ON equality whose one side is the skew column. Check here that
-         * there is such an equality (a cast around the column is allowed), so that an unusable hint is reported
-         * the same way whatever the optimizer later does to the join. The broadcast-based skew join
-         * (enable_optimize_skew_join_v2) also handles a side that is any expression of the skew column alone,
-         * e.g. abs(col) = abs(other).
+         * The salting skew join rewrite (enable_optimize_skew_join_v1) salts the join on the ON equality whose one
+         * side is the skew column, and fails in the optimizer when there is none. Check here that there is such an
+         * equality (a cast around the column is allowed), so that an unusable hint is reported the same way
+         * whatever the optimizer later does to the join. The broadcast-based skew join
+         * (enable_optimize_skew_join_v2) is not checked: it plans a plain shuffle join when the hint cannot be used.
          */
         private void checkSkewColumnInJoinEquality(JoinRelation join, Expr onPredicate, Scope joinScope) {
             SlotRef skewColumn = (SlotRef) join.getSkewColumn();
-            boolean allowExpression = session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV2();
             for (Expr conjunct : AnalyzerUtils.extractConjuncts(onPredicate)) {
                 if (!(conjunct instanceof BinaryPredicate predicate) || !predicate.getOp().isEquivalence()) {
                     continue;
@@ -1254,15 +1254,6 @@ public class QueryAnalyzer {
                     }
                     if (side instanceof SlotRef slot && isSameColumn(slot, skewColumn, joinScope)) {
                         return;
-                    }
-                    if (allowExpression) {
-                        // lambda arguments are bound in the lambda's own scope, not in the join scope
-                        List<SlotRef> slots = new ArrayList<>();
-                        side.collect(SlotRef.class, slots);
-                        slots.removeIf(SlotRef::isFromLambda);
-                        if (!slots.isEmpty() && slots.stream().allMatch(s -> isSameColumn(s, skewColumn, joinScope))) {
-                            return;
-                        }
                     }
                 }
             }
