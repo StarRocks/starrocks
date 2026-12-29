@@ -261,6 +261,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -5138,18 +5139,19 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
-    public void testGetMetaSpecForAllSnapshotsTablesWithoutMainSnapshot(@Mocked LocalMetastore localMetastore,
-                                                                         @Mocked TemporaryTableMgr temporaryTableMgr) {
+    public void testGetMetaSpecWithoutMainSnapshot(@Mocked LocalMetastore localMetastore,
+                                                   @Mocked TemporaryTableMgr temporaryTableMgr) {
         // only a branch is written, so main has no snapshot
-        org.apache.iceberg.Table table = create(SCHEMA_A, SPEC_A, "branch_only", 2);
-        table.newAppend().appendFile(FILE_A).toBranch("b1").commit();
-        Assertions.assertNull(table.currentSnapshot());
+        org.apache.iceberg.Table branchOnly = create(SCHEMA_A, SPEC_A, "branch_only", 2);
+        branchOnly.newAppend().appendFile(FILE_A).toBranch("b1").commit();
+        Assertions.assertNull(branchOnly.currentSnapshot());
+        org.apache.iceberg.Table neverWritten = create(SCHEMA_A, SPEC_A, "never_written", 2);
 
         new MockUp<IcebergHiveCatalog>() {
             @Mock
             org.apache.iceberg.Table getTable(ConnectContext context, String dbName, String tableName)
                     throws StarRocksConnectorException {
-                return table;
+                return tableName.equals("branch_only") ? branchOnly : neverWritten;
             }
 
             @Mock
@@ -5170,13 +5172,26 @@ public class IcebergMetadataTest extends TableTestBase {
             }
         };
 
-        Function<MetadataTableType, Integer> splitCount = type -> metadataMgr.getSerializedMetaSpec(
-                "catalog", "db", "branch_only", -1, null, type).<IcebergMetaSpec>cast().getSplits().size();
-        Assertions.assertSame(IcebergMetaSpec.EMPTY, metadataMgr.getSerializedMetaSpec(
-                "catalog", "db", "branch_only", -1, null, MetadataTableType.FILES));
-        Assertions.assertEquals(1, splitCount.apply(MetadataTableType.ALL_DATA_FILES));
-        Assertions.assertEquals(1, splitCount.apply(MetadataTableType.ALL_ENTRIES));
-        Assertions.assertEquals(1, splitCount.apply(MetadataTableType.ALL_MANIFESTS));
+        BiFunction<String, MetadataTableType, IcebergMetaSpec> metaSpec = (tableName, type) ->
+                metadataMgr.getSerializedMetaSpec("catalog", "db", tableName, -1, null, type).cast();
+        for (String tableName : List.of("branch_only", "never_written")) {
+            // read from the table metadata, not from the current snapshot
+            for (MetadataTableType type : List.of(MetadataTableType.PROPERTIES, MetadataTableType.METADATA_LOG_ENTRIES,
+                    MetadataTableType.REFS, MetadataTableType.SNAPSHOTS, MetadataTableType.ALL_MANIFESTS)) {
+                IcebergMetaSpec spec = metaSpec.apply(tableName, type);
+                Assertions.assertNotSame(IcebergMetaSpec.EMPTY, spec, tableName + " " + type);
+                Assertions.assertEquals(List.of(IcebergMetaSplit.PLACEHOLDER_FILE_PATH),
+                        spec.getSplits().stream().map(RemoteMetaSplit::path).collect(Collectors.toList()));
+            }
+            for (MetadataTableType type : List.of(MetadataTableType.FILES, MetadataTableType.PARTITIONS,
+                    MetadataTableType.ENTRIES, MetadataTableType.MANIFESTS, MetadataTableType.HISTORY)) {
+                Assertions.assertSame(IcebergMetaSpec.EMPTY, metaSpec.apply(tableName, type), tableName + " " + type);
+            }
+        }
+        for (MetadataTableType type : List.of(MetadataTableType.ALL_DATA_FILES, MetadataTableType.ALL_ENTRIES)) {
+            Assertions.assertEquals(1, metaSpec.apply("branch_only", type).getSplits().size());
+            Assertions.assertEquals(0, metaSpec.apply("never_written", type).getSplits().size());
+        }
     }
 
     @Test
