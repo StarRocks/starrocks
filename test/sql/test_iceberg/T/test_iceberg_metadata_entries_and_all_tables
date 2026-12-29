@@ -50,6 +50,26 @@ select count(distinct data_file.file_path) from part_t$all_entries;
 -- the tables over all snapshots do not take a time travel clause
 select count(*) from part_t$all_entries for version as of 1;
 
-drop table part_t force;
-drop database db_${uuid0};
-drop catalog iceberg_meta_${uuid0};
+-- $properties and $metadata_log_entries have rows before the first snapshot. expected: parquet, then (NULL, 1), 0 and 0
+create table no_snapshot_t(id int) properties ("location" = "${storage_root}/meta_${uuid0}/no_snapshot_t");
+select `value` from no_snapshot_t$properties where `key` = 'write.format.default';
+select latest_snapshot_id, count(*) from no_snapshot_t$metadata_log_entries group by latest_snapshot_id;
+select count(*) from no_snapshot_t$refs;
+select count(*) from no_snapshot_t$snapshots;
+
+-- main still has no snapshot after a write to a branch, but $refs and $snapshots list the branch
+alter table no_snapshot_t create branch b1;
+insert into no_snapshot_t version as of b1 values (1);
+select count(*) from no_snapshot_t$files;
+select `value` from no_snapshot_t$properties where `key` = 'write.format.default';
+select name, type from no_snapshot_t$refs;
+select count(*) from no_snapshot_t$snapshots where operation = 'append' and summary['added-records'] = '1';
+
+CLEANUP {
+drop table if exists iceberg_meta_${uuid0}.db_${uuid0}.no_snapshot_t force;
+drop table if exists iceberg_meta_${uuid0}.db_${uuid0}.part_t force;
+drop database if exists iceberg_meta_${uuid0}.db_${uuid0} force;
+set catalog default_catalog;
+drop catalog if exists iceberg_meta_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/meta_${uuid0}/ > /dev/null
+} END CLEANUP

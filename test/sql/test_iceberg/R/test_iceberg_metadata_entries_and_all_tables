@@ -81,12 +81,56 @@ select count(*) from part_t$all_entries for version as of 1;
 -- result:
 E: (1064, 'Unsupported table type for temporal clauses, table type: METADATA')
 -- !result
-drop table part_t force;
+create table no_snapshot_t(id int) properties ("location" = "${storage_root}/meta_${uuid0}/no_snapshot_t");
 -- result:
 -- !result
-drop database db_${uuid0};
+select `value` from no_snapshot_t$properties where `key` = 'write.format.default';
+-- result:
+parquet
+-- !result
+select latest_snapshot_id, count(*) from no_snapshot_t$metadata_log_entries group by latest_snapshot_id;
+-- result:
+None	1
+-- !result
+select count(*) from no_snapshot_t$refs;
+-- result:
+0
+-- !result
+select count(*) from no_snapshot_t$snapshots;
+-- result:
+0
+-- !result
+alter table no_snapshot_t create branch b1;
 -- result:
 -- !result
-drop catalog iceberg_meta_${uuid0};
+insert into no_snapshot_t version as of b1 values (1);
 -- result:
+<<<<<<< HEAD
 -- !result
+=======
+-- !result
+select count(*) from no_snapshot_t$files;
+-- result:
+0
+-- !result
+select `value` from no_snapshot_t$properties where `key` = 'write.format.default';
+-- result:
+parquet
+-- !result
+select name, type from no_snapshot_t$refs;
+-- result:
+b1	BRANCH
+-- !result
+select count(*) from no_snapshot_t$snapshots where operation = 'append' and summary['added-records'] = '1';
+-- result:
+1
+-- !result
+CLEANUP {
+drop table if exists iceberg_meta_${uuid0}.db_${uuid0}.no_snapshot_t force;
+drop table if exists iceberg_meta_${uuid0}.db_${uuid0}.part_t force;
+drop database if exists iceberg_meta_${uuid0}.db_${uuid0} force;
+set catalog default_catalog;
+drop catalog if exists iceberg_meta_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/meta_${uuid0}/ > /dev/null
+} END CLEANUP
+>>>>>>> 8396940 ([BugFix] Fix empty Iceberg metadata tables when main has no snapshot (#88676))
