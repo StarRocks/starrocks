@@ -909,9 +909,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
     // call before first scheduling
     // derived class can override this.
     public void prepare() throws StarRocksException {
-        final WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
-        final CRAcquireContext acquireContext = CRAcquireContext.of(this.warehouseId, this.computeResource);
-        this.computeResource = warehouseManager.acquireComputeResource(acquireContext);
+        this.computeResource = acquireComputeResource();
     }
 
     // Acquire a compute resource for this job's warehouse and return it WITHOUT mutating the
