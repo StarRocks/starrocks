@@ -92,7 +92,7 @@ This topic introduces the following types of FE configurations:
 
 ### `dict_collect_max_tablets`
 
-- Default: 1000000
+- Default: 50000
 - Type: Int
 - Unit: -
 - Is mutable: Yes
@@ -138,7 +138,7 @@ This topic introduces the following types of FE configurations:
 
 ### `min_max_stats_collect_max_tablets`
 
-- Default: 100000
+- Default: 50000
 - Type: Int
 - Unit: -
 - Is mutable: Yes

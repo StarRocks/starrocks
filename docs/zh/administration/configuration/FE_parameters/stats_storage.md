@@ -92,7 +92,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `dict_collect_max_tablets`
 
-- 默认值: 1000000
+- 默认值: 50000
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
@@ -138,7 +138,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `min_max_stats_collect_max_tablets`
 
-- 默认值: 100000
+- 默认值: 50000
 - 类型: Int
 - 单位: -
 - 是否可变: Yes

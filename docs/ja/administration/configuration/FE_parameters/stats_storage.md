@@ -92,7 +92,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `dict_collect_max_tablets`
 
-- デフォルト：1000000
+- デフォルト：50000
 - タイプ：Int
 - 単位：-
 - 変更可能：Yes
@@ -138,7 +138,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `min_max_stats_collect_max_tablets`
 
-- デフォルト：100000
+- デフォルト：50000
 - タイプ：Int
 - 単位：-
 - 変更可能：Yes
