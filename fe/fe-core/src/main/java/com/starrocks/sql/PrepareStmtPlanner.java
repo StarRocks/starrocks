@@ -101,6 +101,12 @@ public class PrepareStmtPlanner {
                 } else {
                     ExecPlan execPlan = prepareStmtContext.getExecPlan();
 
+                    // a hit skips StatementPlanner.plan, where a query is authorized, so a privilege revoked since
+                    // the plan was cached would not deny this EXECUTE
+                    if (!session.isBypassAuthorizerCheck()) {
+                        Authorizer.check(queryStmt, session);
+                    }
+
                     // the limit is snapshotted at plan build time; the cached plan cannot serve a session that set one
                     if (session.getSessionVariable().getSqlSelectLimit() != SessionVariable.DEFAULT_SELECT_LIMIT) {
                         rejectRebind(executeStmt, "sql_select_limit is not the default");
