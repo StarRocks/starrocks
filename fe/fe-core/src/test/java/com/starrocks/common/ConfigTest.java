@@ -715,4 +715,30 @@ public class ConfigTest {
             Files.deleteIfExists(confFile);
         }
     }
+
+    @Test
+    public void testInitialRootPasswordConfig(@TempDir Path tempDir) throws Exception {
+        String originalMode = Config.initial_root_password_mode;
+        String originalHash = Config.initial_root_password_hash;
+        Path confFile = tempDir.resolve("fe.conf");
+        try {
+            Files.writeString(confFile, "initial_root_password_mode = random\n");
+            InvalidConfException e = Assertions.assertThrows(InvalidConfException.class,
+                    () -> new Config().init(confFile.toString()));
+            Assertions.assertTrue(e.getMessage().contains("must be one of empty, generate, or hash"), e.getMessage());
+
+            String hash = "*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9";
+            Files.writeString(confFile, "initial_root_password_mode = hash\ninitial_root_password_hash = " + hash + "\n");
+            new Config().init(confFile.toString());
+            Assertions.assertEquals("hash", Config.initial_root_password_mode);
+            Assertions.assertEquals(hash, Config.initial_root_password_hash);
+            List<List<String>> shown =
+                    Config.getConfigInfo(PatternMatcher.createMysqlPattern("initial_root_password_hash", false));
+            Assertions.assertEquals(1, shown.size());
+            Assertions.assertEquals(CredentialMask.LONG, shown.get(0).get(2));
+        } finally {
+            Config.initial_root_password_mode = originalMode;
+            Config.initial_root_password_hash = originalHash;
+        }
+    }
 }
