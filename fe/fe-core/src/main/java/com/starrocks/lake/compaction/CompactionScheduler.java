@@ -134,12 +134,7 @@ public class CompactionScheduler extends Daemon {
             Map.Entry<PartitionIdentifier, CompactionJob> entry = iterator.next();
             PartitionIdentifier partition = entry.getKey();
 
-            // Make sure all running compactions' priority is reset
             PartitionStatistics statistics = compactionManager.getStatistics(partition);
-            if (statistics != null && statistics.getPriority() != PartitionStatistics.CompactionPriority.DEFAULT) {
-                statistics.resetPriority();
-            }
-
             CompactionJob job = entry.getValue();
             if (!job.transactionHasCommitted()) {
                 String errorMsg = null;
@@ -272,6 +267,9 @@ public class CompactionScheduler extends Daemon {
             }
             info.taskRunning += job.getNumTabletCompactionTasks();
             runningCompactions.put(partitionStatisticsSnapshot.getPartition(), job);
+            // The job serves the request it started with. A request made later waits until this job finishes.
+            compactionManager.resetPriority(partitionStatisticsSnapshot.getPartition(),
+                    partitionStatisticsSnapshot.getPriority());
             if (MetricRepo.hasInit) {
                 // Feed the partition's MAX tablet score because the trigger logic itself selects
                 // partitions by max score, so this metric reflects the same criterion. Rounded to
@@ -412,14 +410,14 @@ public class CompactionScheduler extends Daemon {
             boolean reshardUnshare = isPartitionResharding && partition.isUnsharing() && table.isFileBundling();
             boolean compactUnshare = TabletReshardUtils.compactUnsharesSharedFiles(table);
             if (unshare && !reshardUnshare && !compactUnshare) {
-                // Clear the marker before dropping the request. Priority is otherwise only reset for
-                // partitions that made it into runningCompactions, and this one never will -- while
+                // Clear the marker before dropping the request. Priority is otherwise only reset when
+                // a compaction starts, and this one never will -- while
                 // the retained priority would route every retry back here as UNSHARE, so the partition
                 // would be refused on each retry and its ordinary compaction would never resume.
                 // Reachable across a leader switch: a new leader can retrigger
                 // UNSHARE while the committed transaction is still becoming visible, and the cutover
                 // returns the table to NORMAL before this request is served.
-                compactionManager.resetPriority(partitionIdentifier);
+                compactionManager.resetPriority(partitionIdentifier, PartitionStatistics.CompactionPriority.UNSHARE);
                 compactionManager.enableCompactionAfter(partitionIdentifier,
                         Config.lake_compaction_interval_ms_on_failure);
                 LOG.warn("Ignore stale UNSHARE compaction request for partition {}", partitionIdentifier);
