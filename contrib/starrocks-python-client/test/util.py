@@ -82,6 +82,10 @@ STATISTIC_COLLECT_PROPERTY_MISSING = testing.skip_if(
     lambda config: (version := _server_version(config)) < (3, 5, 10) or (4, 0, 0) <= version < (4, 0, 2),
     "enable_statistic_collect_on_first_load is a table property from StarRocks 3.5.10 and 4.0.2",
 )
+STATISTIC_AUTO_COLLECT_PROPERTY_MISSING = testing.skip_if(
+    lambda config: (version := _server_version(config)) < (4, 0, 17) or (4, 1, 0) <= version < (4, 1, 7),
+    "enable_statistic_auto_collect is a table property from StarRocks 4.0.17 and 4.1.7",
+)
 FLAT_JSON_PROPERTIES_NEED_4_0 = testing.skip_if("starrocks<4.0", "flat_json.* are table properties from StarRocks 4.0")
 DECIMAL256_NEEDS_4_0 = testing.skip_if("starrocks<4.0", "DECIMAL precision above 38 needs StarRocks 4.0")
 STRUCT_FIELD_NAMES_UNQUOTED = testing.skip_if(
