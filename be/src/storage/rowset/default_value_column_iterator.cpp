@@ -279,114 +279,112 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
         _reads_part_of_value = !_map_access.values;
     }
 
-    // be consistent with segment v1
-    // if _has_default_value, we should create default column iterator for this column, and
-    // "NULL" is a special default value which means the default value is null.
+    // A declared default is a value of the column, whatever its text. FE sends no default for `DEFAULT NULL`
+    // (Column.toThrift() leaves TColumn.default_value unset) and sends a quoted string default as it is, so
+    // `c VARCHAR(10) DEFAULT 'NULL'` declares the four-character string "NULL". Do not read that text as SQL
+    // NULL, as this function did after Doris's segment v1: every row BE filled with the default then read NULL,
+    // while an INSERT that leaves the column out writes the string. The one column that keeps reading NULL, a
+    // nullable key column, gets no default from its caller: see TabletColumn::old_rows_read_default().
     if (_has_default_value) {
-        if (_default_value == "NULL") {
-            DCHECK(_is_nullable);
-            _is_default_value_null = true;
+        const bool is_complex_type =
+                _type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP || _type_info->type() == TYPE_STRUCT;
+        if (is_complex_type) {
+            _type_size = sizeof(Datum);
         } else {
-            const bool is_complex_type = _type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP ||
-                                         _type_info->type() == TYPE_STRUCT;
-            if (is_complex_type) {
-                _type_size = sizeof(Datum);
-            } else {
-                _type_size = _type_info->size();
+            _type_size = _type_info->size();
+        }
+        _mem_value = reinterpret_cast<void*>(_pool.allocate(static_cast<int64_t>(_type_size)));
+        if (UNLIKELY(_mem_value == nullptr)) {
+            return Status::InternalError("Mem usage has exceed the limit of BE");
+        }
+        if (is_complex_type) {
+            // The destructor destroys this Datum. Construct it before anything below can fail or throw, so
+            // the destructor never runs on raw pool memory.
+            new (_mem_value) Datum();
+        }
+        Status status = Status::OK();
+        if (_type_info->type() == TYPE_CHAR) {
+            // _schema_length is the fixed width a materialized CHAR column is zero-padded out to,
+            // and it is the size of the buffer allocated below. A synthetic scan column can reach
+            // here without one: an extended JSON subfield column takes its width from the query's
+            // cast target type, and `CAST(j->'$.x' AS char)` declares none, so the frontend sends
+            // -1. The width is carried as size_t, so that -1 arrives as ~SIZE_MAX and casts back to
+            // a negative int32_t here -- allocate() then hands back a non-null pointer for a
+            // nonsensical size and the memset runs off the end of the pool.
+            //
+            // With no declared width there is nothing to pad out to, so fall back to the value's own
+            // length, exactly as the VARCHAR branch below does. That also makes the value returned
+            // for a missing column agree with the value the same subfield yields from a segment that
+            // does store it, which is un-padded too.
+            auto length = static_cast<int32_t>(_schema_length);
+            if (length <= 0) {
+                length = static_cast<int32_t>(_default_value.length());
             }
-            _mem_value = reinterpret_cast<void*>(_pool.allocate(static_cast<int64_t>(_type_size)));
-            if (UNLIKELY(_mem_value == nullptr)) {
+            char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
+            if (UNLIKELY(string_buffer == nullptr)) {
                 return Status::InternalError("Mem usage has exceed the limit of BE");
             }
-            if (is_complex_type) {
-                // The destructor destroys this Datum. Construct it before anything below can fail or throw, so
-                // the destructor never runs on raw pool memory.
-                new (_mem_value) Datum();
+            memset(string_buffer, 0, length);
+            memory_copy(string_buffer, _default_value.c_str(), _default_value.length());
+            (static_cast<Slice*>(_mem_value))->size = length;
+            (static_cast<Slice*>(_mem_value))->data = string_buffer;
+        } else if (_type_info->type() == TYPE_VARCHAR || _type_info->type() == TYPE_HLL ||
+                   _type_info->type() == TYPE_OBJECT || _type_info->type() == TYPE_PERCENTILE) {
+            auto length = static_cast<int32_t>(_default_value.length());
+            char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
+            if (UNLIKELY(string_buffer == nullptr)) {
+                return Status::InternalError("Mem usage has exceed the limit of BE");
             }
-            Status status = Status::OK();
-            if (_type_info->type() == TYPE_CHAR) {
-                // _schema_length is the fixed width a materialized CHAR column is zero-padded out to,
-                // and it is the size of the buffer allocated below. A synthetic scan column can reach
-                // here without one: an extended JSON subfield column takes its width from the query's
-                // cast target type, and `CAST(j->'$.x' AS char)` declares none, so the frontend sends
-                // -1. The width is carried as size_t, so that -1 arrives as ~SIZE_MAX and casts back to
-                // a negative int32_t here -- allocate() then hands back a non-null pointer for a
-                // nonsensical size and the memset runs off the end of the pool.
-                //
-                // With no declared width there is nothing to pad out to, so fall back to the value's own
-                // length, exactly as the VARCHAR branch below does. That also makes the value returned
-                // for a missing column agree with the value the same subfield yields from a segment that
-                // does store it, which is un-padded too.
-                auto length = static_cast<int32_t>(_schema_length);
-                if (length <= 0) {
-                    length = static_cast<int32_t>(_default_value.length());
-                }
+            memory_copy(string_buffer, _default_value.c_str(), length);
+            (static_cast<Slice*>(_mem_value))->size = length;
+            (static_cast<Slice*>(_mem_value))->data = string_buffer;
+        } else if (_type_info->type() == TYPE_JSON) {
+            auto json_or = JsonValue::parse_json_or_string(Slice(_default_value));
+            if (!json_or.ok()) {
+                // If JSON parse fails, treat as NULL to avoid query errors
+                // This prevents returning malformed data when FE validation is bypassed
+                LOG(WARNING) << "Failed to parse JSON default value '" << _default_value
+                             << "', treating as NULL: " << json_or.status();
+                _is_default_value_null = true;
+            } else {
+                Slice json_slice = json_or.value().get_slice();
+                auto length = static_cast<int32_t>(json_slice.size);
                 char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
                 if (UNLIKELY(string_buffer == nullptr)) {
                     return Status::InternalError("Mem usage has exceed the limit of BE");
                 }
-                memset(string_buffer, 0, length);
-                memory_copy(string_buffer, _default_value.c_str(), _default_value.length());
+                memory_copy(string_buffer, json_slice.data, length);
                 (static_cast<Slice*>(_mem_value))->size = length;
                 (static_cast<Slice*>(_mem_value))->data = string_buffer;
-            } else if (_type_info->type() == TYPE_VARCHAR || _type_info->type() == TYPE_HLL ||
-                       _type_info->type() == TYPE_OBJECT || _type_info->type() == TYPE_PERCENTILE) {
-                auto length = static_cast<int32_t>(_default_value.length());
-                char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
-                if (UNLIKELY(string_buffer == nullptr)) {
-                    return Status::InternalError("Mem usage has exceed the limit of BE");
-                }
-                memory_copy(string_buffer, _default_value.c_str(), length);
-                (static_cast<Slice*>(_mem_value))->size = length;
-                (static_cast<Slice*>(_mem_value))->data = string_buffer;
-            } else if (_type_info->type() == TYPE_JSON) {
-                auto json_or = JsonValue::parse_json_or_string(Slice(_default_value));
-                if (!json_or.ok()) {
-                    // If JSON parse fails, treat as NULL to avoid query errors
-                    // This prevents returning malformed data when FE validation is bypassed
-                    LOG(WARNING) << "Failed to parse JSON default value '" << _default_value
-                                 << "', treating as NULL: " << json_or.status();
-                    _is_default_value_null = true;
-                } else {
-                    Slice json_slice = json_or.value().get_slice();
-                    auto length = static_cast<int32_t>(json_slice.size);
-                    char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
-                    if (UNLIKELY(string_buffer == nullptr)) {
-                        return Status::InternalError("Mem usage has exceed the limit of BE");
-                    }
-                    memory_copy(string_buffer, json_slice.data, length);
-                    (static_cast<Slice*>(_mem_value))->size = length;
-                    (static_cast<Slice*>(_mem_value))->data = string_buffer;
-                }
-            } else if (_type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP ||
-                       _type_info->type() == TYPE_STRUCT) {
-                auto json_or = JsonValue::parse_json_or_string(Slice(_default_value));
-                if (!json_or.ok()) {
-                    LOG(ERROR) << "Failed to parse complex type default value as JSON: '" << _default_value
-                               << "', type: " << _type_info->type() << ", error: " << json_or.status()
+            }
+        } else if (_type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP ||
+                   _type_info->type() == TYPE_STRUCT) {
+            auto json_or = JsonValue::parse_json_or_string(Slice(_default_value));
+            if (!json_or.ok()) {
+                LOG(ERROR) << "Failed to parse complex type default value as JSON: '" << _default_value
+                           << "', type: " << _type_info->type() << ", error: " << json_or.status()
+                           << ", treating as NULL";
+                _is_default_value_null = true;
+            } else {
+                vpack::Slice json_slice = json_or.value().to_vslice();
+
+                VPackToDatumCaster caster(&_pool, &_json_values);
+                auto datum_or = caster.cast(json_slice, _type_info.get());
+                if (!datum_or.ok()) {
+                    LOG(ERROR) << "Failed to convert complex type default value to Datum: '" << _default_value
+                               << "', type: " << _type_info->type() << ", error: " << datum_or.status()
                                << ", treating as NULL";
                     _is_default_value_null = true;
                 } else {
-                    vpack::Slice json_slice = json_or.value().to_vslice();
-
-                    VPackToDatumCaster caster(&_pool, &_json_values);
-                    auto datum_or = caster.cast(json_slice, _type_info.get());
-                    if (!datum_or.ok()) {
-                        LOG(ERROR) << "Failed to convert complex type default value to Datum: '" << _default_value
-                                   << "', type: " << _type_info->type() << ", error: " << datum_or.status()
-                                   << ", treating as NULL";
-                        _is_default_value_null = true;
-                    } else {
-                        *reinterpret_cast<Datum*>(_mem_value) = std::move(datum_or.value());
-                        if (_path != nullptr) {
-                            _project_default_datum_by_path_if_needed(reinterpret_cast<Datum*>(_mem_value),
-                                                                     _type_info.get(), _path);
-                        }
+                    *reinterpret_cast<Datum*>(_mem_value) = std::move(datum_or.value());
+                    if (_path != nullptr) {
+                        _project_default_datum_by_path_if_needed(reinterpret_cast<Datum*>(_mem_value), _type_info.get(),
+                                                                 _path);
                     }
                 }
-            } else {
-                RETURN_IF_ERROR(_type_info->from_string(_mem_value, _default_value));
             }
+        } else {
+            RETURN_IF_ERROR(_type_info->from_string(_mem_value, _default_value));
         }
     } else if (_is_nullable) {
         // if _has_default_value is false but _is_nullable is true, we should return null as default value.
@@ -508,6 +506,166 @@ Status DefaultValueColumnIterator::fetch_values_by_rowid(const rowid_t* rowids, 
     return next_batch(&size, values);
 }
 
+<<<<<<< HEAD
+=======
+namespace {
+
+// Types whose constant default value can be folded into a synthetic ZoneMapDetail.
+//
+// This is deliberately NOT `is_zone_map_key_type()` (types/logical_type.h): that predicate answers
+// "is it cheap enough to persist a zone map for this column on disk", which is why it rejects
+// CHAR/VARCHAR. Here nothing is persisted -- the value is already in memory and is exact -- so the
+// string types are among the most valuable entries below. Keep the two predicates separate.
+//
+// Every excluded type is excluded because `_mem_value` does not hold what a predicate would read
+// out of a Datum for that type:
+//   * JSON/OBJECT/HLL/PERCENTILE: init() stores the raw default as a Slice, but the matching Datum
+//     alternative is a JsonValue*/BitmapValue*/HyperLogLog*/PercentileValue* pointer.
+//   * ARRAY/MAP/STRUCT: init() placement-news a Datum into `_mem_value` instead of a scalar, and
+//     TypeDescriptor::from_storage_type_info() cannot rebuild MAP/STRUCT for the expression
+//     predicate path. Container iterators never forward zone-map filtering to their children anyway.
+//   * VARBINARY: init() falls through to TypeInfo::from_string(), which unaligned-loads a Slice out
+//     of uninitialised pool memory, so `_mem_value` is garbage.
+//   * DATE_V1/DATETIME_V1/DECIMAL(v1): legacy storage encodings (uint24_t, packed int64, decimal12_t)
+//     that do not match the modern runtime column shape. Legacy-only, so there is no upside.
+//   * INT256: absent from APPLY_FOR_ALL_SCALAR_TYPE (types/logical_type_infra.h), so
+//     ColumnHelper::create_column() has no case for it and ColumnExprPredicate::zone_map_filter,
+//     which builds a probe column from the predicate's TypeInfo, would abort. It exists mainly as
+//     the storage delegate of DECIMAL256 rather than as a column type anyone defaults.
+//
+// Invariant worth preserving: every entry below is a member of APPLY_FOR_ALL_SCALAR_TYPE, which is
+// what ColumnHelper::create_column() dispatches over.
+bool can_fold_default_value(LogicalType lt) {
+    switch (lt) {
+    case TYPE_BOOLEAN:
+    case TYPE_TINYINT:
+    case TYPE_SMALLINT:
+    case TYPE_INT:
+    case TYPE_BIGINT:
+    case TYPE_LARGEINT:
+    case TYPE_FLOAT:
+    case TYPE_DOUBLE:
+    case TYPE_DECIMALV2:
+    case TYPE_DECIMAL32:
+    case TYPE_DECIMAL64:
+    case TYPE_DECIMAL128:
+    case TYPE_DECIMAL256:
+    case TYPE_DATE:
+    case TYPE_DATETIME:
+    case TYPE_CHAR:
+    case TYPE_VARCHAR:
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+bool DefaultValueColumnIterator::_predicate_type_matches(const ColumnPredicate* pred) const {
+    // A predicate reads the zone-map Datum through ITS OWN TypeInfo:
+    //   ColumnPredicate::type_info()->cmp(Datum(_value), detail.max_value())
+    //     -> ScalarTypeInfoImplBase::datum_cmp -> Datum::get<CppType>() -> std::get<T>()
+    // which throws std::bad_variant_access on a variant mismatch, and nothing catches it. Decimals
+    // fail worse than a crash: DecimalTypeInfo compares the raw scaled integers without rescaling,
+    // so a scale mismatch is a silent wrong answer. Fold only for a predicate that speaks exactly
+    // this column's storage type.
+    //
+    // The stored zone-map path solves the same problem from the other end, by parsing the persisted
+    // min/max string with the predicate's type (ColumnReader::_get_zone_map_parse_type). That is not
+    // available here: `_default_value` is the column's own textual form -- a decimal literal such as
+    // "3.14", not the scaled integer a persisted zone map holds -- so it can only be parsed with the
+    // column's own TypeInfo.
+    // A placeholder never reads the Datum: it exists only so that the runtime filter's column is
+    // read in the first stage of late materialization (ChunkPredicateBuilder adds one per
+    // pushdown-eligible slot-ref runtime filter probe, compute_env/query/scan_conjuncts_manager.cpp:1334,
+    // gated on _is_root_builder && enable_join_runtime_filter_pushdown() && is_olap_scan), and it
+    // inherits ColumnPredicate::zone_map_filter, which returns
+    // true unconditionally. Exempting it matters because it is built with the single-argument
+    // get_type_info(), so on a DECIMAL column its precision/scale are -1 and the check below would
+    // otherwise disable folding for the entire call -- including the real predicates next to it --
+    // on exactly the join queries this optimisation helps most.
+    if (pred->type() == PredicateType::kPlaceHolder) {
+        return true;
+    }
+    const TypeInfo* pred_type = pred->type_info();
+    return pred_type != nullptr && pred_type->type() == _type_info->type() &&
+           pred_type->precision() == _type_info->precision() && pred_type->scale() == _type_info->scale();
+}
+
+bool DefaultValueColumnIterator::_build_constant_zone_map(ZoneMapDetail* detail) const {
+    // A subfield-pruned default rewrites `_mem_value` into a projected Datum
+    // (_project_default_datum_by_path_if_needed), so it is not the scalar this function assumes.
+    // Only complex types can carry an access path today and those are rejected below anyway, but
+    // guard the invariant explicitly so a future scalar access path cannot silently poison the fold.
+    if (_path != nullptr) {
+        return false;
+    }
+    if (!can_fold_default_value(_type_info->type())) {
+        return false;
+    }
+
+    if (_is_default_value_null) {
+        // Every row is NULL. This is the same shape ColumnReader::_parse_zone_map() produces for an
+        // all-null page: min and max stay unset and has_null is true.
+        // init() sets `_is_default_value_null` when the column is nullable without a declared default,
+        // and when parsing a declared JSON or complex-type default failed and was downgraded to NULL.
+        // A declared default's text never makes it NULL: 'NULL' is a string default like any other.
+        *detail = ZoneMapDetail(Datum{}, Datum{}, /*has_null=*/true);
+        detail->set_num_rows(_num_rows);
+        return true;
+    }
+
+    if (_mem_value == nullptr) {
+        return false;
+    }
+
+    Datum value;
+    const LogicalType type = _type_info->type();
+    if (type == TYPE_CHAR || type == TYPE_VARCHAR) {
+        // Read `_mem_value`, NOT datum_from_string(_default_value). The invariant this whole
+        // function rests on is that the folded value is byte-identical to what next_batch()
+        // materialises, and for TYPE_CHAR those two differ: init() NUL-pads `_mem_value` out to
+        // `_schema_length` and next_batch() appends exactly those padded bytes, while
+        // datum_from_string() strnlen-strips the padding. Folding the stripped literal would prune
+        // rows that the row-level predicate keeps -- CHAR(10) DEFAULT 'abc' under `c > 'abc'` would
+        // go from every row to zero rows, because the predicate operand keeps its unpadded length
+        // while the materialised value is ten bytes long.
+        // The Slice points into `_pool`, which outlives every ZoneMapDetail built here (they are all
+        // function-local).
+        value = Datum(*static_cast<const Slice*>(_mem_value));
+    } else {
+        // The same TypeInfo::from_string() entry point that init() used to fill `_mem_value`, so the
+        // folded Datum and the materialised value cannot diverge. Note this must NOT copy
+        // ColumnReader::_parse_zone_map()'s get_type_info(delegate_type(...)): a persisted decimal
+        // zone map holds the already-scaled integer, whereas `_default_value` is a human decimal
+        // literal that only DecimalTypeInfo::from_string() scales correctly.
+        // The failure branch below is a safety net that the current allow-list cannot reach: every
+        // type it admits is handled by datum_from_string's switch, and init() already parsed the same
+        // string through the same TypeInfo::from_string(), so a parse failure would have failed init()
+        // and this iterator would not exist. Keep it anyway -- it is what stops the allow-list and
+        // that switch drifting apart from turning into a wrong fold. (This is why those lines show as
+        // uncovered.)
+        Status st = datum_from_string(_type_info.get(), &value, _default_value, /*type_info_allocator=*/nullptr);
+        if (!st.ok()) {
+            VLOG(2) << "cannot fold default value '" << _default_value << "' of type " << _type_info->type()
+                    << " into a zone map: " << st;
+            return false;
+        }
+    }
+    if (value.is_null()) {
+        // Refuse to emit (null, null, has_null=false): both has_null() and has_not_null() would be
+        // false, and ColumnExprPredicate::zone_map_filter() would then evaluate zero rows and report
+        // "no row can match", pruning the whole segment.
+        return false;
+    }
+
+    *detail = ZoneMapDetail(value, value, /*has_null=*/false);
+    detail->set_num_rows(_num_rows);
+    return true;
+}
+
+>>>>>>> cd75b7d ([BugFix] Keep a string default of 'NULL' a string when BE fills defaults (#88752))
 Status DefaultValueColumnIterator::get_row_ranges_by_zone_map(const std::vector<const ColumnPredicate*>& predicates,
                                                               const ColumnPredicate* del_predicate,
                                                               SparseRange<>* row_ranges, CompoundNodeType pred_relation,

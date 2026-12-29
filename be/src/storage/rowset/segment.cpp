@@ -570,8 +570,8 @@ StatusOr<std::unique_ptr<ColumnIterator>> Segment::new_column_iterator_or_defaul
     } else {
         const TypeInfoPtr& type_info = get_type_info(column);
         auto default_value_iter = std::make_unique<DefaultValueColumnIterator>(
-                column.has_default_value(), column.default_value(), column.is_nullable(), type_info, column.length(),
-                num_rows(), path);
+                column.old_rows_read_default(), column.default_value(), column.is_nullable(), type_info,
+                column.length(), num_rows(), path);
         return default_value_iter;
     }
 }
