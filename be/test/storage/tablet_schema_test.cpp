@@ -244,6 +244,27 @@ TEST(TabletSchemaTest, test_schema_with_index) {
     ASSERT_FALSE(tablet_schema.has_separate_sort_key());
 }
 
+TEST(TabletSchemaTest, test_has_separate_primary_sort_key) {
+    for (auto keys_type : {PRIMARY_KEYS, DUP_KEYS, AGG_KEYS, UNIQUE_KEYS}) {
+        for (int sort_column : {0, 1}) {
+            SCOPED_TRACE(KeysType_Name(keys_type) + " sorted by column " + std::to_string(sort_column));
+            TabletSchemaPB schema_pb;
+            schema_pb.set_keys_type(keys_type);
+            for (int i = 0; i < 2; ++i) {
+                auto* column = schema_pb.add_column();
+                column->set_unique_id(i);
+                column->set_name("c" + std::to_string(i));
+                column->set_type("INT");
+                column->set_is_key(i == 0);
+            }
+            schema_pb.add_sort_key_idxes(sort_column);
+            TabletSchema schema(schema_pb);
+            EXPECT_EQ(sort_column == 1, schema.has_separate_sort_key());
+            EXPECT_EQ(keys_type == PRIMARY_KEYS && sort_column == 1, schema.has_separate_primary_sort_key());
+        }
+    }
+}
+
 TEST(TabletSchemaTest, test_has_dropped_index) {
     // Verify TabletSchema::has_dropped_index correctly reflects entries
     // carried by TabletSchemaPB.dropped_table_indices (the tombstone list
