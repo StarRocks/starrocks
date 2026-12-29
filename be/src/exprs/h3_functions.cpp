@@ -566,8 +566,7 @@ StatusOr<ColumnPtr> GeoFunctions::h3_to_boundary(FunctionContext* context, const
         RETURN_IF_ERROR(wkb.encode(boundary));
         result.append(wkb.slice());
     }
-    if (constant) return ConstColumn::create(std::move(result).release_nullable_column(), size);
-    return std::move(result).release_nullable_column();
+    return std::move(result).release(constant);
 }
 
 namespace {
