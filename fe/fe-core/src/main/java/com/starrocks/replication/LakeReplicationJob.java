@@ -55,6 +55,11 @@ public class LakeReplicationJob extends ReplicationJob implements GsonPreProcess
     @SerializedName(value = "srcTableFilePathInfoBytes")
     private byte[] srcTableFilePathInfoBytes;
 
+    // Jobs persisted before transaction-scoped signatures were introduced deserialize with false,
+    // preserving tabletId signatures during rolling FE upgrades so BE deduplication still matches in-flight tasks.
+    @SerializedName(value = "useTransactionScopedTaskSignature")
+    private boolean useTransactionScopedTaskSignature;
+
     @TestOnly
     public LakeReplicationJob(String jobId, long virtualTabletId, long srcDatabaseId, long srcTableId, long databaseId,
                               OlapTable table, OlapTable srcTable, SystemInfoService srcSystemInfoService) {
@@ -63,6 +68,7 @@ public class LakeReplicationJob extends ReplicationJob implements GsonPreProcess
         this.srcTableId = srcTableId;
         this.virtualTabletId = virtualTabletId;
         this.srcTableFilePathInfo = null;
+        this.useTransactionScopedTaskSignature = true;
     }
 
     @TestOnly
@@ -74,6 +80,7 @@ public class LakeReplicationJob extends ReplicationJob implements GsonPreProcess
         this.srcTableId = srcTableId;
         this.virtualTabletId = virtualTabletId;
         this.srcTableFilePathInfo = srcTableFilePathInfo;
+        this.useTransactionScopedTaskSignature = true;
     }
 
     public LakeReplicationJob(TTableReplicationRequest request) throws MetaNotFoundException {
@@ -83,6 +90,7 @@ public class LakeReplicationJob extends ReplicationJob implements GsonPreProcess
         this.srcTableId = request.src_table_id;
         this.virtualTabletId = GlobalStateMgr.getCurrentState().getStorageVolumeMgr()
                 .getOrCreateVirtualTabletId(request.src_storage_volume_name, request.src_service_id);
+        this.useTransactionScopedTaskSignature = true;
         buildSrcTableFilePathInfo(request.src_storage_volume_name, request.src_service_id);
     }
 
@@ -106,6 +114,22 @@ public class LakeReplicationJob extends ReplicationJob implements GsonPreProcess
         }
     }
 
+<<<<<<< HEAD
+=======
+    protected LakeReplicationJob(LakeReplicationJob job) {
+        super(job);
+        this.virtualTabletId = job.virtualTabletId;
+        this.srcDatabaseId = job.srcDatabaseId;
+        this.srcTableId = job.srcTableId;
+        // Copy srcTableFilePathInfo and its serialized bytes for persistence
+        // Without this, gsonPreProcess() on the copy won't serialize the FilePathInfo,
+        // and after restart srcTableFilePathInfo will be null, breaking S3 partitioned-prefix replication
+        this.srcTableFilePathInfo = job.srcTableFilePathInfo;
+        this.srcTableFilePathInfoBytes = job.srcTableFilePathInfoBytes;
+        this.useTransactionScopedTaskSignature = job.useTransactionScopedTaskSignature;
+    }
+
+>>>>>>> 6d787e8 ([BugFix] Abort lake replication on the first failed snapshot task (#87540))
     @Override
     public void run() {
         try {
@@ -120,16 +144,41 @@ public class LakeReplicationJob extends ReplicationJob implements GsonPreProcess
                     sendReplicateLakeRemoteStorageTasks();
                     LOG.info("Lake replication job recovered, state: {}, database id: {}, table id: {}, transaction id: {}",
                             super.getState(), super.getDatabaseId(), super.getTableId(), super.getTransactionId());
+<<<<<<< HEAD
                 } else if (isAllTaskFinished()) {
                     commitTransaction();
                     setState(ReplicationJobState.COMMITTED);
+=======
+                } else {
+                    // A failing callback may be the last task. Check completion before reading its failure.
+                    boolean allFinished = isAllTaskFinished();
+                    String failure = firstReplicateSnapshotFailure;
+                    if (failure != null) {
+                        if (abortTransaction(failure)) {
+                            persistStateChange(ReplicationJobState.ABORTED);
+                        }
+                    } else if (allFinished) {
+                        commitTransaction();
+                        persistStateChange(ReplicationJobState.COMMITTED);
+                    }
+>>>>>>> 6d787e8 ([BugFix] Abort lake replication on the first failed snapshot task (#87540))
                 }
             }
         } catch (Exception e) {
             LOG.warn("Lake replication job exception, state: {}, database id: {}, table id: {}, transaction id: {}",
                     super.getState(), super.getDatabaseId(), super.getTableId(), super.getTransactionId(), e);
+<<<<<<< HEAD
             abortTransaction(e.getMessage());
             setState(ReplicationJobState.ABORTED);
+=======
+            String reason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            if (firstReplicateSnapshotFailure == null) {
+                firstReplicateSnapshotFailure = reason;
+            }
+            if (abortTransaction(reason)) {
+                persistStateChange(ReplicationJobState.ABORTED);
+            }
+>>>>>>> 6d787e8 ([BugFix] Abort lake replication on the first failed snapshot task (#87540))
         }
     }
 
@@ -158,7 +207,7 @@ public class LakeReplicationJob extends ReplicationJob implements GsonPreProcess
                             getTabletType(super.getSrcTableType()),
                             indexInfo.getSrcSchemaHash(), partitionInfo.getSrcVersion(), encryptionMeta,
                             virtualTabletId, srcDatabaseId, srcTableId, partitionInfo.getSrcPartitionId(),
-                            srcPartitionFullPath);
+                            srcPartitionFullPath, useTransactionScopedTaskSignature);
                     runningTasks.put(task, task);
                 }
             }

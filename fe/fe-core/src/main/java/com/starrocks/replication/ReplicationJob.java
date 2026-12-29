@@ -413,6 +413,9 @@ public class ReplicationJob implements GsonPostProcessable {
     protected volatile int taskNum = 0;
     private Map<AgentTask, AgentTask> finishedTasks = Maps.newConcurrentMap();
 
+    // Like finishedTasks, this is leader-session state only. Publish failure before counting the task as finished.
+    protected volatile String firstReplicateSnapshotFailure;
+
     protected Table.TableType getTableType() {
         return tableType;
     }
@@ -632,7 +635,7 @@ public class ReplicationJob implements GsonPostProcessable {
         finishedTasks.put(task, task);
     }
 
-    public void finishReplicateSnapshotTask(ReplicateSnapshotTask task, TFinishTaskRequest request) {
+    public synchronized void finishReplicateSnapshotTask(ReplicateSnapshotTask task, TFinishTaskRequest request) {
         if (!runningTasks.remove(task, task)) {
             LOG.warn("Replicate snapshot task {} is finished, but cannot find it in running tasks", task);
             return;
@@ -642,7 +645,13 @@ public class ReplicationJob implements GsonPostProcessable {
             task.setFinished(true);
         } else {
             task.setFailed(true);
-            task.setErrorMsg(request.getTask_status().getError_msgs().get(0));
+            List<String> errors = request.getTask_status().getError_msgs();
+            String message = errors == null || errors.isEmpty() ? null : errors.get(0);
+            task.setErrorMsg(Strings.isNullOrEmpty(message) ? "Replicate snapshot task failed with status code: "
+                    + request.getTask_status().getStatus_code() : message);
+            if (firstReplicateSnapshotFailure == null) {
+                firstReplicateSnapshotFailure = task.getErrorMsg();
+            }
             LOG.warn("Replicate snapshot task failed, task: {}, error: {}", task, task.getErrorMsg());
         }
 
@@ -982,18 +991,24 @@ public class ReplicationJob implements GsonPostProcessable {
         }
     }
 
-    protected void abortTransaction(String reason) {
+    protected boolean abortTransaction(String reason) {
         Pair<List<TabletCommitInfo>, List<TabletFailInfo>> tabletsCommitInfo = getTabletsCommitInfo();
 
         try {
             GlobalStateMgr.getServingState().getGlobalTransactionMgr().abortTransaction(databaseId, transactionId,
                     reason, tabletsCommitInfo.first, tabletsCommitInfo.second, null);
         } catch (Exception e) {
-            LOG.warn("Abort transaction failed, ignore, database id: {}, table id: {}, transaction id: {}, ",
+            LOG.warn("Abort transaction failed, database id: {}, table id: {}, transaction id: {}, ",
                     databaseId, tableId, transactionId, e);
+            TransactionState txnState = GlobalStateMgr.getServingState().getGlobalTransactionMgr()
+                    .getTransactionState(databaseId, transactionId);
+            if (txnState != null && txnState.getTransactionStatus() == TransactionStatus.PREPARE) {
+                return false;
+            }
         }
 
         removeRunningTasks();
+        return true;
     }
 
     private Pair<List<TabletCommitInfo>, List<TabletFailInfo>> getTabletsCommitInfo() {
@@ -1114,7 +1129,7 @@ public class ReplicationJob implements GsonPostProcessable {
 
     private void removeRunningTasks() {
         for (AgentTask task : runningTasks.values()) {
-            AgentTaskQueue.removeTask(task.getBackendId(), task.getTaskType(), task.getSignature());
+            AgentTaskQueue.removeTaskIfSame(task);
         }
         runningTasks.clear();
     }
@@ -1142,6 +1157,28 @@ public class ReplicationJob implements GsonPostProcessable {
         return runningTasks.isEmpty() && finishedTasks.isEmpty() && (taskNum == 0);
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * Drop the leader-session-only task bookkeeping so a re-elected leader in this same process
+     * re-drives the current state exactly like a freshly deserialized job ({@link #isCrashRecovery()}
+     * needs all three empty - leaving any one populated pins the job until the replication
+     * transaction times out, because demotion abandoned the queued agent tasks and their BE finish
+     * reports are dropped at the task-queue lookup). Journal-visible fields (state, transactionId,
+     * ...) are untouched. Called from ReplicationMgr.onStopped() on leader demotion.
+     */
+    protected synchronized void resetLeaderSessionTaskState() {
+        firstReplicateSnapshotFailure = null;
+        runningTasks.clear();
+        finishedTasks.clear();
+        taskNum = 0;
+    }
+
+    public ReplicationJob copyForPersist() {
+        return new ReplicationJob(this);
+    }
+
+>>>>>>> 6d787e8 ([BugFix] Abort lake replication on the first failed snapshot task (#87540))
     @Override
     public void gsonPostProcess() throws IOException {
         runningTasks = Maps.newConcurrentMap();

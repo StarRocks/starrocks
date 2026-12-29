@@ -213,8 +213,10 @@ inline std::string extract_uuid_from(std::string_view file_name) {
     return std::string(file_name.substr(uuid_start, uuid_length));
 }
 
-// Helper function to generate a new filename from old filename, which is used in shared-data cross cluster migration
+// Helper function to generate a new filename from old filename, which is used in shared-data cross cluster migration.
+// Newly copied SSTs are also scoped by txn_id so retries never share destination paths with an aborted worker's cleanup.
 inline std::string gen_filename_from(int64_t txn_id, std::string_view old_file_name) {
+<<<<<<< HEAD
     if (is_sst(old_file_name)) {
         // sst file's name will keep no change,
         return std::string(old_file_name);
@@ -222,6 +224,10 @@ inline std::string gen_filename_from(int64_t txn_id, std::string_view old_file_n
 
     if (UNLIKELY(!is_segment(old_file_name) && !is_del(old_file_name) && !is_delvec(old_file_name)) &&
         !is_cols(old_file_name)) {
+=======
+    if (UNLIKELY(!is_segment(old_file_name) && !is_del(old_file_name) && !is_delvec(old_file_name) &&
+                 !is_cols(old_file_name) && !is_idx(old_file_name) && !is_sst(old_file_name))) {
+>>>>>>> 6d787e8 ([BugFix] Abort lake replication on the first failed snapshot task (#87540))
         // not a valid file
         return {};
     }
