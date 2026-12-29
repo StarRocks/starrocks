@@ -397,8 +397,6 @@ class CreateTableGeoColumnTest {
         OlapTable table = (OlapTable) table("geo_nullability");
         int uid = table.getBaseColumn("g").getUniqueId();
         rejectAnalysis("ALTER TABLE geo_nullability ADD COLUMN (v INT, n GEOGRAPHY NOT NULL)", "must be nullable");
-        rejectAnalysis("ALTER TABLE geo_nullability MODIFY COLUMN g GEOGRAPHY NULL", "Cannot change nullability");
-        rejectAnalysis("ALTER TABLE geo_nullability MODIFY COLUMN g GEOGRAPHY", "Cannot change nullability");
         rejectAnalysis("ALTER TABLE geo_nullability MODIFY COLUMN p GEOGRAPHY NOT NULL", "Cannot change nullability");
         rejectAnalysis("ALTER TABLE geo_nullability MODIFY COLUMN g GEOGRAPHY NOT NULL DEFAULT NULL",
                 "Invalid default value for 'g'");

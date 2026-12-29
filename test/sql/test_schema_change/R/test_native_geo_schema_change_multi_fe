@@ -12,6 +12,14 @@ DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num
 INSERT INTO geo VALUES (1, 10);
 -- result:
 -- !result
+CREATE TABLE required_geo (id INT NOT NULL, g GEOGRAPHY NOT NULL, p GEOMETRY('EPSG:3857') NOT NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1', 'fast_schema_evolution'='true');
+-- result:
+-- !result
+INSERT INTO required_geo VALUES
+    (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT EMPTY', 'EPSG:3857'));
+-- result:
+-- !result
 observer: sync;
 -- result:
 -- !result
@@ -91,6 +99,28 @@ observer: [ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p)
 2	0101000000000000000000F03F0000000000000040	None	None
 3	0101000000000000000000F87F000000000000F87F	None	None
 4	None	010100000000000000000014400000000000001840	3857
+-- !result
+observer: ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NULL, MODIFY COLUMN p GEOMETRY('EPSG:3857') COMMENT 'optional';
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+observer: INSERT INTO required_geo VALUES (2, NULL, NULL);
+-- result:
+-- !result
+observer: [ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM required_geo ORDER BY id;
+-- result:
+1	0101000000000000000000F03F0000000000000040	0101000000000000000000F87F000000000000F87F	3857
+2	None	None	None
+-- !result
+observer: [ORDER]SELECT column_name, column_type, is_nullable, IF(column_name = 'p', column_comment, '-')
+FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'required_geo' ORDER BY ordinal_position;
+-- result:
+id	int(11)	NO	-
+g	GEOGRAPHY	YES	-
+p	GEOMETRY('EPSG:3857')	YES	optional
 -- !result
 CLEANUP {
     DROP DATABASE IF EXISTS default_catalog.geo_replay_${uuid0} FORCE;

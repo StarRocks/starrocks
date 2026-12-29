@@ -2308,7 +2308,7 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     private static void checkSchemaChangeAllowed(Column original, Column updated) throws DdlException {
-        if (updated.getType().isGeoType() && !updated.isKey() && !updated.isAllowNull()
+        if (updated.getType().isGeoType() && !updated.isAllowNull()
                 && (original == null || !original.getColumnId().equalsIgnoreCase(updated.getColumnId()))) {
             throw new DdlException(ColumnDefAnalyzer.ADDED_NATIVE_GEO_REQUIRES_NULLABLE);
         }

@@ -33,6 +33,20 @@ SELECT id, v, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(p)), HEX(ST_AsBinary(l)), 
 SELECT column_name, column_type, is_nullable
 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
 
+CREATE TABLE required_geo (id INT NOT NULL, v INT NOT NULL, g GEOGRAPHY NOT NULL, p GEOMETRY('EPSG:3857') NOT NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO required_geo VALUES
+    (1, 10, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (3 4)', 'EPSG:3857'));
+function: alter_and_wait("ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NULL COMMENT 'optional' AFTER id, MODIFY COLUMN p GEOMETRY('EPSG:3857')")
+function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NOT NULL", "Cannot change nullability of native GEO column 'g'")
+function: assert_query_error_contains("ALTER TABLE required_geo MODIFY COLUMN p GEOMETRY('EPSG:03857')", "Cannot change native GEO column")
+INSERT INTO required_geo (id, v, g, p) VALUES
+    (2, 20, NULL, NULL),
+    (3, 30, ST_GeogFromText('POINT EMPTY'), ST_GeomFromText('POINT EMPTY', 'EPSG:3857'));
+SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM required_geo ORDER BY id;
+SELECT column_name, column_type, is_nullable, IF(column_name = 'g', column_comment, '-')
+FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'required_geo' ORDER BY ordinal_position;
+
 CLEANUP {
     DROP DATABASE IF EXISTS default_catalog.geo_alter_${uuid0} FORCE;
 } END CLEANUP

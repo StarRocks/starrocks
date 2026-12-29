@@ -4,6 +4,10 @@ USE geo_replay_${uuid0};
 CREATE TABLE geo (id INT NOT NULL, v INT NULL)
 DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1', 'fast_schema_evolution'='true');
 INSERT INTO geo VALUES (1, 10);
+CREATE TABLE required_geo (id INT NOT NULL, g GEOGRAPHY NOT NULL, p GEOMETRY('EPSG:3857') NOT NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1', 'fast_schema_evolution'='true');
+INSERT INTO required_geo VALUES
+    (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT EMPTY', 'EPSG:3857'));
 observer: sync;
 
 observer: ALTER TABLE geo ADD COLUMN (g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL);
@@ -31,6 +35,13 @@ WHERE table_schema = DATABASE() AND table_name = 'geo' AND column_name = 'p';
 observer: [ORDER]SELECT id, p IS NULL FROM geo ORDER BY id;
 observer: INSERT INTO geo (id, v, p) VALUES (4, 40, ST_GeomFromText('POINT (5 6)', 'EPSG:03857'));
 observer: [ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM geo ORDER BY id;
+
+observer: ALTER TABLE required_geo MODIFY COLUMN g GEOGRAPHY NULL, MODIFY COLUMN p GEOMETRY('EPSG:3857') COMMENT 'optional';
+function: wait_alter_table_finish()
+observer: INSERT INTO required_geo VALUES (2, NULL, NULL);
+observer: [ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM required_geo ORDER BY id;
+observer: [ORDER]SELECT column_name, column_type, is_nullable, IF(column_name = 'p', column_comment, '-')
+FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'required_geo' ORDER BY ordinal_position;
 
 CLEANUP {
     DROP DATABASE IF EXISTS default_catalog.geo_replay_${uuid0} FORCE;

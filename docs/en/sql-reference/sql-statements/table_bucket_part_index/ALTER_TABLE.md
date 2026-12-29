@@ -525,10 +525,12 @@ or specify `DEFAULT NULL`. Existing rows read as SQL `NULL` for the added column
 Temporary tables do not support `ALTER TABLE`.
 
 Use `DROP COLUMN`, `RENAME COLUMN`, and column reordering with the usual `DUPLICATE KEY` table rules.
-To change a GEO column's position or comment with `MODIFY COLUMN`, keep its nullability and full GEO
-descriptor, including type and CRS. Include `NOT NULL` for an existing `NOT NULL` column and omit
-its default. `DEFAULT NULL` is allowed only for nullable columns. Type conversions, descriptor
-changes, and nullability changes are rejected. CRS identifiers are case-insensitive.
+Use `MODIFY COLUMN` to change a GEO column's position or comment or to make an existing `NOT NULL`
+GEO column nullable. Keep the full GEO descriptor, including the type and CRS. In a full
+`MODIFY COLUMN` definition, both explicit `NULL` and omission of the nullability attribute make the
+column nullable. To keep `NOT NULL`, specify it and omit the default. `DEFAULT NULL` is allowed
+only for nullable columns. Changing a nullable GEO column to `NOT NULL`, converting its type, or
+changing its descriptor is rejected. CRS identifiers are case-insensitive.
 `EPSG:3857` and `EPSG:03857` are distinct.
 
 #### Add a column to the specified location of the specified index

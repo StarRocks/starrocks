@@ -528,9 +528,11 @@ FE で [`enable_experimental_geo_table`](../../../administration/configuration/F
 一時テーブルでは `ALTER TABLE` はサポートされません。
 
 `DROP COLUMN`、`RENAME COLUMN`、列の並べ替えには、`DUPLICATE KEY` テーブルの通常の規則が適用されます。
-`MODIFY COLUMN` で GEO 列の位置やコメントを変更する場合、NULL 許容性と、型および CRS を含む GEO 記述子全体を維持してください。
-既存の `NOT NULL` 列では `NOT NULL` を明示し、デフォルト値を省略してください。`DEFAULT NULL` は NULL 許容列でのみ指定できます。
-型変換や、記述子または NULL 許容性の変更はサポートされません。CRS 識別子の大文字と小文字は区別されませんが、
+`MODIFY COLUMN` では、GEO 列の位置やコメントを変更したり、既存の `NOT NULL` の GEO 列で NULL を許容するように変更したりできます。
+型と CRS を含む GEO 記述子全体を維持してください。`MODIFY COLUMN` で列定義全体を指定する場合、`NULL` を明示した場合も、
+NULL 許容性の指定を省略した場合も、列は NULL を許容します。`NOT NULL` を維持するには、明示的に指定し、デフォルト値を省略します。
+`DEFAULT NULL` は NULL 許容列でのみ指定できます。NULL 許容の GEO 列を `NOT NULL` に変更することや、型変換、記述子の変更は
+サポートされません。CRS 識別子の大文字と小文字は区別されませんが、
 `EPSG:3857` と `EPSG:03857` は異なる CRS です。
 
 #### 指定されたインデックスの指定された位置に列を追加する

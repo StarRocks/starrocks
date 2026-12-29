@@ -1401,6 +1401,39 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "geog_explicit | GEOGRAPHY | true | false",
+            "geom_explicit | GEOMETRY('EPSG:3857') | true | true",
+            "geog_implicit | GEOGRAPHY | false | true",
+            "geom_implicit | GEOMETRY('EPSG:3857') | false | false"
+    })
+    public void testRelaxNativeGeoNullability(String suffix, String type, boolean explicitNull, boolean rename)
+            throws Exception {
+        String tableName = "geo_nullability_" + suffix;
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        Database db = state.getLocalMetastore().getDb("test");
+        OlapTable table = createGeoIdentityTable(db, tableName, type, rename);
+        Column original = table.getBaseColumn("x");
+        Assertions.assertFalse(original.isAllowNull());
+
+        AlterTableStmt stmt = analyzeGeoAlter("ALTER TABLE test." + tableName + " MODIFY COLUMN x " + type
+                + (explicitNull ? " NULL" : "") + " COMMENT 'optional' AFTER id");
+        SchemaChangeHandler handler = state.getSchemaChangeHandler();
+        SchemaChangeJobV2 job = Assertions.assertInstanceOf(SchemaChangeJobV2.class,
+                handler.analyzeAndCreateJob(stmt.getAlterClauseList(), db, table));
+        List<Column> schema = job.indexMetaIdToSchema.values().iterator().next();
+        Assertions.assertEquals(List.of("id", "x", "v"),
+                schema.stream().map(c -> Column.removeNamePrefix(c.getName())).toList());
+        Column updated = schema.get(1);
+        Assertions.assertTrue(updated.isAllowNull());
+        Assertions.assertEquals("optional", updated.getComment());
+        Assertions.assertEquals(original.getColumnId(), updated.getColumnId());
+        Assertions.assertEquals(original.getUniqueId(), updated.getUniqueId());
+        Assertions.assertEquals(original.getType(), updated.getType());
+        Assertions.assertFalse(table.getBaseColumn("x").isAllowNull());
+    }
+
+    @ParameterizedTest
     @MethodSource("compoundAlterWithNullableNewColumn")
     public void testAllowNullableColumnAddedByCompoundAlter(String clauses, Type type, String comment,
                                                           List<String> columnNames) throws Exception {

@@ -793,7 +793,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         if (allowNativeGeo) {
             KeysType keysType = isOlap ? ((OlapTable) table).getKeysType() : null;
             ColumnDefAnalyzer.validateNativeGeoColumn(column, isOlap, keysType);
-            if (addingColumn && !column.isAllowNull() && !column.isKey()) {
+            if (addingColumn && !column.isAllowNull()) {
                 throw new SemanticException(ColumnDefAnalyzer.ADDED_NATIVE_GEO_REQUIRES_NULLABLE, column.getPos());
             }
             if (!Strings.isNullOrEmpty(rollupName)) {
@@ -1207,7 +1207,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             throw new SemanticException(String.format("Cannot change native GEO column '%s' from %s to %s",
                     columnDef.getName(), original.getType().toSql(), columnDef.getType().toSql()), columnDef.getPos());
         }
-        if (original.isAllowNull() != columnDef.isAllowNull()) {
+        if (original.isAllowNull() && !columnDef.isAllowNull()) {
             throw new SemanticException("Cannot change nullability of native GEO column '" + columnDef.getName() + "'",
                     columnDef.getPos());
         }
