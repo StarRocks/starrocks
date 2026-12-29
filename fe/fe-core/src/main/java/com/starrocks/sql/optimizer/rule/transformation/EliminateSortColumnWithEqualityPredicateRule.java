@@ -15,12 +15,8 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
-<<<<<<< HEAD
-import com.starrocks.analysis.BinaryType;
-=======
 import com.google.common.collect.Maps;
-import com.starrocks.sql.ast.expression.BinaryType;
->>>>>>> b4d27b4 ([BugFix] Do not turn a RANK TopN into a LIMIT when all sort columns are pinned (#88454))
+import com.starrocks.analysis.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
