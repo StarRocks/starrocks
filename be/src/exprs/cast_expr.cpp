@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
+
 #include "exprs/cast_expr_tpl.hpp"
 #include "exprs/clone_expr.h"
 
@@ -52,7 +54,15 @@ static bool checks_decimal_precision(const TExprNode& node) {
     return node.__isset.cast_decimal_check_precision && node.cast_decimal_check_precision;
 }
 
+static bool type_contains_geo(const TypeDescriptor& type) {
+    return type.is_geo_type() || std::any_of(type.children.begin(), type.children.end(), type_contains_geo);
+}
+
 StatusOr<ColumnPtr> MustNullExpr::evaluate_checked(ExprContext* context, Chunk* ptr) {
+    if (type_contains_geo(_type)) {
+        // The exchange receiver uses the standard constant NULL even when the slot has a nested GEO type.
+        return ColumnHelper::create_const_null_column(ptr == nullptr ? 1 : ptr->num_rows());
+    }
     // only null
     auto column = ColumnHelper::create_column(_type, true);
     column->append_nulls(1);

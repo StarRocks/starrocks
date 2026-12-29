@@ -24,6 +24,7 @@
 #include "column/struct_column.h"
 #include "exprs/cast_expr.h"
 #include "exprs/column_ref.h"
+#include "runtime/serde/protobuf_chunk_serde.h"
 #include "testutil/column_test_helper.h"
 #include "testutil/type_test_helper.h"
 
@@ -130,13 +131,46 @@ TEST_P(GeoNullCastTest, ScalarNull) {
             auto result = cast(nulls(size), TypeDescriptor(from), geo_type(), true);
             ASSERT_TRUE(result.ok()) << result.status();
             EXPECT_EQ(size, result.value()->size());
-            EXPECT_TRUE(result.value()->is_constant());
-            check_geo(result.value());
+            EXPECT_TRUE(result.value()->only_null());
+            check_geo(ColumnHelper::unfold_const_column(geo_type(), size, *result));
         }
         auto result = cast(ConstColumn::create(nulls(1), 5), TypeDescriptor(from), geo_type());
         ASSERT_TRUE(result.ok()) << result.status();
         EXPECT_EQ(5, result.value()->size());
-        check_geo(result.value());
+        EXPECT_TRUE(result.value()->only_null());
+        check_geo(ColumnHelper::unfold_const_column(geo_type(), 5, *result));
+    }
+}
+
+TEST_P(GeoNullCastTest, ExchangePreservesColumnAfterNullCast) {
+    const auto geo = geo_type();
+    for (const auto& target : {geo, array_type(geo), TypeDescriptor::create_map_type(TYPE_INT_DESC, geo),
+                               struct_type(geo), array_type(struct_type(array_type(geo)))}) {
+        SCOPED_TRACE(target.debug_string());
+        auto result = cast(nulls(3), TypeDescriptor(TYPE_NULL), target);
+        ASSERT_TRUE(result.ok()) << result.status();
+        Chunk chunk;
+        chunk.append_column(*result, 0);
+        chunk.append_column(ColumnTestHelper::build_column<int32_t>({17, 23, 42}), 1);
+
+        auto wire = serde::ProtobufChunkSerde::serialize(chunk);
+        ASSERT_TRUE(wire.ok()) << wire.status();
+        // Query exchange gets slot types from the plan and physical column flags from the sender.
+        serde::ProtobufChunkMeta meta;
+        meta.types = {target, TYPE_INT_DESC};
+        meta.slot_id_to_index = chunk.get_slot_id_to_index_map();
+        meta.is_nulls.assign(wire->is_nulls().begin(), wire->is_nulls().end());
+        meta.is_consts.assign(wire->is_consts().begin(), wire->is_consts().end());
+        int64_t consumed = 0;
+        auto decoded = serde::ProtobufChunkDeserializer(meta).deserialize(wire->data(), &consumed);
+        ASSERT_TRUE(decoded.ok()) << decoded.status();
+        EXPECT_EQ(wire->serialized_size(), consumed);
+        ASSERT_EQ(3, decoded->num_rows());
+        EXPECT_TRUE(decoded->get_column_by_slot_id(0)->only_null());
+        const auto& ids = decoded->get_column_by_slot_id(1);
+        for (size_t row = 0; row < ids->size(); ++row) {
+            EXPECT_EQ(chunk.get_column_by_slot_id(1)->get(row).get_int32(), ids->get(row).get_int32());
+        }
     }
 }
 
