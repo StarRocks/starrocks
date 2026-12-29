@@ -101,6 +101,72 @@ TEST_F(ColumnHelperTest, ColumnBuilderReleaseNullableColumnDoesNotCopy) {
     EXPECT_FALSE(built->has_null());
 }
 
+// release(is_const) returns what build(is_const) does, but hands over the builder's own columns.
+TEST_F(ColumnHelperTest, ColumnBuilderReleaseDoesNotCopy) {
+    const bool saved = config::enable_cow_optimization;
+    DeferOp restore([saved] { config::enable_cow_optimization = saved; });
+    config::enable_cow_optimization = false;
+
+    {
+        // No NULL: the data column itself.
+        ColumnBuilder<TYPE_VARCHAR> builder(2);
+        builder.append(Slice("v1"));
+        builder.append(Slice("v2"));
+        const Column* data = builder.data_column_raw_ptr();
+        auto released = std::move(builder).release(false);
+        EXPECT_EQ(data, released.get());
+        EXPECT_FALSE(released->is_nullable());
+        ASSERT_EQ(2, released->size());
+        EXPECT_EQ("v1", released->get(0).get_slice().to_string());
+        EXPECT_EQ("v2", released->get(1).get_slice().to_string());
+    }
+    {
+        // With a NULL: both columns, in a NullableColumn.
+        ColumnBuilder<TYPE_VARCHAR> builder(2);
+        builder.append(Slice("v1"));
+        builder.append_null();
+        const Column* data = builder.data_column_raw_ptr();
+        const Column* nulls = builder.null_column_raw_ptr();
+        auto released = std::move(builder).release(false);
+        ASSERT_TRUE(released->is_nullable());
+        const auto* nullable = down_cast<const NullableColumn*>(released.get());
+        EXPECT_EQ(data, nullable->data_column().get());
+        EXPECT_EQ(nulls, nullable->null_column().get());
+        ASSERT_EQ(2, released->size());
+        EXPECT_FALSE(released->is_null(0));
+        EXPECT_TRUE(released->is_null(1));
+        EXPECT_TRUE(released->has_null());
+    }
+    {
+        // Constant: the data column, in a ConstColumn.
+        ColumnBuilder<TYPE_VARCHAR> builder(1);
+        builder.append(Slice("v1"));
+        const Column* data = builder.data_column_raw_ptr();
+        auto released = std::move(builder).release(true);
+        ASSERT_TRUE(released->is_constant());
+        EXPECT_FALSE(released->only_null());
+        EXPECT_EQ(data, down_cast<const ConstColumn*>(released.get())->data_column().get());
+        ASSERT_EQ(1, released->size());
+        EXPECT_EQ("v1", released->get(0).get_slice().to_string());
+    }
+    {
+        // Constant NULL.
+        ColumnBuilder<TYPE_VARCHAR> builder(1);
+        builder.append_null();
+        auto released = std::move(builder).release(true);
+        ASSERT_TRUE(released->is_constant());
+        EXPECT_TRUE(released->only_null());
+        EXPECT_EQ(1, released->size());
+    }
+    {
+        // Empty.
+        ColumnBuilder<TYPE_VARCHAR> builder(0);
+        auto released = std::move(builder).release(false);
+        EXPECT_FALSE(released->is_nullable());
+        EXPECT_EQ(0, released->size());
+    }
+}
+
 // A const column may report size 1 for a chunk of N rows; the row count comes from a non-const column (RB-1379).
 TEST_F(ColumnHelperTest, num_packed_rows_with_size_one_const) {
     auto const_data = Int32Column::create();
