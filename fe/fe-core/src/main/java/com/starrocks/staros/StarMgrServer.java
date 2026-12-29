@@ -24,6 +24,7 @@ import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.ha.StateChangeExecution;
 import com.starrocks.journal.CheckpointWorker;
+import com.starrocks.journal.JournalException;
 import com.starrocks.journal.StarMgrCheckpointWorker;
 import com.starrocks.journal.bdbje.BDBEnvironment;
 import com.starrocks.lake.StarOSAgent;
@@ -382,6 +383,10 @@ public class StarMgrServer {
 
     public long getReplayId() {
         return getJournalSystem().getReplayId();
+    }
+
+    public long getLastCommittedJournalId() throws JournalException {
+        return getJournalSystem().getJournal().getLastCommittedJournalId();
     }
 
     public CheckpointController getCheckpointController() {

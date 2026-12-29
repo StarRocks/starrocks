@@ -1784,6 +1784,15 @@ This topic introduces the following types of FE configurations:
 - Description: When enabled, the FE will perform local evaluation for the system table `task_runs` in `TaskRunsSystemTable.supportFeEvaluation`. FE-side evaluation is only allowed for conjunctive equality predicates comparing a column to a constant and is limited to the columns `QUERY_ID` and `TASK_NAME`. Enabling this improves performance for targeted lookups by avoiding broader scans or additional remote processing; disabling it forces the planner to skip FE evaluation for `task_runs`, which may reduce predicate pruning and affect query latency for those filters.
 - Introduced in: v3.3.13, v3.4.3, v3.5.0
 
+### `enable_wait_for_leader_journal_on_startup`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Whether a follower or observer FE that has just started waits until it has replayed all metadata changes that the leader FE had committed when this FE connected to it, before it opens its service ports. In a shared-data cluster, this includes the metadata of StarMgr. The wait ensures that queries on this FE do not miss data that was already visible before the restart. If the leader FE is lost before this FE has received these changes, this FE waits until a new leader FE is elected. Set this item to `false` only if the FE does not open its service ports although the leader FE is running. For example, on Kubernetes, an FE that was down for a long time may need more time to replay these changes than the startup probe allows, and is then terminated repeatedly. In this case, first increase `startupProbeFailureSeconds` in the StarRocksCluster resource, and set this item to `false` only if that is not enough. If this item is set to `false`, the FE opens its service ports as soon as its metadata is within the delay allowed by `meta_delay_toleration_second`. Until it has replayed these changes, queries on it can miss data without returning an error. The HTTP and MySQL ports are closed during the wait. Therefore, you must set this item in **fe.conf** and restart the FE.
+- Introduced in: v26.3.3, v26.4
+
 ### `heartbeat_mgr_blocking_queue_size`
 
 - Default: 1024
@@ -1913,7 +1922,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: The maximum duration by which the metadata on the follower and observer FEs can lag behind that on the leader FE. Unit: seconds. If this duration is exceeded, the non-leader FEs stops providing services.
+- Description: The maximum duration by which the metadata on the follower and observer FEs can lag behind that on the leader FE. Unit: seconds. If this duration is exceeded, the non-leader FEs stops providing services. A follower or observer FE that has just started can keep its service ports closed even within this duration. For more information, see `enable_wait_for_leader_journal_on_startup`.
 - Introduced in: -
 
 ### `meta_freshness_check_interval_ms`

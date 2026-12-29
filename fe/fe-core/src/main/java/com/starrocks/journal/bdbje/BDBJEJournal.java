@@ -36,11 +36,17 @@ package com.starrocks.journal.bdbje;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.sleepycat.bind.tuple.TupleBinding;
+import com.sleepycat.je.Cursor;
+import com.sleepycat.je.CursorConfig;
 import com.sleepycat.je.Database;
+import com.sleepycat.je.DatabaseConfig;
 import com.sleepycat.je.DatabaseEntry;
 import com.sleepycat.je.DatabaseException;
+import com.sleepycat.je.LockConflictException;
+import com.sleepycat.je.LockMode;
 import com.sleepycat.je.OperationStatus;
 import com.sleepycat.je.Transaction;
+import com.sleepycat.je.TransactionConfig;
 import com.starrocks.common.Pair;
 import com.starrocks.common.io.DataOutputBuffer;
 import com.starrocks.journal.Journal;
@@ -163,6 +169,69 @@ public class BDBJEJournal implements Journal {
             long maxJournalId = dbNumberName + database.count() - 1;
             return Pair.create(minJournalId, maxJournalId);
         }
+    }
+
+    @Override
+    public long getLastCommittedJournalId() throws JournalException {
+        List<Long> dbNames = getDatabaseNames();
+        if (dbNames == null) {
+            throw new JournalException("bdb environment is closing");
+        }
+        if (dbNames.isEmpty()) {
+            return -1L;
+        }
+        long lastDbName = dbNames.get(dbNames.size() - 1);
+        // The newest journals, or the newest database, can belong to a transaction that is still open. Skip them instead of
+        // waiting for their locks: if the leader was lost in the middle of that transaction, it stays open until there is
+        // another leader. The leader can also be writing journals again because their first commit got too few
+        // acknowledgements. They do not count either: nobody has been told yet that they are written.
+        TransactionConfig noWait = new TransactionConfig().setReadOnly(true).setReadCommitted(true).setNoWait(true);
+        Transaction reader = null;
+        try {
+            reader = bdbEnvironment.getReplicatedEnvironment().beginTransaction(null, noWait);
+            return getLastCommittedJournalId(lastDbName, reader);
+        } catch (LockConflictException e) {
+            return lastDbName - 1; // the database is still locked by the transaction that creates it
+        } catch (DatabaseException e) {
+            JournalException exception = new JournalException("failed to read the last committed journal id: " + e.getMessage());
+            exception.initCause(e);
+            throw exception;
+        } finally {
+            if (reader != null) {
+                reader.abort();
+            }
+        }
+    }
+
+    private long getLastCommittedJournalId(long dbName, Transaction noWaitReader) {
+        DatabaseConfig readOnly = new DatabaseConfig().setTransactional(true).setReadOnly(true);
+        DatabaseEntry theKey = new DatabaseEntry();
+        DatabaseEntry theData = new DatabaseEntry();
+        theData.setPartial(0, 0, true); // only the key is needed
+        try (Database database = bdbEnvironment.getReplicatedEnvironment().openDatabase(
+                    noWaitReader, getFullDatabaseName(dbName), readOnly);
+                Cursor cursor = database.openCursor(noWaitReader, CursorConfig.READ_UNCOMMITTED)) {
+            OperationStatus status = cursor.getLast(theKey, theData, LockMode.READ_UNCOMMITTED);
+            while (status == OperationStatus.SUCCESS && !isCommitted(database, noWaitReader, theKey, theData)) {
+                status = cursor.getPrev(theKey, theData, LockMode.READ_UNCOMMITTED);
+            }
+            return status == OperationStatus.SUCCESS
+                    ? TupleBinding.getPrimitiveBinding(Long.class).entryToObject(theKey)
+                    : dbName - 1; // nothing has been committed since the database was rolled
+        }
+    }
+
+    private static boolean isCommitted(Database database, Transaction noWaitReader, DatabaseEntry key, DatabaseEntry data) {
+        try {
+            return database.get(noWaitReader, key, data, LockMode.DEFAULT) == OperationStatus.SUCCESS;
+        } catch (LockConflictException e) {
+            return false; // still locked by the transaction that writes it
+        }
+    }
+
+    @Override
+    public boolean hasReceivedLeaderJournals() {
+        return bdbEnvironment.hasReceivedLeaderCommits();
     }
 
     @Override

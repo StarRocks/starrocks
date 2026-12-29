@@ -1783,6 +1783,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 启用后，FE 将在 `TaskRunsSystemTable.supportFeEvaluation` 中对系统表 `task_runs` 执行本地评估。FE 侧评估仅允许用于将列与常量进行比较的合取相等谓词，并且仅限于 `QUERY_ID` 和 `TASK_NAME` 列。启用此功能可提高定向查找的性能，避免更广泛的扫描或额外的远程处理；禁用它会强制规划器跳过对 `task_runs` 的 FE 评估，这可能会减少谓词剪枝并影响这些过滤器的查询延迟。
 - 引入版本: v3.3.13, v3.4.3, v3.5.0
 
+### `enable_wait_for_leader_journal_on_startup`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: 刚启动的 Follower 或 Observer FE 是否先回放完它连接到 Leader FE 时 Leader FE 已提交的全部元数据变更，再打开服务端口。在存算分离集群中，也包括 StarMgr 的元数据。这样可以保证在该 FE 上执行的查询不会漏掉重启之前已经可见的数据。如果该 FE 还没有收到这些变更，集群就失去了 Leader FE，该 FE 会一直等到选出新的 Leader FE。仅当 Leader FE 正常运行、而该 FE 一直不打开服务端口时，才将此项设置为 `false`。例如，在 Kubernetes 上，停机很久的 FE 可能在回放完这些变更之前被启动探针反复终止。此时请先调大 StarRocksCluster 资源中的 `startupProbeFailureSeconds`，仍然不够时再将此项设置为 `false`。设置为 `false` 后，只要该 FE 的元数据落后时间不超过 `meta_delay_toleration_second`，它就会打开服务端口；在回放完这些变更之前，在该 FE 上执行的查询可能漏掉数据，并且不报错。等待期间 HTTP 端口和 MySQL 端口都是关闭的，因此必须在 **fe.conf** 中设置此项，并重启该 FE。
+- 引入版本: v26.3.3, v26.4
+
 ### `heartbeat_mgr_blocking_queue_size`
 
 - 默认值: 1024
@@ -1912,7 +1921,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: Yes
-- 描述: Follower 和 Observer FE 上的元数据可以比 Leader FE 上的元数据落后最长时间。单位：秒。如果超过此持续时间，非 Leader FE 将停止提供服务。
+- 描述: Follower 和 Observer FE 上的元数据可以比 Leader FE 上的元数据落后最长时间。单位：秒。如果超过此持续时间，非 Leader FE 将停止提供服务。即使没有超过此持续时间，刚启动的 Follower 或 Observer FE 也可能暂不打开服务端口，请参见 `enable_wait_for_leader_journal_on_startup`。
 - 引入版本: -
 
 ### `meta_freshness_check_interval_ms`
