@@ -17,6 +17,7 @@ package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -64,8 +65,14 @@ public class JoinCommutativityRule extends TransformationRule {
 
     public boolean check(final OptExpression input, OptimizerContext context) {
         LogicalJoinOperator joinOperator = input.getOp().cast();
-        return joinOperator.getJoinHint().isEmpty() &&
+        return isCommutableByHint(joinOperator.getJoinHint()) &&
                 (joinOperator.getTransformMask() != JoinReorderProperty.COMMUTATIVITY_MASK);
+    }
+
+    // A join hint pins the join order, except the commutative shuffle hint, which only pins the distribution.
+    // Swapping the sides keeps the hint, so the swapped join is still a shuffle join.
+    public static boolean isCommutableByHint(String joinHint) {
+        return joinHint.isEmpty() || HintNode.HINT_JOIN_SHUFFLE_COMMUTATIVE.equals(joinHint);
     }
 
     public static OptExpression commuteRightSemiAntiJoin(OptExpression input) {
