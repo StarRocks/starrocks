@@ -30,6 +30,12 @@ class FilesClause(ClauseElement):
 
     Usage is through descending classes FilesSource and FilesTarget.
 
+    The storage, format and options classes take the common properties as named arguments, named as StarRocks
+    reads them, and write any other keyword argument as a property verbatim. That sets a property the client has
+    no argument for, or one StarRocks adds later, such as ``CSVFormat(**{"csv.skip_header": "1"})`` for a name
+    that isn't a Python identifier. StarRocks ignores a property it doesn't know, so check the name against the
+    FILES() reference. Set each property one way, as a named argument or as a keyword argument, not both.
+
     """
     __visit_name__ = 'files'
 
@@ -330,7 +336,8 @@ class FilesFormat(ClauseElement):
     __visit_name__ = "files_format"
     __format_type__ = None
 
-    def __init__(self, compression: Compression|str = None, **kwargs):
+    def __init__(self, compression: Compression | str | None = None, **kwargs: Any) -> None:
+        """Write the format, the compression, and each keyword argument verbatim; see :class:`FilesClause`."""
         self.options = dict()
         if self.__format_type__:
             self.options['format'] = self.__format_type__
@@ -339,6 +346,7 @@ class FilesFormat(ClauseElement):
                 self.options["compression"] = compression.value
             else:
                 self.options["compression"] = compression
+        self.options.update(kwargs)
 
     def __repr__(self):
         """
