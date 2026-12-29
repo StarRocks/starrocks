@@ -1282,4 +1282,32 @@ public class TablePruningTest extends TablePruningTestBase {
             starRocksAssert.dropTable("rbo_expr_predicate_test");
         }
     }
+
+    @Test
+    public void testRboJoinReorderWithPushedDownJoinExpression() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE rbo_reorder_fact (k BIGINT NOT NULL, c1 INT) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        starRocksAssert.withTable("CREATE TABLE rbo_reorder_wide (k BIGINT NOT NULL, c1 INT, v BIGINT SUM) " +
+                "AGGREGATE KEY(k, c1) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        starRocksAssert.withTable("CREATE TABLE rbo_reorder_dim (k BIGINT NOT NULL, c1 INT, c2 VARCHAR(20)) " +
+                "PRIMARY KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        // t1.c1 = t2.k needs a cast on t1.c1, which the reorder pushes down to the scan of t1.
+        String sql = "SELECT COUNT(t2.c1), SUM(CASE WHEN t0.c1 = 1 THEN 1 ELSE 0 END) " +
+                "FROM rbo_reorder_fact t0 JOIN rbo_reorder_wide t1 ON t0.k = t1.k " +
+                "JOIN rbo_reorder_dim t2 ON t1.c1 = t2.k WHERE t2.c2 IS NOT NULL";
+        try {
+            ctx.getSessionVariable().setEnableRboTablePrune(true);
+            // The order of the tables without constraints depends on identity hash codes, so plan the query many
+            // times to cover all the orders.
+            for (int i = 0; i < 30; i++) {
+                String plan = UtFrameUtils.getFragmentPlan(ctx, sql);
+                Assertions.assertTrue(plan.contains("rbo_reorder_wide"), plan);
+            }
+        } finally {
+            ctx.getSessionVariable().setEnableRboTablePrune(false);
+            starRocksAssert.dropTable("rbo_reorder_fact");
+            starRocksAssert.dropTable("rbo_reorder_wide");
+            starRocksAssert.dropTable("rbo_reorder_dim");
+        }
+    }
 }

@@ -38,6 +38,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SessionVariableConstants;
+import com.starrocks.qe.VariableVarConverters;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectList;
@@ -193,6 +194,11 @@ public class SetStmtAnalyzer {
                         Long.toString(ParseUtil.analyzeDataVolume(resolvedExpression.getStringValue())));
                 checkRangeLongVariable(resolvedExpression, SessionVariable.EXEC_MEM_LIMIT,
                         SessionVariable.MIN_EXEC_MEM_LIMIT, null);
+            }
+
+            if (variable.equalsIgnoreCase(SessionVariable.THRIFT_PLAN_PROTOCOL)) {
+                resolvedExpression = new StringLiteral(VariableVarConverters.convert(
+                        SessionVariable.THRIFT_PLAN_PROTOCOL, resolvedExpression.getStringValue()));
             }
         } catch (StarRocksException e) {
             throw new SemanticException(e.getMessage());
