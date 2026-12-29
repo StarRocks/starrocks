@@ -1241,10 +1241,16 @@ public class IcebergMetadata implements ConnectorMetadata {
         List<RemoteMetaSplit> remoteMetaSplits = new ArrayList<>();
         IcebergTable icebergTable = (IcebergTable) getTable(new ConnectContext(), dbName, tableName);
         org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
+        // Read from the table metadata, so they have rows even when main has no snapshot
+        boolean tableMetadataOnly = metadataTableType == MetadataTableType.METADATA_LOG_ENTRIES
+                || metadataTableType == MetadataTableType.REFS
+                || metadataTableType == MetadataTableType.SNAPSHOTS;
         if (snapshotId == -1) {
             Snapshot currentSnapshot = currentSnapshotOrFail(icebergTable);
             if (currentSnapshot == null) {
-                return IcebergMetaSpec.EMPTY;
+                if (!tableMetadataOnly) {
+                    return IcebergMetaSpec.EMPTY;
+                }
             } else {
                 snapshotId = currentSnapshot.snapshotId();
             }
