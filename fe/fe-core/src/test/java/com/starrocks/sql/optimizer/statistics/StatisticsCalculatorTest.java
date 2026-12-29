@@ -811,12 +811,11 @@ public class StatisticsCalculatorTest {
             }
         };
 
-        // the connector is not asked about a predicate without a subfield path
+        // a metadata table has no ANALYZE statistics, so the connector is not asked about either predicate
         ScalarOperator onColumn = new BinaryPredicateOperator(BinaryType.EQ, contentRef, ConstantOperator.createInt(0));
-        // partition.dt = 1 asks it, and is estimated without ANALYZE statistics
+        // partition.dt = 1 is estimated without ANALYZE statistics
         ScalarOperator onSubfield = new BinaryPredicateOperator(BinaryType.EQ,
                 new SubfieldOperator(partitionRef, IntegerType.INT, List.of("dt")), ConstantOperator.createInt(1));
-        int expectedAsked = 0;
         for (ScalarOperator predicate : List.of(onColumn, onSubfield)) {
             LogicalMetadataScanOperator scan = new LogicalMetadataScanOperator(table,
                     Map.of(contentRef, content, partitionRef, partition),
@@ -826,7 +825,7 @@ public class StatisticsCalculatorTest {
             ExpressionContext expressionContext = new ExpressionContext(groupExpression);
             new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
             Assertions.assertEquals(1, expressionContext.getStatistics().getOutputRowCount(), 0.001);
-            Assertions.assertEquals(expectedAsked++, asked.get());
+            Assertions.assertEquals(0, asked.get());
         }
     }
 
