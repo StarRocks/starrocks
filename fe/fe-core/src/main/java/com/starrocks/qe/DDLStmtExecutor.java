@@ -982,7 +982,7 @@ public class DDLStmtExecutor {
         public ShowResultSet visitAdminSetReplicaStatusStatement(AdminSetReplicaStatusStmt stmt,
                                                                  ConnectContext context) {
             if (stmt.isBatch()) {
-                var result = context.getGlobalStateMgr().getLocalMetastore().setReplicaStatusBatch(stmt);
+                var result = context.getGlobalStateMgr().getLocalMetastore().setReplicaStatusBatch(stmt, context);
                 ShowResultSetMetaData metadata = ShowResultSetMetaData.builder()
                         .addColumn(new Column("Updated", IntegerType.BIGINT))
                         .addColumn(new Column("Unchanged", IntegerType.BIGINT))
