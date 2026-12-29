@@ -22,8 +22,8 @@
 #include <vector>
 
 #include "base/string/string_parser.hpp"
-#include "base/utility/defer_op.h"
 #include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/column_access_path.h"
@@ -2421,8 +2421,8 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
         return Status::OK();
     };
     const int32_t threshold = config::lake_tablet_num_rows_parallel_load_threshold;
-    ThreadPool* pool = RuntimeEnv::GetInstance() != nullptr ? RuntimeEnv::GetInstance()->load_segment_thread_pool()
-                                                             : nullptr;
+    ThreadPool* pool =
+            RuntimeEnv::GetInstance() != nullptr ? RuntimeEnv::GetInstance()->load_segment_thread_pool() : nullptr;
     if (threshold <= 0 || scan_ranges.size() < static_cast<size_t>(threshold) || pool == nullptr) {
         for (size_t i = 0; i < scan_ranges.size(); ++i) {
             RETURN_IF_ERROR(read_one(i));
@@ -2433,7 +2433,8 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
     // One task per tablet: on a cold node each read is a remote GET (or, for bundled metadata, a read and parse of
     // the partition's bundle file, which concurrent reads of one partition share). The pool threads do not see this
     // thread's scoped context, so each task carries the query's remote read context and memory tracker.
-    const RemoteReadContext remote_read = ScopedRemoteReadContext::or_current(query_remote_read_context(_runtime_state));
+    const RemoteReadContext remote_read =
+            ScopedRemoteReadContext::or_current(query_remote_read_context(_runtime_state));
     MemTracker* mem_tracker = CurrentThread::mem_tracker();
     std::vector<std::future<Status>> futures;
     futures.reserve(scan_ranges.size());
