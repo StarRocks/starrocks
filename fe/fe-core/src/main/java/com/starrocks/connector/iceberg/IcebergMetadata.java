@@ -640,13 +640,13 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (icebergTable.hasPartitionTransformedEvolution()) {
                 return false;
             }
+            Expression pushableExpr = Expressions.alwaysTrue();
             if (!residual.pushable.isEmpty()) {
                 // Strict conversion: a non-cast conjunct that cannot be converted/bound must make metadata delete
                 // ineligible. Non-strict convert would silently skip it and still return alwaysTrue, so
                 // selectsPartitions could wrongly pass and the skipped conjunct would be ignored at execution ->
                 // whole-file over-delete. On null (some pushable conjunct is unconvertible) fall back to row-level.
-                Expression pushableExpr = new ScalarOperatorToIcebergExpr().convertStrict(residual.pushable,
-                        new ScalarOperatorToIcebergExpr.IcebergContext(nativeTable.schema().asStruct()));
+                pushableExpr = IcebergDeletePredicates.convert(residual.pushable, nativeTable.schema());
                 if (pushableExpr == null || !ExpressionUtil.selectsPartitions(pushableExpr, nativeTable, caseSensitive)) {
                     return false;
                 }
@@ -660,6 +660,12 @@ public class IcebergMetadata implements ConnectorMetadata {
                 if (Utils.hasNonDeterministicFunc(conjunct) || !PartitionCastPredicatePruner.isDecidable(conjunct)) {
                     return false;
                 }
+            }
+            // executeMetadataDelete removes the files the residual is TRUE on and keeps those it is FALSE or NULL on.
+            // A file it cannot decide on (e.g. CAST('a' AS DATE) IS NULL, which the FE does not fold, or a NULL
+            // partition value) would be kept although the DELETE may have to remove its rows: delete row by row.
+            if (hasUndecidedFile(icebergTable, pushableExpr, residual.residual)) {
+                return false;
             }
             // Whole predicate is partition level and deterministic; the matching partitions are deleted
             // file-by-file in executeMetadataDelete after StarRocks-side residual evaluation.
@@ -775,8 +781,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             // Strict conversion, consistent with canDeleteUsingMetadata: an unconvertible pushable conjunct must
             // not be silently dropped (that would ignore it and over-delete). canDeleteUsingMetadata already
             // guarantees non-null here; guard defensively.
-            Expression pushableExpr = new ScalarOperatorToIcebergExpr().convertStrict(residual.pushable,
-                    new ScalarOperatorToIcebergExpr.IcebergContext(nativeTbl.schema().asStruct()));
+            Expression pushableExpr = IcebergDeletePredicates.convert(residual.pushable, nativeTbl.schema());
             if (pushableExpr == null) {
                 ConnectorMetricsMgr.increaseDeleteTotalFail(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
                         "Unconvertible pushable predicate for metadata delete", deleteType);
@@ -791,10 +796,18 @@ public class IcebergMetadata implements ConnectorMetadata {
                     CloseableIterator<FileScanTask> taskIterator = tasks.iterator()) {
                 while (taskIterator.hasNext()) {
                     FileScanTask task = taskIterator.next();
-                    if (PartitionCastPredicatePruner.partitionDefinitelyMatches(residual.residual,
-                            icebergPartitionValues(task, icebergTable))) {
+                    Map<String, String> partitionValues = icebergPartitionValues(task, icebergTable);
+                    if (PartitionCastPredicatePruner.partitionDefinitelyMatches(residual.residual, partitionValues)) {
                         deleteFiles.deleteFile(task.file());
                         matchedFiles++;
+                    } else if (PartitionCastPredicatePruner.partitionMayMatch(residual.residual, partitionValues)) {
+                        // a file added after planning (see canDeleteUsingMetadata): fail rather than keep its rows
+                        ConnectorMetricsMgr.increaseDeleteTotalFail(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                                "Predicate cannot be decided on a partition for metadata delete", deleteType);
+                        ConnectorMetricsMgr.increaseDeleteDurationMs(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                                System.currentTimeMillis() - startMs, deleteType);
+                        throw new StarRocksConnectorException("Cannot metadata-delete on %s.%s: the predicate " +
+                                "cannot be decided on the partition of %s", dbName, tableName, task.file().location());
                     }
                 }
             } catch (IOException e) {
@@ -874,17 +887,37 @@ public class IcebergMetadata implements ConnectorMetadata {
         notifyOthersFeTableChanged(dbName, tableName);
     }
 
+    // Whether a file kept by `pushableExpr` has a partition the residual conjuncts are neither definitely TRUE nor
+    // definitely not TRUE on.
+    private static boolean hasUndecidedFile(IcebergTable table, Expression pushableExpr, List<ScalarOperator> residual) {
+        // close the iterator too: some scans stop their planning workers only then
+        try (CloseableIterable<FileScanTask> tasks = table.getNativeTable().newScan()
+                .filter(pushableExpr).caseSensitive(false).ignoreResiduals().planFiles();
+                CloseableIterator<FileScanTask> taskIterator = tasks.iterator()) {
+            while (taskIterator.hasNext()) {
+                FileScanTask task = taskIterator.next();
+                Map<String, String> partitionValues = icebergPartitionValues(task, table);
+                if (!PartitionCastPredicatePruner.partitionDefinitelyMatches(residual, partitionValues)
+                        && PartitionCastPredicatePruner.partitionMayMatch(residual, partitionValues)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (IOException e) {
+            LOG.warn("Failed to plan files for metadata delete", e);
+            return true;
+        }
+    }
+
     /**
-     * Helper method to convert ScalarOperator to Iceberg Expression.
-     * Returns null if conversion fails.
+     * The DELETE predicate as an Iceberg expression that whole files are removed by: TRUE only where the predicate is
+     * TRUE (see {@link IcebergDeletePredicates}). Returns null if conversion fails.
      */
     private Expression convertScalarOperatorToIcebergExpr(ScalarOperator predicate, Schema schema) {
         if (predicate == null) {
             return Expressions.alwaysTrue();
         }
-        ScalarOperatorToIcebergExpr.IcebergContext icebergContext =
-                new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
-        return new ScalarOperatorToIcebergExpr().convertStrict(Collections.singletonList(predicate), icebergContext);
+        return IcebergDeletePredicates.convert(Collections.singletonList(predicate), schema);
     }
 
     @Override
