@@ -582,7 +582,7 @@ Status SegmentMetaCollecter::_collect_count_for_default_column(ColumnId cid, Col
                 fmt::format("invalid nonexistent column({}) without default value.", tablet_column->name()));
     }
 
-    bool is_null_default = !tablet_column->has_default_value();
+    bool is_null_default = !tablet_column->old_rows_read_default();
     column->append_datum(int64_t(is_null_default ? 0 : _segment->num_rows()));
     return Status::OK();
 }
