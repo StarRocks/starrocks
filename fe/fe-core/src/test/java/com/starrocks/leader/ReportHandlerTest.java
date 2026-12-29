@@ -75,6 +75,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -502,29 +503,51 @@ public class ReportHandlerTest {
     }
 
     @Test
-    public void testTabletDropDelay() throws InterruptedException {
+    public void testTabletDropDelay() throws ReflectiveOperationException {
         long tabletId = 100001;
         long backendId = 100002;
-        Config.tablet_report_drop_tablet_delay_sec = 3;
+        Field field = ReportHandler.class.getDeclaredField("TABLET_TO_DROP_TIME");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Table<Long, Long, Long> dropTimes = (Table<Long, Long, Long>) field.get(null);
 
-        boolean ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertFalse(ready);
+        long originalDelaySec = Config.tablet_report_drop_tablet_delay_sec;
+        Long originalDeadline = dropTimes.get(tabletId, backendId);
+        try {
+            dropTimes.remove(tabletId, backendId);
+            Config.tablet_report_drop_tablet_delay_sec = 60;
+            for (int round = 0; round < 2; round++) {
+                long delayMs = TimeUnit.SECONDS.toMillis(Config.tablet_report_drop_tablet_delay_sec);
+                long earliest = System.currentTimeMillis() + delayMs;
+                boolean ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
+                long latest = System.currentTimeMillis() + delayMs;
+                Assertions.assertFalse(ready);
+                Long deadline = dropTimes.get(tabletId, backendId);
+                Assertions.assertNotNull(deadline);
+                Assertions.assertTrue(earliest <= deadline && deadline <= latest,
+                        "Expected drop deadline in [" + earliest + ", " + latest + "], got " + deadline);
 
-        Thread.sleep(1000);
-        ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertFalse(ready);
+                if (round == 0) {
+                    // Changing the delay exposes a reset even if both reports arrive in the same millisecond.
+                    Config.tablet_report_drop_tablet_delay_sec = 90;
+                    Assertions.assertTrue(System.currentTimeMillis() < deadline);
+                    Assertions.assertFalse(ReportHandler.checkReadyToBeDropped(tabletId, backendId));
+                    Assertions.assertEquals(deadline, dropTimes.get(tabletId, backendId));
+                }
 
-        Thread.sleep(3000);
-        ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertTrue(ready);
-
-        // check map is cleaned
-        ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertFalse(ready);
-
-        Thread.sleep(4000);
-        ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertTrue(ready);
+                // Expire only this entry and let the handler remove it.
+                dropTimes.put(tabletId, backendId, System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(1));
+                Assertions.assertTrue(ReportHandler.checkReadyToBeDropped(tabletId, backendId));
+                Assertions.assertFalse(dropTimes.contains(tabletId, backendId));
+            }
+        } finally {
+            Config.tablet_report_drop_tablet_delay_sec = originalDelaySec;
+            if (originalDeadline == null) {
+                dropTimes.remove(tabletId, backendId);
+            } else {
+                dropTimes.put(tabletId, backendId, originalDeadline);
+            }
+        }
     }
 
     @Test

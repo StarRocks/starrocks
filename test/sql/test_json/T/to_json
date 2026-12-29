@@ -17,6 +17,23 @@ select to_json(c1) from t0 order by c0;
 
 SELECT to_json(row(1, 1));
 SELECT to_json(NULL);
+SELECT to_json([1, NULL, 3]);
+SELECT to_json(CAST([] AS ARRAY<INT>));
+SELECT to_json([[1, NULL], [], [2, 3]]);
+SELECT to_json(CAST(NULL AS ARRAY<INT>));
+
+CREATE TABLE `t1` (
+  `c0` int(11) NULL,
+  `c1` array<int(11)> NULL,
+  `c2` array<struct<k int(11), v varchar(10)>> NULL,
+  `c3` array<map<varchar(10), int(11)>> NULL
+)
+DUPLICATE KEY(`c0`);
+
+INSERT INTO t1 VALUES (1, [1, NULL, 3], [row(1, 'a'), NULL], [map{'x': 1}, map{'y': NULL}]), (2, [], [], []), (3, NULL, NULL, NULL), (4, [NULL], [NULL], [NULL]);
+
+select c0, to_json(c1), to_json(c2), to_json(c3) from t1 order by c0;
+select /*+SET_VAR(sql_mode='ONLY_FULL_GROUP_BY')*/ c0, to_json([map{if(c0 = 1, NULL, 'k'): c0}]) from t1 order by c0;
 
 select /*+SET_VAR(sql_mode='ONLY_FULL_GROUP_BY,ALLOW_THROW_EXCEPTION')*/ to_json(map{null:null});
 select /*+SET_VAR(sql_mode='ONLY_FULL_GROUP_BY')*/ to_json(map{null:null});

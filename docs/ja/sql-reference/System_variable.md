@@ -423,6 +423,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **データ型**: Int
 * **導入バージョン**: v2.5
 
+### connector_scan_use_query_mem_ratio
+
+* **説明**: 外部テーブルをクエリする際に、スキャンオペレーターが使用できるメモリの、クエリメモリ制限に対する最大比率。I/O タスクはファイルを読み取る前に、推定メモリ使用量を予約します。予約できない場合、その I/O タスクは他の I/O タスクがメモリを解放するまで待機します。Parquet および ORC の Native Reader と Paimon の Native Reader では、変数 `enable_connector_adaptive_io_tasks` の設定に関係なくこの制限が適用されます。その他の Reader では、この変数が `true` の場合にのみ適用されます。`0` に設定するとこのチェックは無効になり、I/O タスクの同時実行数はクエリメモリ制限全体に基づいて計算されます。
+* **デフォルト**: 0.3
+* **データ型**: Double
+* **導入バージョン**: v2.5
+
 ### connector_sink_compression_codec
 
 * **説明**: Hive テーブルまたは Iceberg テーブルにデータを書き込む際、または Files() でデータをエクスポートする際に使用される圧縮アルゴリズムを指定します。このパラメータは、以下の状況でのみ有効になります：

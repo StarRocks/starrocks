@@ -677,7 +677,8 @@ StatusOr<TabletMetadataPtr> TabletManager::get_partial_tablet_metadata(int64_t t
 
 Status TabletManager::cache_tablet_metadata(const TabletMetadataPtr& metadata) {
     auto metadata_location = tablet_metadata_location(metadata->id(), metadata->version());
-    if (auto ptr = _metacache->lookup_tablet_metadata(MetacacheKey::tablet_metadata(metadata_location));
+    if (auto ptr = _metacache->lookup_tablet_metadata(MetacacheKey::tablet_metadata(metadata_location),
+                                                      /*count_stats=*/false);
         ptr != nullptr) {
         return Status::OK();
     }
@@ -1368,7 +1369,10 @@ StatusOr<TabletMetadataPtr> TabletManager::get_single_tablet_metadata_impl(int64
                                                                            const std::shared_ptr<FileSystem>& fs) {
     auto tablet_path = tablet_metadata_location(tablet_id, version);
     if (!cache_opts.skip_meta_cache) {
-        if (auto ptr = _metacache->lookup_tablet_metadata(MetacacheKey::tablet_metadata(tablet_path)); ptr != nullptr) {
+        // Not counted: get_tablet_metadata_impl() has already counted its own lookup of this key.
+        if (auto ptr = _metacache->lookup_tablet_metadata(MetacacheKey::tablet_metadata(tablet_path),
+                                                          /*count_stats=*/false);
+            ptr != nullptr) {
             return ptr;
         }
     }

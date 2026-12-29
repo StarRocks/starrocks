@@ -296,7 +296,7 @@ CONF_mInt32(lake_replication_max_parallel_files_per_tablet, "4");
 // Minimum number of files required to enable parallel copy in lake-to-lake replication.
 // Set to 0 to force disable parallel copy.
 CONF_mInt32(lake_replication_parallel_copy_min_file_count, "2");
-// Allow compatible scalar add/drop histories in shared-data replication snapshots.
+// Allow compatible value column add/drop histories in shared-data replication snapshots.
 CONF_mBool(lake_replication_enable_light_schema_change, "false");
 // Number of threads in the dedicated thread pool used by lake replication for per-file copy.
 // The fixed default bounds per-copy read buffers independently of CPU count. 0 means
@@ -402,6 +402,9 @@ CONF_mInt32(max_scan_key_num, "1024");
 CONF_mInt32(max_pushdown_conditions_per_column, "1024");
 // (Advanced) Maximum size of per-query receive-side buffer.
 CONF_mInt32(exchg_node_buffer_size_bytes, "10485760");
+// Exchanges whose rows a LIMIT above them can use at once (ExchangeNode::exchanges_feeding_limit) hand received
+// chunks to the consumer without batching. Read when a fragment is prepared; false restores batching for new queries.
+CONF_mBool(enable_exchange_eager_delivery_under_limit, "true");
 // The block_size every block allocate for sorter.
 CONF_Int32(sorter_block_size, "8388608");
 
@@ -639,7 +642,7 @@ CONF_mInt32(pk_index_large_sstable_bloom_filter_bits_per_key, "10");
 // Prefix-compress the index block of new shared-data primary key index sstables (restart interval 16 instead of 1).
 // It shrinks the index block that stays in memory; a lookup of a key that is not in the sstable costs a little more.
 // Readers of every version accept both layouts.
-CONF_mBool(enable_pk_index_sstable_index_block_prefix_compression, "false");
+CONF_mBool(enable_pk_index_sstable_index_block_prefix_compression, "true");
 // Compaction score ratio for primary key index in shared-data mode.
 // E.g. if we have N fileset, the compaction score will be N * pk_index_compaction_score_ratio
 // Default is 1.5.
@@ -969,9 +972,11 @@ CONF_mBool(enable_lake_segment_metadata_filter, "true");
 // those whose data pages are all dictionary-encoded -- asynchronously, without waiting for them. The reads then join
 // those fills instead of fetching one page after another. The bitmap index lookups of EQ and IN predicates likewise
 // ask for the dictionary pages of all their values at once, and then for the pages of all the bitmaps they selected,
-// before reading them. Takes effect only for queries and only while the remote I/O scheduler is enabled and
-// initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed, the scan reads its index pages
-// as before. Independent of lake_scan_parallel_segment_open.
+// before reading them. So do the row lookups of a global late materialization: they ask for the ordinal index roots
+// and dictionary pages of the looked-up columns of all the segments they read, and then for the pages that hold the
+// looked-up rows, before reading any segment. Takes effect only for queries and only while the remote I/O scheduler is
+// enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed, the scan or lookup
+// reads its pages as before. Independent of lake_scan_parallel_segment_open.
 CONF_mBool(lake_scan_warm_index, "true");
 
 // When a prepared-split scan's main morsel queue is momentarily empty (its seed page-pruning is still

@@ -14,6 +14,7 @@
 package com.starrocks.connector.paimon;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.Config;
 import com.starrocks.connector.statistics.ConnectorMetadataSummary;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
@@ -47,6 +48,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -126,6 +129,40 @@ public class PaimonPartitionSummariesTest {
         statistics = count(summary, isNull);
         assertEquals(1, statistics.getOutputRowCount(), 0.1);
         assertTrue(statistics.getAppliedConjuncts().contains(isNull));
+    }
+
+    // over the limit the greatest partitions are kept and the others counted by their first value
+    @Test
+    public void testTooManyPartitions(@TempDir java.nio.file.Path dir) throws Exception {
+        FileStoreTable table = table(dir);
+        long maxPartitions = Config.connector_metadata_summary_max_partitions_per_table;
+        try {
+            Config.connector_metadata_summary_max_partitions_per_table = 1;
+            IdentityPartitionSummary summary = PaimonPartitionSummaries.build(table,
+                    table.snapshotManager().latestSnapshotId());
+            assertEquals(1, summary.partitionCount());
+            assertEquals(7, summary.totalRows());
+            assertEquals(5, count(summary, BinaryPredicateOperator.ge(Y, ConstantOperator.createVarchar("2025")))
+                    .getOutputRowCount(), 0.1);
+            assertEquals(1, count(summary, new IsNullPredicateOperator(Y)).getOutputRowCount(), 0.1);
+            assertNull(count(summary, BinaryPredicateOperator.eq(DT, date(1))));
+        } finally {
+            Config.connector_metadata_summary_max_partitions_per_table = maxPartitions;
+        }
+    }
+
+    // the histogram sample is sized on the records of the latest snapshot; a table without one has none
+    @Test
+    public void testRowCountForSampling(@TempDir java.nio.file.Path dir) throws Exception {
+        PaimonTable table = new PaimonTable("catalog", "db", "t", List.of(), table(dir));
+        assertTrue(table.supportsHistogramStatistics());
+        assertTrue(table.capsStatisticsScans());
+        assertEquals(7, table.metadataRowCountForSampling().getAsDouble(), 0.1);
+
+        PaimonTable systemTable = new PaimonTable();
+        assertFalse(systemTable.supportsHistogramStatistics());
+        assertFalse(systemTable.capsStatisticsScans());
+        assertEquals(0, systemTable.metadataRowCountForSampling().getAsDouble(), 0.1);
     }
 
     @Test

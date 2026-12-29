@@ -675,8 +675,7 @@ StatusOr<CompactionPolicyPtr> CompactionPolicy::create(TabletManager* tablet_mgr
         // A column-mode update or ADD INDEX that lands on an input segment between pick and publish makes the
         // conflict check drop the rewrite of that one child, while a split of a tablet with a separate sort key
         // needs every child to switch to its rewritten files together. Keep refusing DCG and IDG for that shape.
-        if (tablet_metadata->schema().keys_type() == PRIMARY_KEYS &&
-            TabletSchema::create(tablet_metadata->schema())->has_separate_sort_key()) {
+        if (TabletSchema::create(tablet_metadata->schema())->has_separate_primary_sort_key()) {
             if ((tablet_metadata->has_dcg_meta() && !tablet_metadata->dcg_meta().dcgs().empty()) ||
                 (tablet_metadata->has_idg_meta() && !tablet_metadata->idg_meta().idgs().empty())) {
                 return Status::NotSupported("unshare compaction does not support DCG or IDG metadata yet");

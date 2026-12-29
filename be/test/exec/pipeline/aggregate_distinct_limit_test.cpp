@@ -264,6 +264,32 @@ TEST_F(AggregateDistinctLimitTest, WithoutLimitNoChunkFinishesTheSink) {
     }
 }
 
+// The query cache gives every tablet a lane with its own aggregator, all created by one factory, and populates what a
+// lane outputs as the complete result of its tablet. So a pre-cache sink ignores the LIMIT: neither its own keys nor
+// those of the other lanes may stop it. The aggregator that merges the lanes stops as usual.
+TEST_F(AggregateDistinctLimitTest, PreCacheSinksKeepEveryKeyOfTheirTablet) {
+    for (AggrMode mode : {AM_BLOCKING_PRE_CACHE, AM_BLOCKING_POST_CACHE}) {
+        const bool pre_cache = mode == AM_BLOCKING_PRE_CACHE;
+        SCOPED_TRACE(pre_cache ? "pre-cache" : "post-cache");
+        auto factory = blocking_sink_factory(/*limit=*/2, /*share_limit=*/true);
+        auto aggregators =
+                std::static_pointer_cast<AggregateDistinctBlockingSinkOperatorFactory>(factory)->aggregator_factory();
+        aggregators->set_aggr_mode(mode);
+        auto first = prepared(factory->create(/*dop=*/2, /*driver_sequence=*/0));
+        auto second = prepared(factory->create(/*dop=*/2, /*driver_sequence=*/1));
+
+        for (int64_t key : {1, 2, 3}) {
+            ASSERT_OK(first->push_chunk(_state, chunk_of(key, 10)));
+        }
+        EXPECT_EQ(!pre_cache, first->is_finished());
+        EXPECT_EQ(!pre_cache, second->is_finished());
+        EXPECT_EQ(size_t(pre_cache ? 3 : 2), aggregators->get_or_create(0)->hash_set_variant().size());
+
+        ASSERT_OK(second->push_chunk(_state, chunk_of(1, 10)));
+        EXPECT_EQ(size_t(pre_cache ? 1 : 0), aggregators->get_or_create(1)->hash_set_variant().size());
+    }
+}
+
 // With spilling, the source of a spilled aggregation restores its keys from the spill only, and a spillable sink
 // spills the keys of a chunk after push_chunk returns, which it skips once the sink is finished. So once the
 // aggregation has spilled, the chunk that fills the LIMIT must not finish the sink: its keys would never be spilled,

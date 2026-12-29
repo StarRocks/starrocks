@@ -25,6 +25,8 @@ import com.starrocks.qe.ShowExecutor;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableStmt;
+import com.starrocks.sql.ast.CreateTemporaryTableAsSelectStmt;
+import com.starrocks.sql.ast.CreateTemporaryTableStmt;
 import com.starrocks.sql.ast.ShowStmt;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.type.GeoType;
@@ -59,9 +61,11 @@ class CreateTableGeoColumnTest {
     private static final String DB = "geo_ddl";
     private static final String DUPLICATE = " DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1";
     private static final String REPLICATION = " PROPERTIES('replication_num'='1')";
-    private static final String CREATE = "CREATE TABLE %s (id BIGINT NOT NULL, location GEOGRAPHY NULL,"
-            + " shape GEOMETRY('EpSg:03857') NULL, custom_shape GEOMETRY('Local:City') NULL DEFAULT NULL)"
+    private static final String CREATE = "CREATE TABLE %s (id BIGINT NOT NULL, location GEOGRAPHY NOT NULL,"
+            + " shape GEOMETRY('EpSg:03857') NOT NULL, custom_shape GEOMETRY('Local:City') NOT NULL,"
+            + " optional_location GEOGRAPHY, optional_shape GEOMETRY('EPSG:3857') NULL DEFAULT NULL)"
             + DUPLICATE + REPLICATION;
+    private static final String CREATE_TEMPORARY = CREATE.replaceFirst("^CREATE TABLE", "CREATE TEMPORARY TABLE");
     private static ConnectContext context;
     private static StarRocksAssert sql;
     private boolean previousGate;
@@ -90,20 +94,26 @@ class CreateTableGeoColumnTest {
     @Test
     void createsNativeGeoColumnsWithCanonicalDescriptors() throws Exception {
         sql.withTable(CREATE.formatted("locations"));
-        checkGeoColumns(table("locations"));
+        checkGeoColumns(table("locations").getBaseSchema());
 
-        List<String> types = List.of("bigint", "geography", "geometry('epsg:03857')", "geometry('local:city')");
-        assertEquals(types, show("DESC locations").stream().map(row -> row.get(1)).toList());
-        assertEquals(types, show("DESC locations ALL").stream().map(row -> row.get(3)).toList());
+        List<String> types = List.of("bigint", "geography", "geometry('epsg:03857')", "geometry('local:city')",
+                "geography", "geometry('epsg:3857')");
+        List<String> nullables = List.of("NO", "NO", "NO", "NO", "YES", "YES");
+        List<List<String>> desc = show("DESC locations");
+        List<List<String>> descAll = show("DESC locations ALL");
+        assertEquals(types, desc.stream().map(row -> row.get(1)).toList());
+        assertEquals(types, descAll.stream().map(row -> row.get(3)).toList());
+        assertEquals(nullables, desc.stream().map(row -> row.get(2)).toList());
+        assertEquals(nullables, descAll.stream().map(row -> row.get(4)).toList());
 
         String ddl = show("SHOW CREATE TABLE locations").get(0).get(1);
-        assertTrue(ddl.contains("`location` GEOGRAPHY"), ddl);
-        assertTrue(ddl.contains("`shape` GEOMETRY('EPSG:03857')"), ddl);
-        assertTrue(ddl.contains("`custom_shape` GEOMETRY('LOCAL:CITY')"), ddl);
+        assertTrue(ddl.contains("`location` GEOGRAPHY NOT NULL"), ddl);
+        assertTrue(ddl.contains("`shape` GEOMETRY('EPSG:03857') NOT NULL"), ddl);
+        assertTrue(ddl.contains("`custom_shape` GEOMETRY('LOCAL:CITY') NOT NULL"), ddl);
 
         assertTrue(ddl.startsWith("CREATE TABLE `locations`"), ddl);
         sql.withTable(ddl.replaceFirst("^CREATE TABLE `locations`", "CREATE TABLE `locations_copy`"));
-        checkGeoColumns(table("locations_copy"));
+        checkGeoColumns(table("locations_copy").getBaseSchema());
     }
 
     @Test
@@ -116,23 +126,30 @@ class CreateTableGeoColumnTest {
         assertNotEquals(table.getColumn("epsg4326").getType(), table.getColumn("crs84").getType());
     }
 
-    private static void checkGeoColumns(Table table) {
-        checkColumn(table.getColumn("location"), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326));
-        checkColumn(table.getColumn("shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857));
-        checkColumn(table.getColumn("custom_shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null));
+    private static void checkGeoColumns(List<Column> columns) {
+        assertEquals(List.of("id", "location", "shape", "custom_shape", "optional_location", "optional_shape"),
+                columns.stream().map(Column::getName).toList());
+        GeoTypeDescriptor geog = new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326);
+        checkColumn(columns.get(1), geog, false);
+        checkColumn(columns.get(2), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857), false);
+        checkColumn(columns.get(3), new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null), false);
+        checkColumn(columns.get(4), geog, true);
+        checkColumn(columns.get(5), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:3857", 3857), true);
     }
 
-    private static void checkColumn(Column column, GeoTypeDescriptor descriptor) {
+    private static void checkColumn(Column column, GeoTypeDescriptor descriptor, boolean nullable) {
         GeoType type = assertInstanceOf(GeoType.class, column.getType());
         assertFalse(type.isSupported());
         assertFalse(column.isKey());
-        assertTrue(column.isAllowNull());
+        assertEquals(nullable, column.isAllowNull());
+        assertEquals(nullable, column.toThrift().isIs_allow_null());
         assertNull(column.getDefaultValue());
         assertEquals(descriptor, type.getGeoDescriptor());
         assertEquals(descriptor, assertInstanceOf(GeoType.class,
                 TypeDeserializer.fromThrift(column.toThrift().getType_desc())).getGeoDescriptor());
-        assertEquals(descriptor, assertInstanceOf(GeoType.class,
-                Column.fromProto(column.toProto()).getType()).getGeoDescriptor());
+        Column restored = Column.fromProto(column.toProto());
+        assertEquals(nullable, restored.isAllowNull());
+        assertEquals(descriptor, assertInstanceOf(GeoType.class, restored.getType()).getGeoDescriptor());
     }
 
     @ParameterizedTest
@@ -141,9 +158,14 @@ class CreateTableGeoColumnTest {
         setRunMode(mode);
         Config.enable_experimental_geo_table = false;
         for (String type : List.of("GEOGRAPHY", "GEOMETRY('EPSG:03857')")) {
-            rejectCreate(AnalysisException.class, "CREATE TABLE rejected (id BIGINT NOT NULL, g " + type + ")"
-                    + DUPLICATE + REPLICATION, "Unsupported data type: " + type);
+            for (String modifier : List.of("", " NOT NULL")) {
+                String definition = " rejected (id BIGINT NOT NULL, g " + type + modifier + ")" + DUPLICATE + REPLICATION;
+                rejectCreate(AnalysisException.class, "CREATE TABLE" + definition, "Unsupported data type: " + type);
+                rejectCreate(AnalysisException.class, "CREATE TEMPORARY TABLE" + definition, "Unsupported data type: " + type);
+            }
         }
+        rejectAnalysis("CREATE TEMPORARY TABLE rejected AS SELECT 1 AS id, CAST(NULL AS GEOGRAPHY) AS g",
+                "Unsupported data type: GEOGRAPHY");
     }
 
     @ParameterizedTest
@@ -157,7 +179,9 @@ class CreateTableGeoColumnTest {
             "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) ORDER BY(g) | Sort key column[g]",
             "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) PARTITION BY (g) DISTRIBUTED BY HASH(id) | Invalid partition column 'g'",
             "(id BIGINT, g GEOGRAPHY, INDEX idx(g) USING BITMAP) DUPLICATE KEY(id) | is not supported in bitmap index",
-            "(id BIGINT, g GEOGRAPHY NOT NULL) DUPLICATE KEY(id) | Native GEO value columns must be nullable",
+            "(id BIGINT, g GEOGRAPHY NOT NULL DEFAULT NULL) DUPLICATE KEY(id) | Invalid default value for 'g'",
+            "(id BIGINT, g GEOMETRY('EPSG:3857') NOT NULL DEFAULT (NULL)) DUPLICATE KEY(id) | only support DEFAULT NULL",
+            "(id BIGINT, g GEOGRAPHY NOT NULL DEFAULT 'x') DUPLICATE KEY(id) | only support DEFAULT NULL",
             "(id BIGINT, g GEOGRAPHY DEFAULT 'x') DUPLICATE KEY(id) | only support DEFAULT NULL",
             "(id BIGINT, g GEOGRAPHY AS ST_GeogFromText('POINT (1 2)')) DUPLICATE KEY(id) | Generated columns cannot",
             "(id BIGINT, g ARRAY<GEOGRAPHY>) DUPLICATE KEY(id) | Nested GEO columns",
@@ -169,6 +193,7 @@ class CreateTableGeoColumnTest {
         for (String mode : List.of("shared_nothing", "shared_data")) {
             setRunMode(mode);
             rejectCreate(AnalysisException.class, "CREATE TABLE rejected " + definition + REPLICATION, message);
+            rejectCreate(AnalysisException.class, "CREATE TEMPORARY TABLE rejected " + definition + REPLICATION, message);
         }
     }
 
@@ -191,12 +216,51 @@ class CreateTableGeoColumnTest {
                 + " PROPERTIES('replication_num'='1','bloom_filter_columns'='g')", "Invalid bloom filter column 'g'");
     }
 
+    @Test
+    void rejectsNativeGeoInExternalTables() {
+        String message = "Native GEO columns require an internal OLAP table";
+        rejectAnalysis("CREATE TABLE rejected (id BIGINT, g GEOGRAPHY) ENGINE=mysql", message);
+        rejectAnalysis("CREATE EXTERNAL TABLE rejected (id BIGINT, g GEOGRAPHY)" + DUPLICATE, message);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"shared_nothing", "shared_data"})
-    void rejectsTemporaryNativeGeoTables(String mode) {
+    void analyzesTemporaryNativeGeoColumns(String mode) throws Exception {
         setRunMode(mode);
-        rejectAnalysis(CREATE.formatted("temporary_geo").replaceFirst("^CREATE TABLE", "CREATE TEMPORARY TABLE"),
-                "Native GEO columns require a permanent internal OLAP table");
+        CreateTemporaryTableStmt stmt = assertInstanceOf(CreateTemporaryTableStmt.class,
+                UtFrameUtils.parseStmtWithNewParser(CREATE_TEMPORARY.formatted("temporary_geo"), context));
+        assertEquals(context.getSessionId(), stmt.getSessionId());
+        checkGeoColumns(stmt.getColumns());
+    }
+
+    @Test
+    void analyzesTemporaryNativeGeoCtas() throws Exception {
+        sql.withTable(CREATE.formatted("temporary_ctas_source"));
+        for (String mode : List.of("shared_nothing", "shared_data")) {
+            setRunMode(mode);
+            CreateTemporaryTableAsSelectStmt ctas = assertInstanceOf(CreateTemporaryTableAsSelectStmt.class,
+                    UtFrameUtils.parseStmtWithNewParser("CREATE TEMPORARY TABLE temporary_ctas" + DUPLICATE
+                            + " AS SELECT id, location, shape, custom_shape, optional_location, optional_shape "
+                            + "FROM temporary_ctas_source", context));
+            CreateTemporaryTableStmt target = assertInstanceOf(CreateTemporaryTableStmt.class, ctas.getCreateTableStmt());
+            assertEquals(context.getSessionId(), target.getSessionId());
+            List<Column> source = table("temporary_ctas_source").getBaseSchema();
+            assertFalse(ctas.getQueryStatement().getQueryRelation().getRelationFields().getAllFields().get(1).isNullable());
+            assertEquals(source.stream().map(Column::getType).toList(),
+                    target.getColumns().stream().map(Column::getType).toList());
+            assertTrue(target.getColumns().subList(1, source.size()).stream().allMatch(Column::isAllowNull));
+        }
+    }
+
+    @Test
+    void rejectsAlterOfTemporaryNativeGeoTable() throws Exception {
+        sql.withTemporaryTable(CREATE_TEMPORARY.formatted("temporary_geo_alter"));
+        try {
+            rejectAnalysis("ALTER TABLE temporary_geo_alter ADD COLUMN ordinary INT",
+                    "temporary table doesn't support alter table statement");
+        } finally {
+            sql.dropTemporaryTable("temporary_geo_alter", true);
+        }
     }
 
     @Test
@@ -204,12 +268,7 @@ class CreateTableGeoColumnTest {
         setRunMode("shared_data");
         CreateTableStmt statement = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(
                 CREATE.formatted("lake_locations"), context);
-        List<Column> columns = statement.getColumns();
-        assertEquals(List.of("id", "location", "shape", "custom_shape"),
-                columns.stream().map(Column::getName).toList());
-        checkColumn(columns.get(1), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326));
-        checkColumn(columns.get(2), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857));
-        checkColumn(columns.get(3), new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null));
+        checkGeoColumns(statement.getColumns());
     }
 
     private static void setRunMode(String mode) {
@@ -258,6 +317,8 @@ class CreateTableGeoColumnTest {
     void otherDdlCannotUseTheCreateTableGate() throws Exception {
         sql.withTable(CREATE.formatted("geo_source"));
         rejectAnalysis("CREATE TABLE rejected LIKE geo_source", "CREATE TABLE LIKE does not support native GEO columns");
+        rejectAnalysis("CREATE TEMPORARY TABLE rejected LIKE geo_source",
+                "CREATE TABLE LIKE does not support native GEO columns");
         rejectAnalysis("ALTER TABLE geo_source ADD COLUMN g GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
         rejectAnalysis("ALTER TABLE geo_source MODIFY COLUMN location GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
         assertNull(table("rejected"));

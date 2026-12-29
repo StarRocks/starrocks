@@ -91,7 +91,8 @@ public class RelationFields {
      */
     public List<Field> resolveFields(SlotRef name) {
         if (resolveStruct) {
-            return allFields.stream().filter(x -> x.canResolve(name)).collect(Collectors.toList());
+            return dropArrayJoinShadowed(
+                    allFields.stream().filter(x -> x.canResolve(name)).collect(Collectors.toList()));
         }
         // Resolve the slot based on column name first, then table name
         // For the case a table with thousands of columns, resolve by table name could not reduce the cardinality,
@@ -107,10 +108,22 @@ public class RelationFields {
                         .filter(field -> field.getRelationAlias() == null)
                         .collect(toImmutableList());
             }
-            return resolved;
+            return dropArrayJoinShadowed(resolved);
         } else {
-            return resolved.stream().filter(input -> input.canResolve(name)).collect(toImmutableList());
+            return dropArrayJoinShadowed(
+                    resolved.stream().filter(input -> input.canResolve(name)).collect(toImmutableList()));
         }
+    }
+
+    // When a name matches both an ARRAY JOIN output and the left-side column it shadows, it means the
+    // ARRAY JOIN output. A name that matches only the shadowed column (e.g. qualified with its table) keeps it.
+    private static List<Field> dropArrayJoinShadowed(List<Field> resolved) {
+        if (resolved.size() <= 1 || resolved.stream().noneMatch(Field::isShadowedByArrayJoin)) {
+            return resolved;
+        }
+        List<Field> unshadowed =
+                resolved.stream().filter(field -> !field.isShadowedByArrayJoin()).collect(toImmutableList());
+        return unshadowed.isEmpty() ? resolved : unshadowed;
     }
 
     public RelationFields joinWith(RelationFields other) {

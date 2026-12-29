@@ -153,6 +153,8 @@ StarRocks 提供内置索引，包括前缀索引、Ordinal 索引和 ZoneMap �
 - [CREATE TABLE LIKE](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_LIKE.md)
 - [DROP TABLE](../sql-reference/sql-statements/table_bucket_part_index/DROP_TABLE.md)
 
+`CREATE TEMPORARY TABLE` 和临时 CTAS 支持在 `DUPLICATE KEY` 表中创建[实验性原生 GEO 值列](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#实验性原生-geo-列)。
+
 :::note
 
 与其他类型的内表类似，临时表必须在属于在 Default Catalog 内的特定 Database 下创建。但由于临时表基于 Session，因此命名时不受唯一性约束。您可以在不同 Session 中创建同名临时表，或创建与其他内表同名的临时表。

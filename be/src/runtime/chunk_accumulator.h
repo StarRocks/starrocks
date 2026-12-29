@@ -38,6 +38,8 @@ public:
     void reset();
     void finalize();
     bool empty() const;
+    // Include the partial chunk that finalize() would make available to pull().
+    bool has_pending_data() const { return _tmp_chunk != nullptr || !_output.empty(); }
     bool reach_limit() const;
     Status push(ChunkPtr&& chunk);
     ChunkPtr pull();

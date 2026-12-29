@@ -29,6 +29,7 @@ import com.starrocks.common.StarRocksException;
 import com.starrocks.common.TimeoutException;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.LogUtil;
+import com.starrocks.common.util.SqlCredentialRedactor;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.lake.LakeTableHelper;
 import com.starrocks.load.EtlJobType;
@@ -628,7 +629,7 @@ public class TransactionStmtExecutor {
             coord.setLoadJobId(jobId);
 
             QeProcessorImpl.QueryInfo queryInfo =
-                    new QeProcessorImpl.QueryInfo(context, originStmt.originStmt, coord);
+                    new QeProcessorImpl.QueryInfo(context, SqlCredentialRedactor.redact(originStmt.originStmt), coord);
             QeProcessorImpl.INSTANCE.registerQuery(context.getExecutionId(), queryInfo);
 
             coord.exec();

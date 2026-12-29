@@ -138,6 +138,15 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                 maxSize, enableListNamesCache, avroSchemaResolver);
     }
 
+    /** The metastore under this cache and those it wraps: for a background read that must not fill them. */
+    IHiveMetastore uncached() {
+        IHiveMetastore uncached = metastore;
+        while (uncached instanceof CachingHiveMetastore caching) {
+            uncached = caching.metastore;
+        }
+        return uncached;
+    }
+
     public static class PartitionStatisticsLoader implements AsyncCacheLoader<HivePartitionName, HivePartitionStats> {
         protected final CachingHiveMetastore metastore;
 

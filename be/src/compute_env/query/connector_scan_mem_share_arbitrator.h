@@ -41,7 +41,10 @@ struct ConnectorScanOperatorMemShareArbitrator {
     ConnectorScanOperatorMemShareArbitrator(int64_t query_mem_limit, int connector_scan_node_number,
                                             int64_t default_data_source_mem_bytes = kDefaultDataSourceMemBytes);
 
+    // A ratio of 0 turns the memory admission of the chunk sources off, so the scan nodes are sized by the whole query
+    // limit instead of being squeezed into nothing.
     int64_t set_scan_mem_ratio(double mem_ratio) {
+        if (mem_ratio <= 0) mem_ratio = 1;
         scan_mem_limit = std::max<int64_t>(1, query_mem_limit * mem_ratio);
         return scan_mem_limit;
     }

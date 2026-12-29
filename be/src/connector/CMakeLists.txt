@@ -182,6 +182,31 @@ target_link_libraries(ConnectorIceberg PRIVATE
         Gutil
 )
 
+ADD_BE_LIB(ConnectorDeltaLake
+        delta_lake/delta_lake_chunk_sink.cpp
+)
+
+target_link_libraries(ConnectorDeltaLake PUBLIC
+        ConnectorCommon
+        ConnectorPrimitive
+        FormatCore
+        FormatParquet
+        ChunkCore
+        Types
+        Common
+        StarRocksGen
+)
+
+target_link_libraries(ConnectorDeltaLake PRIVATE
+        Expr
+        Runtime
+        FileSystem
+        ColumnSortCore
+        ColumnCore
+        Base
+        Gutil
+)
+
 ADD_BE_LIB(Connector
         connector_registry.cpp
 )

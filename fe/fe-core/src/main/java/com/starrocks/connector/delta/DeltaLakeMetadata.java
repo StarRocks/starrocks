@@ -40,6 +40,7 @@ import com.starrocks.connector.ScanBudgetSampler;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
+import com.starrocks.connector.statistics.IdentityPartitionSource;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
@@ -251,23 +252,14 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
             if (tableKey == null) {
                 return null;
             }
-            ConnectorMetadataSummaryStore store = ConnectorMetadataSummaryStore.get();
-            // the summary of the version, else the kept one of an earlier version not too far behind (the commits
-            // between are not read on the planning thread)
-            ConnectorMetadataSummaryStore.Lookup found = IdentityPartitionCount.lookup(request, store, tableKey,
-                    version, SummaryLineage.versionsBehind());
-            if (found == null || found.stale()) {
-                String notQueued = store.request(tableKey, version,
-                        "Delta Lake table " + table.getCatalogDBName() + "." + table.getCatalogTableName()
-                                + " version " + version,
-                        previous -> previous != null && previous.version() > version ? null
-                                : buildPartitionSummary(table, version));
-                Tracers.record(EXTERNAL, trace + ".summary", notQueued == null ? "requested"
-                        : "not requested: " + notQueued);
-            }
-            return found == null ? null
-                    : IdentityPartitionCount.count(request, found, Config.delta_lake_scan_stats_planning_budget_ms,
-                            trace);
+            // the commits between a kept summary's version and the one scanned are not read on the planning thread
+            IdentityPartitionSource source = new IdentityPartitionSource(tableKey, version,
+                    SummaryLineage.versionsBehind(), "Delta Lake table " + table.getCatalogDBName() + "."
+                    + table.getCatalogTableName() + " version " + version, null,
+                    () -> previous -> previous != null && previous.version() > version ? null
+                            : buildPartitionSummary(table, version));
+            return IdentityPartitionCount.countOrRequest(request, source,
+                    Config.delta_lake_scan_stats_planning_budget_ms, trace);
         } catch (RuntimeException e) {
             LOG.warn("Failed to count Delta Lake rows from table metadata; using the other statistics sources", e);
             return null;
@@ -281,7 +273,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
 
     // The key of a table's partition summary in the store: its identity, location and the id in its Delta log, so a
     // table created again at the same location does not take the summary of the one before; null without that id.
-    static String partitionSummaryKey(DeltaLakeTable table) {
+    public static String partitionSummaryKey(DeltaLakeTable table) {
         String deltaId = table.getDeltaMetadata() == null ? null : table.getDeltaMetadata().getId();
         return deltaId == null ? null : "delta:" + table.getUUID() + "|" + table.getTableLocation() + "|" + deltaId;
     }

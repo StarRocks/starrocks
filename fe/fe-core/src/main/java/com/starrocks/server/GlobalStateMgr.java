@@ -46,6 +46,7 @@ import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.alter.SystemHandler;
 import com.starrocks.alter.reshard.TabletReshardJobMgr;
 import com.starrocks.authentication.AuthenticationMgr;
+import com.starrocks.authentication.InitialRootPassword;
 import com.starrocks.authentication.JwkMgr;
 import com.starrocks.authorization.AccessControlProvider;
 import com.starrocks.authorization.AuthorizationMgr;
@@ -1481,6 +1482,9 @@ public class GlobalStateMgr {
         publishLeaderLease(getEpoch());
 
         runLeaderBootstrapActions();
+
+        // Before isReady is set, because the client ports open after that.
+        new InitialRootPassword(authenticationMgr).initialize();
 
         // MUST set leader ip before starting checkpoint thread.
         // because checkpoint thread need this info to select non-leader FE to push image
@@ -3476,8 +3480,13 @@ public class GlobalStateMgr {
             return;
         }
         Map<String, Future<TStatus>> resultMap = Maps.newHashMapWithExpectedSize(allFrontends.size() - 1);
+        String selfHost = GlobalStateMgr.getCurrentState().getNodeMgr().getSelfNode().first;
         for (Frontend fe : allFrontends) {
-            if (fe.getHost().equals(GlobalStateMgr.getCurrentState().getNodeMgr().getSelfNode().first)) {
+            if (fe.getHost().equals(selfHost)) {
+                continue;
+            }
+            if (!fe.isAlive()) {
+                LOG.info("Skipping refresh of external table {} on unavailable FE {}", tableName, fe.getHost());
                 continue;
             }
 

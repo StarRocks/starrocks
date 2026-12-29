@@ -583,6 +583,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_ENABLE_REPLICATED_JOIN = "cbo_enable_replicated_join";
     public static final String CBO_USE_CORRELATED_JOIN_ESTIMATE = "cbo_use_correlated_join_estimate";
     public static final String CBO_USE_COMPOSITE_NDV_JOIN_ESTIMATE = "cbo_use_composite_ndv_join_estimate";
+    public static final String CBO_USE_SCAN_ROWS_GROUP_BY_ESTIMATE = "cbo_use_scan_rows_group_by_estimate";
     public static final String CBO_USE_CORRELATED_PREDICATE_ESTIMATE = "cbo_use_correlated_predicate_estimate";
     public static final String ALWAYS_COLLECT_LOW_CARD_DICT = "always_collect_low_card_dict";
     public static final String ALWAYS_COLLECT_LOW_CARD_DICT_ON_LAKE = "always_collect_low_card_dict_on_lake";
@@ -643,6 +644,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_USE_HISTOGRAM_EVALUDATE_LIST_PARTITION = "cbo_use_histogram_evaluate_list_partition";
     public static final String ENABLE_OPTIMIZER_REWRITE_GROUPINGSETS_TO_UNION_ALL =
             "enable_rewrite_groupingsets_to_union_all";
+    public static final String ENABLE_ELIMINATE_IMPLIED_SEMI_JOIN = "enable_eliminate_implied_semi_join";
+    public static final String ENABLE_CTE_SEMI_JOIN_REDUCTION = "enable_cte_semi_join_reduction";
     public static final String ENABLE_OUTER_JOIN_SEMI_JOIN_REDUCTION = "enable_outer_join_semi_join_reduction";
     public static final String OUTER_JOIN_SEMI_JOIN_REDUCTION_MIN_AGG_ROWS =
             "outer_join_semi_join_reduction_min_agg_rows";
@@ -1040,6 +1043,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_IVM_REFRESH = "enable_ivm_refresh";
     public static final String TVR_TARGET_MVID = "tvr_target_mvid";
+    public static final String ENABLE_ADAPTIVE_LOAD_SPILL_MERGE = "enable_adaptive_load_spill_merge";
+    public static final String ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES = "adaptive_load_spill_merge_min_bytes";
+    public static final String ADAPTIVE_LOAD_SPILL_MERGE_TASKS = "adaptive_load_spill_merge_tasks";
     public static final String ENABLE_IVM_MV_SCAN_SORT_KEY_JOIN_KEYS = "enable_ivm_mv_scan_sort_key_join_keys";
 
     public static final String ENABLE_SPM_REWRITE = "enable_spm_rewrite";
@@ -1724,6 +1730,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = CBO_USE_COMPOSITE_NDV_JOIN_ESTIMATE, flag = VariableMgr.INVISIBLE)
     private boolean useCompositeNdvJoinEstimate = true;
 
+    // Bound the groups of a multi-column GROUP BY: the columns of one scan form no more groups than it outputs rows.
+    @VariableMgr.VarAttr(name = CBO_USE_SCAN_ROWS_GROUP_BY_ESTIMATE, flag = VariableMgr.INVISIBLE)
+    private boolean useScanRowsGroupByEstimate = true;
+
     @VariableMgr.VarAttr(name = CBO_USE_CORRELATED_PREDICATE_ESTIMATE)
     private boolean useCorrelatedPredicateEstimate = true;
 
@@ -2156,10 +2166,19 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_OPTIMIZER_REWRITE_GROUPINGSETS_TO_UNION_ALL)
     private boolean enableRewriteGroupingSetsToUnionAll = false;
 
+    // Every consumer of a shared CTE joins a group key of it with a small filtered table: pre-filter the CTE's
+    // aggregation with a semi join on the keys the consumers can match. See CTESemiJoinReductionRule.
+    @VariableMgr.VarAttr(name = ENABLE_CTE_SEMI_JOIN_REDUCTION, flag = VariableMgr.INVISIBLE)
+    private boolean enableCteSemiJoinReduction = true;
+
     // A LEFT JOIN B LEFT JOIN C WHERE (pred on B) OR (pred on C): pre-filter A's aggregation with a
     // semi join on the join keys that can satisfy the OR. See OuterJoinSemiJoinReductionRule.
     @VariableMgr.VarAttr(name = ENABLE_OUTER_JOIN_SEMI_JOIN_REDUCTION, flag = VariableMgr.INVISIBLE)
     private boolean enableOuterJoinSemiJoinReduction = true;
+
+    // Remove a semi join on a CTE that another semi join on the same column implies. See EliminateImpliedSemiJoinRule.
+    @VariableMgr.VarAttr(name = ENABLE_ELIMINATE_IMPLIED_SEMI_JOIN, flag = VariableMgr.INVISIBLE)
+    private boolean enableEliminateImpliedSemiJoin = true;
 
     // The rewrite only pays off when the aggregation it filters is large: below this estimated group count it is
     // skipped. <= 0 removes the limit.
@@ -3328,6 +3347,19 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = ENABLE_IVM_REFRESH, flag = VariableMgr.INVISIBLE)
     private boolean enableIVMRefresh = false;
+
+    // Whether an INSERT into a cloud native table sizes its load spill merge tasks by the bytes a tablet spilled. An
+    // incremental refresh turns it on by itself, unless the view sets it as a session property.
+    @VarAttr(name = ENABLE_ADAPTIVE_LOAD_SPILL_MERGE, flag = VariableMgr.INVISIBLE)
+    private boolean enableAdaptiveLoadSpillMerge = false;
+
+    // A merge task is cut at 1/adaptive_load_spill_merge_tasks of the bytes the tablet has spilled so far, no less than
+    // adaptive_load_spill_merge_min_bytes and no more than the BE config load_spill_max_merge_bytes.
+    @VarAttr(name = ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES, flag = VariableMgr.INVISIBLE)
+    private long adaptiveLoadSpillMergeMinBytes = 256L * 1024 * 1024;
+
+    @VarAttr(name = ADAPTIVE_LOAD_SPILL_MERGE_TASKS, flag = VariableMgr.INVISIBLE)
+    private int adaptiveLoadSpillMergeTasks = 8;
 
     @VarAttr(name = ENABLE_IVM_MV_SCAN_SORT_KEY_JOIN_KEYS)
     private boolean enableIvmMvScanSortKeyJoinKeys = true;
@@ -5670,6 +5702,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.useCorrelatedJoinEstimate = useCorrelatedJoinEstimate;
     }
 
+    public boolean isUseScanRowsGroupByEstimate() {
+        return useScanRowsGroupByEstimate;
+    }
+
+    public void setUseScanRowsGroupByEstimate(boolean useScanRowsGroupByEstimate) {
+        this.useScanRowsGroupByEstimate = useScanRowsGroupByEstimate;
+    }
+
     public boolean isUseCompositeNdvJoinEstimate() {
         return useCompositeNdvJoinEstimate;
     }
@@ -5712,6 +5752,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableRewriteGroupingSetsToUnionAll(boolean enableRewriteGroupingSetsToUnionAll) {
         this.enableRewriteGroupingSetsToUnionAll = enableRewriteGroupingSetsToUnionAll;
+    }
+
+    public boolean isEnableEliminateImpliedSemiJoin() {
+        return enableEliminateImpliedSemiJoin;
+    }
+
+    public void setEnableEliminateImpliedSemiJoin(boolean enableEliminateImpliedSemiJoin) {
+        this.enableEliminateImpliedSemiJoin = enableEliminateImpliedSemiJoin;
+    }
+
+    public boolean isEnableCteSemiJoinReduction() {
+        return enableCteSemiJoinReduction;
+    }
+
+    public void setEnableCteSemiJoinReduction(boolean enableCteSemiJoinReduction) {
+        this.enableCteSemiJoinReduction = enableCteSemiJoinReduction;
     }
 
     public boolean isEnableOuterJoinSemiJoinReduction() {
@@ -6277,6 +6333,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean isEnableIVMRefresh() {
         return enableIVMRefresh;
+    }
+
+    public void setEnableAdaptiveLoadSpillMerge(boolean enableAdaptiveLoadSpillMerge) {
+        this.enableAdaptiveLoadSpillMerge = enableAdaptiveLoadSpillMerge;
+    }
+
+    public boolean isEnableAdaptiveLoadSpillMerge() {
+        return enableAdaptiveLoadSpillMerge;
+    }
+
+    public long getAdaptiveLoadSpillMergeMinBytes() {
+        return adaptiveLoadSpillMergeMinBytes;
+    }
+
+    public int getAdaptiveLoadSpillMergeTasks() {
+        return adaptiveLoadSpillMergeTasks;
     }
 
     public void setEnableIvmMvScanSortKeyJoinKeys(boolean enableIvmMvScanSortKeyJoinKeys) {

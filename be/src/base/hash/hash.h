@@ -227,4 +227,26 @@ class StdHashWithSeed {
 public:
     std::size_t operator()(T value) const { return phmap_mix_with_seed<sizeof(size_t), seed>()(std::hash<T>()(value)); }
 };
+
+// std::hash<__int128> of libstdc++ keeps only the low 64 bits, so keys that differ only in the high half all collide.
+// Fold the high half in. A value that fits in 64 bits keeps the hash it had before.
+inline uint64_t fold_int128_for_hash(__int128 value) {
+    const auto low = static_cast<uint64_t>(value);
+    const auto high = static_cast<uint64_t>(static_cast<uint128_t>(value) >> 64);
+    return low ^ phmap_mix<8>()(high);
+}
+
+template <>
+class StdHash<__int128> {
+public:
+    std::size_t operator()(__int128 value) const { return phmap_mix<sizeof(size_t)>()(fold_int128_for_hash(value)); }
+};
+
+template <PhmapSeed seed>
+class StdHashWithSeed<__int128, seed> {
+public:
+    std::size_t operator()(__int128 value) const {
+        return phmap_mix_with_seed<sizeof(size_t), seed>()(fold_int128_for_hash(value));
+    }
+};
 } // namespace starrocks

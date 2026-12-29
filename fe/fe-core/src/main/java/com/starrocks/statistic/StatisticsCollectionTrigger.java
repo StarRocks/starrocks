@@ -222,6 +222,11 @@ public class StatisticsCollectionTrigger {
                 isRunning.set(true);
                 // reset the start time after pending, so [end-start] can represent execution period
                 analyzeStatus.setStartTime(LocalDateTime.now());
+                partitionIds.removeIf(partitionId -> table.getPartition(partitionId) == null);
+                if (partitionIds.isEmpty()) {
+                    skipCollect(analyzeStatus);
+                    return;
+                }
                 StatisticExecutor statisticExecutor = new StatisticExecutor();
                 ConnectContext statsConnectCtx = StatisticUtils.buildConnectContext();
                 try (var scope = statsConnectCtx.bindScope()) {
@@ -250,10 +255,7 @@ public class StatisticsCollectionTrigger {
                     }
                     statisticExecutor.collectStatistics(statsConnectCtx, job, analyzeStatus, false,
                             true /* resetWarehouse */);
-                    if (dmlType == DmlType.INSERT_OVERWRITE && overwriteJobStats != null) {
-                        AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
-                        overwriteJobStats.getSourcePartitionIds().forEach(analyzeMgr::recordDropPartition);
-                    }
+                    recordOverwrittenPartitions();
                 }
             };
 
@@ -262,6 +264,21 @@ public class StatisticsCollectionTrigger {
             this.future = cancelableTask;
         } catch (Throwable e) {
             LOG.error("failed to submit statistic collect job", e);
+        }
+    }
+
+    private void skipCollect(AnalyzeStatus analyzeStatus) {
+        analyzeStatus.setStatus(StatsConstants.ScheduleStatus.FAILED);
+        analyzeStatus.setEndTime(LocalDateTime.now());
+        analyzeStatus.setReason("partitions were replaced or dropped before the collection started");
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().addAnalyzeStatus(analyzeStatus);
+        recordOverwrittenPartitions();
+    }
+
+    private void recordOverwrittenPartitions() {
+        if (dmlType == DmlType.INSERT_OVERWRITE && overwriteJobStats != null) {
+            AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
+            overwriteJobStats.getSourcePartitionIds().forEach(analyzeMgr::recordDropPartition);
         }
     }
 

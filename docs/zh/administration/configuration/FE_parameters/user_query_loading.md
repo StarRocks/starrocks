@@ -344,6 +344,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 调度器线程调度查询触发后台任务的间隔。此项旨在取代 v3.4.0 中引入的 `connector_table_query_trigger_analyze_schedule_interval`。在此处，后台任务指 v3.4 中的 `ANALYZE` 任务，以及 v3.4 之后版本中低基数列字典的收集任务。
 - 引入版本: v3.4.2
 
+### `enable_connector_query_trigger_extend_sample`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 查询触发的 `ANALYZE` 任务是否逐步补齐抽样收集的外部表（即分区数超过 `statistic_sample_collect_partition_size` 的表）的列统计信息。开启后，每次任务最多收集 `statistic_sample_collect_partition_size` 个尚无统计信息的分区，并保留已收集分区的统计信息，直到覆盖全部分区或 `connector_table_query_trigger_max_sample_partitions` 个分区。当统计信息的时间达到 `connector_table_query_trigger_analyze_small_table_interval` 或 `connector_table_query_trigger_analyze_large_table_interval` 时，优先刷新收集之后发生变更的分区。关闭后，表只抽样一次，之后仅按上述间隔重新抽样。
+- 引入版本: -
+
+### `connector_table_query_trigger_max_sample_partitions`
+
+- 默认值: 3000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 查询触发的 `ANALYZE` 任务通过逐步补充分区，最多覆盖一张抽样收集的外部表的多少个分区。其余分区的统计信息由已收集的分区估算。小于或等于 0 表示不限制。仅当 `enable_connector_query_trigger_extend_sample` 为 `true` 时生效。
+- 引入版本: -
+
 ### `enable_connector_query_trigger_histogram`
 
 - 默认值: false
@@ -692,6 +710,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
   **同步行为：**
   
   - 对于 DML 语句（INSERT INTO/INSERT OVERWRITE）：同步模式，带表锁。加载操作等待统计信息收集完成（最长 `semi_sync_collect_statistic_await_seconds`）。
+  - 对于已有统计信息的物化视图的增量刷新：异步模式，带表锁。统计信息收集在后台运行，不阻塞刷新。其他物化视图刷新与 DML 语句一样会等待。
   - 对于 Stream Load 和 Broker Load：异步模式，无锁。统计信息收集在后台运行，不阻塞加载操作。
   
   :::note
@@ -823,7 +842,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: -
 - 是否可变: Yes
-- 描述: 单张外表的元数据汇总最多保存的分区数。分区更多的表不构建汇总，并且一小时内不再尝试（调大此参数后立即重试）；其扫描在没有汇总的情况下估算。
+- 描述: 单张外表（Hive、Iceberg、Paimon、Delta Lake）的元数据汇总最多保留的分区数。分区更多时，保留分区值最大的分区（按时间分区时即最新的分区），其余分区按一个分区列的取值合并为最多 1024 个区间，并记录每个区间的行数。该列为第一个分区列；对于 Iceberg 表，为第一个分区变换保持顺序的分区列。对于 Hive 表，最多均匀抽样读取 1000 个被合并的分区，其余分区按附近抽样分区的平均行数估算。
 - 引入版本: -
 
 ### `paimon_scan_stats_planning_budget_ms`
@@ -833,6 +852,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: 一个 Paimon 扫描在其 snapshot 的分区汇总（FE 在后台根据最近读取的 snapshot 的分区条目构建；没有分区汇总时使用 snapshot 的总行数）上计算行数，以及在无法从元数据得到行数时为获取行数规划 split 可花费的规划时间。split 规划不会被打断：超过预算的 1.5 倍才完成的结果会被丢弃，扫描使用默认统计信息。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 引入版本: -
+
+### `enable_hive_partition_summary`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否在后台为 Hive 分区表保存分区汇总，并由优化器用它计算扫描的行数。分区汇总的刷新频率由 `hive_partition_summary_refresh_interval_sec` 控制。
+- 引入版本: -
+
+### `hive_partition_summary_refresh_interval_sec`
+
+- 默认值: 600
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: Hive 分区表的分区汇总在被使用多久之后，由访问该表的查询触发后台刷新。分区汇总保存 metastore 为每个分区记录的行数，优化器用它计算扫描的行数。仅在 `enable_hive_partition_summary` 为 `true` 时生效。Hive metastore 没有表版本，因此表的变化在刷新之后才可见。一次刷新会列出分区名，并且只读取新增的分区和最多 1000 个最近一天内创建的分区；每天会重新读取一次全部分区。刷新不读取数据文件。如果表中有分区没有记录行数，则不使用该方式计算行数。
 - 引入版本: -
 
 ### `histogram_batch_insert_buffer_size`
@@ -1169,7 +1206,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: Yes
-- 描述: DML 操作（INSERT INTO 和 INSERT OVERWRITE 语句）期间半同步统计信息收集的最大等待时间。Stream Load 和 Broker Load 使用异步模式，不受此配置影响。如果统计信息收集时间超过此值，加载操作将继续，而不等待收集完成。此配置与 `enable_statistic_collect_on_first_load` 协同工作。
+- 描述: DML 操作（INSERT INTO 和 INSERT OVERWRITE 语句）期间半同步统计信息收集的最大等待时间。Stream Load、Broker Load 以及已有统计信息的物化视图的增量刷新使用异步模式，不受此配置影响。如果统计信息收集时间超过此值，加载操作将继续，而不等待收集完成。此配置与 `enable_statistic_collect_on_first_load` 协同工作。
 - 引入版本: v3.1
 
 ### `slow_query_analyze_threshold`

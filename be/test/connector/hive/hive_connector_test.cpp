@@ -126,6 +126,35 @@ TEST_F(HiveConnectorTest, test_scan_range_indicate_const_column_index) {
     EXPECT_EQ(data_source->scan_range_indicate_const_column_index(99), -1); // Not found
 }
 
+TEST_F(HiveConnectorTest, test_can_estimate_mem_usage_by_reader) {
+    THdfsScanNode scan_node;
+    HiveDataSourceProvider provider(0, scan_node);
+    auto can_estimate = [&](const HiveDataSourceProvider& p, THdfsFileFormat::type format, auto&& set) {
+        THdfsScanRange range;
+        range.__set_file_format(format);
+        set(range);
+        return HiveDataSource(&p, range).can_estimate_mem_usage();
+    };
+    auto none = [](THdfsScanRange&) {};
+    EXPECT_TRUE(can_estimate(provider, THdfsFileFormat::PARQUET, none));
+    EXPECT_TRUE(can_estimate(provider, THdfsFileFormat::ORC, none));
+    EXPECT_FALSE(can_estimate(provider, THdfsFileFormat::TEXT, none));
+    EXPECT_FALSE(can_estimate(provider, THdfsFileFormat::AVRO, none));
+    EXPECT_FALSE(can_estimate(provider, THdfsFileFormat::RC_FILE, none));
+
+    // the JNI readers read Parquet files too
+    EXPECT_FALSE(can_estimate(provider, THdfsFileFormat::PARQUET, [](auto& r) { r.__set_use_hudi_jni_reader(true); }));
+    EXPECT_TRUE(can_estimate(provider, THdfsFileFormat::PARQUET, [](auto& r) { r.__set_use_hudi_jni_reader(false); }));
+    EXPECT_FALSE(
+            can_estimate(provider, THdfsFileFormat::PARQUET, [](auto& r) { r.__set_use_paimon_jni_reader(true); }));
+    EXPECT_TRUE(
+            can_estimate(provider, THdfsFileFormat::UNKNOWN, [](auto& r) { r.__set_use_paimon_native_reader(true); }));
+
+    scan_node.__set_use_partition_column_value_only(true);
+    HiveDataSourceProvider partition_provider(0, scan_node);
+    EXPECT_FALSE(can_estimate(partition_provider, THdfsFileFormat::PARQUET, none));
+}
+
 // An older FE may still plan a global dict on a lake scan during a rolling upgrade: the scan must reject it
 // with GLOBAL_DICT_NOT_MATCH so that FE re-plans, but dicts of other scans in the fragment must not matter.
 TEST_F(HiveConnectorTest, test_reject_query_global_dicts) {

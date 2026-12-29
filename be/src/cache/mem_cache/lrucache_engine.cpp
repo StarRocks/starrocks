@@ -47,13 +47,7 @@ Status LRUCacheEngine::lookup(const std::string& key, MemCacheHandlePtr* handle,
 }
 
 bool LRUCacheEngine::exist(const std::string& key) const {
-    auto* handle = _cache->lookup(CacheKey(key));
-    if (!handle) {
-        return false;
-    } else {
-        _cache->release(handle);
-        return true;
-    }
+    return _cache->contains(CacheKey(key));
 }
 
 Status LRUCacheEngine::remove(const std::string& key) {
@@ -123,6 +117,10 @@ size_t LRUCacheEngine::insert_evict_count() const {
 
 size_t LRUCacheEngine::release_evict_count() const {
     return _cache->get_release_evict_count();
+}
+
+size_t LRUCacheEngine::evict_unused_count() const {
+    return _cache->get_evict_unused_count();
 }
 
 bool LRUCacheEngine::_check_write(size_t charge, const MemCacheWriteOptions& options) const {

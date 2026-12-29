@@ -23,11 +23,13 @@ import com.starrocks.catalog.EsTable;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.JDBCTable;
 import com.starrocks.catalog.KuduTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -40,6 +42,8 @@ import com.starrocks.connector.iceberg.IcebergManifestConjuncts;
 import com.starrocks.connector.informationschema.InformationSchemaMetadata;
 import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.connector.metadata.MetadataTableType;
+import com.starrocks.connector.metadata.TableMetaMetadata;
+import com.starrocks.connector.metadata.iceberg.IcebergFilesTable;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.unified.UnifiedMetadata;
@@ -74,11 +78,13 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalEsScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalJDBCScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalKuduScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalMetadataScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalRepeatOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalUnionOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
@@ -135,6 +141,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -257,6 +264,117 @@ public class StatisticsCalculatorTest {
         Assertions.assertEquals(
                 50 * 50 * Math.pow(StatisticsEstimateCoefficient.UNKNOWN_GROUP_BY_CORRELATION_COEFFICIENT, 2),
                 expressionContext.getStatistics().getOutputRowCount(), 0.001);
+    }
+
+    // The columns of one scan form no more groups than the scan has rows, however many times a join repeats them
+    @Test
+    public void testGroupByCappedAtScanOutputRows() {
+        ColumnRefOperator a1 = columnRefFactory.create("a1", IntegerType.INT, true);
+        ColumnRefOperator a2 = columnRefFactory.create("a2", IntegerType.INT, true);
+        ColumnRefOperator b1 = columnRefFactory.create("b1", IntegerType.INT, true);
+        ColumnRefOperator b2 = columnRefFactory.create("b2", IntegerType.INT, true);
+        ColumnRefOperator other = columnRefFactory.create("other", IntegerType.INT, true);
+        ColumnRefOperator unknown = columnRefFactory.create("unknown", IntegerType.INT, true);
+        ColumnStatistic ndv1000 = new ColumnStatistic(0, 10000, 0, 4, 1000);
+        Statistics input = Statistics.builder()
+                .setOutputRowCount(1e9)
+                .addColumnStatistics(ImmutableMap.of(a1, ndv1000, a2, ndv1000, b1, ndv1000, b2, ndv1000))
+                .addColumnStatistic(other, new ColumnStatistic(0, 1, 0, 4, 2))
+                .addColumnStatistic(unknown, ColumnStatistic.unknown())
+                .addScanOutputRows(Map.of(new ColumnRefSet(List.of(a1, a2)), 2000.0,
+                        new ColumnRefSet(List.of(b1, b2)), 10.0))
+                .build();
+
+        // one more group than the scan has rows, for the NULLs an outer join adds
+        Assertions.assertEquals(2001, groupByRows(input, a1, a2), 0.001);
+        // scans are independent of each other, and so is a column no scan outputs
+        Assertions.assertEquals(2001 * 11, groupByRows(input, a1, a2, b1, b2), 0.001);
+        Assertions.assertEquals(2001 * 2, groupByRows(input, a1, a2, other), 0.001);
+        // nothing to bound: a single column, or a column with unknown statistics no scan outputs
+        Assertions.assertEquals(1000, groupByRows(input, a1), 0.001);
+
+        SessionVariable sessionVariable = ConnectContext.get().getSessionVariable();
+        double unknownRows = groupByRows(input, a1, a2, unknown);
+        try {
+            sessionVariable.setUseScanRowsGroupByEstimate(false);
+            Assertions.assertEquals(unknownRows, groupByRows(input, a1, a2, unknown), 0.001);
+            Assertions.assertTrue(groupByRows(input, a1, a2) > 100_000);
+        } finally {
+            sessionVariable.setUseScanRowsGroupByEstimate(true);
+        }
+    }
+
+    // DISTINCT a, b above GROUP BY CUBE(a, b): each grouping set forms its own combinations out of the scan's rows
+    @Test
+    public void testScanOutputRowsAboveRepeat() {
+        ColumnRefOperator a = columnRefFactory.create("a", IntegerType.INT, true);
+        ColumnRefOperator b = columnRefFactory.create("b", IntegerType.INT, true);
+        ColumnRefOperator groupingId = columnRefFactory.create("GROUPING_ID", IntegerType.BIGINT, false);
+        ColumnStatistic unique = new ColumnStatistic(0, 1000, 0, 4, 1000);
+        Group childGroup = new Group(0);
+        childGroup.setStatistics(Statistics.builder().setOutputRowCount(1000)
+                .addColumnStatistics(ImmutableMap.of(a, unique, b, unique))
+                .addScanOutputRows(Map.of(new ColumnRefSet(List.of(a, b)), 1000.0))
+                .build());
+
+        LogicalRepeatOperator repeat = new LogicalRepeatOperator(List.of(groupingId),
+                List.of(List.of(), List.of(a), List.of(b), List.of(a, b)), List.of(List.of(0L, 1L, 2L, 3L)), Map.of());
+        GroupExpression groupExpression = new GroupExpression(repeat, Lists.newArrayList(childGroup));
+        groupExpression.setGroup(new Group(1));
+        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+        new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+
+        Assertions.assertEquals(4000, groupByRows(expressionContext.getStatistics(), a, b), 0.001);
+    }
+
+    // A connector without a row count reports the default one, which must not cap a GROUP BY above a join
+    @Test
+    public void testNoScanOutputRowsForDefaultRowCount() throws Exception {
+        ColumnRefOperator ref = columnRefFactory.create("a", IntegerType.INT, true);
+        JDBCTable defaultTable = jdbcTable("t_default");
+        JDBCTable smallTable = jdbcTable("t_small");
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns, List<PartitionKey> partitionKeys,
+                                                 ScalarOperator predicate) {
+                long rows = "t_default".equals(table.getName()) ? Config.default_statistics_output_row_count : 100;
+                return Statistics.builder().setOutputRowCount(rows)
+                        .addColumnStatistic(ref, ColumnStatistic.unknown()).build();
+            }
+        };
+        new MockUp<StatisticsCalcUtils>() {
+            @Mock
+            public Statistics.Builder estimateScanColumns(Table table,
+                                                          Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
+                                                          OptimizerContext ctx) {
+                return Statistics.builder();
+            }
+        };
+        Assertions.assertTrue(scanOutputRows(defaultTable, ref).isEmpty());
+        Assertions.assertEquals(List.of(100.0), List.copyOf(scanOutputRows(smallTable, ref).values()));
+    }
+
+    private Map<ColumnRefSet, Double> scanOutputRows(JDBCTable table, ColumnRefOperator ref) {
+        Column column = new Column("a", IntegerType.INT);
+        LogicalJDBCScanOperator scan = new LogicalJDBCScanOperator(table, Map.of(ref, column), Map.of(column, ref),
+                Operator.DEFAULT_LIMIT, null, null);
+        GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+        groupExpression.setGroup(new Group(0));
+        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+        new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+        return expressionContext.getStatistics().getScanOutputRows();
+    }
+
+    private static JDBCTable jdbcTable(String name) throws Exception {
+        Column column = new Column("a", IntegerType.INT);
+        return new JDBCTable(1, name, List.of(column), Map.of("user", "user", "password", "password",
+                "jdbc_uri", "jdbc:mysql://localhost:3306/db", "driver_url", "driver_url", "checksum", "checksum",
+                "driver_class", "driver_class"));
+    }
+
+    private static double groupByRows(Statistics input, ColumnRefOperator... groupBys) {
+        return StatisticsCalculator.computeGroupByStatistics(Lists.newArrayList(groupBys), input, new HashMap<>());
     }
 
     @Test
@@ -664,6 +782,50 @@ public class StatisticsCalculatorTest {
             return expressionContext.getStatistics();
         } finally {
             connectContext.getGlobalStateMgr().setStatisticStorage(originalStorage);
+        }
+    }
+
+    @Test
+    public void testPredicateOnMetadataTableOfUnifiedCatalog() {
+        StructType partitionType = new StructType(Lists.newArrayList(new StructField("dt", IntegerType.INT)));
+        Column content = new Column("content", IntegerType.INT);
+        Column partition = new Column("partition", partitionType);
+        Table table = new IcebergFilesTable("unified", 1, "t$files", Table.TableType.METADATA,
+                List.of(content, partition), "db", "t", MetadataTableType.FILES);
+        ColumnRefOperator contentRef = new ColumnRefOperator(1, IntegerType.INT, "content", true);
+        ColumnRefOperator partitionRef = new ColumnRefOperator(2, partitionType, "partition", true);
+
+        AtomicInteger asked = new AtomicInteger();
+        ConnectorMetadata unified = new CatalogConnectorMetadata(
+                new UnifiedMetadata(Map.of(Table.TableType.HIVE, Mockito.mock(HiveMetadata.class))) {
+                    @Override
+                    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+                        asked.incrementAndGet();
+                        return super.analyzedStatisticsDescribe(table, version);
+                    }
+                }, new InformationSchemaMetadata("unified"), new TableMetaMetadata("unified", "unified"));
+        new MockUp<MockedMetadataMgr>() {
+            @Mock
+            public Optional<ConnectorMetadata> getOptionalMetadata(String catalogName) {
+                return Optional.of(unified);
+            }
+        };
+
+        // a metadata table has no ANALYZE statistics, so the connector is not asked about either predicate
+        ScalarOperator onColumn = new BinaryPredicateOperator(BinaryType.EQ, contentRef, ConstantOperator.createInt(0));
+        // partition.dt = 1 is estimated without ANALYZE statistics
+        ScalarOperator onSubfield = new BinaryPredicateOperator(BinaryType.EQ,
+                new SubfieldOperator(partitionRef, IntegerType.INT, List.of("dt")), ConstantOperator.createInt(1));
+        for (ScalarOperator predicate : List.of(onColumn, onSubfield)) {
+            LogicalMetadataScanOperator scan = new LogicalMetadataScanOperator(table,
+                    Map.of(contentRef, content, partitionRef, partition),
+                    Map.of(content, contentRef, partition, partitionRef), -1, predicate);
+            GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+            groupExpression.setGroup(new Group(0));
+            ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+            new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+            Assertions.assertEquals(1, expressionContext.getStatistics().getOutputRowCount(), 0.001);
+            Assertions.assertEquals(0, asked.get());
         }
     }
 

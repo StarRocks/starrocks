@@ -382,3 +382,68 @@ jobs:
         run: |
           rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool && cd ci-tool && (git pull || true)
           python3 scripts/check-conflict-markers.py
+
+  multi-fe-label:
+    # The PR pipeline deploys a second FE, which the SQL-tester's @multi_fe cases need, only for a PR labeled
+    # multi-fe, and the author of a fork PR cannot add a label. RUN CHECKER waits for this workflow, so the
+    # label is there before the deploy. It is never removed here: a PR may carry it for its code alone.
+    runs-on: ubuntu-latest
+    if: >
+      github.base_ref == 'main' &&
+      !contains(github.event.pull_request.labels.*.name, 'multi-fe')
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    env:
+      REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.number }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Label a PR with @multi_fe cases
+        run: |
+          # The PR's case files are only read, through the API: nothing of the PR is checked out or run.
+          # A failed call must not fail this workflow, which would hold up the CI of the PR: warn instead.
+          give_up() {
+            echo "::warning::multi-fe: $1. If the PR has @multi_fe cases, ask a maintainer for the multi-fe label."
+            exit 0
+          }
+          # gh prints the body of an error response too, so only the output of a good call counts.
+          call() {
+            local out
+            for _ in 1 2 3; do
+              if out=$(timeout 20 gh api "$@"); then
+                printf '%s\n' "${out}"
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          urls=$(call --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[]
+            | select(.status != "removed" and (.filename | test("^test/sql/.+/[TR]/"))) | .contents_url') \
+            || give_up "cannot list the files of the PR"
+          [[ -n "${urls}" ]] || { echo "multi-fe: the PR changes no case file"; exit 0; }
+
+          # Prints the url if the file has a @multi_fe case.
+          find_case() {
+            local src
+            src=$(call -H "Accept: application/vnd.github.raw" "$1") || return 1
+            if grep -qE '^-- name:.*@multi_fe([^a-zA-Z0-9_-]|$)' <<<"${src}"; then
+              echo "$1"
+            fi
+          }
+          export -f call find_case
+          # 8 at a time: RUN CHECKER waits only 3 minutes for this workflow, and a PR can change dozens of files.
+          unread=false
+          found=$(xargs -P 8 -n 1 bash -c 'find_case "$1"' _ <<<"${urls}") || unread=true
+          if [[ -n "${found}" ]]; then
+            call --method POST "repos/${REPO}/issues/${PR_NUMBER}/labels" -f "labels[]=multi-fe" --silent \
+              || give_up "cannot add the label"
+            echo "::notice::multi-fe: label added for the @multi_fe cases in ${found%%$'\n'*}"
+          elif [[ "${unread}" == true ]]; then
+            give_up "cannot read every case file of the PR"
+          else
+            echo "multi-fe: no @multi_fe case in the case files of the PR"
+          fi

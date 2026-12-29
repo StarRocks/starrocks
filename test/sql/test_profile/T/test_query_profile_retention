@@ -44,12 +44,12 @@ create database db_${uuid0};
 use db_${uuid0};
 create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
 insert into t0 values (1, 1), (2, 2), (3, 3);
-other_fe: sync;
+observer: sync;
 -- a query on the other FE, its profile read on the case's FE
-other_fe: set enable_profile = true;
-other_fe: set enable_async_profile = false;
-other_fe: select count(*) from t0 where v2 > 0;
-[UC]other_fe: qid_other=select last_query_id();
+observer: set enable_profile = true;
+observer: set enable_async_profile = false;
+observer: select count(*) from t0 where v2 > 0;
+[UC]observer: qid_other=select last_query_id();
 select get_query_profile('${qid_other}') like '%Summary%';
 -- a query on the case's FE, its profile read on the other FE
 set enable_profile = true;
@@ -60,7 +60,7 @@ select count(*) from t0 where v2 > 0;
 select get_query_profile('${qid_mine}') like '%Summary%';
 LOOP {
   PROPERTY: {"timeout": 30, "interval": 1, "desc": "read the profile of the case's FE query on the other FE"}
-  other_fe: result=select get_query_profile('${qid_mine}') like '%Summary%';
+  observer: result=select get_query_profile('${qid_mine}') like '%Summary%';
   CHECK: int(${result}[-1][0]) == 1
 } END LOOP
 -- a query id no FE knows

@@ -475,6 +475,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Data type**: Int
 * **Introduced in**: v2.5
 
+### connector_scan_use_query_mem_ratio
+
+* **Description**: The maximum fraction of the query memory limit that the scan operators can use when querying external tables. Before it reads a file, an I/O task reserves the memory it is estimated to use. If the reservation does not fit, the I/O task waits until other I/O tasks release their memory. For the native Parquet and ORC readers and the native Paimon reader, this applies regardless of the variable `enable_connector_adaptive_io_tasks`. For other readers, it only applies when that variable is set to `true`. Setting this variable to `0` disables the check, and the number of concurrent I/O tasks is then calculated based on the whole query memory limit.
+* **Default**: 0.3
+* **Data type**: Double
+* **Introduced in**: v2.5
+
 ### connector_sink_compression_codec
 
 * **Description**: Specifies the compression algorithm used for writing data into Hive tables or Iceberg tables, or exporting data with Files(). This parameter only takes effect in the following situations:

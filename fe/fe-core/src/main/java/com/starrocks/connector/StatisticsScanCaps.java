@@ -17,6 +17,9 @@ package com.starrocks.connector;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 
+import java.util.List;
+import java.util.function.Function;
+
 // Bounded-cost statistics-scan budgets (design 2.2/2.4): the external ANALYZE job stashes the caps on the
 // session variable so they ride the normal query path to the connector without a bespoke ANALYZE->connector
 // channel. These variables are INVISIBLE but NOT read-only (the job must set them at runtime), so a user could
@@ -36,5 +39,23 @@ public final class StatisticsScanCaps {
         builder.setScanBytesCap(sessionVariable.getExternalStatsScanBytesCap());
         builder.setScanFilesCap(sessionVariable.getExternalStatsScanFilesCap());
         builder.setScanRowsCap(sessionVariable.getExternalStatsScanRowsCap());
+    }
+
+    // The statistics sample of the tasks a connector has already listed in full (its SDK plans a scan in one call), for
+    // a connector that cannot stop listing early. Returns the tasks as they are outside a statistics-collection
+    // context or when no cap is configured.
+    public static <T> List<T> sample(List<T> tasks, Function<T, ScanBudgetSampler.Task> view,
+                                     ConnectContext connectContext) {
+        if (connectContext == null || !connectContext.isStatisticsConnection()) {
+            return tasks;
+        }
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        long bytesCap = sessionVariable.getExternalStatsScanBytesCap();
+        long filesCap = sessionVariable.getExternalStatsScanFilesCap();
+        long rowsCap = sessionVariable.getExternalStatsScanRowsCap();
+        if (bytesCap <= 0 && filesCap <= 0 && rowsCap <= 0) {
+            return tasks;
+        }
+        return ScanBudgetSampler.pickSampleTasks(tasks.iterator(), view, bytesCap, filesCap, rowsCap, 0);
     }
 }

@@ -24,6 +24,7 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.UtFrameUtils;
@@ -406,5 +407,30 @@ public class CopyUnsafeTablesCollectorTest extends ConnectorPlanTestBase {
         } finally {
             locker.unLockTableWithIntensiveDbLock(dbId, genId, LockType.WRITE);
         }
+    }
+
+    // A dictionary that does not exist when the lock set is collected is not in it. Created before the lock is taken,
+    // the analyzer would find it by name and read it without the lock: the statement has to be planned again.
+    @Test
+    public void testDictionaryCreatedAfterTheLockSetIsCollected() throws Exception {
+        starRocksAssert.useDatabase("test");
+        String sql = "select dict_mapping('test.lock_dict_late', cast(v1 as varchar)) from test.t0";
+        PlannerMetaLocker stillMissing = new PlannerMetaLocker(connectContext,
+                UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(sql, connectContext));
+        PlannerMetaLocker createdMeanwhile = new PlannerMetaLocker(connectContext,
+                UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(sql, connectContext));
+
+        // Still missing: it is the analyzer that reports it.
+        stillMissing.lock();
+        stillMissing.unlock();
+
+        starRocksAssert.withTable("CREATE TABLE lock_dict_late (\n" +
+                "   k VARCHAR(32) NOT NULL,\n" +
+                "   v BIGINT NOT NULL AUTO_INCREMENT\n" +
+                ") PRIMARY KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1')");
+        StarRocksPlannerException e =
+                Assertions.assertThrows(StarRocksPlannerException.class, createdMeanwhile::lock);
+        Assertions.assertTrue(e.getMessage().contains("lock_dict_late was changed"), e.getMessage());
     }
 }

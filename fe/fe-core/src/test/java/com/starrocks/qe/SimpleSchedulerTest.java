@@ -51,16 +51,24 @@ import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
+import java.lang.reflect.Field;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class SimpleSchedulerTest {
+    private static final LocalDateTime START = LocalDateTime.of(2025, 1, 1, 0, 0);
     static Reference<Long> ref = new Reference<>();
 
     @Mocked
@@ -68,8 +76,27 @@ public class SimpleSchedulerTest {
     @Mocked
     private EditLog editLog;
 
+    private int originalHeartbeatTimeout;
+    private long originalHistorySeconds;
+    private long originalFailureThreshold;
+    private long originalPenaltyMs;
+    private AtomicBoolean autoUpdate;
+    private boolean originalAutoUpdate;
+
     @BeforeEach
-    public void setUp() {
+    public void setUp() throws ReflectiveOperationException {
+        originalHeartbeatTimeout = Config.heartbeat_timeout_second;
+        originalHistorySeconds = Config.black_host_history_sec;
+        originalFailureThreshold = Config.black_host_connect_failures_within_time;
+        originalPenaltyMs = Config.black_host_penalty_min_ms;
+
+        // disableAutoUpdate has no inverse: startAutoUpdate starts a thread and does not reset the flag.
+        Field flag = HostBlacklist.class.getDeclaredField("enableUpdateBlacklistThread");
+        flag.setAccessible(true);
+        autoUpdate = (AtomicBoolean) flag.get(SimpleScheduler.getHostBlacklist());
+        originalAutoUpdate = autoUpdate.get();
+        SimpleScheduler.disableUpdateBlocklistThread();
+
         new Expectations() {
             {
                 GlobalStateMgr.getServingState();
@@ -81,10 +108,23 @@ public class SimpleSchedulerTest {
                 minTimes = 0;
             }
         };
-        // disable updateBlackListThread
-        // This is not good enough, it could be too late to run to this location where the updateBlackListThread
-        // is already in running state and possibly has been run for a few cycles.
-        SimpleScheduler.disableUpdateBlocklistThread();
+    }
+
+    @AfterEach
+    public void tearDown() {
+        if (autoUpdate == null) {
+            return;
+        }
+        try {
+            // This class owns the scheduler in its test fork and never starts the updater.
+            SimpleScheduler.getHostBlacklist().clear();
+        } finally {
+            Config.heartbeat_timeout_second = originalHeartbeatTimeout;
+            Config.black_host_history_sec = originalHistorySeconds;
+            Config.black_host_connect_failures_within_time = originalFailureThreshold;
+            Config.black_host_penalty_min_ms = originalPenaltyMs;
+            autoUpdate.set(originalAutoUpdate);
+        }
     }
 
     @Test
@@ -490,12 +530,27 @@ public class SimpleSchedulerTest {
         }
     }
 
-    @Test
-    public void testTimeUpdate(@Mocked SystemInfoService systemInfoService, @Mocked NetUtils netUtils)
-            throws InterruptedException {
-        Config.black_host_history_sec = 5; // 5s
+    private static HostBlacklist newBlacklist(long penaltyMs) {
+        Config.black_host_history_sec = 5;
+        Config.black_host_connect_failures_within_time = 5;
+        Config.black_host_penalty_min_ms = penaltyMs;
         HostBlacklist blacklist = new HostBlacklist();
         blacklist.disableAutoUpdate();
+        return blacklist;
+    }
+
+    private static void assertBlacklistEntry(HostBlacklist blacklist, String type, int failures) {
+        List<List<String>> rows = blacklist.getShowData(true);
+        Assertions.assertEquals(1, rows.size());
+        List<String> row = rows.get(0);
+        Assertions.assertEquals("10003", row.get(0));
+        Assertions.assertEquals(type, row.get(1));
+        Assertions.assertEquals(String.valueOf(failures), row.get(3));
+    }
+
+    @Test
+    public void testTimeUpdate(@Mocked SystemInfoService systemInfoService, @Mocked NetUtils netUtils) {
+        HostBlacklist blacklist = newBlacklist(500);
         new Expectations() {
             {
                 globalStateMgr.getNodeMgr().getClusterInfo();
@@ -506,9 +561,8 @@ public class SimpleSchedulerTest {
                 result = null;
 
                 // backend 10002 will be removed
-                ComputeNode backend2 = new ComputeNode();
+                ComputeNode backend2 = new ComputeNode(10002L, "host10002", 10002);
                 backend2.setAlive(true);
-                backend2.setHost("host10002");
                 backend2.setBrpcPort(10002);
                 backend2.setHttpPort(10012);
                 systemInfoService.getBackendOrComputeNode(10002L);
@@ -516,55 +570,98 @@ public class SimpleSchedulerTest {
 
                 systemInfoService.checkNodeAvailable(backend2);
                 result = true;
+                times = 2;
 
-                NetUtils.checkAccessibleForAllPorts((String) any, (List<Integer>) any);
+                NetUtils.checkAccessibleForAllPorts("host10002", (List<Integer>) any);
                 result = true;
+                times = 2;
 
-                // backend 10003, which is not available
-                ComputeNode backend3 = new ComputeNode();
+                // Node 10003 is reachable, so only its failure count prevents recovery.
+                ComputeNode backend3 = new ComputeNode(10003L, "host10003", 10003);
                 backend3.setAlive(true);
-                backend3.setHost("host10003");
                 backend3.setBrpcPort(10003);
                 backend3.setHttpPort(10013);
                 systemInfoService.getBackendOrComputeNode(10003L);
                 result = backend3;
 
+                systemInfoService.getComputeNode(10003L);
+                result = backend3;
+
                 systemInfoService.checkNodeAvailable(backend3);
                 result = true;
+                times = 4;
+
+                NetUtils.checkAccessibleForAllPorts("host10003", (List<Integer>) any);
+                result = true;
+                times = 4;
             }
         };
 
-        blacklist.add(10001L);
-        blacklist.add(10002L);
-        blacklist.add(10003L);
-        for (int i = 0; i < 7; i++) {
-            blacklist.add(10003L);
-            Thread.sleep(1000);
-            Assertions.assertTrue(blacklist.contains(10003L));
-        }
+        // Keep the original first refresh at t=9 independent of the boundary checks at t=7.
+        HostBlacklist delayed = newBlacklist(500);
+        List<HostBlacklist> lists = List.of(blacklist, delayed);
+        AtomicReference<LocalDateTime> now = new AtomicReference<>(START);
+        try (MockedStatic<LocalDateTime> time = Mockito.mockStatic(LocalDateTime.class, Mockito.CALLS_REAL_METHODS)) {
+            time.when(LocalDateTime::now).thenAnswer(invocation -> now.get());
+            for (HostBlacklist target : lists) {
+                target.add(10001L);
+                target.add(10002L);
+                target.add(10003L);
+            }
+            for (int i = 0; i < 7; i++) {
+                now.set(START.plusSeconds(i));
+                for (HostBlacklist target : lists) {
+                    target.add(10003L);
+                    Assertions.assertTrue(target.contains(10003L));
+                }
+            }
 
-        Thread.sleep(2000);
-        blacklist.refresh();
-        Assertions.assertFalse(blacklist.contains(10003L));
+            // At t=7 the event at t=2 is exactly on the cutoff and still counts towards the threshold.
+            LocalDateTime cutoff = START.plusSeconds(7);
+            now.set(cutoff.minusNanos(1));
+            blacklist.refresh();
+            Assertions.assertFalse(blacklist.contains(10001L));
+            Assertions.assertFalse(blacklist.contains(10002L));
+            Assertions.assertTrue(blacklist.contains(10003L));
+            assertBlacklistEntry(blacklist, "AUTO", 5);
+
+            now.set(cutoff);
+            blacklist.refresh();
+            Assertions.assertTrue(blacklist.contains(10003L));
+            assertBlacklistEntry(blacklist, "AUTO", 5);
+
+            now.set(cutoff.plusNanos(1));
+            blacklist.refresh();
+            Assertions.assertFalse(blacklist.contains(10003L));
+            // Show the remaining history without recording another automatic failure.
+            blacklist.addByManual(10003L);
+            assertBlacklistEntry(blacklist, "MANUAL", 4);
+
+            now.set(START.plusSeconds(9));
+            Assertions.assertTrue(delayed.contains(10003L));
+            delayed.refresh();
+            Assertions.assertFalse(delayed.contains(10001L));
+            Assertions.assertFalse(delayed.contains(10002L));
+            Assertions.assertFalse(delayed.contains(10003L));
+        }
     }
 
     @Test
-    public void testManualAdd(@Mocked SystemInfoService systemInfoService) throws InterruptedException {
-        Config.black_host_history_sec = 5; // 5s
-        HostBlacklist blacklist = new HostBlacklist();
-        blacklist.disableAutoUpdate();
+    public void testManualAdd(@Mocked SystemInfoService systemInfoService) {
+        HostBlacklist blacklist = newBlacklist(500);
         new Expectations() {
             {
                 globalStateMgr.getNodeMgr().getClusterInfo();
                 result = systemInfoService;
 
-                // backend 10003, which is not available
-                ComputeNode backend3 = new ComputeNode();
+                ComputeNode backend3 = new ComputeNode(10003L, "host10003", 10003);
                 backend3.setAlive(true);
-                backend3.setHost("host10003");
                 backend3.setBrpcPort(10003);
                 backend3.setHttpPort(10013);
                 systemInfoService.getBackendOrComputeNode(10003L);
+                result = backend3;
+
+                systemInfoService.getComputeNode(10003L);
                 result = backend3;
 
                 systemInfoService.checkNodeAvailable(backend3);
@@ -572,25 +669,37 @@ public class SimpleSchedulerTest {
             }
         };
 
-        blacklist.addByManual(10003L);
-        Thread.sleep(7000);
-        Assertions.assertTrue(blacklist.contains(10003L));
+        AtomicReference<LocalDateTime> now = new AtomicReference<>(START);
+        try (MockedStatic<LocalDateTime> time = Mockito.mockStatic(LocalDateTime.class, Mockito.CALLS_REAL_METHODS)) {
+            time.when(LocalDateTime::now).thenAnswer(invocation -> now.get());
+            blacklist.addByManual(10003L);
+            LocalDateTime deadline = START.plusSeconds(5);
+            for (LocalDateTime instant : List.of(deadline.minusNanos(1), deadline, deadline.plusNanos(1))) {
+                now.set(instant);
+                blacklist.refresh();
+                Assertions.assertTrue(blacklist.contains(10003L));
+                assertBlacklistEntry(blacklist, "MANUAL", 0);
+            }
 
-        Thread.sleep(2000);
-        blacklist.refresh();
-        Assertions.assertTrue(blacklist.contains(10003L));
+            now.set(START.plusSeconds(7));
+            Assertions.assertTrue(blacklist.contains(10003L));
+            now.set(START.plusSeconds(9));
+            blacklist.refresh();
+            Assertions.assertTrue(blacklist.contains(10003L));
+
+            // Automatic failures contribute to history but cannot replace a manual entry.
+            blacklist.add(10003L);
+            assertBlacklistEntry(blacklist, "MANUAL", 1);
+            now.set(START.plusSeconds(15));
+            blacklist.refresh();
+            Assertions.assertTrue(blacklist.contains(10003L));
+            assertBlacklistEntry(blacklist, "MANUAL", 0);
+        }
     }
 
     @Test
-    public void testPenaltyTimeInBlockList(@Mocked SystemInfoService systemInfoService, @Mocked NetUtils netUtils)
-            throws InterruptedException {
-        Config.black_host_history_sec = 5; // 5s
-        HostBlacklist blacklist = new HostBlacklist();
-        blacklist.disableAutoUpdate();
-
-        // stay at least 2 seconds before removed from the list
-        long originPenaltyTime = Config.black_host_penalty_min_ms;
-        Config.black_host_penalty_min_ms = 2000;
+    public void testPenaltyTimeInBlockList(@Mocked SystemInfoService systemInfoService, @Mocked NetUtils netUtils) {
+        HostBlacklist blacklist = newBlacklist(2000);
 
         long nodeId = 2000L;
         ComputeNode node = new ComputeNode(nodeId, "computeNode", 1111);
@@ -610,37 +719,49 @@ public class SimpleSchedulerTest {
                 systemInfoService.checkNodeAvailable(node);
                 result = true;
 
-                NetUtils.checkAccessibleForAllPorts(anyString, (List<Integer>) any);
+                NetUtils.checkAccessibleForAllPorts(node.getHost(), ports);
                 result = true;
+                times = 10;
+
+                NetUtils.checkAccessibleForAllPorts(node.getHost(),
+                        List.of(node.getBePort(), node.getBrpcPort(), node.getHttpPort()));
+                result = true;
+                times = 2;
             }
         };
 
-        long ts1 = System.currentTimeMillis();
-        blacklist.add(node.getId());
-        long ts2 = System.currentTimeMillis();
+        AtomicReference<LocalDateTime> now = new AtomicReference<>(START);
+        try (MockedStatic<LocalDateTime> time = Mockito.mockStatic(LocalDateTime.class, Mockito.CALLS_REAL_METHODS)) {
+            time.when(LocalDateTime::now).thenAnswer(invocation -> now.get());
+            blacklist.add(node.getId());
+            int checkedCount = 0;
+            for (long elapsedMs = 0; elapsedMs < Config.black_host_penalty_min_ms; elapsedMs += 200) {
+                now.set(START.plusNanos(elapsedMs * 1_000_000));
+                Assertions.assertNotNull(systemInfoService.getBackendOrComputeNode(nodeId));
+                Assertions.assertTrue(systemInfoService.checkNodeAvailable(node));
+                Assertions.assertTrue(NetUtils.checkAccessibleForAllPorts(node.getHost(), ports));
+                blacklist.refresh();
+                Assertions.assertTrue(blacklist.contains(node.getId()));
+                ++checkedCount;
+            }
+            Assertions.assertEquals(10, checkedCount);
 
-        long checkedCount = 0;
-        while (ts1 + Config.black_host_penalty_min_ms > System.currentTimeMillis()) {
-            Assertions.assertNotNull(systemInfoService.getBackendOrComputeNode(nodeId));
-            Assertions.assertTrue(systemInfoService.checkNodeAvailable(node));
-            Assertions.assertTrue(NetUtils.checkAccessibleForAllPorts(node.getHost(), ports));
+            LocalDateTime penaltyEnd = START.plusSeconds(2);
+            now.set(penaltyEnd.minusNanos(1));
             blacklist.refresh();
-            // still in the blocklist
             Assertions.assertTrue(blacklist.contains(node.getId()));
-            ++checkedCount;
-            // check every 200ms
-            Thread.sleep(200);
-        }
-        Assertions.assertTrue(checkedCount > 0);
-        long remainMs = System.currentTimeMillis() - ts2 - Config.black_host_penalty_min_ms;
-        if (remainMs > 0) {
-            Thread.sleep(remainMs);
-        }
-        // must be expired in the blocklist
-        Assertions.assertTrue(ts2 + Config.black_host_penalty_min_ms <= System.currentTimeMillis());
-        blacklist.refresh();
-        Assertions.assertFalse(blacklist.contains(node.getId()));
 
-        Config.black_host_penalty_min_ms = originPenaltyTime;
+            now.set(penaltyEnd);
+            Assertions.assertEquals(START.plusNanos(Config.black_host_penalty_min_ms * 1_000_000), LocalDateTime.now());
+            blacklist.refresh();
+            Assertions.assertFalse(blacklist.contains(node.getId()));
+
+            // Re-add so the refresh just after the next deadline also has an entry to remove.
+            blacklist.add(node.getId());
+            Assertions.assertTrue(blacklist.contains(node.getId()));
+            now.set(penaltyEnd.plusSeconds(2).plusNanos(1));
+            blacklist.refresh();
+            Assertions.assertFalse(blacklist.contains(node.getId()));
+        }
     }
 }

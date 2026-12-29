@@ -80,6 +80,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class CompactionSchedulerTest {
@@ -1845,29 +1846,43 @@ public class CompactionSchedulerTest {
      * it reset.
      */
     private boolean startUnshare(OlapTable.OlapTableState state, boolean compactUnshares) {
+        final boolean[] reachedTabletCollection = {false};
+        LakeTable table = new LakeTable();
+        table.setState(state);
+        Assertions.assertNull(startUnshare(table, compactUnshares, Map.of(), reachedTabletCollection));
+        return reachedTabletCollection[0];
+    }
+
+    private CompactionJob startUnshare(LakeTable table, boolean compactUnshares, Map<Long, List<Long>> tablets,
+                                       boolean[] reachedTabletCollection) {
         new MockUp<TabletReshardUtils>() {
             @Mock
             public boolean compactUnsharesSharedFiles(OlapTable table) {
                 return compactUnshares;
             }
         };
-        final boolean[] reachedTabletCollection = {false};
         new MockUp<CompactionScheduler>() {
             @Mock
             public Map<Long, List<Long>> collectPartitionTablets(PhysicalPartition partition,
                                                                  ComputeResource computeResource) {
                 reachedTabletCollection[0] = true;
-                return Map.of();
+                return tablets;
+            }
+
+            @Mock
+            protected long beginTransaction(PartitionIdentifier partition, PhysicalPartition physicalPartition,
+                                            ComputeResource computeResource) {
+                return 1000L;
             }
         };
 
-        OlapTable table = new LakeTable();
         CompactionMgr compactionManager = new CompactionMgr();
         PartitionIdentifier partition = new PartitionIdentifier(1, 2, 3);
         compactionManager.handleLoadingFinished(partition, 1, System.currentTimeMillis(), new Quantiles(1, 2, 3));
         compactionManager.triggerUnshareCompaction(partition);
         PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(compactionManager.getStatistics(partition));
-        CompactionScheduler compactionScheduler = new CompactionScheduler(compactionManager, null, globalTransactionMgr,
+        CompactionScheduler compactionScheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr,
                 globalStateMgr, "");
         new MockUp<GlobalStateMgr>() {
             @Mock
@@ -1892,13 +1907,57 @@ public class CompactionSchedulerTest {
             }
         };
         CompactionWarehouseInfo info = new CompactionWarehouseInfo("aaa", WarehouseManager.DEFAULT_RESOURCE, 0, 0);
-        table.setState(state);
 
-        Assertions.assertNull(compactionScheduler.startCompaction(snapshot, info));
+        CompactionJob job = compactionScheduler.startCompaction(snapshot, info);
         Assertions.assertEquals(reachedTabletCollection[0],
                 compactionManager.getStatistics(partition).getPriority() == PartitionStatistics.CompactionPriority.UNSHARE,
                 "a served UNSHARE keeps its priority, and dropping the request resets it");
-        return reachedTabletCollection[0];
+        return job;
+    }
+
+    /**
+     * On a table without file bundling every tablet writes its own txn log, so the UNSHARE commits the tablets that
+     * succeed and leaves the others to a later COMPACT. With file bundling it commits all of them or none.
+     */
+    @Test
+    public void testUnshareCommitsPartialSuccessOnlyWithoutFileBundling() {
+        List<CompactRequest> requests = new ArrayList<>();
+        LakeService service = Mockito.mock(LakeService.class);
+        Mockito.when(service.compact(Mockito.any())).thenAnswer(call -> {
+            requests.add(call.getArgument(0));
+            return new CompletableFuture<>();
+        });
+        Mockito.when(service.aggregateCompact(Mockito.any())).thenAnswer(call -> {
+            requests.addAll(((AggregateCompactRequest) call.getArgument(0)).requests);
+            return new CompletableFuture<>();
+        });
+        new MockUp<BrpcProxy>() {
+            @Mock
+            public LakeService getLakeService(String host, int port) {
+                return service;
+            }
+        };
+        new MockUp<LakeAggregator>() {
+            @Mock
+            public ComputeNode chooseAggregatorNode(ComputeResource computeResource,
+                                                    java.util.Collection<ComputeNode> candidateNodes) {
+                return new ComputeNode(1003L, "192.168.0.3", 9040);
+            }
+        };
+        for (boolean fileBundling : List.of(false, true)) {
+            requests.clear();
+            LakeTable table = new LakeTable();
+            table.setTableProperty(new TableProperty(new HashMap<>()));
+            table.setFileBundling(fileBundling);
+            CompactionJob job = startUnshare(table, true, Map.of(1001L, List.of(101L, 102L)), new boolean[1]);
+            Assertions.assertNotNull(job);
+            Assertions.assertTrue(job.isUnshare());
+            Assertions.assertEquals(!fileBundling, job.getAllowPartialSuccess());
+            Assertions.assertEquals(1, requests.size());
+            Assertions.assertTrue(requests.get(0).unshareSegments);
+            Assertions.assertTrue(requests.get(0).forceBaseCompaction);
+            Assertions.assertEquals(!fileBundling, requests.get(0).allowPartialSuccess);
+        }
     }
 
     @Test

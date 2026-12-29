@@ -21,6 +21,7 @@
 #include "hashjoin/hash_joiner_fwd.h"
 #include "runtime/runtime_filter_builder.h"
 #include "runtime/runtime_filter_factory.h"
+#include "types/logical_type_infra.h"
 
 namespace starrocks::pipeline {
 
@@ -179,6 +180,7 @@ Status PartialRuntimeFilterMerger::merge_singleton_local_bloom_filters() {
 
         // skip if it does not have consumer.
         if (!desc->has_consumer()) continue;
+        const bool exceeds_share = desc->exceeds_instance_share(row_count, _global_rf_limit);
 
         const LogicalType build_type = desc->build_expr_type();
         RuntimeFilter* rf = nullptr;
@@ -191,13 +193,13 @@ Status PartialRuntimeFilterMerger::merge_singleton_local_bloom_filters() {
             // skip if ht.size() > limit, and it's only for local.
             // The limit bounds the bloom filter only: a bitset filter is never larger than a bloom filter of the
             // same row count, so it is built regardless of the limit.
-            if (!desc->has_remote_targets() && row_count > _local_rf_limit) continue;
+            if (!desc->has_remote_targets() && (row_count > _local_rf_limit || exceeds_share)) continue;
             rf = RuntimeFilterFactory::create_bloom_filter(_pool, build_type, desc->join_mode());
         }
         if (rf == nullptr) continue;
 
         // set BF paramaters
-        if (desc->has_remote_targets() && row_count > _global_rf_limit) {
+        if (desc->has_remote_targets() && (row_count > _global_rf_limit || exceeds_share)) {
             if (!is_version_v3) {
                 rf->get_membership_filter()->clear_bf();
             } else {
@@ -255,13 +257,14 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
         desc->set_is_pipeline(true);
         // skip if it does not have consumer.
         if (!desc->has_consumer()) continue;
+        const bool exceeds_share = desc->exceeds_instance_share(row_count, _global_rf_limit);
         // skip if ht.size() > limit, and it's only for local.
-        if (!desc->has_remote_targets() && row_count > _local_rf_limit) continue;
+        if (!desc->has_remote_targets() && (row_count > _local_rf_limit || exceeds_share)) continue;
         LogicalType build_type = desc->build_expr_type();
         auto rf = RuntimeFilterFactory::create_bloom_filter(_pool, build_type, desc->join_mode());
         if (rf == nullptr) continue;
         // set BF paramaters
-        if (desc->has_remote_targets() && row_count > _global_rf_limit) {
+        if (desc->has_remote_targets() && (row_count > _global_rf_limit || exceeds_share)) {
             if (!is_version_v3) {
                 rf->get_membership_filter()->clear_bf();
             } else {
@@ -298,9 +301,20 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
     DCHECK(std::all_of(_partial_bloom_filter_build_params.begin(), _partial_bloom_filter_build_params.end(),
                        [&num_bloom_filters](auto& opt_params) { return opt_params.size() == num_bloom_filters; }));
 
+    // The partial bloom filters of a filter that was given up are as large as the build, and would live as long as this
+    // merger.
+    auto free_partial_filters = [this](size_t i) {
+        for (auto& opt_params : _partial_bloom_filter_build_params) {
+            if (opt_params[i].has_value() && opt_params[i]->runtime_filter != nullptr) {
+                opt_params[i]->runtime_filter->get_membership_filter()->clear_bf();
+            }
+        }
+    };
+
     for (auto i = 0; i < num_bloom_filters; ++i) {
         auto& desc = _bloom_filter_descriptors[i];
         if (desc->runtime_filter() == nullptr) {
+            free_partial_filters(i);
             continue;
         }
         auto can_merge =
@@ -318,7 +332,24 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
             if (param.is_empty) {
                 continue;
             }
-            rf->concat(param.runtime_filter.get());
+            auto* partial_rf = param.runtime_filter.get();
+            // concat requires both sides to have the same type: when the instance filter was degraded to min/max
+            // only above, degrade the partial bloom filters the same way.
+            if (rf->type() == RuntimeFilterSerializeType::EMPTY_FILTER &&
+                partial_rf->type() != RuntimeFilterSerializeType::EMPTY_FILTER) {
+                partial_rf = RuntimeFilterFactory::to_empty_filter(_pool, partial_rf);
+            }
+            rf->concat(partial_rf);
+        }
+        if (rf->type() == RuntimeFilterSerializeType::EMPTY_FILTER) {
+            free_partial_filters(i);
+        }
+        // a min/max-only filter checks NULL by its min/max filter, which concat does not merge the NULL flag into.
+        if (rf->type() == RuntimeFilterSerializeType::EMPTY_FILTER && rf->get_membership_filter()->has_null()) {
+            type_dispatch_filter(rf->get_membership_filter()->logical_type(), false, [&]<LogicalType LT>() {
+                down_cast<ComposedRuntimeEmptyFilter<LT>*>(rf)->insert_null();
+                return true;
+            });
         }
     }
     return Status::OK();

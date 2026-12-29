@@ -134,7 +134,7 @@ public class PlannerMetaLocker implements AutoCloseable {
     private record WalkedView(TableName name, View view, String inlineViewDef, long sqlMode) {
     }
 
-    /** A dict_mapping dictionary table, as it resolved for the lock set. */
+    /** A dict_mapping dictionary table, as it resolved for the lock set; null if it did not. */
     private record WalkedDict(TableName name, Table table) {
     }
 
@@ -269,10 +269,10 @@ public class PlannerMetaLocker implements AutoCloseable {
             }
         }
         // The analyzer looks a dict_mapping dictionary up by name again, under the lock: a table dropped and
-        // recreated under that name between the walk and this lock would be read without it.
+        // recreated, or first created, under that name between the walk and this lock would be read without it.
         for (WalkedDict walked : walkedDicts) {
             Pair<Database, Table> current = resolveTable(session, walked.name());
-            if (current == null || current.second != walked.table()) {
+            if ((current == null ? null : current.second) != walked.table()) {
                 unlock();
                 throw new StarRocksPlannerException(String.format("Dictionary table %s was changed while the "
                         + "statement was being planned, please retry", walked.name()), ErrorType.INTERNAL_ERROR);
@@ -1099,9 +1099,7 @@ public class PlannerMetaLocker implements AutoCloseable {
                 if (name != null) {
                     Pair<Database, Table> dict = resolveTable(session, name);
                     put(dict, false);
-                    if (dict != null) {
-                        walkedDicts.add(new WalkedDict(name, dict.second));
-                    }
+                    walkedDicts.add(new WalkedDict(name, dict == null ? null : dict.second));
                 }
             }
             return visitExpression(node, context);

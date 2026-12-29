@@ -19,9 +19,12 @@ import com.google.common.base.Objects;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.starrocks.connector.delta.DeltaLakeMetadata;
 import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
 import com.starrocks.connector.delta.DeltaUtils;
 import com.starrocks.connector.metastore.MetastoreTable;
+import com.starrocks.connector.statistics.ConnectorMetadataSummary;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.DescriptorTable;
@@ -107,10 +110,14 @@ public class DeltaLakeTable extends Table {
         return false;
     }
 
-    // Delta has no snapshot summary row count: the configured ratio is kept instead of listing the transaction log
+    // Delta has no snapshot summary row count: the rows of the partition summary this FE keeps, whatever version it is
+    // of; without one the configured ratio is kept instead of listing the transaction log
     @Override
     public OptionalDouble metadataRowCountForSampling() {
-        return OptionalDouble.of(0);
+        String key = DeltaLakeMetadata.partitionSummaryKey(this);
+        ConnectorMetadataSummary summary = key == null ? null : ConnectorMetadataSummaryStore.get().kept(key);
+        return OptionalDouble.of(summary == null || summary.identityPartitions() == null ? 0
+                : summary.identityPartitions().totalRows());
     }
 
     // every partition carries the value of a partition column as it is

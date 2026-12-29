@@ -28,8 +28,12 @@ import com.starrocks.statistic.AnalyzeStatus;
 import com.starrocks.statistic.ColumnStatsMeta;
 import com.starrocks.statistic.ExternalAnalyzeStatus;
 import com.starrocks.statistic.ExternalBasicStatsMeta;
+import com.starrocks.statistic.ExternalSampleBatch;
+import com.starrocks.statistic.ExternalSampleBatchPlanner;
+import com.starrocks.statistic.ExternalSampleStatisticsCollectJob;
 import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.statistic.StatisticsCollectJob;
 import com.starrocks.statistic.StatisticsCollectJobFactory;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.type.Type;
@@ -94,7 +98,15 @@ public class ConnectorAnalyzeTask {
         ExternalBasicStatsMeta statsMeta = GlobalStateMgr.getCurrentState().getAnalyzeMgr()
                 .getExternalTableBasicStatsMeta(catalogName, db.getFullName(), table.getName());
         ColumnStatsMeta columnStatsMeta = statsMeta == null ? null : statsMeta.getColumnStatsMeta(column);
-        return columnStatsMeta != null && isUpToDate(columnStatsMeta, tableUpdateTime);
+        return columnStatsMeta != null && !isAccumulating(columnStatsMeta) && isUpToDate(columnStatsMeta, tableUpdateTime);
+    }
+
+    // A sampled column whose partitions are collected over several runs: whether it needs one is told from its
+    // statistics rows (see ExternalSampleBatchPlanner), not from the table's last update time.
+    private static boolean isAccumulating(ColumnStatsMeta columnStatsMeta) {
+        return Config.enable_connector_query_trigger_extend_sample
+                && (columnStatsMeta.getRemainingPartitionCount() != null || columnStatsMeta.isSampleExtendable(
+                        Config.connector_table_query_trigger_max_sample_partitions));
     }
 
     // Complete statistics collected after the table's last change: nothing to collect. A previous collection
@@ -181,7 +193,7 @@ public class ConnectorAnalyzeTask {
                 if (columnStatsMeta != null) {
                     LocalDateTime lastAnalyzedTime = columnStatsMeta.getUpdateTime();
                     Preconditions.checkNotNull(lastAnalyzedTime, "Last analyzed time is null");
-                    if (needAnalyze(columnStatsMeta, tableUpdateTime)) {
+                    if (isAccumulating(columnStatsMeta) || needAnalyze(columnStatsMeta, tableUpdateTime)) {
                         // need analyze columns, compare the last analyzed time, get the earliest time
                         lastEarliestAnalyzedTime = lastEarliestAnalyzedTime.
                                 map(localDateTime -> localDateTime.isAfter(lastAnalyzedTime) ? lastAnalyzedTime : localDateTime).
@@ -203,10 +215,83 @@ public class ConnectorAnalyzeTask {
         }
 
         try {
+            if (Config.enable_connector_query_trigger_extend_sample) {
+                List<String> sampledColumns = columns.stream()
+                        .filter(c -> !StatisticUtils.isDirectValuePartitionColumn(table, c))
+                        .collect(Collectors.toList());
+                if (!sampledColumns.isEmpty() && ConnectorPartitionTraits.build(table).getPartitionNames().size()
+                        > Config.statistic_sample_collect_partition_size) {
+                    Optional<AnalyzeStatus> status = executeSampleBatch(sampledColumns, externalBasicStatsMeta);
+                    columns = new HashSet<>(columns);
+                    columns.removeAll(sampledColumns);
+                    // direct-value partition columns went along with the batch, unless it had nothing to read
+                    if (status.isPresent() || columns.isEmpty()) {
+                        return status;
+                    }
+                } else if (externalBasicStatsMeta != null && sampledColumns.stream()
+                        .map(externalBasicStatsMeta::getColumnStatsMeta)
+                        .anyMatch(meta -> meta != null && meta.getRemainingPartitionCount() != null)) {
+                    // The table no longer has more partitions than a sample: collect all of them once, since the
+                    // update time says nothing about which of them have rows.
+                    lastEarliestAnalyzedTime = Optional.of(LocalDateTime.MIN);
+                }
+            }
             return Optional.of(executeAnalyze(lastEarliestAnalyzedTime.orElse(LocalDateTime.MIN)));
         } finally {
             ConnectContext.remove();
         }
+    }
+
+    // Collects the next partitions of a table with too many of them to read at once. Empty when there was nothing to
+    // read; the recorded metadata may have been brought up to date all the same.
+    private Optional<AnalyzeStatus> executeSampleBatch(List<String> sampledColumns, ExternalBasicStatsMeta statsMeta) {
+        ConnectContext context = StatisticUtils.buildConnectContext();
+        context.setThreadLocalInfo();
+        ExternalSampleBatchPlanner planner = new ExternalSampleBatchPlanner(catalogName, db, table);
+        ExternalSampleBatch batch = planner.plan(sampledColumns,
+                statsMeta == null ? Map.of() : statsMeta.getColumnStatsMetaMap(), context);
+        if (batch == null) {
+            LOG.info("[ExternalStats] trigger skip | catalog={} db={} table={} reason=no_sample_batch",
+                    catalogName, db.getFullName(), table.getName());
+            return Optional.empty();
+        }
+        if (batch.isMetaOnly()) {
+            batch.commit(db, Map.of(), false);
+            planner.recordOutcome(batch);
+            return Optional.empty();
+        }
+
+        List<String> columnNames = new ArrayList<>(batch.getColumns());
+        columns.stream().filter(c -> !sampledColumns.contains(c)).forEach(columnNames::add);
+        List<Type> columnTypes = columnNames.stream().map(col ->
+                StatisticUtils.getQueryStatisticsColumnType(batch.getTable(), col)).collect(Collectors.toList());
+        ExternalSampleStatisticsCollectJob job = new ExternalSampleStatisticsCollectJob(catalogName, db,
+                batch.getTable(), batch.getPartitions(), columnNames, columnTypes, StatsConstants.AnalyzeType.SAMPLE,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap(),
+                ConnectorPartitionTraits.build(batch.getTable()).getPartitionNames());
+        job.setBatch(batch);
+        AnalyzeStatus status = new StatisticExecutor().collectStatistics(context, job,
+                registerPending(columnNames, StatsConstants.AnalyzeType.SAMPLE, Maps.newHashMap(batch.describe())),
+                false, true /* resetWarehouse */);
+        planner.recordOutcome(batch);
+        if (!batch.hasProgressed() && status.getStatus() != StatsConstants.ScheduleStatus.FAILED) {
+            // Not a collection anyone can use, and the next trigger would do the same again: back off.
+            throw new IllegalStateException(String.format("sample batch %s of %s.%s.%s wrote no statistics",
+                    batch.getType(), catalogName, db.getFullName(), table.getName()));
+        }
+        return Optional.of(status);
+    }
+
+    private AnalyzeStatus registerPending(List<String> columnNames, StatsConstants.AnalyzeType analyzeType,
+                                          Map<String, String> properties) {
+        AnalyzeStatus analyzeStatus = new ExternalAnalyzeStatus(GlobalStateMgr.getCurrentState().getNextId(),
+                catalogName, db.getOriginName(), table.getName(),
+                table.getUUID(),
+                Lists.newArrayList(columnNames), analyzeType, StatsConstants.ScheduleType.ONCE,
+                properties, LocalDateTime.now());
+        analyzeStatus.setStatus(StatsConstants.ScheduleStatus.PENDING);
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().addAnalyzeStatus(analyzeStatus);
+        return analyzeStatus;
     }
 
     public AnalyzeStatus executeAnalyze(LocalDateTime lastAnalyzedTime) {
@@ -232,25 +317,27 @@ public class ConnectorAnalyzeTask {
         if (partitionNames.size() > Config.statistic_sample_collect_partition_size) {
             analyzeType = StatsConstants.AnalyzeType.SAMPLE;
         }
-        // only collect updated partitions
-        partitionNames = new ArrayList<>(updatedPartitions);
+        // only collect updated partitions; a sample cannot be drawn from none (a run that only resumes an incomplete
+        // collection finds no updated partition), and the job skips what it already collected
+        if (!updatedPartitions.isEmpty() || (analyzeType == StatsConstants.AnalyzeType.FULL && !hasIncompleteColumn())) {
+            partitionNames = new ArrayList<>(updatedPartitions);
+        }
 
-        // Init new analyze status
-        AnalyzeStatus analyzeStatus = new ExternalAnalyzeStatus(GlobalStateMgr.getCurrentState().getNextId(),
-                catalogName, db.getOriginName(), table.getName(),
-                table.getUUID(),
-                Lists.newArrayList(columns), analyzeType, StatsConstants.ScheduleType.ONCE,
-                Maps.newHashMap(), LocalDateTime.now());
-        analyzeStatus.setStatus(StatsConstants.ScheduleStatus.PENDING);
-        GlobalStateMgr.getCurrentState().getAnalyzeMgr().addAnalyzeStatus(analyzeStatus);
+        // Built first: a job that cannot be built must not leave a PENDING status, which would hold the table back.
+        StatisticsCollectJob job = StatisticsCollectJobFactory.buildExternalStatisticsCollectJob(
+                catalogName, db, table, partitionNames, columnNames, columnTypes,
+                analyzeType, StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), tablePartitionNames);
 
         StatisticExecutor statisticExecutor = new StatisticExecutor();
-        return statisticExecutor.collectStatistics(statsConnectCtx,
-                StatisticsCollectJobFactory.buildExternalStatisticsCollectJob(
-                        catalogName, db, table, partitionNames,
-                        columnNames, columnTypes,
-                        analyzeType, StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), tablePartitionNames),
-                analyzeStatus,
+        return statisticExecutor.collectStatistics(statsConnectCtx, job,
+                registerPending(columnNames, analyzeType, Maps.newHashMap()),
                 false, true /* resetWarehouse */);
+    }
+
+    private boolean hasIncompleteColumn() {
+        ExternalBasicStatsMeta statsMeta = GlobalStateMgr.getCurrentState().getAnalyzeMgr()
+                .getExternalTableBasicStatsMeta(catalogName, db.getFullName(), table.getName());
+        return statsMeta != null && columns.stream().map(statsMeta::getColumnStatsMeta)
+                .anyMatch(meta -> meta != null && meta.isCoverageIncomplete());
     }
 }

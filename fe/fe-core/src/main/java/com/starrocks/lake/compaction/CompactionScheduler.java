@@ -453,7 +453,9 @@ public class CompactionScheduler extends Daemon {
         }
 
         long nextCompactionInterval = Config.lake_compaction_interval_ms_on_success;
-        boolean allowPartialSuccess = !unshare && Config.lake_compaction_allow_partial_success;
+        // With file bundling an UNSHARE rewrites every tablet of the partition or none. Without it, only COMPACT asks for
+        // UNSHARE, and each tablet it rewrites counts on its own.
+        boolean allowPartialSuccess = !(unshare && table.isFileBundling()) && Config.lake_compaction_allow_partial_success;
         CompactionJob job = new CompactionJob(db, table, partition, txnId, allowPartialSuccess,
                                               info.computeResource, info.warehouseName,
                                               partitionStatisticsSnapshot.getCompactionScore(), unshare);

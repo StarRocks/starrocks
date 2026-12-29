@@ -546,6 +546,7 @@ StatusOr<AsyncDeltaWriterBuilder::AsyncDeltaWriterPtr> AsyncDeltaWriterBuilder::
                                           .set_multi_node_write(_multi_node_write)
                                           .set_flat_json_config(_flat_json_config)
                                           .set_enable_tablet_write_log(_enable_tablet_write_log)
+                                          .set_adaptive_load_spill_merge(_adaptive_load_spill_merge)
                                           .build());
     auto impl = new AsyncDeltaWriterImpl(std::move(writer));
     return std::make_unique<AsyncDeltaWriter>(impl);

@@ -667,6 +667,14 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return false;
     }
 
+    /**
+     * Whether the metastore keeps column statistics of the table: a row count from its metadata is then combined with
+     * them when ANALYZE collected none.
+     */
+    public boolean hasMetastoreColumnStatistics() {
+        return false;
+    }
+
     /** Whether ANALYZE ... UPDATE HISTOGRAM can collect a histogram on this external table. */
     public boolean supportsHistogramStatistics() {
         return false;

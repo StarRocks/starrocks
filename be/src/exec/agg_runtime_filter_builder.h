@@ -61,6 +61,7 @@ private:
 class HeapBuilder {
 public:
     virtual ~HeapBuilder() = default;
+    virtual size_t size() = 0;
 };
 
 template <LogicalType Type, class Compare, typename Enable = void>
@@ -76,7 +77,7 @@ public:
 
     const T& top() { return _heap.top(); }
 
-    size_t size() { return _heap.size(); }
+    size_t size() override { return _heap.size(); }
 
     bool empty() { return _heap.empty(); }
 
@@ -101,7 +102,7 @@ public:
 
     const T& top() { return _heap.top(); }
 
-    size_t size() { return _heap.size(); }
+    size_t size() override { return _heap.size(); }
 
     bool empty() { return _heap.empty(); }
 
@@ -136,6 +137,11 @@ public:
     void update(const Columns& group_by_columns, const Filter& selection);
 
     RuntimeFilter* runtime_filter() { return _runtime_filter; }
+
+    // The filter to publish, or null while the heap top does not bound it yet. A scan decides once, when the filter
+    // arrives, whether it passes every row, so a filter published before it has a bound would filter nothing even
+    // after it gets one.
+    RuntimeFilter* published_runtime_filter();
 
 private:
     RuntimeFilterBuildDescriptor* _build_desc;

@@ -9,8 +9,8 @@ create table ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} (k int, u int, n int);
 insert into ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} select if(i % 10 < 9, 7, i % 1000), i, i % 5 from table(generate_series(1, 20000)) s(i);
 
 -- The predicate columns are written to their storage in the background: wait for those of the query on the other FE.
-other_fe: sync;
-other_fe: select count(*) from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7 and u > 0;
+observer: sync;
+observer: select count(*) from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7 and u > 0;
 LOOP {
   PROPERTY: {"timeout": 240, "interval": 3}
   result=select count(distinct column_name) from _statistics_.external_predicate_columns where catalog_name = 'ice_qth_${uuid0}' and column_name in ('k', 'u');
@@ -24,11 +24,11 @@ select count(*) from _statistics_.external_histogram_statistics where catalog_na
 -- on: the query on the other FE triggers it, after the ANALYZE dropped the cached statistics of every FE
 admin set frontend config ("enable_connector_query_trigger_histogram" = "true");
 analyze full table ice_qth_${uuid0}.db_${uuid0}.t_${uuid0};
-other_fe: select count(*) from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7 and u > 0;
+observer: select count(*) from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7 and u > 0;
 -- That FE may not have loaded the new column statistics yet, and a query without them asks for no histogram: query again.
 LOOP {
   PROPERTY: {"timeout": 240, "interval": 3}
-  other_fe: select count(*) from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7 and u > 0;
+  observer: select count(*) from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7 and u > 0;
   result=select count(*) from _statistics_.external_histogram_statistics where catalog_name = 'ice_qth_${uuid0}';
   CHECK: int(to_array(${result})[0][0]) >= 1
 } END LOOP
@@ -44,7 +44,7 @@ LOOP {
 } END LOOP
 LOOP {
   PROPERTY: {"timeout": 60, "interval": 2}
-  other_fe: result=explain costs select * from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7;
+  observer: result=explain costs select * from ice_qth_${uuid0}.db_${uuid0}.t_${uuid0} where k = 7;
   CHECK: re.search("cardinality: 1[78][0-9][0-9][0-9]( |$|[^0-9])", str(${result})) != None
 } END LOOP
 

@@ -12,14 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <vector>
 
 #include "base/testutil/assert.h"
 #include "column/chunk_factory.h"
+#include "common/object_pool.h"
 #include "gtest/gtest.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_filter.h"
+#include "runtime/runtime_state.h"
+#include "storage_primitive/column_expr_predicate.h"
 #include "storage_primitive/column_predicate_factory.h"
 #include "types/geo_type_info.h"
 #include "types/type_descriptor.h"
@@ -2393,6 +2398,30 @@ TEST(ColumnPredicateTest, test_convert_cmp_binary_predicate) {
 
         ASSERT_OK(p->convert_to(&new_p, new_type, &op));
         EXPECT_EQ(new_p->type(), p->type());
+    }
+}
+
+// The caller of convert_to() only borrows the converted predicate, so obj_pool has to own it.
+// NOLINTNEXTLINE
+TEST(ColumnPredicateTest, test_convert_expr_predicate_owned_by_pool) {
+    RuntimeState state{TQueryGlobals()};
+    SlotDescriptor slot(0, "c0", TYPE_BIGINT_DESC);
+    ObjectPool pool;
+    ASSIGN_OR_ABORT(auto* predicate, ColumnExprPredicate::make_column_expr_predicate(get_type_info(TYPE_BIGINT), 0,
+                                                                                     &state, nullptr, &slot));
+    pool.add(predicate);
+
+    // The second conversion clones the cast that the first one added.
+    const ColumnPredicate* source = predicate;
+    for (LogicalType target_type : {TYPE_INT, TYPE_SMALLINT}) {
+        const ColumnPredicate* converted = nullptr;
+        ASSERT_OK(source->convert_to(&converted, get_type_info(target_type), &pool));
+        ASSERT_NE(converted, nullptr);
+        EXPECT_NE(converted, source);
+        EXPECT_EQ(converted->type(), PredicateType::kExpr);
+        EXPECT_TRUE(std::any_of(pool._objects.begin(), pool._objects.end(),
+                                [&](const auto& element) { return element.obj == converted; }));
+        source = converted;
     }
 }
 } // namespace starrocks

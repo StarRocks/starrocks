@@ -151,6 +151,14 @@ The results are as follows:
     "page_cache_hit_count_last_minute": 11196,
     "page_cache_miss_count_last_minute": 9982,
     "page_cache_hit_rate_last_minute": 0.53,
+    "page_cache_insert_count": 153126,
+    "page_cache_evict_unused_count": 91875,
+    "page_cache_data_bytes": 10610000000,
+    "page_cache_data_lookup_count": 412000,
+    "page_cache_data_hit_count": 262000,
+    "page_cache_index_bytes": 53052377,
+    "page_cache_index_lookup_count": 18016,
+    "page_cache_index_hit_count": 14890,
     "block_cache_status": "NORMAL",
     "block_cache_disk_quota_bytes": 214748364800,
     "block_cache_disk_used_bytes": 11371020288,
@@ -192,6 +200,14 @@ The results are as follows:
 | page_cache_hit_count_last_minute	  | Number of Page Cache hits in the last minute.                                                                                                                                                                                                                          |
 | page_cache_miss_count_last_minute  | Number of Page Cache misses in the last minute.                                                                                                                                                                                                                        |
 | page_cache_hit_rate_last_minute	   | Hit rate of Page Cache in the last minute.                                                                                                                                                                                                                             |
+| page_cache_insert_count | Number of entries written to Page Cache. |
+| page_cache_evict_unused_count | Number of entries evicted from Page Cache without a single hit since they were written. |
+| page_cache_data_bytes | Memory used by column data pages in Page Cache. |
+| page_cache_data_lookup_count | Number of column data page reads that looked up Page Cache. |
+| page_cache_data_hit_count | Number of column data page reads served by Page Cache. |
+| page_cache_index_bytes | Memory used by index and dictionary pages in Page Cache. |
+| page_cache_index_lookup_count | Number of index and dictionary page reads that looked up Page Cache. |
+| page_cache_index_hit_count | Number of index and dictionary page reads served by Page Cache. |
 | block_cache_status                 | Status of the Block Cache, including:`NORMAL`: The instance runs normally.`ABNORMAL`: Data cannot be read or written into the cache. The issue must be located using logs.`UPDATING`: The instance is being updated, such as the updating state during online scaling. |
 | block_cache_disk_quota_bytes       | The disk cache capacity of Block Cache configured by users, in bytes.                                                                                                                                                                                                  |
 | block_cache_disk_used_bytes        | The disk cache space that has been used by Block Cache, in bytes.                                                                                                                                                                                                      |

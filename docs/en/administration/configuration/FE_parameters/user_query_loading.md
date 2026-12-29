@@ -344,6 +344,24 @@ This topic introduces the following types of FE configurations:
 - Description: The interval at which the Scheduler thread schedules the query-trigger background tasks. This item is to replace `connector_table_query_trigger_analyze_schedule_interval` introduced in v3.4.0. Here, the background tasks refer `ANALYZE` tasks in v3.4，and the collection task of low-cardinality columns' dictionary in versions later than v3.4.  
 - Introduced in: v3.4.2
 
+### `enable_connector_query_trigger_extend_sample`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether query-triggered `ANALYZE` tasks gradually complete the column statistics of an external table that is sampled, that is, one with more partitions than `statistic_sample_collect_partition_size`. When enabled, each task collects at most `statistic_sample_collect_partition_size` partitions that have no statistics yet and keeps the statistics of the partitions already collected, until all partitions or `connector_table_query_trigger_max_sample_partitions` partitions are covered. When the statistics reach `connector_table_query_trigger_analyze_small_table_interval` or `connector_table_query_trigger_analyze_large_table_interval`, the partitions changed since they were collected are refreshed first. When disabled, the table is sampled once and sampled again only at these intervals.
+- Introduced in: -
+
+### `connector_table_query_trigger_max_sample_partitions`
+
+- Default: 3000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of partitions of a sampled external table that query-triggered `ANALYZE` tasks cover by adding partitions. The statistics of the remaining partitions are estimated from the collected ones. A value less than or equal to 0 indicates no limit. Takes effect only when `enable_connector_query_trigger_extend_sample` is `true`.
+- Introduced in: -
+
 ### `enable_connector_query_trigger_histogram`
 
 - Default: false
@@ -692,6 +710,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
   **Synchronization Behavior:**
   
   - For DML statements (INSERT INTO/INSERT OVERWRITE): Synchronous mode with table lock. The load operation waits for statistics collection to complete (up to `semi_sync_collect_statistic_await_seconds`).
+  - For incremental refreshes of a materialized view that already has statistics: Asynchronous mode with table lock. Statistics collection runs in background without blocking the refresh. Other materialized view refreshes wait in the same way as DML statements.
   - For Stream Load and Broker Load: Asynchronous mode without lock. Statistics collection runs in background without blocking the load operation.
   
   :::note
@@ -824,7 +843,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: The most partitions the metadata summary of one external table may hold. A table with more partitions is not summarized and is not tried again for an hour, unless this limit is raised; its scans are estimated without a summary.
+- Description: The most partitions the metadata summary of one external table (Hive, Iceberg, Paimon, or Delta Lake) keeps. If the table has more partitions, StarRocks keeps the partitions with the greatest values (the latest ones if the table is partitioned by time) and folds the others into at most 1024 value ranges of one partition column, with the number of rows in each range. That column is the first partition column, or, for an Iceberg table, the first one whose partition transform preserves order. For a Hive table, StarRocks reads at most 1000 of the folded partitions, sampled evenly, and estimates each of the others as the average of the sampled ones near it.
 - Introduced in: -
 
 ### `paimon_scan_stats_planning_budget_ms`
@@ -834,6 +853,24 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: The planning time one Paimon scan may spend counting its rows over the partition summary of its snapshot, which the FE builds in the background from the partition entries of the latest snapshot read (while there is none, the snapshot's total record count is used), and planning its splits for its row count when no count from metadata is available. The split planning is not interrupted: a result finished past the budget by half again is dropped and the scan is planned with the default statistics. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
+### `enable_hive_partition_summary`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to keep partition summaries of partitioned Hive tables in the background and let the planner count the rows of a scan over them. How often a summary is refreshed is controlled by `hive_partition_summary_refresh_interval_sec`.
+- Introduced in: -
+
+### `hive_partition_summary_refresh_interval_sec`
+
+- Default: 600
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: How long the partition summary of a partitioned Hive table is used before a query over the table has it refreshed in the background. The summary holds the row count that the metastore records for each partition, and the planner counts the rows of a scan over it. It takes effect only when `enable_hive_partition_summary` is `true`. The Hive metastore has no table version, so a change to the table shows up after a refresh. A refresh lists the partition names and reads only the new partitions and at most 1000 partitions created within the last day; every partition is read again once a day. Data files are not read. A table with a partition whose row count is not recorded is not counted this way.
 - Introduced in: -
 
 ### `histogram_batch_insert_buffer_size`
@@ -1170,7 +1207,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: Maximum wait time for semi-synchronous statistics collection during DML operations (INSERT INTO and INSERT OVERWRITE statements). Stream Load and Broker Load use asynchronous mode and are not affected by this configuration. If statistics collection time exceeds this value, the load operation continues without waiting for collection to complete. This configuration works in conjunction with `enable_statistic_collect_on_first_load`.
+- Description: Maximum wait time for semi-synchronous statistics collection during DML operations (INSERT INTO and INSERT OVERWRITE statements). Stream Load, Broker Load, and incremental refreshes of a materialized view that already has statistics use asynchronous mode and are not affected by this configuration. If statistics collection time exceeds this value, the load operation continues without waiting for collection to complete. This configuration works in conjunction with `enable_statistic_collect_on_first_load`.
 - Introduced in: v3.1
 
 ### `slow_query_analyze_threshold`

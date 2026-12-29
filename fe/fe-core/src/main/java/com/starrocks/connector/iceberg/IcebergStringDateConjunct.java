@@ -21,6 +21,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 
+import java.util.regex.Pattern;
+
 /**
  * A comparison (=, <, <=, >, >=) of a STRING column cast to DATE or DATETIME with a constant, which Iceberg cannot
  * express: {@code CAST(dt AS DATETIME) = '2020-06-14 00:00:00'}. The metadata row counts decide it on an identity
@@ -30,6 +32,9 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
  * time zone suffix). A value the FE cannot read decides nothing.
  */
 record IcebergStringDateConjunct(ColumnRefOperator column, BinaryType op, ConstantOperator constant) {
+    // the zero-padded formats, whose order as text is that of the dates
+    private static final Pattern SORTABLE = Pattern.compile(
+            "\\d{8}(\\d{6})?|\\d{4}-\\d{2}-\\d{2}([ T]\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?)?");
 
     /** The conjunct as such a comparison, or null when it is none. */
     static IcebergStringDateConjunct of(ScalarOperator conjunct) {
@@ -53,6 +58,12 @@ record IcebergStringDateConjunct(ColumnRefOperator column, BinaryType op, Consta
         } catch (RuntimeException e) {
             return null;
         }
+    }
+
+    /** Whether both dates are of one format whose order as text is that of the dates: not so for {@code 2024-1-31}. */
+    static boolean sameSortableFormat(String left, String right) {
+        return left.length() == right.length() && SORTABLE.matcher(left).matches() && SORTABLE.matcher(right).matches()
+                && (left.charAt(4) == '-') == (right.charAt(4) == '-');
     }
 
     /** Whether the comparison keeps a value that compares with the constant as {@code compared}. */
