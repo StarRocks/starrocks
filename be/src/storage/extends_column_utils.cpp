@@ -14,10 +14,127 @@
 
 #include "storage/extends_column_utils.h"
 
+<<<<<<< HEAD
+=======
+#include <limits>
+
+#include "column/column_builder.h"
+#include "column/datum_convert.h"
+#include "column/json_converter.h"
+#include "column/schema.h"
+>>>>>>> 31f89b5c769... [BugFix][RB-2779] Keep a string default of 'NULL' a string when BE fills defaults (#74268)
 #include "exprs/jsonpath.h"
+#include "storage/types.h"
+#include "types/date_value.h"
+#include "types/datum.h"
 #include "types/json_value.h"
+#include "types/timestamp_value.h"
 
 namespace starrocks {
+
+namespace {
+
+template <LogicalType LT>
+bool casts_to_null(const vpack::Slice& value) {
+    ColumnBuilder<LT> result(1);
+    if (!cast_vpjson_to<LT, false>(value, result).ok()) {
+        return true;
+    }
+    return result.build(false)->is_null(0);
+}
+
+// The date a JSON number reads as through a DATE or DATETIME extended column. Only a flat JSON sub-column can serve
+// such a column (the JSON extract path does not support the type). Follow a numeric one (BIGINT, LARGEINT or DOUBLE):
+// its cast to the date type (cast_to_date_fn, cast_to_timestamp_fn) reads the value, truncated to an integer, as a
+// date literal, so 20240102 is 2024-01-02. False where that cast gives NULL, as the value is no valid literal, and for
+// anything but a number: flat JSON keeps a boolean, like a field of mixed types, in a JSON sub-column, which has no
+// cast to a date. `text`, if given, gets the date written out.
+bool json_value_as_date_literal(const vpack::Slice& value, LogicalType type, std::string* text) {
+    int64_t literal;
+    if (value.isBool()) {
+        literal = value.getBool() ? 1 : 0; // neither is a valid literal
+    } else if (value.isInt() || value.isSmallInt()) {
+        literal = value.getIntUnchecked();
+    } else if (value.isUInt()) {
+        uint64_t v = value.getUIntUnchecked();
+        if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return false;
+        }
+        literal = static_cast<int64_t>(v);
+    } else if (value.isDouble()) {
+        double v = value.getDouble();
+        // Truncate as the cast does, within the range where that is defined; no valid literal lies outside it.
+        // v != v is a NaN, which compares false against every bound.
+        constexpr double lower_bound = static_cast<double>(std::numeric_limits<int64_t>::min());
+        if (v != v || v < lower_bound || v >= -lower_bound) {
+            return false;
+        }
+        literal = static_cast<int64_t>(v);
+    } else {
+        return false;
+    }
+    if (type == TYPE_DATE) {
+        DateValue date;
+        if (!date.from_date_literal_with_check(literal)) {
+            return false;
+        }
+        if (text != nullptr) {
+            *text = date.to_string();
+        }
+        return true;
+    }
+    TimestampValue timestamp;
+    if (literal <= 0 || !timestamp.from_timestamp_literal_with_check(static_cast<uint64_t>(literal))) {
+        return false;
+    }
+    if (text != nullptr) {
+        *text = timestamp.to_string();
+    }
+    return true;
+}
+
+} // namespace
+
+bool json_value_casts_to_null(const vpack::Slice& value, LogicalType type) {
+    switch (type) {
+    case TYPE_BOOLEAN:
+        return casts_to_null<TYPE_BOOLEAN>(value);
+    case TYPE_TINYINT:
+        return casts_to_null<TYPE_TINYINT>(value);
+    case TYPE_SMALLINT:
+        return casts_to_null<TYPE_SMALLINT>(value);
+    case TYPE_INT:
+        return casts_to_null<TYPE_INT>(value);
+    case TYPE_BIGINT:
+        return casts_to_null<TYPE_BIGINT>(value);
+    case TYPE_LARGEINT:
+        return casts_to_null<TYPE_LARGEINT>(value);
+    case TYPE_FLOAT:
+        return casts_to_null<TYPE_FLOAT>(value);
+    case TYPE_DOUBLE:
+        return casts_to_null<TYPE_DOUBLE>(value);
+    case TYPE_DATE:
+    case TYPE_DATETIME: {
+        // cast_vpjson_to() gives NULL for every DATE or DATETIME, but no scan reads such a subfield through it: only
+        // a flat JSON sub-column serves one. Follow that sub-column's cast instead. A string is a VARCHAR
+        // sub-column, which the date parser reads; unlike TypeInfo::from_string(), it reports text it cannot parse
+        // instead of falling back to 1400-01-01. A number reads as a date literal, and anything else as NULL.
+        if (!value.isString()) {
+            return !json_value_as_date_literal(value, type, nullptr);
+        }
+        vpack::ValueLength len;
+        const char* str = value.getStringUnchecked(len);
+        if (type == TYPE_DATE) {
+            DateValue date;
+            return !date.from_string(str, len);
+        }
+        TimestampValue timestamp;
+        return !timestamp.from_string(str, len);
+    }
+    default:
+        return false;
+    }
+}
 
 // Inherit default value from JSON parent column for extended subcolumn.
 // This method extracts the default value of a JSON subfield based on the access path
@@ -102,6 +219,25 @@ void inherit_default_value_from_json(TabletColumn* column, const TabletColumn& r
         return;
     }
 
+    // Through a DATE or DATETIME subfield a number reads as a date literal, and any other value but a string is no date
+    // and gets no default (json_value_as_date_literal()). Write out the date the number reads as:
+    // TypeInfo::from_string() would read its JSON text by other rules, and fall back to 1400-01-01 where it cannot.
+    if ((value_type == TYPE_DATE || value_type == TYPE_DATETIME) && !extracted.isString()) {
+        if (json_value_as_date_literal(extracted, value_type, &default_value_str)) {
+            column->set_default_value(default_value_str);
+        }
+        return;
+    }
+
+    // Casting a stored JSON value to the subfield's type turns some values into NULL: the string "NULL" or
+    // "abc" as BIGINT or DATE, a number BIGINT cannot hold. Give such a value no default, so rows of segments
+    // without the JSON column read NULL like rows that store the same JSON. Its text would not do that:
+    // DefaultValueColumnIterator parses it with TypeInfo::from_string(), which reads "NULL" as 0 for an
+    // integer and as 1400-01-01 for a date.
+    if (json_value_casts_to_null(extracted, value_type)) {
+        return;
+    }
+
     if (extracted.isString()) {
         default_value_str = extracted.copyString();
     } else if (extracted.isBool()) {
@@ -111,6 +247,14 @@ void inherit_default_value_from_json(TabletColumn* column, const TabletColumn& r
         options.singleLinePrettyPrint = true;
         default_value_str = extracted.toJson(&options);
     } else {
+        return;
+    }
+
+    // A type that cast does not cover, such as DECIMAL, fails the scan in from_string() on text it cannot
+    // parse: give such text no default either.
+    Datum datum;
+    if (value_type != TYPE_JSON &&
+        !datum_from_string(get_type_info(*column).get(), &datum, default_value_str, nullptr).ok()) {
         return;
     }
 

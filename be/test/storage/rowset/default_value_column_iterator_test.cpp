@@ -80,9 +80,9 @@ TEST_F(DefaultValueColumnIteratorTest, geo_default_value) {
                                        std::nullopt};
     TypeInfoPtr type_info = get_geo_type_info(TypeDescriptor::create_geo_type(TYPE_GEOGRAPHY, descriptor)).value();
 
-    for (bool has_default_value : {true, false}) {
-        SCOPED_TRACE(has_default_value);
-        DefaultValueColumnIterator iter(has_default_value, has_default_value ? "NULL" : "", true, type_info, 0, 4);
+    {
+        // FE sends no default for `DEFAULT NULL`, and none for a nullable column without one.
+        DefaultValueColumnIterator iter(false, "", true, type_info, 0, 4);
         ColumnIteratorOptions opts;
         ASSERT_TRUE(iter.init(opts).ok());
 
@@ -241,6 +241,139 @@ TEST_F(DefaultValueColumnIteratorTest, no_leak_for_struct_default_value) {
     }
 }
 
+<<<<<<< HEAD
+=======
+// A CHAR default value whose column declares no width.
+//
+// The width handed to this iterator is TabletColumn::length(), an int32_t. A materialized CHAR
+// column always declares one in [1, 255], but an extended JSON subfield column does not: it is
+// minted per scan from the query's cast target type, and `CAST(j->'$.x' AS char)` declares no
+// length, so the frontend sends -1. The constructor takes the width as size_t, so that -1 arrived
+// as ~SIZE_MAX and cast back to a negative int32_t inside init(): _pool.allocate() handed back a
+// non-null pointer for a nonsensical size, the null check did not fire, and the memset walked off
+// the end of the pool -- SIGSEGV, taking the whole BE down.
+TEST_F(DefaultValueColumnIteratorTest, char_default_value_without_declared_length) {
+    // Mint the width through TabletColumn, the way the extended-column producers do, so the
+    // int32_t -> size_t conversion under test is the production one.
+    TabletColumn column;
+    column.set_unique_id(0);
+    column.set_name("j.f2");
+    column.set_type(TYPE_CHAR);
+    column.set_is_nullable(true);
+    column.set_length(-1);
+    ASSERT_EQ(-1, column.length());
+
+    DefaultValueColumnIterator iter(true, "hello", true, get_type_info(TYPE_CHAR), column.length(), 3);
+    ColumnIteratorOptions opts;
+    ASSERT_TRUE(iter.init(opts).ok());
+
+    MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::create_char_type(-1), true);
+    size_t num_rows = 3;
+    ASSERT_TRUE(iter.next_batch(&num_rows, dst.get()).ok());
+    ASSERT_EQ(3, dst->size());
+    for (size_t i = 0; i < dst->size(); i++) {
+        ASSERT_FALSE(dst->is_null(i));
+        // No declared width means nothing to pad out to, so the value comes back as it is -- which is
+        // also what the same subfield reads back out of a segment that does store it.
+        ASSERT_EQ("hello", dst->get(i).get_slice().to_string());
+    }
+}
+
+// The other side of the guard above: a CHAR column that does declare a width still pads the default
+// value out to it, because that is how a materialized CHAR column is stored.
+TEST_F(DefaultValueColumnIteratorTest, char_default_value_keeps_declared_padding) {
+    DefaultValueColumnIterator iter(true, "hello", true, get_type_info(TYPE_CHAR), 20, 2);
+    ColumnIteratorOptions opts;
+    ASSERT_TRUE(iter.init(opts).ok());
+
+    MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::create_char_type(20), true);
+    size_t num_rows = 2;
+    ASSERT_TRUE(iter.next_batch(&num_rows, dst.get()).ok());
+    ASSERT_EQ(2, dst->size());
+    for (size_t i = 0; i < dst->size(); i++) {
+        ASSERT_EQ(std::string("hello") + std::string(15, '\0'), dst->get(i).get_slice().to_string());
+    }
+}
+
+// A string column declared `DEFAULT 'NULL'` holds the four-character string "NULL", which is what an INSERT
+// that leaves the column out writes. FE sends no default at all for `DEFAULT NULL` (Column.toThrift() leaves
+// TColumn.default_value unset), so the text of a declared default never means SQL NULL. Both ways BE fills
+// a default must return the string: a scan of a segment written before the column was added, and a partial
+// update that inserts a new key (fetch_values_by_rowid with no rowids).
+TEST_F(DefaultValueColumnIteratorTest, string_null_default_is_a_string) {
+    const TypeDescriptor varchar_type = TypeDescriptor::create_varchar_type(10);
+    for (bool is_nullable : {true, false}) {
+        SCOPED_TRACE(is_nullable);
+        DefaultValueColumnIterator iter(true, "NULL", is_nullable, get_type_info(TYPE_VARCHAR), 10, 4);
+        ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+        ASSERT_FALSE(iter.only_nulls());
+
+        MutableColumnPtr scanned = ColumnHelper::create_column(varchar_type, is_nullable);
+        size_t num_rows = 4;
+        ASSERT_TRUE(iter.next_batch(&num_rows, scanned.get()).ok());
+        ASSERT_EQ(4, scanned->size());
+        ASSERT_FALSE(scanned->has_null());
+        for (size_t i = 0; i < scanned->size(); i++) {
+            ASSERT_EQ("NULL", scanned->get(i).get_slice().to_string());
+        }
+
+        MutableColumnPtr filled = ColumnHelper::create_column(varchar_type, is_nullable);
+        ASSERT_TRUE(iter.fetch_values_by_rowid(nullptr, 3, filled.get()).ok());
+        ASSERT_EQ(3, filled->size());
+        ASSERT_FALSE(filled->has_null());
+        for (size_t i = 0; i < filled->size(); i++) {
+            ASSERT_EQ("NULL", filled->get(i).get_slice().to_string());
+        }
+    }
+
+    // Only a nullable column without a declared default reads NULL.
+    DefaultValueColumnIterator no_default(false, "", true, get_type_info(TYPE_VARCHAR), 10, 2);
+    ASSERT_TRUE(no_default.init(ColumnIteratorOptions()).ok());
+    ASSERT_TRUE(no_default.only_nulls());
+    MutableColumnPtr nulls = ColumnHelper::create_column(varchar_type, true);
+    size_t num_rows = 2;
+    ASSERT_TRUE(no_default.next_batch(&num_rows, nulls.get()).ok());
+    ASSERT_EQ(2, nulls->size());
+    ASSERT_TRUE(nulls->is_null(0));
+    ASSERT_TRUE(nulls->is_null(1));
+}
+
+// CHAR pads the string default 'NULL' out to the declared width like any other string default.
+TEST_F(DefaultValueColumnIteratorTest, char_null_default_is_a_padded_string) {
+    DefaultValueColumnIterator iter(true, "NULL", true, get_type_info(TYPE_CHAR), 8, 2);
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+
+    MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::create_char_type(8), true);
+    size_t num_rows = 2;
+    ASSERT_TRUE(iter.next_batch(&num_rows, dst.get()).ok());
+    ASSERT_EQ(2, dst->size());
+    for (size_t i = 0; i < dst->size(); i++) {
+        ASSERT_FALSE(dst->is_null(i));
+        ASSERT_EQ(std::string("NULL") + std::string(4, '\0'), dst->get(i).get_slice().to_string());
+    }
+}
+
+// A JSON column's default 'NULL' is the same text. An INSERT that leaves the column out writes
+// CAST('NULL' AS JSON), which parse_json_or_string() makes the JSON string "NULL", so the filled default is
+// that JSON string too, not SQL NULL.
+TEST_F(DefaultValueColumnIteratorTest, json_null_text_default_is_a_json_string) {
+    DefaultValueColumnIterator iter(true, "NULL", true, get_type_info(TYPE_JSON), 0, 2);
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+    ASSERT_FALSE(iter.only_nulls());
+
+    MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor(TYPE_JSON), true);
+    size_t num_rows = 2;
+    ASSERT_TRUE(iter.next_batch(&num_rows, dst.get()).ok());
+    ASSERT_EQ(2, dst->size());
+    const JsonValue expected = JsonValue::parse_json_or_string(Slice("NULL")).value();
+    ASSERT_EQ(R"("NULL")", expected.to_string().value());
+    for (size_t i = 0; i < dst->size(); i++) {
+        ASSERT_FALSE(dst->is_null(i));
+        ASSERT_EQ(expected, *dst->get(i).get_json());
+    }
+}
+
+>>>>>>> 31f89b5c769... [BugFix][RB-2779] Keep a string default of 'NULL' a string when BE fills defaults (#74268)
 // ---------------------------------------------------------------------------
 // Constant folding of the zone map for a column that is physically absent from
 // the segment. Every row of such a column holds the same value, so the zone map
@@ -388,11 +521,6 @@ TEST_F(DefaultValueColumnIteratorTest, fold_all_null_column) {
     std::unique_ptr<ColumnPredicate> eq(new_column_eq_predicate(type_info, 0, Slice("42")));
     expect_pruned(zone_map_ranges(eq_iter.get(), {eq.get()}));
 
-    // The literal "NULL" default takes the same path.
-    auto literal_null_iter = make_iter(true, "NULL", true, type_info);
-    std::unique_ptr<ColumnPredicate> eq2(new_column_eq_predicate(type_info, 0, Slice("42")));
-    expect_pruned(zone_map_ranges(literal_null_iter.get(), {eq2.get()}));
-
     // ... and the mirror image: a non-NULL default is never NULL.
     auto valued = make_iter(true, "42", false, type_info);
     std::unique_ptr<ColumnPredicate> is_null2(new_column_null_predicate(type_info, 0, true));
@@ -444,6 +572,24 @@ TEST_F(DefaultValueColumnIteratorTest, fold_varchar) {
     auto empty_iter = make_iter(true, "hello", false, type_info);
     std::unique_ptr<ColumnPredicate> empty(new_column_eq_predicate(type_info, 0, Slice("")));
     expect_pruned(zone_map_ranges(empty_iter.get(), {empty.get()}));
+}
+
+// The folded zone map of a string column declared `DEFAULT 'NULL'` holds the string, so `c = 'NULL'` keeps
+// every row and `c IS NULL` none, the same answers the rows themselves give.
+TEST_F(DefaultValueColumnIteratorTest, fold_varchar_null_text_default) {
+    TypeInfoPtr type_info = get_type_info(TYPE_VARCHAR);
+
+    auto eq_iter = make_iter(true, "NULL", true, type_info);
+    std::unique_ptr<ColumnPredicate> eq(new_column_eq_predicate(type_info, 0, Slice("NULL")));
+    expect_full_range(zone_map_ranges(eq_iter.get(), {eq.get()}));
+
+    auto is_null_iter = make_iter(true, "NULL", true, type_info);
+    std::unique_ptr<ColumnPredicate> is_null(new_column_null_predicate(type_info, 0, true));
+    expect_pruned(zone_map_ranges(is_null_iter.get(), {is_null.get()}));
+
+    auto is_not_null_iter = make_iter(true, "NULL", true, type_info);
+    std::unique_ptr<ColumnPredicate> is_not_null(new_column_null_predicate(type_info, 0, false));
+    expect_full_range(zone_map_ranges(is_not_null_iter.get(), {is_not_null.get()}));
 }
 
 // Decimal defaults are human literals ("1.23"), not the scaled integer a persisted zone map holds,
