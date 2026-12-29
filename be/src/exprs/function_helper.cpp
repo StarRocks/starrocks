@@ -14,9 +14,6 @@
 
 #include "function_helper.h"
 
-#if defined(__ARM_NEON) && defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 #include <base/container/raw_container.h>
 #include <fmt/format.h>
 
@@ -164,38 +161,9 @@ MFV_SSE42(void union_null_column_impl(uint8_t* dest, const uint8_t* v1, const ui
 })
 
 MFV_DEFAULT(void union_null_column_impl(uint8_t* dest, const uint8_t* v1, const uint8_t* v2, const size_t bytes) {
-#if defined(__ARM_NEON) && defined(__aarch64__)
-    constexpr size_t kSimdSize = sizeof(uint8x16_t);
-    constexpr size_t kUnrollSize = kSimdSize * 4;
-    const uint8_t* const null1_end = v1 + bytes;
-    const uint8_t* const null1_unroll_end = v1 + (bytes & ~(kUnrollSize - 1));
-    const uint8_t* const null1_simd_end = v1 + (bytes & ~(kSimdSize - 1));
-
-    for (; v1 < null1_unroll_end; v1 += kUnrollSize, v2 += kUnrollSize, dest += kUnrollSize) {
-        uint8x16_t a0 = vld1q_u8(v1);
-        uint8x16_t a1 = vld1q_u8(v1 + 16);
-        uint8x16_t a2 = vld1q_u8(v1 + 32);
-        uint8x16_t a3 = vld1q_u8(v1 + 48);
-        uint8x16_t b0 = vld1q_u8(v2);
-        uint8x16_t b1 = vld1q_u8(v2 + 16);
-        uint8x16_t b2 = vld1q_u8(v2 + 32);
-        uint8x16_t b3 = vld1q_u8(v2 + 48);
-        vst1q_u8(dest, vorrq_u8(a0, b0));
-        vst1q_u8(dest + 16, vorrq_u8(a1, b1));
-        vst1q_u8(dest + 32, vorrq_u8(a2, b2));
-        vst1q_u8(dest + 48, vorrq_u8(a3, b3));
+    for (size_t i = 0; i < bytes; ++i) {
+        dest[i] = v1[i] | v2[i];
     }
-    for (; v1 < null1_simd_end; v1 += kSimdSize, v2 += kSimdSize, dest += kSimdSize) {
-        vst1q_u8(dest, vorrq_u8(vld1q_u8(v1), vld1q_u8(v2)));
-    }
-    for (; v1 < null1_end; ++v1, ++v2, ++dest) {
-        *dest = *v1 | *v2;
-    }
-#else
-    for (const auto null1_end = v1 + bytes; v1 < null1_end; ++v1, ++v2, ++dest) {
-        *dest = *v1 | *v2;
-    }
-#endif
 })
 
 void FunctionHelper::union_produce_nullable_column(const ColumnPtr& v1, const ColumnPtr& v2,
