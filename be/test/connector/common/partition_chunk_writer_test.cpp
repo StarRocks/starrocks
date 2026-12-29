@@ -1493,13 +1493,16 @@ void PartitionChunkWriterTest::test_sorted_chunk_written_directly(const std::vec
     std::filesystem::create_directories(fs_base_path + "/c1");
     DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
     // Split the 3 rows into 2 chunks.
-    DeferOp restore_config(
-            [chunk_size = config::vector_chunk_size, spill_bytes = config::load_spill_max_chunk_bytes]() {
-                config::vector_chunk_size = chunk_size;
-                config::load_spill_max_chunk_bytes = spill_bytes;
-            });
+    DeferOp restore_config([chunk_size = config::vector_chunk_size, spill_bytes = config::load_spill_max_chunk_bytes,
+                            remote_spill = config::enable_load_spill_to_remote_storage]() {
+        config::vector_chunk_size = chunk_size;
+        config::load_spill_max_chunk_bytes = spill_bytes;
+        config::enable_load_spill_to_remote_storage = remote_spill;
+    });
     config::vector_chunk_size = 2;
     config::load_spill_max_chunk_bytes = 1;
+    // Exercise the remote retry after an injected local append failure.
+    config::enable_load_spill_to_remote_storage = true;
 
     parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_VARCHAR_DESC}, {"c2", TYPE_VARCHAR_DESC}, {""}};
     TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
