@@ -68,6 +68,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
+import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
 import static com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator.findOrCreateColumnRefForExpr;
 
 public class QueryTransformer {
@@ -388,12 +389,16 @@ public class QueryTransformer {
         boolean allColumnRef = true;
         Map<Expr, ColumnRefOperator> tempMapping = new HashMap<>();
         for (Expr expression : projectExpressions) {
+            // A window key of a subquery that reads an outer-query column would be planned as a column the window
+            // input never produces; like the SELECT list, only the WHERE clause of a subquery may be correlated.
+            List<ColumnRefOperator> correlation = new ArrayList<>();
             ScalarOperator operator = SqlToScalarOperatorTranslator.translate(expression, expressionMapping,
-                    columnRefFactory);
+                    correlation, columnRefFactory);
+            if (!correlation.isEmpty()) {
+                throw unsupportedException("Only support use correlated columns in the where clause of subqueries");
+            }
             if (!operator.isColumnRef()) {
                 allColumnRef = false;
-                tempMapping.clear();
-                break;
             } else {
                 tempMapping.put(expression, (ColumnRefOperator) operator);
             }
