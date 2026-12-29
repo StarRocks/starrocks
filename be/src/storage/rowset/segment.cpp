@@ -506,6 +506,7 @@ Status Segment::_load_index(const LakeIOOptions& lake_io_opts, OlapReaderStatist
 
     PageReadOptions opts;
     opts.use_page_cache = lake_io_opts.use_page_cache;
+    opts.page_cache_kind = PageCacheKind::INDEX;
     opts.read_file = read_file.get();
     opts.page_pointer = _short_key_index_page;
     opts.codec = nullptr; // short key index page uses NO_COMPRESSION for now

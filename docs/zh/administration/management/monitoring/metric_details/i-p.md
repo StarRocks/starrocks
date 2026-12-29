@@ -820,10 +820,45 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 描述：存储页缓存的容量。
 
+## `page_cache_data_bytes`
+
+- 单位：字节
+- 描述：存储页缓存中列数据页占用的内存，包括 Parquet 数据页。
+
+## `page_cache_data_hit_count`
+
+- 单位：计数
+- 描述：读取列数据页时命中存储页缓存的次数。
+
+## `page_cache_data_lookup_count`
+
+- 单位：计数
+- 描述：读取列数据页时查找存储页缓存的次数。
+
+## `page_cache_evict_unused_count`
+
+- 单位：计数
+- 描述：自写入存储页缓存后从未命中就被淘汰的条目数。该值占 `page_cache_insert_count` 的比例较高，说明大部分缓存内容没有被复用。
+
 ## `page_cache_hit_count`
 
 - 单位：计数
 - 描述：存储页缓存中的总命中数。
+
+## `page_cache_index_bytes`
+
+- 单位：字节
+- 描述：存储页缓存中索引页和字典页占用的内存，不包括 Parquet Footer。
+
+## `page_cache_index_hit_count`
+
+- 单位：计数
+- 描述：读取索引页和字典页时命中存储页缓存的次数。
+
+## `page_cache_index_lookup_count`
+
+- 单位：计数
+- 描述：读取索引页和字典页时查找存储页缓存的次数。
 
 ## `page_cache_insert_count`
 

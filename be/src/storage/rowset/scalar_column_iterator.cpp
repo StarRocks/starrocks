@@ -477,8 +477,8 @@ Status ScalarColumnIterator::_load_dict_page() {
     Slice dict_data;
     PageFooterPB dict_footer;
     PageHandle dict_page_handle;
-    RETURN_IF_ERROR(
-            _reader->read_page(_opts, _reader->get_dict_page_pointer(), &dict_page_handle, &dict_data, &dict_footer));
+    RETURN_IF_ERROR(_reader->read_page(_opts, _reader->get_dict_page_pointer(), &dict_page_handle, &dict_data,
+                                       &dict_footer, PageCacheKind::INDEX));
     // ignore dict_footer.dict_page_footer().encoding() due to only
     // PLAIN_ENCODING is supported for dict page right now
     if constexpr (Type == TYPE_CHAR || Type == TYPE_VARCHAR || Type == TYPE_JSON) {
