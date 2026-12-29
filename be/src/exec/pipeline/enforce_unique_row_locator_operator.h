@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/hash/hash.h"
 #include "base/phmap/phmap.h"
 #include "column/chunk.h"
 #include "common/global_types.h"
@@ -64,10 +65,9 @@ public:
 private:
     struct PairHash {
         std::size_t operator()(const std::pair<int32_t, int64_t>& p) const {
-            // Combine two integers with good avalanche properties (boost hash_combine pattern)
-            std::size_t seed = std::hash<int32_t>{}(p.first);
-            seed ^= std::hash<int64_t>{}(p.second) + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
-            return seed;
+            // phmap takes the start slot straight from the hash bits, so consecutive row positions must be mixed or
+            // they pile up in a few slots. Mix the path id first to keep nearby positions of different files apart.
+            return phmap_mix<8>()(phmap_mix<8>()(p.first) + p.second);
         }
     };
 
