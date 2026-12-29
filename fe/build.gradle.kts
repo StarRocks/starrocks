@@ -272,7 +272,7 @@ subprojects {
             implementation("org.jboss.byteman:byteman:${project.ext["byteman.version"]}")
             implementation("org.jboss.xnio:xnio-nio:3.8.16.Final")
             implementation("org.jdom:jdom2:2.0.6.1")
-            implementation("org.json:json:20231013")
+            implementation("org.json:json:20261213")
             implementation("org.junit.jupiter:junit-jupiter:${project.ext["junit.version"]}")
             implementation("org.mariadb.jdbc:mariadb-java-client:3.3.2")
             implementation("org.owasp.encoder:encoder:1.3.1")

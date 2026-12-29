@@ -553,7 +553,7 @@ under the License.
             <dependency>
                 <groupId>org.json</groupId>
                 <artifactId>json</artifactId>
-                <version>20231013</version>
+                <version>20261213</version>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/org.junit.jupiter/junit-jupiter -->
@@ -1918,6 +1918,8 @@ under the License.
                                         <exclude>org.apache.commons:commons-lang3:[,3.18.0)</exclude>
                                         <!-- zstd-jni below 1.6.0-1 is affected by CVE-2026-124851 -->
                                         <exclude>com.github.luben:zstd-jni:[,1.6.0-1)</exclude>
+                                        <!-- org.json:json below 20260719 is affected by CVE-2026-59171 -->
+                                        <exclude>org.json:json:[,20260719)</exclude>
                                         <!-- JSP engine, unused by FE; 9.0.93 carries CVE-2025-55754/CVE-2025-52434 -->
                                         <exclude>org.apache.tomcat:*</exclude>
                                         <exclude>org.apache.tomcat.embed:*</exclude>
