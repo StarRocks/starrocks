@@ -530,30 +530,26 @@ public class QueryRuntimeProfile {
 
                 // Get query level peak memory usage, cpu cost, wall time
                 String beAddress = instanceProfile.getInfoString("Address");
-                Counter toBeRemove = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME);
-                if (toBeRemove != null) {
-                    cpuTimeEachBE.merge(beAddress, toBeRemove.getValue(), Long::max);
+                Counter reported = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME);
+                if (reported != null) {
+                    cpuTimeEachBE.merge(beAddress, reported.getValue(), Long::max);
                 }
-                instanceProfile.removeCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME);
 
-                toBeRemove = instanceProfile.getCounter("QueryPeakMemoryUsage");
-                if (toBeRemove != null) {
-                    maxQueryPeakMemoryUsage = Math.max(maxQueryPeakMemoryUsage, toBeRemove.getValue());
-                    peakMemoryEachBE.merge(beAddress, toBeRemove.getValue(), Long::max);
+                reported = instanceProfile.getCounter("QueryPeakMemoryUsage");
+                if (reported != null) {
+                    maxQueryPeakMemoryUsage = Math.max(maxQueryPeakMemoryUsage, reported.getValue());
+                    peakMemoryEachBE.merge(beAddress, reported.getValue(), Long::max);
                 }
-                instanceProfile.removeCounter("QueryPeakMemoryUsage");
 
-                toBeRemove = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME);
-                if (toBeRemove != null) {
-                    maxQueryExecutionWallTime = Math.max(maxQueryExecutionWallTime, toBeRemove.getValue());
+                reported = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME);
+                if (reported != null) {
+                    maxQueryExecutionWallTime = Math.max(maxQueryExecutionWallTime, reported.getValue());
                 }
-                instanceProfile.removeCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME);
 
-                toBeRemove = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
-                if (toBeRemove != null) {
-                    spillBytesEachBE.merge(beAddress, toBeRemove.getValue(), Long::max);
+                reported = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
+                if (reported != null) {
+                    spillBytesEachBE.merge(beAddress, reported.getValue(), Long::max);
                 }
-                instanceProfile.removeCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
             }
             newFragmentProfile.addInfoString("BackendAddresses", String.join(",", backendAddresses));
             newFragmentProfile.addInfoString("InstanceIds", String.join(",", instanceIds));
@@ -570,6 +566,12 @@ public class QueryRuntimeProfile {
             RuntimeProfile mergedInstanceProfile =
                     RuntimeProfile.mergeIsomorphicProfiles(instanceProfiles, Sets.newHashSet("Address", "InstanceId"));
             Preconditions.checkState(mergedInstanceProfile != null);
+            // These belong to the query, not to the fragment. Remove them from the merged copy only: an instance profile is
+            // the last report of that instance, and it is merged again for the next running profile and the final one.
+            mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME);
+            mergedInstanceProfile.removeCounter("QueryPeakMemoryUsage");
+            mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME);
+            mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
 
             newFragmentProfile.copyAllInfoStringsFrom(mergedInstanceProfile, null);
             newFragmentProfile.copyAllCountersFrom(mergedInstanceProfile);
