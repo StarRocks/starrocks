@@ -17,9 +17,31 @@ package com.starrocks.connector.paimon;
 import java.util.List;
 
 /** Index planning facts for one final Paimon data scan. */
-public record PaimonGlobalIndexPlanInfo(PaimonGlobalIndexMode mode, Result result, Reason reason, Details details) {
+public record PaimonGlobalIndexPlanInfo(PaimonGlobalIndexMode mode, Result result, Reason reason, Details details,
+                                         Coverage coverage) {
+    public PaimonGlobalIndexPlanInfo(PaimonGlobalIndexMode mode, Result result, Reason reason, Details details) {
+        this(mode, result, reason, details, null);
+    }
+
+    PaimonGlobalIndexPlanInfo withCoverage(PaimonIndexCoverage domain) {
+        return new PaimonGlobalIndexPlanInfo(mode, result, reason, details,
+                new Coverage(domain.snapshotId(), domain.state(), domain.indexedOnly(), result == Result.APPLIED
+                        && domain.hybrid(), domain.coveredRows(), domain.uncoveredRows()));
+    }
+
+    // Keep counts only. The full row ranges should not be retained by the query plan.
+    public record Coverage(long snapshotId, String state, boolean indexedOnly, boolean hybrid, long covered, long uncovered) {
+        public String explain() {
+            String scope = indexedOnly ? "ann_indexed_only" : hybrid ? "hybrid" : "full_snapshot";
+            return "coverage=" + state + ", search_scope=" + scope + ", covered_row_ids=" + covered
+                    + ", uncovered_row_ids=" + uncovered + ", supplemental_row_ids=" + (hybrid ? uncovered : 0)
+                    + ", excluded_row_ids=" + (indexedOnly ? uncovered : 0);
+        }
+    }
+
     public enum Result {
         APPLIED("distributed"),
+        EMPTY("empty"),
         FALLBACK("ordinary"),
         SKIPPED("ordinary"),
         SDK_MANAGED("sdk_local"),
@@ -40,6 +62,8 @@ public record PaimonGlobalIndexPlanInfo(PaimonGlobalIndexMode mode, Result resul
         TABLE_INDEX_DISABLED,
         UNSUPPORTED_SCAN_SCOPE,
         NO_INDEX_REQUEST,
+        ZERO_COVERAGE,
+        HYBRID_BUDGET_EXCEEDED,
         INDEX_EVALUATION_FAILED,
         INDEXED_SPLIT_PLANNING_FAILED
     }

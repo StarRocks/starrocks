@@ -17,6 +17,7 @@ package com.starrocks.connector.paimon;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.VectorIndexParams;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.PartitionBucket;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.ScanPolicy;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.Selection;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.TableBinding;
 import com.starrocks.qe.ConnectContext;
@@ -34,6 +35,7 @@ import com.starrocks.type.VarcharType;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
@@ -104,7 +106,8 @@ class PaimonGlobalIndexMetadataTest {
 
     private PaimonGlobalIndexPlanner.Metadata plan(PaimonVectorSearchQuery query, ScalarOperator predicate,
                                                    Map<Integer, String> names) {
-        return PaimonGlobalIndexPlanner.plan(table, 42, query, predicate, names, () -> {});
+        var plan = PaimonGlobalIndexPlanner.plan(table, 42, query, predicate, names, () -> {}, ScanPolicy.COMPLETE);
+        return plan == null ? null : plan.metadata();
     }
 
     private PaimonGlobalIndexPlanner.Metadata metadata(PaimonGlobalIndexRequest value) {
@@ -113,7 +116,7 @@ class PaimonGlobalIndexMetadataTest {
                 ? handler.scan(snapshot, "lumina")
                 : handler.scan(snapshot, unused -> true);
         var selection = new Selection(value, snapshot, table.schemaManager().schema(snapshot.schemaId()), entries, null);
-        return PaimonGlobalIndexPlanner.buildPlan(table, binding(), selection);
+        return PaimonGlobalIndexPlanner.buildPlan(table, binding(), selection, ScanPolicy.COMPLETE).metadata();
     }
 
     private static TableSchema schema(long id, List<DataField> fields) {
@@ -493,6 +496,9 @@ class PaimonGlobalIndexMetadataTest {
         verify(handler, times(1)).scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any());
         verify(handler, never()).scan(snapshot, "lumina");
 
+        assertThrows(IllegalArgumentException.class, () -> PaimonGlobalIndexPlanner.plan(table, 42, query,
+                Utils.compoundAnd(keyPredicate(), notIn), Map.of(11, "key"), () -> {}, ScanPolicy.ANN_ONLY));
+
         // Missing Lumina index on a vector query with a BTree filter degrades to scalar BTree in a single scan.
         indexes(List.of(btreeIndex));
         clearInvocations(handler);
@@ -503,9 +509,97 @@ class PaimonGlobalIndexMetadataTest {
         verify(handler, times(1)).scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any());
         verify(handler, never()).scan(snapshot, "lumina");
 
+        assertThrows(IllegalArgumentException.class, () -> PaimonGlobalIndexPlanner.plan(table, 42, query,
+                keyPredicate(), Map.of(11, "key"), () -> {}, ScanPolicy.ANN_ONLY));
+
         // When no BTree index exists for the filter column, neither filtered ANN nor scalar BTree is planned.
         indexes(List.of(vectorIndex));
         assertNull(plan(query, keyPredicate(), Map.of(11, "key")));
+    }
+
+    @Test
+    void testHybridCombinesCommonScalarDomainWithGapsOnce() {
+        var selection = new Selection(request(true), snapshot, schema,
+                List.of(index(7, 0, 17, 100), index(9, 2, 15, 50)), null);
+        var plan = PaimonGlobalIndexPlanner.buildPlan(table, binding(), selection, ScanPolicy.AUTO);
+        assertEquals(1, plan.metadata().shards().size());
+        assertEquals(2, plan.metadata().shards().get(0).from());
+        assertEquals(15, plan.metadata().shards().get(0).to());
+        var coverage = plan.coverage();
+        assertTrue(coverage.hybrid());
+        assertEquals(List.of(new Range(0, 1), new Range(16, 19)), coverage.uncovered());
+        // Include a hit outside the visible snapshot and hits already in the gap.
+        assertEquals(List.of(new Range(0, 1), new Range(14, 19)),
+                coverage.hybridRanges(GlobalIndexResult.fromRange(new Range(14, 24))));
+        assertThrows(IllegalArgumentException.class,
+                () -> PaimonGlobalIndexPlanner.buildPlan(table, binding(), selection, ScanPolicy.COMPLETE));
+    }
+
+    @Test
+    void testHybridBudgetAndAmbiguousVisibility() {
+        var visible = List.of(new Range(0, 19));
+        var coverage = PaimonIndexCoverage.of(42, true, false, visible, List.of(new Range(0, 8)));
+        assertTrue(coverage.useOrdinaryScan());
+        assertThrows(IllegalArgumentException.class, () -> PaimonIndexCoverage.checkRangeBudget(Long.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> PaimonIndexCoverage.of(42, true, true,
+                List.of(new Range(0, 10), new Range(10, 19)), visible));
+    }
+
+    @Test
+    void testAnnCoverageIsBoundToWholePhysicalSegments() {
+        annRequest();
+        var query = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3);
+        when(handler.scan(snapshot, "lumina")).thenReturn(List.of(annIndex(0, 9, "l2")));
+        assertThrows(IllegalArgumentException.class, () -> plan(query, null, Map.of()));
+        for (var policy : List.of(ScanPolicy.AUTO, ScanPolicy.ANN_ONLY)) {
+            var planned = PaimonGlobalIndexPlanner.plan(table, 42, query, null, Map.of(), () -> {}, policy);
+            assertTrue(planned.metadata().request().isAnn());
+            assertEquals(List.of(new Range(10, 19)), planned.coverage().uncovered());
+            assertEquals(policy == ScanPolicy.AUTO, planned.coverage().hybrid());
+            assertEquals(policy == ScanPolicy.ANN_ONLY, planned.coverage().indexedOnly());
+        }
+        setData(List.of(new Range(0, 3), new Range(5, 19)));
+        assertThrows(IllegalArgumentException.class, () -> PaimonGlobalIndexPlanner.plan(
+                table, 42, query, null, Map.of(), () -> {}, ScanPolicy.ANN_ONLY));
+    }
+
+    @Test
+    void testPartialPrefilterExcludesEntireSecondSegmentBeforeTopK() {
+        annRequest();
+        var query = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3);
+        indexes(List.of(annIndex(0, 9, "l2"), annIndex(10, 19, "l2"), index(9, 0, 14, 50)));
+        assertThrows(IllegalArgumentException.class, () -> plan(query, keyPredicate(), Map.of(11, "key")));
+        for (var policy : List.of(ScanPolicy.AUTO, ScanPolicy.ANN_ONLY)) {
+            var planned = PaimonGlobalIndexPlanner.plan(table, 42, query, keyPredicate(),
+                    Map.of(11, "key"), () -> {}, policy);
+            assertEquals(1, planned.metadata().shards().size());
+            assertEquals(2, planned.metadata().shards().get(0).files().size());
+            assertEquals(List.of(new Range(0, 9)), planned.coverage().covered());
+            assertEquals(List.of(new Range(10, 19)), planned.coverage().uncovered());
+        }
+    }
+
+    @Test
+    void testZeroCoverageIsNotEmptyDataOrMissingProvider() {
+        annRequest(List.of("part"));
+        var query = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3);
+        var filter = new BinaryPredicateOperator(BinaryType.EQ, PART, ConstantOperator.createInt(2));
+        splits(List.of(dataSplit(BinaryRow.singleColumn(2), List.of(new Range(10, 19)))));
+        when(handler.scan(snapshot, "lumina")).thenReturn(List.of(inPartition(annIndex(0, 9, "l2"),
+                BinaryRow.singleColumn(1))));
+        var zero = PaimonGlobalIndexPlanner.plan(table, 42, query, filter,
+                PARTITION_COLUMNS, () -> {}, ScanPolicy.ANN_ONLY);
+        assertNull(zero.metadata());
+        assertEquals("zero", zero.coverage().state());
+        assertEquals(10, zero.coverage().uncoveredRows());
+        assertFalse(zero.coverage().useOrdinaryScan());
+        splits(List.of());
+        var empty = PaimonGlobalIndexPlanner.plan(table, 42, query, filter,
+                PARTITION_COLUMNS, () -> {}, ScanPolicy.ANN_ONLY);
+        assertEquals("empty", empty.coverage().state());
+        when(handler.scan(snapshot, "lumina")).thenReturn(List.of());
+        assertThrows(IllegalArgumentException.class, () -> PaimonGlobalIndexPlanner.plan(
+                table, 42, query, filter, PARTITION_COLUMNS, () -> {}, ScanPolicy.ANN_ONLY));
     }
 
     private static final Map<Integer, String> PARTITION_COLUMNS = Map.of(11, "key", 12, "part");
@@ -534,7 +628,7 @@ class PaimonGlobalIndexMetadataTest {
         assertThrows(IllegalStateException.class, () -> PaimonGlobalIndexPlanner.plan(
                 table, 42, query, partitionedKey(2), PARTITION_COLUMNS, () -> {
                     throw new IllegalStateException("denied");
-                }));
+                }, ScanPolicy.COMPLETE));
         verify(reader, never()).read();
         clearInvocations(handler);
         var completed = plan(query, partitionedKey(2), PARTITION_COLUMNS);
@@ -582,11 +676,12 @@ class PaimonGlobalIndexMetadataTest {
         assertSame(rejected, assertThrows(IllegalStateException.class, () ->
                 PaimonGlobalIndexPlanner.plan(table, 42, query, partitionedKey(1), PARTITION_COLUMNS, () -> {
                     throw rejected;
-                })));
+                }, ScanPolicy.COMPLETE)));
         verify(reader, never()).read();
 
         Runnable prepare = mock(Runnable.class);
-        assertNull(PaimonGlobalIndexPlanner.plan(table, 42, query, partitionedKey(1), PARTITION_COLUMNS, prepare));
+        assertNull(PaimonGlobalIndexPlanner.plan(table, 42, query, partitionedKey(1), PARTITION_COLUMNS,
+                prepare, ScanPolicy.COMPLETE));
         verify(prepare).run();
         verify(reader).read();
         assertTrue(assertThrows(IllegalArgumentException.class, () -> plan(null, partitionedKey(1), PARTITION_COLUMNS))

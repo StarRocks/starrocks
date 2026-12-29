@@ -26,6 +26,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.ExceptionChecker;
+import com.starrocks.common.VectorIndexParams;
 import com.starrocks.common.proc.ExternalSchemaProcNode;
 import com.starrocks.common.proc.ProcResult;
 import com.starrocks.common.profile.Tracers;
@@ -1598,6 +1599,147 @@ public class PaimonMetadataTest {
             assertEquals(fellBack ? indexFailure.getMessage() : null, trace.get("PaimonGlobalIndex.Fallback"));
         } finally {
             Tracers.close();
+            ConnectContext.remove();
+            FileUtils.deleteDirectory(tmpDir.toFile());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hit", "empty", "attachment"})
+    public void testHybridScalarScanRetainsUnindexedMatches(String scenario) throws Exception {
+        java.nio.file.Path tmpDir = Files.createTempDirectory("paimon_hybrid_index_");
+        ConnectContext context = UtFrameUtils.createDefaultCtx();
+        context.setQueryId(java.util.UUID.randomUUID());
+        context.getSessionVariable().setPaimonGlobalIndexMode("auto");
+        context.getSessionVariable().setPaimonAnnIndexedOnly(true);
+        context.setStartTime();
+        context.setThreadLocalInfo();
+        boolean emptyHits = scenario.equals("empty");
+        AtomicInteger collections = new AtomicInteger();
+        new MockUp<PaimonGlobalIndexCollectJob>() {
+            @Mock
+            public void prepare(ConnectContext caller) {
+                assertSame(context, caller);
+            }
+
+            @Mock
+            public CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
+                collections.incrementAndGet();
+                assertFalse(metadata.request().isAnn());
+                assertEquals(1, metadata.shards().size());
+                return mockCollectedIndex(emptyHits);
+            }
+        };
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(new Path(tmpDir.toString())))) {
+            catalog.createDatabase("test_db", true);
+            createEmptyTable(catalog, "indexed_table", true);
+            Identifier identifier = Identifier.create("test_db", "indexed_table");
+            FileStoreTable nativeTable = (FileStoreTable) catalog.getTable(identifier);
+            writeRows(nativeTable, GenericRow.of(1, BinaryString.fromString("hit")),
+                    GenericRow.of(2, BinaryString.fromString("other")));
+            buildBtreeIndex((FileStoreTable) catalog.getTable(identifier), "id", tmpDir);
+            writeRows((FileStoreTable) catalog.getTable(identifier), GenericRow.of(3, BinaryString.fromString("gap")));
+            long snapshotId = catalog.getTable(identifier).latestSnapshot().orElseThrow().id();
+            PaimonMetadata metadata = new PaimonMetadata("paimon", new HdfsEnvironment(), catalog,
+                    new ConnectorProperties(ConnectorType.PAIMON));
+            PaimonTable table = (PaimonTable) metadata.getTable(context, "test_db", "indexed_table");
+            ScalarOperator predicate = new InPredicateOperator(false, List.of(
+                    new ColumnRefOperator(1, IntegerType.INT, "id", true),
+                    ConstantOperator.createInt(emptyHits ? 4 : 1), ConstantOperator.createInt(3)));
+            GetRemoteFilesParams params = new PaimonScanRangeParams(GetRemoteFilesParams.newBuilder()
+                    .setFieldNames(List.of("id", "payload")).setPredicate(predicate)
+                    .setTableVersionRange(TvrTableSnapshot.of(snapshotId)), Map.of(1, "id", 2, "payload"));
+            if (scenario.equals("attachment")) {
+                new MockUp<DataEvolutionBatchScan>() {
+                    @Mock
+                    public InnerTableScan withRowRanges(
+                            Invocation invocation, List<org.apache.paimon.utils.Range> ranges) {
+                        invocation.proceed(ranges);
+                        throw new IllegalArgumentException("injected range attachment failure");
+                    }
+                };
+            }
+            var planned = ((PaimonRemoteFileDesc) metadata.getRemoteFiles(table, params)
+                    .get(0).getFiles().get(0)).getPaimonSplitsInfo();
+            assertEquals(1, collections.get());
+            var info = planned.getGlobalIndexPlanInfo();
+            assertEquals(2, info.coverage().covered());
+            assertEquals(1, info.coverage().uncovered());
+            assertFalse(info.coverage().indexedOnly());
+            if (scenario.equals("attachment")) {
+                assertEquals(Reason.INDEXED_SPLIT_PLANNING_FAILED, info.reason());
+                assertFalse(info.coverage().hybrid());
+                assertTrue(planned.getPaimonSplits().stream().noneMatch(IndexedSplit.class::isInstance));
+            } else {
+                assertEquals(Result.APPLIED, info.result());
+                assertTrue(info.coverage().hybrid());
+                assertTrue(planned.getPaimonSplits().stream().allMatch(IndexedSplit.class::isInstance));
+            }
+            assertEquals(emptyHits ? List.of(3) : List.of(1, 3),
+                    readIds((FileStoreTable) catalog.getTable(identifier), planned));
+        } finally {
+            ConnectContext.remove();
+            FileUtils.deleteDirectory(tmpDir.toFile());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"auto", "distributed"})
+    public void testIndexedOnlyDoesNotReuseOrdinaryProbeForZeroCoverage(String mode) throws Exception {
+        java.nio.file.Path tmpDir = Files.createTempDirectory("paimon_ann_zero_");
+        ConnectContext context = UtFrameUtils.createDefaultCtx();
+        context.setQueryId(java.util.UUID.randomUUID());
+        context.getSessionVariable().setPaimonGlobalIndexMode(mode);
+        context.getSessionVariable().setPaimonAnnIndexedOnly(true);
+        context.setStartTime();
+        context.setThreadLocalInfo();
+        AtomicInteger attempts = new AtomicInteger();
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(new Path(tmpDir.toString())))) {
+            catalog.createDatabase("test_db", true);
+            createEmptyTable(catalog, "indexed_table", true);
+            Identifier identifier = Identifier.create("test_db", "indexed_table");
+            writeRows((FileStoreTable) catalog.getTable(identifier), GenericRow.of(1, BinaryString.fromString("gap")));
+            long snapshotId = catalog.getTable(identifier).latestSnapshot().orElseThrow().id();
+            PaimonMetadata metadata = new PaimonMetadata("paimon", new HdfsEnvironment(), catalog,
+                    new ConnectorProperties(ConnectorType.PAIMON));
+            PaimonTable table = (PaimonTable) metadata.getTable(context, "test_db", "indexed_table");
+            // Isolate the final split decision. The planner tests exercise discovery and actual vector schemas.
+            new MockUp<PaimonGlobalIndexPlanner>() {
+                @Mock
+                public PaimonGlobalIndexPlanner.ScanPlan plan(
+                        FileStoreTable nativeTable, long snapshot, PaimonVectorSearchQuery vector,
+                        ScalarOperator predicate, Map<Integer, String> columns, Runnable beforeCoverage,
+                        PaimonGlobalIndexPlanner.ScanPolicy policy) {
+                    assertEquals(PaimonGlobalIndexPlanner.ScanPolicy.ANN_ONLY, policy);
+                    assertEquals(snapshotId, snapshot);
+                    if (attempts.incrementAndGet() != 1) {
+                        throw new IllegalArgumentException("unknown ANN coverage");
+                    }
+                    var domain = PaimonIndexCoverage.of(snapshot, true, true,
+                            List.of(new org.apache.paimon.utils.Range(0, 0)), List.of());
+                    return new PaimonGlobalIndexPlanner.ScanPlan(null, domain);
+                }
+            };
+            var builder = GetRemoteFilesParams.newBuilder().setFieldNames(List.of("id", "payload"))
+                    .setTableVersionRange(TvrTableSnapshot.of(snapshotId));
+            var probe = ((PaimonRemoteFileDesc) metadata.getRemoteFiles(table, builder.build())
+                    .get(0).getFiles().get(0)).getPaimonSplitsInfo();
+            assertFalse(probe.getPaimonSplits().isEmpty());
+            assertEquals(0, attempts.get());
+            assertTrue(context.getWarnings().isEmpty());
+            var vector = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F), 1);
+            var params = new PaimonScanRangeParams(builder, Map.of(), vector);
+            var zero = ((PaimonRemoteFileDesc) metadata.getRemoteFiles(table, params)
+                    .get(0).getFiles().get(0)).getPaimonSplitsInfo();
+            assertTrue(zero.getPaimonSplits().isEmpty());
+            assertEquals(Result.EMPTY, zero.getGlobalIndexPlanInfo().result());
+            assertEquals("zero", zero.getGlobalIndexPlanInfo().coverage().state());
+            assertEquals(1, context.getWarnings().size());
+            assertTrue(context.getWarnings().get(0).getMessage().contains("excluded 1 row IDs"));
+            var error = assertThrows(IllegalArgumentException.class, () -> metadata.getRemoteFiles(table, params));
+            assertEquals("unknown ANN coverage", error.getMessage());
+            assertEquals(2, attempts.get());
+        } finally {
             ConnectContext.remove();
             FileUtils.deleteDirectory(tmpDir.toFile());
         }
