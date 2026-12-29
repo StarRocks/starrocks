@@ -1428,6 +1428,64 @@ TEST_F(AggregateTest, test_percentile_cont_date_merge_empty_partial) {
     }
 }
 
+// Merges every row as a partial of its own, which is what streaming pre-aggregation sends when it passes rows through.
+template <LogicalType LT>
+static void check_percentile_cont_merged_rows(const std::vector<RunTimeCppType<LT>>& rows, double rate,
+                                              const RunTimeCppType<LT>& expected) {
+    SCOPED_TRACE("rows = " + std::to_string(rows.size()) + ", rate = " + std::to_string(rate));
+    const TypeDescriptor type = TypeDescriptor::from_logical_type(LT);
+    std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context({type, TYPE_DOUBLE_DESC}, type));
+    const AggregateFunction* func = get_aggregate_function("percentile_cont", LT, LT, false);
+    ASSERT_NE(nullptr, func);
+
+    auto data_column = RunTimeColumnType<LT>::create();
+    for (const auto& row : rows) {
+        data_column->append(row);
+    }
+    Columns src = {std::move(data_column), ColumnHelper::create_const_column<TYPE_DOUBLE>(rate, rows.size())};
+    MutableColumnPtr serde_column = BinaryColumn::create();
+    func->convert_to_serialize_format(local_ctx.get(), src, rows.size(), serde_column);
+
+    auto state = ManagedAggrState::create(local_ctx.get(), func);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        func->merge(local_ctx.get(), serde_column.get(), state->state(), i);
+    }
+    auto result = RunTimeColumnType<LT>::create();
+    func->finalize_to_column(local_ctx.get(), state->state(), result.get());
+    ASSERT_EQ(1, result->size());
+    EXPECT_EQ(expected, result->get_data()[0]);
+}
+
+TEST_F(AggregateTest, test_percentile_cont_merge_single_row) {
+    const auto date = DateValue::create(2024, 2, 29);
+    const auto datetime = TimestampValue::create(2024, 2, 29, 12, 34, 56, 123456);
+    for (double rate : {0.0, 0.5, 1.0}) {
+        check_percentile_cont_merged_rows<TYPE_DOUBLE>({5.5}, rate, 5.5);
+        check_percentile_cont_merged_rows<TYPE_DATE>({date}, rate, date);
+        check_percentile_cont_merged_rows<TYPE_DATETIME>({datetime}, rate, datetime);
+    }
+}
+
+TEST_F(AggregateTest, test_percentile_cont_merge_two_and_three_rows) {
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({3, 1}, 0, 1);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({3, 1}, 0.75, 2.5);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({3, 1}, 1, 3);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({4, 1, 2}, 0, 1);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({4, 1, 2}, 0.75, 3);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({4, 1, 2}, 1, 4);
+
+    const std::vector<DateValue> dates = {DateValue::create(2024, 1, 11), DateValue::create(2024, 1, 1)};
+    check_percentile_cont_merged_rows<TYPE_DATE>(dates, 0, dates[1]);
+    check_percentile_cont_merged_rows<TYPE_DATE>(dates, 0.5, DateValue::create(2024, 1, 6));
+    check_percentile_cont_merged_rows<TYPE_DATE>(dates, 1, dates[0]);
+
+    const std::vector<TimestampValue> datetimes = {TimestampValue::create(2024, 1, 1, 0, 0, 10),
+                                                   TimestampValue::create(2024, 1, 1, 0, 0, 0)};
+    check_percentile_cont_merged_rows<TYPE_DATETIME>(datetimes, 0, datetimes[1]);
+    check_percentile_cont_merged_rows<TYPE_DATETIME>(datetimes, 0.5, TimestampValue::create(2024, 1, 1, 0, 0, 5));
+    check_percentile_cont_merged_rows<TYPE_DATETIME>(datetimes, 1, datetimes[0]);
+}
+
 TEST_F(AggregateTest, test_percentile_disc) {
     std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_DOUBLE),
                                              TypeDescriptor::from_logical_type(TYPE_DOUBLE)};
