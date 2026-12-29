@@ -140,6 +140,7 @@ __attribute__((target("avx2"))) size_t scan_avx2(Elem* dst, const Elem* src, con
 }
 
 // AVX-512 vpcompressd for 4-byte lanes (same scan, compress in the mixed branch).
+// Full-vector stores write past the last selected element, see kMaxOverStoreElems.
 __attribute__((target("avx512f,avx512vl,avx512bw"))) size_t compress_w4(uint32_t* dst, const uint32_t* src,
                                                                         const uint8_t* selector, size_t from,
                                                                         size_t to) {
@@ -175,6 +176,7 @@ __attribute__((target("avx512f,avx512vl,avx512bw"))) size_t compress_w4(uint32_t
 }
 
 // AVX-512 vpcompressq for 8-byte lanes, with a popcount guard for sparse batches.
+// Full-vector stores write past the last selected element, see kMaxOverStoreElems.
 __attribute__((target("avx512f,avx512vl,avx512bw"))) size_t compress_w8(uint64_t* dst, const uint64_t* src,
                                                                         const uint8_t* selector, size_t from,
                                                                         size_t to) {
