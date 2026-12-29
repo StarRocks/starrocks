@@ -12,35 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-<<<<<<< HEAD:be/test/storage/column_predicate_test.cpp
 #include "storage/column_predicate.h"
 
-#include <vector>
-
-#include "exprs/runtime_filter.h"
-=======
-#include <algorithm>
 #include <memory>
-#include <optional>
-#include <stdexcept>
 #include <vector>
 
-#include "base/testutil/assert.h"
-#include "column/chunk_factory.h"
 #include "common/object_pool.h"
 #include "exprs/binary_predicate.h"
 #include "exprs/column_ref.h"
 #include "exprs/expr_context.h"
 #include "exprs/function_call_expr.h"
->>>>>>> c35a107 ([BugFix] Fix BE crash when closing a copied function call expr whose prepare failed (#88754)):be/test/storage_primitive/column_predicate_test.cpp
+#include "exprs/runtime_filter.h"
 #include "gtest/gtest.h"
+#include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
+#include "storage/column_expr_predicate.h"
 #include "testutil/assert.h"
 
 namespace starrocks {
 
-<<<<<<< HEAD:be/test/storage/column_predicate_test.cpp
-=======
 namespace {
 
 // Prepares normally until `fail` is set. Copies share the flag.
@@ -100,7 +90,6 @@ TEST(ColumnExprPredicateTest, zone_map_rewrite_prepare_failure) {
     ASSIGN_OR_ABORT(auto* raw_pred, ColumnExprPredicate::make_column_expr_predicate(get_type_info(TYPE_VARCHAR), 0,
                                                                                     &state, &ctx, nullptr));
     std::unique_ptr<ColumnExprPredicate> pred(raw_pred);
-    ASSERT_TRUE(pred->has_zone_map_rewrite());
 
     std::vector<const ColumnExprPredicate*> output;
     ASSERT_OK(pred->try_to_rewrite_for_zone_map_filter(&pool, &output));
@@ -113,39 +102,6 @@ TEST(ColumnExprPredicateTest, zone_map_rewrite_prepare_failure) {
     ASSERT_TRUE(output.empty());
 }
 
-TEST(GeoStorageFieldTest, rejects_comparison_predicates_and_zone_maps) {
-    const TypeDescriptor inputs[] = {
-            TypeDescriptor::create_geo_type(TYPE_GEOGRAPHY, {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL,
-                                                             "OGC:CRS84", std::nullopt}),
-            TypeDescriptor::create_geo_type(TYPE_GEOMETRY,
-                                            {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857}),
-    };
-    for (const auto& input : inputs) {
-        SCOPED_TRACE(input.type);
-        auto result = get_geo_type_info(input);
-        ASSERT_TRUE(result.ok()) << result.status();
-        const auto& info = *result;
-        ASSERT_NE(nullptr, info);
-        EXPECT_EQ(nullptr, new_column_eq_predicate(info, 0, Slice("value")));
-        EXPECT_EQ(nullptr, new_column_lt_predicate(info, 0, Slice("value")));
-        EXPECT_FALSE(is_zone_map_key_type(info->type()));
-        Slice value("value");
-        Slice output;
-        EXPECT_TRUE(info->from_string(&output, "value").is_not_supported());
-        EXPECT_THROW(info->to_string(&value), std::runtime_error);
-        EXPECT_EQ(sizeof(Slice), info->size());
-        EXPECT_THROW(info->deep_copy(&output, &value, nullptr), std::runtime_error);
-        EXPECT_THROW(info->direct_copy(&output, &value), std::runtime_error);
-        EXPECT_THROW(info->set_to_max(&output), std::runtime_error);
-        EXPECT_THROW(info->set_to_min(&output), std::runtime_error);
-        EXPECT_THROW(info->cmp(Datum(value), Datum(value)), std::runtime_error);
-        EXPECT_EQ(0, info->cmp(Datum(), Datum()));
-        EXPECT_EQ(-1, info->cmp(Datum(), Datum(value)));
-        EXPECT_EQ(1, info->cmp(Datum(value), Datum()));
-    }
-}
-
->>>>>>> c35a107 ([BugFix] Fix BE crash when closing a copied function call expr whose prepare failed (#88754)):be/test/storage_primitive/column_predicate_test.cpp
 // to string of boolean values, e.g,
 //   [1,2,3] => "1,1,1"
 //   [1,0,3] => "1,0,1"
