@@ -309,6 +309,40 @@ TEST_F(VectorizedFunctionCallExprTest, prepare_close) {
     expr_context.close(&_runtime_state);
 }
 
+// A copy is prepared with its own ExprContext. When that prepare fails before the copy registers its function, closing
+// it must not look up the index the source got from the source's ExprContext.
+TEST_F(VectorizedFunctionCallExprTest, closeCopyAfterFailedPrepare) {
+    TFunction func;
+    func.__set_fid(60010); // like, which has a close function
+    func.__set_binary_type(TFunctionBinaryType::BUILTIN);
+    expr_node.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    expr_node.__set_fn(func);
+
+    VectorizedFunctionCallExpr expr(expr_node);
+    ColumnRef col1(TYPE_VARCHAR_DESC, 1);
+    ColumnRef col2(TYPE_VARCHAR_DESC, 2);
+    expr.add_child(&col1);
+    expr.add_child(&col2);
+
+    ExprContext expr_context(&expr);
+    ASSERT_OK(expr_context.prepare(&_runtime_state));
+    ASSERT_OK(expr_context.open(&_runtime_state));
+    ASSERT_EQ(0, expr._fn_context_index);
+
+    ObjectPool pool;
+    auto* copy = down_cast<VectorizedFunctionCallExpr*>(Expr::copy(&pool, &expr));
+    ASSERT_NE(nullptr, copy->get_function_desc());
+    ASSERT_NE(nullptr, copy->get_function_desc()->close_function);
+    copy->_fn.__isset.fid = false;
+    {
+        ExprContext copy_context(copy);
+        ASSERT_FALSE(copy_context.prepare(&_runtime_state).ok());
+        ASSERT_TRUE(copy_context._fn_contexts.empty());
+    }
+
+    expr_context.close(&_runtime_state);
+}
+
 // Test the ngram_bloom_filter pushdown path for legacy zero-gram metadata.
 
 class NgramBloomFilterPushdownTest : public ::testing::Test {

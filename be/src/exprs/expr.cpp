@@ -103,7 +103,9 @@ Expr::Expr(const Expr& expr)
           _is_monotonic(expr._is_monotonic),
           _type(expr._type),
           _fn(expr._fn),
-          _fn_context_index(expr._fn_context_index) {}
+          // The index refers to the ExprContext the source was prepared with. A copy is prepared with another one, and
+          // that prepare can fail before this expr registers its function, so it must not start with a stale index.
+          _fn_context_index(-1) {}
 
 Expr::Expr(TypeDescriptor type) : Expr(std::move(type), false) {}
 
