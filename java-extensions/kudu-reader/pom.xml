@@ -14,7 +14,7 @@
     <properties>
         <dependency.output.dirname>kudu-reader-lib</dependency.output.dirname>
         <java-extensions.home>${basedir}/../</java-extensions.home>
-        <kudu.version>1.17.1</kudu.version>
+        <kudu.version>1.18.3</kudu.version>
     </properties>
 
     <dependencies>
