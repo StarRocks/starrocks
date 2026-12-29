@@ -160,7 +160,12 @@ private:
     Status _sort_column_inc(bool by_sort_key = false);
     void _append_to_sorted_chunk(Chunk* src, Chunk* dest, bool is_final);
 
-    Status _aggregate(bool is_final);
+    // When `skipped` is not nullptr and no two rows of _result_chunk share a key, leaves _result_chunk as it is,
+    // without aggregating it, and sets *skipped.
+    Status _aggregate(bool is_final, bool* skipped = nullptr);
+    // Turns the sorted rows in _result_chunk, the last sorted run of the memtable, into its final result, also in
+    // _result_chunk. Skips the aggregation when no two rows share a key.
+    Status _aggregate_final();
 
     Status _split_upserts_deletes(ChunkPtr& src, ChunkPtr* upserts, MutableColumnPtr* deletes);
 
