@@ -15,7 +15,7 @@
 """Unit tests for materialized view PROPERTIES extraction during reflection.
 
 information_schema.tables_config does not report every property for an MV (notably
-colocate_with), so those properties are read from the CREATE MATERIALIZED VIEW ddl
+colocate_with and query_rewrite_consistency), so those properties are read from the CREATE MATERIALIZED VIEW ddl
 instead. See ReflectionMVDefaults._DDL_ONLY_PROPERTY_KEYS.
 """
 
@@ -90,6 +90,26 @@ def test_ddl_properties_merged_with_tables_config():
         "replication_num": "1",
     }
 
+<<<<<<< HEAD
+=======
+    @testing.combinations(
+        ("query_rewrite_consistency", "LOOSE"),
+        ("force_external_table_query_rewrite", "CHECKED"),
+        ("refresh_mode", "pct"),
+        argnames="prop, value",
+    )
+    def test_rewrite_and_refresh_mode_properties_taken_from_ddl(self, prop, value):
+        """tables_config also omits these for MVs."""
+        ddl = MV_DDL.replace('"colocate_with" = "cg_test"', f'"colocate_with" = "cg_test",\n"{prop}" = "{value}"')
+        assert _ddl_properties(ddl)[prop] == value
+
+    @testing.combinations("replicated_storage", "replication_num", "storage_medium", argnames="prop")
+    def test_non_allowlisted_ddl_properties_ignored(self, prop):
+        """Only allowlisted properties are taken from the ddl. SHOW CREATE also prints
+        effective values that tables_config leaves out on purpose; merging those in would
+        make autogenerate warn about unmanaged database values on every run."""
+        assert prop not in _ddl_properties()
+>>>>>>> d60cd40 ([BugFix] Python SQLAlchemy Dialect - Stop Alembic from generating property ALTERs from hardcoded defaults (3/8) (#85264))
 
 def test_tables_config_wins_on_conflict():
     """tables_config stays authoritative wherever both sources report a property."""

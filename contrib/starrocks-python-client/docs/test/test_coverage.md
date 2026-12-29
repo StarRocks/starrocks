@@ -63,6 +63,10 @@ Tests the comparison logic that detects differences between database state and m
 - **`test_alter_table_operations.py`**: Tests ALTER TABLE operation objects.
 - **`test_defaults_and_regex.py`**: Tests default value handling and regex patterns.
 - **`test_parser.py`**: Tests SQL parsing utilities.
+<<<<<<< HEAD
+=======
+- **`test_range_distribution.py`**: Tests recognizing RANGE and RANDOM distribution, and reflecting RANGE distribution.
+>>>>>>> d60cd40 ([BugFix] Python SQLAlchemy Dialect - Stop Alembic from generating property ALTERs from hardcoded defaults (3/8) (#85264))
 - **`test_reflection_defaults.py`**: Tests default value reflection logic.
 - **`test_sql_normalization.py`**: Tests SQL normalization utilities.
 - **`test_utils.py`**: Tests utility functions.
@@ -85,7 +89,13 @@ Tests the complete lifecycle of table operations through Alembic:
 - **`test_alter_table_column_only`**: Tests altering column type, nullability, and comment.
 - **`test_alter_table_attributes_distribution`**: Tests altering table distribution with bucket changes.
 - **`test_alter_table_order_by`**: Tests altering table ORDER BY clause.
+<<<<<<< HEAD
 - **`test_alter_table_properties_and_comment`**: Tests altering table properties (storage_medium, replicated_storage) and comment.
+=======
+- **`test_alter_table_properties_and_comment`**: Tests altering the properties (`storage_medium`, `replicated_storage`) and comment of a PRIMARY KEY table.
+- **`test_alter_table_bucket_size_with_properties_and_comment`**: Tests altering `bucket_size` with other properties and the comment, on a RANDOM-distributed DUPLICATE KEY table, and checks `bucket_size` in the database after the upgrade and the downgrade.
+- **`test_alter_table_bucket_size_random`**: Tests altering an explicitly set `bucket_size` on a RANDOM-distributed table, and that a second autogenerate after the upgrade produces no changes.
+>>>>>>> d60cd40 ([BugFix] Python SQLAlchemy Dialect - Stop Alembic from generating property ALTERs from hardcoded defaults (3/8) (#85264))
 - **`test_drop_table`**: Tests dropping tables and verifying downgrade restores them.
 - **`test_drop_duplicate_key_table`**: Tests dropping DUPLICATE KEY tables.
 - **`test_drop_aggregate_key_table`**: Tests dropping AGGREGATE KEY tables.
