@@ -646,7 +646,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 单位：个
 - 类型：Counter
-- 描述：当前 FE 上被丢弃的低基数全局字典缓存的总数，按 `reason` 打标签：`out_of_date`（查询规划时发现字典比表的数据旧，例如导入之后）、`removed`（字典被显式删除：导入写入了新的值或使用了旧字典、Schema Change、INSERT OVERWRITE 等分区替换）、`json_subfield`（向表导入时丢弃了 JSON 列子字段的字典）。被丢弃的字典会在下一次查询需要时重新采集。结果为 `empty` 或 `failed` 的采集也会在下一次查询需要该列时重试，但不计入本指标。只有 `removed` 计入字典抖动保护（`dict_thrash_guard_threshold`）。
+- 描述：当前 FE 上被丢弃的低基数全局字典缓存的总数，按 `reason` 打标签：`out_of_date`（查询规划时发现字典比表的数据旧）、`removed`（字典被显式删除：导入写入了新的值或使用了旧字典、Schema Change、INSERT OVERWRITE 等分区替换）、`not_checked_by_load`（一次未对照该字典检查的导入变为可见，例如未写入该列的主键表部分列更新）、`collection_discarded`（字典采集期间有导入变为可见，因此不使用该次采集的结果）、`json_subfield`（向表导入时丢弃了 JSON 列子字段的字典）。被丢弃的字典会在下一次查询需要时重新采集。结果为 `empty` 或 `failed` 的采集也会在下一次查询需要该列时重试，但不计入本指标。只有 `removed` 计入字典抖动保护（`dict_thrash_guard_threshold`）。
 
 ## `max_disk_io_util_percent`
 

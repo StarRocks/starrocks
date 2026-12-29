@@ -250,6 +250,31 @@ public class CacheDictManagerMetricsTest {
             Assertions.assertFalse(cache.asMap().containsKey(subfield));
             Assertions.assertEquals(jsonSubfield + 1, count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_INVALIDATE,
                     CacheDictManager.INVALIDATE_JSON_SUBFIELD));
+
+            // A visible load that was not checked against the dict drops it; one that was checked keeps it.
+            long notChecked = count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_INVALIDATE,
+                    CacheDictManager.INVALIDATE_NOT_CHECKED_BY_LOAD);
+            cache.put(column, CompletableFuture.completedFuture(Optional.of(dict(1000L))));
+            manager.removeGlobalDictsNotValidatedBy(table, List.of(c1.getColumnId()));
+            Assertions.assertTrue(cache.asMap().containsKey(column));
+            manager.removeGlobalDictsNotValidatedBy(table, List.of());
+            Assertions.assertFalse(cache.asMap().containsKey(column));
+            Assertions.assertEquals(notChecked + 1, count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_INVALIDATE,
+                    CacheDictManager.INVALIDATE_NOT_CHECKED_BY_LOAD));
+
+            // A collection running while loads become visible is discarded and counted once, however many loads.
+            long discarded = count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_INVALIDATE,
+                    CacheDictManager.INVALIDATE_COLLECTION_DISCARDED);
+            CompletableFuture<Optional<ColumnDict>> running = new CompletableFuture<>();
+            cache.put(column, running);
+            manager.removeGlobalDictsNotValidatedBy(table, List.of());
+            CompletableFuture<Optional<ColumnDict>> entry = cache.asMap().get(column);
+            manager.removeGlobalDictsNotValidatedBy(table, List.of());
+            Assertions.assertSame(entry, cache.asMap().get(column));
+            Assertions.assertEquals(discarded + 1, count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_INVALIDATE,
+                    CacheDictManager.INVALIDATE_COLLECTION_DISCARDED));
+            running.complete(Optional.of(dict(3000L)));
+            Assertions.assertFalse(entry.join().isPresent());
         } finally {
             UtFrameUtils.tearDownForPersisTest();
         }

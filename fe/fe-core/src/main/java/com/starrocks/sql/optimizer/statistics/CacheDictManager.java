@@ -271,6 +271,12 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
     static final String INVALIDATE_OUT_OF_DATE = "out_of_date";
     @VisibleForTesting
     static final String INVALIDATE_REMOVED = "removed";
+    // A load became visible that was not checked against the dict (removeGlobalDictsNotValidatedBy); a collection
+    // was running when a load became visible, and its result is discarded. Neither counts toward the thrash guard.
+    @VisibleForTesting
+    static final String INVALIDATE_NOT_CHECKED_BY_LOAD = "not_checked_by_load";
+    @VisibleForTesting
+    static final String INVALIDATE_COLLECTION_DISCARDED = "collection_discarded";
     // Every load into a table drops the dicts of its JSON columns' subfields (removeGlobalDictForJson).
     @VisibleForTesting
     static final String INVALIDATE_JSON_SUBFIELD = "json_subfield";
@@ -680,6 +686,11 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         return Optional.empty();
     }
 
+    // The entry of a collection whose result removeGlobalDictsNotValidatedBy discarded: it completes empty when the
+    // collection finishes.
+    private static final class DiscardedCollection extends CompletableFuture<Optional<ColumnDict>> {
+    }
+
     // TODO(murphy) support an efficient dict cache for JSON subfields
     @Override
     public boolean hasGlobalDictForJson(long tableId, ColumnId columnName) {
@@ -746,12 +757,17 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                 continue;
             }
             // Conditional on the entry seen here, so that an entry a planner replaced meanwhile is left alone.
+            if (future instanceof DiscardedCollection) {
+                // An earlier load already discarded this collection's result.
+                continue;
+            }
             if (!future.isDone()) {
-                CompletableFuture<Optional<ColumnDict>> discarded =
-                        future.handle((dict, error) -> Optional.<ColumnDict>empty());
+                DiscardedCollection discarded = new DiscardedCollection();
+                future.whenComplete((dict, error) -> discarded.complete(Optional.empty()));
                 if (dictStatistics.asMap().replace(columnIdentifier, future, discarded)) {
                     LOG.info("discard the running dict collection for table:{} column:{} because a load became " +
                             "visible while it ran", tableId, column.getColumnId());
+                    recordInvalidate(INVALIDATE_COLLECTION_DISCARDED);
                 }
             } else if (!future.isCompletedExceptionally() && future.join().isPresent()
                     && !validColumns.contains(column.getColumnId())) {
@@ -759,6 +775,7 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                 if (dictStatistics.asMap().remove(columnIdentifier, future)) {
                     LOG.info("remove dict for table:{} column:{} because a load that was not checked against it " +
                             "became visible", tableId, column.getColumnId());
+                    recordInvalidate(INVALIDATE_NOT_CHECKED_BY_LOAD);
                 }
             }
         }
