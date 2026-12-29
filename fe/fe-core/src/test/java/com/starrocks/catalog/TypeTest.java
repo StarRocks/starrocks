@@ -514,6 +514,25 @@ public class TypeTest {
     }
 
     @Test
+    public void testCanDistributedBy() {
+        // Walk every primitive type, so that a new type is expected to be unsupported until it is listed here.
+        Set<PrimitiveType> supported = EnumSet.of(PrimitiveType.BOOLEAN, PrimitiveType.TINYINT, PrimitiveType.SMALLINT,
+                PrimitiveType.INT, PrimitiveType.BIGINT, PrimitiveType.LARGEINT, PrimitiveType.DECIMALV2,
+                PrimitiveType.DECIMAL32, PrimitiveType.DECIMAL64, PrimitiveType.DECIMAL128, PrimitiveType.DECIMAL256,
+                PrimitiveType.DATE, PrimitiveType.DATETIME, PrimitiveType.CHAR, PrimitiveType.VARCHAR,
+                PrimitiveType.VARBINARY);
+        for (PrimitiveType primitiveType : PrimitiveType.values()) {
+            Type type = new ScalarType(primitiveType);
+            Assertions.assertEquals(supported.contains(primitiveType), type.canDistributedBy(), primitiveType.toString());
+            Assertions.assertEquals(supported.contains(primitiveType), type.canBeMVKey(), primitiveType.toString());
+        }
+
+        Assertions.assertFalse(ArrayType.ARRAY_INT.canDistributedBy());
+        Assertions.assertFalse(MapType.MAP_VARCHAR_VARCHAR.canDistributedBy());
+        Assertions.assertFalse(new StructType(Lists.newArrayList(IntegerType.INT)).canDistributedBy());
+    }
+
+    @Test
     public void testSupportBloomFilter() {
         // Walk every primitive type, so that a new type is expected to be unsupported until it is listed here.
         Set<PrimitiveType> supported = EnumSet.of(PrimitiveType.SMALLINT, PrimitiveType.INT, PrimitiveType.BIGINT,
