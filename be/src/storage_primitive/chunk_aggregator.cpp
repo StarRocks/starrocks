@@ -140,7 +140,8 @@ void ChunkAggregator::update_source(ChunkPtr& chunk, std::vector<RowSourceMask>*
         }
     }
 
-    _merged_rows += SIMD::count_nonzero(_is_eq);
+    _source_merged_rows = SIMD::count_nonzero(_is_eq);
+    _merged_rows += _source_merged_rows;
 
     // update source column
     for (int j = 0; j < _num_fields; ++j) {
