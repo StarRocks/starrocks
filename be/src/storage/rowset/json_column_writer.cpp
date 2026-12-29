@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "base/failpoint/fail_point.h"
+#include "base/testutil/sync_point.h"
 #include "column/column.h"
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
@@ -342,6 +343,13 @@ Status FlatJsonColumnWriter::_write_flat_column() {
     // Exercises the FlatJsonColumnWriter::finish() fallback path that still iterates
     // _flat_writers[i]->finish() even when no sub-writer has received any append().
     FAIL_POINT_TRIGGER_RETURN_ERROR(flat_json_write_column_fail);
+    {
+        Status injected_st;
+        TEST_SYNC_POINT_CALLBACK("FlatJsonColumnWriter::_write_flat_column:inject_error", &injected_st);
+        if (!injected_st.ok()) {
+            return injected_st;
+        }
+    }
 
     // IMPORTANT: Final integrity check before writing to prevent  inconsistency
     for (const auto& flat_col : _flat_columns) {
@@ -378,6 +386,11 @@ Status FlatJsonColumnWriter::finish() {
     auto st = _flat_column(_json_datas);
     _is_flat = st.ok();
     if (!st.ok()) {
+        // Do not degrade flat JSON to plain JSON on memory pressure; fail the write instead of
+        // holding both writers in memory or committing a plain JSON segment.
+        if (st.is_mem_alloc_failed() || st.is_mem_limit_exceeded()) {
+            return st;
+        }
         // NotFound is the deriver reporting that it found nothing worth extracting, which is the
         // ordinary outcome for a column of unstructured documents and is deliberately silent -- the
         // absence of flat metadata on the segment already says it. Anything else is a failure.

@@ -16,9 +16,11 @@
 
 #include <sys/resource.h>
 
+#include <new>
 #include <sstream>
 
 #include "base/debug/trace.h"
+#include "base/testutil/sync_point.h"
 #include "base/time/time.h"
 #include "base/utility/scoped_cleanup.h"
 #include "common/config_compaction_fwd.h"
@@ -52,7 +54,10 @@ void CompactionTask::run() {
     SCOPED_CLEANUP({
         uint64_t time_s = _watch.elapsed_time() / 1000000000;
         if (time_s > config::compaction_trace_threshold) {
-            LOG(INFO) << "Trace:" << std::endl << trace->DumpToString(Trace::INCLUDE_ALL);
+            try {
+                LOG(INFO) << "Trace:" << std::endl << trace->DumpToString(Trace::INCLUDE_ALL);
+            } catch (const std::bad_alloc&) {
+            }
         }
     });
     ADOPT_TRACE(trace.get());
@@ -85,7 +90,6 @@ void CompactionTask::run() {
 
     bool is_finished = false;
     DeferOp op([&] {
-        TRACE("[Compaction] do compaction callback.");
         if (!is_finished) {
             set_compaction_task_state(COMPACTION_FAILED);
         }
@@ -99,9 +103,15 @@ void CompactionTask::run() {
         StorageEngine::instance()->compaction_manager()->unregister_task(this);
         // compaction context has been updated when commit
         // so do not update context here
-        StorageEngine::instance()->compaction_manager()->update_tablet_async(_tablet);
-
-        TRACE("[Compaction] $0", _task_info.to_string());
+        try {
+            StorageEngine::instance()->compaction_manager()->update_tablet_async(_tablet);
+        } catch (const std::bad_alloc&) {
+        }
+        try {
+            TRACE("[Compaction] do compaction callback.");
+            TRACE("[Compaction] $0", _task_info.to_string());
+        } catch (const std::bad_alloc&) {
+        }
     });
     if (should_stop()) {
         LOG(INFO) << "compaction task" << _task_info.task_id << " is stopped.";
@@ -134,8 +144,21 @@ void CompactionTask::run() {
     }
     TRACE("[Compaction] got compaction lock");
 
-    Status status = run_impl();
-    if (status.ok()) {
+    Status status;
+    bool alloc_failed_exception = false;
+    try {
+        status = run_impl();
+    } catch (const std::bad_alloc&) {
+        // An enclosing TRY_CATCH_BAD_ALLOC owns tracker cleanup and the memory limit error.
+        if (CurrentThread::is_catched()) {
+            throw;
+        }
+        alloc_failed_exception = true;
+    }
+    if (alloc_failed_exception) {
+        // Record failure without allocating a Status so a secondary OOM cannot terminate the BE.
+        _failure_callback(TStatusCode::MEM_ALLOC_FAILED);
+    } else if (status.ok()) {
         _success_callback();
     } else {
         _failure_callback(status);
@@ -145,32 +168,47 @@ void CompactionTask::run() {
     // get elapsed_time in us
     _task_info.elapsed_time = _watch.elapsed_time() / 1000;
     is_finished = true;
-    std::string msg = strings::Substitute("compaction finish. status:$0, task info:$1", status.to_string(),
-                                          _task_info.to_string());
-    if (status.code() == TStatusCode::MEM_ALLOC_FAILED) {
-        // Sample only on failure, after the writer has released its buffers.
-        auto soft_limit_bytes = [](auto resource) -> int64_t {
-            struct rlimit limit;
-            if (getrlimit(resource, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
-                return -1;
-            }
-            return static_cast<int64_t>(limit.rlim_cur);
-        };
-        const auto* process = RuntimeEnv::GetInstance()->process_mem_tracker();
-        const auto* compaction = RuntimeEnv::GetInstance()->compaction_mem_tracker();
-        LOG(WARNING) << msg << ", task_peak_bytes:" << (_mem_tracker ? _mem_tracker->peak_consumption() : -1)
-                     << ", compaction_tracked_bytes:" << (compaction ? compaction->consumption() : -1)
-                     << ", compaction_limit_bytes:" << (compaction ? compaction->limit() : -1)
-                     << ", process_rss_bytes:" << MemInfo::process_resident_bytes()
-                     << ", process_tracked_bytes:" << (process ? process->consumption() : -1)
-                     << ", process_limit_bytes:" << (process ? process->limit() : -1)
-                     << ", detected_memory_bytes:" << MemInfo::physical_mem()
-                     << ", rlimit_as_bytes:" << soft_limit_bytes(RLIMIT_AS)
-                     << ", rlimit_data_bytes:" << soft_limit_bytes(RLIMIT_DATA);
-    } else if (!status.ok()) {
-        LOG(WARNING) << msg;
-    } else {
-        LOG(INFO) << msg;
+    const bool mem_alloc_failed = alloc_failed_exception || status.is_mem_alloc_failed();
+    try {
+        TEST_SYNC_POINT("CompactionTask::run:before_finish_log");
+        std::string msg = strings::Substitute(
+                "compaction finish. status:$0, task info:$1",
+                alloc_failed_exception ? std::string("Memory alloc failed: std::bad_alloc") : status.to_string(),
+                _task_info.to_string());
+        if (mem_alloc_failed) {
+            // Sample only on failure, after the writer has released its buffers.
+            auto soft_limit_bytes = [](auto resource) -> int64_t {
+                struct rlimit limit;
+                if (getrlimit(resource, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
+                    return -1;
+                }
+                return static_cast<int64_t>(limit.rlim_cur);
+            };
+            const auto* process = RuntimeEnv::GetInstance()->process_mem_tracker();
+            const auto* compaction = RuntimeEnv::GetInstance()->compaction_mem_tracker();
+            LOG(WARNING) << msg << ", task_peak_bytes:" << (_mem_tracker ? _mem_tracker->peak_consumption() : -1)
+                         << ", compaction_tracked_bytes:" << (compaction ? compaction->consumption() : -1)
+                         << ", compaction_limit_bytes:" << (compaction ? compaction->limit() : -1)
+                         << ", process_rss_bytes:" << MemInfo::process_resident_bytes()
+                         << ", process_tracked_bytes:" << (process ? process->consumption() : -1)
+                         << ", process_limit_bytes:" << (process ? process->limit() : -1)
+                         << ", detected_memory_bytes:" << MemInfo::physical_mem()
+                         << ", rlimit_as_bytes:" << soft_limit_bytes(RLIMIT_AS)
+                         << ", rlimit_data_bytes:" << soft_limit_bytes(RLIMIT_DATA);
+        } else if (!status.ok()) {
+            LOG(WARNING) << msg;
+        } else {
+            LOG(INFO) << msg;
+        }
+    } catch (const std::bad_alloc&) {
+        if (CurrentThread::is_catched()) {
+            throw;
+        }
+        try {
+            LOG(WARNING) << "compaction finish. status:MEM_ALLOC_FAILED, task_id:" << _task_info.task_id
+                         << ", tablet:" << _task_info.tablet_id;
+        } catch (const std::bad_alloc&) {
+        }
     }
 }
 
@@ -259,10 +297,14 @@ void CompactionTask::_success_callback() {
 }
 
 void CompactionTask::_failure_callback(const Status& st) {
+    _failure_callback(st.code());
+}
+
+void CompactionTask::_failure_callback(TStatusCode::type code) {
     set_compaction_task_state(COMPACTION_FAILED);
     if (_task_info.compaction_type == CUMULATIVE_COMPACTION) {
         _tablet->set_last_cumu_compaction_failure_time(UnixMillis());
-        _tablet->set_last_cumu_compaction_failure_status(st.code());
+        _tablet->set_last_cumu_compaction_failure_status(code);
         StorageMetrics::instance()->cumulative_compaction_request_failed.increment(1);
     } else {
         _tablet->set_last_base_compaction_failure_time(UnixMillis());

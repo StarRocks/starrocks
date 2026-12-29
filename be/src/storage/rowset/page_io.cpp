@@ -91,8 +91,7 @@ Status PageIO::compress_page_body(const BlockCompressionCodec* codec, double min
                                                 nullptr, compression_options));
             }
         } else {
-            compressed_slice.size = codec->max_compressed_len(uncompressed_size);
-            compressed_body->resize(compressed_slice.size);
+            compressed_body->resize(codec->max_compressed_len(uncompressed_size));
             compressed_slice = Slice(*compressed_body);
             RETURN_IF_ERROR(codec->compress(body, &compressed_slice, compression_options));
             compressed_body->resize(compressed_slice.get_size());
@@ -111,10 +110,19 @@ Status PageIO::compress_page_body(const BlockCompressionCodec* codec, double min
         }
         // Release any heap buffer before allocating the error status, and format without a temporary string.
         faststring{}.swap(*compressed_body);
-        // Pooled codecs publish the compressed length before copying the result into the page.
-        char msg[128];
-        std::snprintf(msg, sizeof(msg), "Page compression allocation failed, input_bytes=%zu, output_slice_bytes=%zu",
-                      uncompressed_size, compressed_slice.size);
+        const size_t max_compressed_bytes = codec->max_compressed_len(uncompressed_size);
+        const auto& codec_name = CompressionTypePB_Name(codec->type());
+        char msg[256];
+        if (compressed_slice.size > 0) {
+            std::snprintf(msg, sizeof(msg),
+                          "Page compression allocation failed, codec=%s, input_bytes=%zu, max_compressed_bytes=%zu, "
+                          "output_slice_bytes=%zu",
+                          codec_name.c_str(), uncompressed_size, max_compressed_bytes, compressed_slice.size);
+        } else {
+            std::snprintf(msg, sizeof(msg),
+                          "Page compression allocation failed, codec=%s, input_bytes=%zu, max_compressed_bytes=%zu",
+                          codec_name.c_str(), uncompressed_size, max_compressed_bytes);
+        }
         return Status::MemoryAllocFailed(msg);
     }
     return Status::OK();

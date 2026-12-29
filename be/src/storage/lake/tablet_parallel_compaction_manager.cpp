@@ -1934,7 +1934,8 @@ void TabletParallelCompactionManager::execute_subtask(int64_t tablet_id, int64_t
                       << " txn_id=" << txn_id << " subtask_id=" << subtask_id << " status=" << context->status
                       << " profile=" << context->stats->to_json_stats();
         }
-        const bool mem_limit_exceeded = compaction_task_or.status().is_mem_limit_exceeded();
+        const bool mem_limit_exceeded = compaction_task_or.status().is_mem_limit_exceeded() ||
+                                        compaction_task_or.status().is_mem_alloc_failed();
         // The token stays with the sealer when the subtask parked it there (see on_subtask_complete).
         if (!on_subtask_complete(tablet_id, txn_id, subtask_id, std::move(context), mem_limit_exceeded) &&
             release_token) {
@@ -2008,7 +2009,7 @@ void TabletParallelCompactionManager::execute_subtask(int64_t tablet_id, int64_t
     }
 
     // Check if memory limit was exceeded before moving context
-    bool mem_limit_exceeded = exec_st.is_mem_limit_exceeded();
+    bool mem_limit_exceeded = exec_st.is_mem_limit_exceeded() || exec_st.is_mem_alloc_failed();
 
     // Notify completion
     // The token stays with the sealer when the subtask parked it there (see on_subtask_complete).
@@ -3071,7 +3072,8 @@ void TabletParallelCompactionManager::execute_subtask_segment_range(int64_t tabl
                       << " version=" << version << " txn_id=" << txn_id << " subtask_id=" << subtask_id
                       << " status=" << context->status << " profile=" << context->stats->to_json_stats();
         }
-        const bool mem_limit_exceeded = compaction_task_or.status().is_mem_limit_exceeded();
+        const bool mem_limit_exceeded = compaction_task_or.status().is_mem_limit_exceeded() ||
+                                        compaction_task_or.status().is_mem_alloc_failed();
         // The token stays with the sealer when the subtask parked it there (see on_subtask_complete).
         if (!on_subtask_complete(tablet_id, txn_id, subtask_id, std::move(context), mem_limit_exceeded) &&
             release_token) {
@@ -3145,7 +3147,7 @@ void TabletParallelCompactionManager::execute_subtask_segment_range(int64_t tabl
                   << " status=" << exec_st << " profile=" << context->stats->to_json_stats();
     }
 
-    bool mem_limit_exceeded = exec_st.is_mem_limit_exceeded();
+    bool mem_limit_exceeded = exec_st.is_mem_limit_exceeded() || exec_st.is_mem_alloc_failed();
     // The token stays with the sealer when the subtask parked it there (see on_subtask_complete).
     if (!on_subtask_complete(tablet_id, txn_id, subtask_id, std::move(context), mem_limit_exceeded) && release_token) {
         release_token(mem_limit_exceeded);
@@ -3609,7 +3611,8 @@ void TabletParallelCompactionManager::execute_subtask_range_split(
                       << " version=" << version << " txn_id=" << txn_id << " subtask_id=" << subtask_id
                       << " status=" << context->status << " profile=" << context->stats->to_json_stats();
         }
-        const bool mem_limit_exceeded = compaction_task_or.status().is_mem_limit_exceeded();
+        const bool mem_limit_exceeded = compaction_task_or.status().is_mem_limit_exceeded() ||
+                                        compaction_task_or.status().is_mem_alloc_failed();
         // The token stays with the sealer when the subtask parked it there (see on_subtask_complete).
         if (!on_subtask_complete(tablet_id, txn_id, subtask_id, std::move(context), mem_limit_exceeded) &&
             release_token) {
@@ -3689,7 +3692,7 @@ void TabletParallelCompactionManager::execute_subtask_range_split(
                   << " profile=" << context->stats->to_json_stats();
     }
 
-    bool mem_limit_exceeded = exec_st.is_mem_limit_exceeded();
+    bool mem_limit_exceeded = exec_st.is_mem_limit_exceeded() || exec_st.is_mem_alloc_failed();
     // The token stays with the sealer when the subtask parked it there (see on_subtask_complete).
     if (!on_subtask_complete(tablet_id, txn_id, subtask_id, std::move(context), mem_limit_exceeded) && release_token) {
         release_token(mem_limit_exceeded);

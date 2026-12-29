@@ -583,7 +583,7 @@ void CompactionScheduler::thread_task(int id) {
             auto st = do_compaction(std::move(context), &token_given_up);
             if (token_given_up) {
                 // Deliberately no credit: the token belongs to whoever took it over.
-            } else if (st.is_mem_limit_exceeded()) {
+            } else if (st.is_mem_limit_exceeded() || st.is_mem_alloc_failed()) {
                 _limiter.memory_limit_exceeded();
             } else {
                 _limiter.no_memory_limit_exceeded();
@@ -849,7 +849,8 @@ Status CompactionScheduler::do_compaction(std::unique_ptr<CompactionTaskContext>
 
     // Task failure due to memory limitations allows for retries, more threads allow for more retries.
     // If allow partial success, do not retry, task result should be reported to FE as soon as possible.
-    const bool should_retry = !context->callback->allow_partial_success() && status.is_mem_limit_exceeded() &&
+    const bool should_retry = !context->callback->allow_partial_success() &&
+                              (status.is_mem_limit_exceeded() || status.is_mem_alloc_failed()) &&
                               attempt < _task_queues.task_queue_size() + 1;
     if (should_retry) {
         LOG(WARNING) << "Memory limit exceeded, will retry later. tablet_id=" << tablet_id << " version=" << version

@@ -89,7 +89,7 @@ public:
     virtual ~HeapChunkMerger();
 
     Status merge(std::vector<ChunkPtr>& chunk_arr, RowsetWriter* rowset_writer);
-    static void aggregate_chunk(ChunkAggregator& aggregator, ChunkPtr& chunk, RowsetWriter* rowset_writer);
+    static Status aggregate_chunk(ChunkAggregator& aggregator, ChunkPtr& chunk, RowsetWriter* rowset_writer);
 
 private:
     friend class MergeElement;
@@ -162,10 +162,10 @@ HeapChunkMerger::~HeapChunkMerger() {
     }
 }
 
-void HeapChunkMerger::aggregate_chunk(ChunkAggregator& aggregator, ChunkPtr& chunk, RowsetWriter* rowset_writer) {
+Status HeapChunkMerger::aggregate_chunk(ChunkAggregator& aggregator, ChunkPtr& chunk, RowsetWriter* rowset_writer) {
     aggregator.aggregate();
     while (aggregator.is_finish()) {
-        (void)rowset_writer->add_chunk(*aggregator.aggregate_result());
+        RETURN_IF_ERROR(rowset_writer->add_chunk(*aggregator.aggregate_result()));
         aggregator.aggregate_reset();
         aggregator.aggregate();
     }
@@ -175,10 +175,11 @@ void HeapChunkMerger::aggregate_chunk(ChunkAggregator& aggregator, ChunkPtr& chu
     aggregator.aggregate();
 
     while (aggregator.is_finish()) {
-        (void)rowset_writer->add_chunk(*aggregator.aggregate_result());
+        RETURN_IF_ERROR(rowset_writer->add_chunk(*aggregator.aggregate_result()));
         aggregator.aggregate_reset();
         aggregator.aggregate();
     }
+    return Status::OK();
 }
 
 Status HeapChunkMerger::merge(std::vector<ChunkPtr>& chunk_arr, RowsetWriter* rowset_writer) {
@@ -187,6 +188,11 @@ Status HeapChunkMerger::merge(std::vector<ChunkPtr>& chunk_arr, RowsetWriter* ro
         while (!_heap.empty()) {
             _heap.pop();
         }
+    };
+    auto fail = [&](const Status& st) {
+        LOG(WARNING) << "failed to add chunk: " << st;
+        process_err();
+        return st;
     };
 
     _make_heap(chunk_arr);
@@ -201,10 +207,11 @@ Status HeapChunkMerger::merge(std::vector<ChunkPtr>& chunk_arr, RowsetWriter* ro
     bool bg_worker_stopped = storage_engine->bg_worker_stopped();
     while (!_heap.empty() && !bg_worker_stopped) {
         if (!tmp_chunk->capacity_limit_reached().ok() || nread >= config::vector_chunk_size) {
-            if (_tablet->keys_type() == KeysType::AGG_KEYS) {
-                aggregate_chunk(*_aggregator, tmp_chunk, rowset_writer);
-            } else {
-                (void)rowset_writer->add_chunk(*tmp_chunk);
+            Status st = _tablet->keys_type() == KeysType::AGG_KEYS
+                                ? aggregate_chunk(*_aggregator, tmp_chunk, rowset_writer)
+                                : rowset_writer->add_chunk(*tmp_chunk);
+            if (!st.ok()) {
+                return fail(st);
             }
             tmp_chunk->reset();
             nread = 0;
@@ -221,13 +228,19 @@ Status HeapChunkMerger::merge(std::vector<ChunkPtr>& chunk_arr, RowsetWriter* ro
     }
 
     if (_tablet->keys_type() == KeysType::AGG_KEYS) {
-        aggregate_chunk(*_aggregator, tmp_chunk, rowset_writer);
+        if (auto st = aggregate_chunk(*_aggregator, tmp_chunk, rowset_writer); !st.ok()) {
+            return fail(st);
+        }
         if (_aggregator->has_aggregate_data()) {
             _aggregator->aggregate();
-            (void)rowset_writer->add_chunk(*_aggregator->aggregate_result());
+            if (auto st = rowset_writer->add_chunk(*_aggregator->aggregate_result()); !st.ok()) {
+                return fail(st);
+            }
         }
     } else {
-        (void)rowset_writer->add_chunk(*tmp_chunk);
+        if (auto st = rowset_writer->add_chunk(*tmp_chunk); !st.ok()) {
+            return fail(st);
+        }
     }
 
     if (auto st = rowset_writer->flush(); !st.ok()) {

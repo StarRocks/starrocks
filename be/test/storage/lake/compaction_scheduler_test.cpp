@@ -996,6 +996,74 @@ TEST_F(LakeCompactionSchedulerTest, test_parallel_planning_token_loss_reschedule
     EXPECT_EQ(1, response.compact_stats_size());
 }
 
+TEST_F(LakeCompactionSchedulerTest, test_mem_alloc_failed_reduces_concurrency_and_retries) {
+    const int16_t initial_concurrency = _compaction_scheduler._limiter.concurrency();
+    ASSERT_GE(initial_concurrency, 2);
+
+    // Hold N-1 tokens so only one worker can run and idle workers cannot restore concurrency before we inspect it.
+    int held_tokens = 0;
+    while (held_tokens < initial_concurrency - 1 && _compaction_scheduler.acquire_token_for_test()) {
+        held_tokens++;
+    }
+    ASSERT_EQ(initial_concurrency - 1, held_tokens);
+    auto release_held_tokens = [&]() {
+        while (held_tokens > 0) {
+            held_tokens--;
+            _compaction_scheduler.return_token_for_test();
+        }
+    };
+
+    std::atomic<int> attempts{0};
+    auto inject_once = [&](void* arg) {
+        if (attempts.fetch_add(1) == 0) {
+            *static_cast<Status*>(arg) = Status::MemoryAllocFailed("page compression");
+        }
+    };
+    auto* sync_point = SyncPoint::GetInstance();
+    sync_point->SetCallBack("VerticalCompactionTask::execute::1", inject_once);
+    sync_point->SetCallBack("HorizontalCompactionTask::execute::1", inject_once);
+    sync_point->SetCallBack("CloudNativeIndexCompactionTask::execute::1", inject_once);
+    sync_point->EnableProcessing();
+    SCOPED_CLEANUP({
+        sync_point->ClearCallBack("VerticalCompactionTask::execute::1");
+        sync_point->ClearCallBack("HorizontalCompactionTask::execute::1");
+        sync_point->ClearCallBack("CloudNativeIndexCompactionTask::execute::1");
+        sync_point->DisableProcessing();
+        release_held_tokens();
+    });
+
+    auto txn_id = next_id();
+    auto latch = std::make_shared<CountDownLatch>(1);
+    CompactRequest request;
+    CompactResponse response;
+    request.add_tablet_ids(_tablet_metadata->id());
+    request.set_timeout_ms(60 * 1000);
+    request.set_txn_id(txn_id);
+    request.set_version(1);
+    request.set_skip_write_txnlog(true);
+
+    auto cb = ::google::protobuf::NewCallback(notify_for_callback, latch);
+    _compaction_scheduler.compact(nullptr, &request, &response, cb);
+
+    // Wait until the first attempt finishes and either drops limiter concurrency or completes the RPC.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline &&
+           (attempts.load() < 1 ||
+            (_compaction_scheduler._limiter.concurrency() == initial_concurrency && latch->count() > 0))) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_EQ(1, attempts.load());
+    EXPECT_EQ(initial_concurrency - 1, _compaction_scheduler._limiter.concurrency());
+
+    // Return the held tokens so the rescheduled retry can run and succeed.
+    release_held_tokens();
+    latch->wait();
+
+    EXPECT_EQ(2, attempts.load());
+    EXPECT_EQ(0, response.failed_tablets_size());
+}
+
 TEST(LakeCompactionLimiterTest, test_adapt_to_task_queue_size_shrink_with_reserved) {
     CompactionScheduler::Limiter limiter(8);
     // Two tasks finished with memory limit exceeded, two tokens get reserved.

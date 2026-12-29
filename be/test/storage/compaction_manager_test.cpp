@@ -33,6 +33,7 @@
 #include "common/config_storage_fwd.h"
 #include "common/config_thread_fwd.h"
 #include "fs/fs_util.h"
+#include "runtime/current_thread.h"
 #include "runtime/mem_pool.h"
 #include "storage/compaction.h"
 #include "storage/compaction_context.h"
@@ -340,6 +341,87 @@ TEST_F(CompactionManagerTest, releases_disk_slot_on_exception_cancellation_and_r
     manager->stop();
     manager->submit_compaction_task({tablet, CUMULATIVE_COMPACTION});
     EXPECT_EQ(0, manager->running_cumulative_tasks_num_for_dir(dir));
+}
+
+TEST_F(CompactionManagerTest, allocation_exception_in_run_impl_and_logging_fails_task_without_abort) {
+    class ThrowingTask final : public CompactionTask {
+    public:
+        ThrowingTask() : CompactionTask(HORIZONTAL_COMPACTION) {}
+        Status run_impl() override { throw std::bad_alloc(); }
+    };
+    class StubTablet final : public Tablet {
+    public:
+        explicit StubTablet(std::shared_ptr<CompactionTask> task) : Tablet(DUP_KEYS), _task(std::move(task)) {}
+        std::shared_ptr<CompactionTask> create_compaction_task() override {
+            ++create_calls;
+            return std::move(_task);
+        }
+        int create_calls = 0;
+
+    private:
+        std::shared_ptr<CompactionTask> _task;
+    };
+
+    // Exercise the production default where an unhandled exception terminates the worker.
+    ScopedUpdater catch_exceptions(config::enable_threadpool_catch_task_exception, false);
+    auto* manager = _engine->compaction_manager();
+    manager->init_max_task_num(1);
+    manager->schedule();
+
+    auto* dir = _engine->get_stores()[0];
+    auto& failures = StorageMetrics::instance()->cumulative_compaction_request_failed;
+
+    for (bool fail_finish_log : {false, true}) {
+        auto task = std::make_shared<ThrowingTask>();
+        auto tablet = std::make_shared<StubTablet>(task);
+        auto meta = std::make_shared<TabletMeta>();
+        meta->set_tablet_id(fail_finish_log ? 12347 : 12346);
+        tablet->set_tablet_meta(meta);
+        tablet->set_data_dir(dir);
+
+        task->set_tablet(tablet);
+        task->set_compaction_type(CUMULATIVE_COMPACTION);
+
+        auto* sync = SyncPoint::GetInstance();
+        DeferOp clear_sync([&] {
+            if (fail_finish_log) {
+                sync->DisableProcessing();
+                sync->ClearCallBack("CompactionTask::run:before_finish_log");
+            }
+        });
+        if (fail_finish_log) {
+            sync->SetCallBack("CompactionTask::run:before_finish_log", [](void*) { throw std::bad_alloc(); });
+            sync->EnableProcessing();
+        }
+
+        const auto before = failures.value();
+        manager->submit_compaction_task({tablet, CUMULATIVE_COMPACTION});
+        manager->TEST_get_compaction_thread_pool()->wait();
+
+        EXPECT_EQ(1, tablet->create_calls);
+        EXPECT_EQ(COMPACTION_FAILED, task->compaction_task_state());
+        EXPECT_EQ(TStatusCode::MEM_ALLOC_FAILED, tablet->last_cumu_compaction_failure_status());
+        EXPECT_GT(tablet->last_cumu_compaction_failure_time(), 0);
+        EXPECT_EQ(before + 1, failures.value());
+        EXPECT_FALSE(manager->has_running_task(tablet));
+        EXPECT_EQ(0, manager->running_cumulative_tasks_num_for_dir(dir));
+    }
+
+    // Preserve an enclosing TRY_CATCH_BAD_ALLOC handler.
+    {
+        auto tablet = std::make_shared<Tablet>(DUP_KEYS);
+        auto meta = std::make_shared<TabletMeta>();
+        meta->set_tablet_id(12348);
+        tablet->set_tablet_meta(meta);
+        tablet->set_data_dir(dir);
+        ThrowingTask task;
+        task.set_tablet(tablet);
+        task.set_compaction_type(CUMULATIVE_COMPACTION);
+        SCOPED_SET_CATCHED(true);
+        EXPECT_THROW(task.start(), std::bad_alloc);
+        EXPECT_EQ(COMPACTION_FAILED, task.compaction_task_state());
+        EXPECT_FALSE(manager->has_running_task(tablet));
+    }
 }
 
 TEST_F(CompactionManagerTest, test_update_task_num) {

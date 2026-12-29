@@ -9571,4 +9571,123 @@ TEST_F(TabletParallelCompactionManagerTest, RangeSplitMixedV1V2BoundsKeepsAllRow
     EXPECT_TRUE(input == output);
 }
 
+TEST_F(TabletParallelCompactionManagerTest, test_execute_subtask_mem_alloc_failed_reports_memory_pressure) {
+    ASSIGN_OR_ABORT(auto metadata,
+                    load_rowsets(_tablet_mgr.get(), _mem_tracker.get(), {{KeyRow{"a", 1, 10}, KeyRow{"b", 2, 20}}}));
+    const int64_t tablet_id = metadata->id();
+    const int64_t version = metadata->version();
+    ASSERT_EQ(1, metadata->rowsets_size());
+    const uint32_t rowset_id = metadata->rowsets(0).id();
+
+    auto register_one_subtask = [&](int64_t txn_id, CompactRequest* request, CompactResponse* response,
+                                    TestClosure* closure) {
+        request->add_tablet_ids(tablet_id);
+        request->set_txn_id(txn_id);
+        request->set_version(version);
+        request->set_skip_write_txnlog(true);
+        auto callback = std::make_shared<CompactionTaskCallback>(nullptr, request, response, closure);
+
+        auto state = std::make_shared<TabletParallelCompactionState>();
+        state->tablet_id = tablet_id;
+        state->txn_id = txn_id;
+        state->version = version;
+        state->max_parallel = 1;
+        state->callback = callback;
+        SubtaskInfo info;
+        info.subtask_id = 0;
+        info.start_time = ::time(nullptr);
+        state->running_subtasks[0] = std::move(info);
+        state->total_subtasks_created = 1;
+        _manager->register_tablet_state_for_test(tablet_id, txn_id, state);
+    };
+
+    auto* sync = SyncPoint::GetInstance();
+    sync->EnableProcessing();
+    DeferOp cleanup_sync([&] {
+        sync->ClearCallBack("VerticalCompactionTask::execute::1");
+        sync->ClearCallBack("HorizontalCompactionTask::execute::1");
+        sync->ClearCallBack("CloudNativeIndexCompactionTask::execute::1");
+        sync->ClearCallBack("TabletManager::get_tablet_metadata");
+        sync->DisableProcessing();
+    });
+
+    // Case 1: compaction_task->execute() fails with MEM_ALLOC_FAILED across all three subtask entrypoints.
+    TEST_ENABLE_ERROR_POINT("VerticalCompactionTask::execute::1", Status::MemoryAllocFailed("page compression"));
+    TEST_ENABLE_ERROR_POINT("HorizontalCompactionTask::execute::1", Status::MemoryAllocFailed("page compression"));
+    TEST_ENABLE_ERROR_POINT("CloudNativeIndexCompactionTask::execute::1",
+                            Status::MemoryAllocFailed("page compression"));
+    for (int mode = 0; mode < 3; ++mode) {
+        const int64_t txn_id = next_id();
+        CompactRequest request;
+        CompactResponse response;
+        TestClosure closure;
+        register_one_subtask(txn_id, &request, &response, &closure);
+
+        int released = 0;
+        bool saw_memory_pressure = false;
+        auto release_token = [&](bool mem_limit_exceeded) {
+            released++;
+            saw_memory_pressure = mem_limit_exceeded;
+        };
+
+        if (mode == 0) {
+            _manager->execute_subtask(tablet_id, txn_id, 0, {}, version, false, release_token);
+        } else if (mode == 1) {
+            _manager->execute_subtask_segment_range(tablet_id, txn_id, 0, nullptr, rowset_id, 0, 1, version, false,
+                                                    release_token);
+        } else {
+            VariantTuple empty_bound;
+            _manager->execute_subtask_range_split(tablet_id, txn_id, 0, {}, empty_bound, empty_bound, true, true, true,
+                                                  true, version, false, release_token);
+        }
+
+        EXPECT_EQ(1, released) << "execute mode=" << mode;
+        EXPECT_TRUE(saw_memory_pressure) << "execute mode=" << mode;
+        _manager->cleanup_tablet(tablet_id, txn_id);
+    }
+    sync->ClearCallBack("VerticalCompactionTask::execute::1");
+    sync->ClearCallBack("HorizontalCompactionTask::execute::1");
+    sync->ClearCallBack("CloudNativeIndexCompactionTask::execute::1");
+
+    // Case 2: _tablet_mgr->compact() fails with MEM_ALLOC_FAILED across all three subtask entrypoints.
+    for (int mode = 0; mode < 3; ++mode) {
+        const int64_t txn_id = next_id();
+        CompactRequest request;
+        CompactResponse response;
+        TestClosure closure;
+        register_one_subtask(txn_id, &request, &response, &closure);
+
+        // execute_subtask_segment_range calls get_tablet() once before calling _tablet_mgr->compact().
+        int remaining_before_fail = (mode == 1) ? 1 : 0;
+        sync->SetCallBack("TabletManager::get_tablet_metadata", [&](void* arg) {
+            if (remaining_before_fail-- == 0) {
+                *static_cast<Status*>(arg) = Status::MemoryAllocFailed("page compression");
+            }
+        });
+
+        int released = 0;
+        bool saw_memory_pressure = false;
+        auto release_token = [&](bool mem_limit_exceeded) {
+            released++;
+            saw_memory_pressure = mem_limit_exceeded;
+        };
+
+        if (mode == 0) {
+            _manager->execute_subtask(tablet_id, txn_id, 0, {}, version, false, release_token);
+        } else if (mode == 1) {
+            _manager->execute_subtask_segment_range(tablet_id, txn_id, 0, nullptr, rowset_id, 0, 1, version, false,
+                                                    release_token);
+        } else {
+            VariantTuple empty_bound;
+            _manager->execute_subtask_range_split(tablet_id, txn_id, 0, {}, empty_bound, empty_bound, true, true, true,
+                                                  true, version, false, release_token);
+        }
+
+        EXPECT_EQ(1, released) << "compact mode=" << mode;
+        EXPECT_TRUE(saw_memory_pressure) << "compact mode=" << mode;
+        _manager->cleanup_tablet(tablet_id, txn_id);
+        sync->ClearCallBack("TabletManager::get_tablet_metadata");
+    }
+}
+
 } // namespace starrocks::lake
