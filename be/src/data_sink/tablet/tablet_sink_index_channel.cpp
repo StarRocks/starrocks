@@ -312,6 +312,19 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
             adaptive_merge->set_min_bytes(_parent->_adaptive_load_spill_merge->min_bytes);
             adaptive_merge->set_tasks(_parent->_adaptive_load_spill_merge->tasks);
         }
+<<<<<<< HEAD
+=======
+        if (!_parent->_common_node_version.empty()) {
+            request.mutable_lake_tablet_params()->set_common_node_version(_parent->_common_node_version);
+        }
+        if (_parent->_position_delete_read_versions.has_value()) {
+            auto* read_versions =
+                    request.mutable_lake_tablet_params()->mutable_position_delete()->mutable_read_versions();
+            for (const auto& [partition_id, version] : *_parent->_position_delete_read_versions) {
+                (*read_versions)[partition_id] = version;
+            }
+        }
+>>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
     request.set_node_id(_node_id);

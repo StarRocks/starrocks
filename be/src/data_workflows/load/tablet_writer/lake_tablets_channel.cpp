@@ -33,6 +33,7 @@
 #include "common/runtime_profile.h"
 #include "common/statusor.h"
 #include "common/system/backend_options.h"
+#include "common/util/debug_util.h"
 #include "common/util/stack_trace_mutex.h"
 #include "common/util/table_metrics.h"
 #include "data_workflows/load/tablet_writer/load_channel.h"
@@ -1056,6 +1057,11 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
         adaptive_load_spill_merge =
                 lake::AdaptiveLoadSpillMerge{.min_bytes = adaptive_merge.min_bytes(), .tasks = adaptive_merge.tasks()};
     }
+    // Any alive node may publish the load, so the writers may only rely on what an older node does not support when all
+    // of them run the version of this one. Without the field (a rolling upgrade, or a sender or FE that predates it)
+    // the version is empty and never matches.
+    const bool all_nodes_run_this_version =
+            params.has_lake_tablet_params() && params.lake_tablet_params().common_node_version() == get_short_version();
     if (multi_node_write) {
         // Under multi-node write several CNs write the same tablet in one transaction, so each of them
         // produces a PARTIAL txn log. Two FE-side preconditions make that safe, and both are cheap to
@@ -1113,6 +1119,11 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
                                               .set_flat_json_config(flat_json_config)
                                               .set_enable_tablet_write_log(enable_tablet_write_log)
                                               .set_adaptive_load_spill_merge(adaptive_load_spill_merge)
+<<<<<<< HEAD
+=======
+                                              .set_allow_separate_sort_key_spill(all_nodes_run_this_version)
+                                              .set_position_delete(writer_position_delete)
+>>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
                                               .build());
         mutable_delta_writers()->emplace(tablet.tablet_id(), std::move(writer));
         tablet_ids.emplace_back(tablet.tablet_id());

@@ -139,7 +139,12 @@ public:
                              GlobalDictByNameMaps* global_dicts, bool is_multi_statements_txn, bool multi_node_write,
                              std::shared_ptr<const TabletSchema> tablet_schema, bool force_build_vector_index_inline,
                              std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log,
+<<<<<<< HEAD
                              std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge)
+=======
+                             std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge,
+                             bool allow_separate_sort_key_spill, std::optional<PositionDeleteParams> position_delete)
+>>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
             : _tablet_manager(tablet_manager),
               _tablet_id(tablet_id),
               _txn_id(txn_id),
@@ -166,7 +171,13 @@ public:
               _force_build_vector_index_inline(force_build_vector_index_inline),
               _flat_json_config(std::move(flat_json_config)),
               _enable_tablet_write_log(enable_tablet_write_log),
+<<<<<<< HEAD
               _adaptive_load_spill_merge(adaptive_load_spill_merge) {}
+=======
+              _adaptive_load_spill_merge(adaptive_load_spill_merge),
+              _allow_separate_sort_key_spill(allow_separate_sort_key_spill),
+              _position_delete(std::move(position_delete)) {}
+>>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
 
     ~DeltaWriterImpl() = default;
 
@@ -423,6 +434,14 @@ private:
     // be_tablet_write_log even when config::enable_tablet_write_log is off.
     bool _enable_tablet_write_log = false;
     std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
+<<<<<<< HEAD
+=======
+    // See DeltaWriterBuilder::set_allow_separate_sort_key_spill.
+    bool _allow_separate_sort_key_spill = false;
+    // Set for a writer of a position delete, which writes no segment: its memtables flush into a
+    // PositionDeleteMemTableSink, its |_mem_table_sink|.
+    std::optional<PositionDeleteParams> _position_delete;
+>>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
 
     // Record the time when DeltaWriter is opened
     int64_t _begin_time_ms = 0;
@@ -490,15 +509,18 @@ const DictColumnsValidMap* DeltaWriterImpl::global_dict_columns_valid_info() con
 //    WHY: Condition merge requires reading old values during ingestion, which conflicts with spilling
 // 2. Partial updates are involved
 //    WHY: Partial updates need to merge with existing data, requiring all columns in memory
-// 3. Separate sort keys are used AND eager PK-index build is NOT supported for this schema
+// 3. Separate sort keys are used AND eager PK-index build is NOT supported for this schema, or the
+//    caller does not allow the spill
 //    Note: separate-sort-key tables normally DO spill -- the spill orders the merge output by the
 //    sort key (primary keys are not adjacent), so duplicate primary keys are resolved by the unsort
-//    SST writer, which runs under eager build. Spilling is disabled only for the narrow case where
-//    eager build is unavailable (V1 single non-VARCHAR/CHAR key, or metadata not yet cached), because
-//    there is then no unsort SST writer to resolve dups and lazy publish rebuild would tie-break by
-//    sort-key order instead of flush order. In that case the load falls back to the non-spill memtable
-//    path, which is correct: for PK tables the memtable sorts by primary key and removes duplicates
-//    first, then re-sorts by the sort key (see MemTable::_sort).
+//    SST writer, which runs under eager build. Spilling is disabled in two cases:
+//    - Eager build is unavailable (V1 single non-VARCHAR/CHAR key): there is then no unsort SST writer
+//      to resolve dups and lazy publish rebuild would tie-break by sort-key order instead of flush order.
+//    - A node too old to delete the rows that the unsort SST writer reports as duplicates may publish the
+//      load, see DeltaWriterBuilder::set_allow_separate_sort_key_spill.
+//    In both cases the load falls back to the non-spill memtable path, which is correct: for PK tables
+//    the memtable sorts by primary key and removes duplicates first, then re-sorts by the sort key (see
+//    MemTable::_sort).
 //
 // For non-PK tables: Always allow spilling if globally enabled (no special constraints)
 bool DeltaWriterImpl::should_enable_load_spill() const {
@@ -506,7 +528,8 @@ bool DeltaWriterImpl::should_enable_load_spill() const {
            (_tablet_schema->keys_type() != KeysType::PRIMARY_KEYS ||
             ((config::ignore_merge_condition_inside_same_transaction || _merge_condition.empty()) &&
              !is_partial_update() &&
-             (!_tablet_schema->has_separate_sort_key() || pk_index_eager_build_supported(*_tablet_schema))));
+             (!_tablet_schema->has_separate_sort_key() ||
+              (_allow_separate_sort_key_spill && pk_index_eager_build_supported(*_tablet_schema)))));
 }
 
 Status DeltaWriterImpl::build_schema_and_writer() {
@@ -1774,7 +1797,12 @@ StatusOr<DeltaWriterBuilder::DeltaWriterPtr> DeltaWriterBuilder::build() {
             _db_id, _table_id, _immutable_tablet_size, _mem_tracker, _max_buffer_size, _schema_id, _partial_update_mode,
             _flexible_partial_update, _column_to_expr_value, _load_id, _profile, _bundle_writable_file_context,
             _global_dicts, _is_multi_statements_txn, _multi_node_write, _tablet_schema,
+<<<<<<< HEAD
             _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log, _adaptive_load_spill_merge);
+=======
+            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log, _adaptive_load_spill_merge,
+            _allow_separate_sort_key_spill, _position_delete);
+>>>>>>> b32e34db1c7... [BugFix][RB-3174] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#75494)
     return std::make_unique<DeltaWriter>(impl);
 }
 

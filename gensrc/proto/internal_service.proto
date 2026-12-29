@@ -214,6 +214,8 @@ message PTabletWriterOpenRequest {
             optional int32 tasks = 2;
         }
         optional AdaptiveLoadSpillMerge adaptive_load_spill_merge = 301;
+        // See TOlapTableSink.common_node_version.
+        optional string common_node_version = 302;
     };
 
     required PUniqueId id = 1;
