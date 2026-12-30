@@ -1097,7 +1097,7 @@
       ],
       "allowed_target_deps": ["ConnectorCommon", "ConnectorPrimitive", "Expr", "Runtime", "FormatCore", "FormatParquet", "FileSystem", "ColumnSortCore", "ChunkCore", "ColumnCore", "Types", "Common", "Base", "Gutil", "StarRocksGen"],
       "allowed_test_targets": ["connector_iceberg_test"],
-      "allowed_test_link_deps": ["ConnectorIceberg", "ConnectorCommon", "ConnectorPrimitive", "Expr", "Runtime", "FormatCore", "FormatParquet", "FileSystem", "ColumnSortCore", "ChunkCore", "ColumnCore", "Types", "Common", "Base", "Gutil", "StarRocksGen"],
+      "allowed_test_link_deps": ["ConnectorIceberg", "ConnectorCommon", "ConnectorPrimitive", "Expr", "Runtime", "FormatCore", "FormatParquet", "Formats", "FileSystem", "ColumnSortCore", "ChunkCore", "ColumnCore", "Types", "Common", "Base", "Gutil", "StarRocksGen"],
       "remediation": "Keep ConnectorIceberg limited to Iceberg connector sinks and format-specific helpers over lower connector, runtime, format, and filesystem modules; keep registration in ModuleBootstrap and orchestration in Exec."
     },
     {
