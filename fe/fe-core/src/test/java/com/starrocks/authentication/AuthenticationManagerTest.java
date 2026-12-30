@@ -738,6 +738,28 @@ public class AuthenticationManagerTest {
     }
 
     @Test
+    public void testNarrowerPatternFirst() throws Exception {
+        // {narrower, broader, a host that both match}: the first of each pair matches a strict subset
+        String[][] cases = {
+                {"10.%1%", "10._%", "10.1.1.2"},
+                {"10.1.1._", "10.1.1.%", "10.1.1.2"},
+                {"10.%.9", "10.%", "10.1.1.9"},
+                {"10.1.1.__", "10.1.1.%__", "10.1.1.20"},
+                {"10.%%%9", "10.%9%", "10.1.1.9"}};
+        for (String[] c : cases) {
+            for (List<String> order : List.of(List.of(c[0], c[1]), List.of(c[1], c[0]))) {
+                AuthenticationMgr manager = new AuthenticationMgr();
+                for (String host : order) {
+                    manager.createUser((CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(
+                            "create user 'pair'@'" + host + "'", ctx));
+                }
+                Assertions.assertEquals(new UserIdentity("pair", c[0]),
+                        manager.getBestMatchedUserIdentity("pair", c[2]).getKey(), c[0] + " vs " + c[1]);
+            }
+        }
+    }
+
+    @Test
     public void testIpPatternBeforeDomain() throws Exception {
         AuthenticationMgr manager = new AuthenticationMgr();
         for (String host : List.of("'%'", "['host01']", "'10.%'", "'10.1.1.1'")) {

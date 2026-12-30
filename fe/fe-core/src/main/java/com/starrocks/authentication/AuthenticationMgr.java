@@ -165,9 +165,10 @@ public class AuthenticationMgr {
         }
 
         /**
-         * Put the more specific pattern first. A pattern that matches only a subset of what another one
-         * matches has neither a shorter literal prefix nor a shorter minimum match, so compare those two.
-         * On a tie, the pattern with fewer '%' is the more specific one.
+         * Put the more specific pattern first, so that a pattern that matches only a subset of what another
+         * one matches is never placed after it. Such a pattern has neither a shorter literal prefix, nor a
+         * shorter minimum match, nor, when these are equal, fewer literal characters or more places where
+         * '%' allows any length. A run of wildcards is one place: '%_', '_%' and '%%_' match the same.
          */
         private static int comparePattern(String host1, String host2) {
             int result = Integer.compare(literalPrefixLength(host2), literalPrefixLength(host1));
@@ -175,8 +176,10 @@ public class AuthenticationMgr {
                 result = Integer.compare(minMatchLength(host2), minMatchLength(host1));
             }
             if (result == 0) {
-                // the minimum match is the same, so the longer pattern has more '%'
-                result = Integer.compare(host1.length(), host2.length());
+                result = Integer.compare(literalCount(host2), literalCount(host1));
+            }
+            if (result == 0) {
+                result = Integer.compare(openRunCount(host1), openRunCount(host2));
             }
             return result != 0 ? result : host1.compareTo(host2);
         }
@@ -191,6 +194,26 @@ public class AuthenticationMgr {
 
         private static int minMatchLength(String host) {
             return (int) host.chars().filter(c -> c != '%').count();
+        }
+
+        private static int literalCount(String host) {
+            return (int) host.chars().filter(c -> c != '%' && c != '_').count();
+        }
+
+        // number of wildcard runs that contain '%'
+        private static int openRunCount(String host) {
+            int count = 0;
+            boolean open = false;
+            for (int i = 0; i < host.length(); i++) {
+                char c = host.charAt(i);
+                if (c == '%' && !open) {
+                    open = true;
+                    count++;
+                } else if (c != '%' && c != '_') {
+                    open = false;
+                }
+            }
+            return count;
         }
     }
 
