@@ -36,6 +36,7 @@ import com.starrocks.planner.ProjectNode;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.QueryState;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
@@ -45,12 +46,8 @@ import com.starrocks.sql.UpdatePlanner;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.UpdateStmt;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -80,17 +77,12 @@ import java.util.function.DoubleSupplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-<<<<<<< HEAD
-=======
 import static com.starrocks.sql.plan.DeletePlanTest.createFragmentInstance;
-import static com.starrocks.sql.plan.MergeIntoPlanTest.findNodes;
-import static com.starrocks.sql.plan.MergeIntoPlanTest.mockScannedFiles;
 import static com.starrocks.sql.plan.MergeIntoPlanTest.mockSnapshotSpecs;
 import static com.starrocks.sql.plan.MergeIntoPlanTest.sinkColumnNames;
 import static com.starrocks.sql.plan.MergeIntoPlanTest.sinkShuffleColumnNames;
 import static com.starrocks.sql.plan.MergeIntoPlanTest.sinkShuffleExprs;
 import static com.starrocks.sql.plan.MergeIntoPlanTest.withoutSlotIds;
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -535,75 +527,23 @@ public class UpdatePlanTest extends PlanTestBase {
                 execPlan.getFragments().get(1).getOutputPartition().getType());
     }
 
-<<<<<<< HEAD
-=======
-    // A partitioned V3 UPDATE shuffles by the file's spec id, partition values and old
-    // partition key, plus a salt of _file when iceberg_row_delta_salt_buckets is above 1; an unpartitioned one by
-    // _file alone. The sink gets the data columns and the row lineage, then the hash columns
-    // again, as file shuffle columns, last since UPDATE has no op_code. An encrypted table is refused.
-    @Test
-    public void testIcebergV3UpdateShufflesByDataFile() throws Exception {
-        String sql = "UPDATE iceberg0.partitioned_db.t1 SET data = 'new' WHERE id = 1";
-        List<String> key = List.of("$file_spec_id", "$file_partition_value_0", "$file_old_partition_key");
-
-        ExecPlan execPlan = planUnderV3RowDelta(sql, 1);
-        assertEquals(key, sinkShuffleColumnNames(execPlan));
-        assertEquals(List.of(IcebergTable.FILE_PATH, IcebergTable.ROW_POSITION, "id", "data", "date",
-                IcebergTable.ROW_ID, IcebergTable.LAST_UPDATED_SEQUENCE_NUMBER,
-                "$file_shuffle_0", "$file_shuffle_1", "$file_shuffle_2"), sinkColumnNames(execPlan));
-        // the sequence number is written NULL, which inherits the sequence number of this commit
-        SlotId sequenceNumber = ((SlotRef) execPlan.getOutputExprs().get(6)).getSlotId();
-        assertTrue(findNodes(execPlan, ProjectNode.class).stream()
-                .map(project -> project.getSlotMap().get(sequenceNumber))
-                .anyMatch(expr -> expr instanceof NullLiteral));
-
-        execPlan = planUnderV3RowDelta(sql, 4);
-        List<String> keyAndSalt = new ArrayList<>(key);
-        keyAndSalt.add("iceberg_file_shuffle");
-        assertEquals(keyAndSalt, sinkShuffleColumnNames(execPlan));
-        assertTrue(sinkShuffleExprs(execPlan).get(3).getType().isBigint());
-        assertEquals(11, execPlan.getOutputExprs().size());
-        // a data file has a single deletion vector, so it is not cut into segments
-        connectContext.getSessionVariable().setIcebergRowDeltaSegmentRows(5000);
-        try {
-            String explain = planUnderV3RowDelta(sql, 4).getExplainString(TExplainLevel.NORMAL);
-            assertFalse(explain.contains(" DIV "), explain);
-        } finally {
-            connectContext.getSessionVariable().setIcebergRowDeltaSegmentRows(0);
-        }
-
-        execPlan = planUnderV3RowDelta("UPDATE iceberg0.unpartitioned_db.t0 SET data = 'new' WHERE id = 1", 4);
-        assertEquals(List.of(IcebergTable.FILE_PATH), sinkShuffleColumnNames(execPlan));
-        // _file again, as the one file shuffle column
-        assertEquals(8, execPlan.getOutputExprs().size());
-        // the sink tells the BE the table is V3, so it writes the deletes as deletion vectors
-        TIcebergTableSink tIcebergTableSink = execPlan.getFragments().get(0).sinkToThrift().getIceberg_table_sink();
-        assertEquals(3, tIcebergTableSink.getFormat_version());
-        assertEquals(1, tIcebergTableSink.getRow_delta_file_shuffle_column_count());
-
-        // the row delta writes its files unencrypted, so an encrypted table fails before any is written, as for DELETE
-        DeletePlanTest.mockEncryptedIcebergTables();
-        SemanticException e = assertThrows(SemanticException.class, () -> planUnderV3RowDelta(sql, 1));
-        assertTrue(e.getMessage().contains("UPDATE on encrypted Iceberg table"), e.getMessage());
-    }
-
-    // A partitioned V2 UPDATE shuffles by partition, one sink driver per partition. With iceberg_row_delta_salt_buckets
-    // above 1 it shuffles as a V3 one does, by the file's key and a salt of _file, which spreads a partition over
-    // several drivers but keeps a data file, or with iceberg_row_delta_segment_rows a segment of it, on one. An
-    // unpartitioned one never has the key.
+    // A partitioned UPDATE shuffles by partition, one sink driver per partition. With iceberg_row_delta_salt_buckets
+    // above 1 it shuffles by the file's key and a salt of _file, which spreads a partition over several drivers but
+    // keeps a data file, or with iceberg_row_delta_segment_rows a segment of it, on one. An unpartitioned one never has
+    // the key.
     @Test
     public void testIcebergV2UpdateShufflesByDataFileWithSaltBuckets() throws Exception {
         String sql = "UPDATE iceberg0.partitioned_db.t1_v2 SET data = 'new' WHERE id = 1";
         List<String> dataColumns = List.of(IcebergTable.FILE_PATH, IcebergTable.ROW_POSITION, "id", "data", "date");
 
-        ExecPlan execPlan = planUnderV3RowDelta(sql, 1);
+        ExecPlan execPlan = planWithSaltBuckets(sql, 1);
         assertEquals(List.of("date"), sinkShuffleColumnNames(execPlan));
         assertEquals(dataColumns, sinkColumnNames(execPlan));
         assertFalse(execPlan.getExplainString(TExplainLevel.VERBOSE).contains("$file_"));
         TIcebergTableSink sink = execPlan.getFragments().get(0).sinkToThrift().getIceberg_table_sink();
         assertFalse(sink.isSetRow_delta_file_shuffle_column_count());
 
-        execPlan = planUnderV3RowDelta(sql, 4);
+        execPlan = planWithSaltBuckets(sql, 4);
         assertEquals(List.of("$file_spec_id", "$file_partition_value_0", "$file_old_partition_key",
                 "iceberg_file_shuffle"), sinkShuffleColumnNames(execPlan));
         String explain = execPlan.getExplainString(TExplainLevel.NORMAL);
@@ -618,25 +558,24 @@ public class UpdatePlanTest extends PlanTestBase {
             assertEquals(((SlotRef) shuffle.get(i)).getSlotId(),
                     ((SlotRef) execPlan.getOutputExprs().get(dataColumns.size() + i)).getSlotId());
         }
-        // still a V2 sink, which writes position deletes
         sink = execPlan.getFragments().get(0).sinkToThrift().getIceberg_table_sink();
-        assertEquals(2, sink.getFormat_version());
         assertEquals(4, sink.getRow_delta_file_shuffle_column_count());
 
         connectContext.getSessionVariable().setIcebergRowDeltaSegmentRows(5000);
         try {
-            explain = planUnderV3RowDelta(sql, 4).getExplainString(TExplainLevel.NORMAL);
+            explain = planWithSaltBuckets(sql, 4).getExplainString(TExplainLevel.NORMAL);
         } finally {
             connectContext.getSessionVariable().setIcebergRowDeltaSegmentRows(0);
         }
         assertTrue(explain.contains(" DIV 5000 AS "), explain);
 
-        execPlan = planUnderV3RowDelta("UPDATE iceberg0.unpartitioned_db.t0_v2 SET data = 'new' WHERE id = 1", 4);
+        execPlan = planWithSaltBuckets("UPDATE iceberg0.unpartitioned_db.t0_v2 SET data = 'new' WHERE id = 1", 4);
         assertFalse(execPlan.getExplainString(TExplainLevel.VERBOSE).contains("$file_"));
     }
 
-    // iceberg_row_delta_salt_buckets = 0, the default: the planner decides the buckets of a V2 table from the conjuncts
-    // on the target table. If it decides 1 the plan is the one of the variable set to 1; a V3 table is never asked for.
+    // iceberg_row_delta_salt_buckets = 0, the default: the planner decides the buckets from the conjuncts on the
+    // target table. If it decides 1 the plan is the one of the variable set to 1; it is not asked for an unpartitioned
+    // table.
     @Test
     public void testIcebergV2UpdateWithSaltBucketsThePlannerDecides() throws Exception {
         assertEquals(0, new SessionVariable().getIcebergRowDeltaSaltBuckets());
@@ -663,9 +602,9 @@ public class UpdatePlanTest extends PlanTestBase {
         };
         String sql = "UPDATE iceberg0.partitioned_db.t1_v2 SET data = 'new' "
                 + "WHERE date BETWEEN '2024-01-01' AND '2024-01-02' AND id = 1";
-        String partitionShuffle = planUnderV3RowDelta(sql, 1).getExplainString(TExplainLevel.NORMAL);
+        String partitionShuffle = planWithSaltBuckets(sql, 1).getExplainString(TExplainLevel.NORMAL);
         assertEquals(List.of(), asked);
-        ExecPlan execPlan = planUnderV3RowDelta(sql, 0);
+        ExecPlan execPlan = planWithSaltBuckets(sql, 0);
         assertEquals(1, asked.size());
         assertTrue(asked.get(0).contains("date >= 2024-01-01, date <= 2024-01-02"), asked.get(0));
         assertTrue(asked.get(0).contains("id = 1"), asked.get(0));
@@ -674,7 +613,7 @@ public class UpdatePlanTest extends PlanTestBase {
                 .isSetRow_delta_file_shuffle_column_count());
 
         buckets[0] = 7;
-        execPlan = planUnderV3RowDelta(sql, 0);
+        execPlan = planWithSaltBuckets(sql, 0);
         assertEquals(4, sinkShuffleExprs(execPlan).size());
         String explain = execPlan.getExplainString(TExplainLevel.NORMAL);
         assertTrue(Pattern.compile("pmod\\(CAST\\(murmur_hash3_32\\(.* DIV 2000000 AS .*, 7\\)")
@@ -699,7 +638,7 @@ public class UpdatePlanTest extends PlanTestBase {
                     // planning replaces the session variable by a copy
                     connectContext.getSessionVariable().setPipelineDop(3);
                     connectContext.getSessionVariable().setPipelineSinkDop(sinkDop);
-                    planUnderV3RowDelta(sql, 0);
+                    planWithSaltBuckets(sql, 0);
                 }
             }
         } finally {
@@ -711,7 +650,7 @@ public class UpdatePlanTest extends PlanTestBase {
 
         // a condition of a subquery is not one on the target
         asked.clear();
-        planUnderV3RowDelta("UPDATE iceberg0.partitioned_db.t1_v2 SET data = 'new' WHERE date = '2024-01-01' AND id NOT IN "
+        planWithSaltBuckets("UPDATE iceberg0.partitioned_db.t1_v2 SET data = 'new' WHERE date = '2024-01-01' AND id NOT IN "
                 + "(SELECT id FROM iceberg0.partitioned_db.t1_v2 WHERE date = '2024-01-02' AND id IS NOT NULL)", 0);
         assertEquals(List.of("date = 2024-01-01"), asked);
 
@@ -720,26 +659,26 @@ public class UpdatePlanTest extends PlanTestBase {
         columns.clear();
         String update = "UPDATE iceberg0.partitioned_db.t1_v2 SET data = 'new' WHERE ";
         String dates = "(SELECT date FROM iceberg0.partitioned_db.t1 WHERE id = 1)";
-        planUnderV3RowDelta(update + "id = 1 AND date IN " + dates, 0);
-        planUnderV3RowDelta(update + "date = " + dates, 0);
-        planUnderV3RowDelta(update + "date NOT IN " + dates, 0);
-        planUnderV3RowDelta(update + "id = 1 OR date IN " + dates, 0);
-        planUnderV3RowDelta(update + "date > " + dates, 0);
-        planUnderV3RowDelta(update + "EXISTS (SELECT 1 FROM iceberg0.partitioned_db.t1 s WHERE s.id = t1_v2.id)", 0);
+        planWithSaltBuckets(update + "id = 1 AND date IN " + dates, 0);
+        planWithSaltBuckets(update + "date = " + dates, 0);
+        planWithSaltBuckets(update + "date NOT IN " + dates, 0);
+        planWithSaltBuckets(update + "id = 1 OR date IN " + dates, 0);
+        planWithSaltBuckets(update + "date > " + dates, 0);
+        planWithSaltBuckets(update + "EXISTS (SELECT 1 FROM iceberg0.partitioned_db.t1 s WHERE s.id = t1_v2.id)", 0);
         assertEquals(List.of(true, true, true, true, true, true), joined);
         assertEquals(List.of(Set.of("id", "date"), Set.of("date"), Set.of("date"), Set.of("id", "date"), Set.of("date"),
                 Set.of("id")), columns);
         columns.clear();
         // an expression of a column, on either side of the subquery
-        planUnderV3RowDelta(update + "concat(data, 'x') IN " + dates, 0);
-        planUnderV3RowDelta(update + "date IN (SELECT s.date FROM iceberg0.partitioned_db.t1 s WHERE s.id = t1_v2.id + 1)", 0);
-        planUnderV3RowDelta(update + "(date, id) IN (SELECT date, id FROM iceberg0.partitioned_db.t1)", 0);
-        planUnderV3RowDelta(update + "true", 0);
+        planWithSaltBuckets(update + "concat(data, 'x') IN " + dates, 0);
+        planWithSaltBuckets(update + "date IN (SELECT s.date FROM iceberg0.partitioned_db.t1 s WHERE s.id = t1_v2.id + 1)", 0);
+        planWithSaltBuckets(update + "(date, id) IN (SELECT date, id FROM iceberg0.partitioned_db.t1)", 0);
+        planWithSaltBuckets(update + "true", 0);
         assertEquals(List.of(Set.of("data"), Set.of("date", "id"), Set.of("date", "id"), Set.of()), columns);
         joined.clear();
-        planUnderV3RowDelta(update + "id = 1", 0);
+        planWithSaltBuckets(update + "id = 1", 0);
         // a subquery that only gives a new value
-        planUnderV3RowDelta("UPDATE iceberg0.partitioned_db.t1_v2 SET data = " + dates + " WHERE id = 1", 0);
+        planWithSaltBuckets("UPDATE iceberg0.partitioned_db.t1_v2 SET data = " + dates + " WHERE id = 1", 0);
         assertEquals(List.of(false, false), joined);
 
         // the rows of the final plan, but not if a join has no statistics to tell them
@@ -748,7 +687,7 @@ public class UpdatePlanTest extends PlanTestBase {
         List<String> wheres = List.of("EXISTS " + source, "date IN " + dates, "id < 10", "true");
         List<Double> planned = new ArrayList<>();
         for (String where : wheres) {
-            planned.add(planUnderV3RowDelta(update + where, 0).getPhysicalPlan().getStatistics().getOutputRowCount());
+            planned.add(planWithSaltBuckets(update + where, 0).getPhysicalPlan().getStatistics().getOutputRowCount());
         }
         assertEquals(List.of(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, planned.get(2), planned.get(3)),
                 estimates);
@@ -756,30 +695,28 @@ public class UpdatePlanTest extends PlanTestBase {
         estimates.clear();
         try (AutoCloseable ignored = MergeIntoPlanTest.analyzeColumns()) {
             for (String where : wheres) {
-                planned.add(planUnderV3RowDelta(update + where, 0).getPhysicalPlan().getStatistics()
+                planned.add(planWithSaltBuckets(update + where, 0).getPhysicalPlan().getStatistics()
                         .getOutputRowCount());
             }
         }
         assertEquals(planned, estimates);
 
         asked.clear();
-        planUnderV3RowDelta("UPDATE iceberg0.partitioned_db.t1 SET data = 'new' WHERE date = '2024-01-01'", 0);
-        planUnderV3RowDelta("UPDATE iceberg0.unpartitioned_db.t0_v2 SET data = 'new' WHERE id = 1", 0);
+        planWithSaltBuckets("UPDATE iceberg0.unpartitioned_db.t0_v2 SET data = 'new' WHERE id = 1", 0);
         assertEquals(List.of(), asked);
     }
 
-    private static ExecPlan planUnderV3RowDelta(String sql, int saltBuckets) throws Exception {
-        SessionVariable sessionVariable = connectContext.getSessionVariable();
-        int previousSaltBuckets = sessionVariable.getIcebergRowDeltaSaltBuckets();
-        sessionVariable.setIcebergRowDeltaSaltBuckets(saltBuckets);
+    private static ExecPlan planWithSaltBuckets(String sql, int saltBuckets) throws Exception {
+        int previousSaltBuckets = connectContext.getSessionVariable().getIcebergRowDeltaSaltBuckets();
+        connectContext.getSessionVariable().setIcebergRowDeltaSaltBuckets(saltBuckets);
         try {
             return getIcebergUpdateExecPlan(sql);
         } finally {
-            sessionVariable.setIcebergRowDeltaSaltBuckets(previousSaltBuckets);
+            // planning may replace the session variable by a copy
+            connectContext.getSessionVariable().setIcebergRowDeltaSaltBuckets(previousSaltBuckets);
         }
     }
 
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
     @Test
     public void testUnpartitionedIcebergUpdateHasRowDeltaSink() throws Exception {
         String sql = "UPDATE iceberg0.unpartitioned_db.t0_v2 SET data = 'new' WHERE id = 1";
@@ -1098,56 +1035,6 @@ public class UpdatePlanTest extends PlanTestBase {
         assertFalse(sink.isUnpartitionedTable());
     }
 
-<<<<<<< HEAD
-=======
-    @Test
-    public void testIcebergRowDeltaSinkDop() throws Exception {
-        int previousPipelineDop = connectContext.getSessionVariable().getPipelineDop();
-        String partitioned = "UPDATE iceberg0.partitioned_db.t1_v2 SET data = 'x' WHERE id = 1";
-        String unpartitioned = "UPDATE iceberg0.unpartitioned_db.t0_v2 SET data = 'x' WHERE id = 1";
-        try {
-            connectContext.getSessionVariable().setPipelineDop(3);
-            // 0: the BE takes one per core, as for an INSERT
-            assertEquals(0, rowDeltaSinkDop(partitioned, 0));
-            assertEquals(3, rowDeltaSinkDop(unpartitioned, 0));
-            assertEquals(7, rowDeltaSinkDop(partitioned, 7));
-            assertEquals(7, rowDeltaSinkDop(unpartitioned, 7));
-            // the Deployer refuses a negative DOP
-            assertEquals(0, rowDeltaSinkDop(partitioned, -1));
-            assertEquals(3, rowDeltaSinkDop(unpartitioned, -1));
-            // a V3 table shuffles by the file's partition values, so a partition stays on one driver too
-            assertEquals(0, rowDeltaSinkDop("UPDATE iceberg0.partitioned_db.t1 SET data = 'x' WHERE id = 1", 0));
-
-            // the DOP of the fragment, whatever that is
-            connectContext.getSessionVariable().setEnableAdaptiveSinkDop(false);
-            connectContext.getSessionVariable().setParallelExecInstanceNum(2);
-            assertEquals(2, rowDeltaSinkDop(unpartitioned, 0));
-        } finally {
-            connectContext.getSessionVariable().setPipelineDop(previousPipelineDop);
-            connectContext.getSessionVariable().setEnableAdaptiveSinkDop(true);
-            connectContext.getSessionVariable().setParallelExecInstanceNum(1);
-        }
-    }
-
-    // The rows of a data file of an older partition spec shuffle by its old partition, or by its path if that spec was
-    // unpartitioned, so every sink driver may write files of every current partition: the sink keeps the DOP of the
-    // fragment.
-    @Test
-    public void testIcebergV3OlderSpecFileSinkDop() throws Exception {
-        int previousPipelineDop = connectContext.getSessionVariable().getPipelineDop();
-        String sql = "UPDATE iceberg0.partitioned_db.t1 SET data = 'x' WHERE id = 1";
-        try {
-            connectContext.getSessionVariable().setPipelineDop(3);
-            mockScannedFiles(0);
-            assertEquals(0, rowDeltaSinkDop(sql, 0));
-            mockScannedFiles(0, 1);
-            assertEquals(3, rowDeltaSinkDop(sql, 0));
-            assertEquals(7, rowDeltaSinkDop(sql, 7));
-        } finally {
-            connectContext.getSessionVariable().setPipelineDop(previousPipelineDop);
-        }
-    }
-
     // So do those of a V2 table with a salt. Then its fragment gets no more drivers for them either. The planner only
     // decides on a salt if no such file is in the partitions the statement writes.
     @Test
@@ -1168,7 +1055,7 @@ public class UpdatePlanTest extends PlanTestBase {
         };
         BiFunction<String, Integer, List<Integer>> sinkAndFragmentDop = (sql, saltBuckets) -> {
             try {
-                PlanFragment fragment = planUnderV3RowDelta(sql, saltBuckets).getTopFragment();
+                PlanFragment fragment = planWithSaltBuckets(sql, saltBuckets).getTopFragment();
                 return List.of(createFragmentInstance(fragment).getTableSinkDop(), fragment.getPipelineDop());
             } catch (Exception e) {
                 throw new IllegalStateException(e);
@@ -1188,7 +1075,7 @@ public class UpdatePlanTest extends PlanTestBase {
     }
 
     // Only the exchange that feeds the sink is in its fragment, so it gets a driver per core, up to 32, if a salt spreads
-    // the partitions of a V2 table over the drivers of the sink. The variables that set a DOP win.
+    // the partitions over the drivers of the sink. The variables that set a DOP win.
     @Test
     public void testIcebergRowDeltaSinkFragmentDop() throws Exception {
         String merge = "MERGE INTO iceberg0.partitioned_db.t1_v2 AS t USING (%s) AS s ON t.id = s.id " +
@@ -1210,7 +1097,7 @@ public class UpdatePlanTest extends PlanTestBase {
                 set.accept(sessionVariable);
                 connectContext.setSessionVariable(sessionVariable);
                 try {
-                    return planUnderV3RowDelta(sql[0], saltBuckets).getTopFragment().getPipelineDop();
+                    return planWithSaltBuckets(sql[0], saltBuckets).getTopFragment().getPipelineDop();
                 } catch (Exception e) {
                     throw new IllegalStateException(e);
                 }
@@ -1239,27 +1126,11 @@ public class UpdatePlanTest extends PlanTestBase {
             // no heartbeat yet
             cores[0] = 0;
             assertEquals(1, dop.apply(4, sv -> { }));
-            // a V3 table
-            cores[0] = 32;
-            sql[0] = sql[0].replace("t1_v2", "t1");
-            assertEquals(8, dop.apply(4, sv -> { }));
         } finally {
             connectContext.setSessionVariable(previous);
         }
     }
 
-    private static int rowDeltaSinkDop(String sql, int pipelineSinkDop) throws Exception {
-        int previousSinkDop = connectContext.getSessionVariable().getPipelineSinkDop();
-        connectContext.getSessionVariable().setPipelineSinkDop(pipelineSinkDop);
-        try {
-            return createFragmentInstance(getIcebergUpdateExecPlan(sql).getTopFragment()).getTableSinkDop();
-        } finally {
-            // planning replaces the session variable by a copy
-            connectContext.getSessionVariable().setPipelineSinkDop(previousSinkDop);
-        }
-    }
-
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
     private static IcebergTable lookupV2IcebergTable() {
         return (IcebergTable) GlobalStateMgr.getCurrentState().getMetadataMgr()
                 .getTable(connectContext, "iceberg0", "unpartitioned_db", "t0_v2");

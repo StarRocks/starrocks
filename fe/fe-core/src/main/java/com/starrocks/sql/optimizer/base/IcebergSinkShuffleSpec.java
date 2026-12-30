@@ -46,6 +46,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -135,7 +136,6 @@ public class IcebergSinkShuffleSpec implements ConnectorSinkShuffleSpec {
     private Pair<List<Integer>, Map<ColumnRefOperator, ScalarOperator>>
             buildIcebergPartitionShuffleColumns(List<ColumnRefOperator> outputColumns,
                                                 ColumnRefFactory columnRefFactory) {
-        List<Integer> partitionColumnIDs = new ArrayList<>();
         Map<ColumnRefOperator, ScalarOperator> transformProjection = new HashMap<>();
 
         org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
@@ -156,8 +156,36 @@ public class IcebergSinkShuffleSpec implements ConnectorSinkShuffleSpec {
             return Pair.create(fallbackIDs, transformProjection);
         }
 
-        org.apache.iceberg.Schema icebergSchema = nativeTable.schema();
+        // INSERT output column i is full schema column i.
         List<Column> fullSchema = icebergTable.getFullSchema();
+        return buildPartitionTransformShuffleColumns(icebergTable, sourceColumnName -> {
+            for (int i = 0; i < fullSchema.size(); i++) {
+                if (fullSchema.get(i).getName().equalsIgnoreCase(sourceColumnName)) {
+                    return i < outputColumns.size() ? outputColumns.get(i) : null;
+                }
+            }
+            return null;
+        }, columnRefFactory);
+    }
+
+    /**
+     * Compute the shuffle columns of the table's current partition spec: the source column of an identity
+     * field, or a projected transform of it otherwise.
+     *
+     * @param sourceColumnResolver maps a partition source column name to the plan output column holding it,
+     *                             or null when the output does not carry it; such a field is skipped
+     * @return the shuffle column ids, and the transform projections the plan must add to produce them
+     */
+    public static Pair<List<Integer>, Map<ColumnRefOperator, ScalarOperator>>
+            buildPartitionTransformShuffleColumns(IcebergTable icebergTable,
+                                                  Function<String, ColumnRefOperator> sourceColumnResolver,
+                                                  ColumnRefFactory columnRefFactory) {
+        List<Integer> partitionColumnIDs = new ArrayList<>();
+        Map<ColumnRefOperator, ScalarOperator> transformProjection = new HashMap<>();
+
+        org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
+        PartitionSpec spec = nativeTable.spec();
+        org.apache.iceberg.Schema icebergSchema = nativeTable.schema();
 
         for (PartitionField field : spec.fields()) {
             String sourceColumnName = icebergSchema.findColumnName(field.sourceId());
@@ -167,18 +195,11 @@ public class IcebergSinkShuffleSpec implements ConnectorSinkShuffleSpec {
             }
             boolean isTimestampWithZone =
                     icebergSchema.findType(field.sourceId()).equals(Types.TimestampType.withZone());
-            int sourceColumnIndex = -1;
-            for (int i = 0; i < fullSchema.size(); i++) {
-                if (fullSchema.get(i).getName().equalsIgnoreCase(sourceColumnName)) {
-                    sourceColumnIndex = i;
-                    break;
-                }
-            }
-            if (sourceColumnIndex < 0 || sourceColumnIndex >= outputColumns.size()) {
+            ColumnRefOperator sourceRef = sourceColumnResolver.apply(sourceColumnName);
+            if (sourceRef == null) {
                 continue;
             }
 
-            ColumnRefOperator sourceRef = outputColumns.get(sourceColumnIndex);
             IcebergPartitionTransform transform =
                     IcebergPartitionTransform.fromString(field.transform().toString());
 

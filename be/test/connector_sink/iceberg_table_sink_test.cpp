@@ -26,11 +26,6 @@
 #include "column/column_viewer.h"
 #include "common/config_exec_fwd.h"
 #include "connector/iceberg/iceberg_chunk_sink.h"
-<<<<<<< HEAD
-=======
-#include "connector/iceberg/iceberg_delete_sink.h"
-#include "connector/iceberg/iceberg_dv_sink.h"
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 #include "connector/iceberg/iceberg_row_delta_sink.h"
 #include "connector_primitive/sink_memory_manager.h"
 #include "exec/data_sinks/iceberg_table_sink_pipeline_builder.h"
@@ -1339,162 +1334,10 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     EXPECT_NE(created_sink->op_mem_mgr(), nullptr);
 }
 
-<<<<<<< HEAD
-=======
-// An Iceberg V3 MERGE: [_file, _pos, c1, $file_shuffle_0, $file_shuffle_1, op_code], with two file shuffle columns.
-// The delete part becomes a deletion-vector sink that merges the previous deletes and does not count rows,
-// and the data part writes c1 only, not the file shuffle columns. Without file shuffle columns a V3 row delta is
-// rejected, since nothing would keep a data file's rows on one sink driver.
-TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_v3_writes_deletion_vectors) {
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    TTupleDescriptorBuilder tuple_desc_builder;
-    tuple_desc_builder.add_slot(slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                                        .column_name("_file")
-                                        .column_pos(0)
-                                        .nullable(true)
-                                        .build());
-    tuple_desc_builder.add_slot(
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(true).build());
-    tuple_desc_builder.add_slot(
-            slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c1").column_pos(2).nullable(true).build());
-    tuple_desc_builder.add_slot(slot_desc_builder.type(LogicalType::TYPE_INT)
-                                        .column_name("$file_shuffle_0")
-                                        .column_pos(3)
-                                        .nullable(true)
-                                        .build());
-    tuple_desc_builder.add_slot(slot_desc_builder.type(LogicalType::TYPE_BIGINT)
-                                        .column_name("$file_shuffle_1")
-                                        .column_pos(4)
-                                        .nullable(true)
-                                        .build());
-    tuple_desc_builder.add_slot(slot_desc_builder.type(LogicalType::TYPE_TINYINT)
-                                        .column_name("op_code")
-                                        .column_pos(5)
-                                        .nullable(false)
-                                        .build());
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    TIcebergTable t_iceberg_table;
-    TColumn t_column;
-    t_column.__set_column_name("c1");
-    t_iceberg_table.__set_columns({t_column});
-    TIcebergSchemaField c1_field;
-    c1_field.__set_field_id(1);
-    c1_field.__set_name("c1");
-    TIcebergSchema iceberg_schema;
-    iceberg_schema.__set_fields({c1_field});
-    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    TIcebergPreviousDeleteFile previous;
-    previous.__set_path("/path/to/table/data/old-dv.puffin");
-    previous.__set_format("puffin");
-    previous.__set_file_scoped(true);
-    previous.__set_referenced_data_files({"/path/to/table/data/f1.parquet"});
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_location("/path/to/table");
-    iceberg_table_sink.__set_data_location("/path/to/table/data");
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_file_format(formats::PARQUET);
-    iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_MIXED);
-    iceberg_table_sink.__set_target_max_file_size(128LL * 1024 * 1024);
-    iceberg_table_sink.__set_format_version(3);
-    iceberg_table_sink.__set_previous_delete_files({previous});
-    iceberg_table_sink.__set_row_delta_file_shuffle_column_count(2);
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0, TYPE_VARCHAR_DESC), make_slot_ref_expr(1, TYPE_BIGINT_DESC),
-                                make_slot_ref_expr(2, TYPE_INT_DESC),     make_slot_ref_expr(3, TYPE_INT_DESC),
-                                make_slot_ref_expr(4, TYPE_BIGINT_DESC),  make_slot_ref_expr(5, TYPE_TINYINT_DESC)};
-    IcebergTableSink sink(&_pool, exprs);
-
-    // sink DOP 1: the rows of a file still have to leave the 4 upstream drivers for one
-    std::shared_ptr<pipeline::PipelineBuilderContext> context;
-    for (size_t sink_dop : {1, 6}) {
-        SCOPED_TRACE(testing::Message() << "sink DOP " << sink_dop);
-        context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 4, sink_dop);
-        auto source = std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11);
-        source->set_degree_of_parallelism(4);
-        pipeline::OpFactories prev_operators{source};
-        ASSERT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
-        EXPECT_EQ(const_cast<pipeline::Pipeline*>(context->last_pipeline())
-                          ->source_operator_factory()
-                          ->degree_of_parallelism(),
-                  sink_dop);
-
-        // the local exchange before the sink hashes the two file shuffle columns, so a data file stays on one driver
-        pipeline::PartitionExchanger* shuffle_exchanger = nullptr;
-        for (const auto& pl : context->_pipelines) {
-            auto* local_sink = dynamic_cast<pipeline::LocalExchangeSinkOperatorFactory*>(pl->sink_operator_factory());
-            if (local_sink != nullptr) {
-                shuffle_exchanger = dynamic_cast<pipeline::PartitionExchanger*>(local_sink->_exchanger.get());
-            }
-        }
-        ASSERT_NE(shuffle_exchanger, nullptr);
-        EXPECT_EQ(shuffle_exchanger->_part_type, TPartitionType::HASH_PARTITIONED);
-        ASSERT_EQ(shuffle_exchanger->_partition_exprs.size(), 2);
-        EXPECT_EQ(shuffle_exchanger->_partition_exprs[0]->root()->type().type, TYPE_INT);
-        EXPECT_EQ(shuffle_exchanger->_partition_exprs[1]->root()->type().type, TYPE_BIGINT);
-        // the buffer grows with the drivers that fill it, not with those of the sink
-        EXPECT_EQ(shuffle_exchanger->_memory_manager->get_max_input_dop(), 4);
-    }
-
-    auto connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(
-            const_cast<pipeline::Pipeline*>(context->last_pipeline())->sink_operator_factory());
-    ASSERT_NE(connector_sink_factory, nullptr);
-    auto* row_delta_provider = get_iceberg_row_delta_sink_provider(connector_sink_factory);
-    ASSERT_NE(row_delta_provider, nullptr);
-    auto* row_delta_ctx = row_delta_provider->_ctx.get();
-    EXPECT_EQ(row_delta_ctx->op_code_slot_id, 5);
-
-    // the delete part is a deletion-vector sink only
-    EXPECT_EQ(row_delta_ctx->delete_sink_ctx, nullptr);
-    ASSERT_NE(row_delta_ctx->dv_delete_sink_ctx, nullptr);
-    EXPECT_FALSE(row_delta_ctx->dv_delete_sink_ctx->count_loaded_rows);
-    EXPECT_EQ(row_delta_ctx->dv_delete_sink_ctx->path, "/path/to/table/data");
-    ASSERT_NE(row_delta_ctx->dv_delete_sink_ctx->previous_delete_files, nullptr);
-    EXPECT_EQ(row_delta_ctx->dv_delete_sink_ctx->previous_delete_files->size(), 1);
-    EXPECT_EQ(row_delta_ctx->dv_delete_sink_ctx->column_slot_map.count("_file"), 1);
-    EXPECT_EQ(row_delta_ctx->dv_delete_sink_ctx->column_slot_map.count("_pos"), 1);
-    // the file shuffle columns are not table columns, so a data column of the same name cannot be shadowed
-    EXPECT_EQ(row_delta_ctx->dv_delete_sink_ctx->column_slot_map.count("$file_shuffle_0"), 0);
-
-    // the data part writes c1 only
-    ASSERT_NE(row_delta_ctx->data_sink_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->column_names, std::vector<std::string>{"c1"});
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->override_tuple_desc->slots().size(), 1);
-
-    auto sink_or = row_delta_provider->create_sink(/*driver_id=*/0);
-    ASSERT_OK(sink_or.status());
-    auto* row_delta_sink = dynamic_cast<connector::IcebergRowDeltaSink*>(sink_or.value().get());
-    ASSERT_NE(row_delta_sink, nullptr);
-    EXPECT_NE(dynamic_cast<connector::IcebergDvSink*>(row_delta_sink->_delete_sink.get()), nullptr);
-
-    // without file shuffle columns a V3 row delta is rejected
-    data_sink.iceberg_table_sink.__isset.row_delta_file_shuffle_column_count = false;
-    auto rejected_context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-    pipeline::OpFactories rejected_prev{std::make_shared<pipeline::EmptySetOperatorFactory>(12, 12)};
-    auto status = decompose_iceberg_table_sink_to_pipeline(sink, rejected_prev, data_sink, rejected_context.get());
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.message().find("file shuffle column count"), std::string::npos) << status.message();
-}
-
-// An Iceberg V2 MERGE into a table partitioned by c1. Without file shuffle columns the local exchange hands the sink one
+// A MERGE into a table partitioned by c1. Without file shuffle columns the local exchange hands the sink one
 // partition per chunk; with them it shuffles by the file shuffle columns, so several drivers write one partition and the
 // sink splits the chunks itself.
-TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_v2_shuffles_by_file) {
+TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_shuffles_by_file) {
     TIcebergTable t_iceberg_table;
     TColumn t_column;
     t_column.__set_column_name("c1");
@@ -1556,7 +1399,6 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_v2_shuffles_by_file
         iceberg_table_sink.__set_file_format(formats::PARQUET);
         iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_MIXED);
         iceberg_table_sink.__set_target_max_file_size(128LL * 1024 * 1024);
-        iceberg_table_sink.__set_format_version(2);
         if (file_shuffle) {
             iceberg_table_sink.__set_row_delta_file_shuffle_column_count(2);
         }
@@ -1602,7 +1444,6 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_v2_shuffles_by_file
         auto* row_delta_provider = get_iceberg_row_delta_sink_provider(connector_sink_factory);
         ASSERT_NE(row_delta_provider, nullptr);
         auto* row_delta_ctx = row_delta_provider->_ctx.get();
-        EXPECT_EQ(row_delta_ctx->dv_delete_sink_ctx, nullptr);
         ASSERT_NE(row_delta_ctx->delete_sink_ctx, nullptr);
         EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.count("$file_shuffle_0"), 0);
         EXPECT_EQ(row_delta_ctx->op_code_slot_id, columns.size() - 1);
@@ -1613,190 +1454,17 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_v2_shuffles_by_file
         ASSERT_OK(sink_or.status());
         auto* row_delta_sink = dynamic_cast<connector::IcebergRowDeltaSink*>(sink_or.value().get());
         ASSERT_NE(row_delta_sink, nullptr);
-        EXPECT_NE(dynamic_cast<connector::IcebergDeleteSink*>(row_delta_sink->_delete_sink.get()), nullptr);
-        EXPECT_EQ(row_delta_sink->_data_partition_evaluators.size(), file_shuffle ? 1 : 0);
-        EXPECT_EQ(row_delta_sink->_split_deletes, file_shuffle);
+        EXPECT_EQ(row_delta_sink->_split_partition_evaluators.size(), file_shuffle ? 1 : 0);
+
+        // a negative count is refused
+        data_sink.iceberg_table_sink.__set_row_delta_file_shuffle_column_count(-1);
+        auto rejected_context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
+        pipeline::OpFactories rejected_prev{std::make_shared<pipeline::EmptySetOperatorFactory>(12, 12)};
+        auto status = decompose_iceberg_table_sink_to_pipeline(sink, rejected_prev, data_sink, rejected_context.get());
+        EXPECT_NE(status.message().find("file shuffle column count"), std::string::npos) << status.message();
     }
 }
 
-// The deletion-vector sink's IcebergDVBitmapPeakBytes counts the bitmaps' memory. It lives here, not in
-// iceberg_dv_sink_test.cpp, because the counting needs the jemalloc mem hook, which starrocks_test links and
-// connector_iceberg_test does not.
-TEST_F(IcebergTableSinkTest, dv_sink_counts_bitmap_peak_bytes) {
-    // BE startup installs the roaring memory hook (starrocks_main.cpp); a test binary has to install it itself
-    init_roaring_hook();
-
-    auto ctx = std::make_shared<connector::IcebergDvSinkContext>();
-    ctx->path = "/path/to/table/data";
-    ctx->runtime_state = _runtime_state;
-    ctx->writer_tag = "delete";
-    ctx->column_slot_map["_file"] = make_slot_ref_expr(0, TYPE_VARCHAR_DESC).nodes[0];
-    ctx->column_slot_map["_pos"] = make_slot_ref_expr(1, TYPE_BIGINT_DESC).nodes[0];
-    connector::IcebergDvSinkProvider provider(ctx);
-    auto sink_or = provider.create_sink(/*driver_id=*/0);
-    ASSERT_OK(sink_or.status());
-    auto* dv_sink = down_cast<connector::IcebergDvSink*>(sink_or.value().get());
-    formats::AsyncFlushStreamPoller poller;
-    connector::SinkMemoryManager mgr(nullptr, nullptr);
-    RuntimeProfile profile("dv_sink");
-    ASSERT_OK(dv_sink->init(&poller, &profile, &mgr));
-
-    auto delete_chunk = [](const std::vector<int64_t>& positions) {
-        auto file_col = BinaryColumn::create();
-        auto pos_col = Int64Column::create();
-        for (int64_t pos : positions) {
-            file_col->append(Slice("fileA"));
-            pos_col->append(pos);
-        }
-        auto chunk = std::make_shared<Chunk>();
-        chunk->append_column(std::move(file_col), 0);
-        chunk->append_column(std::move(pos_col), 1);
-        return chunk;
-    };
-    ASSERT_OK(dv_sink->add(delete_chunk({0})));
-    const int64_t one_position = dv_sink->bitmap_peak_bytes_for_test();
-    EXPECT_GT(one_position, 0);
-    // 1000 more positions of the same file, each in its own 64K container: no new file entry is added, so all
-    // the growth is the bitmap's, and each container costs at least its 16-byte header
-    std::vector<int64_t> positions;
-    for (int64_t i = 1; i <= 1000; ++i) {
-        positions.push_back(i * 100000);
-    }
-    ASSERT_OK(dv_sink->add(delete_chunk(positions)));
-    EXPECT_GT(dv_sink->bitmap_peak_bytes_for_test(), one_position + 1000 * 16);
-}
-
-// An Iceberg V3 UPDATE / MERGE carries the row lineage after the data columns:
-// [_file, _pos, c1, c2, _row_id, _last_updated_sequence_number, op_code]. The data
-// sub-sink writes both lineage columns under their reserved field ids, which are not
-// in the table schema, and the sort key, an index into the data columns, still points
-// at c2.
-TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_with_row_lineage) {
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    auto file_slot = slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                             .column_name("_file")
-                             .column_pos(0)
-                             .nullable(false)
-                             .build();
-    auto pos_slot =
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(false).build();
-    auto c1_slot = slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c1").column_pos(2).nullable(true).build();
-    auto c2_slot = slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c2").column_pos(3).nullable(true).build();
-    auto row_id_slot = slot_desc_builder.type(LogicalType::TYPE_BIGINT)
-                               .column_name("_row_id")
-                               .column_pos(4)
-                               .nullable(true)
-                               .build();
-    auto sequence_number_slot = slot_desc_builder.type(LogicalType::TYPE_BIGINT)
-                                        .column_name("_last_updated_sequence_number")
-                                        .column_pos(5)
-                                        .nullable(true)
-                                        .build();
-    auto op_slot = slot_desc_builder.type(LogicalType::TYPE_TINYINT)
-                           .column_name("op_code")
-                           .column_pos(6)
-                           .nullable(false)
-                           .build();
-    TTupleDescriptorBuilder tuple_desc_builder;
-    for (const auto& slot : {file_slot, pos_slot, c1_slot, c2_slot, row_id_slot, sequence_number_slot, op_slot}) {
-        tuple_desc_builder.add_slot(slot);
-    }
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    TIcebergTable t_iceberg_table;
-    TColumn c1_column;
-    c1_column.__set_column_name("c1");
-    TColumn c2_column;
-    c2_column.__set_column_name("c2");
-    t_iceberg_table.__set_columns({c1_column, c2_column});
-
-    TIcebergSchemaField c1_field;
-    c1_field.__set_field_id(1);
-    c1_field.__set_name("c1");
-    TIcebergSchemaField c2_field;
-    c2_field.__set_field_id(2);
-    c2_field.__set_name("c2");
-    TIcebergSchema iceberg_schema;
-    iceberg_schema.__set_fields({c1_field, c2_field});
-    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
-
-    TSortOrder sort_order;
-    sort_order.__set_sort_key_idxes({1});
-    sort_order.__set_is_ascs({true});
-    sort_order.__set_is_null_firsts({true});
-    t_iceberg_table.__set_sort_order(sort_order);
-
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_location("/path/to/table");
-    iceberg_table_sink.__set_data_location("/path/to/table/data");
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_file_format(formats::PARQUET);
-    iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_MIXED);
-    iceberg_table_sink.__set_target_max_file_size(128LL * 1024 * 1024);
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0, TYPE_VARCHAR_DESC), make_slot_ref_expr(1, TYPE_BIGINT_DESC),
-                                make_slot_ref_expr(2, TYPE_INT_DESC),     make_slot_ref_expr(3, TYPE_INT_DESC),
-                                make_slot_ref_expr(4, TYPE_BIGINT_DESC),  make_slot_ref_expr(5, TYPE_BIGINT_DESC),
-                                make_slot_ref_expr(16, TYPE_TINYINT_DESC)};
-
-    IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11)};
-
-    ASSERT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
-
-    pipeline::Pipeline* pl = const_cast<pipeline::Pipeline*>(context->last_pipeline());
-    auto connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(pl->sink_operator_factory());
-    ASSERT_NE(connector_sink_factory, nullptr);
-    auto* row_delta_provider = get_iceberg_row_delta_sink_provider(connector_sink_factory);
-    ASSERT_NE(row_delta_provider, nullptr);
-    auto* row_delta_ctx = row_delta_provider->_ctx.get();
-    ASSERT_NE(row_delta_ctx, nullptr);
-    // The input slot the op_code expr references (16), not the sink tuple slot (6)
-    EXPECT_EQ(row_delta_ctx->op_code_slot_id, 16);
-
-    auto& data_ctx = row_delta_ctx->data_sink_ctx;
-    ASSERT_NE(data_ctx, nullptr);
-    EXPECT_EQ(data_ctx->column_names,
-              (std::vector<std::string>{"c1", "c2", "_row_id", "_last_updated_sequence_number"}));
-    ASSERT_EQ(data_ctx->parquet_field_ids.size(), 4);
-    EXPECT_EQ(data_ctx->parquet_field_ids[0].field_id, 1);
-    EXPECT_EQ(data_ctx->parquet_field_ids[1].field_id, 2);
-    EXPECT_EQ(data_ctx->parquet_field_ids[2].field_id, 2147483540); // _row_id
-    EXPECT_EQ(data_ctx->parquet_field_ids[3].field_id, 2147483539); // _last_updated_sequence_number
-    ASSERT_NE(data_ctx->override_tuple_desc, nullptr);
-    EXPECT_EQ(data_ctx->override_tuple_desc->slots().size(), 4);
-
-    ASSERT_NE(data_ctx->sort_ordering, nullptr);
-    ASSERT_EQ(data_ctx->sort_ordering->sort_key_idxes.size(), 1);
-    EXPECT_EQ(data_ctx->column_names[data_ctx->sort_ordering->sort_key_idxes[0]], "c2");
-
-    // the data writer is built with the lineage columns
-    formats::AsyncFlushStreamPoller poller;
-    connector::SinkMemoryManager mgr(nullptr, nullptr);
-    auto sink_or = row_delta_provider->create_sink(/*driver_id=*/0);
-    ASSERT_OK(sink_or.status());
-    auto created_sink = std::move(sink_or).value();
-    ASSERT_NE(created_sink, nullptr);
-    ASSERT_OK(created_sink->init(&poller, nullptr, &mgr));
-}
-
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 // Tuple too short to be a row-delta layout. With only [_file, _pos]
 // the layout invariant `data_column_count >= 0` fails and the function
 // returns InternalError without touching downstream sub-context setup.

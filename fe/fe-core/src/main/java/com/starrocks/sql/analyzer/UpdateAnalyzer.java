@@ -27,6 +27,7 @@ import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.iceberg.IcebergFileShuffleKey;
 import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.connector.paimon.PaimonWriteCapabilities;
 import com.starrocks.qe.ConnectContext;
@@ -318,17 +319,6 @@ public class UpdateAnalyzer {
             throw new SemanticException("DEFAULT value is not supported for Iceberg V2 tables");
         });
 
-<<<<<<< HEAD
-        TableRelation tableRelation = new TableRelation(tableName);
-=======
-        // V3 row lineage follows the data columns into the data file: an updated row keeps its _row_id, and a NULL
-        // _last_updated_sequence_number makes it inherit the sequence number of this commit.
-        if (v3RowDelta) {
-            selectList.addItem(new SelectListItem(new SlotRef(tableName, IcebergTable.ROW_ID), IcebergTable.ROW_ID));
-            selectList.addItem(new SelectListItem(NullLiteral.create(IntegerType.BIGINT),
-                    IcebergTable.LAST_UPDATED_SEQUENCE_NUMBER));
-        }
-
         // The planner shuffles on the file shuffle key and drops it before the sink
         List<Column> fileShuffleKeyColumns =
                 IcebergFileShuffleKey.buildRowDeltaKeyColumns(icebergTable, session.getSessionVariable());
@@ -337,7 +327,6 @@ public class UpdateAnalyzer {
         }
 
         TableRelation tableRelation = new TableRelation(tableName, fileShuffleKeyColumns);
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
         AnalyzerUtils.setIcebergWriteBranch(tableRelation, icebergTable, updateStmt.getTargetBranch());
         analyzeExternalUpdateQuery(updateStmt, icebergTable, tableRelation, selectList, dataColumns, 2, null, session);
     }
