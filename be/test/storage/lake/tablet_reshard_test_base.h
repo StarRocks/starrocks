@@ -575,7 +575,13 @@ protected:
     Status publish_resharding_merge(const std::vector<TabletMetadataPtr>& sources, int64_t merged_tablet,
                                     int64_t base_version, int64_t new_version, int64_t txn_id,
                                     std::unordered_map<int64_t, TabletMetadataPtr>& tablet_metadatas,
+<<<<<<< HEAD
                                     const std::function<void()>& before_merge = {}) {
+=======
+                                    const std::function<void()>& before_merge = {},
+                                    std::optional<PublishPropertyPBRef> publish_property = std::nullopt,
+                                    bool skip_write_tablet_metadata = false) {
+>>>>>>> bb89534604f ([BugFix][RB-3006] Reclaim the delete vector files of the source tablets after a tablet merge (#75050))
         for (const auto& source : merge_fixture_sources(sources)) RETURN_IF_ERROR(put_tablet_metadata(source));
         if (before_merge) before_merge();
         ReshardingTabletInfoPB resharding_tablet;
@@ -590,7 +596,12 @@ protected:
         txn_info.set_gtid(1);
         std::unordered_map<int64_t, TabletRangePB> tablet_ranges;
         return lake::publish_resharding_tablet(_tablet_manager.get(), resharding_tablet, base_version, new_version,
+<<<<<<< HEAD
                                                txn_info, false, tablet_metadatas, tablet_ranges);
+=======
+                                               txn_info, skip_write_tablet_metadata, tablet_metadatas, tablet_ranges,
+                                               lake::InitialMetadataOrder::kPerTabletFirst, publish_property);
+>>>>>>> bb89534604f ([BugFix][RB-3006] Reclaim the delete vector files of the source tablets after a tablet merge (#75050))
     }
 
     StatusOr<TabletMetadataPtr> merge_modern_shared_occurrences(const TabletMetadataPtr& child_a,
