@@ -1,0 +1,52 @@
+-- name: test_late_materialize_struct_placeholder
+create table t (k int, s varchar(20), st struct<x int, y varchar(20), z array<int>, n struct<p int, q array<int>>>) duplicate key(k) distributed by hash(k) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t values (1, 'a', row(1, 'a', [1, 2], row(1, [1]))), (2, 'b', row(2, 'a', [3], row(2, [2]))), (3, 'a', null), (4, null, row(4, 'c', null, null)), (5, 'c', row(5, 'b', [], row(3, null)));
+-- result:
+-- !result
+insert into t select x + 10, if(x % 7 = 0, 'a', 'b'), row(x % 5, if(x % 3 = 0, 'a', 'b'), [x, x + 1], row(x % 4, [x])) from table(generate_series(1, 20000)) g(x);
+-- result:
+-- !result
+select k, st from t where s = 'a' and st.y = 'a' order by k limit 4;
+-- result:
+1	{"x":1,"y":"a","z":[1,2],"n":{"p":1,"q":[1]}}
+31	{"x":1,"y":"a","z":[21,22],"n":{"p":1,"q":[21]}}
+52	{"x":2,"y":"a","z":[42,43],"n":{"p":2,"q":[42]}}
+73	{"x":3,"y":"a","z":[63,64],"n":{"p":3,"q":[63]}}
+-- !result
+select k, st.z, st.x, st.n from t where s = 'a' and st.x < 9 order by k limit 4;
+-- result:
+1	[1,2]	1	{"p":1,"q":[1]}
+17	[7,8]	2	{"p":3,"q":[7]}
+24	[14,15]	4	{"p":2,"q":[14]}
+31	[21,22]	1	{"p":1,"q":[21]}
+-- !result
+select k, st from t where s = 'a' and st.n.p = 1 order by k limit 4;
+-- result:
+1	{"x":1,"y":"a","z":[1,2],"n":{"p":1,"q":[1]}}
+31	{"x":1,"y":"a","z":[21,22],"n":{"p":1,"q":[21]}}
+59	{"x":4,"y":"b","z":[49,50],"n":{"p":1,"q":[49]}}
+87	{"x":2,"y":"b","z":[77,78],"n":{"p":1,"q":[77]}}
+-- !result
+select k, st.n.q, st.y from t where s = 'a' and st.n.p = 1 and k > 1 order by k limit 4;
+-- result:
+31	[21]	a
+59	[49]	b
+87	[77]	b
+115	[105]	a
+-- !result
+select count(st.x), sum(array_length(st.z)), sum(st.n.q[1]), count(st.y) from t where s = 'a' and st.y = 'a';
+-- result:
+953	1906	9526189	953
+-- !result
+select k, st from t where s = 'nothing' and st.y = 'a';
+-- result:
+-- !result
+set enable_predicate_col_late_materialize = false;
+-- result:
+-- !result
+select count(st.x), sum(array_length(st.z)), sum(st.n.q[1]), count(st.y) from t where s = 'a' and st.y = 'a';
+-- result:
+953	1906	9526189	953
+-- !result

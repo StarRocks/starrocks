@@ -247,8 +247,15 @@ Status StructColumnIterator::fetch_values_by_rowid(const rowid_t* rowids, size_t
     DCHECK_EQ(struct_column->fields_size(), _access_iters.size());
     // read all fields
     for (int i = 0; i < _access_iters.size(); ++i) {
-        auto* field_column = struct_column->field_column_raw_ptr(i);
-        RETURN_IF_ERROR(_access_iters[i]->fetch_values_by_rowid(rowids, size, field_column));
+        auto& field = struct_column->get_column_by_idx(i);
+        if (field->is_constant()) {
+            // `values` was filled by next_batch() with a predicate path before, and then emptied to be used again:
+            // a subfield that the predicate does not read is still the constant placeholder set there.
+            DCHECK_EQ(field->size(), 0);
+            field = down_cast<ConstColumn*>(field->as_mutable_raw_ptr())->data_column();
+            field->as_mutable_raw_ptr()->resize(0);
+        }
+        RETURN_IF_ERROR(_access_iters[i]->fetch_values_by_rowid(rowids, size, field->as_mutable_raw_ptr()));
     }
 
     _current_ordinal = _access_iters[0]->get_current_ordinal();

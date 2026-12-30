@@ -1,0 +1,13 @@
+-- name: test_late_materialize_struct_placeholder
+create table t (k int, s varchar(20), st struct<x int, y varchar(20), z array<int>, n struct<p int, q array<int>>>) duplicate key(k) distributed by hash(k) buckets 1 properties("replication_num" = "1");
+insert into t values (1, 'a', row(1, 'a', [1, 2], row(1, [1]))), (2, 'b', row(2, 'a', [3], row(2, [2]))), (3, 'a', null), (4, null, row(4, 'c', null, null)), (5, 'c', row(5, 'b', [], row(3, null)));
+insert into t select x + 10, if(x % 7 = 0, 'a', 'b'), row(x % 5, if(x % 3 = 0, 'a', 'b'), [x, x + 1], row(x % 4, [x])) from table(generate_series(1, 20000)) g(x);
+-- the subfields that the predicate does not read are materialized by row id
+select k, st from t where s = 'a' and st.y = 'a' order by k limit 4;
+select k, st.z, st.x, st.n from t where s = 'a' and st.x < 9 order by k limit 4;
+select k, st from t where s = 'a' and st.n.p = 1 order by k limit 4;
+select k, st.n.q, st.y from t where s = 'a' and st.n.p = 1 and k > 1 order by k limit 4;
+select count(st.x), sum(array_length(st.z)), sum(st.n.q[1]), count(st.y) from t where s = 'a' and st.y = 'a';
+select k, st from t where s = 'nothing' and st.y = 'a';
+set enable_predicate_col_late_materialize = false;
+select count(st.x), sum(array_length(st.z)), sum(st.n.q[1]), count(st.y) from t where s = 'a' and st.y = 'a';
