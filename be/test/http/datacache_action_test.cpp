@@ -55,6 +55,8 @@ public:
         _cache = std::make_shared<StarCacheEngine>();
         ASSERT_OK(reinterpret_cast<StarCacheEngine*>(_cache.get())->init(options));
         _action = std::make_shared<DataCacheAction>(_cache.get(), nullptr);
+        // Resetting the global adders would leave earlier samples in the one-minute windows.
+        _action->_hit_rate_counter_for_test = &_counter;
     }
     void TearDown() override {
         if (_evhttp_req != nullptr) {
@@ -67,6 +69,7 @@ public:
 protected:
     evhttp_request* _evhttp_req = nullptr;
     std::shared_ptr<LocalDiskCacheEngine> _cache;
+    DataCacheHitRateCounter _counter;
     std::shared_ptr<DataCacheAction> _action;
 };
 
@@ -130,9 +133,6 @@ TEST_F(DataCacheActionTest, stat_page_cache_kinds) {
 }
 
 TEST_F(DataCacheActionTest, app_stat_success) {
-    DataCacheHitRateCounter* counter = DataCacheHitRateCounter::instance();
-    counter->reset();
-
     {
         auto request = create_request("app_stat");
         _action->on_header(request.get());
@@ -158,8 +158,8 @@ TEST_F(DataCacheActionTest, app_stat_success) {
         EXPECT_EQ(0, doc["page_cache_hit_rate_last_minute"].GetDouble());
     }
 
-    counter->update_block_cache_stat(3, 10);
-    counter->update_page_cache_stat(6, 10);
+    _counter.update_block_cache_stat(3, 10);
+    _counter.update_page_cache_stat(6, 10);
 
     {
         auto request = create_request("app_stat");
