@@ -17,7 +17,7 @@ In a StarRocks cluster, there are FIVE built-in roles:
 - `security_admin`
 - `public`
 
-Each of the `admin` roles is granted with different privileges to allow them to perform administrative operations on their specific domain. By default, the `public` role has no privileges and is granted to every user that can access the cluster.
+Each of the `admin` roles is granted with different privileges to allow them to perform administrative operations on their specific domain. The [`public`](#public) role is granted to every user that can access the cluster.
 
 For details of the privileges described below, see [Privilege Item](./privilege_item.md).
 
@@ -93,7 +93,11 @@ Privilege scope:
 
 ## `public`
 
-`public` is the built-in role that is granted to every user that can access the cluster. By default, it has no privilege.
+`public` is the built-in role that is granted to every user that can access the cluster. By default, it has `SELECT` on all tables in the `information_schema` database of `default_catalog`.
+
+StarRocks filters the rows returned by `information_schema.schemata`, `information_schema.tables`, and `information_schema.columns` in the default catalog according to the user's privileges on the underlying objects.
+
+Querying `fe_*` and `be_*` system tables such as `fe_threads` and `be_threads` also requires the system-level `OPERATE` privilege. `be_tablets` and `fe_tablet_schedules` are exempt from this system-level requirement.
 
 - Automatically granted and activated to all cluster users
 - Mutable role. You can grant privileges or roles to this role if you want to grant them to all cluster users.
