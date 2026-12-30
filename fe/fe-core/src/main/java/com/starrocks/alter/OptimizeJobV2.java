@@ -72,6 +72,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.stream.Collectors;
 
 public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
@@ -110,6 +112,10 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
 
     @SerializedName(value = "optimizeOperation")
     private String optimizeOperation = "";
+
+    // In-memory state for an asynchronous rewrite cancellation in progress. Guarded by this monitor.
+    private transient CompletableFuture<Boolean> rewriteCancelFuture;
+    private transient String pendingCancelErrMsg;
 
     // for deserialization
     public OptimizeJobV2() {
@@ -157,6 +163,8 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         updateDefaultDistribution = false;
         distributionInfo = null;
         progress = 0;
+        rewriteCancelFuture = null;
+        pendingCancelErrMsg = null;
         if (jobState == JobState.PENDING) {
             // Undo a partially executed runPendingJob: a fenced attempt may have appended tmp
             // partition ids that the durable PENDING image does not have; re-running with the
@@ -362,6 +370,13 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         LOG.info("transfer optimize job {} state to {}", jobId, this.jobState);
     }
 
+    @Override
+    protected void onComputeResourceUnavailable() {
+        if (rewriteCancelFuture != null && rewriteCancelFuture.isDone()) {
+            cancelInternal(pendingCancelErrMsg);
+        }
+    }
+
     /**
      * runRunningJob()
      * 1. Wait insert into tasks to be finished.
@@ -371,6 +386,21 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
     @Override
     protected void runRunningJob() throws AlterCancelException {
         Preconditions.checkState(jobState == JobState.RUNNING, jobState);
+
+        // Resume asynchronous rewrite cancellation without blocking the serial ALTER scheduler or
+        // advancing the job while coordinator notifications are still in flight.
+        if (rewriteCancelFuture != null) {
+            if (rewriteCancelFuture.isDone()) {
+                cancelInternal(pendingCancelErrMsg);
+            }
+            return;
+        }
+
+        // AlterJobV2.run falls through when timeout cancellation cannot take the task run lock.
+        // Retry cancellation next round, even if the rewrites have finished in the meantime.
+        if (isTimeout()) {
+            return;
+        }
 
         // must check if db or table still exist first.
         // or if table is dropped, the tasks will never be finished,
@@ -775,6 +805,53 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         return false;
     }
 
+    @Override
+    public boolean cancel(String errMsg, boolean force) {
+        CompletableFuture<Boolean> cancelFuture;
+        synchronized (this) {
+            if (jobState.isFinalState()) {
+                return false;
+            }
+            if (cancelImpl(errMsg, force)) {
+                cancelHook(true);
+                return true;
+            }
+            cancelFuture = rewriteCancelFuture;
+            if (cancelFuture == null) {
+                cancelHook(false);
+                return false;
+            }
+        }
+        // Wait for coordinator notifications outside the job monitor so the serial
+        // SchemaChangeHandler daemon can inspect this job and advance unrelated ALTER jobs.
+        try {
+            cancelFuture.join();
+        } catch (CompletionException e) {
+            LOG.warn("async rewrite cancellation for optimize job {} ended exceptionally", jobId, e);
+        }
+        synchronized (this) {
+            if (jobState == JobState.CANCELLED) {
+                return true;
+            }
+            if (jobState.isFinalState() || rewriteCancelFuture != cancelFuture) {
+                cancelHook(false);
+                return false;
+            }
+            boolean cancelled = cancelImpl(errMsg, force);
+            cancelHook(cancelled);
+            return cancelled;
+        }
+    }
+
+    private static boolean isCancellationSucceeded(CompletableFuture<Boolean> future) {
+        try {
+            return Boolean.TRUE.equals(future.join());
+        } catch (CompletionException e) {
+            LOG.warn("async rewrite cancellation ended exceptionally", e);
+            return false;
+        }
+    }
+
     /**
      * cancelImpl() can be called any time any place.
      * We need to clean any possible residual of this job.
@@ -785,12 +862,54 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
             return false;
         }
 
-        this.errMsg = errMsg;
+        if (rewriteCancelFuture != null) {
+            if (!rewriteCancelFuture.isDone()) {
+                return false;
+            }
+            if (!isCancellationSucceeded(rewriteCancelFuture)) {
+                rewriteCancelFuture = null;
+            }
+        }
+
+        if (rewriteCancelFuture == null) {
+            // A submitted rewrite may still be queued. Cancel by the assigned task id, never by a name
+            // that may have collided during registration. Replay only applies the recorded state changes.
+            List<Long> taskIds = rewriteTasks.stream()
+                    .filter(task -> task.getOptimizeTaskState() == Constants.TaskRunState.RUNNING)
+                    .map(OptimizeTask::getId)
+                    .collect(Collectors.toList());
+            if (!taskIds.isEmpty()) {
+                CompletableFuture<Boolean> future = GlobalStateMgr.getCurrentState().getTaskManager()
+                        .cancelTaskRunsAsync(taskIds, "Cancelled by OPTIMIZE job " + jobId);
+                if (future == null) {
+                    LOG.warn("Could not acquire the task run lock to cancel rewrites for optimize job {}", jobId);
+                    return false;
+                }
+                rewriteCancelFuture = future;
+                String prevErrMsg = pendingCancelErrMsg;
+                if (pendingCancelErrMsg == null) {
+                    pendingCancelErrMsg = errMsg;
+                }
+                if (!future.isDone()) {
+                    return false;
+                }
+                if (!isCancellationSucceeded(future)) {
+                    rewriteCancelFuture = null;
+                    pendingCancelErrMsg = prevErrMsg;
+                    return false;
+                }
+            }
+        }
+
+        String effectiveErrMsg = pendingCancelErrMsg != null ? pendingCancelErrMsg : errMsg;
+        this.errMsg = effectiveErrMsg;
         this.finishedTimeMs = System.currentTimeMillis();
         persistStateChange(this, JobState.CANCELLED, this::cancelInternal);
+        rewriteCancelFuture = null;
+        pendingCancelErrMsg = null;
 
-        LOG.info("cancel {} job {}, err: {}", this.type, jobId, errMsg);
-        span.setStatus(StatusCode.ERROR, errMsg);
+        LOG.info("cancel {} job {}, err: {}", this.type, jobId, effectiveErrMsg);
+        span.setStatus(StatusCode.ERROR, effectiveErrMsg);
         span.end();
         return true;
     }
