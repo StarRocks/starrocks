@@ -308,8 +308,9 @@ public class ExecuteSqlAction extends RestBaseAction {
 
         // exception was caught in StmtExecutor and set Error info in QueryState, so just send status 500 with exception info
         if (context.getState().getStateType() == QueryState.MysqlStateType.ERR) {
-            // for queryStatement, if some data already sent, we just close the channel
-            if (parsedStmt instanceof QueryStatement && context.getSendDate()) {
+            // if some data already sent, we just close the channel. That is not only a queryStatement:
+            // SHOW ... WHERE runs as a query too
+            if (context.getSendDate()) {
                 context.getNettyChannel().close();
                 LOG.warn("http sql:Netty channel is closed, query id:{}, query:{}, reason:{}", context.getQueryId(),
                         parsedStmt.getOrigStmt().getOrigStmt(), context.getState().getErrorMessage());

@@ -62,28 +62,45 @@ public class HttpResultSender {
 
     private final HttpConnectContext context;
 
+    private boolean sentRows = false;
+
     public HttpResultSender(HttpConnectContext context) {
         this.context = context;
+    }
+
+    /**
+     * Whether the client already has rows of the query, so running it again would send them twice.
+     */
+    public boolean hasSentRows() {
+        return sentRows;
     }
 
     // for select
     public RowBatch sendQueryResult(Coordinator coord, ExecPlan execPlan, String sql) throws Exception {
         RowBatch batch;
         ChannelHandlerContext nettyChannel = context.getNettyChannel();
-        // if some data already sent to client, when exception occurs,we just close the channel
-        context.setSendDate(true);
-        sendHeader(nettyChannel);
-        // write connectId
-        if (!context.isOnlyOutputResultRaw()) {
-            nettyChannel.write(JsonSerializer.getConnectId(context.getConnectionId()));
+        // a retry goes on with the response that the failed attempt started
+        if (!context.getSendDate()) {
+            // if some data already sent to client, when exception occurs,we just close the channel
+            context.setSendDate(true);
+            sendHeader(nettyChannel);
+            // write connectId
+            if (!context.isOnlyOutputResultRaw()) {
+                nettyChannel.write(JsonSerializer.getConnectId(context.getConnectionId()));
+            }
+            // write column meta data
+            ByteBuf metaData = JsonSerializer.getMetaData(execPlan.getColNames(), execPlan.getOutputExprs());
+            nettyChannel.writeAndFlush(metaData);
         }
-        // write column meta data
-        ByteBuf metaData = JsonSerializer.getMetaData(execPlan.getColNames(), execPlan.getOutputExprs());
-        nettyChannel.writeAndFlush(metaData);
 
         while (true) {
             batch = coord.getNext();
+            if (batch.getStatus() != null && batch.getInternalErrorCode() != null) {
+                // The caller fails the query. Statistics and a last chunk would make this response look complete.
+                break;
+            }
             if (batch.getBatch() != null) {
+                sentRows |= !batch.getBatch().getRows().isEmpty();
                 writeResultBatch(batch.getBatch(), nettyChannel, coord, sql);
                 context.updateReturnRows(batch.getBatch().getRows().size());
             }
