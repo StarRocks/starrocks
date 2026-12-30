@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <functional>
 #include <mutex>
 #include <queue>
 #include <utility>
@@ -90,6 +91,10 @@ public:
     StatusOr<ChunkPtr> pull_chunk(RuntimeState* state) override;
 
     bool releaseable() const override { return true; }
+    void set_first_chunk_buffered_callback(std::function<void()> callback) override {
+        std::lock_guard<std::mutex> l(_chunk_lock);
+        _first_chunk_buffered_callback = std::move(callback);
+    }
 
     void enter_release_memory_mode() override;
     void set_execute_mode(int performance_level) override;
@@ -98,6 +103,9 @@ public:
     std::string get_name() const override;
 
 private:
+    // Called under _chunk_lock before a chunk is buffered.
+    void _notify_chunk_buffered();
+
     ChunkPtr _pull_passthrough_chunk(RuntimeState* state);
 
     ChunkPtr _pull_shuffle_chunk(RuntimeState* state);
@@ -122,6 +130,8 @@ private:
     std::queue<PassthroughChunk> _full_chunk_queue;
     std::queue<PartitionChunk> _partition_chunk_queue;
     size_t _partition_rows_num = 0;
+    // Empty once the first chunk is buffered.
+    std::function<void()> _first_chunk_buffered_callback;
 
     // TODO(KKS): make it lock free
     mutable std::mutex _chunk_lock;

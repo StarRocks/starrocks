@@ -180,6 +180,7 @@
         "spill_read_buffer_min_bytes",
         "mem_limited_chunk_queue_block_size",
         "enable_spill_sort_events",
+        "enable_spill_delayed_low_memory_mode",
         "exec_state_report_max_threads",
         "priority_exec_state_report_max_threads",
         "report_exec_rpc_request_retry_num",

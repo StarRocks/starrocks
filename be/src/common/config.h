@@ -2280,6 +2280,10 @@ CONF_mInt64(mem_limited_chunk_queue_block_size, "8388608");
 
 // Route the spillable sort (ORDER BY / TOP-N) operator onto the pipeline event scheduler instead of the busy-poller.
 CONF_mBool(enable_spill_sort_events, "false");
+// Whether a query with spill enabled enters low-memory mode later: it ignores the memory reserved by its own operators
+// that have not processed any data yet, and streaming pre-aggregation gets a budget of at least 2 MB in that mode.
+// Set it to false to restore the previous behavior.
+CONF_mBool(enable_spill_delayed_low_memory_mode, "true");
 
 // The max number of threads for exec_state_report thread pool.
 CONF_mInt32(exec_state_report_max_threads, "2");

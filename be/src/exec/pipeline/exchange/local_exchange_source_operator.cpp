@@ -21,6 +21,13 @@
 
 namespace starrocks::pipeline {
 
+void LocalExchangeSourceOperator::_notify_chunk_buffered() {
+    if (_first_chunk_buffered_callback != nullptr) {
+        _first_chunk_buffered_callback();
+        _first_chunk_buffered_callback = nullptr;
+    }
+}
+
 // Used for PassthroughExchanger.
 // The input chunk is most likely full, so we don't merge it to avoid copying chunk data.
 void LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk) {
@@ -29,6 +36,7 @@ void LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk) {
     if (_is_finished) {
         return;
     }
+    _notify_chunk_buffered();
     auto memory_entry =
             std::make_shared<ChunkBufferMemoryEntry>(_memory_manager.get(), chunk->memory_usage(), chunk->num_rows());
     _full_chunk_queue.push(PassthroughChunk{std::move(chunk), std::move(memory_entry)});
@@ -49,6 +57,7 @@ Status LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk, const std::shared_
     if (_is_finished) {
         return Status::OK();
     }
+    _notify_chunk_buffered();
 
     _partition_chunk_queue.emplace(std::move(chunk), indexes, from, size, std::move(memory_entry));
     _partition_rows_num += size;
@@ -64,6 +73,7 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
     if (_is_finished) {
         return Status::OK();
     }
+    _notify_chunk_buffered();
 
     // unpack chunk's const column, since Chunk#append_selective cannot be const column
     chunk->unpack_and_duplicate_const_columns();

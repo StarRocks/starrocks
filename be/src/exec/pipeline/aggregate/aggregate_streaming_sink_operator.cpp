@@ -90,8 +90,12 @@ void AggregateStreamingSinkOperator::set_execute_mode(int performance_level) {
     // The driver may call this on the way to set_finishing, after the hash table was handed to the source.
     const int64_t hash_map_usage = _aggregator->is_streaming_all_states() ? config::streaming_agg_limited_memory_size
                                                                           : _aggregator->hash_map_memory_usage();
-    _limited_mem_state.limited_memory_size =
-            LimitedMemAggState::clamp_budget(hash_map_usage, config::streaming_agg_limited_memory_size);
+    _limited_mem_state.limited_memory_size = LimitedMemAggState::clamp_budget(
+            hash_map_usage, config::streaming_agg_limited_memory_size, _aggregator->has_only_pod_states());
+    // The budget of one driver, so average it over the drivers.
+    auto* budget = _unique_metrics->add_counter("LimitedMemoryBudget", TUnit::BYTES,
+                                                RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    COUNTER_SET(budget, static_cast<int64_t>(_limited_mem_state.limited_memory_size));
 }
 
 void AggregateStreamingSinkOperator::_update_revocable_mem_bytes() {

@@ -479,6 +479,13 @@ StatusOr<DriverState> PipelineDriver::process(RuntimeState* runtime_state, int w
                         maybe_chunk.value()->check_or_die();
 
                         total_rows_moved += row_num;
+                        // Not before the pull: a scan has output while it only submits IO tasks.
+                        for (size_t idx : {i, i + 1}) {
+                            if (auto* mem_resource_mgr = _operator_mem_resource_manager(idx);
+                                mem_resource_mgr != nullptr) {
+                                mem_resource_mgr->mark_running();
+                            }
+                        }
                         {
                             SCOPED_TIMER(next_op->_push_timer);
                             SCOPED_SET_TRACE_PLAN_NODE_ID(curr_op->get_plan_node_id());
@@ -765,6 +772,9 @@ Status PipelineDriver::_prepare_operator_mem_resource_manager(size_t operator_id
 
     auto manager = std::make_unique<spill::OperatorMemoryResourceManager>();
     manager->prepare(query_spill_manager, op->spillable(), op->releaseable(), reserved_bytes);
+    if (operator_idx == 0) {
+        source_operator()->set_first_chunk_buffered_callback(manager->running_callback());
+    }
     _operator_mem_resource_managers[operator_idx] = std::move(manager);
     return Status::OK();
 }
@@ -794,9 +804,7 @@ void PipelineDriver::_adjust_memory_usage(RuntimeState* state, MemTracker* track
         static thread_local std::mt19937_64 generator{std::random_device{}()};
         static std::uniform_real_distribution<double> distribution(0.0, 1.0);
         if (distribution(generator) < state->spill_rand_ratio()) {
-            if (mem_resource_mgr->enter_low_memory_mode()) {
-                op->set_execute_mode(spill::MEM_RESOURCE_LOW_MEMORY);
-            }
+            _enter_low_memory_mode(operator_idx, op, "LowMemoryModeByRandomSpill");
         }
         return;
     }
@@ -806,9 +814,7 @@ void PipelineDriver::_adjust_memory_usage(RuntimeState* state, MemTracker* track
 
     // force mark operator to low memory mode
     if (state->spill_revocable_max_bytes() > 0 && op->revocable_mem_bytes() > state->spill_revocable_max_bytes()) {
-        if (mem_resource_mgr->enter_low_memory_mode()) {
-            op->set_execute_mode(spill::MEM_RESOURCE_LOW_MEMORY);
-        }
+        _enter_low_memory_mode(operator_idx, op, "LowMemoryModeByRevocableLimit");
         return;
     }
 
@@ -826,9 +832,7 @@ void PipelineDriver::_adjust_memory_usage(RuntimeState* state, MemTracker* track
         bool need_spill = false;
         if (!tls_thread_status.try_mem_reserve(request_reserved, shared_reserved)) {
             need_spill = true;
-            if (mem_resource_mgr->enter_low_memory_mode()) {
-                op->set_execute_mode(spill::MEM_RESOURCE_LOW_MEMORY);
-            }
+            _enter_low_memory_mode(operator_idx, op, "LowMemoryModeByReserveFailure");
         }
 
         auto* query_mem_tracker = _query_mem_tracker();
@@ -856,19 +860,32 @@ void PipelineDriver::_try_to_release_buffer(RuntimeState* state, size_t operator
         size_t shared_reserved = spill_expected_reserved_bytes(_query_runtime_state);
         auto& current_thread = CurrentThread::current();
 
-        if (query_consumption >= spill_mem_threshold * release_buffer_mem_ratio ||
-            !current_thread.has_enough_reserved_memory(shared_reserved)) {
+        const bool high_mem_usage = query_consumption >= spill_mem_threshold * release_buffer_mem_ratio;
+        if (high_mem_usage || !current_thread.has_enough_reserved_memory(shared_reserved)) {
             // if the currently used memory is very close to the threshold that triggers spill,
             // try to release buffer first
             TRACE_SPILL_LOG << "release operator due to mem pressure, consumption: " << query_consumption
                             << ", release buffer threshold: "
                             << static_cast<int64_t>(spill_mem_threshold * release_buffer_mem_ratio)
                             << ", spill mem threshold: " << static_cast<int64_t>(spill_mem_threshold);
-            if (mem_resource_mgr->enter_low_memory_mode()) {
-                op->set_execute_mode(spill::MEM_RESOURCE_LOW_MEMORY);
-            }
+            _enter_low_memory_mode(operator_idx, op,
+                                   high_mem_usage ? "LowMemoryModeByMemoryUsage" : "LowMemoryModeByReservation");
         }
     }
+}
+
+void PipelineDriver::_enter_low_memory_mode(size_t operator_idx, OperatorPtr& op, const std::string& trigger_counter) {
+    if (!_operator_mem_resource_manager(operator_idx)->enter_low_memory_mode()) {
+        return;
+    }
+    auto* metrics = op->common_metrics();
+    COUNTER_UPDATE(ADD_COUNTER(metrics, trigger_counter, TUnit::UNIT), 1);
+    // The bytes that the spillable and releaseable operators of this process expect to use, without the idle ones of
+    // this query. It is not specific to this driver, so average it instead of summing it up.
+    auto* reserved_bytes = metrics->add_counter("LowMemoryModeReservedBytes", TUnit::BYTES,
+                                                RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    COUNTER_SET(reserved_bytes, static_cast<int64_t>(spill_expected_reserved_bytes(_query_runtime_state)));
+    op->set_execute_mode(spill::MEM_RESOURCE_LOW_MEMORY);
 }
 
 void PipelineDriver::finalize(RuntimeState* runtime_state, DriverState state) {
