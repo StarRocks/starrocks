@@ -1,0 +1,36 @@
+-- name: test_unreferenced_recursive_cte
+CREATE DATABASE test_unreferenced_recursive_cte_${uuid0};
+-- result:
+-- !result
+USE test_unreferenced_recursive_cte_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (k_int INT NOT NULL, k_varchar VARCHAR(50) NOT NULL) DUPLICATE KEY(k_int) DISTRIBUTED BY HASH(k_int) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'b');
+-- result:
+-- !result
+SET enable_recursive_cte = false;
+-- result:
+-- !result
+WITH RECURSIVE cte1(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cte1 WHERE n < 3) SELECT k_int FROM t ORDER BY k_int;
+-- result:
+1
+2
+3
+-- !result
+WITH RECURSIVE cte1(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cte1 WHERE n < 3), cte2 AS (SELECT k_int FROM t WHERE k_int > 1) SELECT * FROM cte2 ORDER BY k_int;
+-- result:
+2
+3
+-- !result
+WITH RECURSIVE cte1(n) AS (SELECT 1 UNION ALL SELECT 2) SELECT k_int FROM t ORDER BY k_int;
+-- result:
+1
+2
+3
+-- !result
+DROP DATABASE test_unreferenced_recursive_cte_${uuid0} FORCE;
+-- result:
+-- !result
