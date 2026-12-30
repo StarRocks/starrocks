@@ -1,0 +1,7 @@
+-- name: test_empty_grouping_sets_distinct
+create table t (k int not null, a int, s varchar(20)) duplicate key(k) partition by (k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+insert into t values (1, 1, 'a'), (1, 2, 'b'), (2, 1, null);
+select a, count(distinct s), count(distinct k, s) from t where k = 99 group by rollup(a) order by a;
+select a, concat('b', s), count(distinct s), count(distinct k, s) from t where k = 99 group by cube(a, concat('b', s)) order by 1, 2;
+select count(*) from (select a, count(distinct s) x, count(distinct k, s) y from t where k = 99 group by grouping sets((a), ())) v;
+select a, count(distinct s), count(distinct k, s) from t where k = 1 group by rollup(a) order by a;
