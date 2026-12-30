@@ -57,8 +57,8 @@ subprojects {
         set("gcs.connector.version", "hadoop3-2.2.26")
         set("grpc.version", "1.76.0")
         set("hadoop.version", "3.4.3")
-        set("hbase.version", "2.6.2")
-        set("hbase-thirdparty-misc.version", "4.1.15")
+        set("hbase.version", "2.6.7")
+        set("hbase-thirdparty.version", "4.1.15")
         set("hikaricp.version", "7.0.2")
         set("hive-apache.version", "3.1.2-22")
         set("httpclient5.version", "5.6.4")
@@ -218,7 +218,10 @@ subprojects {
             implementation("org.apache.hadoop:hadoop-hdfs:${project.ext["hadoop.version"]}")
             implementation("org.apache.hbase:hbase-client:${project.ext["hbase.version"]}")
             implementation("org.apache.hbase:hbase-server:${project.ext["hbase.version"]}")
-            implementation("org.apache.hbase.thirdparty:hbase-shaded-miscellaneous:${project.ext["hbase-thirdparty-misc.version"]}")
+            implementation("org.apache.hbase.thirdparty:hbase-shaded-gson:${project.ext["hbase-thirdparty.version"]}")
+            implementation("org.apache.hbase.thirdparty:hbase-shaded-miscellaneous:${project.ext["hbase-thirdparty.version"]}")
+            implementation("org.apache.hbase.thirdparty:hbase-shaded-protobuf:${project.ext["hbase-thirdparty.version"]}")
+            implementation("org.apache.hbase.thirdparty:hbase-unsafe:${project.ext["hbase-thirdparty.version"]}")
             implementation("org.apache.httpcomponents.client5:httpclient5:${project.ext["httpclient5.version"]}")
             implementation("org.apache.httpcomponents.core5:httpcore5:${project.ext["httpcore5.version"]}")
             implementation("org.apache.httpcomponents.core5:httpcore5-h2:${project.ext["httpcore5.version"]}")
@@ -320,6 +323,11 @@ subprojects {
         exclude(group = "org.eclipse.jetty", module = "jetty-client")
         exclude(group = "org.eclipse.jetty", module = "jetty-security")
         exclude(group = "org.eclipse.jetty", module = "jetty-http")
+        // Mirror fe/pom.xml exclusions on hbase-client / hbase-server so Gradle
+        // matches Maven and does not pull unpinned hbase-http / shaded-jetty / shaded-netty.
+        exclude(group = "org.apache.hbase", module = "hbase-http")
+        exclude(group = "org.apache.hbase.thirdparty", module = "hbase-shaded-jetty")
+        exclude(group = "org.apache.hbase.thirdparty", module = "hbase-shaded-netty")
     }
 
     // Resolve capability conflicts: at.yawk.lz4:lz4-java replaces org.lz4:lz4-java and org.lz4:lz4-pure-java
