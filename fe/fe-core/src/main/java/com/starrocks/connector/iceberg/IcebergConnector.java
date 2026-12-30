@@ -150,8 +150,10 @@ public class IcebergConnector implements Connector {
     }
 
     private ExecutorService buildBackgroundJobPlanningExecutor() {
-        backgroundJobPlanningExecutor = newWorkerPool(catalogName + "-background-iceberg-worker-pool",
-                icebergCatalogProperties.getBackgroundIcebergJobPlanningThreadNum());
+        if (backgroundJobPlanningExecutor == null) {
+            backgroundJobPlanningExecutor = newWorkerPool(catalogName + "-background-iceberg-worker-pool",
+                    icebergCatalogProperties.getBackgroundIcebergJobPlanningThreadNum());
+        }
         return backgroundJobPlanningExecutor;
     }
 
