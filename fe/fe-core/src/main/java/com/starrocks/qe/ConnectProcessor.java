@@ -128,6 +128,8 @@ public class ConnectProcessor {
 
     protected final ConnectContext ctx;
     private ByteBuffer packetBuf;
+    // what the statements of the packet were parsed with
+    private PreparedQuery.ParserSettings parserSettings;
 
     protected StmtExecutor executor = null;
     private boolean auditBeforeExecLogged = false;
@@ -540,6 +542,7 @@ public class ConnectProcessor {
         }
         List<StatementBase> stmts;
         try (Timer ignored = Tracers.watchScope(Tracers.Module.PARSER, "Parser")) {
+            parserSettings = PreparedQuery.ParserSettings.of(ctx.getSessionVariable());
             stmts = com.starrocks.sql.parser.SqlParser.parse(originStmt, ctx.getSessionVariable());
         } catch (ParsingException parsingException) {
             throw new AnalysisException(parsingException.getMessage());
@@ -590,6 +593,7 @@ public class ConnectProcessor {
             }
 
             executor = new StmtExecutor(ctx, parsedStmt);
+            executor.setParserSettings(parserSettings);
             ctx.setExecutor(executor);
 
             ctx.setIsLastStmt(i == stmts.size() - 1);
