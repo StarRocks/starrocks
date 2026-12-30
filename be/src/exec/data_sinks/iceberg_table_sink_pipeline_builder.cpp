@@ -250,50 +250,7 @@ Status IcebergTableSinkPipelineBuilder::decompose_to_pipeline(pipeline::OpFactor
                                                                        std::move(sink_provider), fragment_ctx);
     size_t sink_dop = context->data_sink_dop();
 
-<<<<<<< HEAD
     if (iceberg_table_desc->is_unpartitioned_table() || t_iceberg_sink.is_static_partition_sink) {
-=======
-    if (!file_shuffle_exprs.empty()) {
-        // V3: one deletion vector per data file, so all rows of a file must reach one driver. Hash the FE's file
-        // shuffle columns: a partition key would split a file across evolved partitions, a passthrough any file.
-        std::vector<ExprContext*> file_shuffle_ctxs;
-        RETURN_IF_ERROR(ExprFactory::create_expr_trees(runtime_state->obj_pool(), file_shuffle_exprs,
-                                                       &file_shuffle_ctxs, runtime_state));
-        for (int i = 0; i < file_shuffle_ctxs.size(); i++) {
-            if (file_shuffle_ctxs[i] == nullptr || file_shuffle_ctxs[i]->root() == nullptr) {
-                return Status::InternalError(
-                        fmt::format("Row delta file shuffle expression at index {} is nullptr", i));
-            }
-        }
-        auto ops = ::starrocks::pipeline::builder::interpolate_local_forced_shuffle_exchange(
-                context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
-                file_shuffle_ctxs, TPartitionType::HASH_PARTITIONED, /*bucket_properties=*/{}, sink_dop);
-        ops.emplace_back(std::move(op));
-        context->add_pipeline(ops);
-    } else if (is_dv_delete) {
-        // DV keys its local exchange by _file (output_exprs[0]) so a data file is never split
-        // across sink drivers (single DV per file), matching the FE _file global shuffle. This
-        // holds for both partitioned and unpartitioned tables.
-        const auto& output_exprs = _sink.get_output_expr();
-        if (output_exprs.empty()) {
-            return Status::InternalError("DV delete sink expects at least the _file output expression");
-        }
-        std::vector<TExpr> file_key_exprs = {output_exprs[0]};
-        std::vector<ExprContext*> file_key_ctxs;
-        RETURN_IF_ERROR(ExprFactory::create_expr_trees(runtime_state->obj_pool(), file_key_exprs, &file_key_ctxs,
-                                                       runtime_state));
-        for (int i = 0; i < file_key_ctxs.size(); i++) {
-            if (file_key_ctxs[i] == nullptr || file_key_ctxs[i]->root() == nullptr) {
-                return Status::InternalError(fmt::format("DV _file exchange expression at index {} is nullptr", i));
-            }
-        }
-        auto ops = ::starrocks::pipeline::builder::interpolate_local_key_partition_exchange(
-                context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
-                file_key_ctxs, sink_dop, /*transform_exprs=*/{});
-        ops.emplace_back(std::move(op));
-        context->add_pipeline(ops);
-    } else if (iceberg_table_desc->is_unpartitioned_table() || t_iceberg_sink.is_static_partition_sink) {
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
         // A V2 delete sink writes one delete file per data file it gets rows of. SCALE feeds the writers in turn, so an
         // UPDATE, DELETE or MERGE would get up to one delete file per data file and writer.
         const auto pass_through_type = thrift_sink.type == TDataSinkType::ICEBERG_TABLE_SINK
