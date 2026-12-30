@@ -1666,7 +1666,8 @@ public class StmtExecutor {
 
         RowBatch batch = null;
         if (context instanceof HttpConnectContext) {
-            batch = httpResultSender.sendQueryResult(coord, execPlan, parsedStmt.getOrigStmt().getOrigStmt());
+            batch = httpResultSender.sendQueryResult(coord, execPlan,
+                    SqlCredentialRedactor.redact(parsedStmt.getOrigStmt().getOrigStmt()));
         } else {
             final boolean isArrowFlight = context.isArrowFlightSql() && deploymentFinished != null;
             if (isArrowFlight && !isExplainAnalyze && !isOutfileQuery) {

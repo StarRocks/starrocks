@@ -188,14 +188,24 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
             ctx.getState().setError("StarRocks process failed");
             ctx.getState().setErrType(QueryState.ErrType.IO_ERR);
         } catch (StarRocksException e) {
+<<<<<<< HEAD
             LOG.warn("Process one query failed. SQL: {}, because ", originStmt, e);
+=======
+            LOG.warn("Process one query failed. SQL: {}, because ", LogUtil.redactSqlForLog(originStmt, null),
+                    LogUtil.desensitize(e));
+>>>>>>> 5230c5e ([BugFix] Mask credentials in the FE log lines that still print raw SQL (#88892))
             ctx.getState().setError(e.getMessage());
             // set is as ANALYSIS_ERR so that it won't be treated as a query failure.
             ctx.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
         } catch (Throwable e) {
             // Catch all throwable.
             // If reach here, maybe StarRocks bug.
+<<<<<<< HEAD
             LOG.warn("Process one query failed. SQL: {}, because unknown reason: ", originStmt, e);
+=======
+            LOG.warn("Process one query failed. SQL: {}, because unknown reason: ", LogUtil.redactSqlForLog(originStmt, null),
+                    LogUtil.desensitize(e));
+>>>>>>> 5230c5e ([BugFix] Mask credentials in the FE log lines that still print raw SQL (#88892))
             ctx.getState().setError("Unexpected exception: " + e.getMessage());
             if (parsedStmt instanceof KillStmt) {
                 // ignore kill stmt execute err(not monitor it)
@@ -252,8 +262,14 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
             notifyForwardDeploymentFinished(requestFE, backendResult);
             return executor;
         } catch (Exception e) {
+<<<<<<< HEAD
             LOG.warn("Process one query failed. SQL: {}", originStmt, e);
             ctx.kill(true, "Proxy execute one query failed. SQL: " + originStmt + ", error: " + e.getMessage());
+=======
+            LOG.warn("Process one query failed. SQL: {}", LogUtil.redactSqlForLog(originStmt, null), LogUtil.desensitize(e));
+            ctx.kill(true, "Proxy execute one query failed. SQL: " + LogUtil.redactSqlForLog(originStmt, null)
+                    + ", error: " + LogUtil.desensitizeMessage(e));
+>>>>>>> 5230c5e ([BugFix] Mask credentials in the FE log lines that still print raw SQL (#88892))
             throw e;
         } finally {
             processorFinished.get(); // Wait for `executor.execute()` to finish
