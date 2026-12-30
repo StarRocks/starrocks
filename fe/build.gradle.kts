@@ -133,7 +133,7 @@ subprojects {
             implementation("com.google.guava:guava:33.7.2-jre")
             implementation("com.google.protobuf:protobuf-java:${project.ext["protobuf-java.version"]}")
             implementation("com.google.protobuf:protobuf-java-util:${project.ext["protobuf-java.version"]}")
-            implementation("com.microsoft.sqlserver:mssql-jdbc:12.4.2.jre11")
+            implementation("com.microsoft.sqlserver:mssql-jdbc:12.4.3.jre11")
             implementation("com.mockrunner:mockrunner-jdbc:1.0.1")
             implementation("com.nimbusds:nimbus-jose-jwt:${project.ext["nimbusds.version"]}")
             implementation("com.ning:compress-lzf:1.2.0")
