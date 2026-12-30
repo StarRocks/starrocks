@@ -2523,6 +2523,9 @@ CONF_Int64(local_exchange_buffer_mem_limit_per_driver, "134217728"); // 128MB
 CONF_mBool(local_exchange_buffer_mem_limit_by_consumer_dop, "true");
 // only used for test. default: 128M
 CONF_mInt64(streaming_agg_limited_memory_size, "134217728");
+// In AUTO streaming pre-aggregation, the largest size of a hash table with all the groups, as estimated from the hit
+// rate, up to which the table keeps growing. Per driver, at most 64MB. 0 turns the growth off.
+CONF_mInt64(streaming_agg_auto_grow_max_bytes, "67108864");
 // Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted, instead of
 // outputting the whole hash set after all input arrived. Only without LIMIT, HAVING, spill and query cache.
 CONF_mBool(enable_distinct_agg_output_new_keys, "true");
