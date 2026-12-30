@@ -1919,9 +1919,6 @@ public class FunctionSet {
                     Lists.newArrayList(type), arrayType, arrayType,
                     false, true, false));
         }
-        addBuiltin(AggregateFunction.createBuiltin(FunctionSet.ARRAY_AGG_DISTINCT,
-                Lists.newArrayList(DateType.TIME), ArrayType.ARRAY_DATETIME, ArrayType.ARRAY_DATETIME,
-                false, true, false));
     }
 
     private void registerBuiltinMapAggFunction() {
@@ -1941,9 +1938,6 @@ public class FunctionSet {
                     Lists.newArrayList(keyType, AnyElementType.ANY_ELEMENT), AnyMapType.ANY_MAP, null,
                     false, false, false));
         }
-        addBuiltin(AggregateFunction.createBuiltin(FunctionSet.MAP_AGG,
-                Lists.newArrayList(DateType.TIME, AnyElementType.ANY_ELEMENT), AnyMapType.ANY_MAP, null,
-                false, false, false));
     }
 
     private void registerBuiltinSumMapFunction() {
