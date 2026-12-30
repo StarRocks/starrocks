@@ -119,6 +119,34 @@ select cte1.k1, cte2.k1, cte1.l_k2, cte2.r_k2 from cte1 left join cte2 on cte1.k
 2	2	9	9
 1	1	8	8
 -- !result
+set cbo_cte_reuse = false;
+-- result:
+-- !result
+set cbo_extract_common_plan = false;
+-- result:
+-- !result
+with m as (select k1 from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_parquet_unpartitioned_table)
+select 'ref1' as k, count(k1) as n from m
+union all select 'ref2', count(k1) from m
+union all select 'ref3', count(k1) from m
+order by k;
+-- result:
+ref1	2
+ref2	2
+ref3	2
+-- !result
+with m as (select k1, k2 from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_parquet_unpartitioned_table)
+select a.k1, a.k2, b.k2 from m a join m b on a.k1 <=> b.k1 order by a.k1;
+-- result:
+1	tianjing	tianjing
+2	guangzhou	guangzhou
+-- !result
+set cbo_cte_reuse = true;
+-- result:
+-- !result
+set cbo_extract_common_plan = true;
+-- result:
+-- !result
 /*
 CREATE TABLE `hive_catalog`.`iceberg_ci_db`.`iceberg_v2_parquet_partitioned_table` (
   `k1` INT NOT NULL,

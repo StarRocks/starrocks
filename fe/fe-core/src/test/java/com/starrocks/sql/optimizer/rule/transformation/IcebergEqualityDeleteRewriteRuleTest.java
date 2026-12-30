@@ -372,15 +372,22 @@ public class IcebergEqualityDeleteRewriteRuleTest {
     }
 
     private static OptExpression rewriteEqDeleteScanSelectingV(ConnectContext connectContext, Schema schema) {
+        return rewriteScanSelectingV(connectContext, newTablePartitionedByP(schema)).inputAt(1).inputAt(0);
+    }
+
+    private static IcebergTable newTablePartitionedByP(Schema schema) {
         PartitionSpec byP = PartitionSpec.builderFor(schema).withSpecId(0).identity("p").build();
         Table nativeTable = Mockito.mock(Table.class);
         Mockito.when(nativeTable.schema()).thenReturn(schema);
         Mockito.when(nativeTable.spec()).thenReturn(byP);
         Mockito.when(nativeTable.specs()).thenReturn(Map.of(0, byP));
         Mockito.when(nativeTable.properties()).thenReturn(Map.of());
-        IcebergTable table = new IcebergTable(1, "tb", "catalog", "resource", "db", "tb", "",
+        return new IcebergTable(1, "tb", "catalog", "resource", "db", "tb", "",
                 IcebergApiConverter.toFullSchemas(schema, nativeTable), nativeTable, Map.of());
+    }
 
+    // returns the union that replaces the scan
+    private static OptExpression rewriteScanSelectingV(ConnectContext connectContext, IcebergTable table) {
         ColumnRefFactory factory = new ColumnRefFactory();
         Map<ColumnRefOperator, Column> colRefToColumn = new LinkedHashMap<>();
         Map<Column, ColumnRefOperator> columnToColRef = new HashMap<>();
@@ -397,7 +404,32 @@ public class IcebergEqualityDeleteRewriteRuleTest {
 
         List<OptExpression> result = new IcebergEqualityDeleteRewriteRule().transform(
                 OptExpression.create(scan), OptimizerFactory.mockContext(connectContext, factory));
-        return result.get(0).inputAt(1).inputAt(0);
+        return result.get(0);
+    }
+
+    // The references of an inlined CTE scan the same IcebergTable object. The scans split from one reference share
+    // one planned file queue through the MOR id; two references must not, or the first one takes all the files.
+    @Test
+    public void testScansOfSameTableObjectGetDistinctMorIds() {
+        IcebergTable table = newTablePartitionedByP(new Schema(
+                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "p", Types.IntegerType.get()),
+                Types.NestedField.optional(3, "v", Types.IntegerType.get())));
+        long firstMorId = sharedMorId(rewriteScanSelectingV(new ConnectContext(), table));
+        long secondMorId = sharedMorId(rewriteScanSelectingV(new ConnectContext(), table));
+        Assertions.assertNotEquals(firstMorId, secondMorId);
+    }
+
+    // checks that all scans split from one table scan carry the same MOR id and returns it
+    private static long sharedMorId(OptExpression union) {
+        OptExpression antiJoin = union.inputAt(1).inputAt(0);
+        LogicalIcebergScanOperator withoutDeleteScan = union.inputAt(0).getOp().cast();
+        LogicalIcebergScanOperator withDeleteScan = antiJoin.inputAt(0).getOp().cast();
+        LogicalIcebergEqualityDeleteScanOperator eqDeleteScan = antiJoin.inputAt(1).getOp().cast();
+        long morId = withoutDeleteScan.getTableFullMORParams().getMORId();
+        Assertions.assertEquals(morId, withDeleteScan.getTableFullMORParams().getMORId());
+        Assertions.assertEquals(morId, eqDeleteScan.getTableFullMORParams().getMORId());
+        return morId;
     }
 
     // Time travel to a snapshot from before the equality key was renamed: the tables the rewrite derives must
