@@ -174,9 +174,19 @@ Status HashJoinBuildOperator::set_finishing(RuntimeState* state) {
         bool all_build_merged = false;
         {
             SCOPED_TIMER(_join_builder->build_metrics().build_runtime_filter_timer);
-            auto status = _partial_rf_merger->add_partial_filters(
-                    merger_index, ht_row_count, std::move(partial_in_filters),
-                    std::move(partial_bloom_filter_build_params), std::move(partial_bloom_filters));
+            // When all the probers are finished early, e.g. by an empty join above, this operator is finished before it has
+            // got all its input. The other instances may still need the rows it has not got, so the filters built from
+            // the partial hash table must not be used. If the phase is EOS, no filter has been built from a partial hash
+            // table, and add_partial_filters handles the empty params.
+            const bool build_finished_early = _join_builder->is_finished() && !_join_builder->is_done();
+            if (build_finished_early) {
+                _unique_metrics->add_info_string("RuntimeFilterSkipped", "BuildFinishedEarly");
+            }
+            auto status = build_finished_early ? _partial_rf_merger->set_always_true(std::move(partial_bloom_filters))
+                                               : _partial_rf_merger->add_partial_filters(
+                                                         merger_index, ht_row_count, std::move(partial_in_filters),
+                                                         std::move(partial_bloom_filter_build_params),
+                                                         std::move(partial_bloom_filters));
             ASSIGN_OR_RETURN(all_build_merged, status);
         }
 
