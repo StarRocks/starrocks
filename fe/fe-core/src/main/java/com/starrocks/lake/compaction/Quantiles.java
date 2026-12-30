@@ -17,6 +17,7 @@ package com.starrocks.lake.compaction;
 
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.proto.QuantilesPB;
 
 import java.util.Collection;
 import java.util.List;
@@ -31,10 +32,12 @@ public class Quantiles implements Comparable<Quantiles> {
     @SerializedName(value = "max")
     private final double max;
 
+    private static final double EMPTY_SCORE = 0.0;
+
     @NotNull
     public static Quantiles compute(@NotNull Collection<Double> values) {
         if (values.isEmpty()) {
-            return new Quantiles(0, 0, 0);
+            return new Quantiles(EMPTY_SCORE, EMPTY_SCORE, EMPTY_SCORE);
         }
         List<Double> sortedValues = values.stream().sorted().collect(Collectors.toList());
         int size = sortedValues.size();
@@ -90,5 +93,18 @@ public class Quantiles implements Comparable<Quantiles> {
     @Override
     public String toString() {
         return new Gson().toJson(this);
+    }
+
+    public QuantilesPB toProto() {
+        QuantilesPB.Builder builder = QuantilesPB.newBuilder();
+        builder.setAvg(avg);
+        builder.setP50(p50);
+        builder.setMax(max);
+        return builder.build();
+    }
+
+    public static Quantiles fromProto(QuantilesPB pb) {
+        return new Quantiles(pb.hasAvg() ? pb.getAvg() : EMPTY_SCORE,
+                pb.hasP50() ? pb.getP50() : EMPTY_SCORE, pb.hasMax() ? pb.getMax() : EMPTY_SCORE);
     }
 }

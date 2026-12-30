@@ -381,6 +381,7 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | `HashTableMemoryUsage` | Memory size of the Hash Table. |
 | `HashTableHandOffCount` | In `force_preaggregation` mode, the number of times the Hash Table, larger than 128 MB and aggregating poorly, sent its partially aggregated results downstream instead of growing. |
 | `InputRowCount` | Number of input rows. |
+| `AutoGrowChunkCount` | In Auto mode, the number of chunks aggregated to grow the Hash Table because all the groups were expected to fit in it. See the BE configuration item `streaming_agg_auto_grow_max_bytes`. |
 | `PassThroughRowCount` | In Auto mode, the number of data rows processed in streaming mode after low aggregation leads to degradation to streaming mode. |
 | `ResultAggAppendTime` | Time taken to append aggregate result columns. |
 | `ResultGroupByAppendTime` | Time taken to append Group By columns. |

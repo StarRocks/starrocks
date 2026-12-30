@@ -79,10 +79,10 @@ let
       md5 = "ae2177836c9dbbacb8f303d167fe700f";
       sha256 = "1pz4v3dkbgsaw0frw1blkvmwsfhblg2j5l0khw7yayf2wxwj4hla";
     };
-    "cctz-2.3.tar.gz" = {
-      url = "https://github.com/google/cctz/archive/v2.3.tar.gz";
-      md5 = "209348e50b24dbbdec6d961059c2fc92";
-      sha256 = "1nrjix26whh3ichgdxc0d3bdbmz312ra74rv3hkjmq1k9q6v45c6";
+    "cctz-2.4.tar.gz" = {
+      url = "https://github.com/google/cctz/archive/v2.4.tar.gz";
+      md5 = "dcae652e5a79c03b25da9561aba01aed";
+      sha256 = "1cxdjd0bg5idaqac4scsjhkdqdhg0axg29jal844h13jsibhk871";
     };
     "CRoaring-5.7.1.tar.gz" = {
       url = "https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v5.7.1.tar.gz";
@@ -504,7 +504,7 @@ let
       "bitshuffle-0.5.1.tar.gz"
       "CRoaring-5.7.1.tar.gz"
       "jemalloc-5.3.0.tar.bz2"
-      "cctz-2.3.tar.gz"
+      "cctz-2.4.tar.gz"
       "fmt-10.2.1.zip"
       "ryu-aa31ca9361d21b1a00ee054aac49c87d07e74abc.zip"
       "breakpad-2024.02.16.tar.gz"
@@ -579,7 +579,7 @@ let
       "bitshuffle-0.5.1.tar.gz"
       "CRoaring-5.7.1.tar.gz"
       "jemalloc-5.3.0.tar.bz2"
-      "cctz-2.3.tar.gz"
+      "cctz-2.4.tar.gz"
       "fmt-10.2.1.zip"
       "ryu-aa31ca9361d21b1a00ee054aac49c87d07e74abc.zip"
       "hadoop-3.4.3-src.tar.gz"
@@ -653,7 +653,7 @@ let
       "bitshuffle-0.5.1.tar.gz"
       "CRoaring-5.7.1.tar.gz"
       "jemalloc-5.3.0.tar.bz2"
-      "cctz-2.3.tar.gz"
+      "cctz-2.4.tar.gz"
       "fmt-10.2.1.zip"
       "ryu-aa31ca9361d21b1a00ee054aac49c87d07e74abc.zip"
       "hadoop-3.4.3-src.tar.gz"

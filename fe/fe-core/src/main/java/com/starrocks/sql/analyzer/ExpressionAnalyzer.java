@@ -1722,13 +1722,8 @@ public class ExpressionAnalyzer {
 
         @Override
         public Void visitSubqueryExpr(Subquery node, Scope context) {
-<<<<<<< HEAD
             QueryAnalyzer queryAnalyzer = new QueryAnalyzer(session);
             queryAnalyzer.analyze(node.getQueryStatement(), context);
-            node.setType(node.getQueryStatement().getQueryRelation().getRelationFields().getFieldByIndex(0).getType());
-=======
-            // A subquery is a new QueryAnalyzer recursion that keeps the current source tables.
-            new QueryAnalyzer(session, sourceTables).analyze(node.getQueryStatement(), context);
             if (node.isExistential()) {
                 // EXISTS reads no value from its subquery, only whether it returns a row.
                 node.setType(BooleanType.BOOLEAN);
@@ -1736,7 +1731,6 @@ public class ExpressionAnalyzer {
                 node.setType(
                         node.getQueryStatement().getQueryRelation().getRelationFields().getFieldByIndex(0).getType());
             }
->>>>>>> 3998ab3b952 ([BugFix][RB-1162] Type the subquery of EXISTS by row existence, not by its first select item (#74668))
             return null;
         }
 

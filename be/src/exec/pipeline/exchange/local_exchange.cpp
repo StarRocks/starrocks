@@ -607,6 +607,12 @@ Status ConnectorSinkPassthroughExchanger::accept(const ChunkPtr& chunk, const in
     size_t sources_num = _source->get_sources().size();
     if (sources_num == 1) {
         _source->get_sources()[0]->add_chunk(chunk);
+    } else if (_scale_once) {
+        const size_t min_scale_bytes =
+                static_cast<size_t>(std::max<int64_t>(0, config::writer_scaling_min_size_mb)) * 1024ULL * 1024ULL;
+        // Count and check in one step, or the sink drivers that reach the threshold together would all pick writer 0.
+        const size_t processed = _data_processed.fetch_add(chunk->bytes_usage(), std::memory_order_relaxed);
+        _source->get_sources()[processed < min_scale_bytes ? 0 : sink_driver_sequence % sources_num]->add_chunk(chunk);
     } else {
         // Scale up writers when current buffer memory utilization exceeds 50% of the active writers' buffer budget
         // and data processed exceeds current writer count * writer_scaling_min_size_mb. Checking utilization against

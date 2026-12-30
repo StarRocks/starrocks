@@ -15,14 +15,16 @@
 #pragma once
 
 #include "exec_primitive/pipeline/operator_factory.h"
+#include "exec_primitive/pipeline/primitives/pipeline_observer.h"
 
 namespace starrocks::pipeline {
 class LimitOperator final : public Operator {
 public:
     LimitOperator(OperatorFactory* factory, int32_t id, int32_t plan_node_id, int32_t driver_sequence,
-                  std::atomic<int64_t>& limit, bool limit_chunk_in_place = true)
+                  std::atomic<int64_t>& limit, Observable& limit_reached, bool limit_chunk_in_place = true)
             : Operator(factory, id, "limit", plan_node_id, false, driver_sequence),
               _limit(limit),
+              _limit_reached(limit_reached),
               _limit_chunk_in_place(limit_chunk_in_place) {}
 
     ~LimitOperator() override = default;
@@ -40,6 +42,8 @@ public:
         return Status::OK();
     }
 
+    Status prepare(RuntimeState* state) override;
+
     StatusOr<ChunkPtr> pull_chunk(RuntimeState* state) override;
 
     Status push_chunk(RuntimeState* state, const ChunkPtr& chunk) override;
@@ -49,6 +53,8 @@ public:
 private:
     bool _is_finished = false;
     std::atomic<int64_t>& _limit;
+    // Every driver of this pipeline; woken when the LIMIT they share is used up (see push_chunk).
+    Observable& _limit_reached;
     ChunkPtr _cur_chunk = nullptr;
     // determines whether the limit can be use to update the columns of the chunk in place, or the chunk should be
     // cloned beforehand. This is relevant in the case of multi cast exchange where chunks could be used in multiple
@@ -64,7 +70,7 @@ public:
     ~LimitOperatorFactory() override = default;
 
     OperatorPtr create(int32_t degree_of_parallelism, int32_t driver_sequence) override {
-        return std::make_shared<LimitOperator>(this, _id, _plan_node_id, driver_sequence, _limit,
+        return std::make_shared<LimitOperator>(this, _id, _plan_node_id, driver_sequence, _limit, _limit_reached,
                                                _limit_chunk_in_place);
     }
 
@@ -72,6 +78,7 @@ public:
 
 private:
     std::atomic<int64_t> _limit;
+    Observable _limit_reached;
     bool _limit_chunk_in_place;
 };
 

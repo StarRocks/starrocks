@@ -53,6 +53,21 @@ message Int64ListPB {
   repeated int64 values = 1;
 }
 
+// A Java Long list element that can be null, keeping null distinct from 0.
+message NullableInt64PB {
+  optional int64 value = 1;
+}
+
+// A Java list of nullable Long elements; the wrapper also keeps null distinct from empty.
+message NullableInt64ListPB {
+  repeated NullableInt64PB values = 1;
+}
+
+// A Java map from long to long that is a map value or can be null.
+message Int64MapPB {
+  map<int64, int64> values = 1;
+}
+
 message TableNamePB {
   optional string tbl = 1;
   optional string db = 2;
