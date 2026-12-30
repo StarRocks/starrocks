@@ -57,7 +57,7 @@
         <!-- hadoop-azure requires no more than jetty10+ -->
         <!-- https://stackoverflow.com/questions/66713254/spark-wasb-and-jetty-11 -->
         <jetty.version>9.4.58.v20250814</jetty.version>
-        <parquet.version>1.18.1</parquet.version>
+        <parquet.version>1.18.2</parquet.version>
         <airlift.version>2.0.3</airlift.version>
         <avro.version>1.12.0</avro.version>
         <luben.zstd.jni.version>1.6.0-1</luben.zstd.jni.version>
@@ -855,6 +855,8 @@
                                         <exclude>org.eclipse.jetty:jetty-http</exclude>
                                         <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
+                                        <!-- parquet-jackson below 1.18.2 embeds Jackson 2.22.2 (CVE-2026-89407, CVE-2026-89425, CVE-2026-91776, CVE-2026-91777) -->
+                                        <exclude>org.apache.parquet:parquet-jackson:[,1.18.2)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>

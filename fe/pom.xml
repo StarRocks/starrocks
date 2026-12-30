@@ -55,7 +55,7 @@ under the License.
         <!-- jackson-annotations doesn't have 2.21.8 version released -->
         <jackson-annotations.version>2.21</jackson-annotations.version>
         <spark.version>3.5.7</spark.version>
-        <parquet.version>1.18.1</parquet.version>
+        <parquet.version>1.18.2</parquet.version>
         <ranger.version>2.9.0</ranger.version>
         <zookeeper.version>3.9.7</zookeeper.version>
         <orc.version>1.9.1</orc.version>
@@ -1954,6 +1954,8 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- parquet-jackson below 1.18.2 embeds Jackson 2.22.2 (CVE-2026-89407, CVE-2026-89425, CVE-2026-91776, CVE-2026-91777) -->
+                                        <exclude>org.apache.parquet:parquet-jackson:[,1.18.2)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
