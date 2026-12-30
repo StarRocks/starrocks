@@ -16,6 +16,11 @@
 
 #include <gtest/gtest.h>
 
+<<<<<<< HEAD:be/test/runtime/decimalv3_test.cpp
+=======
+#include <iostream>
+#include <limits>
+>>>>>>> 8653809 ([BugFix] Return NULL when casting NaN to DECIMAL128 and DECIMAL256 (#88669)):be/test/types/decimalv3_test.cpp
 #include <string>
 #include <tuple>
 #include <vector>
@@ -182,6 +187,28 @@ TEST_F(TestDecimalV3, testFloatDecimal128Cast) {
     };
     test_float_decimal_cast<float, int128_t>(cases);
     test_float_decimal_cast<double, int128_t>(cases);
+}
+
+template <typename F, typename D>
+void test_non_finite_float_decimal_cast() {
+    for (int scale : {0, 2, 9}) {
+        // volatile: converting NaN or infinity to an integer is undefined, so a compiler that knows the value may drop the
+        // conversion. The test needs the one that the CPU does at run time.
+        for (volatile F value : {std::numeric_limits<F>::quiet_NaN(), -std::numeric_limits<F>::quiet_NaN(),
+                                 std::numeric_limits<F>::infinity(), -std::numeric_limits<F>::infinity()}) {
+            D dec_value;
+            bool overflow = DecimalV3Cast::from_float<F, D>(value, get_scale_factor<D>(scale), &dec_value);
+            EXPECT_TRUE(overflow) << "value=" << static_cast<F>(value) << ", scale=" << scale
+                                  << ", sizeof(D)=" << sizeof(D);
+        }
+    }
+}
+
+TEST_F(TestDecimalV3, testNonFiniteFloatDecimalCast) {
+    test_non_finite_float_decimal_cast<float, int128_t>();
+    test_non_finite_float_decimal_cast<double, int128_t>();
+    test_non_finite_float_decimal_cast<float, int256_t>();
+    test_non_finite_float_decimal_cast<double, int256_t>();
 }
 
 using IntegerDecimalCastCases = std::vector<std::tuple<int64_t, int, int, bool, int64_t>>;
