@@ -59,6 +59,18 @@ public class LogicalRepeatOperator extends LogicalOperator {
         return outputGrouping;
     }
 
+    /**
+     * Whether an aggregation with these grouping keys keeps the rows of different grouping sets apart. Computing every
+     * grouping set on its own and putting the results together by UNION ALL is only right if it does. The aggregation
+     * made for GROUPING SETS always does, but it can be merged into an aggregation above it that groups by fewer keys,
+     * see MergeTwoAggRule.
+     */
+    public boolean isGroupedByGroupingId(List<ColumnRefOperator> groupingKeys) {
+        // GROUPING_ID is always the first one and has a different value for each grouping set, the others are the
+        // GROUPING() functions of the query.
+        return groupingKeys.contains(outputGrouping.get(0));
+    }
+
     public List<List<ColumnRefOperator>> getRepeatColumnRef() {
         return repeatColumnRefList;
     }

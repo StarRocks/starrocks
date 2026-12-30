@@ -77,6 +77,9 @@ public class RewriteGroupingSetsByCTERule extends TransformationRule {
         if (aggregate.getType() != AggType.GLOBAL || repeatOperator.getRepeatColumnRef().size() <= 1) {
             return false;
         }
+        if (!repeatOperator.isGroupedByGroupingId(aggregate.getGroupingKeys())) {
+            return false;
+        }
         // Every grouping set becomes its own aggregation keyed by that set's columns. For the empty set () of
         // a query without aggregate functions that aggregation would have neither keys nor aggregations, which no
         // later rule or the BE can handle; keep the repeat plan for such a query.

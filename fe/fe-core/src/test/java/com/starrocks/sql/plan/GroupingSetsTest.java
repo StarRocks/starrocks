@@ -593,13 +593,12 @@ public class GroupingSetsTest extends PlanTestBase {
                     "   from test_all_type " +
                     "   group by rollup(t1b, t1c, t1d, id_date) ) xxx";
             String plan = getFragmentPlan(sql);
-            assertContains(plan, "  1:AGGREGATE (update serialize)\n" +
-                    "  |  STREAMING\n" +
-                    "  |  group by: 2: t1b\n" +
-                    "  |  \n" +
-                    "  0:OlapScanNode");
-            assertContains(plan, "  7:REPEAT_NODE\n" +
-                    "  |  repeat: repeat 3 lines [[], [14], [14], [14]]\n");
+            // DISTINCT is merged into the aggregation below, which no longer groups by GROUPING_ID then. The sets
+            // (t1b, t1c, t1d, id_date) and (t1b, t1c, t1d) have the same x1 and x2, so computing the first one on its
+            // own would return duplicates.
+            assertContains(plan, "REPEAT_NODE\n" +
+                    "  |  repeat: repeat 4 lines [[], [2], [2, 3], [2, 3, 4], [2, 3, 4, 9]]");
+            assertNotContains(plan, "UNION");
         } finally {
             connectContext.getSessionVariable().setCboPushDownGroupingSet(false);
         }

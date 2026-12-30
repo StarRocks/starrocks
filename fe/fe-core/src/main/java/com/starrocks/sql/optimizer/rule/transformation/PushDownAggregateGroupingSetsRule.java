@@ -109,6 +109,10 @@ public class PushDownAggregateGroupingSetsRule extends TransformationRule {
             return false;
         }
 
+        if (!repeatOperator.isGroupedByGroupingId(aggregate.getGroupingKeys())) {
+            return false;
+        }
+
         // Each application peels the finest grouping set off the repeat and re-aggregates the rest from
         // it, and the plan it produces matches this rule's own pattern again - so applying the rule
         // repeatedly builds a cascade g_n -> g_n-1 -> ... instead of expanding every level from g_n.
