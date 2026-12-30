@@ -102,6 +102,17 @@ public class IcebergRowDeltaSink extends DataSink {
     private final Integer parquetRowGroupSizeBytes;
     private final String tableIdentifier;
     private final TIcebergWriteMode writeMode;
+<<<<<<< HEAD
+=======
+    // Iceberg format version; from 3 the BE writes the delete part as deletion vectors
+    private final int formatVersion;
+    // V3: the earlier deletes of the scanned data files, which the BE merges into their new deletion vectors
+    private List<TIcebergPreviousDeleteFile> previousDeleteFiles = List.of();
+    // V3: the file shuffle columns right before op_code (or last), which the BE hashes and does not write
+    private int fileShuffleColumnCount = 0;
+    // whether the shuffle can send the rows of one partition to all sink drivers, each of which writes a file for it
+    private boolean partitionSpread = false;
+>>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
     private CloudConfiguration cloudConfiguration;
     private com.starrocks.connector.iceberg.IcebergMetadata.IcebergSinkExtra sinkExtraInfo;
     // the branch the commit goes to, or null for the main branch
@@ -319,6 +330,25 @@ public class IcebergRowDeltaSink extends DataSink {
         this.targetBranch = targetBranch;
     }
 
+<<<<<<< HEAD
+=======
+    public void setPreviousDeleteFiles(List<TIcebergPreviousDeleteFile> previousDeleteFiles) {
+        this.previousDeleteFiles = previousDeleteFiles;
+    }
+
+    public void setFileShuffleColumnCount(int fileShuffleColumnCount) {
+        this.fileShuffleColumnCount = fileShuffleColumnCount;
+    }
+
+    public void setPartitionSpread(boolean partitionSpread) {
+        this.partitionSpread = partitionSpread;
+    }
+
+    public boolean isPartitionSpread() {
+        return partitionSpread;
+    }
+
+>>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
     public boolean isUnpartitionedTable() {
         return !icebergTable.isPartitioned();
     }

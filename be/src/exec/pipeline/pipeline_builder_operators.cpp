@@ -126,24 +126,26 @@ OpFactories do_maybe_interpolate_local_shuffle_exchange(PipelineBuilderContext* 
                                                         int32_t plan_node_id, OpFactories& pred_operators,
                                                         const std::vector<ExprContext*>& partition_expr_ctxs,
                                                         const TPartitionType::type part_type,
-                                                        const std::vector<TBucketProperty>& bucket_properties) {
+                                                        const std::vector<TBucketProperty>& bucket_properties,
+                                                        std::optional<size_t> num_receivers = std::nullopt) {
     DCHECK(!pred_operators.empty() && pred_operators[0]->is_source());
 
     // interpolate grouped exchange if needed
     // TODO: If the local exchange supports spills, we don't need to prevent group execution
     pred_operators = maybe_interpolate_grouped_exchange(context, plan_node_id, pred_operators);
 
+    auto* pred_source_op = context->source_operator(pred_operators);
     // If DOP is one, we needn't partition input chunks.
-    size_t shuffle_partitions_num = context->degree_of_parallelism();
-    if (shuffle_partitions_num <= 1) {
+    size_t shuffle_partitions_num = num_receivers.value_or(context->degree_of_parallelism());
+    if (shuffle_partitions_num <= 1 && (!num_receivers.has_value() || pred_source_op->degree_of_parallelism() <= 1)) {
         return pred_operators;
     }
 
-    auto* pred_source_op = context->source_operator(pred_operators);
     int64_t limit_size = prev_limit_size(pred_operators);
 
     // To make sure at least one partition source operator is ready to output chunk before sink operators are full.
-    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(shuffle_partitions_num,
+    // The buffer does not grow with num_receivers.
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(context->degree_of_parallelism(),
                                                               config::local_exchange_buffer_mem_limit_per_driver);
     auto local_shuffle_source =
             std::make_shared<LocalExchangeSourceOperatorFactory>(context->next_operator_id(), plan_node_id, mem_mgr);
@@ -306,20 +308,23 @@ OpFactories interpolate_local_forced_shuffle_exchange(PipelineBuilderContext* co
                                                       int32_t plan_node_id, OpFactories& pred_operators,
                                                       const std::vector<ExprContext*>& partition_expr_ctxs,
                                                       TPartitionType::type part_type,
-                                                      const std::vector<TBucketProperty>& bucket_properties) {
+                                                      const std::vector<TBucketProperty>& bucket_properties,
+                                                      std::optional<size_t> num_receivers) {
     // ShufflePartitioner indexes bucket_properties by partition-column position, so a scheme settled
     // on one child is only usable on another when the two line up 1:1; otherwise fall back to the
     // plain hash of this child's own keys, which every child can produce. (maybe_interpolate_local_
     // shuffle_exchange makes the same size check for its self-keys branch.)
     if (!bucket_properties.empty() && bucket_properties.size() != partition_expr_ctxs.size()) {
         return do_maybe_interpolate_local_shuffle_exchange(context, state, plan_node_id, pred_operators,
-                                                           partition_expr_ctxs, TPartitionType::HASH_PARTITIONED, {});
+                                                           partition_expr_ctxs, TPartitionType::HASH_PARTITIONED, {},
+                                                           num_receivers);
     }
     // No could_local_shuffle() early-out and no reading of THIS source's partition type or bucket
     // properties on purpose -- see the header; the caller passes the first child's scheme for all of
     // them. do_maybe_... still skips at DOP 1, which is safe because every child runs at the same DOP.
     return do_maybe_interpolate_local_shuffle_exchange(context, state, plan_node_id, pred_operators,
-                                                       partition_expr_ctxs, part_type, bucket_properties);
+                                                       partition_expr_ctxs, part_type, bucket_properties,
+                                                       num_receivers);
 }
 
 bool local_shuffle_matches_sender(PipelineBuilderContext* context, const OpFactories& shuffled,

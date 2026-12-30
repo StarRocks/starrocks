@@ -417,7 +417,7 @@ public class DeletePlanTest extends PlanTestBase {
         return execPlan.getExplainString(TExplainLevel.NORMAL);
     }
 
-    private static FragmentInstance createFragmentInstance(PlanFragment fragment) {
+    static FragmentInstance createFragmentInstance(PlanFragment fragment) {
         connectContext.setThreadLocalInfo();
         ExecutionFragment execFragment = new ExecutionFragment(null, fragment, 0);
         return new FragmentInstance(null, execFragment);

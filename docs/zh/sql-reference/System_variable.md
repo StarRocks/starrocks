@@ -1643,7 +1643,7 @@ FROM test;
 
 ### pipeline_sink_dop
 
-* 描述：用于向 Iceberg 表、Hive 表导入数据以及通过 INSERT INTO FILES() 导出数据的 Sink 并行数量。该参数用于调整这些导入作业的并发性。默认值为 0，即系统自适应调整并行度。您也可以将此变量设置为大于 0 的值。
+* 描述：用于向 Iceberg 表、Hive 表导入数据、通过 UPDATE 和 MERGE INTO 更新 Iceberg 表以及通过 INSERT INTO FILES() 导出数据的 Sink 并行数量。该参数用于调整这些作业的并发性。默认值为 0，即系统自适应调整并行度。您也可以将此变量设置为大于 0 的值。`pipeline_dop` 不会限制这些 Sink 的并行度，但此变量为 0 时，不按分区分发数据的 UPDATE 和 MERGE INTO（例如更新非分区 Iceberg 表）例外。如需限制并行度，请设置此变量。
 * 默认值：0
 * 类型：Int
 

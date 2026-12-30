@@ -15,6 +15,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -90,11 +91,13 @@ OpFactories maybe_interpolate_local_shuffle_exchange(PipelineBuilderContext* con
 /// applies exactly the scheme the caller passes, so all inputs can be put on one.
 /// `part_type` and `bucket_properties` are that shared scheme; every input must be handed the same
 /// pair, together with its own corresponding key exprs.
+/// `num_receivers` is the DOP of an operator that does not run at the one of the fragment, such as a table sink.
 OpFactories interpolate_local_forced_shuffle_exchange(PipelineBuilderContext* context, RuntimeState* state,
                                                       int32_t plan_node_id, OpFactories& pred_operators,
                                                       const std::vector<ExprContext*>& partition_expr_ctxs,
                                                       TPartitionType::type part_type,
-                                                      const std::vector<TBucketProperty>& bucket_properties);
+                                                      const std::vector<TBucketProperty>& bucket_properties,
+                                                      std::optional<size_t> num_receivers = std::nullopt);
 
 /// Whether `shuffled`, an input reporting could_local_shuffle() == true, ends up on the same drivers as
 /// `received` when each is left to maybe_interpolate_local_shuffle_exchange on its own, with its own
