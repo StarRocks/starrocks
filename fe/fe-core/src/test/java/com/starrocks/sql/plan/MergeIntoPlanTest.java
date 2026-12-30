@@ -1395,6 +1395,31 @@ public class MergeIntoPlanTest extends PlanTestBase {
         return null;
     }
 
+    // A partition of the target stays on one sink driver of a node, so the sink runs with one driver per core (0), as
+    // for an INSERT. An unpartitioned target keeps the DOP of the fragment.
+    @Test
+    public void testIcebergMergeSinkDop() throws Exception {
+        String sql = "MERGE INTO iceberg0.partitioned_db.t1_v2 AS t " +
+                "USING (SELECT 1 AS id, 'a' AS data, '2024-01-01' AS date " +
+                "UNION ALL SELECT 2 AS id, 'b' AS data, '2024-01-02' AS date) AS s " +
+                "ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET data = s.data " +
+                "WHEN NOT MATCHED THEN INSERT (id, data, date) VALUES (s.id, s.data, s.date)";
+        int previousPipelineDop = connectContext.getSessionVariable().getPipelineDop();
+        connectContext.getSessionVariable().setPipelineDop(3);
+        try {
+            assertEquals(0, tableSinkDop(getMergeExecPlan(sql)));
+            assertEquals(3, tableSinkDop(getMergeExecPlan(
+                    sql.replace("partitioned_db.t1_v2", "unpartitioned_db.t0_v2"))));
+        } finally {
+            connectContext.getSessionVariable().setPipelineDop(previousPipelineDop);
+        }
+    }
+
+    private static int tableSinkDop(ExecPlan execPlan) {
+        return DeletePlanTest.createFragmentInstance(execPlan.getTopFragment()).getTableSinkDop();
+    }
+
     // Seed the BFS from EVERY fragment's plan root, not just the sink fragment.
     // After insertEnforceUniqueRowLocatorNode calls joinFragment.setPlanRoot(enforce),
     // the new root sits ABOVE the join, but the receiving ExchangeNode in the parent
