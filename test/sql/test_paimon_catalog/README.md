@@ -66,14 +66,8 @@ java -cp "$FIXTURE_CLASSES:fe/fe-server/target/lib/*" GenerateStructParentNullFi
 
 ## Vector ANN Global Index fixtures
 
-`test_paimon_global_index_ann` reads `ann_bruteforce_v1` and `ann_diskann_v1` from `${storage_root}/ci_catalog_test_data/paimon/paimon_test.db/` using `create_catalog` and the configured storage backend. CI uses the existing OSS fixtures. For a local backend, stage both fixtures under the same path relative to `${storage_root}`. Both tables use snapshot 3 and schema 0, with two vector shards and three BTree ranges on `filter_key` crossing vector shard boundaries so filtered Top-N exercises row ID translation between the two indexes.
+`test_paimon_global_index_ann` and `test_paimon_distributed_global_index_ann` read `ann_bruteforce_v1` and `ann_diskann_v1` from `${storage_root}/ci_catalog_test_data/paimon/paimon_test.db/` using `create_catalog` and the configured storage backend. CI uses the existing OSS fixtures. For a local backend, stage both fixtures under the same path relative to `${storage_root}`. Both tables use snapshot 3 and schema 0, with two vector shards and three BTree ranges on `filter_key` crossing vector shard boundaries so filtered Top-N exercises row ID translation between the two indexes.
 
 To reproduce the fixtures locally, set `PAIMON_ANN_CLASSPATH` to include `paimon-bundle` and `paimon-lumina` 2.0.0, `lumina-jni` 0.4.0, and their runtime dependencies (including Hadoop for Parquet writes), then run `run_global_index_fixture.py` as shown above. The runner verifies rows and index coverage in both the generated and relocated warehouses and records file paths, sizes, and SHA-256 hashes in `fixture-manifest.json`.
 
-Run the case from `test/` against the configured fixtures. Each participating BE/CN must load the Paimon C++ 0.4.0 plugin `libpaimon_lumina_index.so` and its runtime `liblumina.so` (included by default in Linux x86-64 and ARM64 builds with Paimon C++ enabled). The case checks ordered results, requires `PaimonGlobalIndex.ANN: applied` on indexed queries, and checks native `INDEXED_SPLIT` readback:
-
-```bash
-python3 run.py -v -d sql/test_paimon_catalog -a lumina -c 1 --skip_reruns
-```
-
-Jobs built with Lumina disabled can exclude this case with `-a '!lumina'` or append `,!lumina` to their existing attribute filter.
+Run the cases from `test/` against the configured fixtures: `test_paimon_global_index_ann` runs `off` and `auto` modes on all platforms (including CentOS 7 builds without Lumina, where `auto` falls back to ordinary scans), while `test_paimon_distributed_global_index_ann` starts with `skip_on_centos_be()` to skip CentOS 7 BE/CN builds and enforces `distributed` mode, `PaimonGlobalIndex.ANN: applied`, and native `INDEXED_SPLIT` readback on Rocky 9 / Ubuntu builds where `libpaimon_lumina_index.so` and `liblumina.so` are bundled.

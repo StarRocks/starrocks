@@ -51,9 +51,16 @@ PPROF_NAME="pprof"
 PPROF_SOURCE="pprof"
 PPROF_MD5SUM="35064a4d48c2b248a542e0cb860df0ae"
 
-# Lance native SDK (independently built and tested).
-LANCE_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/lance-ffi-0.1.2/lance-ffi-0.1.2-centos7-x86_64.tar.gz"
-LANCE_NAME="lance-ffi-0.1.2-centos7-x86_64.tar.gz"
-LANCE_SOURCE="lance-ffi-0.1.2-centos7-x86_64"
-LANCE_MD5SUM="1a5a5123cefd0730378481c5e57d7cc1"
-LANCE_SHA256="381a217c5252a15ab47bef503e6a709618f4e2ce2340bfa1f23ebed5084d1692"
+# Apache Paimon C++ SDK (independently built and tested; rocky9 glibc 2.34 floor with Lumina).
+PAIMON_CPP_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/paimon-cpp-0.4.0/paimon-cpp-0.4.0-rocky9-x86_64.tar.gz"
+PAIMON_CPP_NAME="paimon-cpp-0.4.0-rocky9-x86_64.tar.gz"
+PAIMON_CPP_SOURCE="paimon-cpp-0.4.0-rocky9-x86_64"
+PAIMON_CPP_MD5SUM="f92612acc063b27e7a7d73a8fffc6f8f"
+PAIMON_CPP_SHA256="019e8aea3819621f95fa421c63cb290358c5384ae6910a71e9096fc3f162bfc5"
+
+# Lance native SDK (independently built and tested; rocky9 glibc 2.34 floor for Rocky9/Ubuntu22/Ubuntu24).
+LANCE_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/lance-ffi-0.1.2/lance-ffi-0.1.2-rocky9-x86_64.tar.gz"
+LANCE_NAME="lance-ffi-0.1.2-rocky9-x86_64.tar.gz"
+LANCE_SOURCE="lance-ffi-0.1.2-rocky9-x86_64"
+LANCE_MD5SUM="ae90af765f8db5d306d959923ee8509d"
+LANCE_SHA256="1432e128389203ddb8f487f2235630dbc064e1d12fdf31a95873145cd22e844d"
