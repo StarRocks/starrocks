@@ -855,6 +855,10 @@
                                         <exclude>org.eclipse.jetty:jetty-http</exclude>
                                         <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
+                                        <!-- replaced by modular software.amazon.awssdk:bom (PR #71017);
+                                             the shaded bundle embeds vulnerable Netty (CVE-2026-33870,
+                                             CVE-2026-33871) -->
+                                        <exclude>software.amazon.awssdk:bundle</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>

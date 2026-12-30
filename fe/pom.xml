@@ -1954,6 +1954,10 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- replaced by modular software.amazon.awssdk:bom (PR #71017);
+                                             the shaded bundle embeds vulnerable Netty (CVE-2026-33870,
+                                             CVE-2026-33871) -->
+                                        <exclude>software.amazon.awssdk:bundle</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
