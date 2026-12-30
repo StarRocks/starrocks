@@ -182,11 +182,12 @@ Status HashJoinBuildOperator::set_finishing(RuntimeState* state) {
             if (build_finished_early) {
                 _unique_metrics->add_info_string("RuntimeFilterSkipped", "BuildFinishedEarly");
             }
-            auto status = build_finished_early ? _partial_rf_merger->set_always_true(std::move(partial_bloom_filters))
-                                               : _partial_rf_merger->add_partial_filters(
-                                                         merger_index, ht_row_count, std::move(partial_in_filters),
-                                                         std::move(partial_bloom_filter_build_params),
-                                                         std::move(partial_bloom_filters));
+            auto status = build_finished_early
+                                  ? _partial_rf_merger->set_always_true()
+                                  : _partial_rf_merger->add_partial_filters(
+                                            merger_index, ht_row_count, std::move(partial_in_filters),
+                                            std::move(partial_bloom_filter_build_params),
+                                            std::move(partial_bloom_filters));
             ASSIGN_OR_RETURN(all_build_merged, status);
         }
 
