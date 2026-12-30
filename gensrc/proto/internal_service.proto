@@ -190,6 +190,9 @@ message PTabletWriterOpenRequest {
         // sender 0 is not present (the driver with _sender_id==0 never routed a
         // row that triggered `_incremental_open_node_channel` onto this CN).
         optional bool enable_per_partition_coordinator = 4;
+
+        // See TOlapTableSink.common_node_version.
+        optional string common_node_version = 302;
     };
 
     required PUniqueId id = 1;

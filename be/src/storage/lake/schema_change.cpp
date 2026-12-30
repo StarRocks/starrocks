@@ -296,6 +296,9 @@ Status SortedSchemaChange::process(RowsetPtr rowset, RowsetMetadata* new_rowset_
                                           .set_mem_tracker(CurrentThread::mem_tracker())
                                           .set_schema_id(_new_tablet_schema->id())
                                           .set_tablet_schema(_new_tablet_schema)
+                                          // The reader returns each primary key once, so the spill leaves no
+                                          // outdated row in a segment that a publish would have to delete.
+                                          .set_allow_separate_sort_key_spill(true)
                                           .build());
     RETURN_IF_ERROR(writer->open());
     DeferOp defer([&]() { writer->close(); });

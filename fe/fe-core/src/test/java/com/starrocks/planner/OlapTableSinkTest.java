@@ -769,6 +769,106 @@ public class OlapTableSinkTest {
     }
 
     /**
+     * A CN writes what an older one cannot publish only when the sink says that all alive nodes run its version. So the
+     * sink says nothing while they run different versions, as in a rolling upgrade.
+     */
+    @Test
+    public void testCloudNativePrimaryKeySinkCarriesCommonNodeVersion(@Mocked GlobalStateMgr globalStateMgr,
+            @Mocked GlobalTransactionMgr globalTransactionMgr) throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        SystemInfoService nodes = new SystemInfoService();
+        addAliveComputeNode(nodes, 1, "new-version");
+        ComputeNode lastNode = addAliveComputeNode(nodes, 2, "old-version");
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                minTimes = 0;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                minTimes = 0;
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = nodes;
+                minTimes = 0;
+                dstTable.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                dstTable.getKeysType();
+                result = KeysType.PRIMARY_KEYS;
+                minTimes = 0;
+            }
+        };
+
+        OlapTableSink sink = buildSinkForReplicaCountTest(tuple, (short) 3);
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        Assertions.assertFalse(sink.toThrift().getOlap_table_sink().isSetCommon_node_version());
+
+        lastNode.setVersion("new-version");
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        Assertions.assertEquals("new-version", sink.toThrift().getOlap_table_sink().getCommon_node_version());
+    }
+
+    /**
+     * The nodes of an external table's cluster write and publish the load. Their versions are not known here, and the
+     * versions of this cluster's nodes say nothing about them.
+     */
+    @Test
+    public void testExternalCloudNativeTableSinkCarriesNoCommonNodeVersion(@Injectable ExternalOlapTable extTable,
+            @Mocked GlobalStateMgr globalStateMgr,
+            @Mocked GlobalTransactionMgr globalTransactionMgr) throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        SystemInfoService nodes = new SystemInfoService();
+        addAliveComputeNode(nodes, 1, "new-version");
+        SystemInfoService externalNodes = new SystemInfoService();
+        addAliveComputeNode(externalNodes, 2, "");
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                minTimes = 0;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                minTimes = 0;
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = nodes;
+                minTimes = 0;
+                extTable.isCloudNativeTableOrMaterializedView();
+                result = false;
+                minTimes = 0;
+                extTable.isOlapExternalTable();
+                result = true;
+                minTimes = 0;
+                extTable.isSourceTableCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                extTable.getExternalSystemInfoService();
+                result = externalNodes;
+                minTimes = 0;
+                extTable.getKeysType();
+                result = KeysType.PRIMARY_KEYS;
+                minTimes = 0;
+            }
+        };
+
+        OlapTableSink sink = buildSinkForReplicaCountTest(tuple, extTable, (short) 3);
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        TOlapTableSink tSink = sink.toThrift().getOlap_table_sink();
+        Assertions.assertTrue(tSink.isIs_lake_table());
+        Assertions.assertFalse(tSink.isSetCommon_node_version());
+        // The nodes of this cluster do have a common version. The sink must not carry it.
+        Assertions.assertEquals("new-version",
+                GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getCommonVersionOfAliveNodes());
+    }
+
+    private static ComputeNode addAliveComputeNode(SystemInfoService nodes, long id, String version) {
+        ComputeNode node = new ComputeNode(id, "127.0.0." + id, 9050);
+        node.setAlive(true);
+        node.setVersion(version);
+        nodes.addComputeNode(node);
+        return node;
+    }
+
+    /**
      * A cross-cluster INSERT whose destination is an ExternalOlapTable backed by a cloud-native
      * source table is a lake write too -- init() derives is_lake_table from exactly that composite
      * condition. The replica count has to follow the same predicate: judged only by

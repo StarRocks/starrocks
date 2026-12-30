@@ -235,6 +235,12 @@ public:
         return *this;
     }
 
+    // See DeltaWriterBuilder::set_allow_separate_sort_key_spill.
+    AsyncDeltaWriterBuilder& set_allow_separate_sort_key_spill(bool allow_separate_sort_key_spill) {
+        _allow_separate_sort_key_spill = allow_separate_sort_key_spill;
+        return *this;
+    }
+
     StatusOr<AsyncDeltaWriterPtr> build();
 
 private:
@@ -257,6 +263,7 @@ private:
     BundleWritableFileContext* _bundle_writable_file_context{nullptr};
     GlobalDictByNameMaps* _global_dicts = nullptr;
     bool _is_multi_statements_txn = false;
+    bool _allow_separate_sort_key_spill = false;
 };
 
 } // namespace starrocks::lake

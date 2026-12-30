@@ -250,6 +250,9 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
         // false/unset, the legacy "sender_id == 0 collects all" rule is used.
         request.mutable_lake_tablet_params()->set_enable_per_partition_coordinator(
                 _parent->_enable_lake_per_partition_coordinator_txn_log);
+        if (!_parent->_common_node_version.empty()) {
+            request.mutable_lake_tablet_params()->set_common_node_version(_parent->_common_node_version);
+        }
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
     request.set_node_id(_node_id);

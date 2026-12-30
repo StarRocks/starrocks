@@ -883,4 +883,32 @@ public class SystemInfoServiceTest {
             service.modifyBackendHost(clause);
         });
     }
+
+    @Test
+    public void testGetCommonVersionOfAliveNodes() {
+        Assertions.assertNull(service.getCommonVersionOfAliveNodes());
+
+        Backend be = new Backend(40001, "be-host", 9050);
+        be.setAlive(true);
+        be.setVersion("new-version");
+        service.addBackend(be);
+        ComputeNode cn = new ComputeNode(40002, "cn-host", 9050);
+        cn.setAlive(true);
+        cn.setVersion("new-version");
+        service.addComputeNode(cn);
+        Assertions.assertEquals("new-version", service.getCommonVersionOfAliveNodes());
+
+        cn.setVersion("old-version");
+        Assertions.assertNull(service.getCommonVersionOfAliveNodes());
+
+        cn.setAlive(false);
+        Assertions.assertEquals("new-version", service.getCommonVersionOfAliveNodes());
+
+        // Alive again, and its version is not known yet.
+        cn.setAlive(true);
+        cn.setVersion("");
+        Assertions.assertNull(service.getCommonVersionOfAliveNodes());
+        be.setVersion("");
+        Assertions.assertNull(service.getCommonVersionOfAliveNodes());
+    }
 }

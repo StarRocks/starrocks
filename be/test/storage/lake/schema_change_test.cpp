@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <numeric>
 #include <thread>
 
 #include "column/binary_column.h"
@@ -1872,6 +1873,71 @@ INSTANTIATE_TEST_SUITE_P(SchemaChangeSortKeyReorderTest1, SchemaChangeSortKeyReo
                                            SchemaChangeParam{PRIMARY_KEYS, 2, 4}),
                          to_string_param_name);
 // clang-format on
+
+// The sorted ALTER of a primary key table reads each key once, so it may merge its flushes by the sort key also when a
+// load of the table may not (see DeltaWriterBuilder::set_allow_separate_sort_key_spill).
+class SchemaChangeSeparateSortKeySpillTest : public SchemaChangeSortKeyReorderTest1 {};
+
+TEST_P(SchemaChangeSeparateSortKeySpillTest, test_flushes_are_merged) {
+    constexpr int kNumRows = 12;
+    auto c0 = Int32Column::create();
+    auto c1 = Int32Column::create();
+    auto c2 = Int32Column::create();
+    for (int i = 0; i < kNumRows; i++) {
+        c0->append(i);
+        c1->append(1);
+        c2->append(1000 - i);
+    }
+    VChunk chunk({std::move(c0), std::move(c1), std::move(c2)}, _base_schema);
+    std::vector<uint32_t> indexes(kNumRows);
+    std::iota(indexes.begin(), indexes.end(), 0);
+    const auto base_tablet_id = _base_tablet_metadata->id();
+    const int64_t load_txn_id = next_id();
+    ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                               .set_tablet_manager(_tablet_manager.get())
+                                               .set_tablet_id(base_tablet_id)
+                                               .set_txn_id(load_txn_id)
+                                               .set_partition_id(_partition_id)
+                                               .set_mem_tracker(_mem_tracker.get())
+                                               .set_schema_id(_base_tablet_schema->id())
+                                               .build());
+    ASSERT_OK(delta_writer->open());
+    ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+    ASSERT_OK(delta_writer->finish_with_txnlog());
+    delta_writer->close();
+    ASSERT_OK(TEST_publish_single_version(_tablet_manager.get(), base_tablet_id, 2, load_txn_id).status());
+
+    const auto new_tablet_id = _new_tablet_metadata->id();
+    const int64_t alter_txn_id = next_id();
+    {
+        // The ALTER reads three chunks, and each of them fills a memtable.
+        ConfigResetGuard<int32_t> chunk_size_guard(&config::vector_chunk_size, kNumRows / 3);
+        ConfigResetGuard<double> memory_ratio_guard(&config::memory_ratio_for_sorting_schema_change, 1e-9);
+        TAlterTabletReqV2 request;
+        request.base_tablet_id = base_tablet_id;
+        request.new_tablet_id = new_tablet_id;
+        request.alter_version = 2;
+        request.txn_id = alter_txn_id;
+        SchemaChangeHandler handler(_tablet_manager.get());
+        ASSERT_OK(handler.process_alter_tablet(request));
+    }
+    ASSERT_OK(publish_version_for_schema_change(new_tablet_id, 3, alter_txn_id));
+
+    ASSIGN_OR_ABORT(auto new_metadata, _tablet_manager->get_tablet_metadata(new_tablet_id, 3));
+    ASSERT_EQ(1, new_metadata->rowsets_size());
+    EXPECT_EQ(1, new_metadata->rowsets(0).segment_metas_size());
+    ASSIGN_OR_ABORT(auto new_tablet, _tablet_manager->get_tablet(new_tablet_id, 3));
+    auto rows = read(new_tablet);
+    ASSERT_EQ(kNumRows, rows->num_rows());
+    for (int i = 0; i < kNumRows; i++) {
+        // In the order of c2.
+        EXPECT_EQ(kNumRows - 1 - i, rows->get(i)[0].get_int32());
+        EXPECT_EQ(1000 - (kNumRows - 1 - i), rows->get(i)[2].get_int32());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(SchemaChangeSeparateSortKeySpillTest, SchemaChangeSeparateSortKeySpillTest,
+                         ::testing::Values(SchemaChangeParam{PRIMARY_KEYS, 1, 0}), to_string_param_name);
 
 class SchemaChangeSortKeyReorderTest2 : public SchemaChangeTest {
 public:

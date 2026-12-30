@@ -47,6 +47,7 @@
 #include "util/bthreads/bthread_shared_mutex.h"
 #include "util/compression/block_compression.h"
 #include "util/countdown_latch.h"
+#include "util/debug_util.h"
 #include "util/runtime_profile.h"
 #include "util/stack_trace_mutex.h"
 #include "util/starrocks_metrics.h"
@@ -960,6 +961,11 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
     std::vector<int64_t> tablet_ids;
     tablet_ids.reserve(params.tablets_size());
     bool multi_stmt = _is_multi_statements_txn(params);
+    // Any alive node may publish the load, so the writers may only rely on what an older node does not support when all
+    // of them run the version of this one. Without the field (a rolling upgrade, or a sender or FE that predates it)
+    // the version is empty and never matches.
+    const bool all_nodes_run_this_version =
+            params.has_lake_tablet_params() && params.lake_tablet_params().common_node_version() == get_short_version();
     for (const PTabletWithPartition& tablet : params.tablets()) {
         BundleWritableFileContext* bundle_writable_file_context = nullptr;
         // Enable bundle write for both single-statement and multi-statement transactions.
@@ -997,6 +1003,7 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
                                               .set_bundle_writable_file_context(bundle_writable_file_context)
                                               .set_global_dicts(&_global_dicts)
                                               .set_is_multi_statements_txn(multi_stmt)
+                                              .set_allow_separate_sort_key_spill(all_nodes_run_this_version)
                                               .build());
         mutable_delta_writers()->emplace(tablet.tablet_id(), std::move(writer));
         tablet_ids.emplace_back(tablet.tablet_id());

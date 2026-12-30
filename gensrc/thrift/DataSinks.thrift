@@ -247,6 +247,13 @@ struct TOlapTableSink {
     // legacy "sender_id == 0 collects all" rule. FE only sets this to true once
     // it knows every target CN supports the mode (rolling-upgrade interlock).
     35: optional bool enable_lake_per_partition_coordinator_txn_log
+
+    // Shared-data primary key tables only: the version that all alive BEs and CNs have reported in their
+    // heartbeats. Not set when they run different versions, as in a rolling upgrade, or when the version of
+    // one of them is unknown. A CN writes what an older CN cannot publish only when this is its own version.
+    // It is a version instead of a flag because FE learns only from the next heartbeat that a node has been
+    // restarted on another version.
+    306: optional string common_node_version
 }
 
 struct TSchemaTableSink {

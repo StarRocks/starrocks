@@ -318,6 +318,17 @@ public:
         return *this;
     }
 
+    // Whether the writer of a primary key table with a separate sort key may spill. The spill merges the rows by the
+    // sort key, which leaves the outdated rows of a key in the segment, and TxnLogPB.OpWrite.seg_delvecs tells the
+    // publish to delete them. A CN that predates the field publishes such a load wrong: it loses the key, keeps an
+    // outdated row, or keeps several rows. Set it only when every node that may publish the load supports the field,
+    // or when no key is written twice. Without it every flush writes a segment of its own that holds a key once, and
+    // the publish resolves a repeated key by the order of the segments, as all versions do.
+    DeltaWriterBuilder& set_allow_separate_sort_key_spill(bool allow_separate_sort_key_spill) {
+        _allow_separate_sort_key_spill = allow_separate_sort_key_spill;
+        return *this;
+    }
+
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -342,6 +353,7 @@ private:
     GlobalDictByNameMaps* _global_dicts = nullptr;
     bool _is_multi_statements_txn = false;
     std::shared_ptr<const TabletSchema> _tablet_schema;
+    bool _allow_separate_sort_key_spill = false;
 };
 
 } // namespace starrocks::lake

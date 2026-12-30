@@ -246,6 +246,10 @@ public class OlapTableSink extends DataSink {
         tSink.setAutomatic_bucket_size(automaticBucketSize);
         tSink.setEncryption_meta(GlobalStateMgr.getCurrentState().getKeyMgr().getCurrentKEKAsEncryptionMeta());
         tSink.setEnable_data_file_bundling(dstTable.isFileBundling());
+        if (writesToCloudNativeTable() && dstTable.getKeysType() == KeysType.PRIMARY_KEYS) {
+            // Stays unset for an external table: the nodes of its cluster do not report their versions to this FE.
+            tSink.setCommon_node_version(getSystemInfoService(dstTable).getCommonVersionOfAliveNodes());
+        }
         tSink.setEnable_lake_per_partition_coordinator_txn_log(
                 Config.lake_enable_per_partition_coordinator_txn_log);
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
