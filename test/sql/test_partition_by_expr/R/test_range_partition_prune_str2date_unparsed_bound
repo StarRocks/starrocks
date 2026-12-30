@@ -1,0 +1,50 @@
+-- name: test_range_partition_prune_str2date_unparsed_bound
+CREATE TABLE t_s2d_unparsed (
+        k1 int NOT NULL,
+        ds varchar(20) NULL
+)
+DUPLICATE KEY(k1)
+PARTITION BY RANGE(str2date(ds, '%Y-%m-%d'))
+(START ("2024-01-01") END ("2024-01-05") EVERY (INTERVAL 1 DAY))
+DISTRIBUTED BY HASH(k1) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_s2d_unparsed values (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-03');
+-- result:
+-- !result
+select k1 from t_s2d_unparsed where ds < '2024-01-02 00:00:00' order by k1;
+-- result:
+1
+2
+-- !result
+select k1 from t_s2d_unparsed where ds <= '2024-01-02 00:00:00' order by k1;
+-- result:
+1
+2
+-- !result
+select k1 from t_s2d_unparsed where ds > '2024-01-02 00:00:00' order by k1;
+-- result:
+3
+-- !result
+select k1 from t_s2d_unparsed where ds < '2024-01-03' and ds < '2024-01-02 00:00:00' order by k1;
+-- result:
+1
+2
+-- !result
+select k1 from t_s2d_unparsed where ds < '2024-01-03' and ds = '2024-01-02 00:00:00' order by k1;
+-- result:
+-- !result
+select k1 from t_s2d_unparsed where ds > '2024-01-01 00:00:00' and ds <= '2024-01-03' order by k1;
+-- result:
+2
+3
+-- !result
+select k1 from t_s2d_unparsed where ds < '2024-01-02' order by k1;
+-- result:
+1
+-- !result
+function: assert_explain_contains("select k1 from t_s2d_unparsed where ds < '2024-01-02'", "partitions=1/4")
+-- result:
+None
+-- !result
