@@ -23,8 +23,12 @@
 #include <thread>
 #include <vector>
 
+#include "compute_env/query/fragment_runtime_state.h"
+#include "compute_env/result/result_buffer_mgr.h"
 #include "gen_cpp/InternalService_types.h"
+#include "gen_cpp/internal_service.pb.h"
 #include "runtime/query_statistics.h"
+#include "service/brpc_service_test_util.h"
 
 namespace starrocks {
 
@@ -42,6 +46,76 @@ private:
 TEST_F(BufferControlBlockTest, init_normal) {
     BufferControlBlock control_block(TUniqueId(), 1024);
     ASSERT_TRUE(control_block.init().ok());
+}
+
+TEST_F(BufferControlBlockTest, shutdown_fails_pending_and_late_fetches) {
+    PFetchDataResult pending;
+    MockClosure pending_done;
+    PFetchDataResult late;
+    MockClosure late_done;
+    ResultBufferMgr mgr;
+    pipeline::FragmentRuntimeState fragment;
+    const auto id = UniqueId::gen_uid();
+    std::shared_ptr<BufferControlBlock> sender;
+    ASSERT_TRUE(mgr.create_sender(id.to_thrift(), 1, &sender).ok());
+    mgr.fetch_data(id.to_proto(), new GetResultBatchCtx(nullptr, &pending, &pending_done));
+    ASSERT_FALSE(pending_done.has_run());
+
+    // The grace period expires before the fragment produces a row or publishes a final status.
+    mgr.stop();
+    EXPECT_TRUE(pending_done.has_run());
+    // Reproduce ResultSinkOperatorFactory::close() running later during fragment teardown.
+    ASSERT_TRUE(sender->close(fragment.final_status()).ok());
+    EXPECT_TRUE(Status(pending.status()).is_shutdown());
+    EXPECT_FALSE(pending.has_eos());
+    EXPECT_FALSE(pending.has_packet_seq());
+
+    mgr.fetch_data(id.to_proto(), new GetResultBatchCtx(nullptr, &late, &late_done));
+    ASSERT_TRUE(late_done.has_run());
+    EXPECT_TRUE(Status(late.status()).is_shutdown());
+    EXPECT_FALSE(late.has_eos());
+    EXPECT_FALSE(late.has_packet_seq());
+
+    auto batch = std::make_unique<TFetchDataResult>();
+    EXPECT_TRUE(sender->add_batch(batch).is_cancelled());
+    std::shared_ptr<BufferControlBlock> new_sender;
+    EXPECT_TRUE(mgr.create_sender(UniqueId::gen_uid().to_thrift(), 1, &new_sender).is_shutdown());
+}
+
+TEST_F(BufferControlBlockTest, shutdown_preserves_completed_results_and_errors) {
+    ResultBufferMgr mgr;
+    const auto success_id = UniqueId::gen_uid();
+    const auto empty_id = UniqueId::gen_uid();
+    const auto error_id = UniqueId::gen_uid();
+    std::shared_ptr<BufferControlBlock> success;
+    std::shared_ptr<BufferControlBlock> empty;
+    std::shared_ptr<BufferControlBlock> failed;
+    ASSERT_TRUE(mgr.create_sender(success_id.to_thrift(), 1, &success).ok());
+    ASSERT_TRUE(mgr.create_sender(empty_id.to_thrift(), 1, &empty).ok());
+    ASSERT_TRUE(mgr.create_sender(error_id.to_thrift(), 1, &failed).ok());
+    auto batch = std::make_unique<TFetchDataResult>();
+    batch->result_batch.rows.emplace_back("complete");
+    ASSERT_TRUE(success->add_batch(batch).ok());
+    ASSERT_TRUE(success->close(Status::OK()).ok());
+    ASSERT_TRUE(empty->close(Status::OK()).ok());
+    ASSERT_TRUE(failed->close(Status::InternalError("original error")).ok());
+
+    mgr.stop();
+    TFetchDataResult result;
+    ASSERT_TRUE(mgr.fetch_data(success_id.to_thrift(), &result).ok());
+    ASSERT_EQ(1U, result.result_batch.rows.size());
+    EXPECT_EQ("complete", result.result_batch.rows[0]);
+    EXPECT_FALSE(result.eos);
+    ASSERT_TRUE(mgr.fetch_data(success_id.to_thrift(), &result).ok());
+    EXPECT_TRUE(result.eos);
+
+    TFetchDataResult empty_result;
+    ASSERT_TRUE(mgr.fetch_data(empty_id.to_thrift(), &empty_result).ok());
+    EXPECT_TRUE(empty_result.eos);
+    TFetchDataResult error_result;
+    auto status = mgr.fetch_data(error_id.to_thrift(), &error_result);
+    EXPECT_TRUE(status.is_internal_error());
+    EXPECT_EQ("original error", status.message());
 }
 
 TEST_F(BufferControlBlockTest, add_one_get_one) {

@@ -192,19 +192,13 @@ Status MysqlResultWriter::append_chunk(Chunk* chunk) {
     }
 
     TFetchDataResultPtr result = std::move(status.value());
-    auto* fetch_data = result.release();
     SCOPED_TIMER(_result_send_timer);
-    // Note: this method will delete result pointer if status is OK
-    // TODO(kks): use std::unique_ptr instead of raw pointer
-    auto add_status = _sinker->add_batch(fetch_data);
+    auto add_status = _sinker->add_batch(result);
     if (add_status.ok()) {
         _written_rows += static_cast<int64_t>(num_rows);
-        return add_status;
     } else {
         LOG(WARNING) << "append result batch to sink failed.";
     }
-
-    delete fetch_data;
     return add_status;
 }
 
