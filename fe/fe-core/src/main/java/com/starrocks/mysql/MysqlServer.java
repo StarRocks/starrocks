@@ -44,6 +44,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.xnio.OptionMap;
 import org.xnio.Options;
+import org.xnio.StarRocksThreadExitHook;
 import org.xnio.StreamConnection;
 import org.xnio.Xnio;
 import org.xnio.XnioIoThread;
@@ -52,7 +53,7 @@ import org.xnio.channels.AcceptingChannel;
 
 import java.io.IOException;
 import java.io.PrintStream;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.IntConsumer;
@@ -62,6 +63,8 @@ public class MysqlServer {
     private static final Logger LOG = LogManager.getLogger(MysqlServer.class);
     private static final BiConsumer<Integer, Throwable> DEFAULT_FATAL_EXIT_HANDLER =
             (status, cause) -> defaultFatalExit(status, cause, System::exit, Runtime.getRuntime()::halt);
+
+    private static final AtomicBoolean THREAD_EXIT_FAILURE_LOGGED = new AtomicBoolean(false);
 
     protected int port;
     protected volatile boolean running;
@@ -76,8 +79,9 @@ public class MysqlServer {
     private AcceptingChannel<StreamConnection> server;
 
     // default task service.
-    private final ExecutorService taskService = ThreadPoolManager
-            .newDaemonCacheThreadPool(Config.max_mysql_service_task_threads_num, "starrocks-mysql-nio-pool", true);
+    private final ThreadPoolExecutor taskService = ThreadPoolManager
+            .newDaemonCacheThreadPool(Config.max_mysql_service_task_threads_num, "starrocks-mysql-nio-pool", true,
+                    this::closeThreadSelector);
 
     public MysqlServer(int port, ConnectScheduler connectScheduler) {
         this(port, connectScheduler, DEFAULT_FATAL_EXIT_HANDLER);
@@ -104,6 +108,19 @@ public class MysqlServer {
                 .setExternalExecutorService(taskService).build();
         // connectScheduler only used for idle check.
         this.acceptListener = new AcceptListener(connectScheduler);
+    }
+
+    // XNIO opens a selector (2 fds) for each thread that waits on a socket, and closes it at thread exit only for
+    // threads it created itself. For the threads of taskService it would stay open until a GC.
+    private void closeThreadSelector() {
+        try {
+            StarRocksThreadExitHook.run(xnioWorker.getXnio());
+        } catch (Throwable e) {
+            if (THREAD_EXIT_FAILURE_LOGGED.compareAndSet(false, true)) {
+                LOG.error("Failed to close the XNIO selector of an exiting MySQL task thread. Its file descriptors "
+                        + "stay open until a GC. Later failures are not logged", e);
+            }
+        }
     }
 
     @VisibleForTesting
@@ -164,6 +181,11 @@ public class MysqlServer {
     @VisibleForTesting
     XnioWorker getXnioWorker() {
         return xnioWorker;
+    }
+
+    @VisibleForTesting
+    ThreadPoolExecutor getTaskService() {
+        return taskService;
     }
 
     @VisibleForTesting
