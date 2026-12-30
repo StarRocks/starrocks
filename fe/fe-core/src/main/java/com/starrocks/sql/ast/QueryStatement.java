@@ -96,7 +96,9 @@ public class QueryStatement extends StatementBase {
             return false;
         }
 
-        if (((TableRelation) selectRelation.getRelation()).getTable().getType() != Table.TableType.OLAP) {
+        // null when no analysis has looked the name up yet, see PreparedQuery
+        Table table = ((TableRelation) selectRelation.getRelation()).getTable();
+        if (table == null || table.getType() != Table.TableType.OLAP) {
             return false;
         }
 

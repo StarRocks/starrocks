@@ -386,6 +386,8 @@ public class StmtExecutor {
     private Optional<Boolean> isForwardToLeaderOpt = Optional.empty();
     private HttpResultSender httpResultSender;
     private PrepareStmtContext prepareStmtContext = null;
+    // null when the session still has the settings the statement was parsed with
+    private PreparedQuery.ParserSettings parserSettings = null;
     private boolean isInternalStmt = false;
     // Stores the last generated exec plan, used to dump the plan to fe.plan.log on query failure.
     private ExecPlan lastExecPlan = null;
@@ -655,6 +657,11 @@ public class StmtExecutor {
         return parsedStmt;
     }
 
+    // A packet is parsed as a whole, so a SET in it may have changed the settings before this statement runs.
+    void setParserSettings(PreparedQuery.ParserSettings parserSettings) {
+        this.parserSettings = parserSettings;
+    }
+
     public String getPreparedStmtId() {
         // For EXECUTE, either `parsedStmt` is an `ExecuteStmt`, or `prepareStmtContext` has already been set.
         // Initially, `parsedStmt` is an `ExecuteStmt`. After it matches the corresponding `PrepareStmt`, `parsedStmt` is replaced
@@ -896,7 +903,8 @@ public class StmtExecutor {
                                 executeStmt.getStmtName());
                     }
                     PrepareStmt prepareStmt = prepareStmtContext.getStmt();
-                    parsedStmt = prepareStmt.assignValues(executeStmt.getParamsExpr());
+                    parsedStmt = prepareStmtContext.getStmtToExecute(context)
+                            .assignValues(executeStmt.getParamsExpr());
                     parsedStmt.setOrigStmt(originStmt);
 
                     if (prepareStmt.getInnerStmt().isExistQueryScopeHint()) {
@@ -1049,6 +1057,11 @@ public class StmtExecutor {
 
         RecursiveCTEExecutor cteExecutor = null;
         try {
+            if (parsedStmt instanceof PrepareStmt prepareStmt) {
+                // before the hints of the statement change the session
+                prepareStmtContext = new PrepareStmtContext(prepareStmt, context, null,
+                        parserSettings != null ? parserSettings : PreparedQuery.ParserSettings.of(sessionVariableBackup));
+            }
             context.getState().setIsQuery(context.isQueryStmt(parsedStmt));
             if (parsedStmt.isExistQueryScopeHint()) {
                 processQueryScopeHint();
@@ -3366,7 +3379,8 @@ public class StmtExecutor {
         boolean isBinaryRowFormat = context.getCommand() == MysqlCommand.COM_STMT_PREPARE;
         // register prepareStmt
         LOG.debug("add prepared statement {}, isBinaryProtocol {}", prepareStmt.getName(), isBinaryRowFormat);
-        context.putPreparedStmt(prepareStmt.getName(), new PrepareStmtContext(prepareStmt, context, execPlan));
+        prepareStmtContext.setExecPlan(execPlan);
+        context.putPreparedStmt(prepareStmt.getName(), prepareStmtContext);
         if (isBinaryRowFormat) {
             sendStmtPrepareOK(prepareStmt);
         }
