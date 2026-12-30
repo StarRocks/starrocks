@@ -97,6 +97,8 @@ under the License.
         <fastutil.version>8.5.15</fastutil.version>
         <commons-beanutils.version>1.11.0</commons-beanutils.version>
         <hbase.version>2.6.2</hbase.version>
+        <!-- CVE-2026-102554: pin only hbase-shaded-miscellaneous to 4.1.15; keep hbase-shaded-protobuf on 4.1.10 for hbase-client:2.6.2 Protobuf-3 compatibility -->
+        <hbase-thirdparty-misc.version>4.1.15</hbase-thirdparty-misc.version>
         <lz4-java.version>1.11.4</lz4-java.version>
         <async-profiler.version>4.0</async-profiler.version>
         <maven.surefire.plugin.version>3.2.5</maven.surefire.plugin.version>
@@ -1331,6 +1333,12 @@ under the License.
                 </exclusions>
             </dependency>
 
+            <dependency>
+                <groupId>org.apache.hbase.thirdparty</groupId>
+                <artifactId>hbase-shaded-miscellaneous</artifactId>
+                <version>${hbase-thirdparty-misc.version}</version>
+            </dependency>
+
             <!-- https://mvnrepository.com/artifact/org.apache.hudi/hudi-io -->
             <dependency>
                 <groupId>org.apache.hudi</groupId>
@@ -1954,6 +1962,8 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- hbase-shaded-miscellaneous below 4.1.15 bundles Guava affected by CVE-2026-102554 -->
+                                        <exclude>org.apache.hbase.thirdparty:hbase-shaded-miscellaneous:[,4.1.15)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
