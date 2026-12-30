@@ -62,6 +62,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 
+import static com.starrocks.sql.plan.DeletePlanTest.createFragmentInstance;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -822,6 +823,44 @@ public class UpdatePlanTest extends PlanTestBase {
         ExecPlan execPlan = getIcebergUpdateExecPlan(sql);
         IcebergRowDeltaSink sink = (IcebergRowDeltaSink) execPlan.getFragments().get(0).getSink();
         assertFalse(sink.isUnpartitionedTable());
+    }
+
+    @Test
+    public void testIcebergRowDeltaSinkDop() throws Exception {
+        int previousPipelineDop = connectContext.getSessionVariable().getPipelineDop();
+        String partitioned = "UPDATE iceberg0.partitioned_db.t1_v2 SET data = 'x' WHERE id = 1";
+        String unpartitioned = "UPDATE iceberg0.unpartitioned_db.t0_v2 SET data = 'x' WHERE id = 1";
+        try {
+            connectContext.getSessionVariable().setPipelineDop(3);
+            // 0: the BE takes one per core, as for an INSERT
+            assertEquals(0, rowDeltaSinkDop(partitioned, 0));
+            assertEquals(3, rowDeltaSinkDop(unpartitioned, 0));
+            assertEquals(7, rowDeltaSinkDop(partitioned, 7));
+            assertEquals(7, rowDeltaSinkDop(unpartitioned, 7));
+            // the Deployer refuses a negative DOP
+            assertEquals(0, rowDeltaSinkDop(partitioned, -1));
+            assertEquals(3, rowDeltaSinkDop(unpartitioned, -1));
+
+            // the DOP of the fragment, whatever that is
+            connectContext.getSessionVariable().setEnableAdaptiveSinkDop(false);
+            connectContext.getSessionVariable().setParallelExecInstanceNum(2);
+            assertEquals(2, rowDeltaSinkDop(unpartitioned, 0));
+        } finally {
+            connectContext.getSessionVariable().setPipelineDop(previousPipelineDop);
+            connectContext.getSessionVariable().setEnableAdaptiveSinkDop(true);
+            connectContext.getSessionVariable().setParallelExecInstanceNum(1);
+        }
+    }
+
+    private static int rowDeltaSinkDop(String sql, int pipelineSinkDop) throws Exception {
+        int previousSinkDop = connectContext.getSessionVariable().getPipelineSinkDop();
+        connectContext.getSessionVariable().setPipelineSinkDop(pipelineSinkDop);
+        try {
+            return createFragmentInstance(getIcebergUpdateExecPlan(sql).getTopFragment()).getTableSinkDop();
+        } finally {
+            // planning replaces the session variable by a copy
+            connectContext.getSessionVariable().setPipelineSinkDop(previousSinkDop);
+        }
     }
 
     private static IcebergTable lookupV2IcebergTable() {
