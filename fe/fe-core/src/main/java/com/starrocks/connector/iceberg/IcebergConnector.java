@@ -124,26 +124,19 @@ public class IcebergConnector implements Connector {
         return icebergJobPlanningExecutor;
     }
 
-<<<<<<< HEAD
     public ExecutorService buildRefreshOtherFeExecutor() {
         if (refreshOtherFeExecutor == null) {
             refreshOtherFeExecutor = newWorkerPool(catalogName + "-refresh-others-fe-iceberg-metadata-cache",
                     icebergCatalogProperties.getRefreshOtherFeIcebergCacheThreadNum());
         }
         return refreshOtherFeExecutor;
-=======
-    private ExecutorService buildBackgroundJobPlanningExecutor() {
-        if (backgroundJobPlanningExecutor == null) {
-            backgroundJobPlanningExecutor = newExitingWorkerPool(catalogName + "-background-iceberg-worker-pool",
-                    icebergCatalogProperties.getBackgroundIcebergJobPlanningThreadNum());
-        }
-        return backgroundJobPlanningExecutor;
->>>>>>> 5ee1cb0 ([BugFix] Fix Iceberg background executor leak (#79269))
     }
 
     private ExecutorService buildBackgroundJobPlanningExecutor() {
-        backgroundJobPlanningExecutor = newWorkerPool(catalogName + "-background-iceberg-worker-pool",
-                icebergCatalogProperties.getBackgroundIcebergJobPlanningThreadNum());
+        if (backgroundJobPlanningExecutor == null) {
+            backgroundJobPlanningExecutor = newWorkerPool(catalogName + "-background-iceberg-worker-pool",
+                    icebergCatalogProperties.getBackgroundIcebergJobPlanningThreadNum());
+        }
         return backgroundJobPlanningExecutor;
     }
 

@@ -57,6 +57,6 @@ public class IcebergConnectorTest {
 
         Assertions.assertTrue(executor.isShutdown());
         Assertions.assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-        Mockito.verify(metadataProcessor).unRegisterCachingIcebergCatalog(catalogName, null);
+        Mockito.verify(metadataProcessor).unRegisterCachingIcebergCatalog(catalogName);
     }
 }
