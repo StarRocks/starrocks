@@ -246,26 +246,10 @@ public class OlapTableSink extends DataSink {
         tSink.setAutomatic_bucket_size(automaticBucketSize);
         tSink.setEncryption_meta(GlobalStateMgr.getCurrentState().getKeyMgr().getCurrentKEKAsEncryptionMeta());
         tSink.setEnable_data_file_bundling(dstTable.isFileBundling());
-<<<<<<< HEAD
-=======
-        // Shared-data writers decide the physical shape of JSON columns from the table's flat_json.*
-        // properties. Carry them on the sink: the CN otherwise reads them from its tablet metadata cache
-        // and falls back to be.conf on a miss, and under light_weight_tablet_creation nothing is cached
-        // before a tablet's first publish, so every first write would ignore the table's settings.
-        if (writesToCloudNativeTable() && dstTable.getFlatJsonConfig() != null) {
-            tSink.setFlat_json_config(dstTable.getFlatJsonConfig().toTFlatJsonConfig());
-        }
-        if (writesToCloudNativeTable() && dstTable.enableTabletWriteLog()) {
-            tSink.setEnable_tablet_write_log(true);
-        }
-        if (writesToCloudNativeTable() && adaptiveLoadSpillMerge != null) {
-            tSink.setAdaptive_load_spill_merge(adaptiveLoadSpillMerge);
-        }
         if (writesToCloudNativeTable() && dstTable.getKeysType() == KeysType.PRIMARY_KEYS) {
             // Stays unset for an external table: the nodes of its cluster do not report their versions to this FE.
             tSink.setCommon_node_version(getSystemInfoService(dstTable).getCommonVersionOfAliveNodes());
         }
->>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
         tSink.setEnable_lake_per_partition_coordinator_txn_log(
                 Config.lake_enable_per_partition_coordinator_txn_log);
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);

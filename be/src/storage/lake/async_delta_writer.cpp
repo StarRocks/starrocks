@@ -537,14 +537,7 @@ StatusOr<AsyncDeltaWriterBuilder::AsyncDeltaWriterPtr> AsyncDeltaWriterBuilder::
                                           .set_bundle_writable_file_context(_bundle_writable_file_context)
                                           .set_global_dicts(_global_dicts)
                                           .set_is_multi_statements_txn(_is_multi_statements_txn)
-<<<<<<< HEAD
-=======
-                                          .set_multi_node_write(_multi_node_write)
-                                          .set_flat_json_config(_flat_json_config)
-                                          .set_enable_tablet_write_log(_enable_tablet_write_log)
-                                          .set_adaptive_load_spill_merge(_adaptive_load_spill_merge)
                                           .set_allow_separate_sort_key_spill(_allow_separate_sort_key_spill)
->>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
                                           .build());
     auto impl = new AsyncDeltaWriterImpl(std::move(writer));
     return std::make_unique<AsyncDeltaWriter>(impl);

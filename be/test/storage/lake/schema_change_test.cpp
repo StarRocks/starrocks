@@ -17,19 +17,12 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <numeric>
 #include <thread>
 
 #include "column/binary_column.h"
 #include "column/datum_tuple.h"
 #include "column/fixed_length_column.h"
-<<<<<<< HEAD
-=======
-#include "column/json_column.h"
-#include "common/config_ingest_fwd.h"
-#include "common/config_json_flat_fwd.h"
-#include "common/config_storage_fwd.h"
-#include "fs/fs_factory.h"
->>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
 #include "fs/fs_util.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/delta_writer.h"

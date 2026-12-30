@@ -190,34 +190,9 @@ message PTabletWriterOpenRequest {
         // sender 0 is not present (the driver with _sender_id==0 never routed a
         // row that triggered `_incremental_open_node_channel` onto this CN).
         optional bool enable_per_partition_coordinator = 4;
-<<<<<<< HEAD
-=======
 
-        // See TOlapTableSink.enable_multi_node_write. When true this CN receives only PART of the
-        // tablet's rows for this transaction, so the txn log its delta writer produces is a
-        // PARTIAL log. It must not be cached under the per-tablet metacache key
-        // `txn_log_location(tablet_id, txn_id)`: publish looks that key up first and would
-        // short-circuit on the partial log, silently dropping the other nodes' data.
-        optional bool multi_node_write = 5;
-        // The destination table's flat_json.* properties; absent when the table sets none. Decides
-        // the physical shape of JSON columns the delta writer produces, replacing the lookup in the
-        // tablet metadata cache (empty before a tablet's first publish under light_weight_tablet_creation).
-        optional FlatJsonConfigPB flat_json_config = 6;
-
-        // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
-        // never collides on ordinals.
-        // The destination table's enable_tablet_write_log property: its delta writers record their
-        // writes in be_tablet_write_log even when the CN's enable_tablet_write_log config is off.
-        optional bool enable_tablet_write_log = 300;
-        // See TOlapTableSink.adaptive_load_spill_merge.
-        message AdaptiveLoadSpillMerge {
-            optional int64 min_bytes = 1;
-            optional int32 tasks = 2;
-        }
-        optional AdaptiveLoadSpillMerge adaptive_load_spill_merge = 301;
         // See TOlapTableSink.common_node_version.
         optional string common_node_version = 302;
->>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
     };
 
     required PUniqueId id = 1;

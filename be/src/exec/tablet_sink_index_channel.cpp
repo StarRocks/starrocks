@@ -250,26 +250,9 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
         // false/unset, the legacy "sender_id == 0 collects all" rule is used.
         request.mutable_lake_tablet_params()->set_enable_per_partition_coordinator(
                 _parent->_enable_lake_per_partition_coordinator_txn_log);
-<<<<<<< HEAD:be/src/exec/tablet_sink_index_channel.cpp
-=======
-        // Tells the CN its delta writers only see PART of each tablet's rows, so their txn logs must
-        // not be cached under the per-tablet metacache key that publish consults first.
-        request.mutable_lake_tablet_params()->set_multi_node_write(_parent->_enable_multi_node_write);
-        if (_parent->_has_flat_json_config) {
-            request.mutable_lake_tablet_params()->mutable_flat_json_config()->CopyFrom(_parent->_flat_json_config);
-        }
-        if (_parent->_enable_tablet_write_log) {
-            request.mutable_lake_tablet_params()->set_enable_tablet_write_log(true);
-        }
-        if (_parent->_adaptive_load_spill_merge.has_value()) {
-            auto* adaptive_merge = request.mutable_lake_tablet_params()->mutable_adaptive_load_spill_merge();
-            adaptive_merge->set_min_bytes(_parent->_adaptive_load_spill_merge->min_bytes);
-            adaptive_merge->set_tasks(_parent->_adaptive_load_spill_merge->tasks);
-        }
         if (!_parent->_common_node_version.empty()) {
             request.mutable_lake_tablet_params()->set_common_node_version(_parent->_common_node_version);
         }
->>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762)):be/src/data_sink/tablet/tablet_sink_index_channel.cpp
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
     request.set_node_id(_node_id);

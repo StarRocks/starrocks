@@ -883,8 +883,6 @@ public class SystemInfoServiceTest {
             service.modifyBackendHost(clause);
         });
     }
-<<<<<<< HEAD
-=======
 
     @Test
     public void testGetCommonVersionOfAliveNodes() {
@@ -913,25 +911,4 @@ public class SystemInfoServiceTest {
         be.setVersion("");
         Assertions.assertNull(service.getCommonVersionOfAliveNodes());
     }
-
-    @Test
-    public void testLocationMatchedBackendIds() {
-        Backend be1 = new Backend(100, "originalHost", 1000);
-        be1.setLocation(Map.of("rack", "data_1"));
-
-        Backend be2 = new Backend(200, "originalHost_2", 1000);
-        be2.setLocation(Map.of("rack", "data_2"));
-
-        service.addBackend(be1);
-        service.addBackend(be2);
-        Multimap<String, String> label = HashMultimap.create();
-        label.put("rack", "data_1");
-        Assertions.assertEquals(1, service.getLocationMatchedBackendIds(label).size());
-        Multimap<String, String> empty = HashMultimap.create();
-        Assertions.assertThrows(IllegalArgumentException.class,
-                () -> service.getLocationMatchedBackendIds(empty));
-        Assertions.assertThrows(IllegalArgumentException.class,
-                () -> service.getLocationMatchedBackendIds(null));
-    }
->>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
 }
