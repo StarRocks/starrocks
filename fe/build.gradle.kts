@@ -86,6 +86,7 @@ subprojects {
         set("puppycrawl.version", "10.21.1")
         set("spark.version", "3.5.7")
         set("staros.version", "4.3-rc3")
+        set("prometheus-metrics.version", "1.10.0")
         set("thrift.version", "0.24.0")
         set("tomcat.version", "8.5.70")
         set("unboundid.ldapsdk.version", "7.0.5")
@@ -103,6 +104,8 @@ subprojects {
         // ("Skip BOMs ... as they are handled with platform()"), so an import-scope
         // BOM cannot reach this file through the `dependency sync` markers below.
         implementation(platform("io.grpc:grpc-bom:${project.ext["grpc.version"]}"))
+        // Mirrors the prometheus-metrics-bom import in fe/pom.xml (also skipped by sync_pom_to_gradle.py).
+        implementation(platform("io.prometheus:prometheus-metrics-bom:${project.ext["prometheus-metrics.version"]}"))
         // Enforce the same JUnit 5 versions as Maven (via `junit.version`) across all FE subprojects.
         testImplementation(enforcedPlatform("org.junit:junit-bom:${project.ext["junit.version"]}"))
 

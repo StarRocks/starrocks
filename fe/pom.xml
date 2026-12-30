@@ -88,6 +88,7 @@ under the License.
         <delta-kernel.version>4.5.0</delta-kernel.version>
         <iceberg.version>1.12.0</iceberg.version>
         <staros.version>4.3-rc3</staros.version>
+        <prometheus-metrics.version>1.10.0</prometheus-metrics.version>
         <!-- hadoop-azure requires no more than jetty10+ -->
         <!-- https://stackoverflow.com/questions/66713254/spark-wasb-and-jetty-11 -->
         <jetty.version>9.4.58.v20250814</jetty.version>
@@ -1516,6 +1517,17 @@ under the License.
                 <scope>import</scope>
             </dependency>
 
+            <!-- Import prometheus-metrics-bom 1.10.0 to override the 1.0.0 transitive
+                 artifacts from starcommon (eliminating prometheus-metrics-shaded-protobuf
+                 and CVE-2024-7254). -->
+            <dependency>
+                <groupId>io.prometheus</groupId>
+                <artifactId>prometheus-metrics-bom</artifactId>
+                <version>${prometheus-metrics.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
             <dependency>
                 <groupId>org.apache.arrow</groupId>
                 <artifactId>arrow-vector</artifactId>
@@ -1954,6 +1966,10 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- prometheus-metrics-shaded-protobuf 1.0.0 bundles vulnerable protobuf (CVE-2024-7254);
+                                             upgrading via prometheus-metrics-bom 1.10.0+ removes this artefact -->
+                                        <exclude>io.prometheus:prometheus-metrics-shaded-protobuf</exclude>
+                                        <exclude>io.prometheus:prometheus-metrics-*:[,1.10.0)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
