@@ -141,9 +141,7 @@ public:
     void update_data_version(int64_t version) { _data_version = version; }
 
     // At most one thread reads or writes the index proper. The publish path holds this across a whole
-    // apply. It is not merely publish-internal bookkeeping: a point lookup from the load path
-    // (DeltaWriterImpl::fill_auto_increment_id, via get_rowids_from_pkindex(need_lock=true)) contends
-    // for it, which is the reason it exists.
+    // apply.
     std::unique_ptr<std::lock_guard<std::shared_timed_mutex>> fetch_guard() {
         return std::make_unique<std::lock_guard<std::shared_timed_mutex>>(_mutex);
     }
