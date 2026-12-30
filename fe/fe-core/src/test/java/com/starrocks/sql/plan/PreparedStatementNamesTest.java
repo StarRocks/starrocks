@@ -223,6 +223,53 @@ public class PreparedStatementNamesTest extends ConnectorPlanTestBase {
 
     @ParameterizedTest
     @ValueSource(strings = {
+            "SELECT * FROM names_v PIVOT (sum(v) FOR s IN ('x', 'y')) WHERE id = ?",
+            "SELECT count(*) FROM names_v WHERE id > ? GROUP BY (SELECT max(v) FROM names_b)",
+            "SELECT count(*) FROM names_v WHERE id > ? GROUP BY ROLLUP ((SELECT max(v) FROM names_b))",
+            "SELECT count(*) FROM names_v WHERE id > ? GROUP BY CUBE ((SELECT max(v) FROM names_b))",
+            "SELECT count(*) FROM names_v WHERE id > ? GROUP BY GROUPING SETS (((SELECT max(v) FROM names_b)), ())"})
+    public void testExecuteKeepsNamesBelowPivotAndGroupByInPrepareDatabase(String query) throws Exception {
+        starRocksAssert.withDatabase("names_other");
+        try {
+            starRocksAssert.withView("CREATE VIEW names_other.names_v AS SELECT id, v, s FROM test.names_c");
+            starRocksAssert.withView("CREATE VIEW names_other.names_b AS SELECT id, v, s FROM test.names_c");
+            String expected = explain(planAlone(query, 1));
+            Prepared prepared = prepare(query);
+
+            connectContext.setDatabase("names_other");
+            for (int i = 0; i < 2; i++) {
+                String actual = explain(prepared.execute(1));
+                Assertions.assertEquals(expected, actual);
+                Assertions.assertFalse(actual.contains("TABLE: names_c"), actual);
+            }
+        } finally {
+            connectContext.setDatabase("test");
+            starRocksAssert.dropDatabase("names_other");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "(SELECT max(v) FROM names_v)",
+            "ROLLUP ((SELECT max(v) FROM names_v))",
+            "CUBE ((SELECT max(v) FROM names_v))",
+            "GROUPING SETS (((SELECT max(v) FROM names_v)), ())"})
+    public void testExecuteReadsTheCurrentViewInGroupBySubquery(String grouping) throws Exception {
+        String query = "SELECT count(*) FROM names_c WHERE id > ? GROUP BY " + grouping;
+        Prepared prepared = prepare(query);
+        Assertions.assertTrue(explain(prepared.execute(1)).contains("TABLE: names_a"));
+
+        starRocksAssert.ddl("ALTER VIEW names_v AS SELECT id, v, s FROM names_b");
+        String expected = explain(planAlone(query, 1));
+        for (int i = 0; i < 2; i++) {
+            String actual = explain(prepared.execute(1));
+            Assertions.assertEquals(expected, actual);
+            Assertions.assertTrue(actual.contains("TABLE: names_b") && !actual.contains("TABLE: names_a"), actual);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
             "SELECT id, v FROM names_a",
             "SELECT id, v FROM default_catalog.test.names_a",
             "SELECT id, v FROM names_v",

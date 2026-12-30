@@ -16,6 +16,7 @@ package com.starrocks.qe;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
+import com.starrocks.analysis.GroupByClause;
 import com.starrocks.analysis.TableName;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
@@ -23,6 +24,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AstTraverser;
 import com.starrocks.sql.ast.CTERelation;
 import com.starrocks.sql.ast.FileTableFunctionRelation;
+import com.starrocks.sql.ast.PivotRelation;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
@@ -33,6 +35,7 @@ import com.starrocks.sql.parser.SqlParser;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * The text of a prepared query, to parse it again for an EXECUTE.
@@ -130,6 +133,22 @@ class PreparedQuery {
         }
         new AstTraverser<Void, Void>() {
             @Override
+            public Void visitSelect(SelectRelation node, Void context) {
+                GroupByClause grouping = node.getGroupByClause();
+                if (node.getGroupBy() == null && grouping != null) {
+                    // Before analysis the grouping expressions are only in the parsed clause.
+                    if (grouping.getOriGroupingExprs() != null) {
+                        grouping.getOriGroupingExprs().stream().filter(Objects::nonNull).forEach(this::visit);
+                    }
+                    if (grouping.getGroupingSetList() != null) {
+                        grouping.getGroupingSetList().stream().filter(Objects::nonNull)
+                                .flatMap(List::stream).filter(Objects::nonNull).forEach(this::visit);
+                    }
+                }
+                return super.visitSelect(node, context);
+            }
+
+            @Override
             public Void visitTable(TableRelation node, Void context) {
                 tables.add(node);
                 return null;
@@ -138,6 +157,16 @@ class PreparedQuery {
             @Override
             public Void visitFileTableFunction(FileTableFunctionRelation node, Void context) {
                 tables.add(node);
+                return null;
+            }
+
+            @Override
+            public Void visitPivotRelation(PivotRelation node, Void context) {
+                if (node.getQuery() != null) {
+                    visit(node.getQuery(), context);
+                }
+                node.getAggregateFunctions().forEach(x -> visit(x.getFunctionCallExpr(), context));
+                node.getPivotValues().forEach(x -> x.getExprs().forEach(e -> visit(e, context)));
                 return null;
             }
 
