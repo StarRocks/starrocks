@@ -14,13 +14,16 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.analysis.Expr;
+import com.starrocks.analysis.FloatLiteral;
+import com.starrocks.analysis.IntLiteral;
+import com.starrocks.analysis.TableName;
 import com.starrocks.authorization.AccessController;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.ExternalAccessController;
 import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.InternalCatalog;
-import com.starrocks.catalog.TableName;
-import com.starrocks.catalog.UserIdentity;
+import com.starrocks.catalog.Type;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
@@ -29,11 +32,7 @@ import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.FloatLiteral;
-import com.starrocks.sql.ast.expression.IntLiteral;
-import com.starrocks.type.FloatType;
-import com.starrocks.type.IntegerType;
+import com.starrocks.sql.ast.UserIdentity;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -48,7 +47,7 @@ import java.util.Set;
 // An EXECUTE that reuses the cached plan does not go through StatementPlanner, which is where a query is authorized.
 public class PreparedPlanPrivilegeTest extends PlanTestBase {
     private static final String NAME = "point_query";
-    private static final Expr ONE = new IntLiteral(1, IntegerType.BIGINT);
+    private static final Expr ONE = new IntLiteral(1, Type.BIGINT);
 
     private boolean oldEnablePrepare;
     private PrepareStmt stmt;
@@ -116,7 +115,7 @@ public class PreparedPlanPrivilegeTest extends PlanTestBase {
             denied.add("v1");
             assertAccessDenied(() -> execute(ONE));
             // a parameter that the cached plan cannot take is planned from the start
-            assertAccessDenied(() -> execute(new FloatLiteral(1.0, FloatType.DOUBLE)));
+            assertAccessDenied(() -> execute(new FloatLiteral(1.0, Type.DOUBLE)));
         } finally {
             Authorizer.getInstance().setAccessControl(catalog, oldController);
         }
