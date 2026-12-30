@@ -241,7 +241,7 @@ protected:
         EXPECT_OK(file.status());
         EXPECT_OK(formats::IcebergPositionDeleteReader::read_rows(
                 file.value().get(), delete_file.path, delete_file.file_size_in_bytes, delete_file.format, 4096, "UTC",
-                FormatScannerOptions{}, nullptr, nullptr,
+                FormatScannerOptions{}, nullptr,
                 [&](const Slice& file_path, int64_t pos) { rows.emplace_back(file_path.to_string(), pos); }));
         return rows;
     }
