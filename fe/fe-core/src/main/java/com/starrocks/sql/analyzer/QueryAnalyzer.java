@@ -122,6 +122,10 @@ import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.dump.HiveMetaStoreTableDumpInfo;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
+import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.IntegerType;
@@ -437,9 +441,55 @@ public class QueryAnalyzer {
         public Void visitJoin(JoinRelation joinRelation, Scope scope) {
             Relation leftRelation = joinRelation.getLeft();
             Relation rightRelation = joinRelation.getRight();
-            joinRelation.getGeneratedExprToColumnRef().putAll(leftRelation.getGeneratedExprToColumnRef());
-            joinRelation.getGeneratedExprToColumnRef().putAll(rightRelation.getGeneratedExprToColumnRef());
+            JoinOperator joinOp = joinRelation.getJoinOp();
+            // the columns of the other side are not visible above a semi or anti join
+            if (!joinOp.isRightSemiAntiJoin()) {
+                boolean isNullExtended = joinOp.isRightOuterJoin() || joinOp.isFullOuterJoin();
+                addGeneratedExprOfJoinChild(joinRelation, leftRelation, isNullExtended, isNullExtended);
+            }
+            if (!joinOp.isLeftSemiAntiJoin()) {
+                addGeneratedExprOfJoinChild(joinRelation, rightRelation,
+                        joinOp.isAnyLeftOuterJoin() || joinOp.isFullOuterJoin(),
+                        !joinOp.isRightOuterJoin() && !joinOp.isRightSemiAntiJoin());
+            }
             return null;
+        }
+
+        private void addGeneratedExprOfJoinChild(JoinRelation joinRelation, Relation child, boolean isNullExtended,
+                                                 boolean isUsingColumnHidden) {
+            List<String> hiddenColumns = isUsingColumnHidden && joinRelation.getUsingColNames() != null ?
+                    joinRelation.getUsingColNames() : List.of();
+            for (Map.Entry<Expr, SlotRef> entry : child.getGeneratedExprToColumnRef().entrySet()) {
+                // USING outputs a column once: that of the right side for RIGHT JOIN, a new one for FULL JOIN, else that
+                // of the left side
+                if (usesAnyColumn(entry.getKey(), hiddenColumns) || usesAnyColumn(entry.getValue(), hiddenColumns)) {
+                    continue;
+                }
+                // In a row that an outer join fills with NULL the generated column is NULL. Its expression can have
+                // another value there, for example `coalesce(a, 0)` or `a is null`, so it can't be replaced.
+                if (!isNullExtended || isNullOnNullColumns(entry.getKey())) {
+                    joinRelation.getGeneratedExprToColumnRef().put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+
+        private boolean usesAnyColumn(Expr expr, List<String> columnNames) {
+            List<SlotRef> slots = Lists.newArrayList();
+            expr.collect(SlotRef.class, slots);
+            return slots.stream().anyMatch(slot -> columnNames.stream()
+                    .anyMatch(name -> name.equalsIgnoreCase(slot.getColumnName())));
+        }
+
+        private boolean isNullOnNullColumns(Expr expr) {
+            try {
+                ScalarOperator value = SqlToScalarOperatorTranslator.translateWithSlotRef(expr,
+                        slot -> ConstantOperator.createNull(slot.getType()));
+                value = new ScalarOperatorRewriter().rewrite(value, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
+                return value.isConstantNull();
+            } catch (Exception e) {
+                // unknown, so do not replace it
+                return false;
+            }
         }
 
         @Override
