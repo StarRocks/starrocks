@@ -516,12 +516,13 @@ StatusOr<bool> Tablet::_prepare_binlog_if_needed(const RowsetSharedPtr& rowset, 
     }
     std::shared_ptr<BinlogBuildResult> result = std::make_shared<BinlogBuildResult>();
     Status status = BinlogBuilder::build_duplicate_key(tablet_id(), version, rowset, status_or.value(), result.get());
-    if (!st.ok()) {
+    if (!status.ok()) {
         _binlog_manager->abort_ingestion(version, result);
         rowset->close();
-        LOG(WARNING) << "Fail to build binlog, tablet:" << tablet_id() << " rowset: " << rowset->rowset_id() << st;
-        return Status::InternalError(
-                fmt::format("Fail to build binlog for rowset {}", rowset->rowset_id().to_string()));
+        LOG(WARNING) << "Fail to build binlog, tablet:" << tablet_id() << " rowset: " << rowset->rowset_id()
+                     << ", version: " << version << ", " << status;
+        return Status::InternalError(fmt::format("Fail to build binlog for rowset {}: {}",
+                                                 rowset->rowset_id().to_string(), status.message()));
     }
     _binlog_manager->precommit_ingestion(version, result);
 
