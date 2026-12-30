@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.iceberg;
 
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
@@ -31,6 +32,7 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.BaseScalarOperatorShuttle;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
@@ -90,6 +92,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       rows the DELETE should have removed.</li>
  * </ul>
  * Both run with Iceberg function predicate pruning off and on.
+ * <p>
+ * A metadata delete with a LIKE fails in Iceberg when a p_s partition value is NULL; it must then remove nothing.
  * <p>
  * A conjunct that does not fold to a constant on some partition leaves that partition unchecked.
  */
@@ -283,6 +287,15 @@ public class IcebergPartitionPruningPropertyTest extends PlanTestBase {
         try {
             metadata.executeMetadataDelete(table, predicate, connectContext);
         } catch (Exception e) {
+            if (hasLike(predicate) && partitions.stream().anyMatch(partition -> partition.s() == null)) {
+                SKIPS.merge("metadata delete with LIKE on a NULL partition", 1, Integer::sum);
+                nativeTable.refresh();
+                try (CloseableIterable<FileScanTask> tasks = nativeTable.newScan().planFiles()) {
+                    return Iterables.size(tasks) == partitions.size() ? null
+                            : describe("failed metadata delete removed files", where, conjuncts, partitions, -1,
+                            verdicts, all, functionPruning, kept);
+                }
+            }
             return describe("metadata delete was accepted but failed: " + e.getMessage(), where, conjuncts,
                     partitions, -1, verdicts, all, functionPruning, kept);
         }
@@ -308,6 +321,11 @@ public class IcebergPartitionPruningPropertyTest extends PlanTestBase {
             }
         }
         return null;
+    }
+
+    private static boolean hasLike(ScalarOperator operator) {
+        return operator instanceof LikePredicateOperator
+                || operator.getChildren().stream().anyMatch(IcebergPartitionPruningPropertyTest::hasLike);
     }
 
     private static TestTables.TestTable createTable(String name, List<Partition> partitions) {

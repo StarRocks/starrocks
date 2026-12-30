@@ -19,11 +19,9 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
-import org.apache.iceberg.expressions.NamedReference;
 import org.apache.iceberg.expressions.Not;
 import org.apache.iceberg.expressions.Or;
 import org.apache.iceberg.expressions.UnboundPredicate;
-import org.apache.iceberg.types.Types;
 
 import java.util.List;
 
@@ -38,8 +36,11 @@ import java.util.List;
  * non-null values only: {@code NOT (c < 1)} is not TRUE on a null {@code c}. The result is TRUE only where the
  * predicate is TRUE.
  * <p>
- * Iceberg evaluates both sides of an AND, so a null check does not keep a {@code LIKE} from failing: a {@code LIKE}
- * is kept only on a required column, and otherwise the DELETE is not done on metadata.
+ * A prefix {@code LIKE} still fails on a null partition value: Iceberg's {@code ResidualEvaluator}, which
+ * {@code DeleteFiles} uses, evaluates both sides of an AND and its {@code startsWith} does not check for null. The
+ * DELETE then fails without a commit. It is not refused up front, because that would also refuse the tables without
+ * a null partition value, where it works, and a table of format version 1 or 3 has no row-level delete to fall back
+ * to.
  */
 public final class IcebergDeletePredicates {
     private IcebergDeletePredicates() {
@@ -52,35 +53,33 @@ public final class IcebergDeletePredicates {
     public static Expression convert(List<ScalarOperator> conjuncts, Schema schema) {
         Expression converted = new ScalarOperatorToIcebergExpr().convertStrict(conjuncts,
                 new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
-        return converted == null ? null : definitelyTrue(converted, schema);
+        return converted == null ? null : definitelyTrue(converted);
     }
 
     /**
-     * {@code expression} over {@code schema} restricted to where it is TRUE under SQL's three-valued logic, or null
-     * when it has a form this does not know or that Iceberg cannot evaluate on a null value.
+     * {@code expression} restricted to where it is TRUE under SQL's three-valued logic, or null when it has a form
+     * this does not know.
      */
-    static Expression definitelyTrue(Expression expression, Schema schema) {
-        return restrict(expression, schema, true);
+    static Expression definitelyTrue(Expression expression) {
+        return restrict(expression, true);
     }
 
     // Where `expression` is TRUE (positive) or FALSE (negative) for SQL, with no comparison on a null value.
-    private static Expression restrict(Expression expression, Schema schema, boolean positive) {
+    private static Expression restrict(Expression expression, boolean positive) {
         switch (expression.op()) {
             case TRUE:
                 return positive ? Expressions.alwaysTrue() : Expressions.alwaysFalse();
             case FALSE:
                 return positive ? Expressions.alwaysFalse() : Expressions.alwaysTrue();
             case NOT:
-                return restrict(((Not) expression).child(), schema, !positive);
+                return restrict(((Not) expression).child(), !positive);
             case AND: {
                 And and = (And) expression;
-                return combine(restrict(and.left(), schema, positive), restrict(and.right(), schema, positive),
-                        positive);
+                return combine(restrict(and.left(), positive), restrict(and.right(), positive), positive);
             }
             case OR: {
                 Or or = (Or) expression;
-                return combine(restrict(or.left(), schema, positive), restrict(or.right(), schema, positive),
-                        !positive);
+                return combine(restrict(or.left(), positive), restrict(or.right(), positive), !positive);
             }
             default:
                 break;
@@ -96,22 +95,9 @@ public final class IcebergDeletePredicates {
             case NOT_NAN:
                 // TRUE or FALSE on every value, null included
                 return atom;
-            case STARTS_WITH:
-            case NOT_STARTS_WITH:
-                // fails on a null value, whatever is ANDed with it
-                return isRequired(predicate, schema) ? atom : null;
             default:
-                // the null check first: Iceberg skips the comparison when it is false
                 return Expressions.and(Expressions.notNull(predicate.term()), atom);
         }
-    }
-
-    private static boolean isRequired(UnboundPredicate<?> predicate, Schema schema) {
-        if (!(predicate.term() instanceof NamedReference<?> reference)) {
-            return false;
-        }
-        Types.NestedField field = schema.caseInsensitiveFindField(reference.name());
-        return field != null && field.isRequired();
     }
 
     private static Expression combine(Expression left, Expression right, boolean and) {

@@ -59,6 +59,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -75,8 +76,7 @@ import static com.starrocks.connector.iceberg.IcebergCatalogProperties.ICEBERG_C
 
 /**
  * A metadata DELETE removes the files of the partitions its predicate is TRUE on, and keeps those it is FALSE or NULL
- * on: Iceberg's own evaluation takes {@code null < 1} and {@code null != 1} as true and fails on {@code LIKE} over a
- * null value.
+ * on: Iceberg's own evaluation takes {@code null < 1} and {@code null != 1} as true.
  */
 public class IcebergDeletePredicatesTest extends PlanTestBase {
     private static final String CATALOG_NAME = "iceberg_catalog";
@@ -127,10 +127,59 @@ public class IcebergDeletePredicatesTest extends PlanTestBase {
     }
 
     @Test
-    public void testLikeOnNullableColumnIsNotDeletedOnMetadata() throws Exception {
-        // Iceberg fails on LIKE over a NULL partition value: the DELETE goes row by row instead
-        Assertions.assertEquals(NOT_ON_METADATA,
-                remainingAfterDelete(new LikePredicateOperator(P_S, ConstantOperator.createVarchar("a%"))));
+    public void testLikeOnNullableColumnIsDeletedOnMetadata() throws Exception {
+        // a nullable column without a NULL partition value: every format version deletes on metadata. Versions 1 and
+        // 3 have no row-level delete to fall back to.
+        ScalarOperator like = new LikePredicateOperator(P_S, ConstantOperator.createVarchar("a%"));
+        List<Object[]> partitions = List.of(new Object[] {"abc", 1}, new Object[] {"b", 2}, new Object[] {"abc", null});
+        for (int version = 1; version <= 3; version++) {
+            Assertions.assertEquals("[b/2]", remainingAfterDelete(newTable(SPEC, version, partitions), like));
+        }
+    }
+
+    @Test
+    public void testLikeOnNullPartitionRemovesNothing() {
+        // Iceberg's startsWith fails on a NULL partition value: the DELETE fails and no file is removed
+        IcebergTable table = newTable();
+        ScalarOperator like = new LikePredicateOperator(P_S, ConstantOperator.createVarchar("a%"));
+        Assertions.assertTrue(newMetadata().canDeleteUsingMetadata(table, like));
+        Assertions.assertThrows(Exception.class,
+                () -> newMetadata().executeMetadataDelete(table, like, connectContext));
+        Assertions.assertEquals("[abc/1, abc/null, b/2, null/3]", remaining(table));
+    }
+
+    @Test
+    public void testLikeKeepsNullTruncatedPartition() throws Exception {
+        // on truncate[2], LIKE 'ab%' becomes `= 'ab'` on the partition value, which does not fail on NULL
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).truncate("p_s", 2).identity("p_i").build();
+        ScalarOperator like = new LikePredicateOperator(P_S, ConstantOperator.createVarchar("ab%"));
+        List<Object[]> partitions = List.of(new Object[] {"ab", 1}, new Object[] {"b", 2}, new Object[] {null, 3});
+        for (int version = 1; version <= 3; version++) {
+            Assertions.assertEquals("[b/2, null/3]", remainingAfterDelete(newTable(spec, version, partitions), like));
+        }
+    }
+
+    @Test
+    public void testNotLikeIsNotDeletedOnMetadata() throws Exception {
+        // the conversion to an Iceberg expression refuses a LIKE under NOT
+        Assertions.assertEquals(NOT_ON_METADATA, remainingAfterDelete(new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.NOT,
+                new LikePredicateOperator(P_S, ConstantOperator.createVarchar("a%")))));
+    }
+
+    @Test
+    public void testUndecidedCastWithoutRowLevelDelete() throws Exception {
+        // CAST('abc' AS DATE) = '2024-01-01' is not folded on the FE. Version 2 deletes row by row; versions 1 and 3
+        // cannot, and still remove the partition the predicate is TRUE on
+        ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.EQ, new CastOperator(DateType.DATE, P_S),
+                ConstantOperator.createDate(LocalDate.of(2024, 1, 1).atStartOfDay()));
+        List<Object[]> partitions = List.of(new Object[] {"2024-01-01", 1}, new Object[] {"2024-01-02", 2},
+                new Object[] {"abc", 3}, new Object[] {null, 4});
+        Assertions.assertEquals(NOT_ON_METADATA, remainingAfterDelete(newTable(SPEC, 2, partitions), predicate));
+        for (int version : new int[] {1, 3}) {
+            Assertions.assertEquals("[2024-01-02/2, abc/3, null/4]",
+                    remainingAfterDelete(newTable(SPEC, version, partitions), predicate));
+        }
     }
 
     @Test
@@ -233,37 +282,39 @@ public class IcebergDeletePredicatesTest extends PlanTestBase {
 
     @Test
     public void testDefinitelyTrue() {
-        Schema schema = new Schema(Types.NestedField.optional(1, "c", Types.IntegerType.get()),
-                Types.NestedField.required(2, "r", Types.StringType.get()),
-                Types.NestedField.optional(3, "o", Types.StringType.get()));
         Assertions.assertEquals(Expressions.and(Expressions.notNull("c"), Expressions.lessThan("c", 1)).toString(),
-                IcebergDeletePredicates.definitelyTrue(Expressions.lessThan("c", 1), schema).toString());
+                IcebergDeletePredicates.definitelyTrue(Expressions.lessThan("c", 1)).toString());
         Assertions.assertEquals(
                 Expressions.and(Expressions.notNull("c"), Expressions.greaterThanOrEqual("c", 1)).toString(),
-                IcebergDeletePredicates.definitelyTrue(Expressions.not(Expressions.lessThan("c", 1)), schema).toString());
+                IcebergDeletePredicates.definitelyTrue(Expressions.not(Expressions.lessThan("c", 1))).toString());
         Assertions.assertEquals(Expressions.or(Expressions.isNull("c"),
                         Expressions.and(Expressions.notNull("c"), Expressions.notEqual("c", 1))).toString(),
                 IcebergDeletePredicates.definitelyTrue(Expressions.not(Expressions.and(Expressions.notNull("c"),
-                        Expressions.equal("c", 1))), schema).toString());
+                        Expressions.equal("c", 1)))).toString());
         Assertions.assertEquals(Expressions.alwaysFalse(),
-                IcebergDeletePredicates.definitelyTrue(Expressions.not(Expressions.alwaysTrue()), schema));
-        // LIKE: kept on a required column, not done on metadata over a nullable one
-        Assertions.assertEquals(Expressions.startsWith("r", "a").toString(),
-                IcebergDeletePredicates.definitelyTrue(Expressions.startsWith("r", "a"), schema).toString());
-        Assertions.assertNull(IcebergDeletePredicates.definitelyTrue(Expressions.startsWith("o", "a"), schema));
-        Assertions.assertNull(IcebergDeletePredicates.definitelyTrue(
-                Expressions.not(Expressions.startsWith("o", "a")), schema));
+                IcebergDeletePredicates.definitelyTrue(Expressions.not(Expressions.alwaysTrue())));
+        Assertions.assertEquals(Expressions.and(Expressions.notNull("o"), Expressions.startsWith("o", "a")).toString(),
+                IcebergDeletePredicates.definitelyTrue(Expressions.startsWith("o", "a")).toString());
+        Assertions.assertEquals(
+                Expressions.and(Expressions.notNull("o"), Expressions.notStartsWith("o", "a")).toString(),
+                IcebergDeletePredicates.definitelyTrue(Expressions.not(Expressions.startsWith("o", "a"))).toString());
     }
 
     // The partitions whose file is left after a metadata DELETE with `predicate`, as "p_s/p_i", or NOT_ON_METADATA.
     private static String remainingAfterDelete(ScalarOperator predicate) throws Exception {
-        IcebergTable table = newTable();
+        return remainingAfterDelete(newTable(), predicate);
+    }
+
+    private static String remainingAfterDelete(IcebergTable table, ScalarOperator predicate) {
         IcebergMetadata metadata = newMetadata();
         if (!metadata.canDeleteUsingMetadata(table, predicate)) {
             return NOT_ON_METADATA;
         }
         metadata.executeMetadataDelete(table, predicate, connectContext);
+        return remaining(table);
+    }
 
+    private static String remaining(IcebergTable table) {
         org.apache.iceberg.Table nativeTable = table.getNativeTable();
         nativeTable.refresh();
         TreeSet<String> remaining = new TreeSet<>();
@@ -272,18 +323,25 @@ public class IcebergDeletePredicatesTest extends PlanTestBase {
                 remaining.add(task.file().partition().get(0, String.class) + "/"
                         + task.file().partition().get(1, Integer.class));
             }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
         return remaining.toString();
     }
 
     private static IcebergTable newTable() {
-        TestTables.TestTable nativeTable = TestTables.create(temporary, "delete_" + tables++, SCHEMA, SPEC, 2);
+        return newTable(SPEC, 2, PARTITIONS);
+    }
+
+    private static IcebergTable newTable(PartitionSpec spec, int formatVersion, List<Object[]> partitions) {
+        TestTables.TestTable nativeTable =
+                TestTables.create(temporary, "delete_" + tables++, SCHEMA, spec, formatVersion);
         var append = nativeTable.newAppend();
-        for (int p = 0; p < PARTITIONS.size(); p++) {
-            PartitionData data = new PartitionData(SPEC.partitionType());
-            data.set(0, PARTITIONS.get(p)[0]);
-            data.set(1, PARTITIONS.get(p)[1]);
-            append.appendFile(DataFiles.builder(SPEC).withPath("/delete/data-" + p + ".parquet")
+        for (int p = 0; p < partitions.size(); p++) {
+            PartitionData data = new PartitionData(spec.partitionType());
+            data.set(0, partitions.get(p)[0]);
+            data.set(1, partitions.get(p)[1]);
+            append.appendFile(DataFiles.builder(spec).withPath("/delete/data-" + p + ".parquet")
                     .withFileSizeInBytes(100).withRecordCount(10).withPartition(data).build());
         }
         append.commit();

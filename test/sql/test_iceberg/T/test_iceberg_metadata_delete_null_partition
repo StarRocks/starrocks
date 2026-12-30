@@ -38,10 +38,10 @@ function: assert_explain_contains("delete from iceberg_del_null_${uuid0}.db_${uu
 delete from iceberg_del_null_${uuid0}.db_${uuid0}.t5 where p_i is null or p_i > 3;
 select * from iceberg_del_null_${uuid0}.db_${uuid0}.t5 order by id;
 
--- A prefix LIKE on a nullable partition column is deleted row by row
+-- A prefix LIKE on a nullable partition column without a NULL value is a metadata delete
 create table iceberg_del_null_${uuid0}.db_${uuid0}.t6 (id INT, p_s STRING, p_i INT) PARTITION BY (p_s, p_i);
-insert into iceberg_del_null_${uuid0}.db_${uuid0}.t6 values (1, 'abc', 1), (2, 'b', 2), (3, NULL, 3), (4, 'abc', NULL), (5, 'a', 4), (6, '2024-01-01', 6);
-function: assert_explain_not_contains("delete from iceberg_del_null_${uuid0}.db_${uuid0}.t6 where p_s like 'a%'", "ICEBERG METADATA DELETE")
+insert into iceberg_del_null_${uuid0}.db_${uuid0}.t6 values (1, 'abc', 1), (2, 'b', 2), (3, 'c', 3), (4, 'abc', NULL), (5, 'a', 4), (6, '2024-01-01', 6);
+function: assert_explain_contains("delete from iceberg_del_null_${uuid0}.db_${uuid0}.t6 where p_s like 'a%'", "ICEBERG METADATA DELETE")
 delete from iceberg_del_null_${uuid0}.db_${uuid0}.t6 where p_s like 'a%';
 select * from iceberg_del_null_${uuid0}.db_${uuid0}.t6 order by id;
 

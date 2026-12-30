@@ -663,8 +663,9 @@ public class IcebergMetadata implements ConnectorMetadata {
             }
             // executeMetadataDelete removes the files the residual is TRUE on and keeps those it is FALSE or NULL on.
             // A file it cannot decide on (e.g. CAST('a' AS DATE) IS NULL, which the FE does not fold, or a NULL
-            // partition value) would be kept although the DELETE may have to remove its rows: delete row by row.
-            if (hasUndecidedFile(icebergTable, pushableExpr, residual.residual)) {
+            // partition value) would be kept although the DELETE may have to remove its rows: delete row by row. Only
+            // format version 2 has row-level deletes; on the others the DELETE keeps removing the files it can decide.
+            if (hasRowLevelDelete(icebergTable) && hasUndecidedFile(icebergTable, pushableExpr, residual.residual)) {
                 return false;
             }
             // Whole predicate is partition level and deterministic; the matching partitions are deleted
@@ -791,6 +792,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                         "convertible to an Iceberg expression", dbName, tableName);
             }
             int matchedFiles = 0;
+            int undecidedFiles = 0;
             try (CloseableIterable<FileScanTask> tasks = nativeTbl.newScan()
                     .filter(pushableExpr).caseSensitive(false).ignoreResiduals().planFiles();
                     CloseableIterator<FileScanTask> taskIterator = tasks.iterator()) {
@@ -801,6 +803,10 @@ public class IcebergMetadata implements ConnectorMetadata {
                         deleteFiles.deleteFile(task.file());
                         matchedFiles++;
                     } else if (PartitionCastPredicatePruner.partitionMayMatch(residual.residual, partitionValues)) {
+                        if (!hasRowLevelDelete(icebergTable)) {
+                            undecidedFiles++;
+                            continue;
+                        }
                         // a file added after planning (see canDeleteUsingMetadata): fail rather than keep its rows
                         ConnectorMetricsMgr.increaseDeleteTotalFail(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
                                 "Predicate cannot be decided on a partition for metadata delete", deleteType);
@@ -816,6 +822,10 @@ public class IcebergMetadata implements ConnectorMetadata {
                         System.currentTimeMillis() - startMs, deleteType);
                 throw new StarRocksConnectorException("Failed to plan files for metadata delete on %s.%s: %s",
                         dbName, tableName, e.getMessage());
+            }
+            if (undecidedFiles > 0) {
+                LOG.warn("Metadata delete on {}.{} kept {} files whose partition the predicate cannot be decided on",
+                        dbName, tableName, undecidedFiles);
             }
             if (matchedFiles == 0) {
                 // No partition matched the residual -> nothing to delete; do not commit an empty snapshot.
@@ -885,6 +895,12 @@ public class IcebergMetadata implements ConnectorMetadata {
     private void invalidateCachedTableEverywhere(String dbName, String tableName) {
         invalidateCacheAfterCommit(dbName, tableName);
         notifyOthersFeTableChanged(dbName, tableName);
+    }
+
+    // Whether StarRocks can delete single rows of the table (see DeletePlanner): version 1 has no delete files, and
+    // version 3 needs deletion vectors.
+    private static boolean hasRowLevelDelete(IcebergTable table) {
+        return table.getFormatVersion() == 2;
     }
 
     // Whether a file kept by `pushableExpr` has a partition the residual conjuncts are neither definitely TRUE nor
