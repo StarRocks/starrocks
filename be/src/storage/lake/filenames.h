@@ -181,8 +181,8 @@ inline std::string extract_uuid_from(std::string_view file_name) {
 
     std::string_view extension = file_name.substr(dot_pos);
 
-    // sst file: uuid.sst
-    if (extension == ".sst") {
+    // SST files may have a transaction prefix after replication.
+    if (extension == ".sst" && (file_name.size() < 17 || file_name[16] != '_')) {
         return std::string(file_name.substr(0, dot_pos));
     }
 
@@ -197,7 +197,8 @@ inline std::string extract_uuid_from(std::string_view file_name) {
     }
 
     // check extension
-    if (extension != ".dat" && extension != ".del" && extension != ".delvec" && extension != ".cols") {
+    if (extension != ".dat" && extension != ".del" && extension != ".delvec" && extension != ".cols" &&
+        extension != ".sst") {
         return {};
     }
 
@@ -213,15 +214,11 @@ inline std::string extract_uuid_from(std::string_view file_name) {
     return std::string(file_name.substr(uuid_start, uuid_length));
 }
 
-// Helper function to generate a new filename from old filename, which is used in shared-data cross cluster migration
+// Helper function to generate a new filename from old filename, which is used in shared-data cross cluster migration.
+// Newly copied SSTs are also scoped by txn_id so retries never share destination paths with an aborted worker's cleanup.
 inline std::string gen_filename_from(int64_t txn_id, std::string_view old_file_name) {
-    if (is_sst(old_file_name)) {
-        // sst file's name will keep no change,
-        return std::string(old_file_name);
-    }
-
-    if (UNLIKELY(!is_segment(old_file_name) && !is_del(old_file_name) && !is_delvec(old_file_name)) &&
-        !is_cols(old_file_name)) {
+    if (UNLIKELY(!is_segment(old_file_name) && !is_del(old_file_name) && !is_delvec(old_file_name) &&
+                 !is_cols(old_file_name) && !is_sst(old_file_name))) {
         // not a valid file
         return {};
     }
