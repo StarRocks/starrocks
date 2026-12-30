@@ -2145,7 +2145,8 @@ TEST_F(AggStateFunctionsTest, test_agg_state_if_skips_rejected_rows) {
     auto func = get_aggregate_function("array_agg", TYPE_INT, TYPE_ARRAY, true);
     ASSERT_NE(func, nullptr);
     AggStateDesc agg_state_desc("array_agg", array_int_type, {TYPE_INT_DESC}, true, 1);
-    AggStateIf if_func(agg_state_desc, func);
+    std::unique_ptr<AggStateIf> if_func_holder(AggStateIf::make(agg_state_desc, func));
+    const AggStateIf& if_func = *if_func_holder;
 
     // Rows 0 and 2 pass the predicate: the value 1 and a NULL value.
     ColumnPtr values = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 0, 4}, {0, 0, 1, 0});
@@ -2190,7 +2191,8 @@ static void check_agg_state_if_paths(const std::string& name, const TypeDescript
     AggStateDesc desc(name, ret_type, arg_types, true, 7);
     const AggregateFunction* func = get_aggregate_function(desc);
     ASSERT_NE(func, nullptr);
-    AggStateIf if_func(desc, func);
+    std::unique_ptr<AggStateIf> if_func_holder(AggStateIf::make(desc, func));
+    const AggStateIf& if_func = *if_func_holder;
 
     const size_t num_rows = args[0]->size();
     std::vector<const Column*> columns;
@@ -2258,7 +2260,8 @@ TEST_F(AggStateFunctionsTest, test_agg_state_if_count_streaming) {
         AggStateDesc desc("count", TYPE_BIGINT_DESC, arg_types, nullable, 7);
         const AggregateFunction* func = get_aggregate_function(desc);
         ASSERT_NE(func, nullptr);
-        AggStateIf if_func(desc, func);
+        std::unique_ptr<AggStateIf> if_func_holder(AggStateIf::make(desc, func));
+        const AggStateIf& if_func = *if_func_holder;
         const size_t num_rows = 6;
         Columns srcs{ColumnHelper::create_const_column<TYPE_TINYINT>(1, num_rows),
                      build_predicate({1, 0, 1, 1, 0, 1}, {0, 0, 0, 1, 0, 0})};

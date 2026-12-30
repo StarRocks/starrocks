@@ -30,7 +30,6 @@
 #include "column/column_helper.h"
 #include "column/nullable_column.h"
 #include "exprs/agg/approx_top_k.h"
-#include "exprs/agg/helpers/null_mask.h"
 #include "exprs/agg/maxmin.h"
 #include "exprs/function_context.h"
 #include "exprs/function_helper.h"
@@ -141,18 +140,6 @@ public:
     // A nested state that never turns NULL (approx_top_k, the array_agg window states) is handed the NULL rows too.
     bool skips_rows_with_null_first_argument() const override {
         return IgnoreNull && !IsNeverNullFunctionState<NestedState>;
-    }
-
-    // Such a wrapper turns a row whose first argument is NULL into a NULL intermediate without serializing it.
-    void convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
-                                              NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
-        if (!skips_rows_with_null_first_argument() || !dst->is_nullable()) {
-            AggregateFunction::convert_to_serialize_format_skipping(ctx, src, chunk_size, std::move(skipped), dst);
-            return;
-        }
-        Columns args = src;
-        args[0] = agg_helpers::add_nulls(chunk_size, src[0].get(), std::move(skipped));
-        this->convert_to_serialize_format(ctx, args, chunk_size, dst);
     }
 
     // Delegate to the wrapped function: it is the nested aggregate (e.g. bitmap_union_count) that declares

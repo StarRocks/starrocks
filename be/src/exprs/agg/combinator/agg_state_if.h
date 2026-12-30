@@ -19,7 +19,9 @@
 #include <vector>
 
 #include "base/simd/simd.h"
+#include "column/array_column.h"
 #include "column/column_helper.h"
+#include "column/struct_column.h"
 #include "exprs/agg/aggregate.h"
 #include "exprs/agg/combinator/agg_state_combinator.h"
 #include "exprs/agg/helpers/null_mask.h"
@@ -34,12 +36,16 @@
 namespace starrocks {
 struct AggStateIfState {};
 
-class AggStateIf final : public AggStateCombinator<AggStateIfState, AggStateIf> {
+class AggStateIf : public AggStateCombinator<AggStateIfState, AggStateIf> {
 public:
     AggStateIf(AggStateDesc agg_state_desc, const AggregateFunction* function)
             : AggStateCombinator(std::move(agg_state_desc), function) {
         DCHECK(_function != nullptr);
     }
+
+    // The _if combinator of `function`: the plain one, or the one that knows the empty-group intermediate of a
+    // function whose merge doesn't skip NULL intermediates.
+    static AggStateIf* make(AggStateDesc agg_state_desc, const AggregateFunction* function);
 
     void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
                 size_t row_num) const override {
@@ -61,8 +67,7 @@ public:
                                      MutableColumnPtr& dst) const override {
         const size_t num_args = ctx->get_num_args();
         Columns args(srcs.begin(), srcs.begin() + num_args);
-        _function->convert_to_serialize_format_skipping(ctx, args, chunk_size,
-                                                        build_rejected_rows(chunk_size, srcs[num_args].get()), dst);
+        convert_with_rejected_rows(ctx, args, chunk_size, build_rejected_rows(chunk_size, srcs[num_args].get()), dst);
     }
 
     void finalize_to_column(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
@@ -149,7 +154,44 @@ public:
 
     std::string get_name() const override { return "agg_state_if"; }
 
+protected:
+    // A rejected row becomes a NULL intermediate, which the merge of most functions skips. If the nested function
+    // turns a row whose argument at _masked_argument is NULL into one, that argument is made NULL in the rejected
+    // rows, which saves serializing them. Else the rows are serialized, then the rejected ones made NULL.
+    virtual void convert_with_rejected_rows(FunctionContext* ctx, Columns& args, size_t chunk_size,
+                                            NullColumn::MutablePtr rejected_rows, MutableColumnPtr& dst) const {
+        if (_masked_argument >= 0 && dst->is_nullable()) {
+            args[_masked_argument] =
+                    agg_helpers::add_nulls(chunk_size, args[_masked_argument].get(), std::move(rejected_rows));
+            _function->convert_to_serialize_format(ctx, args, chunk_size, dst);
+            return;
+        }
+        _function->convert_to_serialize_format(ctx, args, chunk_size, dst);
+        if (!dst->is_nullable()) {
+            const size_t num_rows = dst->size();
+            dst = NullableColumn::create(std::move(dst), NullColumn::create(num_rows, 0));
+        }
+        auto* nullable_dst = down_cast<NullableColumn*>(dst.get());
+        auto& nulls = nullable_dst->null_column_data();
+        DCHECK_GE(nulls.size(), chunk_size);
+        uint8_t* __restrict tail = nulls.data() + nulls.size() - chunk_size;
+        const uint8_t* __restrict rejected = rejected_rows->get_data().data();
+        for (size_t i = 0; i < chunk_size; ++i) {
+            tail[i] |= rejected[i];
+        }
+        nullable_dst->update_has_null();
+    }
+
 private:
+    // The nullable wrapper of a function that skips NULL rows makes such a row a NULL intermediate, and max_by/min_by
+    // do so for a row whose key (the second argument) is NULL.
+    int masked_argument() const {
+        if (_skips_null_rows) {
+            return 0;
+        }
+        return _function->get_name() == "maxmin_by" ? 1 : -1;
+    }
+
     // Flags the rows whose predicate is false or NULL with 1 (the update_batch_selectively convention, where 0 means
     // the row is aggregated), in a null column, ready to become an argument's.
     static NullColumn::MutablePtr build_rejected_rows(size_t chunk_size, const Column* predicate) {
@@ -196,5 +238,93 @@ private:
     };
 
     const bool _skips_null_rows = _function->skips_rows_with_null_first_argument();
+    const int _masked_argument = masked_argument();
 };
+
+// count merges the intermediate counts whatever their NULL flags: a rejected row counts 0.
+class AggStateIfCount final : public AggStateIf {
+public:
+    using AggStateIf::AggStateIf;
+
+protected:
+    void convert_with_rejected_rows(FunctionContext* ctx, Columns& args, size_t chunk_size,
+                                    NullColumn::MutablePtr rejected_rows, MutableColumnPtr& dst) const override {
+        _function->convert_to_serialize_format(ctx, args, chunk_size, dst);
+        auto& counts = down_cast<Int64Column*>(ColumnHelper::get_data_column(dst.get()))->get_data();
+        int64_t* __restrict tail = counts.data() + counts.size() - chunk_size;
+        const uint8_t* __restrict rejected = rejected_rows->get_data().data();
+        for (size_t i = 0; i < chunk_size; ++i) {
+            tail[i] = rejected[i] ? 0 : tail[i];
+        }
+    }
+};
+
+// array_agg (v2) merges the arrays of a row whatever its NULL flag: a rejected row gets empty arrays.
+class AggStateIfArrayAgg final : public AggStateIf {
+public:
+    using AggStateIf::AggStateIf;
+
+protected:
+    void convert_with_rejected_rows(FunctionContext* ctx, Columns& args, size_t chunk_size,
+                                    NullColumn::MutablePtr rejected_rows, MutableColumnPtr& dst) const override {
+        const auto& rejected = rejected_rows->get_data();
+        if (SIMD::count_nonzero(rejected) == 0) {
+            _function->convert_to_serialize_format(ctx, args, chunk_size, dst);
+            return;
+        }
+        std::vector<uint32_t> kept;
+        kept.reserve(chunk_size);
+        for (size_t i = 0; i < chunk_size; ++i) {
+            if (!rejected[i]) {
+                kept.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        const auto num_kept = static_cast<uint32_t>(kept.size());
+
+        // One array per argument, as ArrayAggAggregateFunctionV2::convert_to_serialize_format() builds them.
+        auto* struct_column = down_cast<StructColumn*>(ColumnHelper::get_data_column(dst.get()));
+        DCHECK_EQ(args.size(), struct_column->fields_size());
+        if (dst->is_nullable()) {
+            auto& nulls = down_cast<NullableColumn*>(dst.get())->null_column_data();
+            nulls.resize(nulls.size() + chunk_size, 0);
+        }
+        for (size_t j = 0; j < struct_column->fields_size(); ++j) {
+            auto* field_column = struct_column->field_column_raw_ptr(j);
+            auto* array_column = down_cast<ArrayColumn*>(ColumnHelper::get_data_column(field_column));
+            if (field_column->is_nullable()) {
+                auto& nulls = down_cast<NullableColumn*>(field_column)->null_column_data();
+                nulls.resize(nulls.size() + chunk_size, 0);
+            }
+            auto* element_column = array_column->elements_column_raw_ptr();
+            const Column* arg = args[j].get();
+            if (arg->only_null()) {
+                element_column->append_nulls(num_kept);
+            } else if (arg->is_constant()) {
+                element_column->append_value_multiple_times(*down_cast<const ConstColumn*>(arg)->data_column(), 0,
+                                                            num_kept);
+            } else {
+                element_column->append_selective(*arg, kept.data(), 0, num_kept);
+            }
+            auto& offsets = array_column->offsets_column_raw_ptr()->get_data();
+            const size_t base = offsets.size();
+            offsets.resize(base + chunk_size);
+            auto offset = offsets[base - 1];
+            for (size_t i = 0; i < chunk_size; ++i) {
+                offset += !rejected[i];
+                offsets[base + i] = offset;
+            }
+        }
+    }
+};
+
+inline AggStateIf* AggStateIf::make(AggStateDesc agg_state_desc, const AggregateFunction* function) {
+    const std::string name = function->get_name();
+    if (name == "count" || name == "count_nullable") {
+        return new AggStateIfCount(std::move(agg_state_desc), function);
+    }
+    if (name == "array_agg2") {
+        return new AggStateIfArrayAgg(std::move(agg_state_desc), function);
+    }
+    return new AggStateIf(std::move(agg_state_desc), function);
+}
 } // namespace starrocks

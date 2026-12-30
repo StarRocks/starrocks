@@ -25,7 +25,6 @@
 #include "column/vectorized_fwd.h"
 #include "exprs/agg/aggregate.h"
 #include "exprs/agg/aggregate_traits.h"
-#include "exprs/agg/helpers/null_mask.h"
 #include "gutil/casts.h"
 #include "types/logical_type.h"
 
@@ -487,15 +486,6 @@ public:
         }
     }
 
-    // A skipped row gets a NULL key, which convert_to_serialize_format() turns into a NULL intermediate without
-    // serializing the row.
-    void convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
-                                              NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
-        Columns args = src;
-        args[1] = agg_helpers::add_nulls(chunk_size, src[1].get(), std::move(skipped));
-        convert_to_serialize_format(ctx, args, chunk_size, dst);
-    }
-
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
                                      MutableColumnPtr& dst) const override {
         if (src[1]->only_null()) {
@@ -745,15 +735,6 @@ public:
             auto* column = down_cast<BinaryColumn*>(to);
             column->append(Slice(buffer.data(), buffer.size()));
         }
-    }
-
-    // A skipped row gets a NULL key, which convert_to_serialize_format() turns into a NULL intermediate without
-    // serializing the row.
-    void convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
-                                              NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
-        Columns args = src;
-        args[1] = agg_helpers::add_nulls(chunk_size, src[1].get(), std::move(skipped));
-        convert_to_serialize_format(ctx, args, chunk_size, dst);
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
