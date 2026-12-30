@@ -147,7 +147,7 @@ public class LakeReplicationJobTest {
 
         new MockUp<ReplicationMgr>() {
             @Mock
-            protected void runAfterLeaseValid() {
+            protected void runAfterCatalogReady() {
             }
         };
 

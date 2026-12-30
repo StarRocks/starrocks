@@ -2700,8 +2700,7 @@ TEST_F(LakeReplicationRemoteStorageTest, UnprefixedSstRetryIsNotDeletedByAborted
     old_request.__set_virtual_tablet_id(_virtual_tablet_id + 90);
 
     Status old_status;
-    std::thread old_worker(
-            [&] { old_status = _replication_txn_manager->replicate_lake_remote_storage(old_request, nullptr); });
+    std::thread old_worker([&] { old_status = _replication_txn_manager->replicate_lake_remote_storage(old_request); });
 
     // Wait until the old worker has copied sst1 and recorded its destination for cleanup.
     old_copied_sst1.wait();
@@ -2710,7 +2709,7 @@ TEST_F(LakeReplicationRemoteStorageTest, UnprefixedSstRetryIsNotDeletedByAborted
     auto retry_request = build_request(false /* with_full_path */);
     retry_request.__set_transaction_id(retry_txn_id);
     retry_request.__set_virtual_tablet_id(_virtual_tablet_id + 90);
-    ASSERT_OK(_replication_txn_manager->replicate_lake_remote_storage(retry_request, nullptr));
+    ASSERT_OK(_replication_txn_manager->replicate_lake_remote_storage(retry_request));
 
     // Now fail the old worker so its deferred cleanup runs.
     PFailPointTriggerMode trigger_mode;
@@ -2725,7 +2724,7 @@ TEST_F(LakeReplicationRemoteStorageTest, UnprefixedSstRetryIsNotDeletedByAborted
     (void)update_master_info(original_master_info);
     EXPECT_TRUE(old_status.is_internal_error()) << old_status;
 
-    StorageEngine::instance()->wait_storage_cleanup_tasks();
+    ExecEnv::GetInstance()->delete_file_thread_pool()->wait();
     const auto old_sst1_path = _tablet_mgr->segment_location(_target_tablet_id, gen_filename_from(old_txn_id, sst1));
     const auto retry_sst1_path =
             _tablet_mgr->segment_location(_target_tablet_id, gen_filename_from(retry_txn_id, sst1));
@@ -2733,7 +2732,7 @@ TEST_F(LakeReplicationRemoteStorageTest, UnprefixedSstRetryIsNotDeletedByAborted
     EXPECT_FALSE(fs::path_exist(old_sst1_path));
     ASSERT_TRUE(fs::path_exist(retry_sst1_path));
 
-    ASSIGN_OR_ABORT(auto local_fs, FileSystemFactory::CreateSharedFromString(retry_sst1_path));
+    ASSIGN_OR_ABORT(auto local_fs, FileSystem::CreateSharedFromString(retry_sst1_path));
     ASSIGN_OR_ABORT(auto retry_input, local_fs->new_random_access_file(retry_sst1_path));
     ASSIGN_OR_ABORT(auto retry_contents, retry_input->read_all());
     EXPECT_EQ(payload, retry_contents);
