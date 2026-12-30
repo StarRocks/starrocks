@@ -65,7 +65,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.StampedLock;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
@@ -89,7 +90,11 @@ public class StarOSAgent {
     protected Map<String, Long> workerToId;
     // The value of this map is the id of backends or compute nodes
     protected Map<Long, Long> workerToNode;
-    protected ReentrantReadWriteLock rwLock;
+    // Not a ReentrantReadWriteLock: its readLock().lock() counts the reader first and allocates the thread's hold counter
+    // afterwards. An OutOfMemoryError in between leaves a read lock that nobody owns and nobody can release, and every
+    // writer, then every reader, waits forever. StampedLock allocates nothing once the lock is taken.
+    // It is not reentrant: never take this lock while holding it.
+    protected final ReadWriteLock rwLock;
 
     // NOTE: a simple record to return shard group infos and next shard group id when listing shard groups.
     // This is used to avoid the difficulty of mocking an interface with returned type of `Pair`, throwing
@@ -101,7 +106,7 @@ public class StarOSAgent {
         serviceId = "";
         workerToId = Maps.newHashMap();
         workerToNode = Maps.newHashMap();
-        rwLock = new ReentrantReadWriteLock();
+        rwLock = new StampedLock().asReadWriteLock();
     }
 
     public boolean init(StarManagerServer server) {
