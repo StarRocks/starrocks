@@ -11,7 +11,7 @@ on:
 
 jobs:
   notification-checker:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-quick]
     name: RUN
 
     steps:
