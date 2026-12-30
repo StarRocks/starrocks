@@ -16,11 +16,7 @@ package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.FeConstants;
-<<<<<<< HEAD
-=======
 import com.starrocks.connector.iceberg.IcebergDeleteSchema;
-import com.starrocks.connector.iceberg.MockIcebergMetadata;
->>>>>>> c62b3c0 ([BugFix] Fix late materialization on Iceberg v3 tables with equality deletes (#88675))
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -32,14 +28,10 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-<<<<<<< HEAD
-public class GlobalLateMaterializationIcebergTest extends ConnectorPlanTestBase {
-=======
 import java.util.List;
 import java.util.Set;
 
-public class GlobalLateMaterializationIcebergTest extends PlanTestBase {
->>>>>>> c62b3c0 ([BugFix] Fix late materialization on Iceberg v3 tables with equality deletes (#88675))
+public class GlobalLateMaterializationIcebergTest extends ConnectorPlanTestBase {
 
     @BeforeAll
     public static void beforeClass() throws Exception {
