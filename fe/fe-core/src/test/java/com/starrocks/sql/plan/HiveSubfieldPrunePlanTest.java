@@ -165,6 +165,50 @@ public class HiveSubfieldPrunePlanTest extends PlanTestBase {
     }
 
     @Test
+    public void testUnnestOutputWidthFollowsTheInputArray() throws Exception {
+        // The scan reads only the element fields that are used, and the UNNEST output is narrowed with it.
+        String sql = "select e.b from hive0.subfield_db.subfield_map, unnest(col_struct_arr.items) as t(e)";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "[col_struct_arr] <-> [struct<`items` array<struct<`b` int(11)>>>]");
+        assertContains(plan, "returnTypes: [struct<`b` int(11)>]");
+
+        // Another read of the same array widens the scan column, and the output has to follow it.
+        sql = "select e.b, col_struct_arr.items[1].a from hive0.subfield_db.subfield_map, "
+                + "unnest(col_struct_arr.items) as t(e)";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "[col_struct_arr] <-> [struct<`items` array<struct<`a` int(11), `b` int(11)>>>]");
+        assertContains(plan, "returnTypes: [struct<`a` int(11), `b` int(11)>]");
+
+        // The input array crosses an exchange before the UNNEST: it is as narrow as the scan column there.
+        sql = "select e.b from (select t1.col_int, t1.arr from (select col_int, col_struct_arr.items as arr "
+                + "from hive0.subfield_db.subfield_map) t1 join [shuffle] hive0.subfield_db.subfield_map t2 "
+                + "on t1.col_int = t2.col_int) t, unnest(arr) as u(e)";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "[col_struct_arr] <-> [struct<`items` array<struct<`b` int(11)>>>]");
+        assertContains(plan, "returnTypes: [struct<`b` int(11)>]");
+        assertNotContains(plan, "struct<`a` int(11), `b` int(11)>");
+
+        // Stacked UNNEST: only `items` of the outer element and `b` of the inner one are read.
+        sql = "select e2.b from hive0.subfield_db.subfield_map, unnest(col_nested) as t1(e1), "
+                + "unnest(e1.items) as t2(e2)";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "[col_nested] <-> [ARRAY<struct<`items` array<struct<`b` int(11)>>>>]");
+        assertContains(plan, "returnTypes: [struct<`items` array<struct<`b` int(11)>>>]");
+        assertContains(plan, "returnTypes: [struct<`b` int(11)>]");
+
+        // array_map builds its own elements, so their width does not follow the scan column.
+        sql = "select e.col2 from hive0.subfield_db.subfield_map, "
+                + "unnest(array_map(x -> row(x.a, x.b), col_struct_arr.items)) as t(e)";
+        assertContains(getVerboseExplain(sql), "returnTypes: [struct<`col1` int(11), `col2` int(11)>]");
+
+        // A function that needs whole elements makes the scan read them in full.
+        sql = "select e.b from hive0.subfield_db.subfield_map, unnest(array_distinct(col_struct_arr.items)) as t(e)";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "[col_struct_arr] <-> [struct<`items` array<struct<`a` int(11), `b` int(11)>>>]");
+        assertContains(plan, "returnTypes: [struct<`a` int(11), `b` int(11)>]");
+    }
+
+    @Test
     public void testAggCTE() throws Exception {
         String sql = "with stream as (select array_agg(col_struct.c0) as t1 from hive0.subfield_db.subfield group by " +
                 "col_int) select t1 from stream";
