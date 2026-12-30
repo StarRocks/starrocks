@@ -251,9 +251,24 @@ Status IcebergTableSinkPipelineBuilder::decompose_to_pipeline(pipeline::OpFactor
     size_t sink_dop = context->data_sink_dop();
 
     if (iceberg_table_desc->is_unpartitioned_table() || t_iceberg_sink.is_static_partition_sink) {
-        auto ops = ::starrocks::pipeline::builder::maybe_interpolate_local_passthrough_exchange(
-                context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
-                sink_dop, pipeline::LocalExchanger::PassThroughType::SCALE);
+        // With equal DOPs the local passthrough exchange is skipped, and each writer only gets the rows of its own
+        // upstream driver: a skewed upstream (e.g. the NULL keys of a shuffle join, all on one driver) then lands on
+        // one writer. For INSERT, spread the rows round-robin over the writers in that case. Not SCALE: writer
+        // scaling starts from one writer and slows down balanced inserts. Delete and row-delta sinks keep their
+        // direct input, so the deletes for one data file stay with one writer.
+        auto* source_op = context->source_operator(prev_operators);
+        bool spread_equal_dop = thrift_sink.type == TDataSinkType::ICEBERG_TABLE_SINK && sink_dop > 1 &&
+                                source_op->degree_of_parallelism() == sink_dop && !source_op->is_skewed();
+        pipeline::OpFactories ops;
+        if (spread_equal_dop) {
+            ops = ::starrocks::pipeline::builder::maybe_interpolate_local_passthrough_exchange(
+                    context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
+                    sink_dop, /*force=*/true);
+        } else {
+            ops = ::starrocks::pipeline::builder::maybe_interpolate_local_passthrough_exchange(
+                    context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
+                    sink_dop, pipeline::LocalExchanger::PassThroughType::SCALE);
+        }
         ops.emplace_back(std::move(op));
         context->add_pipeline(ops);
     } else {
