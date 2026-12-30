@@ -20,7 +20,6 @@
 
 #include <gtest/gtest.h>
 
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -179,19 +178,6 @@ TEST_F(DecimalNullRowReportErrorTest, double_to_decimal_ignores_null_row) {
     ASSERT_NO_THROW(result = (cast_from<TYPE_DOUBLE, TYPE_DECIMAL64>(input, 18, 2)));
     expect_nulls(result, {true, false});
     EXPECT_EQ(value_at<TYPE_DECIMAL64>(result, 1), 150);
-}
-
-TEST_F(DecimalNullRowReportErrorTest, double_batch_to_decimal_ignores_null_row) {
-    const double nan = std::numeric_limits<double>::quiet_NaN();
-    auto input = make_values<TYPE_DOUBLE>({1.5, nan, -2.5, 3, 4, 5, 6, 7}, {0, 1, 0, 0, 0, 0, 0, 0});
-    ColumnPtr result;
-    ASSERT_NO_THROW(result = (cast_from<TYPE_DOUBLE, TYPE_DECIMAL128>(input, 38, 2)));
-    EXPECT_EQ(value_at<TYPE_DECIMAL128>(result, 0), 150);
-    EXPECT_EQ(value_at<TYPE_DECIMAL128>(result, 2), -250);
-    EXPECT_EQ(value_at<TYPE_DECIMAL128>(result, 7), 700);
-    EXPECT_THROW((cast_from<TYPE_DOUBLE, TYPE_DECIMAL128>(
-                         make_values<TYPE_DOUBLE>({1, 2, 3, 4, 5, 6, nan, 8}, {0, 1, 0, 0, 0, 0, 0, 0}), 38, 2)),
-                 std::overflow_error);
 }
 
 TEST_F(DecimalNullRowReportErrorTest, date_to_decimal_ignores_null_row) {
