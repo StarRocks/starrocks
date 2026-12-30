@@ -224,7 +224,27 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, NonDecimalType, Decimal
 
         [[maybe_unused]] const auto scale_factor = get_scale_factor<DecimalCppType>(scale);
 
+#ifdef __AVX2__
+        constexpr bool from_float_in_batch = lt_is_float<NonDecimalType> && !lt_is_decimal256<DecimalType>;
+        [[maybe_unused]] double batch_limit = 0;
+        if constexpr (from_float_in_batch) {
+            batch_limit = DecimalV3Cast::from_float_batch_limit<DecimalCppType>(
+                    precision, check_precision && check_overflow<overflow_mode>);
+        }
+#endif
+
         for (auto i = 0; i < num_rows; ++i) {
+#ifdef __AVX2__
+            if constexpr (from_float_in_batch) {
+                constexpr int batch_size = DecimalV3Cast::kFromFloatBatchSize;
+                if (i % batch_size == 0 && i + batch_size <= num_rows &&
+                    DecimalV3Cast::from_float_batch(&data[i], static_cast<double>(scale_factor), batch_limit,
+                                                    &result_data[i])) {
+                    i += batch_size - 1;
+                    continue;
+                }
+            }
+#endif
             bool overflow = false;
             if constexpr (lt_is_boolean<NonDecimalType>) {
                 using SignedBooleanType = std::make_signed_t<NonDecimalCppType>;

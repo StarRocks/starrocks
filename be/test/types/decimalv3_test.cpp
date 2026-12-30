@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -205,6 +206,26 @@ TEST_F(TestDecimalV3, testNonFiniteFloatDecimalCast) {
     test_non_finite_float_decimal_cast<double, int128_t>();
     test_non_finite_float_decimal_cast<float, int256_t>();
     test_non_finite_float_decimal_cast<double, int256_t>();
+}
+
+// from_float() converts through int64_t where the scaled value fits. It gives what a conversion to int128_t gives on
+// both sides of that limit.
+TEST_F(TestDecimalV3, testFloatDecimal128CastAroundInt64Limit) {
+    for (int scale : {0, 9}) {
+        const auto scale_factor = get_scale_factor<int128_t>(scale);
+        for (double scaled : {0x1p52, 0x1p62, std::nextafter(0x1p63, 0.0), 0x1p63, std::nextafter(0x1p63, 0x1p64),
+                              0x1p64, 0x1p100, 0.4, 0.5, 1.5, 0.0}) {
+            for (volatile double value :
+                 {scaled / static_cast<double>(scale_factor), -scaled / static_cast<double>(scale_factor)}) {
+                const double v = value;
+                const volatile double product = static_cast<double>(scale_factor) * v;
+                const volatile double rounded = product + (v >= 0 ? 0.5 : -0.5);
+                int128_t actual;
+                EXPECT_FALSE((DecimalV3Cast::from_float<double, int128_t>(v, scale_factor, &actual)));
+                EXPECT_TRUE(actual == static_cast<int128_t>(rounded)) << "value=" << v << ", scale=" << scale;
+            }
+        }
+    }
 }
 
 using IntegerDecimalCastCases = std::vector<std::tuple<int64_t, int, int, bool, int64_t>>;

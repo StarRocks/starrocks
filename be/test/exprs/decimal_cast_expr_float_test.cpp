@@ -14,7 +14,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
+#include <vector>
 
 #include "exprs/decimal_cast_expr_test_helper.h"
 #include "types/logical_type.h"
@@ -1512,6 +1514,82 @@ PARALLEL_TEST(VectorizedDecimalCastExprFloatTest, testCastNaNToDecimal) {
     test_cast_nan_to_null<TYPE_DOUBLE, TYPE_DECIMAL128>(38, 9);
     test_cast_nan_to_null<TYPE_FLOAT, TYPE_DECIMAL256>(76, 9);
     test_cast_nan_to_null<TYPE_DOUBLE, TYPE_DECIMAL256>(76, 9);
+}
+
+// The cast converts several rows at once where it can. Every row is what the conversion of that row alone gives,
+// whatever its neighbors are.
+template <LogicalType FromType, LogicalType ToType>
+void test_cast_float_rows(int precision, int scale) {
+    using CppType = RunTimeCppType<FromType>;
+    using DecimalCppType = RunTimeCppType<ToType>;
+    const auto scale_factor = get_scale_factor<DecimalCppType>(scale);
+
+    std::vector<double> scaled_values{0.0, 0.4, 0.5, 0.6, 1.0, 1.5, 2.5, 99.5, 123456.0};
+    for (double limit : {0x1p31, 0x1p51, 0x1p52, 0x1p53, 0x1p63, 0x1p127, std::pow(10.0, precision)}) {
+        for (double offset : {-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0}) {
+            scaled_values.push_back(limit + offset);
+        }
+        scaled_values.push_back(std::nextafter(limit, 0.0));
+        scaled_values.push_back(limit * 2);
+    }
+    std::vector<CppType> values{std::numeric_limits<CppType>::quiet_NaN(), std::numeric_limits<CppType>::infinity(),
+                                -std::numeric_limits<CppType>::infinity(), std::numeric_limits<CppType>::max(),
+                                std::numeric_limits<CppType>::denorm_min()};
+    for (double scaled : scaled_values) {
+        values.push_back(static_cast<CppType>(scaled / static_cast<double>(scale_factor)));
+        values.push_back(-values.back());
+    }
+
+    // Each value sits at each position of a batch, among values that are in range, and once among the other values.
+    auto data_column = RunTimeColumnType<FromType>::create();
+    for (CppType value : values) {
+        data_column->append(value);
+    }
+    data_column->append_default((4 - data_column->size() % 4) % 4);
+    for (CppType value : values) {
+        for (int position = 0; position < 4; ++position) {
+            for (int i = 0; i < 4; ++i) {
+                data_column->append(i == position ? value : static_cast<CppType>(i % 2 == 0 ? 1.25 : -2.75));
+            }
+        }
+    }
+    // The last rows are fewer than a batch
+    data_column->append(CppType(1.25));
+    data_column->append(CppType(-2.75));
+    data_column->append(CppType(3));
+    const ColumnPtr from_column = std::move(data_column);
+    const auto& input = ColumnHelper::cast_to_raw<FromType>(from_column.get())->immutable_data();
+
+    const auto from_type = TypeDescriptor::from_logical_type(FromType);
+    const auto to_type = TypeDescriptor::from_logical_type(ToType, precision, scale);
+    for (bool check_precision : {false, true}) {
+        ColumnPtr result = cast<FromType>(from_column, from_type, to_type, check_precision);
+        ASSERT_EQ(input.size(), result->size());
+        const auto* data = ColumnHelper::cast_to_raw<ToType>(ColumnHelper::get_data_column(result.get()));
+        for (size_t i = 0; i < input.size(); ++i) {
+            DecimalCppType expect;
+            bool overflow = DecimalV3Cast::from_float<CppType, DecimalCppType>(input[i], scale_factor, &expect);
+            overflow = overflow || (check_precision && DecimalV3Cast::exceeds_precision(expect, precision));
+            ASSERT_EQ(overflow, result->is_null(i)) << "row=" << i << ", value=" << input[i];
+            if (!overflow) {
+                ASSERT_TRUE(data->immutable_data()[i] == expect) << "row=" << i << ", value=" << input[i];
+            }
+        }
+    }
+}
+
+PARALLEL_TEST(VectorizedDecimalCastExprFloatTest, testCastFloatRows) {
+    test_cast_float_rows<TYPE_FLOAT, TYPE_DECIMAL32>(9, 2);
+    test_cast_float_rows<TYPE_DOUBLE, TYPE_DECIMAL32>(9, 2);
+    test_cast_float_rows<TYPE_DOUBLE, TYPE_DECIMAL32>(4, 0);
+    test_cast_float_rows<TYPE_FLOAT, TYPE_DECIMAL64>(18, 6);
+    test_cast_float_rows<TYPE_DOUBLE, TYPE_DECIMAL64>(18, 6);
+    test_cast_float_rows<TYPE_DOUBLE, TYPE_DECIMAL64>(15, 0);
+    test_cast_float_rows<TYPE_FLOAT, TYPE_DECIMAL128>(38, 9);
+    test_cast_float_rows<TYPE_DOUBLE, TYPE_DECIMAL128>(38, 9);
+    test_cast_float_rows<TYPE_DOUBLE, TYPE_DECIMAL128>(20, 0);
+    test_cast_float_rows<TYPE_DOUBLE, TYPE_DECIMAL128>(12, 3);
+    test_cast_float_rows<TYPE_DOUBLE, TYPE_DECIMAL256>(76, 9);
 }
 
 } // namespace starrocks

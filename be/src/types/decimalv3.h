@@ -16,11 +16,17 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <type_traits>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #include "base/container/raw_container.h"
 #include "base/decimal_types.h"
@@ -254,6 +260,15 @@ public:
 #if __has_builtin(__builtin_assoc_barrier)
         scaled = __builtin_assoc_barrier(scaled);
 #endif
+        if constexpr (is_decimal128<To>) {
+            // CPUs have no instruction that converts a double to int128, so static_cast<int128_t> calls a library
+            // function. Most values fit in int64, which is one instruction. NaN is not below the limit and takes the
+            // slow path.
+            if (LIKELY(std::abs(scaled + delta) < 0x1p63)) {
+                *dec_value = static_cast<int64_t>(scaled + delta);
+                return false;
+            }
+        }
         *dec_value = static_cast<To>(scaled + delta);
         if constexpr (is_decimal32<To> || is_decimal64<To>) {
             // Depending on the compiler implement, std::numeric_limits<T>::max() or std::numeric_limits<T>::max() both could be returned,
@@ -277,6 +292,68 @@ public:
             static_assert(is_decimal<To>, "invalid decimal type");
         }
     }
+
+#ifdef __AVX2__
+    static constexpr int kFromFloatBatchSize = 4;
+
+    // The limit for from_float_batch(): a rounded value whose magnitude is below it is neither an overflow of To nor,
+    // if check_precision, a value with more digits than precision, and from_float_batch() can convert it.
+    template <typename To>
+    static inline double from_float_batch_limit(int precision, bool check_precision) {
+        // from_float() takes the maximum of int32_t for an overflow. The conversion to int64 below is exact under 2^51.
+        double limit = is_decimal32<To> ? static_cast<double>(std::numeric_limits<int32_t>::max()) : 0x1p51;
+        // A power of ten below 2^51 is exact in double.
+        return check_precision ? std::min(limit, static_cast<double>(get_scale_factor<To>(precision))) : limit;
+    }
+
+    // Convert kFromFloatBatchSize values as from_float() does. Return false, with nothing written, if any of them is
+    // NaN or not below the limit; the caller then converts them with from_float().
+    template <typename From, typename To>
+    static inline bool from_float_batch(const From* values, double scale_factor, double limit, To* dec_values) {
+        static_assert(is_decimal32<To> || is_decimal64<To> || is_decimal128<To>);
+        __m256d value;
+        if constexpr (std::is_same_v<From, float>) {
+            value = _mm256_cvtps_pd(_mm_loadu_ps(values));
+        } else {
+            static_assert(std::is_same_v<From, double>);
+            value = _mm256_loadu_pd(values);
+        }
+        const __m256d is_non_negative = _mm256_cmp_pd(value, _mm256_setzero_pd(), _CMP_GE_OQ);
+        const __m256d delta = _mm256_blendv_pd(_mm256_set1_pd(-0.5), _mm256_set1_pd(0.5), is_non_negative);
+        __m256d scaled = _mm256_mul_pd(_mm256_set1_pd(scale_factor), value);
+#if __has_builtin(__builtin_assoc_barrier)
+        scaled = __builtin_assoc_barrier(scaled); // no FMA, see from_float()
+#endif
+        const __m256d rounded = _mm256_add_pd(scaled, delta);
+        const __m256d magnitude = _mm256_andnot_pd(_mm256_set1_pd(-0.0), rounded);
+        const __m256d in_range = _mm256_cmp_pd(magnitude, _mm256_set1_pd(limit), _CMP_LT_OQ);
+        if (UNLIKELY(_mm256_movemask_pd(in_range) != 0b1111)) {
+            return false;
+        }
+
+        if constexpr (is_decimal32<To>) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dec_values), _mm256_cvttpd_epi32(rounded));
+        } else {
+            // AVX2 can not convert a double to int64. Adding 1.5 * 2^52 to an integer under 2^51 leaves that integer in
+            // the low bits of the mantissa.
+            const __m256d magic = _mm256_set1_pd(0x1.8p52);
+            const __m256d integer = _mm256_round_pd(rounded, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+            const __m256i low =
+                    _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(integer, magic)), _mm256_castpd_si256(magic));
+            auto* dst = reinterpret_cast<__m256i*>(dec_values);
+            if constexpr (is_decimal64<To>) {
+                _mm256_storeu_si256(dst, low);
+            } else {
+                const __m256i high = _mm256_cmpgt_epi64(_mm256_setzero_si256(), low); // the sign
+                const __m256i values_02 = _mm256_unpacklo_epi64(low, high);
+                const __m256i values_13 = _mm256_unpackhi_epi64(low, high);
+                _mm256_storeu_si256(dst, _mm256_permute2x128_si256(values_02, values_13, 0x20));
+                _mm256_storeu_si256(dst + 1, _mm256_permute2x128_si256(values_02, values_13, 0x31));
+            }
+        }
+        return true;
+    }
+#endif
 
     template <typename From, typename To, bool check_overflow>
     static inline bool scale_up(IntegerType<From> from_value, DecimalType<To> const& scale_factor,
