@@ -20,6 +20,8 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletRange;
+import com.starrocks.persist.proto.LakeTabletPB;
+import com.starrocks.persist.proto.TabletPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.warehouse.cngroup.ComputeResource;
@@ -309,5 +311,29 @@ public class LakeTablet extends Tablet {
 
     public long rebuildPindexVersion() {
         return rebuildPindexVersion;
+    }
+
+    @Override
+    protected void fillProtoVariant(TabletPB.Builder builder) {
+        builder.setKind(TabletPB.Kind.LAKE).setLake(LakeTabletPB.newBuilder()
+                .setDataSize(dataSize)
+                .setRowCount(rowCount)
+                .setDataSizeUpdateTime(dataSizeUpdateTime)
+                .setVectorIndexBuiltVersion(vectorIndexBuiltVersion));
+    }
+
+    public void fillFromVariantProto(LakeTabletPB pb) {
+        if (pb.hasDataSize()) {
+            dataSize = pb.getDataSize();
+        }
+        if (pb.hasRowCount()) {
+            rowCount = pb.getRowCount();
+        }
+        if (pb.hasDataSizeUpdateTime()) {
+            dataSizeUpdateTime = pb.getDataSizeUpdateTime();
+        }
+        if (pb.hasVectorIndexBuiltVersion()) {
+            vectorIndexBuiltVersion = pb.getVectorIndexBuiltVersion();
+        }
     }
 }

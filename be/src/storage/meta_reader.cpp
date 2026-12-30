@@ -582,7 +582,7 @@ Status SegmentMetaCollecter::_collect_count_for_default_column(ColumnId cid, Col
                 fmt::format("invalid nonexistent column({}) without default value.", tablet_column->name()));
     }
 
-    bool is_null_default = !tablet_column->has_default_value();
+    bool is_null_default = !tablet_column->old_rows_read_default();
     column->append_datum(int64_t(is_null_default ? 0 : _segment->num_rows()));
     return Status::OK();
 }
@@ -635,6 +635,11 @@ Status SegmentMetaCollecter::_collect_count(ColumnId cid, Column* column, Logica
     }
     if (cid >= _column_iterators.size() || !_column_iterators[cid]) {
         return Status::InvalidArgument(fmt::format("Invalid Collect Params. column: {}", tablet_column->name()));
+    }
+
+    if (_column_iterators[cid]->only_nulls()) {
+        column->append_datum(int64_t(0));
+        return Status::OK();
     }
 
     uint32_t num_rows = _segment->num_rows();

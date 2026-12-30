@@ -32,6 +32,7 @@ set(EXPR_FILES
   agg/factory/aggregate_resolver_sum_map3.cpp
   agg/factory/aggregate_resolver_boolean.cpp
   agg/factory/aggregate_resolver_hypothesis_testing.cpp
+  agg/factory/aggregate_resolver_regression.cpp
   agg/factory/aggregate_resolver_minmaxany.cpp
   agg/factory/aggregate_resolver_maxminby1.cpp
   agg/factory/aggregate_resolver_maxminby2.cpp

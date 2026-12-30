@@ -1104,6 +1104,26 @@ class StarrocksSQLApiLib(object):
             properties["paimon.catalog.warehouse"] = "%s/%s" % (warehouse_root.rstrip("/"), warehouse_id)
         self.create_catalog(catalog_name, properties)
 
+    def skip_on_centos_be(self):
+        """Skip cases whose native dependency is omitted on CentOS 7 BE/CN builds (e.g. Paimon Lumina)."""
+        endpoints = []
+        for sql in ("show backends;", "show compute nodes;"):
+            res = self.execute_sql(sql, ori=True)
+            tools.assert_true(res["status"], res["msg"])
+            cols = {col[0]: idx for idx, col in enumerate(res["desc"])}
+            ip_idx = cols.get("IP", cols.get("Host", 1))
+            port_idx = cols.get("HttpPort", 4)
+            alive_idx = cols.get("Alive")
+            for row in res["result"]:
+                if alive_idx is not None and str(row[alive_idx]).lower() != "true":
+                    continue
+                endpoints.append((row[ip_idx], row[port_idx]))
+        tools.assert_true(len(endpoints) > 0, "no alive backends or compute nodes found")
+        for host, port in dict.fromkeys(endpoints):
+            page = self.get_http_request(f"http://{host}:{port}/", params={"raw": "1"})
+            if re.search(r"Build distributor id:\s*centos\b", page, re.IGNORECASE):
+                raise SkipTest("Skipped on CentOS BE/CN build")
+
     def assert_paimon_global_index_trace(self, query, required, forbidden):
         """Check positive and negative Global Index evidence from one planning run."""
         if isinstance(required, str) or isinstance(forbidden, str) or not required:
@@ -2977,11 +2997,15 @@ class StarrocksSQLApiLib(object):
                               "assert mv %s mvToRefreshPartitions should not be in plan: %s" % (mv_name, json_result))
         return True
 
-    def check_hit_materialized_view(self, query, *expects):
+    def check_hit_materialized_view(self, query, *expects, wait_for_refresh=True):
         """
-        assert mv_name is hit in query
+        Assert every expected marker is present in the query plan.
+
+        Skip the wait only after waiting for and verifying the same synchronous MV
+        in the same session and data state, with no intervening writes.
         """
-        time.sleep(1)
+        if wait_for_refresh:
+            time.sleep(1)
         sql = "explain %s" % (query)
         res = self.retry_execute_sql(sql, True)
         if not res["status"]:
@@ -4781,8 +4805,25 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
     def execute_prepared_sql(self, sql, params):
         return self.mysql_prepared_stmt_lib.execute_prepared(sql, params)
 
+    def execute_prepared_sql_again(self, params):
+        """
+        run the statement of the last execute_prepared_sql() again without preparing it again
+        """
+        return self.mysql_prepared_stmt_lib.execute_prepared_again(params)
+
     def execute_with_prepared_connection(self, sql):
         return self.mysql_prepared_stmt_lib.execute(sql)
+
+    def assert_execute_prepared_sql_again_fails(self, params, expect):
+        """
+        run the statement of the last execute_prepared_sql() again and assert that it fails with that message
+        """
+        try:
+            res = self.mysql_prepared_stmt_lib.execute_prepared_again(params)
+        except mysql.connector.Error as e:
+            tools.assert_in(expect, str(e))
+        else:
+            tools.assert_true(False, "expected the error '%s', but the query returned %s" % (expect, res))
 
     def assert_trace_times_contains(self, query, *expects):
         """

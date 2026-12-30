@@ -312,6 +312,9 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
             adaptive_merge->set_min_bytes(_parent->_adaptive_load_spill_merge->min_bytes);
             adaptive_merge->set_tasks(_parent->_adaptive_load_spill_merge->tasks);
         }
+        if (!_parent->_common_node_version.empty()) {
+            request.mutable_lake_tablet_params()->set_common_node_version(_parent->_common_node_version);
+        }
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
     request.set_node_id(_node_id);

@@ -643,7 +643,7 @@ TEST(GeoOverlayTest, IntersectionPreparedConstantsAcrossNullableAndBothConstantB
         auto constant = fn(ctx.get(), side == 0 ? Columns{fixed, moving} : Columns{moving, fixed});
         ASSERT_TRUE(constant.ok()) << constant.status();
         EXPECT_TRUE((*constant)->is_constant());
-        EXPECT_EQ(3, (*constant)->size());
+        EXPECT_EQ(1, (*constant)->size());
         expect_geometry(*constant, "POLYGON ((2 0,4 0,4 4,2 4,2 0))");
         ASSERT_TRUE(GeoFunctions::native_geo_overlay_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL).ok());
     }

@@ -207,13 +207,17 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 
 分離された shared-nothing または shared-data の OLAP テストクラスターで、FE の起動前に `fe.conf` の [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。互換性のある FE と BE または CN のビルドを使用してください。`INSERT VALUES` と `INSERT SELECT` でネイティブ GEO 値を書き込む例については、[INSERT](../loading_unloading/INSERT.md) を参照してください。ストレージのライフサイクルと、異なるバージョンが混在する環境での互換性は、引き続きこの実験機能の対象外です。
 
-DUPLICATE KEY テーブルの NULL 許容スカラー値列をサポートします。`DEFAULT NULL` を指定するか、デフォルト値を省略してください。`GEOGRAPHY` は球面の辺と `OGC:CRS84` を使用し、`GEOMETRY('<CRS>')` は平面の辺を使用し、明示した CRS 識別子を ASCII の大文字で保存します。GEO 列をキー列、ソート列、パーティション列、分散列、インデックス列（ブルームフィルターを含む）、生成列には使用できません。CTAS、CREATE TABLE LIKE、ALTER ADD/MODIFY COLUMN、およびネストされた GEO 列は対象外です。
+永続および一時の内部 OLAP `DUPLICATE KEY` テーブルのネイティブ GEO スカラー値列は `NULL` と `NOT NULL` をサポートします。修飾子を省略すると NULL を許容します。`DEFAULT NULL` は NULL 許容の GEO 列でのみ指定できます。`NOT NULL` の GEO 列ではデフォルト値を省略してください。`GEOGRAPHY` は球面の辺と `OGC:CRS84` を使用し、`GEOMETRY('<CRS>')` は平面の辺を使用し、明示した CRS 識別子を ASCII の大文字で保存します。GEO 列をキー列、ソート列、パーティション列、分散列、インデックス列（ブルームフィルターを含む）、生成列には使用できません。CTAS が推論する NULL 許容の GEO 列については、[CREATE TABLE AS SELECT](./CREATE_TABLE_AS_SELECT.md#実験的なネイティブ-geo-カラム) を参照してください。`CREATE TABLE LIKE` とネストされた GEO 列はサポートされません。
+
+永続または一時の内部 OLAP `AGGREGATE KEY` テーブルを作成する場合、ネイティブ GEO スカラー値列に `REPLACE` または `REPLACE_IF_NOT_NULL` を指定します。`REPLACE` は `NOT NULL` をサポートします。`REPLACE_IF_NOT_NULL` の列は、`NOT NULL` と宣言しても NULL を許容します。デフォルト値は省略でき、宣言が NULL を許容する場合は `DEFAULT NULL` を指定できます。どちらの集計方法でも、明示的な `NOT NULL DEFAULT NULL` はエラーになります。列定義から集約キーを推論する場合も、集約テーブルの通常のキーと分散のルールが適用されます。集約テーブルの GEO 値列は `CREATE TABLE` で定義します。`ALTER TABLE` での追加や変更には対応していません。
+
+Duplicate Key テーブルのネイティブ GEO 列のスキーマ変更については [ALTER TABLE](./ALTER_TABLE.md#ネイティブ-geo-列実験的) を参照してください。
 
 ```SQL
 CREATE TABLE locations (
     id BIGINT NOT NULL,
-    location GEOGRAPHY NULL,
-    shape GEOMETRY('EpSg:03857') NULL,
+    location GEOGRAPHY NOT NULL,
+    shape GEOMETRY('EpSg:03857') NOT NULL,
     custom_shape GEOMETRY('Local:City') NULL DEFAULT NULL
 )
 DUPLICATE KEY(id)

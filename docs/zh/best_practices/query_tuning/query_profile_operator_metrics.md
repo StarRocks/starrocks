@@ -369,6 +369,7 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | `HashTableMemoryUsage` | 哈希表的内存大小。 |
 | `HashTableHandOffCount` | 在 `force_preaggregation` 模式下，哈希表超过 128 MB 且聚合效果差、不再扩容而把部分聚合结果发往下游的次数。 |
 | `InputRowCount` | 输入行数。 |
+| `AutoGrowChunkCount` | 在自动模式下，因预计哈希表能容纳全部分组而继续聚合以扩大哈希表的 Chunk 数。参见 BE 配置项 `streaming_agg_auto_grow_max_bytes`。 |
 | `PassThroughRowCount` | 在自动模式下，低聚合导致降级为流模式后以流模式处理的数据行数。 |
 | `ResultAggAppendTime` | 追加聚合结果列所花费的时间。 |
 | `ResultGroupByAppendTime` | 追加 Group By 列所花费的时间。 |

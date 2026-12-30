@@ -14,6 +14,7 @@
 
 package com.starrocks.authentication;
 
+import com.google.common.base.Ascii;
 import com.google.common.base.Strings;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.CaseSensibility;
@@ -44,12 +45,6 @@ public class UserAuthenticationInfo implements Writable, GsonPostProcessable {
 
     private boolean isAnyUser;
     private boolean isAnyHost;
-    protected PatternMatcher userPattern;
-    /**
-     * Same pattern as {@link #userPattern}, compiled without regard to case. Only consulted for LDAP
-     * users, see {@link #matchUserCaseInsensitive(String)}.
-     */
-    protected PatternMatcher userPatternCaseInsensitive;
     protected PatternMatcher hostPattern;
 
     public UserAuthenticationInfo(UserRef user, UserAuthOption userAuthOption) {
@@ -80,8 +75,12 @@ public class UserAuthenticationInfo implements Writable, GsonPostProcessable {
         loadMysqlPattern();
     }
 
+    /**
+     * Match the user name literally. Unlike the host, a user name is not a pattern: '_' is an ordinary
+     * character in it, so 'a_c' must not match a login as 'abc'.
+     */
     public boolean matchUser(String remoteUser) {
-        return isAnyUser || userPattern.match(remoteUser);
+        return isAnyUser || origUser.equals(remoteUser);
     }
 
     /**
@@ -90,7 +89,7 @@ public class UserAuthenticationInfo implements Writable, GsonPostProcessable {
      * same stored user for it. Native-password users must keep using {@link #matchUser(String)}.
      */
     public boolean matchUserCaseInsensitive(String remoteUser) {
-        return isAnyUser || userPatternCaseInsensitive.match(remoteUser);
+        return isAnyUser || (remoteUser != null && Ascii.equalsIgnoreCase(origUser, remoteUser));
     }
 
     /**
@@ -109,8 +108,6 @@ public class UserAuthenticationInfo implements Writable, GsonPostProcessable {
     private void loadMysqlPattern() {
         isAnyUser = origUser.equals(ANY_USER);
         isAnyHost = origHost.equals(ANY_HOST);
-        userPattern = PatternMatcher.createMysqlPattern(origUser, CaseSensibility.USER.getCaseSensibility());
-        userPatternCaseInsensitive = PatternMatcher.createMysqlPattern(origUser, false);
         hostPattern = PatternMatcher.createMysqlPattern(origHost, CaseSensibility.HOST.getCaseSensibility());
     }
 

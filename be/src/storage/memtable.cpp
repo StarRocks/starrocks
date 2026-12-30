@@ -387,31 +387,42 @@ Status MemTable::finalize() {
         SCOPED_RAW_TIMER(&duration_ns);
 
         if (_keys_type != KeysType::DUP_KEYS) {
-            if (_chunk->num_rows() > 0) {
-                // merge last undo merge
-                RETURN_IF_ERROR(_merge());
-            }
-
-            if (_merge_count > 1) {
-                _chunk = _aggregator->aggregate_result();
-                _aggregator->aggregate_reset();
-
+            if (_merge_count == 0 && _chunk->num_rows() > 0) {
+                // Nothing was merged while inserting (the default with parallel finalize), so the rows sort and
+                // aggregate once, here.
                 int64_t t1 = MonotonicMicros();
                 RETURN_IF_ERROR(_sort(true));
                 int64_t t2 = MonotonicMicros();
-                RETURN_IF_ERROR(_aggregate(true));
+                RETURN_IF_ERROR(_aggregate_final());
                 int64_t t3 = MonotonicMicros();
+                ++_merge_count;
                 VLOG(2) << strings::Substitute("memtable final sort:$0 agg:$1 total:$2", t2 - t1, t3 - t2, t3 - t1);
             } else {
-                // if there is only one data chunk and merge once,
-                // no need to perform an additional merge.
-                _chunk.reset();
-                _result_chunk.reset();
+                if (_chunk->num_rows() > 0) {
+                    // merge last undo merge
+                    RETURN_IF_ERROR(_merge());
+                }
+
+                if (_merge_count > 1) {
+                    _chunk = _aggregator->aggregate_result();
+                    _aggregator->aggregate_reset();
+
+                    int64_t t1 = MonotonicMicros();
+                    RETURN_IF_ERROR(_sort(true));
+                    int64_t t2 = MonotonicMicros();
+                    RETURN_IF_ERROR(_aggregate_final());
+                    int64_t t3 = MonotonicMicros();
+                    VLOG(2) << strings::Substitute("memtable final sort:$0 agg:$1 total:$2", t2 - t1, t3 - t2, t3 - t1);
+                } else {
+                    // if there is only one data chunk and merge once,
+                    // no need to perform an additional merge.
+                    _chunk.reset();
+                    _result_chunk = _aggregator->aggregate_result();
+                }
             }
             _chunk_memory_usage = 0;
             _chunk_bytes_usage = 0;
 
-            _result_chunk = _aggregator->aggregate_result();
             if (_keys_type == PRIMARY_KEYS &&
                 PrimaryKeyEncoder::encode_exceed_limit(*_vectorized_schema, *_result_chunk.get(), 0,
                                                        _result_chunk->num_rows(), config::primary_key_limit_size,
@@ -541,13 +552,12 @@ Status MemTable::_merge() {
     return Status::OK();
 }
 
-Status MemTable::_aggregate(bool is_final) {
+Status MemTable::_aggregate(bool is_final, bool* skipped) {
     if (_result_chunk == nullptr || _result_chunk->num_rows() <= 0) {
         return Status::OK();
     }
     auto start_time = MonotonicNanos();
     DeferOp defer([&]() { ADD_COUNTER_RELAXED(_stats.agg_time_ns, MonotonicNanos() - start_time); });
-    ADD_COUNTER_RELAXED(_stats.agg_count, 1);
     DCHECK(_result_chunk->num_rows() < INT_MAX);
     DCHECK(_aggregator->source_exhausted());
 
@@ -563,6 +573,14 @@ Status MemTable::_aggregate(bool is_final) {
 
     DCHECK(_aggregator->is_do_aggregate());
 
+    if (skipped != nullptr && _aggregator->source_merged_rows() == 0) {
+        // Every key is unique, so the sorted rows are the result as they are: aggregating would copy each row
+        // into a new chunk, value column by value column, without changing any of them.
+        *skipped = true;
+        return Status::OK();
+    }
+    ADD_COUNTER_RELAXED(_stats.agg_count, 1);
+
     _aggregator->aggregate();
     _aggregator_memory_usage = _aggregator->memory_usage();
     _aggregator_bytes_usage = _aggregator->bytes_usage();
@@ -576,6 +594,15 @@ Status MemTable::_aggregate(bool is_final) {
         _result_chunk.reset();
     } else {
         _result_chunk->reset();
+    }
+    return Status::OK();
+}
+
+Status MemTable::_aggregate_final() {
+    bool skipped = false;
+    RETURN_IF_ERROR(_aggregate(true, _flexible_row_merger == nullptr ? &skipped : nullptr));
+    if (!skipped) {
+        _result_chunk = _aggregator->aggregate_result();
     }
     return Status::OK();
 }

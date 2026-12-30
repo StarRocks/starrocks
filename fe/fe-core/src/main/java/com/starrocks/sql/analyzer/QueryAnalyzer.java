@@ -1386,7 +1386,8 @@ public class QueryAnalyzer {
                 // and table_a.col_struct.a = table_b.col_struct.a
                 checkJoinEqual(joinEqual);
 
-                if (HintNode.HINT_JOIN_SKEW.equals(join.getJoinHint())) {
+                if (HintNode.HINT_JOIN_SKEW.equals(join.getJoinHint()) &&
+                        session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1()) {
                     checkSkewColumnInJoinEquality(join, joinEqual, joinScope);
                 }
             } else {
@@ -1431,6 +1432,10 @@ public class QueryAnalyzer {
                 RelationFields joinedFields = leftScope.getRelationFields().joinWith(rightScope.getRelationFields());
                 scope = new Scope(RelationId.of(join), createJoinRelationFields(joinedFields, join, leftScope, rightScope));
             }
+            if (join.getRight() instanceof TableFunctionRelation tableFunctionRelation
+                    && tableFunctionRelation.getIsArrayJoin()) {
+                scope = shadowArrayJoinedColumns(join, scope, leftScope, rightScope);
+            }
             scope.setParent(parentScope);
             join.setScope(scope);
 
@@ -1438,6 +1443,26 @@ public class QueryAnalyzer {
             collector.process(join, scope);
 
             return scope;
+        }
+
+        // In ClickHouse, `SELECT arr FROM t ARRAY JOIN arr` (or `ARRAY JOIN arr AS arr`) reads the expanded
+        // element: an ARRAY JOIN output hides the left-side column of the same name from unqualified references
+        // and from an unqualified *. The join scope lists the left fields first, then the ARRAY JOIN outputs.
+        // The hidden fields are copies, so the left relation's own scope is left as it was.
+        private Scope shadowArrayJoinedColumns(JoinRelation join, Scope scope, Scope leftScope, Scope rightScope) {
+            Set<String> outputNames = rightScope.getRelationFields().getAllFields().stream()
+                    .map(field -> field.getName().toLowerCase())
+                    .collect(Collectors.toSet());
+            List<Field> fields = scope.getRelationFields().getAllFields();
+            int leftFieldCount = leftScope.getRelationFields().size();
+            Preconditions.checkState(fields.size() == leftFieldCount + rightScope.getRelationFields().size());
+            List<Field> shadowed = new ArrayList<>(fields.size());
+            for (int i = 0; i < fields.size(); i++) {
+                Field field = fields.get(i);
+                boolean hidden = i < leftFieldCount && outputNames.contains(field.getName().toLowerCase());
+                shadowed.add(hidden ? field.shadowedByArrayJoin() : field);
+            }
+            return new Scope(RelationId.of(join), new RelationFields(shadowed));
         }
 
         private List<Field> getFieldsWithNullable(Scope scope) {
@@ -1612,15 +1637,14 @@ public class QueryAnalyzer {
         }
 
         /**
-         * The skew join rewrite salts the join on the ON equality whose one side is the skew column. Check here that
-         * there is such an equality (a cast around the column is allowed), so that an unusable hint is reported
-         * the same way whatever the optimizer later does to the join. The broadcast-based skew join
-         * (enable_optimize_skew_join_v2) also handles a side that is any expression of the skew column alone,
-         * e.g. abs(col) = abs(other).
+         * The salting skew join rewrite (enable_optimize_skew_join_v1) salts the join on the ON equality whose one
+         * side is the skew column, and fails in the optimizer when there is none. Check here that there is such an
+         * equality (a cast around the column is allowed), so that an unusable hint is reported the same way
+         * whatever the optimizer later does to the join. The broadcast-based skew join
+         * (enable_optimize_skew_join_v2) is not checked: it plans a plain shuffle join when the hint cannot be used.
          */
         private void checkSkewColumnInJoinEquality(JoinRelation join, Expr onPredicate, Scope joinScope) {
             SlotRef skewColumn = (SlotRef) join.getSkewColumn();
-            boolean allowExpression = session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV2();
             for (Expr conjunct : AnalyzerUtils.extractConjuncts(onPredicate)) {
                 if (!(conjunct instanceof BinaryPredicate predicate) || !predicate.getOp().isEquivalence()) {
                     continue;
@@ -1631,15 +1655,6 @@ public class QueryAnalyzer {
                     }
                     if (side instanceof SlotRef slot && isSameColumn(slot, skewColumn, joinScope)) {
                         return;
-                    }
-                    if (allowExpression) {
-                        // lambda arguments are bound in the lambda's own scope, not in the join scope
-                        List<SlotRef> slots = new ArrayList<>();
-                        side.collect(SlotRef.class, slots);
-                        slots.removeIf(SlotRef::isFromLambda);
-                        if (!slots.isEmpty() && slots.stream().allMatch(s -> isSameColumn(s, skewColumn, joinScope))) {
-                            return;
-                        }
                     }
                 }
             }
@@ -1663,10 +1678,10 @@ public class QueryAnalyzer {
                         || join.getJoinOp() == JoinOperator.RIGHT_ANTI_JOIN) {
                     throw new SemanticException(join.getJoinOp().toString() + " does not support BROADCAST.");
                 }
-            } else if (HintNode.HINT_JOIN_SHUFFLE.equals(join.getJoinHint())) {
+            } else if (HintNode.isShuffleJoinHint(join.getJoinHint())) {
                 if (join.getJoinOp() == JoinOperator.CROSS_JOIN ||
                         (join.getJoinOp() == JoinOperator.INNER_JOIN && join.getOnPredicate() == null)) {
-                    throw new SemanticException("CROSS JOIN does not support SHUFFLE.");
+                    throw new SemanticException("CROSS JOIN does not support " + join.getJoinHint() + ".");
                 }
             } else if (HintNode.HINT_JOIN_BUCKET.equals(join.getJoinHint()) ||
                     HintNode.HINT_JOIN_COLOCATE.equals(join.getJoinHint())) {
@@ -2277,8 +2292,9 @@ public class QueryAnalyzer {
                         Arrays.stream(argTypes).map(Object::toString).collect(Collectors.joining(",")));
             }
 
-            TableFunction tableFunction = (TableFunction) fn;
+            TableFunction tableFunction = (TableFunction) fn.copy();
             tableFunction.setIsLeftJoin(node.getIsLeftJoin());
+            tableFunction.setIsArrayJoin(node.getIsArrayJoin());
             node.setTableFunction(tableFunction);
             node.setChildExpressions(childExpressions);
 

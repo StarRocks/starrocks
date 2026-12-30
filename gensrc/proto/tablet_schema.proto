@@ -110,6 +110,8 @@ message TabletSchemaPB {
     // metadata-only DROP INDEX. Compaction that rewrites the segment
     // eventually obsoletes the entry.
     repeated TabletIndexPB dropped_table_indices = 17;
+    // Must keep the largest field number of this message. Fields are serialized in field number order, so
+    // this one comes last and its absence tells that a headerless SCHEMA_{id} file was truncated.
     optional int64 id = 50;
 }
 

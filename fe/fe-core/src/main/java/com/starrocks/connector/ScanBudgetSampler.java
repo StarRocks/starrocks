@@ -39,8 +39,11 @@ public final class ScanBudgetSampler {
     private ScanBudgetSampler() {
     }
 
-    // One task as the sampler sees it: its hash rank, its byte size and its estimated row count.
-    public record Task(long hash, long bytes, long rows) {
+    // One task as the sampler sees it: its hash rank, its byte size, its estimated row count and the data files it opens.
+    public record Task(long hash, long bytes, long rows, long files) {
+        public Task(long hash, long bytes, long rows) {
+            this(hash, bytes, rows, 1);
+        }
     }
 
     // A picked-sample iterator that closes the delegate. Its close() is unchecked so callers can use it in
@@ -121,13 +124,15 @@ public final class ScanBudgetSampler {
         final long seq;
         final long bytes;
         final long rows;
+        final long files;
 
-        RankedTask(T task, long hash, long seq, long bytes, long rows) {
+        RankedTask(T task, long hash, long seq, long bytes, long rows, long files) {
             this.task = task;
             this.hash = hash;
             this.seq = seq;
             this.bytes = bytes;
             this.rows = rows;
+            this.files = files;
         }
     }
 
@@ -141,6 +146,7 @@ public final class ScanBudgetSampler {
                 Comparator.comparingLong((RankedTask<T> t) -> t.hash).thenComparingLong(t -> t.seq).reversed());
         long bytes = 0;
         long rows = 0;
+        long files = 0;
         long seq = 0;
         while (true) {
             if (maxEnumerated > 0 && seq >= maxEnumerated) {
@@ -153,26 +159,28 @@ public final class ScanBudgetSampler {
             }
             T task = tasks.next();
             Task meta = view.apply(task);
-            RankedTask<T> ranked = new RankedTask<>(task, meta.hash(), seq++, meta.bytes(), meta.rows());
+            RankedTask<T> ranked = new RankedTask<>(task, meta.hash(), seq++, meta.bytes(), meta.rows(), meta.files());
             heap.add(ranked);
             bytes += ranked.bytes;
             rows += ranked.rows;
+            files += ranked.files;
             while (heap.size() > 1) {
                 RankedTask<T> top = heap.peek();
-                if (!capReached(bytes - top.bytes, heap.size() - 1, rows - top.rows,
+                if (!capReached(bytes - top.bytes, files - top.files, rows - top.rows,
                         bytesCap, filesCap, rowsCap)) {
                     break;
                 }
                 heap.poll();
                 bytes -= top.bytes;
                 rows -= top.rows;
+                files -= top.files;
             }
         }
         List<RankedTask<T>> kept = new ArrayList<>(heap);
         kept.sort(Comparator.comparingLong(t -> t.seq));
         if (seq > kept.size()) {
-            LOG.info("[ExternalStats] statistics sample picked | listed={} picked={} bytes={} rows={} " +
-                            "caps=(bytes={},files={},rows={})", seq, kept.size(), bytes, rows,
+            LOG.info("[ExternalStats] statistics sample picked | listed={} picked={} files={} bytes={} rows={} " +
+                            "caps=(bytes={},files={},rows={})", seq, kept.size(), files, bytes, rows,
                     bytesCap, filesCap, rowsCap);
         }
         List<T> out = new ArrayList<>(kept.size());

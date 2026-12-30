@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.rewrite;
 
 import com.starrocks.sql.plan.PlanTestBase;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class ScalarOperatorsReuseRuleTest extends PlanTestBase {
@@ -160,5 +161,16 @@ public class ScalarOperatorsReuseRuleTest extends PlanTestBase {
                 "        , 3: v3), <slot 10>, <slot 10>)\n" +
                 "        lambda common expressions:{<slot 10> <-> <slot 4> * 2}\n" +
                 "        , 3: v3)");
+    }
+
+    // A join whose ON predicate cannot be reused must not stop the rewrite of the operators below it.
+    @Test
+    public void testReuseBelowOuterJoin() throws Exception {
+        String query = "select t.a, t.b, t1.v5 from (select v1, r + 1 as a, r + 2 as b from " +
+                "(select v1, rand() as r from t0) s) t left join t1 on t.v1 = t1.v4";
+        String plan = getFragmentPlan(query);
+        PlanTestBase.assertContains(plan, "common expressions:");
+        PlanTestBase.assertContains(plan, "rand()");
+        Assertions.assertEquals(plan.indexOf("rand()"), plan.lastIndexOf("rand()"), plan);
     }
 }

@@ -1,0 +1,47 @@
+-- name: test_short_circuit_heavy_expr @no_arrow_flight_sql @native
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_heavy (k int not null, v varchar(20))
+primary key(k) distributed by hash(k) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t_heavy values (1, 'aab'), (2, 'xyz'), (3, null);
+-- result:
+-- !result
+set enable_short_circuit = true;
+-- result:
+-- !result
+select regexp_replace(v, 'a', 'b') from t_heavy where k = 1;
+-- result:
+bbb
+-- !result
+select regexp_replace(v, 'a', 'b') from t_heavy where k = 2;
+-- result:
+xyz
+-- !result
+select regexp_replace(v, 'a', 'b') from t_heavy where k = 3;
+-- result:
+None
+-- !result
+select k, concat(regexp_extract(v, '(a+)', 1), '1'), concat(regexp_extract(v, '(a+)', 1), '2') from t_heavy where k = 1;
+-- result:
+1	aa1	aa2
+-- !result
+select k, concat(regexp_extract(v, '(a+)', 1), '1'), concat(regexp_extract(v, '(a+)', 1), '2') from t_heavy where k = 2;
+-- result:
+2	1	2
+-- !result
+select k, concat(regexp_extract(v, '(a+)', 1), '1'), concat(regexp_extract(v, '(a+)', 1), '2') from t_heavy where k = 3;
+-- result:
+3	None	None
+-- !result
+set enable_short_circuit = false;
+-- result:
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result

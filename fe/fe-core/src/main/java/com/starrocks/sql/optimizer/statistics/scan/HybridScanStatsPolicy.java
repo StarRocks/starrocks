@@ -21,8 +21,10 @@ import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -30,15 +32,16 @@ import java.util.Set;
 
 /**
  * Plans the row count of an external table scan from the table version's own metadata when its connector counts it
- * ({@link com.starrocks.connector.ConnectorMetadata#metadataCount}: Iceberg, Paimon and Delta Lake, over the partitions
- * of a background summary or, for Iceberg, over the manifests of the manifest list and, for Paimon, the snapshot's
+ * ({@link com.starrocks.connector.ConnectorMetadata#metadataCount}: Iceberg, Paimon, Delta Lake and Hive, over the
+ * partitions of a background summary or, for Iceberg, over the manifests of the manifest list and, for Paimon, the snapshot's
  * record count), even when the table has ANALYZE statistics, and takes from ANALYZE only what the count cannot
  * measure: the value distribution (NDV, histogram, average size).
  * <p>
  * The count describes the version being read and owns each partition conjunct it reports applied; every other
  * conjunct is left whole to the optimizer, so none is applied twice. A count over whole manifests that leaves a
  * partition conjunct to the optimizer goes to the per-partition ANALYZE rows of {@link AnalyzeScanStatsPolicy}, and so does a
- * partition-granular count that could apply no comparison on a partition column.
+ * partition-granular count that could apply no comparison on a partition column. Without ANALYZE the count of a table
+ * whose metastore keeps column statistics (Hive) is combined with those, unless it left a partition conjunct out.
  * <p>
  * Everything else follows {@link AnalyzeScanStatsPolicy}: incremental reads, the statistics blacklist, a scan with no
  * count (a connector that does not count, a limit, no snapshot, a failed count), and a
@@ -68,10 +71,30 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
                         : hasPartitionConjunctNotAbsorbed(request, count, false))) {
                     return fallback.estimate(request, sources, switches);
                 }
+                if (AnalyzeScanStatsPolicy.lacksAnalyzeStatistics(analyzed) && !switches.singleTableDefault()
+                        && request.table().hasMetastoreColumnStatistics()) {
+                    // those are of the partitions kept, a partition column's ranges over their values: a conjunct on it
+                    // the count left out would keep every row it counted
+                    if (hasPartitionConjunctNotAbsorbed(request, count, true)) {
+                        return fallback.estimate(request, sources, switches);
+                    }
+                    count = withMetastoreColumnStatistics(count, sources.connectorMetadata(request));
+                }
                 return countWithAnalyzedDistribution(request, sources, count, analyzed);
             }
         }
         return fallback.estimate(request, sources, switches);
+    }
+
+    // The count with the column statistics the metastore keeps, as the scan is estimated with when it has no count. A
+    // column whose NDV was read for the partitions kept leaves the metastore's out.
+    private static Statistics withMetastoreColumnStatistics(Statistics count, Statistics metastore) {
+        if (metastore == null) {
+            return count;
+        }
+        Map<ColumnRefOperator, ColumnStatistic> columns = new HashMap<>(metastore.getColumnStatistics());
+        columns.keySet().removeAll(count.getVersionDistinctValues().keySet());
+        return Statistics.buildFrom(count).addColumnStatistics(columns).build();
     }
 
     // The metadata count owns each partition conjunct it reports applied and leaves every other conjunct whole to the

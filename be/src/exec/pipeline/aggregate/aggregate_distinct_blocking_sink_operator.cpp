@@ -28,7 +28,8 @@ Status AggregateDistinctBlockingSinkOperator::prepare(RuntimeState* state) {
 }
 
 bool AggregateDistinctBlockingSinkOperator::_shared_limit_reached() const {
-    return _aggregator->limit() != -1 && _aggregator->params()->enable_pipeline_share_limit &&
+    return _aggregator->limit() != -1 && !_aggregator->is_pre_cache() &&
+           _aggregator->params()->enable_pipeline_share_limit &&
            _shared_limit_countdown.load(std::memory_order_relaxed) <= 0;
 }
 
@@ -96,7 +97,12 @@ Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, co
     // A HAVING predicate (the aggregator's conjuncts) is only evaluated when the result is read, so the keys
     // collected first may all be filtered out there: stopping after LIMIT keys is only right without one,
     // as AggregateBlockingSinkOperator already checks
-    const bool limit_with_no_agg = _aggregator->limit() != -1 && _aggregator->conjunct_ctxs().empty();
+    //
+    // Nor may a pre-cache aggregator stop at the LIMIT. The query cache gives every tablet a lane with an aggregator
+    // of its own, while the shared countdown belongs to the factory: the first lanes would use it up, and the keys
+    // missing from the other tablets would be populated into the cache as if those tablets did not have them.
+    const bool limit_with_no_agg =
+            _aggregator->limit() != -1 && _aggregator->conjunct_ctxs().empty() && !_aggregator->is_pre_cache();
     auto reached_limit = [&]() {
         return limit_with_no_agg &&
                (_aggregator->hash_set_variant().size() >= _aggregator->limit() || _shared_limit_reached());

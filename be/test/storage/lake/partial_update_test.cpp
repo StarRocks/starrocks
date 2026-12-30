@@ -70,6 +70,7 @@
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
+#include "storage/protobuf_file.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
@@ -1271,6 +1272,60 @@ TEST_P(LakePartialUpdateTest, test_bundled_orphan_segment_marked_shared) {
     }
     EXPECT_EQ(checked, static_cast<int>(bundled_segments.size()))
             << "every bundled segment should have been orphaned by the rewrite";
+}
+
+// Rolling upgrade: this BE writes a row-mode partial update, and a BE that does not know the file attributes in
+// segment_metas publishes it. That BE names the complete segment in the legacy arrays only, and carries along the
+// segment_metas of the load, which name the segment without c2.
+TEST_P(LakePartialUpdateTest, test_read_row_mode_partial_update_published_by_pre_feature_be) {
+    if (GetParam().partial_update_mode != PartialUpdateMode::ROW_MODE) {
+        GTEST_SKIP() << "Only row mode replaces the loaded segment";
+    }
+
+    std::vector<uint32_t> indexes(kChunkSize);
+    std::iota(indexes.begin(), indexes.end(), 0);
+    const auto tablet_id = _tablet_metadata->id();
+    SegmentMetadataPB loaded_segment;
+    auto write_and_publish = [&](bool partial, int64_t new_version) {
+        auto chunk = generate_data(kChunkSize, 0, partial, partial ? 5 : 3);
+        const auto txn_id = next_id();
+        DeltaWriterBuilder builder;
+        builder.set_tablet_manager(_tablet_mgr.get())
+                .set_tablet_id(tablet_id)
+                .set_txn_id(txn_id)
+                .set_partition_id(_partition_id)
+                .set_mem_tracker(_mem_tracker.get())
+                .set_schema_id(_tablet_schema->id());
+        if (partial) {
+            builder.set_slot_descriptors(&_slot_pointers).set_partial_update_mode(PartialUpdateMode::ROW_MODE);
+        }
+        ASSIGN_OR_ABORT(auto delta_writer, builder.build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+        ASSERT_EQ(1, txn_log->op_write().rowset().segment_metas_size());
+        loaded_segment = txn_log->op_write().rowset().segment_metas(0);
+        ASSERT_OK(publish_single_version(tablet_id, new_version, txn_id).status());
+    };
+    write_and_publish(/*partial=*/false, 2);
+    write_and_publish(/*partial=*/true, 3);
+
+    // Save version 3 again the way the pre-feature BE does it.
+    ASSIGN_OR_ABORT(auto published, _tablet_mgr->get_tablet_metadata(tablet_id, 3));
+    ASSERT_EQ(2, published->rowsets_size());
+    TabletMetadataPB metadata = *published;
+    auto* rowset = metadata.mutable_rowsets(1);
+    ASSERT_EQ(1, rowset->segment_metas_size());
+    ASSERT_NE(loaded_segment.filename(), rowset->segment_metas(0).filename());
+    rowset->add_deprecated_segments(rowset->segment_metas(0).filename());
+    rowset->add_deprecated_segment_size(rowset->segment_metas(0).size());
+    rowset->mutable_segment_metas(0)->CopyFrom(loaded_segment);
+    ASSERT_OK(ProtobufFile(_tablet_mgr->tablet_metadata_location(tablet_id, 3)).save(metadata));
+    _tablet_mgr->prune_metacache();
+
+    EXPECT_EQ(kChunkSize, check(3, [](int c0, int c1, int c2) { return c0 * 5 == c1 && c0 * 4 == c2; }));
 }
 
 // This test case covers the following logic:
@@ -4370,9 +4425,11 @@ private:
     std::string _target_type;
 };
 
+// `default_value` is the column's declared default as FE sends it: std::nullopt for `DEFAULT NULL` or no
+// default, which FE sends as no default at all, and the text otherwise, so "NULL" is the string default 'NULL'.
 class AddColumn : public SchemaModifier {
 public:
-    explicit AddColumn(int pos, const std::string& type, bool nullable, const std::string& default_value)
+    explicit AddColumn(int pos, const std::string& type, bool nullable, std::optional<std::string> default_value)
             : _pos(pos), _type(std::move(type)), _nullable(nullable), _default_value(std::move(default_value)) {}
 
     void modify(TabletSchemaPB* schema) override {
@@ -4385,7 +4442,9 @@ public:
         c->set_is_key(false);
         c->set_is_nullable(_nullable);
         c->set_aggregation("REPLACE");
-        c->set_default_value(_default_value);
+        if (_default_value.has_value()) {
+            c->set_default_value(*_default_value);
+        }
         if (_type == "VARCHAR" || _type == "varchar") {
             c->set_length(100);
         }
@@ -4400,7 +4459,7 @@ private:
     int _pos;
     std::string _type;
     bool _nullable;
-    std::string _default_value;
+    std::optional<std::string> _default_value;
 };
 
 class DropColumn : public SchemaModifier {
@@ -4442,10 +4501,12 @@ public:
             //            ^^^^^^^^^^ Please refer the define and usage of `generate_data()`
             EXPECT_EQ(std::to_string(expect), as_string(col.type(), datum))
                     << "rowid=" << rowid << " column=" << col.name();
-        } else if (col.default_value() == "NULL") {
+        } else if (!col.has_default_value()) {
             EXPECT_TRUE(datum.is_null()) << "rowid=" << rowid << " column=" << col.name() << " type=" << col.type()
                                          << " value=" << as_string(col.type(), datum);
         } else {
+            // A declared default is a value even when its text is "NULL" (a string column's DEFAULT 'NULL').
+            EXPECT_FALSE(datum.is_null()) << "rowid=" << rowid << " column=" << col.name();
             EXPECT_EQ(col.default_value(), as_string(col.type(), datum))
                     << "rowid=" << rowid << " column=" << col.name();
         }
@@ -4551,12 +4612,14 @@ TEST_P(LakePartialUpdateConcurrentSchemaEvolutionTest, test) {
 INSTANTIATE_TEST_SUITE_P(LakePartialUpdateConcurrentSchemaEvolutionTest,
                          LakePartialUpdateConcurrentSchemaEvolutionTest,
                          ::testing::Values(std::make_shared<SwapColumn>(1, 2),
-                                           std::make_shared<AddColumn>(1, "BIGINT", true, "NULL"),
+                                           std::make_shared<AddColumn>(1, "BIGINT", true, std::nullopt),
                                            std::make_shared<AddColumn>(1, "BIGINT", true, "-100"),
                                            std::make_shared<AddColumn>(1, "BIGINT", false, "-100"),
                                            std::make_shared<AddColumn>(1, "VARCHAR", true, "xyz"),
                                            std::make_shared<AddColumn>(1, "VARCHAR", false, "yyyy"),
-                                           std::make_shared<AddColumn>(2, "BIGINT", true, "NULL"),
+                                           std::make_shared<AddColumn>(1, "VARCHAR", true, "NULL"),
+                                           std::make_shared<AddColumn>(1, "VARCHAR", true, std::nullopt),
+                                           std::make_shared<AddColumn>(2, "BIGINT", true, std::nullopt),
                                            std::make_shared<AddColumn>(2, "BIGINT", true, "1000"),
                                            std::make_shared<AddColumn>(2, "VARCHAR", true, "abc"),
                                            std::make_shared<AddColumn>(3, "BIGINT", true, "123"),
@@ -7480,7 +7543,7 @@ TEST_F(LakePcuSchemaDriftTest, WriteThenAddColumnAfterPublish_ArrayCrashRegressi
         ASSIGN_OR_ABORT(auto latest_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
         auto new_metadata = std::make_shared<TabletMetadataPB>(*latest_metadata);
         auto* schema_pb = new_metadata->mutable_schema();
-        AddColumn modifier(/*pos=*/1, "BIGINT", /*nullable=*/true, /*default=*/"NULL");
+        AddColumn modifier(/*pos=*/1, "BIGINT", /*nullable=*/true, /*default=*/std::nullopt);
         modifier.modify(schema_pb);
         schema_pb->set_id(next_id());
         schema_pb->set_schema_version(schema_pb->schema_version() + 1);
@@ -7555,7 +7618,7 @@ TEST_F(LakePcuSchemaDriftTest, WriteThenAddColumnAfterPublish_FixedLengthDriftIs
         ASSIGN_OR_ABORT(auto latest_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
         auto new_metadata = std::make_shared<TabletMetadataPB>(*latest_metadata);
         auto* schema_pb = new_metadata->mutable_schema();
-        AddColumn modifier(1, "BIGINT", true, "NULL");
+        AddColumn modifier(1, "BIGINT", true, std::nullopt);
         modifier.modify(schema_pb);
         schema_pb->set_id(next_id());
         schema_pb->set_schema_version(schema_pb->schema_version() + 1);
@@ -7646,7 +7709,7 @@ TEST_F(LakePcuSchemaDriftTest, ConditionalUpdateAfterAddColumn) {
         ASSIGN_OR_ABORT(auto latest_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
         auto new_metadata = std::make_shared<TabletMetadataPB>(*latest_metadata);
         auto* schema_pb = new_metadata->mutable_schema();
-        AddColumn modifier(1, "BIGINT", true, "NULL");
+        AddColumn modifier(1, "BIGINT", true, std::nullopt);
         modifier.modify(schema_pb);
         schema_pb->set_id(next_id());
         schema_pb->set_schema_version(schema_pb->schema_version() + 1);

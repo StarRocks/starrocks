@@ -49,6 +49,7 @@ Status decompose_hive_table_sink_to_pipeline(const HiveTableSink& sink, pipeline
     sink_ctx->data_column_names = t_hive_sink.data_column_names;
     sink_ctx->partition_column_names = t_hive_sink.partition_column_names;
     sink_ctx->data_column_evaluators = ColumnExprEvaluator::from_exprs(data_exprs, runtime_state);
+    sink_ctx->decimal_column_types = t_hive_sink.decimal_column_types;
     sink_ctx->partition_column_evaluators = ColumnExprEvaluator::from_exprs(partition_exprs, runtime_state);
     auto* query_execution_services = runtime_state->query_execution_services();
     sink_ctx->executor = query_execution_services->execution->pipeline_sink_io_pool;

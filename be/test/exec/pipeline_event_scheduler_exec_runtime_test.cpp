@@ -14,10 +14,13 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <memory>
 #include <vector>
 
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
+#include "common/logging.h"
 #include "common/object_pool.h"
 #include "common/status.h"
 #include "compute_env/query/fragment_runtime_state.h"
@@ -40,12 +43,23 @@ public:
     TestSourceOperator(OperatorFactory* factory, int32_t id, int32_t plan_node_id, int32_t driver_sequence)
             : SourceOperator(factory, id, "test_source", plan_node_id, false, driver_sequence) {}
 
-    bool has_output() const override { return has_output_value; }
+    bool has_output() const override {
+        if (is_closed) {
+            ++num_has_output_after_close;
+        }
+        return has_output_value;
+    }
     bool is_finished() const override { return is_finished_value; }
     StatusOr<ChunkPtr> pull_chunk(RuntimeState* state) override { return nullptr; }
+    void close(RuntimeState* state) override {
+        is_closed = true;
+        SourceOperator::close(state);
+    }
 
     bool has_output_value = false;
     bool is_finished_value = false;
+    bool is_closed = false;
+    mutable int num_has_output_after_close = 0;
 };
 
 class TestSourceOperatorFactory final : public SourceOperatorFactory {
@@ -67,9 +81,16 @@ public:
     bool is_finished() const override { return is_finished_value; }
     StatusOr<ChunkPtr> pull_chunk(RuntimeState* state) override { return nullptr; }
     Status push_chunk(RuntimeState* state, const ChunkPtr& chunk) override { return Status::OK(); }
+    void close(RuntimeState* state) override {
+        if (on_close) {
+            on_close();
+        }
+        Operator::close(state);
+    }
 
     bool need_input_value = true;
     bool is_finished_value = false;
+    std::function<void()> on_close;
 };
 
 class TestSinkOperatorFactory final : public OperatorFactory {
@@ -244,6 +265,31 @@ TEST(EventSchedulerExecRuntimeTest, AddBlockedDriverReschedulesWhenFragmentCance
     EXPECT_EQ(harness.driver.get(), harness.driver_queue.queued_drivers.back());
     EXPECT_FALSE(harness.driver->is_in_blocked());
     EXPECT_EQ(DriverState::INPUT_EMPTY, harness.driver->driver_state());
+}
+
+// An event from another driver can arrive while this driver is being finalized. Its source operator may already have
+// released the state that has_output() reads, so the observer must not call it, even when the trace log is enabled.
+TEST(EventSchedulerExecRuntimeTest, ObserverDoesNotTouchOperatorsOfFinalizingDriver) {
+    const int old_level = google::SetVLOGLevel("pipeline_driver_observer", 10);
+    DeferOp restore([old_level] { google::SetVLOGLevel("pipeline_driver_observer", old_level); });
+
+    SchedulerHarness harness;
+    ASSERT_OK(harness.prepare());
+
+    // The operators are closed in order, so the source is closed when the event arrives.
+    bool triggered = false;
+    harness.sink->on_close = [&] {
+        ASSERT_TRUE(harness.source->is_closed);
+        ASSERT_FALSE(harness.driver->is_finished());
+        ASSERT_FALSE(harness.driver->is_in_blocked());
+        harness.driver->observer()->sink_trigger();
+        triggered = true;
+    };
+    harness.driver->finalize(&harness.runtime_state, DriverState::CANCELED);
+
+    ASSERT_TRUE(triggered);
+    EXPECT_EQ(0, harness.source->num_has_output_after_close);
+    EXPECT_TRUE(harness.driver->need_check_reschedule());
 }
 
 } // namespace

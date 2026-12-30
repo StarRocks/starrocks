@@ -564,11 +564,18 @@ public class ExternalSampleBatchTest {
                 return Maps.newHashMap(Map.of("o_orderdate", all));
             }
         };
-        run("o_orderkey", "o_orderdate");
-        Assertions.assertEquals(Set.of("o_orderkey", "o_orderdate"), new HashSet<>(READ_COLUMNS.get(0)));
+        run("o_orderkey", "o_custkey", "o_orderdate");
+        Set<String> all = Set.of("o_orderkey", "o_custkey", "o_orderdate");
+        Assertions.assertEquals(all, new HashSet<>(READ_COLUMNS.get(0)));
+        // the table's column list (SHOW STATS META) names every collected column, not only the partition one
+        ExternalBasicStatsMeta tableMeta =
+                analyzeMgr().getExternalTableBasicStatsMeta("hive0", "partitioned_db", "orders");
+        Assertions.assertEquals(all, new HashSet<>(tableMeta.getColumns()));
+        Assertions.assertEquals(all, tableMeta.getColumnStatsMetaMap().keySet());
         Assertions.assertNull(meta("o_orderdate").getRemainingPartitionCount());
         Assertions.assertTrue(meta("o_orderdate").isFullCoverageByRows());
         Assertions.assertEquals(15, meta("o_orderkey").getRemainingPartitionCount());
+        Assertions.assertEquals(15, meta("o_custkey").getRemainingPartitionCount());
     }
 
     private static long hash(String partition) {

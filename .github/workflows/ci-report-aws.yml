@@ -309,7 +309,7 @@ jobs:
   # The cover checker of the jobs above posts them when it ran; one that is still missing for the commit is posted here, and an exempt PR
   # gets them as passed in any case (it may carry a failure from before it was retitled or labelled):
   #   a PR that is [UT] / [Doc] or synced from CelerData / Mirrorship   success (Skipped), always
-  #   no coverage, and the PR changes the sources of that module          failure (not computed: coverage is checked once its UT runs)
+  #   no coverage, and the PR changes the sources of that module          failure (not computed: its UT did not run, failed, or left no report)
   #   no coverage, and the PR does not change them                        success (no source change)
   COVER-STATUS:
     runs-on: [self-hosted, aws-quick]
@@ -323,14 +323,27 @@ jobs:
     steps:
       - name: Post the missing coverage statuses
         run: |
-          have=$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/statuses?per_page=100" --jq '.[].context' | sort -u)
-          files=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename')
+          # no answer is not "nothing posted": the failure below would take the place of the coverage the report posted. The step ends without a status.
+          ask() {
+            local answer
+            for _ in 1 2 3; do
+              if answer=$(gh api --paginate "$@"); then printf '%s\n' "${answer}"; return 0; fi
+              sleep 5
+            done
+            echo "::error::no answer from the GitHub API, the coverage statuses are left as they are: re-run this job" >&2
+            return 1
+          }
+          # a "not computed" of an earlier report of this commit is not a coverage: what it says is out of date after a rerun
+          have=$(ask "repos/${REPO}/commits/${HEAD_SHA}/statuses?per_page=100" \
+            --jq '.[] | select(.description // "" | startswith("Coverage was not computed") | not) | .context')
+          files=$(ask "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename')
           post() { # <context> <state> <description>
-            gh api "repos/${REPO}/statuses/${HEAD_SHA}" -f state="$2" -f context="$1" -f description="$3" >/dev/null \
+            gh api "repos/${REPO}/statuses/${HEAD_SHA}" -f state="$2" -f context="$1" -f description="$3" \
+              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" >/dev/null \
               && echo "$1: $2 ($3)" || echo "::warning::could not post $1"
           }
-          #             context                          sources of the module (regex on the paths of the PR)
-          while IFS='|' read -r ctx src; do
+          # context | the job of the pipeline that tests the module | sources of the module (regex on the paths of the PR)
+          while IFS='|' read -r ctx job src; do
             # an exempt PR gets passed whatever is there: a failure posted before it was retitled or labelled must not stay
             if [[ "${SKIP_COV}" == true ]]; then
               post "${ctx}" success "Skipped: [UT]/[Doc] PR or synced from CelerData"
@@ -338,12 +351,17 @@ jobs:
               echo "${ctx}: posted by the report"
             elif grep -qE "${src}" <<<"${files}"; then
               echo "::error::${ctx}: the PR changes ${src} but no coverage was computed for ${HEAD_SHA::10}"
-              post "${ctx}" failure "Coverage was not computed for this commit; it is checked once the UT runs"
+              case $(${REPORT} gate "${job}" || true) in
+                *ran=true*) why="${job} failed or left no report, see Details" ;;
+                *ran=false*) why="${job} did not run on this commit" ;;
+                *) why="see Details" ;;
+              esac
+              post "${ctx}" failure "Coverage was not computed: ${why}"
             else
               post "${ctx}" success "No source change of this module"
             fi
           done <<'EOF_CTX'
-          Fe Cover Checker|^fe/fe-core/src/main/java/.*[.]java$
-          Be Cover Checker|^be/src/.*[.](cpp|cc|h|hpp)$
-          Java-Extensions Cover Checker|^java-extensions/.*/src/main/java/.*[.]java$
+          Fe Cover Checker|FE UT|^fe/fe-core/src/main/java/.*[.]java$
+          Be Cover Checker|BE UT|^be/src/.*[.](cpp|cc|h|hpp)$
+          Java-Extensions Cover Checker|BE UT|^java-extensions/.*/src/main/java/.*[.]java$
           EOF_CTX

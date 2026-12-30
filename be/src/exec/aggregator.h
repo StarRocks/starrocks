@@ -181,6 +181,12 @@ struct AggrAutoContext {
     void update_continuous_limit();
     bool is_high_reduction(const size_t agg_count, const size_t chunk_size);
     bool is_low_reduction(const size_t agg_count, const size_t chunk_size);
+    // Whether a hash table with all the groups is expected to stay below max_ht_bytes. If the table now gets agg_count
+    // hits out of chunk_size rows, it holds about that share of the groups, so the full one needs about
+    // ht_bytes * chunk_size / agg_count bytes. This only means something if the table holds the states completely, see
+    // Aggregator::has_only_pod_states().
+    bool can_hold_all_groups(const size_t agg_count, const size_t chunk_size, const size_t ht_bytes,
+                             const size_t max_ht_bytes);
     size_t init_preagg_count = 0;
     size_t adjust_count = 0;
     size_t pass_through_count = 0;
@@ -279,6 +285,8 @@ public:
     const MemPool* mem_pool() const { return _mem_pool.get(); }
     bool is_none_group_by_exprs() { return _group_by_expr_ctxs.empty(); }
     bool only_group_by_exprs() { return _is_only_group_by_columns; }
+    // Whether all the aggregate states are plain data: they need no destroy(), and allocate nothing outside the table.
+    bool has_only_pod_states() const;
     const std::vector<ExprContext*>& conjunct_ctxs() { return _conjunct_ctxs; }
     const std::vector<ExprContext*>& group_by_expr_ctxs() { return _group_by_expr_ctxs; }
     const std::vector<FunctionContext*>& agg_fn_ctxs() { return _agg_fn_ctxs; }
@@ -533,6 +541,9 @@ protected:
     bool _is_passthrough = false;
     bool _is_pending_reset_state = false;
     Filter _streaming_selection;
+    // scratch buffer for the row indexes selected by _streaming_selection, only valid inside
+    // _filter_columns_by_streaming_selection()
+    std::vector<uint32_t> _streaming_selection_indexes;
 
     // Agg functions whose state keeps only the first value it sees (AggregateFunction::is_first_value_only, e.g.
     // any_value). While there is one, build_hash_map marks the rows that created a group in `_new_group_selection`
@@ -639,6 +650,9 @@ protected:
 
     void _reset_exprs();
     Status _evaluate_group_by_exprs(Chunk* chunk);
+    // Replaces the group-by columns and the evaluated argument columns by new columns holding only the rows selected
+    // by _streaming_selection (rows passed through by streaming pre-aggregation); never changes them in place.
+    void _filter_columns_by_streaming_selection(size_t num_input_rows);
 
     // Choose different agg hash map/set by different group by column's count, type, nullable
     template <typename HashVariantType>

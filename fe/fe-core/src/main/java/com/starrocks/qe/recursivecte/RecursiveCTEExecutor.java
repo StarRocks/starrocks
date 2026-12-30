@@ -120,7 +120,8 @@ public class RecursiveCTEExecutor {
 
     public void prepareRecursiveCTE() throws Exception {
         UUID origUUID = connectContext.getQueryId();
-        try (var ignore = Tracers.watchScope("prepareRecursiveCTE")) {
+        try (var ignore = Tracers.watchScope("prepareRecursiveCTE");
+                var ignoredSource = connectContext.keepQuerySource()) {
             prepareRecursiveCTEImpl();
         } catch (Exception e) {
             LOG.warn("Error occurred during preparing recursive CTE", e);

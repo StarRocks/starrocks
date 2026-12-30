@@ -1,0 +1,31 @@
+name: Codex review trigger
+
+# Tells ci-robot that a PR was opened, so it comments `@codex review` as CelerData-Reviewer (the hosted
+# Codex review hits its usage limit; the same review asked by a comment works). The event goes to the same
+# endpoint the old GitHub webhook used, signed the same way, over the internal ALB: the job runs on a
+# runner inside the VPC, nothing comes in from the internet. ci-robot decides what to review
+# (github_webhook.review_target: drafts, sync PRs, Copilot, [UT]/[Doc], base branch main only) and skips a PR
+# that already has the comment. Nothing of the PR is checked out or run here.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  trigger:
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","aws-quick"]') }}
+    timeout-minutes: 5
+    steps:
+      - name: Send the event to ci-robot
+        env:
+          WEBHOOK_SECRET: ${{ secrets.CI_ROBOT_WEBHOOK_SECRET }}
+        run: |
+          sig="sha256=$(openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" < "$GITHUB_EVENT_PATH" | awk '{print $NF}')"
+          curl -fsS -m 20 --retry 3 --retry-all-errors -X POST https://ci-robot.celerbase.com/github_webhook \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Event: pull_request" \
+            -H "X-GitHub-Delivery: gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            -H "X-Hub-Signature-256: $sig" \
+            --data-binary @"$GITHUB_EVENT_PATH"

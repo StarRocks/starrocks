@@ -20,12 +20,16 @@ import com.sleepycat.je.EnvironmentConfig;
 import com.sleepycat.je.LockMode;
 import com.sleepycat.je.dbi.DbConfigManager;
 import com.sleepycat.je.rep.ReplicatedEnvironment;
+import com.sleepycat.je.rep.ReplicationMutableConfig;
 import com.sleepycat.je.rep.RollbackException;
 import com.sleepycat.je.rep.impl.RepImpl;
+import com.sleepycat.je.rep.impl.node.Replica;
 import com.sleepycat.je.rep.stream.MatchpointSearchResults;
 import com.sleepycat.je.utilint.DatabaseUtil;
 import com.sleepycat.je.utilint.VLSN;
 import com.starrocks.common.Config;
+import com.starrocks.common.io.DataOutputBuffer;
+import com.starrocks.common.io.Text;
 import com.starrocks.journal.JournalException;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
@@ -33,20 +37,24 @@ import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.net.BindException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -413,5 +421,100 @@ public class BDBEnvironmentTest {
 
         environment.close();
         System.out.println("testGetDatabase cost " + (System.currentTimeMillis() - startMs) / 1000 + " s");
+    }
+
+    @Test
+    public void testReceivesLeaderCommits() throws Exception {
+        checkReceivesLeaderCommits(true);
+        checkReceivesLeaderCommits(false);
+    }
+
+    private void checkReceivesLeaderCommits(boolean electable) throws Exception {
+        BDBEnvironment.RETRY_TIME = 3;
+        BDBEnvironment.SLEEP_INTERVAL_SEC = 1;
+        String leaderHostPort = findUnbindHostPort();
+        String nodeHostPort = findUnbindHostPort();
+        File nodePath = createTmpDir();
+        BDBEnvironment leader = new BDBEnvironment(createTmpDir(), "leader", leaderHostPort, leaderHostPort, true);
+        BDBEnvironment node = new BDBEnvironment(nodePath, "node", nodeHostPort, leaderHostPort, electable);
+        BDBJEJournal leaderJournal = new BDBJEJournal(leader);
+        try {
+            setupOrSkip(leader, true);
+            setupOrSkip(node, true);
+            node.close();
+            node = new BDBEnvironment(nodePath, "node", nodeHostPort, leaderHostPort, electable);
+
+            // the leader commits while the node is down
+            leader.getReplicatedEnvironment()
+                    .setRepMutableConfig(new ReplicationMutableConfig().setElectableGroupSizeOverride(1));
+            leaderJournal.open();
+            DataOutputBuffer buffer = new DataOutputBuffer();
+            Text.writeString(buffer, "petals on a wet black bough");
+            for (long id = 1; id <= 100; id++) {
+                leaderJournal.batchWriteBegin();
+                leaderJournal.batchWriteAppend(id, buffer);
+                leaderJournal.batchWriteCommit();
+            }
+
+            setupOrSkip(node, false);
+            long deadlineMs = System.currentTimeMillis() + 60_000L;
+            while (!node.hasReceivedLeaderCommits() && System.currentTimeMillis() < deadlineMs) {
+                Thread.sleep(1);
+            }
+            Assertions.assertTrue(node.hasReceivedLeaderCommits());
+            Assertions.assertEquals(100L, new BDBJEJournal(node).getLastCommittedJournalId());
+        } finally {
+            node.close();
+            leaderJournal.close();
+            leader.close();
+        }
+    }
+
+    /** Skips the test if another process has taken the port of the node since it was found free. Any other failure counts. */
+    static void setupOrSkip(BDBEnvironment environment, boolean isFirstTimeStartUp) throws Exception {
+        try {
+            environment.setup(isFirstTimeStartUp);
+        } catch (JournalException e) {
+            Assumptions.assumeTrue(ExceptionUtils.indexOfType(e, BindException.class) < 0, "the port is taken: " + e);
+            throw e;
+        }
+    }
+
+    @Test
+    public void testPositionOfTheLeader() throws Exception {
+        String selfNodeHostPort = findUnbindHostPort();
+        BDBEnvironment environment = new BDBEnvironment(createTmpDir(), "standalone", selfNodeHostPort, selfNodeHostPort, true);
+        AtomicLong leaderVlsn = new AtomicLong(0L);
+        AtomicLong receivedVlsn = new AtomicLong(90L);
+        try {
+            setupOrSkip(environment, true);
+            new MockUp<Replica>() {
+                @Mock
+                public long getMasterTxnEndVLSN() {
+                    return leaderVlsn.get();
+                }
+
+                @Mock
+                public VLSN getTxnEndVLSN() {
+                    return new VLSN(receivedVlsn.get());
+                }
+            };
+
+            // no leader has told its position yet
+            Assertions.assertFalse(environment.hasReceivedLeaderCommits());
+
+            leaderVlsn.set(100L);
+            Assertions.assertFalse(environment.hasReceivedLeaderCommits());
+            // The leader is lost, and the next one does not have its last commits. It may never write anything again.
+            leaderVlsn.set(95L);
+            Assertions.assertFalse(environment.hasReceivedLeaderCommits());
+            receivedVlsn.set(95L);
+            Assertions.assertTrue(environment.hasReceivedLeaderCommits());
+            // what the leader commits from now on does not count
+            leaderVlsn.set(200L);
+            Assertions.assertTrue(environment.hasReceivedLeaderCommits());
+        } finally {
+            environment.close();
+        }
     }
 }

@@ -647,16 +647,17 @@ TEST_F(geographyFunctionsTest, nativeGeographyPointWkbConstructorPreservesCanoni
         ASSERT_FALSE((*result)->is_null(row));
         EXPECT_EQ(expected[row], (*result)->get(row).get_slice().to_string());
     }
-    auto& output = down_cast<const GeoColumn*>(down_cast<const NullableColumn*>((*result).get())->data_column().get())
-                           ->descriptor();
+    EXPECT_FALSE((*result)->is_nullable());
+    auto& output = down_cast<const GeoColumn*>(result->get())->descriptor();
 
     auto constant_value = BinaryColumn::create();
     constant_value->append(Slice(expected[3]));
     auto constant = GeoFunctions::st_geog_from_wkb(context.get(), {ConstColumn::create(constant_value, 17)});
     ASSERT_TRUE(constant.ok()) << constant.status();
     ASSERT_TRUE((*constant)->is_constant());
-    EXPECT_EQ(17, (*constant)->size());
-    EXPECT_EQ(expected[3], (*constant)->get(16).get_slice().to_string());
+    // A constant result holds one row; the caller resizes it to the chunk size.
+    EXPECT_EQ(1, (*constant)->size());
+    EXPECT_EQ(expected[3], (*constant)->get(0).get_slice().to_string());
 
     // The constructor must own a copy; later changes to the input cannot alter it.
     input->reset_column();
@@ -848,8 +849,8 @@ TEST_F(geographyFunctionsTest, nativeGeographyPointWkbConstructorRetainsNullSrid
         auto invalid = GeoFunctions::st_geog_from_wkb(context.get(), {constant_input, srid});
         ASSERT_TRUE(invalid.ok()) << invalid.status();
         EXPECT_TRUE((*invalid)->is_constant());
-        EXPECT_EQ(17, (*invalid)->size());
-        EXPECT_TRUE((*invalid)->is_null(16));
+        EXPECT_EQ(1, (*invalid)->size());
+        EXPECT_TRUE((*invalid)->only_null());
     }
     auto empty = GeoFunctions::st_geog_from_wkb(context.get(), {BinaryColumn::create(), Int32Column::create()});
     ASSERT_TRUE(empty.ok()) << empty.status();
@@ -1410,8 +1411,8 @@ TEST_F(geographyFunctionsTest, nativeGeometryPointWkbConstructorMatchesCodec) {
             {ConstColumn::create(one, 17), ColumnHelper::create_const_column<TYPE_VARCHAR>("EPSG:4326", 17)});
     ASSERT_TRUE(constant.ok()) << constant.status();
     EXPECT_TRUE((*constant)->is_constant());
-    EXPECT_EQ(17, (*constant)->size());
-    EXPECT_EQ(values[2], (*constant)->get(16).get_slice().to_string());
+    EXPECT_EQ(1, (*constant)->size());
+    EXPECT_EQ(values[2], (*constant)->get(0).get_slice().to_string());
     input->reset_column();
     input->append("changed source");
     EXPECT_EQ(values[0], (*output)->get(0).get_slice().to_string());
@@ -1569,8 +1570,7 @@ TEST_F(geographyFunctionsTest, nativeGeometryWktAndWkbRoundTrip) {
             FunctionContext::create_test_context({TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC}, type));
     auto native = GeoFunctions::st_geom_from_text(constructor.get(), {input, crs}).value();
 
-    const auto* nullable = down_cast<const NullableColumn*>(native.get());
-    const auto* data = down_cast<const GeoColumn*>(nullable->data_column().get());
+    const auto* data = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(native.get()));
     EXPECT_EQ(type.geo_type.value(), data->descriptor().type);
 
     std::unique_ptr<FunctionContext> text_serializer(FunctionContext::create_test_context({type}, TYPE_VARCHAR_DESC));
@@ -1727,10 +1727,8 @@ TEST_F(geographyFunctionsTest, nativeGeographyDirectContainmentMatchesPrepared) 
                 for (auto& child : shape.children) reverse_rings(&child);
                 std::string bytes;
                 ASSERT_TRUE(WkbCodec::to_wkb(shape, &bytes).ok());
-                auto data =
-                        GeoColumn::create(down_cast<const GeoColumn*>(
-                                                  down_cast<const NullableColumn*>(polygon.get())->data_column().get())
-                                                  ->descriptor());
+                auto data = GeoColumn::create(
+                        down_cast<const GeoColumn*>(ColumnHelper::get_data_column(polygon.get()))->descriptor());
                 data->append_wkb(Slice(bytes));
                 polygon = data;
             }
@@ -1789,8 +1787,8 @@ TEST_F(geographyFunctionsTest, nativeGeoContainmentReusesRows) {
         bytes[1][0] = 0;
         for (auto [begin, end] : {std::pair{1, 5}, {5, 13}, {13, 21}})
             std::reverse(bytes[1].begin() + begin, bytes[1].begin() + end);
-        const auto* nullable = down_cast<const NullableColumn*>(point_source.get());
-        const auto descriptor = down_cast<const GeoColumn*>(nullable->data_column().get())->descriptor();
+        const auto descriptor =
+                down_cast<const GeoColumn*>(ColumnHelper::get_data_column(point_source.get()))->descriptor();
         for (size_t offset = 0; offset < bytes.size(); ++offset) {
             auto points = GeoColumn::create(descriptor);
             for (size_t row = 0; row < polygons->size(); ++row) points->append_wkb(Slice(bytes[(row + offset) % 3]));
@@ -4772,7 +4770,7 @@ TEST_F(geographyFunctionsTest, h3BoundaryBuffersRetainConstantEmptyAndInvalidInp
             GeoFunctions::h3_to_boundary(context.get(), {ColumnHelper::create_const_column<TYPE_BIGINT>(cell, size)});
     ASSERT_TRUE(constant.ok());
     EXPECT_TRUE((*constant)->is_constant());
-    EXPECT_EQ(size, (*constant)->size());
+    EXPECT_EQ(1, (*constant)->size());
     auto empty = GeoFunctions::h3_to_boundary(context.get(), {Int64Column::create()});
     ASSERT_TRUE(empty.ok());
     EXPECT_EQ(0, (*empty)->size());
@@ -4873,7 +4871,7 @@ TEST_F(geographyFunctionsTest, h3BoundaryDirectWkbMatchesTopologyCorpus) {
             context.get(), {ColumnHelper::create_const_column<TYPE_BIGINT>(max_boundary_cell, 3)});
     ASSERT_TRUE(constant.ok()) << constant.status();
     ASSERT_TRUE((*constant)->is_constant());
-    ASSERT_EQ(3, (*constant)->size());
+    ASSERT_EQ(1, (*constant)->size());
     const auto* geo = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(constant->get()));
     EXPECT_EQ(Slice(expected.front()), geo->get_wkb(0));
 }

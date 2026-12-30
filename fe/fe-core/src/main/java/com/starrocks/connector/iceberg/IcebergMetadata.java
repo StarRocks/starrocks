@@ -1376,10 +1376,15 @@ public class IcebergMetadata implements ConnectorMetadata {
                 || metadataTableType == MetadataTableType.ALL_DELETE_FILES
                 || metadataTableType == MetadataTableType.ALL_MANIFESTS
                 || metadataTableType == MetadataTableType.ALL_ENTRIES;
+        // Read from the table metadata, so they have rows even when main has no snapshot
+        boolean tableMetadataOnly = metadataTableType == MetadataTableType.PROPERTIES
+                || metadataTableType == MetadataTableType.METADATA_LOG_ENTRIES
+                || metadataTableType == MetadataTableType.REFS
+                || metadataTableType == MetadataTableType.SNAPSHOTS;
         if (snapshotId == -1) {
             Snapshot currentSnapshot = currentSnapshotOrFail(icebergTable);
             if (currentSnapshot == null) {
-                if (!allSnapshots) {
+                if (!allSnapshots && !tableMetadataOnly) {
                     return IcebergMetaSpec.EMPTY;
                 }
             } else {

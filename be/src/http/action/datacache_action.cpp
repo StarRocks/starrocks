@@ -25,6 +25,7 @@
 #include "cache/data_cache_hit_rate_counter.hpp"
 #include "cache/disk_cache/local_disk_cache_engine.h"
 #include "cache/mem_cache/local_mem_cache_engine.h"
+#include "cache/mem_cache/page_cache.h"
 #include "gutil/strings/substitute.h"
 #include "platform/http/http_channel.h"
 #include "platform/http/http_headers.h"
@@ -98,6 +99,15 @@ static rapidjson::Value make_json_number(T value) {
     }
 }
 
+const DataCacheHitRateCounter* DataCacheAction::_hit_rate_counter() const {
+#ifdef BE_TEST
+    if (_hit_rate_counter_for_test != nullptr) {
+        return _hit_rate_counter_for_test;
+    }
+#endif
+    return DataCacheHitRateCounter::instance();
+}
+
 void DataCacheAction::_handle_stat(HttpRequest* req) {
     _handle(req, [=](rapidjson::Document& root) {
         auto& allocator = root.GetAllocator();
@@ -106,7 +116,7 @@ void DataCacheAction::_handle_stat(HttpRequest* req) {
         if (_mem_cache != nullptr) {
             mem_metrics = _mem_cache->cache_metrics();
         }
-        DataCacheHitRateCounter* hit_rate_counter = DataCacheHitRateCounter::instance();
+        const auto* hit_rate_counter = _hit_rate_counter();
         root.AddMember("page_cache_mem_quota_bytes", make_json_number(mem_metrics.mem_quota_bytes), allocator);
         root.AddMember("page_cache_mem_used_bytes", make_json_number(mem_metrics.mem_used_bytes), allocator);
         auto mem_used_rate = _calc_rate(mem_metrics.mem_quota_bytes, mem_metrics.mem_used_bytes);
@@ -122,6 +132,25 @@ void DataCacheAction::_handle_stat(HttpRequest* req) {
                        make_json_number(hit_rate_counter->page_cache_miss_count_last_minute()), allocator);
         root.AddMember("page_cache_hit_rate_last_minute",
                        make_json_number(hit_rate_counter->page_cache_hit_rate_last_minute()), allocator);
+
+        root.AddMember("page_cache_insert_count",
+                       make_json_number(_mem_cache != nullptr ? _mem_cache->insert_count() : size_t(0)), allocator);
+        root.AddMember("page_cache_evict_unused_count",
+                       make_json_number(_mem_cache != nullptr ? _mem_cache->evict_unused_count() : size_t(0)),
+                       allocator);
+        const auto* page_metrics = PageCacheMetrics::instance();
+        root.AddMember("page_cache_data_bytes", make_json_number(page_metrics->page_cache_data_bytes.value()),
+                       allocator);
+        root.AddMember("page_cache_data_lookup_count",
+                       make_json_number(page_metrics->page_cache_data_lookup_count.value()), allocator);
+        root.AddMember("page_cache_data_hit_count", make_json_number(page_metrics->page_cache_data_hit_count.value()),
+                       allocator);
+        root.AddMember("page_cache_index_bytes", make_json_number(page_metrics->page_cache_index_bytes.value()),
+                       allocator);
+        root.AddMember("page_cache_index_lookup_count",
+                       make_json_number(page_metrics->page_cache_index_lookup_count.value()), allocator);
+        root.AddMember("page_cache_index_hit_count", make_json_number(page_metrics->page_cache_index_hit_count.value()),
+                       allocator);
 
 #ifdef WITH_STARCACHE
         auto* starcache = reinterpret_cast<StarCacheEngine*>(_disk_cache);
@@ -198,7 +227,7 @@ void DataCacheAction::_handle_stat(HttpRequest* req) {
 void DataCacheAction::_handle_app_stat(HttpRequest* req) {
     _handle(req, [=](rapidjson::Document& root) {
         auto& allocator = root.GetAllocator();
-        DataCacheHitRateCounter* hit_rate_counter = DataCacheHitRateCounter::instance();
+        const auto* hit_rate_counter = _hit_rate_counter();
 
         root.AddMember("block_cache_hit_bytes", make_json_number(hit_rate_counter->block_cache_hit_bytes()), allocator);
         root.AddMember("block_cache_miss_bytes", make_json_number(hit_rate_counter->block_cache_miss_bytes()),

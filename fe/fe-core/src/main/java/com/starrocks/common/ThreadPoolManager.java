@@ -181,6 +181,24 @@ public class ThreadPoolManager {
                 new LogDiscardPolicy(poolName), poolName, needRegisterMetric);
     }
 
+    /**
+     * Same pool as newDaemonCacheThreadPool(maxNumThread), whose threads each run onThreadExit as their last action,
+     * however they end: idle timeout, pool shutdown or an exception from a task.
+     */
+    public static ThreadPoolExecutor newDaemonCacheThreadPool(int maxNumThread, String poolName,
+                                                              boolean needRegisterMetric, Runnable onThreadExit) {
+        ThreadPoolExecutor threadPool = newDaemonCacheThreadPool(maxNumThread, poolName, needRegisterMetric);
+        ThreadFactory threadFactory = threadPool.getThreadFactory();
+        threadPool.setThreadFactory(runLoop -> threadFactory.newThread(() -> {
+            try {
+                runLoop.run();
+            } finally {
+                onThreadExit.run();
+            }
+        }));
+        return threadPool;
+    }
+
     public static ThreadPoolExecutor newDaemonCacheThreadPool(int maxNumThread, int queueSize, String poolName,
                                                               boolean needRegisterMetric) {
         // ThreadPoolExecutor adds threads beyond the core size only when the queue is full, so set

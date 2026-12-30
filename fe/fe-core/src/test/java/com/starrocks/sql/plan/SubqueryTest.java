@@ -225,6 +225,33 @@ public class SubqueryTest extends PlanTestBase {
     }
 
     @Test
+    public void testOuterColumnInSubqueryWindow() throws Exception {
+        // an outer column in a window function of a subquery was planned inside the subquery and failed late with
+        // "missing statistic of col" or "Invalid plan"
+        String[] sqls = {
+                "select (select sum(t0.v2) over () from t1 limit 1) from t0",
+                "select (select sum(v4 + t0.v2) over (partition by v5) from t1 limit 1) from t0",
+                "select (select row_number() over (partition by t0.v2) from t1 limit 1) from t0",
+                "select (select row_number() over (order by t0.v2) from t1 limit 1) from t0",
+                "select (select row_number() over (order by t0.v2 + v5) from t1 limit 1) from t0",
+                "select (select v4 from t1 order by sum(t0.v2) over () limit 1) from t0",
+                "select (select v4 from t1 order by row_number() over (order by t0.v2) limit 1) from t0",
+                "select * from t0 where v1 in (select row_number() over (partition by t0.v2) from t1)",
+                "select * from t0 where exists (select lag(t0.v3) over (order by v4) from t1)",
+        };
+        for (String sql : sqls) {
+            assertExceptionMsgContains(sql, "Only support use correlated columns in the where clause of subqueries");
+        }
+
+        assertContains(getFragmentPlan("select (select sum(v4) over (partition by v5 order by v6 + 1) " +
+                "from t1 limit 1) from t0"), "ASSERT NUMBER OF ROWS");
+        assertContains(getFragmentPlan("select * from t0 where v1 in " +
+                "(select row_number() over (partition by v5) from t1 where t1.v6 > 1)"), "LEFT SEMI JOIN");
+        assertContains(getFragmentPlan("select v1, sum(v2) over (partition by v3 order by v1 + 1) from t0 " +
+                "where v1 in (select v4 from t1)"), "ANALYTIC");
+    }
+
+    @Test
     public void testOuterColumnInSubqueryOrderBy() throws Exception {
         // an outer column in the ORDER BY of a subquery was planned inside the subquery and failed late with
         // "missing statistic of col"

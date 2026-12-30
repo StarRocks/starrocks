@@ -407,7 +407,7 @@ PROPERTIES (
 | file      | The HTTP URL from which you can download the JAR file that contains the code for the UDF. The value of this parameter is in the `http://<http_server_ip>:<http_server_port>/<jar_package_name>` format. |
 | isolation | (Optional) To share function instances across UDF executions and support static variables, set this to "shared". |
 | input     | (Optional) Input format. Valid values: `scalar` (default, one boxed Java object per row) and `arrow` (vectorized — one Apache Arrow `FieldVector` per argument for the whole batch). See [Vectorized (Arrow) input](#vectorized-arrow-input). |
-| strict    | (Optional) Set to `true` to return NULL for a row with any NULL argument without calling the function, so the function never receives NULL (`RETURNS NULL ON NULL INPUT` in the SQL standard). Default: `false`, which calls the function for every row and passes NULL arguments to it. Only scalar UDFs support `true`. |
+| strict    | (Optional) Set to `true` to return NULL for a row with any NULL argument without calling the function, so the function never receives NULL (`RETURNS NULL ON NULL INPUT` in the SQL standard). Default: `false`, which calls the function for every row and passes NULL arguments to it. For a UDAF, such a row is not passed to `update`; for a UDTF, it is not passed to `process` and produces no rows. Window functions (`analytic` set to `true`) do not support `true`. |
 
 #### Vectorized (Arrow) input
 
@@ -680,6 +680,16 @@ For more information, see [DROP FUNCTION](../sql-statements/Function/DROP_FUNCTI
 | STRUCT                                         | a Java `record` class declared by the UDF author |
 
 > **NOTE**
+>
+> In a UDF that does not take variable arguments, a BOOLEAN, TINYINT, SMALLINT,
+> INT, BIGINT, FLOAT, or DOUBLE parameter of `evaluate` (scalar UDF), `update`
+> (UDAF), or `process` (UDTF), and the return value of `evaluate`, can also use
+> the primitive type (`boolean`, `byte`, `short`, `int`, `long`, `float`, or
+> `double`). A primitive parameter cannot be NULL: if `strict` is `true`, a row
+> with a NULL argument is not passed to the function, as described for `strict`;
+> otherwise, a NULL argument for a primitive parameter returns an error. Checking
+> for NULL with `IF` or `CASE` does not avoid this error, because the function is
+> evaluated on the whole column; use the boxed type or set `strict` to `true`.
 >
 > For `DECIMAL` parameters, BigDecimal values produced by the UDF are rescaled
 > to the column's declared `(precision, scale)` using `RoundingMode.HALF_UP`

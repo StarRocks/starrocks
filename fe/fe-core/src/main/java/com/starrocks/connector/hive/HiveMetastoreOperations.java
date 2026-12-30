@@ -373,6 +373,22 @@ public class HiveMetastoreOperations {
         return metastore.getPartitionsByNames(dbName, tblName, partitionNames);
     }
 
+    /** Whether the partitions come from the table's projection properties instead of the metastore. */
+    public boolean isPartitionProjected(Table table) {
+        return partitionProjectionService.isEnabled(table);
+    }
+
+    /** The partition names of the table, read from the metastore past its caches. */
+    public List<String> listPartitionNamesUncached(Table table) {
+        return metastore.uncached().getPartitionKeys(table.getCatalogDBName(), table.getCatalogTableName());
+    }
+
+    /** The partitions of {@code partitionNames}, read from the metastore past its caches. */
+    public Map<String, Partition> getPartitionsUncached(Table table, List<String> partitionNames) {
+        return metastore.uncached().getPartitionsByNames(table.getCatalogDBName(), table.getCatalogTableName(),
+                partitionNames);
+    }
+
     public HivePartitionStats getTableStatistics(String dbName, String tblName) {
         return metastore.getTableStatistics(dbName, tblName);
     }

@@ -223,6 +223,7 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, NonDecimalType, Decimal
         }
 
         [[maybe_unused]] const auto scale_factor = get_scale_factor<DecimalCppType>(scale);
+        [[maybe_unused]] const auto double_scale_factor = static_cast<double>(scale_factor);
 
         for (auto i = 0; i < num_rows; ++i) {
             bool overflow = false;
@@ -243,8 +244,8 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, NonDecimalType, Decimal
                                                                                           &result_data[i]);
                 }
             } else if constexpr (lt_is_float<NonDecimalType>) {
-                overflow = DecimalV3Cast::from_float<NonDecimalCppType, DecimalCppType>(data[i], scale_factor,
-                                                                                        &result_data[i]);
+                overflow = DecimalV3Cast::from_float_with_double_scale_factor<NonDecimalCppType, DecimalCppType>(
+                        data[i], double_scale_factor, &result_data[i]);
             } else if constexpr (lt_is_time<NonDecimalType>) {
                 double datum = timestamp::time_to_literal(data[i]);
                 overflow = DecimalV3Cast::from_float<NonDecimalCppType, DecimalCppType>(datum, scale_factor,

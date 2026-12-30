@@ -2371,8 +2371,7 @@ Status SegmentIterator::_apply_tablet_range() {
     //
     // Only primary-key tablets are affected. Every other key model encodes its range over the sort key
     // itself, so there the narrowing is both well-defined and load-bearing.
-    if (_segment->tablet_schema().keys_type() == KeysType::PRIMARY_KEYS &&
-        _segment->tablet_schema().has_separate_sort_key()) {
+    if (_segment->tablet_schema().has_separate_primary_sort_key()) {
         LOG(WARNING) << "skip tablet range narrowing: primary-key tablet orders its segments by a separate sort "
                         "key, so the range has no rowid interval. segment="
                      << _segment->file_name();
@@ -2818,6 +2817,12 @@ Status SegmentIterator::_read_columns(const Schema& schema, Chunk* chunk, size_t
 
 inline Status SegmentIterator::_read(Chunk* chunk, vector<rowid_t>* rowids, size_t n,
                                      bool predicate_col_late_materialize_read) {
+    // A single output chunk may need many raw batches when predicates reject most rows.
+    // Check before advancing read-ahead or issuing the next read in either materialization mode.
+    if (UNLIKELY(_opts.is_cancelled != nullptr && _opts.is_cancelled->load(std::memory_order_acquire))) {
+        return Status::Cancelled("Cancelled");
+    }
+
     size_t read_num = 0;
     SparseRange<> range;
 

@@ -27,6 +27,7 @@ import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
@@ -50,7 +51,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
@@ -589,30 +589,46 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
                 ConstantOperator.createVarchar(mergePath)), child.getFunction());
     }
 
-    private static ScalarOperator lookupChild(ScalarOperator call, Predicate<ScalarOperator> predicate) {
-        if (predicate.test(call)) {
-            return call;
+    // Returns the argument of `call` if it is a direct call of `fnName`, looking through an implicit cast only.
+    // Any other function or explicit cast in between may change the value, so it must not be skipped.
+    private static CallOperator directCallArgument(CallOperator call, String fnName) {
+        ScalarOperator arg = call.getChild(0);
+        if (arg instanceof CastOperator && ((CastOperator) arg).isImplicit()) {
+            arg = arg.getChild(0);
         }
-        for (ScalarOperator child : call.getChildren()) {
-            ScalarOperator res = lookupChild(child, predicate);
-            if (res != null) {
-                return res;
-            }
+        if (arg instanceof CallOperator && ((CallOperator) arg).getFnName().equalsIgnoreCase(fnName)) {
+            return (CallOperator) arg;
         }
         return null;
     }
 
-    // Simplify hour(from_unixtime(ts)) to hour_from_unixtime(ts)
-    // Also simplify hour(to_datetime(ts)) and hour(to_datetime(ts, 0)) to hour_from_unixtime(ts)
+    private static boolean canRewriteToDatetimeInput(ScalarOperator arg) {
+        // Inspect the source of an implicit integer widening, but keep the BIGINT cast in the plan.
+        if (arg instanceof CastOperator && ((CastOperator) arg).isImplicit() &&
+                arg.getType().isBigint() && arg.getChild(0).getType().isIntegerType()) {
+            arg = arg.getChild(0);
+        }
+        if (arg.isColumnRef()) {
+            return true;
+        }
+        // Only accept a computed input if it is the bounded result of the built-in unix_timestamp.
+        if (!(arg instanceof CallOperator)) {
+            return false;
+        }
+        Function fn = ((CallOperator) arg).getFunction();
+        return fn != null && !fn.isUdf() && FunctionSet.UNIX_TIMESTAMP.equalsIgnoreCase(fn.functionName());
+    }
+
+    // Simplify hour(from_unixtime(ts)) and eligible hour(to_datetime(ts[, scale])) calls.
+    // Only a direct argument of hour() qualifies: hour(convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul')) must keep
+    // the convert_tz.
     private static ScalarOperator simplifiedHourFromUnixTime(CallOperator call) {
         if (call.getChildren().size() != 1) {
             return call;
         }
 
         // Case 1: hour(from_unixtime(ts)) -> hour_from_unixtime(ts)
-        ScalarOperator fromUnixTime = lookupChild(call,
-                x -> x instanceof CallOperator &&
-                        ((CallOperator) x).getFnName().equalsIgnoreCase(FunctionSet.FROM_UNIXTIME));
+        CallOperator fromUnixTime = directCallArgument(call, FunctionSet.FROM_UNIXTIME);
         if (fromUnixTime != null) {
             // Keep original behavior: only succeeds when argument list matches hour_from_unixtime signature
             Type[] argTypes = fromUnixTime.getChildren().stream().map(ScalarOperator::getType).toArray(Type[]::new);
@@ -625,21 +641,22 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
             return new CallOperator(FunctionSet.HOUR_FROM_UNIXTIME, call.getType(), fromUnixTime.getChildren(), fn);
         }
 
-        // Case 2: hour(to_datetime(ts)) or hour(to_datetime(ts, 0)) -> hour_from_unixtime(ts)
-        ScalarOperator toDatetime = lookupChild(call,
-                x -> x instanceof CallOperator &&
-                        ((CallOperator) x).getFnName().equalsIgnoreCase(FunctionSet.TO_DATETIME));
+        // Case 2: hour(to_datetime(ts[, scale])) -> hour_from_unixtime(seconds)
+        CallOperator toDatetime = directCallArgument(call, FunctionSet.TO_DATETIME);
         if (toDatetime != null) {
             List<ScalarOperator> args = toDatetime.getChildren();
-            ScalarOperator tsArg;
-            ScalarOperator unixtimeArgForHour;
+            if (args.size() != 1 && args.size() != 2) {
+                return call;
+            }
+            ScalarOperator tsArg = args.get(0);
+            // Arithmetic can exceed the range of hour_from_unixtime, and dividing a negative
+            // subsecond timestamp can truncate it to zero. Check before converting to seconds.
+            if (!canRewriteToDatetimeInput(tsArg)) {
+                return call;
+            }
 
-            if (args.size() == 1) {
-                // Implicit seconds
-                tsArg = args.get(0);
-                unixtimeArgForHour = tsArg;
-            } else if (args.size() == 2) {
-                tsArg = args.get(0);
+            ScalarOperator unixtimeArgForHour = tsArg;
+            if (args.size() == 2) {
                 ScalarOperator scaleOp = args.get(1);
                 if (!(scaleOp instanceof ConstantOperator)) {
                     return call;
@@ -649,9 +666,7 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
                     return call;
                 }
                 int scaleVal = scale.getInt();
-                if (scaleVal == 0) {
-                    unixtimeArgForHour = tsArg;
-                } else if (scaleVal == 3) {
+                if (scaleVal == 3) {
                     // milliseconds -> seconds
                     unixtimeArgForHour = new CallOperator(FunctionSet.DIVIDE, IntegerType.BIGINT,
                             Lists.newArrayList(tsArg, ConstantOperator.createInt(1000)), null);
@@ -659,12 +674,9 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
                     // microseconds -> seconds
                     unixtimeArgForHour = new CallOperator(FunctionSet.DIVIDE, IntegerType.BIGINT,
                             Lists.newArrayList(tsArg, ConstantOperator.createInt(1_000_000)), null);
-                } else {
-                    // Unsupported scale
+                } else if (scaleVal != 0) {
                     return call;
                 }
-            } else {
-                return call;
             }
 
             // Build hour_from_unixtime(...) with the converted unix time argument

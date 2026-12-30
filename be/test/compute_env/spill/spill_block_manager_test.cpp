@@ -289,6 +289,76 @@ TEST_F(SpillBlockManagerTest, starlet_file_block_is_opened_as_its_spiller) {
     EXPECT_EQ(load.flow_id, opened.flow_id);
 }
 
+namespace {
+// Stands in for S3: a file needs no parent directory, and every directory call is a request that is recorded.
+class S3LikeFileSystem final : public MemoryFileSystem {
+public:
+    Type type() const override { return S3; }
+
+    StatusOr<std::unique_ptr<WritableFile>> new_writable_file(const WritableFileOptions& opts,
+                                                              const std::string& url) override {
+        RETURN_IF_ERROR(MemoryFileSystem::create_dir_recursive(url.substr(0, url.rfind('/'))));
+        return MemoryFileSystem::new_writable_file(opts, url);
+    }
+
+    Status create_dir_if_missing(const std::string& dirname, bool* created) override {
+        dir_requests.push_back("create " + dirname);
+        return MemoryFileSystem::create_dir_if_missing(dirname, created);
+    }
+
+    Status delete_dir(const std::string& dirname) override {
+        dir_requests.push_back("delete " + dirname);
+        return MemoryFileSystem::delete_dir(dirname);
+    }
+
+    std::vector<std::string> dir_requests;
+};
+} // namespace
+
+// A query spilling to S3 sends no request for its directory: a marker object PUT there could outlive the query.
+TEST_F(SpillBlockManagerTest, s3_file_block_creates_no_dir_marker) {
+    S3LikeFileSystem s3_fs;
+    std::shared_ptr<FileSystem> s3_fs_handle(&s3_fs, [](FileSystem*) {});
+    ASSERT_OK(s3_fs.create_dir_recursive(remote_path));
+    auto s3_dir = std::make_shared<spill::RemoteDir>(remote_path, s3_fs_handle, nullptr, INT64_MAX);
+    auto s3_dir_mgr = create_spill_dir_manager({s3_dir});
+    spill::FileBlockManager block_mgr(dummy_query_id, s3_dir_mgr.get());
+    ASSERT_OK(block_mgr.open());
+    spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                    .fragment_instance_id = dummy_query_id,
+                                    .plan_node_id = 1,
+                                    .name = "node1",
+                                    .block_size = 4};
+    std::string file =
+            fmt::format("{}/{}/{}-node1-1-0", remote_path, print_id(dummy_query_id), print_id(dummy_query_id));
+    {
+        ASSIGN_OR_ABORT(auto block, block_mgr.acquire_block(opts));
+        ASSERT_OK(block->append({Slice("abcd")}));
+        ASSERT_OK(block_mgr.release_block(block));
+        ASSERT_OK(s3_fs.path_exists(file));
+    }
+    EXPECT_TRUE(s3_fs.path_exists(file).is_not_found());
+    EXPECT_TRUE(s3_fs.dir_requests.empty()) << s3_fs.dir_requests[0];
+}
+
+// Where directories are real, the query's directory is created for its first file and removed with its last one.
+TEST_F(SpillBlockManagerTest, file_block_dir_lives_as_long_as_its_files) {
+    spill::FileBlockManager block_mgr(dummy_query_id, remote_dir_mgr.get());
+    ASSERT_OK(block_mgr.open());
+    spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                    .fragment_instance_id = dummy_query_id,
+                                    .plan_node_id = 1,
+                                    .name = "node1",
+                                    .block_size = 4};
+    std::string query_dir = fmt::format("{}/{}", remote_path, print_id(dummy_query_id));
+    ASSIGN_OR_ABORT(auto first, block_mgr.acquire_block(opts));
+    ASSIGN_OR_ABORT(auto second, block_mgr.acquire_block(opts));
+    first.reset();
+    ASSERT_OK(fs.path_exists(query_dir));
+    second.reset();
+    EXPECT_TRUE(fs.path_exists(query_dir).is_not_found());
+}
+
 TEST_F(SpillBlockManagerTest, hybird_block_allocation_test) {
     std::shared_ptr<spill::HyBirdBlockManager> hybird_block_mgr;
     {
@@ -396,6 +466,78 @@ TEST_F(SpillBlockManagerTest, block_capacity_test) {
         ASSERT_EQ(local_dir->get_current_size(), 25);
     }
     ASSERT_EQ(local_dir->get_current_size(), 0);
+}
+
+// Regression test: HyBirdBlockManager must forward release_affinity_group() to its child
+// block managers so local containers, directory quota, and open FDs of split partitions are
+// reclaimed immediately instead of leaking until query teardown.
+TEST_F(SpillBlockManagerTest, hybird_release_affinity_group_reclaims_local_containers) {
+    auto local_block_mgr = std::make_unique<spill::LogBlockManager>(dummy_query_id, local_dir_mgr.get());
+    ASSERT_OK(local_block_mgr->open());
+    auto remote_block_mgr = std::make_unique<spill::FileBlockManager>(dummy_query_id, remote_dir_mgr.get());
+    ASSERT_OK(remote_block_mgr->open());
+    auto hybird_block_mgr = std::make_shared<spill::HyBirdBlockManager>(dummy_query_id, std::move(local_block_mgr),
+                                                                        std::move(remote_block_mgr));
+    ASSERT_OK(hybird_block_mgr->open());
+
+    const auto group = hybird_block_mgr->acquire_affinity_group();
+    std::string expected_container_path =
+            fmt::format("{}/{}/{}-node1-1-0", local_path, print_id(dummy_query_id), print_id(dummy_query_id));
+    {
+        spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                        .fragment_instance_id = dummy_query_id,
+                                        .plan_node_id = 1,
+                                        .name = "node1",
+                                        .block_size = 16,
+                                        .affinity_group = group};
+        ASSIGN_OR_ABORT(auto block, hybird_block_mgr->acquire_block(opts));
+        ASSERT_FALSE(block->is_remote());
+        ASSERT_OK(block->append({Slice("0123456789abcdef")}));
+        ASSERT_OK(hybird_block_mgr->release_block(block));
+    }
+
+    // Container stays pooled for reuse until its affinity group is released.
+    ASSERT_EQ(local_dir->get_current_size(), 16);
+    ASSERT_OK(local_dir->fs()->path_exists(expected_container_path));
+
+    // Releasing the affinity group must immediately drop the pooled container, delete the file,
+    // and return the directory quota while HyBirdBlockManager is still alive.
+    ASSERT_OK(hybird_block_mgr->release_affinity_group(group));
+    EXPECT_EQ(local_dir->get_current_size(), 0);
+    EXPECT_TRUE(local_dir->fs()->path_exists(expected_container_path).is_not_found());
+}
+
+// Regression test: releasing an affinity group whose blocks only landed on remote storage
+// must succeed without failing on the local LogBlockManager.
+TEST_F(SpillBlockManagerTest, hybird_release_affinity_group_remote_only_succeeds) {
+    std::shared_ptr<FileSystem> remote_fs(remote_dir->fs(), [](FileSystem*) {});
+    auto remote_store = std::make_shared<spill::RemoteDir>(remote_path, std::move(remote_fs), nullptr, INT64_MAX);
+    auto remote_store_mgr = create_spill_dir_manager({remote_store});
+
+    auto local_block_mgr = std::make_unique<spill::LogBlockManager>(dummy_query_id, local_dir_mgr.get());
+    ASSERT_OK(local_block_mgr->open());
+    auto remote_block_mgr = std::make_unique<spill::FileBlockManager>(dummy_query_id, remote_store_mgr.get());
+    ASSERT_OK(remote_block_mgr->open());
+    auto hybird_block_mgr = std::make_shared<spill::HyBirdBlockManager>(dummy_query_id, std::move(local_block_mgr),
+                                                                        std::move(remote_block_mgr));
+    ASSERT_OK(hybird_block_mgr->open());
+
+    const auto group = hybird_block_mgr->acquire_affinity_group();
+    {
+        spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                        .fragment_instance_id = dummy_query_id,
+                                        .plan_node_id = 1,
+                                        .name = "node1",
+                                        .block_size = 16,
+                                        .affinity_group = group,
+                                        .force_remote = true};
+        ASSIGN_OR_ABORT(auto block, hybird_block_mgr->acquire_block(opts));
+        ASSERT_TRUE(block->is_remote());
+        ASSERT_OK(block->append({Slice("0123456789abcdef")}));
+        ASSERT_OK(hybird_block_mgr->release_block(block));
+    }
+    ASSERT_EQ(local_dir->get_current_size(), 0);
+    ASSERT_OK(hybird_block_mgr->release_affinity_group(group));
 }
 
 } // namespace starrocks::vectorized

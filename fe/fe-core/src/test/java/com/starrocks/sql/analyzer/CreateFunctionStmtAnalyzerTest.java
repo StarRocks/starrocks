@@ -2152,17 +2152,173 @@ public class CreateFunctionStmtAnalyzerTest {
     }
 
     @Test
-    public void testStrictOnlyForScalarFunctions() {
+    public void testStrictNotForWindowFunctions() {
         try {
-            CreateFunctionStmt stmt = createPyInlineStmtWithStrict("AGGREGATE", "strict = 'true'");
+            CreateFunctionStmt stmt = createPyInlineStmtWithStrict("AGGREGATE", "strict = 'true'\nanalytic = 'true'");
             SemanticException e = assertThrows(SemanticException.class,
                     () -> new CreateFunctionAnalyzer().analyze(stmt, connectContext));
-            Assertions.assertTrue(e.getMessage().contains("'strict' = 'true' is only supported for scalar functions"),
+            Assertions.assertTrue(e.getMessage().contains("'strict' = 'true' is not supported for window functions"),
                     e.getMessage());
-            // Not strict is what every function does, so it is accepted anywhere.
-            CreateFunctionStmt notStrict = createPyInlineStmtWithStrict("AGGREGATE", "strict = 'false'");
-            new CreateFunctionAnalyzer().analyze(notStrict, connectContext);
-            Assertions.assertFalse(notStrict.getFunction().isStrict());
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    public static class PrimitiveAgg {
+        public static class State {
+            public int serializeLength() {
+                return 0;
+            }
+        }
+
+        public State create() {
+            return new State();
+        }
+
+        public void destroy(State state) {
+        }
+
+        public final void update(State state, int a, Long b) {
+        }
+
+        public void serialize(State state, java.nio.ByteBuffer buff) {
+        }
+
+        public void merge(State state, java.nio.ByteBuffer buffer) {
+        }
+
+        public Long finalize(State state) {
+            return null;
+        }
+    }
+
+    public static class PrimitiveUdtf {
+        public String[] process(int n, String s) {
+            return null;
+        }
+    }
+
+    private Function analyzeJavaUdafOrUdtf(String kind, Class<?> clazz, Class<?> stateClazz, String args,
+                                           String ret, String strictProperty) {
+        Config.enable_udf = true;
+        mockUdafClazz(clazz, stateClazz);
+        String sql = "CREATE " + kind + " FUNCTION ABC.f(" + args + ") \n"
+                + "RETURNS " + ret + " \n"
+                + "properties (\n"
+                + (strictProperty == null ? "" : "    " + strictProperty + ",\n")
+                + "    \"symbol\" = \"symbol\",\n"
+                + "    \"type\" = \"StarrocksJar\",\n"
+                + "    \"file\" = \"http://localhost:8080/\"\n"
+                + ");";
+        CreateFunctionStmt stmt = (CreateFunctionStmt) com.starrocks.sql.parser.SqlParser.parse(sql, 32).get(0);
+        new CreateFunctionAnalyzer().analyze(stmt, connectContext);
+        return stmt.getFunction();
+    }
+
+    @Test
+    public void testStrictAggregateAndTableFunctions() {
+        try {
+            for (String kind : List.of("AGGREGATE", "TABLE")) {
+                Class<?> clazz = kind.equals("AGGREGATE") ? PrimitiveAgg.class : PrimitiveUdtf.class;
+                String args = kind.equals("AGGREGATE") ? "int, bigint" : "int, string";
+                String ret = kind.equals("AGGREGATE") ? "bigint" : "string";
+                Function notStrict = analyzeJavaUdafOrUdtf(kind, clazz, PrimitiveAgg.State.class, args, ret, null);
+                Assertions.assertFalse(notStrict.isStrict(), kind);
+                Assertions.assertFalse(notStrict.toSql(false).contains("strict"), kind);
+                Assertions.assertFalse(notStrict.getProperties().contains("strict"), kind);
+
+                Function strict = analyzeJavaUdafOrUdtf(kind, clazz, PrimitiveAgg.State.class, args, ret,
+                        "\"strict\" = \"true\"");
+                Assertions.assertTrue(strict.isStrict(), kind);
+                Assertions.assertTrue(strict.toSql(false).contains("\"strict\" = \"true\""), strict.toSql(false));
+                Assertions.assertTrue(strict.getProperties().contains("\"strict\":\"true\""), strict.getProperties());
+                Assertions.assertTrue(strict.copy().isStrict(), kind);
+            }
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    @Test
+    public void testPrimitiveTypesInAggregateAndTableFunctions() {
+        try {
+            SemanticException e = assertThrows(SemanticException.class, () -> analyzeJavaUdafOrUdtf("AGGREGATE",
+                    PrimitiveAgg.class, PrimitiveAgg.State.class, "bigint, bigint", "bigint", null));
+            Assertions.assertTrue(e.getMessage().contains("[int] type does not match java.lang.Long"), e.getMessage());
+            e = assertThrows(SemanticException.class, () -> analyzeJavaUdafOrUdtf("TABLE",
+                    PrimitiveUdtf.class, PrimitiveAgg.State.class, "double, string", "string", null));
+            Assertions.assertTrue(e.getMessage().contains("[int] type does not match java.lang.Double"),
+                    e.getMessage());
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    public static class PrimitiveEval {
+        public int evaluate(int a, Integer b) {
+            return a + b;
+        }
+    }
+
+    public static class PrimitiveReturnEval {
+        public long evaluate(Long a) {
+            return a == null ? -1 : a;
+        }
+    }
+
+    public static class PrimitiveVarargsEval {
+        public int evaluate(int... values) {
+            return values.length;
+        }
+    }
+
+    private CreateFunctionStmt analyzeJavaUdf(Class<?> clazz, String ret, String args, String strictProperty) {
+        Config.enable_udf = true;
+        mockClazz(clazz);
+        String sql = buildFunction(ret, args);
+        if (strictProperty != null) {
+            sql = sql.replace("\"type\" = \"StarrocksJar\",", "\"type\" = \"StarrocksJar\", " + strictProperty + ",");
+        }
+        CreateFunctionStmt stmt = (CreateFunctionStmt) com.starrocks.sql.parser.SqlParser.parse(sql, 32).get(0);
+        new CreateFunctionAnalyzer().analyze(stmt, connectContext);
+        return stmt;
+    }
+
+    @Test
+    public void testJavaPrimitiveTypes() {
+        try {
+            // A primitive parameter does not change "strict": a NULL for it is an error at run time unless the
+            // function is strict.
+            Assertions.assertFalse(analyzeJavaUdf(PrimitiveEval.class, "int", "int, int", null)
+                    .getFunction().isStrict());
+            Assertions.assertFalse(analyzeJavaUdf(PrimitiveEval.class, "int", "int, int", "\"strict\" = \"false\"")
+                    .getFunction().isStrict());
+            Assertions.assertTrue(analyzeJavaUdf(PrimitiveEval.class, "int", "int, int", "\"strict\" = \"true\"")
+                    .getFunction().isStrict());
+            Assertions.assertFalse(analyzeJavaUdf(PrimitiveReturnEval.class, "bigint", "bigint", null)
+                    .getFunction().isStrict());
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    @Test
+    public void testJavaPrimitiveTypeMustMatch() {
+        try {
+            SemanticException e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(PrimitiveEval.class, "int", "bigint, int", null));
+            Assertions.assertTrue(e.getMessage().contains("[int] type does not match java.lang.Long"),
+                    e.getMessage());
+            e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(PrimitiveEval.class, "bigint", "int, int", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.Long"), e.getMessage());
+            e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(PrimitiveEval.class, "int", "string, int", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.String"), e.getMessage());
+            // Varargs keep boxed types only.
+            e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(PrimitiveVarargsEval.class, "int", "int, ...", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.Integer"), e.getMessage());
         } finally {
             Config.enable_udf = false;
         }

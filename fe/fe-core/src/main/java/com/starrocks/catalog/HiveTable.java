@@ -89,7 +89,7 @@ public class HiveTable extends Table {
             TableWriteTrait.DATA_FILE_SINK, TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT,
             TableWriteTrait.HIVE_STYLE_STATIC_PARTITION, TableWriteTrait.EXTERNAL_WRITE_TARGET,
             TableWriteTrait.CONNECTOR_SINK_OVERWRITE, TableWriteTrait.INTERNAL_CATALOG_UNSUPPORTED,
-            TableWriteTrait.NO_LOAD_TRANSACTION));
+            TableWriteTrait.NO_LOAD_TRANSACTION, TableWriteTrait.CHECKED_ASSIGNMENT));
 
     public enum HiveTableType {
         VIRTUAL_VIEW,
@@ -588,6 +588,11 @@ public class HiveTable extends Table {
 
     @Override
     public boolean recordsPartitionPreimagePieces() {
+        return true;
+    }
+
+    @Override
+    public boolean hasMetastoreColumnStatistics() {
         return true;
     }
 

@@ -110,9 +110,16 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergChunkSinkProvider::create_sink(i
             options["encryption_algorithm"] = ctx->encryption_algorithm;
             options["encryption_dek_length"] = std::to_string(ctx->encryption_dek_length);
         }
-        file_writer_factory = std::make_shared<formats::ParquetFileWriterFactory>(
+        auto parquet_factory = std::make_shared<formats::ParquetFileWriterFactory>(
                 fs, ctx->compression_type, options, ctx->column_names, column_evaluators, ctx->parquet_field_ids,
                 ctx->executor, runtime_state, ctx->nullable);
+        if (!ctx->column_dictionary_enabled.empty()) {
+            parquet_factory->set_column_dictionary_enabled(ctx->column_dictionary_enabled);
+        }
+        if (!ctx->column_encoding.empty()) {
+            parquet_factory->set_column_encoding(ctx->column_encoding);
+        }
+        file_writer_factory = std::move(parquet_factory);
     } else {
         file_writer_factory = std::make_shared<formats::UnknownFileWriterFactory>(ctx->format);
     }
@@ -143,10 +150,13 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergChunkSinkProvider::create_sink(i
     auto sink = std::make_unique<connector::IcebergChunkSink>(
             partition_columns, transform_exprs, std::move(partition_evaluators),
             std::move(partition_chunk_writer_factory), runtime_state, ctx->count_loaded_rows);
+    sink->set_decimal_range_checkers(
+            DecimalRangeChecker::create(ctx->column_names, ctx->column_evaluators, ctx->decimal_column_types));
     return sink;
 }
 
 Status IcebergChunkSink::add(const ChunkPtr& chunk) {
+    RETURN_IF_ERROR(check_decimal_ranges(chunk));
     std::string partition = DEFAULT_PARTITION;
     bool partitioned = !_partition_column_names.empty();
     std::vector<int8_t> partition_field_null_list;

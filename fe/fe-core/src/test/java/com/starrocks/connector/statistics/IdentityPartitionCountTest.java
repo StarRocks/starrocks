@@ -207,15 +207,124 @@ public class IdentityPartitionCountTest {
         Assertions.assertEquals(40, statistics.getOutputRowCount(), 0.1);
     }
 
+    private static ConstantOperator day(int day) {
+        return ConstantOperator.createDate(LocalDate.of(2020, 1, 1).plusDays(day).atStartOfDay());
+    }
+
+    // `days` days x region a/b of 10 rows each, added in an order that is not theirs and in two files each
+    private static IdentityPartitionSummary largeTable(int days, long maxPartitions) {
+        Config.connector_metadata_summary_max_partitions_per_table = maxPartitions;
+        IdentityPartitionSummary.Builder builder = new IdentityPartitionSummary.Builder(1, List.of("dt", "region"),
+                null);
+        for (int file = 0; file < 2; file++) {
+            for (int i = 0; i < days; i++) {
+                int day = (int) (i * 7919L % days);
+                builder.add(new ConstantOperator[] {day(day), varchar("a")}, 5, 1);
+                builder.add(new ConstantOperator[] {day(day), varchar("b")}, 5, 1);
+            }
+        }
+        return builder.build();
+    }
+
     @Test
-    public void testTooManyPartitions() {
-        Config.connector_metadata_summary_max_partitions_per_table = 2;
+    public void testTooManyPartitionsAreFolded() {
+        // 100 days fold into a range each
+        IdentityPartitionSummary summary = largeTable(100, 20);
+        Assertions.assertEquals(20, summary.partitionCount());
+        Assertions.assertEquals(90, summary.folded.size());
+        Assertions.assertEquals(2000, summary.totalRows());
+        Statistics all = count(summary);
+        Assertions.assertEquals(2000, all.getOutputRowCount(), 0.1);
+        Assertions.assertTrue(all.getVersionDistinctValues().isEmpty());
+
+        // the latest days alone: exact, on every column
+        ScalarOperator latest = BinaryPredicateOperator.ge(DT, day(95));
+        ScalarOperator region = BinaryPredicateOperator.eq(REGION, varchar("a"));
+        Statistics statistics = count(summary, latest, region);
+        Assertions.assertEquals(50, statistics.getOutputRowCount(), 0.1);
+        Assertions.assertEquals(List.of(latest, region), statistics.getAppliedConjuncts());
+        Assertions.assertTrue(statistics.getEstimatedConjuncts().isEmpty());
+        Assertions.assertEquals(5, statistics.getVersionDistinctValues().get(DT).ndv(), 0.1);
+
+        // folded days, a day a range: exact too, but their other values are not known
+        statistics = count(summary, BinaryPredicateOperator.lt(DT, day(30)));
+        Assertions.assertEquals(600, statistics.getOutputRowCount(), 0.1);
+        Assertions.assertTrue(statistics.getEstimatedConjuncts().isEmpty());
+        Assertions.assertTrue(statistics.getVersionDistinctValues().isEmpty());
+        Assertions.assertNull(count(summary, BinaryPredicateOperator.lt(DT, day(30)), region));
+        Assertions.assertNull(count(summary, region));
+    }
+
+    @Test
+    public void testFoldedRangesOfSeveralValues() {
+        IdentityPartitionSummary summary = largeTable(5000, 2000);
+        Assertions.assertEquals(2000, summary.partitionCount());
+        Assertions.assertTrue(summary.folded.size() <= FoldedPartitions.MAX_RANGES);
+        Assertions.assertTrue(summary.folded.stream().anyMatch(range -> !range.isOneValue()));
+        Assertions.assertEquals(100_000, summary.totalRows());
+
+        Assertions.assertEquals(100, count(summary, BinaryPredicateOperator.ge(DT, day(4995))).getOutputRowCount(),
+                0.1);
+        // the ranges at the ends are kept in part
+        for (int end = 1000; end < 1010; end++) {
+            ScalarOperator before = BinaryPredicateOperator.lt(DT, day(end));
+            Assertions.assertEquals(20 * end, count(summary, before).getOutputRowCount(), 400);
+            Assertions.assertEquals(20 * (5000 - end),
+                    count(summary, BinaryPredicateOperator.ge(DT, day(end))).getOutputRowCount(), 400);
+        }
+        FoldedPartitions.Range<ConstantOperator> range = summary.folded.stream()
+                .filter(r -> !r.isOneValue()).findFirst().orElseThrow();
+        ScalarOperator least = BinaryPredicateOperator.eq(DT, range.least());
+        Statistics statistics = count(summary, least);
+        Assertions.assertEquals((double) range.rows() / range.values(), statistics.getOutputRowCount(), 1);
+        Assertions.assertEquals(List.of(least), statistics.getEstimatedConjuncts());
+        Assertions.assertEquals(100_000 - statistics.getOutputRowCount(),
+                count(summary, new InPredicateOperator(true, DT, range.least())).getOutputRowCount(), 1);
+        Assertions.assertEquals(1, count(summary, new IsNullPredicateOperator(DT)).getOutputRowCount(), 0.1);
+        Assertions.assertEquals(100_000, count(summary, new IsNullPredicateOperator(true, DT)).getOutputRowCount(), 1);
+        // not a comparison of the column: open on a range
+        ScalarOperator month = new CallOperator("month", IntegerType.TINYINT, Lists.newArrayList(DT),
+                ExprUtils.getBuiltinFunction("month", new Type[] {DateType.DATE},
+                        Function.CompareMode.IS_IDENTICAL));
+        Assertions.assertNull(count(summary, BinaryPredicateOperator.eq(month, ConstantOperator.createTinyInt((byte) 3))));
+    }
+
+    @Test
+    public void testEmptyPartitionsAreNotFolded() {
+        Config.connector_metadata_summary_max_partitions_per_table = 100;
         IdentityPartitionSummary.Builder builder = new IdentityPartitionSummary.Builder(1, List.of("dt"), null);
+        // every second one is empty
+        for (int i = 0; i < 10_000; i++) {
+            builder.add(new ConstantOperator[] {day(i)}, i % 2 == 0 ? 0 : 10, 1);
+        }
+        IdentityPartitionSummary summary = builder.build();
+        Assertions.assertEquals(50_000, summary.totalRows());
+        Assertions.assertTrue(summary.folded.stream().anyMatch(range -> !range.isOneValue()));
+        for (FoldedPartitions.Range<ConstantOperator> range : summary.folded) {
+            Assertions.assertEquals(10, range.rows() / range.values(), 1);
+        }
+    }
+
+    @Test
+    public void testFoldedNullAndUnboundValues() {
+        Config.connector_metadata_summary_max_partitions_per_table = 1;
+        IdentityPartitionSummary.Builder builder = new IdentityPartitionSummary.Builder(1, List.of("dt"), null);
+        builder.add(new ConstantOperator[] {null}, 7, 1);
         builder.add(new ConstantOperator[] {date(1)}, 10, 1);
-        builder.add(new ConstantOperator[] {date(2)}, 10, 1);
-        builder.add(new ConstantOperator[] {date(2)}, 10, 1);
-        Assertions.assertThrows(ConnectorMetadataSummary.TooLargeException.class,
-                () -> builder.add(new ConstantOperator[] {date(3)}, 10, 1));
+        builder.add(new ConstantOperator[] {date(2)}, 20, 1);
+        builder.add(new ConstantOperator[] {null}, 1, 1);
+        // empty: does not take the place of one with rows
+        builder.add(new ConstantOperator[] {date(3)}, 0, 1);
+        IdentityPartitionSummary summary = builder.build();
+        Assertions.assertEquals(38, summary.totalRows());
+        Assertions.assertEquals(8, count(summary, new IsNullPredicateOperator(DT)).getOutputRowCount(), 0.1);
+        Assertions.assertEquals(30, count(summary, BinaryPredicateOperator.ge(DT, date(1))).getOutputRowCount(), 0.1);
+
+        IdentityPartitionSummary.Builder unbound = new IdentityPartitionSummary.Builder(1, List.of("dt", "region"),
+                null);
+        unbound.add(new ConstantOperator[] {IdentityPartitionSummary.UNBOUND, varchar("a")}, 7, 1);
+        unbound.add(new ConstantOperator[] {IdentityPartitionSummary.UNBOUND, varchar("b")}, 7, 1);
+        Assertions.assertThrows(ConnectorMetadataSummary.TooLargeException.class, unbound::build);
     }
 
     @Test
@@ -319,5 +428,35 @@ public class IdentityPartitionCountTest {
         Assertions.assertNull(IdentityPartitionCount.count(request, builder.build(), 100, "test"));
         Assertions.assertEquals(900, IdentityPartitionCount.count(request, builder.build(), -1, "test")
                 .getOutputRowCount(), 0.1);
+    }
+
+    @Test
+    public void testCountOrRequest() throws Exception {
+        ConnectorMetadataSummaryStore store = ConnectorMetadataSummaryStore.get();
+        store.clear();
+        try {
+            ScanStatsRequest request = new ScanStatsRequest(null, "catalog", null, COLUMNS, List.of(), null, -1, null);
+            // not built for this scan: no build is asked for
+            Assertions.assertNull(IdentityPartitionCount.countOrRequest(request, source(1, "reason"), -1, "test"));
+            store.awaitBuilds(10_000);
+            Assertions.assertNull(store.kept("test:t"));
+            // the first scan asks for the summary, the next counts over it
+            Assertions.assertNull(IdentityPartitionCount.countOrRequest(request, source(1, null), -1, "test"));
+            store.awaitBuilds(10_000);
+            Assertions.assertEquals(133, IdentityPartitionCount.countOrRequest(request, source(1, null), -1, "test")
+                    .getOutputRowCount(), 0.1);
+            // a later version counts over the kept summary while its lineage allows it
+            Assertions.assertEquals(133, IdentityPartitionCount.countOrRequest(request, source(3, "reason"), -1, "test")
+                    .getOutputRowCount(), 0.1);
+            Assertions.assertNull(IdentityPartitionCount.countOrRequest(request, source(4, "reason"), -1, "test"));
+        } finally {
+            store.awaitBuilds(10_000);
+            store.clear();
+        }
+    }
+
+    private static IdentityPartitionSource source(long version, String notBuiltFor) {
+        return new IdentityPartitionSource("test:t", version, SummaryLineage.versionsBehind(2), "t", notBuiltFor,
+                () -> previous -> summary());
     }
 }

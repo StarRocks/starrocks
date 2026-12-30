@@ -16,8 +16,12 @@
 package com.starrocks.load;
 
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.proto.InsertOverwriteJobPB;
 import com.starrocks.sql.ast.InsertStmt;
 
+import java.util.ArrayList;
 import java.util.List;
 
 public class InsertOverwriteJob {
@@ -152,5 +156,58 @@ public class InsertOverwriteJob {
 
     public void setTxnId(long txnId) {
         this.txnId = txnId;
+    }
+
+    public InsertOverwriteJobPB toProto() {
+        InsertOverwriteJobPB.Builder builder = InsertOverwriteJobPB.newBuilder();
+        builder.setJobId(jobId);
+        if (jobState != null) {
+            builder.setJobState(ProtoEnums.toProto(jobState, InsertOverwriteJobPB.State.class));
+        }
+        if (sourcePartitionIds != null) {
+            builder.setSourcePartitionIds(ProtoLists.int64List(sourcePartitionIds));
+        }
+        if (tmpPartitionIds != null) {
+            builder.setTmpPartitionIds(ProtoLists.int64List(tmpPartitionIds));
+        }
+        builder.setTargetDbId(targetDbId);
+        builder.setTargetTableId(targetTableId);
+        builder.setWarehouseId(warehouseId);
+        if (sourcePartitionNames != null) {
+            builder.setSourcePartitionNames(ProtoLists.stringList(sourcePartitionNames));
+        }
+        builder.setDynamicOverwrite(dynamicOverwrite);
+        builder.setTxnId(txnId);
+        return builder.build();
+    }
+
+    public static InsertOverwriteJob fromProto(InsertOverwriteJobPB pb) {
+        InsertOverwriteJob result = new InsertOverwriteJob();
+        result.jobId = pb.getJobId();
+        if (pb.hasJobState()) {
+            result.jobState = ProtoEnums.fromProto(pb.getJobState(), pb.getJobStateValue(),
+                    InsertOverwriteJobState.class, InsertOverwriteJobState.OVERWRITE_FAILED);
+        }
+        if (pb.hasSourcePartitionIds()) {
+            result.sourcePartitionIds = new ArrayList<>(pb.getSourcePartitionIds().getValuesList());
+        }
+        if (pb.hasTmpPartitionIds()) {
+            result.tmpPartitionIds = new ArrayList<>(pb.getTmpPartitionIds().getValuesList());
+        }
+        result.targetDbId = pb.getTargetDbId();
+        result.targetTableId = pb.getTargetTableId();
+        if (pb.hasWarehouseId()) {
+            result.warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasSourcePartitionNames()) {
+            result.sourcePartitionNames = new ArrayList<>(pb.getSourcePartitionNames().getValuesList());
+        }
+        if (pb.hasDynamicOverwrite()) {
+            result.dynamicOverwrite = pb.getDynamicOverwrite();
+        }
+        if (pb.hasTxnId()) {
+            result.txnId = pb.getTxnId();
+        }
+        return result;
     }
 }

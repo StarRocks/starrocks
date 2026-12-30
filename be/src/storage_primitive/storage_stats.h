@@ -51,6 +51,8 @@ struct OlapReaderStatistics {
     int64_t compressed_bytes_read = 0;
 
     int64_t decompress_ns = 0;
+    // Decoding bitshuffle pages (bitshuffle + LZ4) after the page is read. Not part of decompress_ns.
+    int64_t page_decode_ns = 0;
     int64_t uncompressed_bytes_read = 0;
 
     // total read bytes in memory
@@ -331,6 +333,7 @@ struct OlapReaderStatistics {
         io_ns += current.io_ns - previous.io_ns;
         compressed_bytes_read += current.compressed_bytes_read - previous.compressed_bytes_read;
         decompress_ns += current.decompress_ns - previous.decompress_ns;
+        page_decode_ns += current.page_decode_ns - previous.page_decode_ns;
         uncompressed_bytes_read += current.uncompressed_bytes_read - previous.uncompressed_bytes_read;
         bytes_read += current.bytes_read - previous.bytes_read;
         block_load_ns += current.block_load_ns - previous.block_load_ns;
@@ -570,6 +573,7 @@ struct OlapReaderStatistics {
         io_ns += other.io_ns;
         compressed_bytes_read += other.compressed_bytes_read;
         decompress_ns += other.decompress_ns;
+        page_decode_ns += other.page_decode_ns;
         uncompressed_bytes_read += other.uncompressed_bytes_read;
         bytes_read += other.bytes_read;
         block_load_ns += other.block_load_ns;

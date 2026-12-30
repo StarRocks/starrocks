@@ -55,6 +55,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
+#include "storage/extends_column_utils.h"
 #include "storage/flat_json_metrics.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
@@ -378,7 +379,10 @@ Status LakeDataSource::get_next(RuntimeState* state, ChunkPtr* chunk) {
 
     do {
         RETURN_IF_ERROR(state->check_mem_limit("read chunk from storage"));
-        Status status = _prj_iter->get_next(chunk_ptr);
+        // Non-pushdown filters can discard the whole chunk. Check each retry and keep the
+        // normal counter update for work already done by the reader.
+        Status status =
+                UNLIKELY(state->is_cancelled()) ? Status::Cancelled("Cancelled") : _prj_iter->get_next(chunk_ptr);
         // update counter when eof or error
         if (UNLIKELY(!status.ok())) {
             update_realtime_counter(chunk_ptr);
@@ -576,7 +580,7 @@ Status LakeDataSource::init_reader_params(const std::vector<OlapScanRange*>& key
     _params.profile = _runtime_profile;
     _params.runtime_state = _runtime_state;
     _params.use_page_cache =
-            !config::disable_storage_page_cache && _scan_range.fill_data_cache && !_scan_range.skip_page_cache;
+            _runtime_state->use_page_cache() && _scan_range.fill_data_cache && !_scan_range.skip_page_cache;
     _params.lake_io_opts.fill_data_cache = _scan_range.fill_data_cache;
     _params.lake_io_opts.skip_disk_cache = _scan_range.skip_disk_cache;
     // Set on the files themselves: some are opened on other threads (parallel segment loads).
@@ -1058,101 +1062,11 @@ const pipeline::LakeSplitContext* LakeDataSource::reusable_child_context(pipelin
     return split_context;
 }
 
-// Inherit default value from JSON parent column for extended subcolumn.
-// This method extracts the default value of a JSON subfield based on the access path
-// and sets it to the column if extraction succeeds.
+// Inherit default value from JSON parent column for extended subcolumn: the same as the meta scan, through
+// inherit_default_value_from_json() in storage/extends_column_utils.h.
 void LakeDataSource::_inherit_default_value_from_json(TabletColumn* column, const TabletColumn& root_column,
                                                       const ColumnAccessPath* path) {
-    if (!root_column.has_default_value() || root_column.type() != TYPE_JSON) {
-        return;
-    }
-
-    const std::string& json_default = root_column.default_value();
-    auto json_value_or = JsonValue::parse_json_or_string(Slice(json_default));
-    if (!json_value_or.ok()) {
-        LOG(WARNING) << "Failed to parse JSON default value: " << json_value_or.status();
-        return;
-    }
-
-    // Extract the sub path from linear path, e.g. "profile.level" -> "$.level"
-    const std::string& linear = path->linear_path();
-    const std::string& parent = path->path();
-    std::string json_path_str;
-    if (linear.size() > parent.size() && linear.compare(0, parent.size(), parent) == 0) {
-        // linear = "profile.level", parent = "profile" -> sub = ".level" -> "$level"
-        json_path_str = "$" + linear.substr(parent.size());
-    } else {
-        json_path_str = "$";
-    }
-
-    auto json_path_or = JsonPath::parse(Slice(json_path_str));
-    if (!json_path_or.ok()) {
-        LOG(WARNING) << "Failed to parse JSON path: " << json_path_str;
-        return;
-    }
-
-    vpack::Builder builder;
-    vpack::Slice extracted = JsonPath::extract(&json_value_or.value(), json_path_or.value(), &builder);
-    if (extracted.isNone() || extracted.isNull()) {
-        return;
-    }
-
-    const LogicalType value_type = column->type();
-    std::string default_value_str;
-
-    if (value_type == TYPE_VARCHAR || value_type == TYPE_CHAR) {
-        if (extracted.isString()) {
-            default_value_str = extracted.copyString();
-        } else {
-            vpack::Options options = vpack::Options::Defaults;
-            options.singleLinePrettyPrint = true;
-            default_value_str = extracted.toJson(&options);
-        }
-        column->set_default_value(default_value_str);
-        return;
-    }
-
-    if (value_type == TYPE_BOOLEAN) {
-        if (extracted.isString()) {
-            vpack::ValueLength len;
-            const char* str = extracted.getStringUnchecked(len);
-            StringParser::ParseResult parse_result;
-            auto as_int = StringParser::string_to_int<int32_t>(str, len, &parse_result);
-            if (parse_result == StringParser::PARSE_SUCCESS) {
-                default_value_str = (as_int != 0) ? "1" : "0";
-            } else {
-                bool b = StringParser::string_to_bool(str, len, &parse_result);
-                if (parse_result != StringParser::PARSE_SUCCESS) {
-                    return;
-                }
-                default_value_str = b ? "1" : "0";
-            }
-        } else if (extracted.isBool()) {
-            default_value_str = extracted.getBool() ? "1" : "0";
-        } else if (extracted.isNumber()) {
-            vpack::Options options = vpack::Options::Defaults;
-            options.singleLinePrettyPrint = true;
-            default_value_str = extracted.toJson(&options);
-        } else {
-            return;
-        }
-        column->set_default_value(default_value_str);
-        return;
-    }
-
-    if (extracted.isString()) {
-        default_value_str = extracted.copyString();
-    } else if (extracted.isBool()) {
-        default_value_str = extracted.getBool() ? "1" : "0";
-    } else if (extracted.isNumber()) {
-        vpack::Options options = vpack::Options::Defaults;
-        options.singleLinePrettyPrint = true;
-        default_value_str = extracted.toJson(&options);
-    } else {
-        return;
-    }
-
-    column->set_default_value(default_value_str);
+    inherit_default_value_from_json(column, root_column, path);
 }
 
 // Extend the schema fields based on the column access paths.
@@ -1502,6 +1416,7 @@ void LakeDataSource::init_counter(RuntimeState* state) {
     _del_vec_filter_counter = ADD_CHILD_COUNTER(_runtime_profile, "DelVecFilterRows", TUnit::UNIT, segment_read_name);
     _chunk_copy_timer = ADD_CHILD_TIMER(_runtime_profile, "ChunkCopy", segment_read_name);
     _decompress_timer = ADD_CHILD_TIMER(_runtime_profile, "DecompressT", segment_read_name);
+    _page_decode_timer = ADD_CHILD_TIMER(_runtime_profile, "PageDecodeTime", segment_read_name);
     _rowsets_read_count = ADD_CHILD_COUNTER(_runtime_profile, "RowsetsReadCount", TUnit::UNIT, segment_read_name);
     _segments_read_count = ADD_CHILD_COUNTER(_runtime_profile, "SegmentsReadCount", TUnit::UNIT, segment_read_name);
     _phy_rowsets_count = ADD_CHILD_COUNTER(_runtime_profile, "PhyRowsetsCount", TUnit::UNIT, segment_read_name);
@@ -1774,6 +1689,7 @@ void LakeDataSource::update_counter(RuntimeState* state) {
     COUNTER_UPDATE(_io_timer, reader_stats.io_ns);
     COUNTER_UPDATE(_read_compressed_counter, reader_stats.compressed_bytes_read);
     COUNTER_UPDATE(_decompress_timer, reader_stats.decompress_ns);
+    COUNTER_UPDATE(_page_decode_timer, reader_stats.page_decode_ns);
     COUNTER_UPDATE(_read_uncompressed_counter, reader_stats.uncompressed_bytes_read);
     COUNTER_UPDATE(_bytes_read_counter, reader_stats.bytes_read);
 
@@ -2427,19 +2343,15 @@ StatusOr<int64_t> LakeDataSourceProvider::_compute_splitted_scan_rows() const {
 StatusOr<bool> LakeDataSourceProvider::_could_split_tablet_physically(
         const std::vector<TScanRangeParams>& scan_ranges) const {
     // Keys type needn't merge or aggregate.
-    int64_t version = std::stoll(scan_ranges[0].scan_range.internal_scan_range.version);
-    KeysType keys_type;
-#ifdef BE_TEST
-    ASSIGN_OR_RETURN(
-            auto first_tablet_schema,
-            _tablet_manager->get_tablet_schema(scan_ranges[0].scan_range.internal_scan_range.tablet_id, &version));
-    keys_type = first_tablet_schema->keys_type();
-#else
-    ASSIGN_OR_RETURN(
-            auto first_tablet_schema,
-            _tablet_manager->get_tablet_schema(scan_ranges[0].scan_range.internal_scan_range.tablet_id, &version));
-    keys_type = first_tablet_schema->keys_type();
-#endif
+    const auto& scan_range = scan_ranges[0].scan_range.internal_scan_range;
+    int64_t version = std::stoll(scan_range.version);
+    // Take the keys type from the metadata that _could_tablet_internal_parallel() has just loaded, so that the query
+    // does not depend on the standalone SCHEMA file.
+    auto metadata_or = _tablet_manager->get_tablet_metadata(scan_range.tablet_id, version);
+    if (!metadata_or.ok()) {
+        return as_lake_meta_version_status(scan_range, version, metadata_or.status());
+    }
+    const KeysType keys_type = metadata_or.value()->schema().keys_type();
 
     const auto skip_aggr = _t_lake_scan_node.is_preaggregation;
     bool is_keys_type_matched = keys_type == PRIMARY_KEYS || keys_type == DUP_KEYS ||

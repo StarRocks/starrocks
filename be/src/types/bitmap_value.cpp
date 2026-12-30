@@ -135,6 +135,7 @@ BitmapValue::BitmapValue(const std::vector<uint64_t>& bits) {
         _type = BITMAP;
         _bitmap = std::make_shared<detail::Roaring64Map>();
         _bitmap->addMany(bits.size(), &bits[0]);
+        _from_bitmap_to_smaller_type();
     }
 }
 
@@ -194,7 +195,7 @@ BitmapValue& BitmapValue::operator|=(const BitmapValue& rhs) {
         case SINGLE:
             _set = std::make_unique<phmap::flat_hash_set<uint64_t>>(*rhs._set);
             _type = SET;
-            if (_set->size() < 32) {
+            if (_set->size() < kMaxSetSize) {
                 _set->insert(_sv);
             } else {
                 _from_set_to_bitmap();
@@ -334,6 +335,7 @@ void BitmapValue::remove(uint64_t rhs) {
     case BITMAP:
         _copy_on_write();
         _bitmap->remove(rhs);
+        _from_bitmap_to_smaller_type();
         break;
     case SET:
         _set->erase(rhs);
@@ -347,22 +349,7 @@ BitmapValue& BitmapValue::operator-=(const BitmapValue& rhs) {
     case EMPTY:
         break;
     case SINGLE:
-        switch (_type) {
-        case EMPTY:
-            break;
-        case SINGLE:
-            if (_sv == rhs._sv) {
-                reset();
-            }
-            break;
-        case BITMAP:
-            _copy_on_write();
-            _bitmap->remove(rhs._sv);
-            break;
-        case SET:
-            _set->erase(rhs._sv);
-            break;
-        }
+        remove(rhs._sv);
         break;
     case BITMAP:
         switch (_type) {
@@ -427,42 +414,20 @@ BitmapValue& BitmapValue::operator^=(const BitmapValue& rhs) {
     _mem_usage = 0;
     switch (rhs._type) {
     case EMPTY:
-        break;
+        return *this;
     case SINGLE:
-        switch (_type) {
-        case EMPTY:
+        if (contains(rhs._sv)) {
+            remove(rhs._sv);
+        } else {
             add(rhs._sv);
-            break;
-        case SINGLE:
-            if (_sv == rhs._sv) {
-                reset();
-            } else {
-                add(rhs._sv);
-            }
-            break;
-        case BITMAP:
-            _copy_on_write();
-            if (_bitmap->contains(rhs._sv)) {
-                _bitmap->remove(rhs._sv);
-            } else {
-                _bitmap->add(rhs._sv);
-            }
-            break;
-        case SET:
-            if (_set->contains(rhs._sv)) {
-                _set->erase(rhs._sv);
-            } else {
-                _set->insert(rhs._sv);
-            }
-            break;
         }
-        break;
+        return *this;
     case BITMAP:
         switch (_type) {
         case EMPTY:
             _bitmap = rhs._bitmap;
             _type = BITMAP;
-            break;
+            return *this;
         case SINGLE:
             _bitmap = std::make_shared<detail::Roaring64Map>(*rhs._bitmap);
             if (_bitmap->contains(_sv)) {
@@ -503,7 +468,7 @@ BitmapValue& BitmapValue::operator^=(const BitmapValue& rhs) {
         case EMPTY:
             _set = std::make_unique<phmap::flat_hash_set<uint64_t>>(*rhs._set);
             _type = SET;
-            break;
+            return *this;
         case SINGLE:
             _set = std::make_unique<phmap::flat_hash_set<uint64_t>>(*rhs._set);
             if (_set->contains(_sv)) {
@@ -520,6 +485,7 @@ BitmapValue& BitmapValue::operator^=(const BitmapValue& rhs) {
             get_only_value_to_set_and_common_value_to_bitmap(*rhs._set, *_bitmap, &set, &bitmap);
 
             // obtain values only in left bitmap
+            _copy_on_write();
             *_bitmap -= bitmap;
 
             // collect all values that only in right set or only in left bitmap.
@@ -552,6 +518,11 @@ BitmapValue& BitmapValue::operator^=(const BitmapValue& rhs) {
         }
         }
         break;
+    }
+    if (_type == BITMAP) {
+        _from_bitmap_to_smaller_type();
+    } else if (_type == SET && _set->size() > kMaxSetSize) {
+        _from_set_to_bitmap();
     }
     return *this;
 }
@@ -910,15 +881,16 @@ void BitmapValue::reset() {
 }
 
 void BitmapValue::_from_bitmap_to_smaller_type() {
-    uint64_t c = _bitmap->cardinality();
-    if (c > 1) return;
-    if (c == 0) {
+    // Looking for a second value avoids counting every container in a large bitmap.
+    auto it = _bitmap->begin();
+    auto end = _bitmap->end();
+    if (it == end) {
         _type = EMPTY;
     } else {
+        const uint64_t first = *it;
+        if (++it != end) return;
         _type = SINGLE;
-        auto min_value = _bitmap->minimum();
-        DCHECK(min_value.has_value());
-        _sv = min_value.value();
+        _sv = first;
     }
     _bitmap.reset();
 }

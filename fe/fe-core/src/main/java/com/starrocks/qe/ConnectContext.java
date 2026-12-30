@@ -1560,6 +1560,20 @@ public class ConnectContext {
         this.querySource = querySource;
     }
 
+    /**
+     * Restores the current query source on close. Use it in try-with-resources around
+     * {@link StmtExecutor#newInternalExecutor} when this context is the session of a client.
+     */
+    public QuerySourceScope keepQuerySource() {
+        QuerySource origin = querySource;
+        return () -> querySource = origin;
+    }
+
+    public interface QuerySourceScope extends AutoCloseable {
+        @Override
+        void close();
+    }
+
     public boolean isOnlyReadIcebergCache() {
         return onlyReadIcebergCache;
     }
@@ -2035,6 +2049,10 @@ public class ConnectContext {
         } catch (Throwable e) {
             LOG.warn("Failed to clean temporary table on session {}, {}", sessionId, e);
         }
+        // On a follower the cleanup above runs on the leader, and the replayed drops of the session's tables remove
+        // its entry here (TemporaryTableMgr#removeSessionIfUnused). A session that had dropped all its tables already
+        // leaves nothing to drop: its entry, kept empty while it was connected, goes now.
+        globalStateMgr.getTemporaryTableMgr().removeSessionIfUnused(sessionId);
     }
 
     // We can not make sure the set variables are all valid. Even if some variables are invalid, we should let user continue

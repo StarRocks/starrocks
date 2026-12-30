@@ -49,7 +49,7 @@ import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.IsNullPredicate;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.common.TypeManager;
+import com.starrocks.sql.common.WriteAssignment;
 import com.starrocks.type.IntegerType;
 
 import java.util.ArrayList;
@@ -268,7 +268,9 @@ public class MergeIntoAnalyzer {
         // duplicate-match check is a local check above this join, which is correct only
         // when the TARGET side is never broadcast/replicated (each target row owned by
         // exactly one instance). The planner re-validates the physical join shape.
-        joinRelation.setJoinHint(HintNode.HINT_JOIN_SHUFFLE);
+        // Only the distribution is pinned, not the build side: the optimizer may swap the
+        // join to target RIGHT JOIN source, so a small source can be the build side.
+        joinRelation.setJoinHint(HintNode.HINT_JOIN_SHUFFLE_COMMUTATIVE);
 
         // Create SELECT ... FROM (join)
         SelectRelation selectRelation = new SelectRelation(
@@ -292,10 +294,10 @@ public class MergeIntoAnalyzer {
         List<Expr> outputExprs = queryStatement.getQueryRelation().getOutputExpression();
         int dataColumnStart = 2;
         List<Expr> castOutputExprs = Lists.newArrayList(outputExprs);
+        WriteAssignment assignment = WriteAssignment.to(icebergTable);
         for (int i = 0; i < dataColumns.size(); i++) {
             int outputIdx = dataColumnStart + i;
-            castOutputExprs.set(outputIdx,
-                    TypeManager.addCastExpr(outputExprs.get(outputIdx), dataColumns.get(i).getType()));
+            castOutputExprs.set(outputIdx, assignment.cast(outputExprs.get(outputIdx), dataColumns.get(i).getType()));
         }
         ((SelectRelation) queryStatement.getQueryRelation()).setOutputExpr(castOutputExprs);
 
@@ -337,7 +339,7 @@ public class MergeIntoAnalyzer {
                                                 List<MergeWhenClause> notMatchedClauses,
                                                 IcebergTable icebergTable) {
         // Build matched branch expression
-        Expr matchedExpr = buildMatchedDataExpr(matchedClauses, col, targetSlotTableName);
+        Expr matchedExpr = buildMatchedDataExpr(matchedClauses, col, targetSlotTableName, icebergTable);
 
         // Build not-matched branch expression
         Expr notMatchedExpr = buildNotMatchedDataExpr(notMatchedClauses, col, stmt, icebergTable);
@@ -361,7 +363,7 @@ public class MergeIntoAnalyzer {
      * If there are multiple conditional MATCHED clauses, build nested CASE.
      */
     private static Expr buildMatchedDataExpr(List<MergeWhenClause> matchedClauses, Column col,
-                                             TableName targetSlotTableName) {
+                                             TableName targetSlotTableName, IcebergTable icebergTable) {
         if (matchedClauses.isEmpty()) {
             // No matched clauses — use target column as fallback (row will be NO_OP)
             return new SlotRef(targetSlotTableName, col.getName());
@@ -369,7 +371,7 @@ public class MergeIntoAnalyzer {
 
         if (matchedClauses.size() == 1) {
             MergeWhenClause clause = matchedClauses.get(0);
-            Expr value = getMatchedColumnValue(clause, col, targetSlotTableName);
+            Expr value = getMatchedColumnValue(clause, col, targetSlotTableName, icebergTable);
             Expr condition = clause.getOptionalCondition();
             if (condition != null) {
                 // Wrap in CASE so the update value is only evaluated when the
@@ -391,7 +393,7 @@ public class MergeIntoAnalyzer {
         List<CaseWhenClause> whenClauses = new ArrayList<>();
         for (MergeWhenClause clause : matchedClauses) {
             Expr condition = clause.getOptionalCondition();
-            Expr value = getMatchedColumnValue(clause, col, targetSlotTableName);
+            Expr value = getMatchedColumnValue(clause, col, targetSlotTableName, icebergTable);
             if (condition != null) {
                 whenClauses.add(new CaseWhenClause(condition, value));
             } else {
@@ -412,7 +414,7 @@ public class MergeIntoAnalyzer {
      * Get the data column value for a single MATCHED clause.
      */
     private static Expr getMatchedColumnValue(MergeWhenClause clause, Column col,
-                                              TableName targetSlotTableName) {
+                                              TableName targetSlotTableName, IcebergTable icebergTable) {
         if (clause instanceof MergeWhenMatchedUpdateClause updateClause) {
             // If the same column is assigned multiple times in one SET list
             // (`SET a = 1, a = 2`), the LAST assignment wins — matches StarRocks
@@ -428,7 +430,7 @@ public class MergeIntoAnalyzer {
                 }
             }
             if (lastMatch != null) {
-                return lastMatch;
+                return WriteAssignment.to(icebergTable).castBeforeCase(lastMatch, col.getType());
             }
             // Column not in SET list — keep original value from target
             return new SlotRef(targetSlotTableName, col.getName());
@@ -489,13 +491,15 @@ public class MergeIntoAnalyzer {
     private static Expr getNotMatchedColumnValue(MergeWhenNotMatchedInsertClause insertClause,
                                                  Column col, MergeIntoStmt stmt,
                                                  IcebergTable icebergTable) {
+        WriteAssignment assignment = WriteAssignment.to(icebergTable);
         if (insertClause.isStar()) {
             // INSERT * resolves source columns by NAME match against the target
             // column name (not by position). The source must expose a column whose
             // name matches each non-hidden target column; otherwise QueryAnalyzer
             // raises a resolution error on the rewritten SELECT list.
             String sourceQualifier = getInsertStarSourceQualifier(stmt);
-            return new SlotRef(new TableName(null, null, sourceQualifier), col.getName());
+            return assignment.castBeforeCase(
+                    new SlotRef(new TableName(null, null, sourceQualifier), col.getName()), col.getType());
         }
 
         List<String> targetColNames = insertClause.getTargetColumnNames();
@@ -504,7 +508,7 @@ public class MergeIntoAnalyzer {
             // Named column list: INSERT (col1, col2) VALUES (v1, v2)
             for (int i = 0; i < targetColNames.size(); i++) {
                 if (targetColNames.get(i).equalsIgnoreCase(col.getName())) {
-                    return values.get(i);
+                    return assignment.castBeforeCase(values.get(i), col.getType());
                 }
             }
         } else if (targetColNames == null && values != null) {
@@ -512,7 +516,7 @@ public class MergeIntoAnalyzer {
             // Map by target schema order
             int colIdx = getColumnIndex(col, icebergTable);
             if (colIdx >= 0 && colIdx < values.size()) {
-                return values.get(colIdx);
+                return assignment.castBeforeCase(values.get(colIdx), col.getType());
             }
         }
         // Column not mentioned in INSERT list — use NULL

@@ -803,6 +803,52 @@ TEST_F(TabletSinkIndexChannelTest, open_request_carries_adaptive_load_spill_merg
     }
 }
 
+TEST_F(TabletSinkIndexChannelTest, open_request_carries_common_node_version) {
+    std::vector<std::optional<std::string>> sent;
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_send", [&](void* arg) {
+        auto* rpc_pair = static_cast<RpcOpenPair*>(arg);
+        const auto& params = rpc_pair->first->lake_tablet_params();
+        sent.push_back(params.has_common_node_version() ? std::make_optional(params.common_node_version())
+                                                        : std::nullopt);
+        rpc_pair->second->result.mutable_status()->set_status_code(TStatusCode::OK);
+        rpc_pair->second->Run();
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_send");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    TQueryOptions query_options;
+    query_options.__set_batch_size(4096);
+    query_options.__set_query_timeout(3600);
+    for (const auto& version : {std::optional<std::string>(), std::optional<std::string>("main-1111111")}) {
+        auto runtime_state = _build_runtime_state(query_options);
+        DescriptorTbl* desc_tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                        config::vector_chunk_size));
+        runtime_state->set_desc_tbl(desc_tbl);
+
+        TDataSink data_sink = _data_sink;
+        data_sink.olap_table_sink.__set_is_lake_table(true);
+        if (version.has_value()) {
+            data_sink.olap_table_sink.__set_common_node_version(*version);
+        }
+        auto sink =
+                std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), nullptr, runtime_state.get());
+        ASSERT_OK(sink->init(data_sink, runtime_state.get()));
+        ASSERT_OK(sink->prepare(runtime_state.get()));
+
+        sent.clear();
+        ASSERT_OK(sink->open(runtime_state.get()));
+        ASSERT_FALSE(sent.empty());
+        for (const auto& sent_version : sent) {
+            EXPECT_EQ(version, sent_version);
+        }
+        (void)sink->close(runtime_state.get(), Status::Cancelled("test"));
+    }
+}
+
 // Verify that _send_request() releases protobuf memory via Swap before returning.
 // This prevents cross-tracker memory accounting mismatch where protobuf memory allocated
 // under process_mem_tracker (via SCOPED(nullptr)) would be freed under instance_mem_tracker.

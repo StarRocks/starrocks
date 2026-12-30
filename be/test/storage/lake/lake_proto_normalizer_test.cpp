@@ -442,6 +442,226 @@ TEST(LakeProtoNormalizerTest, before_save_recovers_present_but_empty_op_write_na
     EXPECT_EQ("rw0", op.deprecated_rewrite_segments(0));
 }
 
+// ---- after_load: a rowset of a newer BE that a pre-feature BE changed (rolling upgrade) -----------
+// The newer BE writes the structured fields and the legacy arrays. The pre-feature BE that publishes the
+// rowset carries segment_metas along and changes the legacy arrays only.
+
+// The publish of a row-mode partial update rewrites the loaded segment to a complete one in a new file.
+TEST(LakeProtoNormalizerTest, after_load_takes_segment_replaced_by_pre_feature_be) {
+    RowsetMetadataPB rs;
+    auto* partial = rs.add_segment_metas();
+    partial->set_filename("partial.dat");
+    partial->set_size(100);
+    partial->set_encryption_meta("enc_partial");
+    partial->set_shared(true);
+    partial->set_bundle_file_offset(4096);
+    partial->add_vector_index_ids(7);
+    partial->set_segment_vector_index_uid(11);
+    partial->set_num_rows(10);
+    partial->set_segment_idx(3);
+    partial->set_sort_key_min_encoded("a");
+    partial->set_sort_key_max_encoded("z");
+    ASSERT_OK(normalize_rowset_before_save(&rs));
+    rs.set_deprecated_segments(0, "full.dat");
+    rs.set_deprecated_segment_size(0, 300);
+    rs.set_deprecated_segment_encryption_metas(0, "enc_full");
+    rs.set_deprecated_shared_segments(0, false);
+    rs.clear_deprecated_bundle_file_offsets();
+
+    normalize_rowset_after_load(&rs);
+
+    ASSERT_EQ(1, rs.segment_metas_size());
+    const auto& full = rs.segment_metas(0);
+    EXPECT_EQ("full.dat", full.filename());
+    EXPECT_EQ(300, full.size());
+    EXPECT_EQ("enc_full", full.encryption_meta());
+    EXPECT_FALSE(full.shared());
+    EXPECT_FALSE(full.has_bundle_file_offset());
+    // The names of the .vi files derive from the name of the replaced file.
+    EXPECT_EQ(0, full.vector_index_ids_size());
+    EXPECT_FALSE(full.has_segment_vector_index_uid());
+    // The rewrite keeps the rows and their order.
+    EXPECT_EQ(10, full.num_rows());
+    EXPECT_EQ(3, full.segment_idx());
+    EXPECT_EQ("a", full.sort_key_min_encoded());
+    EXPECT_EQ("z", full.sort_key_max_encoded());
+}
+
+// The pre-feature BE drops the offsets of all segments when it replaces one, but the other one is still in
+// its bundle file.
+TEST(LakeProtoNormalizerTest, after_load_keeps_bundle_offset_of_segment_next_to_replaced_one) {
+    RowsetMetadataPB rs;
+    auto* partial = rs.add_segment_metas();
+    partial->set_filename("partial.dat");
+    partial->set_size(100);
+    partial->set_bundle_file_offset(4096);
+    auto* untouched = rs.add_segment_metas();
+    untouched->set_filename("untouched.dat");
+    untouched->set_size(200);
+    untouched->set_bundle_file_offset(8192);
+    ASSERT_OK(normalize_rowset_before_save(&rs));
+    rs.set_deprecated_segments(0, "full.dat");
+    rs.set_deprecated_segment_size(0, 300);
+    rs.clear_deprecated_bundle_file_offsets();
+
+    normalize_rowset_after_load(&rs);
+
+    ASSERT_EQ(2, rs.segment_metas_size());
+    EXPECT_EQ("full.dat", rs.segment_metas(0).filename());
+    EXPECT_EQ(300, rs.segment_metas(0).size());
+    EXPECT_FALSE(is_physical_bundle_segment(rs.segment_metas(0)));
+    EXPECT_EQ("untouched.dat", rs.segment_metas(1).filename());
+    EXPECT_EQ(8192, rs.segment_metas(1).bundle_file_offset());
+    EXPECT_TRUE(is_physical_bundle_segment(rs.segment_metas(1)));
+    // The next publish can save the rowset, and every BE version reads both segments in the right place.
+    ASSERT_OK(normalize_rowset_before_save(&rs));
+    ASSERT_EQ(2, rs.deprecated_bundle_file_offsets_size());
+    EXPECT_EQ(0, rs.deprecated_bundle_file_offsets(0));
+    EXPECT_EQ(8192, rs.deprecated_bundle_file_offsets(1));
+}
+
+// A replication from a newer cluster copies the files and gives them new names. A standalone file with a synthetic
+// offset must not become a bundle file: the next replication of the same file would fail.
+TEST(LakeProtoNormalizerTest, after_load_keeps_bundle_offsets_of_files_copied_by_pre_feature_be) {
+    RowsetMetadataPB rs;
+    auto* bundled = rs.add_segment_metas();
+    bundled->set_filename("bundled.dat");
+    bundled->set_size(100);
+    bundled->set_bundle_file_offset(0);
+    auto* standalone = rs.add_segment_metas();
+    standalone->set_filename("standalone.dat");
+    standalone->set_size(200);
+    give_standalone_segments_a_bundle_offset(&rs);
+    ASSERT_OK(normalize_rowset_before_save(&rs));
+    rs.set_deprecated_segments(0, "bundled_copy.dat");
+    rs.set_deprecated_segments(1, "standalone_copy.dat");
+
+    normalize_rowset_after_load(&rs);
+
+    ASSERT_EQ(2, rs.segment_metas_size());
+    EXPECT_EQ("bundled_copy.dat", rs.segment_metas(0).filename());
+    EXPECT_EQ("standalone_copy.dat", rs.segment_metas(1).filename());
+    EXPECT_TRUE(rs.segment_metas(0).has_bundle_file_offset());
+    EXPECT_TRUE(rs.segment_metas(1).has_bundle_file_offset());
+    EXPECT_TRUE(is_physical_bundle_segment(rs.segment_metas(0)));
+    EXPECT_FALSE(is_physical_bundle_segment(rs.segment_metas(1)));
+}
+
+// The publish of a multi-statement transaction appends the segments of the later statements.
+TEST(LakeProtoNormalizerTest, after_load_takes_segments_appended_by_pre_feature_be) {
+    RowsetMetadataPB rs;
+    auto* partial = rs.add_segment_metas();
+    partial->set_filename("partial.dat");
+    partial->set_size(100);
+    ASSERT_OK(normalize_rowset_before_save(&rs));
+    rs.set_deprecated_segments(0, "full.dat");
+    rs.set_deprecated_segment_size(0, 300);
+    rs.add_deprecated_segments("next.dat");
+    rs.add_deprecated_segment_size(200);
+
+    normalize_rowset_after_load(&rs);
+
+    ASSERT_EQ(2, rs.segment_metas_size());
+    EXPECT_EQ("full.dat", rs.segment_metas(0).filename());
+    EXPECT_EQ(300, rs.segment_metas(0).size());
+    EXPECT_EQ("next.dat", rs.segment_metas(1).filename());
+    EXPECT_EQ(200, rs.segment_metas(1).size());
+}
+
+// The first segment was in a bundle file. The appended one is a file of its own or in another bundle file, whose
+// offset a 4.0 BE drops. Nobody can tell, so it gets no offset, and the rowset is not saved again.
+TEST(LakeProtoNormalizerTest, after_load_does_not_guess_bundle_offset_of_appended_segment) {
+    RowsetMetadataPB appended;
+    auto* first = appended.add_segment_metas();
+    first->set_filename("bundled.dat");
+    first->set_size(100);
+    first->set_bundle_file_offset(4096);
+    ASSERT_OK(normalize_rowset_before_save(&appended));
+    appended.add_deprecated_segments("next.dat");
+    appended.add_deprecated_segment_size(200);
+    auto replaced_and_appended = appended;
+    replaced_and_appended.set_deprecated_segments(0, "full.dat");
+    replaced_and_appended.set_deprecated_segment_size(0, 300);
+    replaced_and_appended.clear_deprecated_bundle_file_offsets();
+
+    for (auto* rs : {&appended, &replaced_and_appended}) {
+        normalize_rowset_after_load(rs);
+
+        ASSERT_EQ(2, rs->segment_metas_size());
+        EXPECT_EQ(rs == &appended ? "bundled.dat" : "full.dat", rs->segment_metas(0).filename());
+        EXPECT_EQ(rs == &appended ? 4096 : 0, rs->segment_metas(0).bundle_file_offset());
+        EXPECT_EQ("next.dat", rs->segment_metas(1).filename());
+        EXPECT_FALSE(rs->segment_metas(1).has_bundle_file_offset());
+        EXPECT_TRUE(normalize_rowset_before_save(rs).is_corruption());
+    }
+}
+
+// A tablet split marks the files as shared. A file that either side calls shared is never taken for a
+// private one, because vacuum would delete it while the other tablet still reads it.
+TEST(LakeProtoNormalizerTest, after_load_takes_shared_flag_set_by_pre_feature_be) {
+    RowsetMetadataPB rs;
+    auto* s0 = rs.add_segment_metas();
+    s0->set_filename("seg0.dat");
+    s0->set_shared(false);
+    auto* s1 = rs.add_segment_metas();
+    s1->set_filename("seg1.dat");
+    s1->set_shared(true);
+    ASSERT_OK(normalize_rowset_before_save(&rs));
+    rs.set_deprecated_shared_segments(0, true);
+    rs.set_deprecated_shared_segments(1, false);
+
+    normalize_rowset_after_load(&rs);
+
+    EXPECT_TRUE(rs.segment_metas(0).shared());
+    EXPECT_TRUE(rs.segment_metas(1).shared());
+}
+
+// The legacy arrays are no source where they have no name for a segment (a BE that saved segment_metas
+// without the legacy arrays), or cannot be matched by position.
+TEST(LakeProtoNormalizerTest, after_load_keeps_segment_metas_without_matching_legacy_names) {
+    RowsetMetadataPB expected;
+    for (int i = 0; i < 2; ++i) {
+        auto* segment = expected.add_segment_metas();
+        segment->set_filename(i == 0 ? "seg0.dat" : "seg1.dat");
+        segment->set_size(100);
+    }
+    auto no_names = expected;
+    auto empty_names = expected;
+    empty_names.add_deprecated_segments("");
+    empty_names.add_deprecated_segments("");
+    auto fewer_names = expected;
+    fewer_names.add_deprecated_segments("seg1.dat");
+
+    for (auto* rs : {&no_names, &empty_names, &fewer_names}) {
+        normalize_rowset_after_load(rs);
+        EXPECT_EQ(expected.ShortDebugString(), rs->ShortDebugString());
+    }
+}
+
+// The output rowset of a partial compaction keeps some segments of the last input rowset. The pre-feature BE
+// drops them from that input rowset, so that vacuum leaves them alone.
+TEST(LakeProtoNormalizerTest, after_load_drops_compaction_input_segments_dropped_by_pre_feature_be) {
+    TabletMetadataPB metadata;
+    auto* input = metadata.add_compaction_inputs();
+    for (int i = 0; i < 4; ++i) {
+        auto* segment = input->add_segment_metas();
+        segment->set_filename("seg" + std::to_string(i) + ".dat");
+        segment->set_size(100 + i);
+    }
+    ASSERT_OK(normalize_tablet_metadata_before_save(&metadata));
+    // Only seg1.dat and seg2.dat were compacted.
+    input->mutable_deprecated_segments()->RemoveLast();
+    input->mutable_deprecated_segments()->DeleteSubrange(0, 1);
+
+    normalize_tablet_metadata_after_load(&metadata);
+
+    ASSERT_EQ(2, input->segment_metas_size());
+    EXPECT_EQ("seg1.dat", input->segment_metas(0).filename());
+    EXPECT_EQ(101, input->segment_metas(0).size());
+    EXPECT_EQ("seg2.dat", input->segment_metas(1).filename());
+    EXPECT_EQ(102, input->segment_metas(1).size());
+}
+
 // ---- after_load: force cloud-native persistent index for primary-key tablets --------------------
 
 TEST(LakeProtoNormalizerTest, after_load_upgrades_pk_in_memory_index_to_cloud_native) {

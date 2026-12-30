@@ -75,6 +75,7 @@
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/short_key_range_option.h"
 #include "storage/tablet_schema.h"
+#include "storage_primitive/column_predicate_factory.h"
 #include "storage_primitive/vector_search_option.h"
 #include "types/json_value.h"
 #include "types/type_descriptor.h"
@@ -721,6 +722,26 @@ TEST_F(LakeGroupedDataSourceTest, rejects_non_pipeline_and_incremental_history) 
     EXPECT_EQ(nullptr, profile.get_child(connector::DataSource::PROFILE_NAME)->get_counter("RangeClipTasks"));
 }
 
+// The split check takes the keys type from tablet metadata, not from get_tablet_schema(), which may read the standalone
+// SCHEMA file. A schema that disagrees with the metadata is planted where get_tablet_schema() looks first.
+TEST_F(LakeDataSourceTest, physical_split_takes_keys_type_from_tablet_metadata) {
+    create_rowsets_for_testing(_tablet_metadata.get(), 2);
+    ASSERT_EQ(DUP_KEYS, _tablet_metadata->schema().keys_type());
+    TabletSchemaPB agg_schema_pb = _tablet_metadata->schema();
+    agg_schema_pb.set_keys_type(AGG_KEYS);
+    _tablet_mgr->metacache()->cache_tablet_schema(TabletManager::tablet_schema_cache_key(_tablet_metadata->id()),
+                                                  TabletSchema::create(agg_schema_pb), 0);
+    ASSIGN_OR_ABORT(auto planted, _tablet_mgr->get_tablet_schema(_tablet_metadata->id()));
+    ASSERT_EQ(AGG_KEYS, planted->keys_type());
+
+    auto plan_node = create_lake_plan_node();
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+    ASSIGN_OR_ABORT(auto could_split,
+                    provider._could_split_tablet_physically(create_scan_ranges({_tablet_metadata.get()})));
+    EXPECT_TRUE(could_split);
+}
+
 TEST_F(LakeDataSourceTest, test_convert_scan_range_to_morsel_queue) {
     create_rowsets_for_testing(_tablet_metadata.get(), 2);
 
@@ -1205,6 +1226,115 @@ TEST_F(LakeDataSourceTest, open_preserves_historical_geo_schema_without_schema_k
     ASSERT_OK(source.get_next(state.get(), &chunk));
     ASSERT_NE(nullptr, chunk);
     EXPECT_GT(chunk->num_rows(), 0);
+}
+
+TEST_F(LakeDataSourceTest, get_next_stops_after_cancellation) {
+    // Model cancellation during an already-open read, without timing or another thread. A second read
+    // reaches EOF, so the regression also terminates on an unfixed build.
+    class CancellingIterator final : public ChunkIterator {
+    public:
+        CancellingIterator(Schema schema, RuntimeState* state, OlapReaderStatistics* stats, bool cancel, bool fail)
+                : ChunkIterator(std::move(schema)), _state(state), _stats(stats), _cancel(cancel), _fail(fail) {}
+
+        void close() override { ++closes; }
+        int reads = 0;
+        int closes = 0;
+
+    protected:
+        Status do_get_next(Chunk* chunk) override {
+            if (++reads > 1) return Status::EndOfFile("test iterator exhausted");
+            ++_stats->raw_rows_read;
+            _stats->bytes_read += sizeof(int32_t);
+            if (_cancel) _state->set_is_cancelled(true);
+            if (_fail) return Status::IOError("injected read failure");
+            chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(int32_t{1}));
+            return Status::OK();
+        }
+
+    private:
+        RuntimeState* _state;
+        OlapReaderStatistics* _stats;
+        bool _cancel;
+        bool _fail;
+    };
+
+    auto metadata = *_tablet_metadata;
+    create_rowsets_for_testing(&metadata, 2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+    for (int mode = 0; mode < 4; ++mode) {
+        SCOPED_TRACE(mode);
+        const bool filtered = mode == 0;
+        const bool cancel = mode != 2;
+        const bool fail = mode == 3;
+        auto state = create_runtime_state_for_test();
+        TDescriptorTableBuilder desc_builder;
+        TTupleDescriptorBuilder tuple_builder;
+        TSlotDescriptorBuilder slot_builder;
+        tuple_builder.add_slot(slot_builder.type(TYPE_INT).column_name("c0").column_pos(0).nullable(false).build());
+        tuple_builder.build(&desc_builder);
+        DescriptorTbl* desc = nullptr;
+        ASSERT_OK(DescriptorTbl::create(state.get(), state->obj_pool(), desc_builder.desc_tbl(), &desc,
+                                        config::vector_chunk_size));
+        state->set_desc_tbl(desc);
+        TTableDescriptor table;
+        table.__set_id(0);
+        table.__set_tableType(TTableType::OLAP_TABLE);
+        table.__set_tableName("test_table");
+        table.__set_dbName("test_db");
+        desc->get_tuple_descriptor(0)->set_table_desc(state->obj_pool()->add(new OlapTableDescriptor(table)));
+
+        const auto plan = create_lake_plan_node();
+        connector::LakeDataSourceProvider provider(plan);
+        provider.set_lake_tablet_manager(_tablet_mgr);
+        const auto range = create_scan_ranges({&metadata}).front().scan_range;
+        pipeline::ScanMorsel morsel(plan.node_id, range);
+        RuntimeProfile profile("LakeDataSourceCancellationTest");
+        connector::LakeDataSource source(&provider, range);
+        source.set_runtime_profile(&profile);
+        source.set_morsel(&morsel);
+        CancelableDefer close([&] { source.close(state.get()); });
+        ASSERT_OK(source.open(state.get()));
+
+        // Retain the real reader and its accounting/cleanup while controlling only the returned batches.
+        auto iter = std::make_shared<CancellingIterator>(source._prj_iter->output_schema(), state.get(),
+                                                         source._reader->mutable_stats(), cancel, fail);
+        source._prj_iter = iter;
+        source._reader->reset_stats();
+        std::unique_ptr<ColumnPredicate> predicate(new_column_eq_predicate(get_type_info(TYPE_INT), 0, "0"));
+        if (filtered) {
+            PredicateAndNode root;
+            root.add_child(PredicateColumnNode{predicate.get()});
+            source._non_pushdown_pred_tree = PredicateTree::create(std::move(root));
+            // The predicate was installed after open(), so create its normally lazy counters here.
+            source._expr_filter_timer = ADD_TIMER(&profile, "ExprFilterTime");
+            source._expr_filter_counter = ADD_COUNTER(&profile, "ExprFilterRows", TUnit::UNIT);
+        }
+
+        ChunkPtr chunk;
+        auto status = source.get_next(state.get(), &chunk);
+        if (fail) {
+            EXPECT_TRUE(status.is_io_error()) << status;
+            EXPECT_EQ("injected read failure", status.message());
+        } else if (filtered) {
+            EXPECT_TRUE(status.is_cancelled()) << status;
+            EXPECT_EQ(1, source._expr_filter_counter->value());
+            EXPECT_EQ(0, chunk->num_rows());
+        } else {
+            ASSERT_OK(status);
+            EXPECT_EQ(1, chunk->num_rows());
+            status = source.get_next(state.get(), &chunk);
+            EXPECT_TRUE(cancel ? status.is_cancelled() : status.is_end_of_file()) << status;
+        }
+        EXPECT_EQ(cancel ? 1 : 2, iter->reads);
+        EXPECT_EQ(1, source.raw_rows_read());
+        EXPECT_EQ(sizeof(int32_t), source.num_bytes_read());
+        EXPECT_EQ(1, source.scan_audit_counters().physical_rows);
+        EXPECT_EQ(1, source.scan_audit_counters().logical_rows);
+        source.close(state.get());
+        close.cancel();
+        EXPECT_EQ(1, iter->closes);
+        EXPECT_EQ(nullptr, source._reader);
+    }
 }
 
 TEST_F(LakeDataSourceTest, propagate_sample_options) {
@@ -2970,6 +3100,93 @@ TEST_F(LakeDataSourceTest, extended_paths_of_unread_json_column_are_kept_without
         EXPECT_EQ(key, value.first);
         EXPECT_EQ(key * 3, value.second);
     }
+}
+
+TEST_F(LakeDataSourceTest, query_use_page_cache_option_governs_lake_scan_page_cache) {
+    const bool saved_disable_page_cache = config::disable_storage_page_cache;
+    config::disable_storage_page_cache = false;
+    DeferOp restore_config([&]() { config::disable_storage_page_cache = saved_disable_page_cache; });
+
+    create_rowsets_for_testing(_tablet_metadata.get(), 2);
+    TPlanNode plan_node = create_lake_plan_node();
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+    RuntimeProfile parent_profile("LakeDataSourceTest");
+
+    auto make_state = [&](bool set_option, bool use_page_cache) {
+        TQueryGlobals query_globals;
+        TQueryOptions query_options;
+        if (set_option) {
+            query_options.__set_use_page_cache(use_page_cache);
+        }
+        auto state = std::make_shared<RuntimeState>(TUniqueId(), query_options, query_globals,
+                                                    static_cast<ExecEnv*>(nullptr));
+        auto* fragment_dict_state = state->obj_pool()->add(new FragmentDictState());
+        state->set_fragment_dict_state(fragment_dict_state);
+        state->set_fragment_runtime_state(&_fragment_runtime_state);
+        state->init_mem_trackers(TUniqueId(), _parent_tracker.get());
+
+        TDescriptorTableBuilder desc_tbl_builder;
+        TSlotDescriptorBuilder slot_desc_builder;
+        auto slot0 =
+                slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c0").column_pos(0).nullable(true).build();
+        auto slot1 =
+                slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c1").column_pos(1).nullable(true).build();
+        TTupleDescriptorBuilder tuple_desc_builder;
+        tuple_desc_builder.add_slot(slot0);
+        tuple_desc_builder.add_slot(slot1);
+        tuple_desc_builder.build(&desc_tbl_builder);
+        DescriptorTbl* desc_tbl = nullptr;
+        CHECK(DescriptorTbl::create(state.get(), state->obj_pool(), desc_tbl_builder.desc_tbl(), &desc_tbl,
+                                    config::vector_chunk_size)
+                      .ok());
+        state->set_desc_tbl(desc_tbl);
+
+        TTableDescriptor tdesc;
+        tdesc.__set_id(0);
+        tdesc.__set_tableType(TTableType::OLAP_TABLE);
+        tdesc.__set_tableName("test_table");
+        tdesc.__set_dbName("test_db");
+        auto* table_desc = state->obj_pool()->add(new OlapTableDescriptor(tdesc));
+        desc_tbl->get_tuple_descriptor(0)->set_table_desc(table_desc);
+        return state;
+    };
+
+    auto scan_use_page_cache = [&](RuntimeState* state) {
+        TInternalScanRange internal_scan_range;
+        internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+        internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+        internal_scan_range.__set_fill_data_cache(true);
+        internal_scan_range.__set_skip_page_cache(false);
+        internal_scan_range.__set_skip_disk_cache(false);
+        TScanRange scan_range;
+        scan_range.__set_internal_scan_range(internal_scan_range);
+
+        auto tablet = _tablet_mgr->get_tablet(_tablet_metadata->id(), _tablet_metadata->version());
+        CHECK(tablet.ok()) << tablet.status();
+        std::vector<BaseRowsetSharedPtr> base_rowsets;
+        for (auto& rs : tablet->get_rowsets()) {
+            base_rowsets.emplace_back(rs);
+        }
+        pipeline::ScanMorsel morsel(plan_node.node_id, scan_range);
+        morsel.set_rowsets(base_rowsets);
+
+        connector::LakeDataSource ds(&provider, scan_range);
+        ds.set_runtime_profile(&parent_profile);
+        ds.set_morsel(&morsel);
+        DeferOp close_guard([&]() { ds.close(state); });
+        CHECK_OK(ds.open(state));
+        return ds.TEST_params().use_page_cache;
+    };
+
+    auto default_state = make_state(/*set_option=*/false, false);
+    EXPECT_TRUE(default_state->use_page_cache());
+    EXPECT_TRUE(scan_use_page_cache(default_state.get()));
+
+    auto no_page_cache_state = make_state(/*set_option=*/true, false);
+    EXPECT_FALSE(no_page_cache_state->use_page_cache());
+    // Range still allows page cache (fill_data_cache=true, skip_page_cache=false); query option must win.
+    EXPECT_FALSE(scan_use_page_cache(no_page_cache_state.get()));
 }
 
 } // namespace starrocks::lake

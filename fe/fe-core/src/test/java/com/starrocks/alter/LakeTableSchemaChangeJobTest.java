@@ -1419,6 +1419,109 @@ public class LakeTableSchemaChangeJobTest {
                 .getLatestMaterializedIndices(MaterializedIndex.IndexExtState.SHADOW).size());
     }
 
+    /** Makes the cluster no longer know {@code droppedNodeId}, as after ALTER SYSTEM DROP. */
+    private static void mockDroppedNode(long droppedNodeId) {
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public ComputeNode getBackendOrComputeNode(Invocation invocation, long nodeId) {
+                return nodeId == droppedNodeId ? null : invocation.proceed(nodeId);
+            }
+        };
+    }
+
+    // An alter task is resent only by its own node's task report, so once that node is dropped the task can neither
+    // finish nor fail. The job must not hold the table until alter_table_timeout_second.
+    @Test
+    public void testDroppedNodeCancelsRunningJob() throws Exception {
+        LakeTableSchemaChangeJob schemaChangeJob = runningJobWithUnfinishedTasks();
+        AgentTaskQueue.addBatchTask(schemaChangeJob.schemaChangeBatchTask);
+        long nodeId = schemaChangeJob.schemaChangeBatchTask.getAllTasks().get(0).getBackendId();
+        mockDroppedNode(nodeId);
+
+        Exception exception = Assertions.assertThrows(AlterCancelException.class, schemaChangeJob::runRunningJob);
+        Assertions.assertTrue(exception.getMessage().contains("node " + nodeId + " was dropped"), exception.getMessage());
+        schemaChangeJob.cancel(exception.getMessage());
+        Assertions.assertEquals(AlterJobV2.JobState.CANCELLED, schemaChangeJob.getJobState());
+        Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+    }
+
+    // A node that is down or has restarted is still in the cluster and gets its tasks again with its next task report.
+    @Test
+    public void testDeadOrRestartedNodeKeepsRunningJob() throws Exception {
+        LakeTableSchemaChangeJob schemaChangeJob = runningJobWithUnfinishedTasks();
+        long nodeId = schemaChangeJob.schemaChangeBatchTask.getAllTasks().get(0).getBackendId();
+        ComputeNode node = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackendOrComputeNode(nodeId);
+        long savedStartTime = node.getLastStartTime();
+        try {
+            node.setAlive(false);
+            schemaChangeJob.runRunningJob();
+            Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+
+            node.setAlive(true);
+            node.setLastStartTime(savedStartTime + 1000);
+            schemaChangeJob.runRunningJob();
+            Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+        } finally {
+            node.setAlive(true);
+            node.setLastStartTime(savedStartTime);
+        }
+        schemaChangeJob.cancel("test");
+    }
+
+    // A dropped node that finished its tasks first took nothing with it.
+    @Test
+    public void testDroppedNodeWithFinishedTasksKeepsJob() throws Exception {
+        LakeTableSchemaChangeJob schemaChangeJob = runningJobWithUnfinishedTasks();
+        List<AgentTask> tasks = schemaChangeJob.schemaChangeBatchTask.getAllTasks();
+        tasks.forEach(t -> t.setFinished(true));
+        mockDroppedNode(tasks.get(0).getBackendId());
+
+        schemaChangeJob.runRunningJob();
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED_REWRITING, schemaChangeJob.getJobState());
+    }
+
+    // The success report of a task takes it out of AgentTaskQueue at once, but a worker marks it finished only when it
+    // gets the table lock. A node dropped in between took nothing with it either.
+    @Test
+    public void testDroppedNodeWithAcceptedReportsKeepsJob() throws Exception {
+        LakeTableSchemaChangeJob schemaChangeJob = runningJobWithUnfinishedTasks();
+        AgentTaskQueue.addBatchTask(schemaChangeJob.schemaChangeBatchTask);
+        List<AgentTask> tasks = schemaChangeJob.schemaChangeBatchTask.getAllTasks();
+        tasks.forEach(AgentTaskQueue::removeTaskIfSame);
+        mockDroppedNode(tasks.get(0).getBackendId());
+
+        schemaChangeJob.runRunningJob();
+        Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+
+        tasks.forEach(t -> t.setFinished(true));
+        schemaChangeJob.runRunningJob();
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED_REWRITING, schemaChangeJob.getJobState());
+    }
+
+    // Dropping the last node of the warehouse also takes the compute resource away, so run() returns before
+    // runRunningJob().
+    @Test
+    public void testDroppedLastNodeCancelsRunningJobWithoutComputeResource() throws Exception {
+        LakeTableSchemaChangeJob schemaChangeJob = runningJobWithUnfinishedTasks();
+        AgentTaskQueue.addBatchTask(schemaChangeJob.schemaChangeBatchTask);
+        long nodeId = schemaChangeJob.schemaChangeBatchTask.getAllTasks().get(0).getBackendId();
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public ComputeResource acquireComputeResource(CRAcquireContext acquireContext) {
+                throw ErrorReportException.report(ErrorCode.ERR_WAREHOUSE_UNAVAILABLE, "test_wh");
+            }
+        };
+
+        // Every node is only unavailable: keep waiting.
+        schemaChangeJob.run();
+        Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+
+        mockDroppedNode(nodeId);
+        schemaChangeJob.run();
+        Assertions.assertEquals(AlterJobV2.JobState.CANCELLED, schemaChangeJob.getJobState());
+        Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+    }
+
     @Test
     public void testAlterTabletSuccess() throws Exception {
         LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();

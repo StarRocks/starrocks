@@ -1,0 +1,272 @@
+-- name: test_jvm_strict_primitive_udf @no_arrow_flight_sql
+
+-- Java UDFs with primitive parameters (int, long, ...), which cannot hold NULL, and "strict" = "true".
+-- A strict function skips the rows with a NULL argument; any other one fails on a NULL for a primitive parameter.
+
+CREATE TABLE t_prim (id INT, z BOOLEAN, b TINYINT, s SMALLINT, i INT, j BIGINT, f FLOAT, d DOUBLE, str STRING)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_prim VALUES (1, true, 1, 10, 100, 1000, 1.5, 2.5, 'a'), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (3, false, 3, 30, 3, 3000, 3.5, 4.5, 'ccc'), (4, true, NULL, 40, NULL, 4000, NULL, 6.5, 'dd');
+
+-- Scalar
+CREATE FUNCTION prim_add(INT, INT)
+RETURNS INT
+PROPERTIES (
+    "symbol" = "PrimAdd",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar"
+);
+CREATE FUNCTION prim_add_strict(INT, INT)
+RETURNS INT
+PROPERTIES (
+    "symbol" = "PrimAdd",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE FUNCTION prim_all_types_strict(BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "PrimAllTypes",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE FUNCTION prim_echo_boolean_strict(BOOLEAN)
+RETURNS BOOLEAN
+PROPERTIES (
+    "symbol" = "PrimEchoBoolean",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE FUNCTION prim_echo_byte_strict(TINYINT)
+RETURNS TINYINT
+PROPERTIES (
+    "symbol" = "PrimEchoByte",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE FUNCTION prim_echo_short_strict(SMALLINT)
+RETURNS SMALLINT
+PROPERTIES (
+    "symbol" = "PrimEchoShort",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE FUNCTION prim_echo_int_strict(INT)
+RETURNS INT
+PROPERTIES (
+    "symbol" = "PrimEchoInt",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE FUNCTION prim_echo_long_strict(BIGINT)
+RETURNS BIGINT
+PROPERTIES (
+    "symbol" = "PrimEchoLong",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE FUNCTION prim_echo_float_strict(FLOAT)
+RETURNS FLOAT
+PROPERTIES (
+    "symbol" = "PrimEchoFloat",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE FUNCTION prim_echo_double_strict(DOUBLE)
+RETURNS DOUBLE
+PROPERTIES (
+    "symbol" = "PrimEchoDouble",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE FUNCTION prim_mix(DOUBLE, INT)
+RETURNS DOUBLE
+PROPERTIES (
+    "symbol" = "PrimMix",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar"
+);
+CREATE FUNCTION prim_len(STRING)
+RETURNS BIGINT
+PROPERTIES (
+    "symbol" = "PrimLen",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar"
+);
+CREATE FUNCTION arrow_null_count(INT)
+RETURNS BIGINT
+PROPERTIES (
+    "symbol" = "ArrowNullCount",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "input" = "arrow"
+);
+CREATE FUNCTION arrow_null_count_strict(INT)
+RETURNS BIGINT
+PROPERTIES (
+    "symbol" = "ArrowNullCount",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "input" = "arrow",
+    "strict" = "true"
+);
+SELECT id, prim_add_strict(i, s) FROM t_prim ORDER BY id;
+SELECT id, prim_add(i, s) FROM t_prim WHERE i IS NOT NULL AND s IS NOT NULL ORDER BY id;
+SELECT id, prim_add(i, s) FROM t_prim ORDER BY id;
+SELECT prim_add(NULL, 1);
+SELECT prim_add_strict(NULL, 1), prim_add_strict(1, 2);
+SELECT id, prim_all_types_strict(z, b, s, i, j, f, d) FROM t_prim ORDER BY id;
+SELECT id, prim_echo_boolean_strict(z), prim_echo_byte_strict(b), prim_echo_short_strict(s), prim_echo_int_strict(i), prim_echo_long_strict(j), prim_echo_float_strict(f), prim_echo_double_strict(d) FROM t_prim ORDER BY id;
+SELECT prim_echo_byte_strict(-128), prim_echo_short_strict(32767), prim_echo_int_strict(-2147483648), prim_echo_long_strict(9223372036854775807), prim_echo_double_strict(-0.5);
+SELECT id, prim_mix(d, i) FROM t_prim WHERE d IS NOT NULL ORDER BY id;
+SELECT id, prim_mix(d, i) FROM t_prim ORDER BY id;
+SELECT id, prim_len(str) FROM t_prim ORDER BY id;
+SELECT id, arrow_null_count(i), arrow_null_count_strict(i) FROM t_prim ORDER BY id;
+SELECT id, IF(i IS NULL, -1, prim_add(i, 1)) FROM t_prim ORDER BY id;
+
+-- UDAF
+CREATE AGGREGATE FUNCTION prim_sum(BIGINT)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "PrimSum",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar"
+);
+CREATE AGGREGATE FUNCTION prim_sum_strict(BIGINT)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "PrimSum",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE AGGREGATE FUNCTION prim_sum2_strict(INT, DOUBLE)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "PrimSum2",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE AGGREGATE FUNCTION arrow_count(INT)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "ArrowCount",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "input" = "arrow"
+);
+CREATE AGGREGATE FUNCTION arrow_count_strict(INT)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "ArrowCount",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "input" = "arrow",
+    "strict" = "true"
+);
+SELECT prim_sum_strict(j), sum(j), count(j) FROM t_prim;
+SELECT id % 2 AS g, prim_sum_strict(i), sum(i), count(i) FROM t_prim GROUP BY g ORDER BY g;
+SELECT prim_sum_strict(j) FROM t_prim WHERE j IS NULL;
+SELECT prim_sum_strict(NULL) FROM t_prim;
+SELECT prim_sum2_strict(i, d) FROM t_prim;
+SELECT prim_sum(j) FROM t_prim WHERE j IS NOT NULL;
+SELECT prim_sum(j) FROM t_prim;
+SELECT arrow_count(i), arrow_count_strict(i) FROM t_prim;
+-- Hash aggregation (GROUP BY the distribution key): update() does not get the rows with a NULL argument.
+SELECT id, prim_sum_strict(i), prim_sum2_strict(i, d) FROM t_prim GROUP BY id ORDER BY id;
+-- Streaming pre-aggregation (GROUP BY another column, in two phases): update() does not get the rows with a NULL
+-- argument, and when every row has one, it is not called and the states are serialized as created.
+SET new_planner_agg_stage = 2;
+SET streaming_preaggregation_mode = 'force_streaming';
+SELECT z, prim_sum_strict(NULL), prim_sum2_strict(i, NULL), prim_sum2_strict(i, d) FROM t_prim GROUP BY z ORDER BY z;
+SET streaming_preaggregation_mode = 'auto';
+SET new_planner_agg_stage = 0;
+-- GROUP BY ... LIMIT: once the limit is reached, the rows of the other groups are skipped like the rows with a NULL
+-- argument. Small chunks reach the limit before the last chunk.
+CREATE TABLE t_lim (g INT, j BIGINT) DUPLICATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_lim VALUES (1, 5), (1, NULL), (2, 5), (2, NULL), (3, 5), (3, NULL);
+SET chunk_size = 2;
+SELECT prim_sum_strict(j) FROM t_lim GROUP BY g LIMIT 1;
+SET chunk_size = 4096;
+
+-- UDTF
+CREATE TABLE FUNCTION prim_repeat(INT, STRING)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "PrimRepeat",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar"
+);
+CREATE TABLE FUNCTION prim_repeat_strict(INT, STRING)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "PrimRepeat",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "strict" = "true"
+);
+CREATE TABLE FUNCTION arrow_echo(INT)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "ArrowEcho",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "input" = "arrow"
+);
+CREATE TABLE FUNCTION arrow_echo_strict(INT)
+RETURNS STRING
+PROPERTIES (
+    "symbol" = "ArrowEcho",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar",
+    "input" = "arrow",
+    "strict" = "true"
+);
+SELECT id, prim_repeat_strict FROM t_prim, prim_repeat_strict(s % 4, str) ORDER BY id, prim_repeat_strict;
+SELECT id, prim_repeat FROM t_prim, prim_repeat(s % 4, str) WHERE s IS NOT NULL ORDER BY id, prim_repeat;
+SELECT id, prim_repeat FROM t_prim, prim_repeat(s % 4, str) ORDER BY id, prim_repeat;
+SELECT id, arrow_echo FROM t_prim, arrow_echo(i) ORDER BY id;
+SELECT id, arrow_echo_strict FROM t_prim, arrow_echo_strict(i) ORDER BY id;
+SELECT id, arrow_echo_strict FROM t_prim, arrow_echo_strict(i) WHERE i IS NULL ORDER BY id;
+
+-- A primitive type must match the SQL type.
+CREATE FUNCTION prim_add_wrong(BIGINT, INT)
+RETURNS BIGINT
+PROPERTIES (
+    "symbol" = "PrimAdd",
+    "type" = "StarrocksJar",
+    "file" = "${udf_url}/starrocks-jdbc/strict-udf-test.jar"
+);
+
+DROP FUNCTION prim_add(INT, INT);
+DROP FUNCTION prim_add_strict(INT, INT);
+DROP FUNCTION prim_all_types_strict(BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE);
+DROP FUNCTION prim_echo_boolean_strict(BOOLEAN);
+DROP FUNCTION prim_echo_byte_strict(TINYINT);
+DROP FUNCTION prim_echo_short_strict(SMALLINT);
+DROP FUNCTION prim_echo_int_strict(INT);
+DROP FUNCTION prim_echo_long_strict(BIGINT);
+DROP FUNCTION prim_echo_float_strict(FLOAT);
+DROP FUNCTION prim_echo_double_strict(DOUBLE);
+DROP FUNCTION prim_mix(DOUBLE, INT);
+DROP FUNCTION prim_len(STRING);
+DROP FUNCTION arrow_null_count(INT);
+DROP FUNCTION arrow_null_count_strict(INT);
+DROP FUNCTION prim_sum(BIGINT);
+DROP FUNCTION prim_sum_strict(BIGINT);
+DROP FUNCTION prim_sum2_strict(INT, DOUBLE);
+DROP FUNCTION arrow_count(INT);
+DROP FUNCTION arrow_count_strict(INT);
+DROP FUNCTION prim_repeat(INT, STRING);
+DROP FUNCTION prim_repeat_strict(INT, STRING);
+DROP FUNCTION arrow_echo(INT);
+DROP FUNCTION arrow_echo_strict(INT);

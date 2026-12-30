@@ -16,6 +16,8 @@ package com.starrocks.lake;
 
 import com.starrocks.alter.MaterializedViewHandler;
 import com.starrocks.alter.SchemaChangeHandler;
+import com.starrocks.alter.reshard.ReshardingPhysicalPartition;
+import com.starrocks.alter.reshard.TabletReshardJob;
 import com.starrocks.alter.reshard.TabletReshardJobMgr;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.GlobalStateMgrTestUtil;
@@ -31,6 +33,7 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.lake.snapshot.ClusterSnapshotMgr;
 import com.starrocks.lake.vacuum.AutovacuumDaemon;
 import com.starrocks.lake.vacuum.FullVacuumDaemon;
+import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.proto.StatusPB;
 import com.starrocks.proto.VacuumFullRequest;
 import com.starrocks.proto.VacuumFullResponse;
@@ -65,12 +68,14 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.any;
@@ -1188,6 +1193,319 @@ public class VacuumTest {
             Config.lake_autovacuum_partition_naptime_seconds = oldNaptime;
             Config.lake_autovacuum_detect_vaccumed_version = oldDetect;
         }
+    }
+
+    /**
+     * A split or merge can hold a partition back for longer than the stale threshold. The partition must stay
+     * schedulable until a pass has reached the takeover, otherwise nothing vacuums it unless it is written again.
+     */
+    @Test
+    public void testShouldVacuumStalePartitionUntilPassReachesBaseTakeover() {
+        partition = olapTable.getPhysicalPartitions().stream().findFirst().orElse(null);
+        Assertions.assertNotNull(partition);
+        MaterializedIndex baseIndex = partition.getLatestBaseIndex();
+        long previousBaseTakeover = baseIndex.getTakeoverVersion();
+        long previousSwitchVersion = partition.getMetadataSwitchVersion();
+        long staleTime = System.currentTimeMillis()
+                - (Config.lake_autovacuum_stale_partition_threshold + 1) * 3600 * 1000L;
+        try {
+            AutovacuumDaemon daemon = new AutovacuumDaemon();
+            partition.setVacuumState(new VacuumState());
+            partition.setMetadataSwitchVersion(0L);
+            partition.setVisibleVersion(100L, staleTime);
+            partition.setMinRetainVersion(0L);
+            partition.setLastSuccVacuumVersion(0L);
+            partition.setLastVacuumTime(0L);
+
+            baseIndex.setTakeoverVersion(0L);
+            Assertions.assertFalse(daemon.shouldVacuum(partition), "no reshard: the stale filter applies");
+
+            baseIndex.setTakeoverVersion(30L);
+            Assertions.assertTrue(daemon.shouldVacuum(partition), "a pass is owed for the replaced generation");
+
+            partition.getVacuumState().setMinRetainedVersion(30L);
+            Assertions.assertFalse(daemon.shouldVacuum(partition), "the owed pass is done: the stale filter applies");
+        } finally {
+            baseIndex.setTakeoverVersion(previousBaseTakeover);
+            partition.setVacuumState(new VacuumState());
+            partition.setMetadataSwitchVersion(previousSwitchVersion);
+            partition.setVisibleVersion(100L, System.currentTimeMillis());
+            partition.setLastSuccVacuumVersion(0L);
+            partition.setLastVacuumTime(0L);
+        }
+    }
+
+    /**
+     * A split or merge that replaced only a non-base index holds the partition too, possibly for longer than the stale
+     * threshold, so the partition must stay schedulable until a pass has reached that takeover as well.
+     */
+    @Test
+    public void testShouldVacuumStalePartitionUntilPassReachesNonBaseTakeover() {
+        partition = olapTable.getPhysicalPartitions().stream().findFirst().orElse(null);
+        Assertions.assertNotNull(partition);
+        MaterializedIndex baseIndex = partition.getLatestBaseIndex();
+        long previousBaseTakeover = baseIndex.getTakeoverVersion();
+        long previousSwitchVersion = partition.getMetadataSwitchVersion();
+        long staleTime = System.currentTimeMillis()
+                - (Config.lake_autovacuum_stale_partition_threshold + 1) * 3600 * 1000L;
+        long rollupMetaId = GlobalStateMgr.getCurrentState().getNextId();
+        MaterializedIndex rollupIndex = new MaterializedIndex(GlobalStateMgr.getCurrentState().getNextId(), rollupMetaId,
+                MaterializedIndex.IndexState.NORMAL, PhysicalPartition.INVALID_SHARD_GROUP_ID);
+        rollupIndex.setTakeoverVersion(50L);
+        partition.createRollupIndex(rollupIndex);
+        try {
+            AutovacuumDaemon daemon = new AutovacuumDaemon();
+            partition.setVacuumState(new VacuumState());
+            partition.setMetadataSwitchVersion(0L);
+            partition.setVisibleVersion(100L, staleTime);
+            partition.setMinRetainVersion(0L);
+            partition.setLastSuccVacuumVersion(0L);
+            partition.setLastVacuumTime(0L);
+            baseIndex.setTakeoverVersion(30L);
+            partition.getVacuumState().setMinRetainedVersion(30L);
+
+            Assertions.assertTrue(daemon.shouldVacuum(partition), "a pass is owed for the replaced rollup generation");
+
+            partition.getVacuumState().setMinRetainedVersion(50L);
+            Assertions.assertFalse(daemon.shouldVacuum(partition), "the owed pass is done: the stale filter applies");
+        } finally {
+            partition.deleteMaterializedIndexByMetaId(rollupMetaId);
+            baseIndex.setTakeoverVersion(previousBaseTakeover);
+            partition.setVacuumState(new VacuumState());
+            partition.setMetadataSwitchVersion(previousSwitchVersion);
+            partition.setVisibleVersion(100L, System.currentTimeMillis());
+            partition.setLastSuccVacuumVersion(0L);
+            partition.setLastVacuumTime(0L);
+        }
+    }
+
+    // See TabletReshardJobMgr#getVacuumHoldVersion: no pass starts until the job finished before the grace period.
+    @Test
+    public void testAutovacuumHoldsWhileAReshardOfThePartitionIsWithinGracePeriod() throws Exception {
+        partition = olapTable.getPhysicalPartitions().stream().findFirst().orElse(null);
+        Assertions.assertNotNull(partition);
+        TabletReshardJob job = addReshardJob(mockReshardJobMgr(), olapTable.getId(), partition.getId(), 30L,
+                TabletReshardJob.JobState.CLEANING, 0L);
+        try {
+            partition.setVacuumState(new VacuumState());
+            partition.setVisibleVersion(100L, System.currentTimeMillis());
+            partition.setMinRetainVersion(50L);
+            partition.setLastSuccVacuumVersion(5L);
+
+            VacuumRequest held = runVacuumRound(proposal(1L, 50L, 0L, 50L));
+            Assertions.assertTrue(held.deleteTxnLog, "txn logs are still swept");
+            Assertions.assertEquals(0L, (long) held.vacuumState.toDeleteHigh);
+            Assertions.assertFalse(held.tabletInfos.isEmpty());
+            held.tabletInfos.forEach(info -> Assertions.assertEquals((long) held.minRetainVersion, (long) info.minVersion));
+            Assertions.assertFalse(partition.getVacuumState().isInFlight(), "the proposal must be dropped");
+            Assertions.assertEquals(5L, partition.getLastSuccVacuumVersion());
+
+            // Finished, but within the grace period.
+            setReshardJobState(job, TabletReshardJob.JobState.FINISHED, System.currentTimeMillis());
+            runVacuumRound(proposal(1L, 50L, 0L, 50L));
+            Assertions.assertFalse(partition.getVacuumState().isInFlight());
+            Assertions.assertEquals(5L, partition.getLastSuccVacuumVersion());
+
+            // Finished longer ago than the grace period: the pass starts.
+            setReshardJobState(job, TabletReshardJob.JobState.FINISHED, System.currentTimeMillis()
+                    - (Config.lake_autovacuum_grace_period_minutes + 1) * 60 * 1000L);
+            VacuumRequest resumed = runVacuumRound(proposal(1L, 50L, 0L, 50L));
+            resumed.tabletInfos.forEach(info -> Assertions.assertEquals(0L, (long) info.minVersion));
+            Assertions.assertTrue(partition.getVacuumState().isInFlight());
+            Assertions.assertEquals(1L, partition.getVacuumState().getToDeleteLow());
+            Assertions.assertEquals(50L, partition.getVacuumState().getToDeleteHigh());
+        } finally {
+            partition.setVacuumState(new VacuumState());
+            partition.setLastSuccVacuumVersion(0L);
+            partition.setLastVacuumTime(0L);
+        }
+    }
+
+    // A snapshot taken before the job finished, which restores to a state that runs the job again, extends the hold.
+    @Test
+    public void testAutovacuumHoldsWhileASnapshotTakenBeforeAReshardFinishedIsProtected() throws Exception {
+        partition = olapTable.getPhysicalPartitions().stream().findFirst().orElse(null);
+        Assertions.assertNotNull(partition);
+        long finishedTimeMs = System.currentTimeMillis() - 2 * 3600 * 1000L;
+        AtomicLong safeDeletionTimeMs = new AtomicLong(finishedTimeMs - 10 * 60 * 1000L);
+        new MockUp<ClusterSnapshotMgr>() {
+            @Mock
+            public long getSafeDeletionTimeMs() {
+                return safeDeletionTimeMs.get();
+            }
+        };
+        addReshardJob(mockReshardJobMgr(), olapTable.getId(), partition.getId(), 30L,
+                TabletReshardJob.JobState.FINISHED, finishedTimeMs);
+        try {
+            partition.setVisibleVersion(100L, System.currentTimeMillis());
+            partition.setMinRetainVersion(50L);
+            partition.setVacuumState(new VacuumState());
+
+            VacuumRequest held = runVacuumRound(proposal(1L, 50L, 0L, 50L));
+            Assertions.assertEquals(safeDeletionTimeMs.get() / 1000, (long) held.graceTimestamp);
+            Assertions.assertEquals(0L, (long) held.vacuumState.toDeleteHigh);
+            Assertions.assertFalse(partition.getVacuumState().isInFlight());
+
+            // The protected snapshot was taken after the job finished.
+            safeDeletionTimeMs.set(finishedTimeMs + 60 * 1000L);
+            runVacuumRound(proposal(1L, 50L, 0L, 50L));
+            Assertions.assertTrue(partition.getVacuumState().isInFlight());
+        } finally {
+            partition.setVacuumState(new VacuumState());
+            partition.setLastSuccVacuumVersion(0L);
+            partition.setLastVacuumTime(0L);
+        }
+    }
+
+    // A pass in flight is held too, and resumes from where it was.
+    @Test
+    public void testAutovacuumHoldsAnInFlightPassWhileAReshardIsWithinGracePeriod() throws Exception {
+        partition = olapTable.getPhysicalPartitions().stream().findFirst().orElse(null);
+        Assertions.assertNotNull(partition);
+        MaterializedIndex baseIndex = partition.getLatestBaseIndex();
+        TabletReshardJob job = addReshardJob(mockReshardJobMgr(), olapTable.getId(), partition.getId(), 30L,
+                TabletReshardJob.JobState.CLEANING, 0L);
+        try {
+            partition.setVisibleVersion(100L, System.currentTimeMillis());
+            partition.setMinRetainVersion(50L);
+            partition.setLastSuccVacuumVersion(0L);
+            VacuumState inFlight = GsonUtils.GSON.fromJson(
+                    "{\"lo\":15,\"hi\":30,\"nps\":14,\"psv\":30,\"psi\":[" + baseIndex.getId() + "],\"mrv\":5}",
+                    VacuumState.class);
+            partition.setVacuumState(inFlight);
+
+            for (int round = 0; round < 2; round++) {
+                VacuumRequest held = runVacuumRound(proposal(1L, 30L, 0L, 30L));
+                Assertions.assertEquals(0L, (long) held.vacuumState.toDeleteLow);
+                Assertions.assertEquals(0L, (long) held.vacuumState.toDeleteHigh);
+                Assertions.assertEquals(0L, (long) held.vacuumState.nextProposeStartVersion);
+                Assertions.assertEquals(0L, (long) held.vacuumState.passStartVersion);
+                Assertions.assertSame(inFlight, partition.getVacuumState());
+                Assertions.assertEquals(15L, inFlight.getToDeleteLow());
+                Assertions.assertEquals(30L, inFlight.getToDeleteHigh());
+                Assertions.assertEquals(14L, inFlight.getNextProposeStartVersion());
+                Assertions.assertEquals(30L, inFlight.getPassStartVersion());
+            }
+
+            setReshardJobState(job, TabletReshardJob.JobState.FINISHED, System.currentTimeMillis()
+                    - (Config.lake_autovacuum_grace_period_minutes + 1) * 60 * 1000L);
+            VacuumRequest resumed = runVacuumRound(proposal(1L, 15L, 0L, 30L));
+            Assertions.assertEquals(15L, (long) resumed.vacuumState.toDeleteLow);
+            Assertions.assertEquals(30L, (long) resumed.vacuumState.toDeleteHigh);
+            Assertions.assertEquals(14L, (long) resumed.vacuumState.nextProposeStartVersion);
+            Assertions.assertEquals(30L, (long) resumed.vacuumState.passStartVersion);
+            Assertions.assertEquals(1L, partition.getVacuumState().getToDeleteLow());
+            Assertions.assertEquals(15L, partition.getVacuumState().getToDeleteHigh());
+        } finally {
+            partition.setVacuumState(new VacuumState());
+            partition.setLastSuccVacuumVersion(0L);
+            partition.setLastVacuumTime(0L);
+        }
+    }
+
+    // Full vacuum still runs on a held partition, but checks only the versions below the lowest one held.
+    @Test
+    public void testFullVacuumKeepsTheVersionsAReshardStillHolds() throws Exception {
+        partition = olapTable.getPhysicalPartitions().stream().findFirst().orElse(null);
+        partition.setVisibleVersion(100L, System.currentTimeMillis());
+        partition.setMinRetainVersion(0L);
+        long withinExpiryMs = System.currentTimeMillis() - (Config.lake_fullvacuum_meta_expired_seconds - 60) * 1000L;
+        long pastExpiryMs = System.currentTimeMillis() - (Config.lake_fullvacuum_meta_expired_seconds + 60) * 1000L;
+        TabletReshardJobMgr jobMgr = mockReshardJobMgr();
+        TabletReshardJob older = addReshardJob(jobMgr, olapTable.getId(), partition.getId(), 30L,
+                TabletReshardJob.JobState.FINISHED, withinExpiryMs);
+        TabletReshardJob newer = addReshardJob(jobMgr, olapTable.getId(), partition.getId(), 50L,
+                TabletReshardJob.JobState.CLEANING, 0L);
+
+        VacuumFullResponse mockResponse = new VacuumFullResponse();
+        mockResponse.status = new StatusPB();
+        mockResponse.status.statusCode = 0;
+        mockResponse.vacuumedFiles = 1L;
+        mockResponse.vacuumedFileSize = 1L;
+        List<Long> maxCheckVersions = new ArrayList<>();
+        LakeService localLakeService = mock(LakeService.class);
+        when(localLakeService.vacuumFull(any(VacuumFullRequest.class))).thenAnswer(invocation -> {
+            maxCheckVersions.add(((VacuumFullRequest) invocation.getArgument(0)).maxCheckVersion);
+            return CompletableFuture.completedFuture(mockResponse);
+        });
+        try (MockedStatic<BrpcProxy> mockBrpcProxyStatic = mockStatic(BrpcProxy.class)) {
+            mockBrpcProxyStatic.when(() -> BrpcProxy.getLakeService(anyString(), anyInt())).thenReturn(localLakeService);
+            FullVacuumDaemon daemon = new FullVacuumDaemon();
+            Deencapsulation.invoke(daemon, "vacuumPartitionImpl", db, olapTable, partition);
+            setReshardJobState(older, TabletReshardJob.JobState.FINISHED, pastExpiryMs);
+            Deencapsulation.invoke(daemon, "vacuumPartitionImpl", db, olapTable, partition);
+            setReshardJobState(newer, TabletReshardJob.JobState.FINISHED, pastExpiryMs);
+            Deencapsulation.invoke(daemon, "vacuumPartitionImpl", db, olapTable, partition);
+            Assertions.assertEquals(List.of(29L, 49L, 100L), maxCheckVersions);
+        } finally {
+            partition.setLastFullVacuumTime(0L);
+        }
+    }
+
+    // A job manager of the test's own: the cluster's is run by its daemon, which would call a mock job while the test
+    // stubs it.
+    private static TabletReshardJobMgr mockReshardJobMgr() {
+        TabletReshardJobMgr jobMgr = new TabletReshardJobMgr();
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public TabletReshardJobMgr getTabletReshardJobMgr() {
+                return jobMgr;
+            }
+        };
+        return jobMgr;
+    }
+
+    // A reshard job that installed new tablets in the physical partition, taking over at commitVersion.
+    private static TabletReshardJob addReshardJob(TabletReshardJobMgr jobMgr, long tableId, long physicalPartitionId,
+                                                  long commitVersion, TabletReshardJob.JobState state,
+                                                  long finishedTimeMs) {
+        ReshardingPhysicalPartition reshardingPartition = mock(ReshardingPhysicalPartition.class);
+        when(reshardingPartition.getCommitVersion()).thenReturn(commitVersion);
+        TabletReshardJob job = mock(TabletReshardJob.class);
+        when(job.getTableId()).thenReturn(tableId);
+        when(job.getReshardingPhysicalPartitions()).thenReturn(Map.of(physicalPartitionId, reshardingPartition));
+        when(job.getEndTransactionId()).thenReturn(1000L);
+        setReshardJobState(job, state, finishedTimeMs);
+        jobMgr.getTabletReshardJobs().put(jobMgr.getTabletReshardJobs().size() + 1L, job);
+        return job;
+    }
+
+    private static void setReshardJobState(TabletReshardJob job, TabletReshardJob.JobState state, long finishedTimeMs) {
+        when(job.getJobState()).thenReturn(state);
+        when(job.isDone()).thenReturn(state.isFinalState());
+        when(job.getFinishedTimeMs()).thenReturn(finishedTimeMs);
+    }
+
+    private static VacuumStatePB proposal(long low, long high, long nextProposeStart, long passStart) {
+        VacuumStatePB state = drainedStateAtFloor(passStart);
+        state.toDeleteLow = low;
+        state.toDeleteHigh = high;
+        state.nextProposeStartVersion = nextProposeStart;
+        return state;
+    }
+
+    /** Runs one round against a single BE that answers with {@code proposal}, and returns the request it was sent. */
+    private VacuumRequest runVacuumRound(VacuumStatePB proposal) throws Exception {
+        partition.setLastMinActiveTxnId(1L);  // confirmed predecessor so the round runs
+        VacuumResponse response = new VacuumResponse();
+        response.status = new StatusPB();
+        response.status.statusCode = 0;
+        response.vacuumedFiles = 0L;
+        response.vacuumedFileSize = 0L;
+        response.vacuumedVersion = 0L;
+        response.extraFileSize = 0L;
+        response.tabletInfos = new ArrayList<>();
+        response.vacuumState = proposal;
+
+        LakeService service = mock(LakeService.class);
+        ArgumentCaptor<VacuumRequest> captor = ArgumentCaptor.forClass(VacuumRequest.class);
+        when(service.vacuum(captor.capture())).thenReturn(CompletableFuture.completedFuture(response));
+        try (MockedStatic<BrpcProxy> mockBrpc = mockStatic(BrpcProxy.class)) {
+            mockBrpc.when(() -> BrpcProxy.getLakeService(anyString(), anyInt())).thenReturn(service);
+            new AutovacuumDaemon().testVacuumPartitionImpl(db, olapTable, partition);
+        }
+        Assertions.assertEquals(1, captor.getAllValues().size());
+        return captor.getValue();
     }
 
     private static Object findCandidate(List<Object> candidates, long partitionId) throws Exception {

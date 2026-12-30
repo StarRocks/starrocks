@@ -52,7 +52,9 @@ import java.util.function.Supplier;
  * Each conjunct is either owned by the count or left whole to the optimizer, never shared: a conjunct that references
  * only partition columns and that every partition decides (keeps whole or drops) is applied, counted and reported
  * ({@link Statistics#getAppliedConjuncts()}); any other is not used at all, not even to drop a partition it decides.
- * Identity partitioning keeps exactly the rows of the partitions it keeps, so nothing is interpolated.
+ * Identity partitioning keeps exactly the rows of the partitions it keeps, so nothing is interpolated, except for the
+ * partitions past the limit of a summary, which it folds into ranges of the first partition column: a range the
+ * conjuncts keep in part is interpolated. A scan with a conjunct a range they do not drop leaves open is not counted.
  * <p>
  * The count is not cached: it is bounded by the planning budget and by {@link #MAX_DECISIONS}, and a count that runs
  * past the budget is not tried again over the same summary in the query.
@@ -85,6 +87,35 @@ public final class IdentityPartitionCount {
     }
 
     /**
+     * The statistics of a scan counted over the summary of {@code source}'s version, or meanwhile over the kept one of
+     * an earlier version its lineage accepts; null when there is none or the count runs past {@code budgetMs}. Unless
+     * the summary of the version is published it is asked for, to be built in the background. This is the whole flow of
+     * a connector whose tables are partitioned by identity: the connector only decides which scans it counts and how a
+     * summary is built.
+     *
+     * @param trace the trace key of the connector; the state of the summary goes to {@code trace + ".summary"}
+     */
+    public static Statistics countOrRequest(ScanStatsRequest request, IdentityPartitionSource source, long budgetMs,
+                                            String trace) {
+        ConnectorMetadataSummaryStore store = ConnectorMetadataSummaryStore.get();
+        ConnectorMetadataSummaryStore.Lookup found = lookup(request, store, source.tableKey(), source.version(),
+                source.lineage());
+        if (found != null && !found.stale()) {
+            Tracers.record(Tracers.Module.EXTERNAL, trace + ".summary", "published");
+        } else if (source.notBuiltFor() != null) {
+            Tracers.record(Tracers.Module.EXTERNAL, trace + ".summary", source.notBuiltFor());
+        } else {
+            ConnectorMetadataSummaryStore.Builder builder = source.builder().get();
+            if (builder != null) {
+                String notQueued = store.request(source.tableKey(), source.version(), source.name(), builder);
+                Tracers.record(Tracers.Module.EXTERNAL, trace + ".summary", notQueued == null ? "requested"
+                        : "not requested: " + notQueued);
+            }
+        }
+        return found == null ? null : count(request, found, budgetMs, trace);
+    }
+
+    /**
      * The summary to count a scan of {@code version} over ({@link ConnectorMetadataSummaryStore#lookup}), the same one
      * for all the scans of a query (the first scan to ask decides); null when there is none.
      */
@@ -93,7 +124,7 @@ public final class IdentityPartitionCount {
                                                               long version, SummaryLineage lineage) {
         Supplier<Optional<ConnectorMetadataSummaryStore.Lookup>> lookup = () -> Optional.ofNullable(
                 store.lookup(tableKey, version, lineage))
-                .filter(found -> found.summary() instanceof IdentityPartitionSummary);
+                .filter(found -> found.summary().identityPartitions() != null);
         ExternalScanStatsCache queryCache = request.session() == null ? null
                 : request.session().getExternalScanStatsCache();
         return (queryCache == null ? lookup.get()
@@ -107,7 +138,7 @@ public final class IdentityPartitionCount {
      */
     public static Statistics count(ScanStatsRequest request, ConnectorMetadataSummaryStore.Lookup found,
                                    long budgetMs, String trace) {
-        IdentityPartitionSummary summary = (IdentityPartitionSummary) found.summary();
+        IdentityPartitionSummary summary = found.summary().identityPartitions();
         if (!found.stale()) {
             return count(request, summary, budgetMs, trace);
         }
@@ -138,7 +169,7 @@ public final class IdentityPartitionCount {
             return null;
         }
         List<Candidate> candidates = candidates(request, summary);
-        long decisions = (long) candidates.size() * summary.values.length;
+        long decisions = (long) candidates.size() * (summary.values.length + summary.folded.size());
         if (decisions > MAX_DECISIONS) {
             Tracers.record(Tracers.Module.EXTERNAL, trace, candidates.size() + " conjuncts on "
                     + summary.values.length + " partitions: more than " + MAX_DECISIONS + " decisions");
@@ -167,9 +198,25 @@ public final class IdentityPartitionCount {
                 applied.add(candidates.get(i).conjunct());
             }
         }
-        long rows = Math.round(count.rows());
+        Folded folded = null;
+        if (!summary.folded.isEmpty()) {
+            folded = applied.size() < candidates.size() ? null : countFolded(summary, candidates);
+            if (folded == null) {
+                Tracers.record(Tracers.Module.EXTERNAL, trace, "a conjunct is not decided on the partitions folded into "
+                        + summary.folded.size() + " ranges");
+                return null;
+            }
+        }
+        boolean allCounted = folded == null || folded.kept() == 0;
+        // the rows of partitions that were not read are estimates, whichever conjuncts keep them
+        List<ScalarOperator> estimated = allCounted ? List.of()
+                : summary.unreadPartitions() > 0 ? applied : folded.interpolated();
+        long rows = Math.round(count.rows() + (folded == null ? 0 : folded.rows()));
         Tracers.record(Tracers.Module.EXTERNAL, trace, "PARTITION: " + rows + " rows in " + count.kept() + " of "
-                + count.partitions() + " partitions, " + applied.size() + " of " + candidates.size()
+                + count.partitions() + " partitions, "
+                + (folded == null ? "" : Math.round(folded.rows()) + " rows of them in " + folded.kept() + " of "
+                + summary.folded.size() + " ranges of folded partitions ("
+                + summary.unreadPartitions() + " not read), ") + applied.size() + " of " + candidates.size()
                 + " conjuncts applied, counted in " + TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - start)
                 + " us");
 
@@ -177,15 +224,94 @@ public final class IdentityPartitionCount {
         Statistics.Builder builder = Statistics.builder().setOutputRowCount(Math.max(rows, 1))
                 .setStatsSource(Statistics.StatsSource.TABLE_METADATA)
                 .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION)
-                .setAppliedConjuncts(applied);
+                .setAppliedConjuncts(applied)
+                .setEstimatedConjuncts(estimated);
         request.columns().forEach((ref, column) -> {
             builder.addColumnStatistic(ref, ColumnStatistic.unknown());
             Long ndv = result.distinctValues().get(column.getName().toLowerCase(Locale.ROOT));
-            if (ndv != null) {
+            // the values of folded partitions are not known
+            if (ndv != null && allCounted) {
                 versionNdv.put(ref, Statistics.VersionNdv.exact(Math.max(ndv, 1)));
             }
         });
         return builder.setVersionDistinctValues(versionNdv).build();
+    }
+
+    // The rows the candidates keep of the folded partitions, the ranges kept, and the candidates that keep one in part.
+    private record Folded(double rows, long kept, List<ScalarOperator> interpolated) {
+    }
+
+    // Null when a candidate leaves open what it keeps of a range the others do not drop.
+    private static Folded countFolded(IdentityPartitionSummary summary, List<Candidate> candidates) {
+        double rows = 0;
+        long kept = 0;
+        boolean[] interpolated = new boolean[candidates.size()];
+        double[] shares = new double[candidates.size()];
+        for (FoldedPartitions.Range<ConstantOperator> range : summary.folded) {
+            double share = 1;
+            boolean dropped = false;
+            for (int i = 0; i < shares.length && !dropped; i++) {
+                shares[i] = foldedShare(candidates.get(i), range, summary.columns.size());
+                dropped = shares[i] == 0;
+                share *= shares[i];
+            }
+            if (dropped) {
+                continue;
+            }
+            if (Double.isNaN(share)) {
+                return null;
+            }
+            rows += share * range.rows();
+            kept++;
+            for (int i = 0; i < shares.length; i++) {
+                interpolated[i] |= shares[i] < 1;
+            }
+        }
+        List<ScalarOperator> conjuncts = new ArrayList<>();
+        for (int i = 0; i < interpolated.length; i++) {
+            if (interpolated[i]) {
+                conjuncts.add(candidates.get(i).conjunct());
+            }
+        }
+        return new Folded(rows, kept, conjuncts);
+    }
+
+    // The share of the rows of a range the candidate keeps, NaN when it is not known. A range of one value of the first
+    // partition column is decided as a partition is, its other values not bound. Of one of several values a comparison
+    // of the column that keeps only one end keeps half (there are many ranges, so the ends weigh little), and an
+    // equality its share of the values.
+    private static double foldedShare(Candidate candidate, FoldedPartitions.Range<ConstantOperator> range,
+                                      int columns) {
+        if (range.isOneValue()) {
+            ConstantOperator[] partition = new ConstantOperator[columns];
+            Arrays.fill(partition, IdentityPartitionSummary.UNBOUND);
+            partition[0] = range.least();
+            Boolean decision = decide(candidate, partition, new HashMap<>(), new int[1]);
+            return decision == null ? Double.NaN : decision ? 1 : 0;
+        }
+        ScalarOperator conjunct = candidate.conjunct();
+        if (candidate.columns().length != 1 || candidate.columns()[0] != 0) {
+            return Double.NaN;
+        }
+        Boolean least = decideDirectly(conjunct, range.least());
+        Boolean greatest = decideDirectly(conjunct, range.greatest());
+        if (least == null || greatest == null) {
+            return Double.NaN;
+        }
+        if (conjunct instanceof BinaryPredicateOperator binary && binary.getBinaryType().isRange()) {
+            return least.equals(greatest) ? (least ? 1 : 0) : 0.5;
+        }
+        if (conjunct instanceof IsNullPredicateOperator) {
+            return least ? 1 : 0;
+        }
+        // =, <>, IN and NOT IN: the constants within the range, each taken for one of its values
+        long within = conjunct.getChildren().stream().skip(1).map(ConstantOperator.class::cast)
+                .filter(constant -> constant.compareTo(range.least()) >= 0
+                        && constant.compareTo(range.greatest()) <= 0).distinct().count();
+        double share = Math.min(1, (double) within / range.values());
+        boolean negated = conjunct instanceof InPredicateOperator in ? in.isNotIn()
+                : ((BinaryPredicateOperator) conjunct).getBinaryType() == BinaryType.NE;
+        return negated ? 1 - share : share;
     }
 
     // The conjuncts the count may own: those referencing partition columns only, deterministic and folded by the FE
@@ -234,7 +360,7 @@ public final class IdentityPartitionCount {
     // which also bounds its decision matrix.
     private static long predictedNanos(IdentityPartitionSummary summary, List<Candidate> candidates) {
         long work = Math.max(1, candidates.stream().mapToLong(Candidate::work).sum());
-        return 2L * summary.values.length * work * NANOS_PER_PARTITION_CONJUNCT;
+        return 2L * (summary.values.length + summary.folded.size()) * work * NANOS_PER_PARTITION_CONJUNCT;
     }
 
     // The key a candidate is deduplicated by: its printed form followed by each constant, NULL or with its type and

@@ -209,7 +209,9 @@ public class AnalyzeStmtAnalyzer {
             Statistics tableStats = session.getGlobalStateMgr().getMetadataMgr().
                     getTableStatistics(OptimizerFactory.initContext(session, new ColumnRefFactory()),
                             tableName.getCatalog(), analyzeTable, Maps.newHashMap(), keys, null);
-            totalRows = tableStats.getOutputRowCount();
+            // The rows cap already limits what the collection reads: a ratio sized on the whole table would shrink the
+            // sample a second time.
+            totalRows = cappedByScanRowsCap(tableStats.getOutputRowCount(), properties);
         }
         double sampleRows = totalRows *
                 Double.parseDouble(properties.get(StatsConstants.HISTOGRAM_SAMPLE_RATIO));

@@ -320,7 +320,7 @@ Status insert_page_cache(bool cache_enabled, const PageReadOptions& opts, Storag
     // Insert page into cache
     PageCacheHandle cache_handle;
     MemCacheWriteOptions wopts;
-    Status st = cache->insert(cache_key, page.get(), wopts, &cache_handle);
+    Status st = cache->insert(cache_key, page.get(), wopts, &cache_handle, opts.page_cache_kind);
 
     // Return page handle from cache if insert succeed, otherwise return page handle from memory
     *handle = st.ok() ? PageHandle(std::move(cache_handle)) : PageHandle(page.get());
@@ -349,7 +349,7 @@ static Status read_and_decompress_page_internal(const PageReadOptions& opts, Pag
     // base offset so two slices of the same physical file never collide at equal stream-relative
     // offsets. Callers do not need to know whether the stream is a slice.
     std::string cache_key = opts.read_file->page_cache_key(opts.page_pointer.offset);
-    if (opts.use_page_cache && page_cache_available && cache->lookup(cache_key, &cache_handle)) {
+    if (opts.use_page_cache && page_cache_available && cache->lookup(cache_key, &cache_handle, opts.page_cache_kind)) {
         return parse_page_from_cache(handle, body, footer, &cache_handle, opts);
     }
 
@@ -363,7 +363,11 @@ static Status read_and_decompress_page_internal(const PageReadOptions& opts, Pag
 
     RETURN_IF_ERROR(decompress_if_needed(opts, footer, footer_size, &page, &page_slice));
 
-    RETURN_IF_ERROR(StoragePageDecoder::decode_page(footer, footer_size + 4, opts.encoding_type, &page, &page_slice));
+    {
+        SCOPED_RAW_TIMER(&opts.stats->page_decode_ns);
+        RETURN_IF_ERROR(
+                StoragePageDecoder::decode_page(footer, footer_size + 4, opts.encoding_type, &page, &page_slice));
+    }
 
     *body = Slice(page_slice.data, page_slice.size - 4 - footer_size);
     RETURN_IF_ERROR(insert_page_cache(page_cache_available, opts, cache, cache_key, std::move(page), handle));

@@ -85,6 +85,9 @@ private:
     // Build the topn runtime filter for the current chunk
     Status _build_topn_runtime_filter(RuntimeState* state);
 
+    // The largest estimated size of a table with all the groups that AUTO grows the table for.
+    size_t _auto_grow_max_bytes() const;
+
     void _update_revocable_mem_bytes();
     void _publish_hash_table_memory_usage();
 
@@ -105,6 +108,8 @@ private:
     bool _bound_force_preaggregation = false;
     // How many times FORCE_PREAGGREGATION handed an over-budget hash table to the source.
     RuntimeProfile::Counter* _hash_table_hand_off_counter = nullptr;
+    // How many chunks AUTO aggregated to grow the table because all the groups were expected to fit.
+    RuntimeProfile::Counter* _auto_grow_chunk_counter = nullptr;
     // the size of hash table when the last time the topn runtime filter is built
     size_t _hash_table_size = 0;
 

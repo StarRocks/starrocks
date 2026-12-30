@@ -47,6 +47,7 @@
 #include "storage/lake/txn_log.h"
 #include "storage/lake/vacuum_full.h"
 #include "storage/lake/vacuum_test_util.h"
+#include "storage/protobuf_file.h"
 #include "test_util.h"
 
 #if defined(ADDRESS_SANITIZER)
@@ -4487,6 +4488,62 @@ TEST_P(LakeVacuumTest, test_vacuum_compaction_input_retention_by_version) {
     EXPECT_TRUE(file_exist("00000000000159e4_33330000-0000-0000-0000-000000000003.del"));
     EXPECT_FALSE(file_exist("00000000000159e4_44440000-0000-0000-0000-000000000008.del"));
     EXPECT_TRUE(file_exist("00000000000159e4_55550000-0000-0000-0000-000000000010.dat"));
+}
+
+// Rolling upgrade: a pre-feature BE published rowsets that a newer BE wrote, and changed their legacy arrays
+// only. Vacuum must tell by the legacy arrays which files are in use.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_vacuum_segments_changed_by_pre_feature_be) {
+    const std::string partial = "0000000000000001_11110000-0000-0000-0000-000000000001.dat";
+    const std::string full = "0000000000000001_22220000-0000-0000-0000-000000000002.dat";
+    const std::string compacted = "0000000000000001_33330000-0000-0000-0000-000000000003.dat";
+    const std::string carried = "0000000000000001_44440000-0000-0000-0000-000000000004.dat";
+    ASSERT_NO_FATAL_FAILURE(create_gc_data_files({partial, full, compacted, carried}));
+
+    TabletMetadataPB metadata;
+    metadata.set_id(960);
+    metadata.set_version(6);
+    metadata.set_commit_time(99);
+    // A row-mode partial update: the partial segment is replaced and becomes garbage.
+    auto* replaced = metadata.add_rowsets();
+    replaced->add_segment_metas()->set_filename(partial);
+    replaced->add_deprecated_segments(full);
+    metadata.add_orphan_files()->set_name(partial);
+    // A partial compaction: its output rowset carries one segment of the input rowset forward.
+    metadata.add_rowsets()->add_deprecated_segments(carried);
+    auto* input = metadata.add_compaction_inputs();
+    input->add_segment_metas()->set_filename(compacted);
+    input->add_segment_metas()->set_filename(carried);
+    input->add_deprecated_segments(compacted);
+    ASSERT_OK(ProtobufFile(_tablet_mgr->tablet_metadata_location(960, 6)).save(metadata));
+
+    VacuumRequest request;
+    VacuumResponse response;
+    request.add_tablet_ids(960);
+    request.set_min_retain_version(6);
+    request.set_grace_timestamp(::time(nullptr) + 3600);
+    request.set_min_active_txn_id(10);
+    vacuum(_tablet_mgr.get(), request, &response);
+    ASSERT_TRUE(response.has_status());
+    EXPECT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
+    EXPECT_FALSE(file_exist(partial));
+    EXPECT_TRUE(file_exist(full));
+    EXPECT_FALSE(file_exist(compacted));
+    EXPECT_TRUE(file_exist(carried));
+
+    VacuumFullRequest full_request;
+    VacuumFullResponse full_response;
+    full_request.set_partition_id(1);
+    full_request.set_tablet_id(960);
+    full_request.set_min_active_txn_id(10);
+    full_request.set_grace_timestamp(100);
+    full_request.set_min_check_version(0);
+    full_request.set_max_check_version(5);
+    vacuum_full(_tablet_mgr.get(), full_request, &full_response);
+    ASSERT_TRUE(full_response.has_status());
+    EXPECT_EQ(0, full_response.status().status_code()) << full_response.status().error_msgs(0);
+    EXPECT_TRUE(file_exist(full));
+    EXPECT_TRUE(file_exist(carried));
 }
 
 // Orphan files carry a stamped creation version; the interval retain keeps exactly the orphan files

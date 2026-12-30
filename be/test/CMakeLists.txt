@@ -1,6 +1,7 @@
 add_subdirectory(testutil)
 
 set(EXEC_FILES
+        ./exec/aggregator_input_column_test.cpp
         ./exec/aggregator_limited_mem_state_test.cpp
         ./agent/agent_metrics_test.cpp
         ./agent/agent_task_test.cpp
@@ -9,6 +10,7 @@ set(EXEC_FILES
         ./common/uri_test.cpp
         ./common/flexible_partial_update_test.cpp
         ./connector_sink/iceberg_table_sink_test.cpp
+        ./connector_sink/delta_lake_table_sink_test.cpp
         ./exec/pipeline/schedule/observer_test.cpp
         ./exec/pipeline/aggregate_distinct_limit_test.cpp
         ./compute_env/spill/spill_observable_test.cpp
@@ -36,6 +38,7 @@ set(EXEC_FILES
         ./exec/pipeline/sink/export_sink_operator_test.cpp
         ./exec/pipeline/sink/memory_scratch_sink_operator_test.cpp
         ./exec/pipeline/sink/olap_table_sink_operator_test.cpp
+        ./exec/pipeline/exchange_deliver_eagerly_test.cpp
         ./exec/pipeline/limit_operator_test.cpp
         ./exec/pipeline/nljoin_probe_operator_test.cpp
         ./exec/pipeline/enforce_unique_row_locator_operator_test.cpp
@@ -74,12 +77,14 @@ set(EXEC_FILES
         ./exec/connector_scan_node_test.cpp
         ./exec/catalog_scan_metrics_test.cpp
         ./exec/exec_factory_test.cpp
+        ./exec/short_circuit_test.cpp
         ./exec/file_scan_node_test.cpp
         ./exec/hdfs_scan_node_test.cpp
         ./exec/lake_meta_scanner_test.cpp
         ./exec/repeat_node_test.cpp
         ./exec/set_hash_set_test.cpp
         ./exec/sorting_test.cpp
+        ./exec/topn_runtime_filter_test.cpp
         ./exec/table_function_node_test.cpp
         ./exec/olap_scan_prepare_test.cpp
         ./exec/olap_scan_keys_test.cpp
@@ -87,6 +92,9 @@ set(EXEC_FILES
         ./exprs/agg/json_each_test.cpp
         ./exprs/agg/aggregate_test.cpp
         ./exprs/agg/covariance_test.cpp
+        ./exprs/agg/math_helpers_test.cpp
+        ./exprs/agg/ols_test.cpp
+        ./exprs/agg/serialize_helpers_test.cpp
         ./exprs/agg/window_test.cpp
         ./exprs/agg/agg_compressed_key_test.cpp
         ./exprs/agg/distinct_two_level_test.cpp

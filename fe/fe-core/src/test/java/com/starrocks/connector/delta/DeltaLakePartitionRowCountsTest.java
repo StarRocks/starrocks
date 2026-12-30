@@ -25,6 +25,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.connector.hive.IHiveMetastore;
 import com.starrocks.connector.metastore.MetastoreTable;
 import com.starrocks.connector.statistics.ConnectorMetadataSummary;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.sql.optimizer.Utils;
@@ -194,6 +195,13 @@ public class DeltaLakePartitionRowCountsTest {
         Assertions.assertEquals(3, summary.partitionCount());
         Assertions.assertEquals(187, summary.totalRows());
         Assertions.assertEquals(List.of("p", "n", "ts"), summary.columns());
+        // the row count a histogram's sample ratio is sized on: of the summary this FE keeps, 0 without one
+        ConnectorMetadataSummaryStore.get().clear();
+        Assertions.assertEquals(0, table.metadataRowCountForSampling().getAsDouble(), 0.1);
+        ConnectorMetadataSummaryStore.get().buildNow(DeltaLakeMetadata.partitionSummaryKey(table), "t",
+                previous -> summary);
+        Assertions.assertEquals(187, table.metadataRowCountForSampling().getAsDouble(), 0.1);
+        ConnectorMetadataSummaryStore.get().clear();
 
         ColumnRefOperator p = new ColumnRefOperator(1, VarcharType.VARCHAR, "p", true);
         ColumnRefOperator n = new ColumnRefOperator(2, IntegerType.INT, "n", true);
@@ -209,6 +217,36 @@ public class DeltaLakePartitionRowCountsTest {
         Statistics statistics = IdentityPartitionCount.count(request, summary, -1, "test");
         Assertions.assertEquals(150, statistics.getOutputRowCount(), 0.1);
         Assertions.assertEquals(List.of(onP, onN), statistics.getAppliedConjuncts());
+    }
+
+    // over the limit the greatest partitions are kept and the rows of the others by their first value
+    @Test
+    public void testIdentityPartitionSummaryOfTooManyPartitions() throws Exception {
+        String schema = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},"
+                + "{\"name\":\"n\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}";
+        String[] files = new String[10];
+        for (int i = 0; i < files.length; i++) {
+            // the greatest first, two files a partition
+            files[i] = add("f" + i + ".parquet", "{\"n\":\"" + (9 - i) / 2 + "\"}", 1000,
+                    "\"{\\\"numRecords\\\":" + (10 - i) + "}\"");
+        }
+        DeltaLakeTable table = table(temp.resolve("many"), schema, "[\"n\"]", files);
+        long maxPartitions = Config.connector_metadata_summary_max_partitions_per_table;
+        try {
+            Config.connector_metadata_summary_max_partitions_per_table = 2;
+            IdentityPartitionSummary summary = DeltaLakeMetadata.buildPartitionSummary(table, 0);
+            Assertions.assertEquals(2, summary.partitionCount());
+            Assertions.assertEquals(55, summary.totalRows());
+            ColumnRefOperator n = new ColumnRefOperator(2, IntegerType.INT, "n", true);
+            // the partitions 0 to 2 hold 1 + 2, 3 + 4 and 5 + 6 rows
+            ScanStatsRequest request = new ScanStatsRequest(null, "delta0", table, Map.of(n, table.getColumn("n")),
+                    List.of(), BinaryPredicateOperator.le(n, ConstantOperator.createInt(2)), -1, null);
+            Assertions.assertEquals(21, IdentityPartitionCount.count(request, summary, -1, "test")
+                    .getOutputRowCount(), 0.1);
+        } finally {
+            Config.connector_metadata_summary_max_partitions_per_table = maxPartitions;
+        }
     }
 
     @Test

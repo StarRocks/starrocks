@@ -56,12 +56,19 @@ PPROF_NAME="pprof"
 PPROF_SOURCE="pprof"
 PPROF_MD5SUM="c2275e5707c459da2531debf183284d1"
 
-# Lance native SDK (independently built and tested).
-LANCE_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/lance-ffi-0.1.2/lance-ffi-0.1.2-centos7-aarch64.tar.gz"
-LANCE_NAME="lance-ffi-0.1.2-centos7-aarch64.tar.gz"
-LANCE_SOURCE="lance-ffi-0.1.2-centos7-aarch64"
-LANCE_MD5SUM="73ba30f96353c04be46d3114336a3d44"
-LANCE_SHA256="a8cb6ba72d6db5f24cb61a21cabc2b70bc85e72b7736a5a59d977a2d96f86e14"
+# Apache Paimon C++ SDK (independently built and tested; rocky9 glibc 2.34 floor with Lumina).
+PAIMON_CPP_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/paimon-cpp-0.4.0/paimon-cpp-0.4.0-rocky9-aarch64.tar.gz"
+PAIMON_CPP_NAME="paimon-cpp-0.4.0-rocky9-aarch64.tar.gz"
+PAIMON_CPP_SOURCE="paimon-cpp-0.4.0-rocky9-aarch64"
+PAIMON_CPP_MD5SUM="004dc52e70f72a13d7dcec605996dc1c"
+PAIMON_CPP_SHA256="faf1857be610b2021bbb01120c385f47db21c012f285eda6874eaccba3b43367"
+
+# Lance native SDK (independently built and tested; rocky9 glibc 2.34 floor for Rocky9/Ubuntu22/Ubuntu24).
+LANCE_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/lance-ffi-0.1.2/lance-ffi-0.1.2-rocky9-aarch64.tar.gz"
+LANCE_NAME="lance-ffi-0.1.2-rocky9-aarch64.tar.gz"
+LANCE_SOURCE="lance-ffi-0.1.2-rocky9-aarch64"
+LANCE_MD5SUM="268ce748e24a9ec0c2b7e8114eaf7b28"
+LANCE_SHA256="bef5a36662ed55e9bf2a1bd3c1dc81f263f95ad1c4cf38fd29450d99910e1f29"
 
 # Wasmtime C API (official prebuilt static library), for WebAssembly UDFs.
 WASMTIME_DOWNLOAD="https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.0/wasmtime-v52.0.0-aarch64-linux-c-api.tar.xz"

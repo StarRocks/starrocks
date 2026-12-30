@@ -94,10 +94,11 @@ ColumnPtr create_column(RunTimeCppType<Type> value, size_t front_fill_size, size
     return std::move(column);
 }
 
-// vectorized cast; check_decimal_precision: an explicit cast, which the FE marks to check the precision of a DECIMAL
+// vectorized cast; check_decimal_precision: an explicit cast, which the FE marks to check the precision of a DECIMAL;
+// keep_decimal_overflow: a cast to the type of a column whose sink checks its DECIMAL values
 template <LogicalType FromType>
 ColumnPtr cast(ColumnPtr from_column, TypeDescriptor const& from_type, TypeDescriptor const& to_type,
-               bool check_decimal_precision = false) {
+               bool check_decimal_precision = false, bool keep_decimal_overflow = false) {
     TExprNode from_node;
     from_node.node_type = TExprNodeType::CAST_EXPR;
     from_type.to_thrift(&from_node.type);
@@ -108,6 +109,9 @@ ColumnPtr cast(ColumnPtr from_column, TypeDescriptor const& from_type, TypeDescr
     cast_node.child_type = to_thrift(FromType);
     if (check_decimal_precision) {
         cast_node.__set_cast_decimal_check_precision(true);
+    }
+    if (keep_decimal_overflow) {
+        cast_node.__set_cast_keep_decimal_overflow(true);
     }
     auto cast_expr = std::unique_ptr<Expr>(VectorizedCastExprFactory::from_thrift(cast_node));
     cast_expr->add_child(&from_expr);

@@ -1,0 +1,16 @@
+-- name: test_insert_olap_key_partition
+-- Test Point:
+--   INSERT INTO an OLAP table with PARTITION (column = value) passed the analyzer and failed in the BE
+--   with "Required field 'partitions' was not present!". It is rejected during analysis.
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE t_range (d DATE NOT NULL, k INT NULL) DUPLICATE KEY(d)
+PARTITION BY RANGE (d) (
+    PARTITION p2024_01 VALUES [('2024-01-01'), ('2024-02-01')),
+    PARTITION p2024_02 VALUES [('2024-02-01'), ('2024-03-01'))
+) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_range VALUES ('2024-01-15', 1);
+INSERT INTO t_range PARTITION (p2024_01) VALUES ('2024-01-16', 2);
+INSERT INTO t_range PARTITION (d = '2024-01-15') VALUES ('2024-01-15', 9);
+SELECT * FROM t_range ORDER BY d;
+drop database db_${uuid0};

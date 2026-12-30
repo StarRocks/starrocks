@@ -843,7 +843,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: The most partitions the metadata summary of one external table may hold. A table with more partitions is not summarized and is not tried again for an hour, unless this limit is raised; its scans are estimated without a summary.
+- Description: The most partitions the metadata summary of one external table (Hive, Iceberg, Paimon, or Delta Lake) keeps. If the table has more partitions, StarRocks keeps the partitions with the greatest values (the latest ones if the table is partitioned by time) and folds the others into at most 1024 value ranges of one partition column, with the number of rows in each range. That column is the first partition column, or, for an Iceberg table, the first one whose partition transform preserves order. For a Hive table, StarRocks reads at most 1000 of the folded partitions, sampled evenly, and estimates each of the others as the average of the sampled ones near it.
 - Introduced in: -
 
 ### `paimon_scan_stats_planning_budget_ms`
@@ -853,6 +853,24 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: The planning time one Paimon scan may spend counting its rows over the partition summary of its snapshot, which the FE builds in the background from the partition entries of the latest snapshot read (while there is none, the snapshot's total record count is used), and planning its splits for its row count when no count from metadata is available. The split planning is not interrupted: a result finished past the budget by half again is dropped and the scan is planned with the default statistics. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
+### `enable_hive_partition_summary`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to keep partition summaries of partitioned Hive tables in the background and let the planner count the rows of a scan over them. How often a summary is refreshed is controlled by `hive_partition_summary_refresh_interval_sec`.
+- Introduced in: -
+
+### `hive_partition_summary_refresh_interval_sec`
+
+- Default: 600
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: How long the partition summary of a partitioned Hive table is used before a query over the table has it refreshed in the background. The summary holds the row count that the metastore records for each partition, and the planner counts the rows of a scan over it. It takes effect only when `enable_hive_partition_summary` is `true`. The Hive metastore has no table version, so a change to the table shows up after a refresh. A refresh lists the partition names and reads only the new partitions and at most 1000 partitions created within the last day; every partition is read again once a day. Data files are not read. A table with a partition whose row count is not recorded is not counted this way.
 - Introduced in: -
 
 ### `histogram_batch_insert_buffer_size`

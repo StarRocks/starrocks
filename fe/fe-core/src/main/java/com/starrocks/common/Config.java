@@ -794,6 +794,18 @@ public class Config extends ConfigBase {
     public static int meta_delay_toleration_second = 300;    // 5 min
 
     /**
+     * Whether a follower or an observer that has just started waits until it has replayed everything that the leader had
+     * committed when it joined, before it opens its service ports. If it is false, the ports are opened as soon as the
+     * metadata is within *meta_delay_toleration_second*, and the answers of this FE can miss data, without an error, until
+     * it has caught up.
+     * <p>
+     * It is meant for an FE that does not open its ports although the leader is running. The HTTP and MySQL ports are
+     * closed while the FE waits, so it can only be set in fe.conf, for the next start.
+     */
+    @ConfField
+    public static boolean enable_wait_for_leader_journal_on_startup = true;
+
+    /**
      * Interval, in milliseconds, at which a non-leader FE re-evaluates whether its metadata is still
      * fresh enough to serve reads (see *meta_delay_toleration_second*). Values outside [10, 5000] are
      * clamped, because a check that runs less often than every few seconds defeats its own purpose and
@@ -2640,6 +2652,21 @@ public class Config extends ConfigBase {
     @ConfField
     public static boolean enable_auth_check = true;
 
+    @ConfField(comment = "How FE sets the password of the built-in root user while root has none. " +
+            "empty: it does not. generate: it generates a random password and writes it to " +
+            "<meta_dir>/initial_root_password on the FE that is the leader. hash: it uses the hash given by " +
+            "initial_root_password_hash_file or initial_root_password_hash. " +
+            "FE never replaces a password that is set. Set the same mode on all FEs.")
+    public static String initial_root_password_mode = "empty";
+
+    @ConfField(comment = "Path of the file that holds the initial password hash of root, in the format that " +
+            "PASSWORD() returns. Used when initial_root_password_mode is hash.")
+    public static String initial_root_password_hash_file = "";
+
+    @ConfField(sensitive = true, comment = "The initial password hash of root, in the format that PASSWORD() " +
+            "returns. Used when initial_root_password_mode is hash and initial_root_password_hash_file is not set.")
+    public static String initial_root_password_hash = "";
+
     /**
      * If set to false, auth check for StarRocks external table will be disabled. The check
      * only happens on the target cluster.
@@ -3173,7 +3200,15 @@ public class Config extends ConfigBase {
             "min/max optimization (compressed group-by key, min()/max() folding), but a value already cached for " +
             "the current data version is still used. A skip is not cached, so a raised limit applies within " +
             "min_max_stats_collect_interval_sec. Set to 0 or a negative value to disable the limit.")
-    public static int min_max_stats_collect_max_tablets = 100000;
+    public static int min_max_stats_collect_max_tablets = 50000;
+
+    @ConfField(mutable = true, comment = "Do not collect low-cardinality global dictionaries for a table with more " +
+            "tablets than this. A dictionary is collected via a [_META_] MetaScan over the whole table, whose " +
+            "planning (tablet locations, scan ranges) and execution cost grow with the tablet count, whatever " +
+            "partitions the query reads. String columns of such a table get no low-cardinality optimization, but a " +
+            "dictionary that is already cached and valid is still used. Set to 0 or a negative value to disable " +
+            "the limit.")
+    public static int dict_collect_max_tablets = 50000;
 
     /**
      * The column statistic cache update interval
@@ -3866,8 +3901,10 @@ public class Config extends ConfigBase {
     public static long iceberg_scan_stats_planning_budget_ms = 500L;
 
     /**
-     * The most partitions the metadata summary of one external table may hold. A table with more is not summarized:
-     * its scans estimate without it.
+     * The most partitions the metadata summary of one external table keeps. Of a table with more, the partitions with the
+     * greatest values are kept, and the rows of the others by value ranges of one partition column (the first; of an
+     * Iceberg table the first whose transform keeps the order). Of those others Hive reads a sample of at most
+     * 1000: the rest are taken for the average of the sampled ones around them.
      */
     @ConfField(mutable = true)
     public static long connector_metadata_summary_max_partitions_per_table = 200_000L;
@@ -3922,6 +3959,23 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static long paimon_scan_stats_planning_budget_ms = 500L;
+
+    /**
+     * Whether to keep partition summaries of Hive tables (each partition's row count as the metastore records it) in
+     * the background, and to count the rows of a scan over them.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_hive_partition_summary = false;
+
+    /**
+     * How long, in seconds, the partition summary of a Hive table is used before a query over the table has it
+     * refreshed in the background; it takes effect when enable_hive_partition_summary is true. The metastore has no
+     * table version, so changes show up after a refresh. A refresh lists the partition names and reads only the new
+     * partitions and at most 1000 recently created ones; every partition is read again once a day. Data files are never
+     * read.
+     */
+    @ConfField(mutable = true)
+    public static long hive_partition_summary_refresh_interval_sec = 600L;
 
     /**
      * iceberg metadata cache dir
@@ -5911,9 +5965,13 @@ public class Config extends ConfigBase {
     public static long tablet_reshard_job_scheduler_interval_ms = 10;
 
     /**
-     * The max keep time of tablet reshard history jobs.
+     * How long a finished tablet reshard job is kept. Vacuum reads recently finished jobs, so a finished job is kept
+     * for at least lake_autovacuum_grace_period_minutes and lake_fullvacuum_meta_expired_seconds even when this is
+     * smaller.
      */
-    @ConfField(mutable = true, comment = "The max keep time of tablet reshard history jobs.")
+    @ConfField(mutable = true, comment = "How long a finished tablet reshard job is kept. A finished job is kept for at "
+            + "least lake_autovacuum_grace_period_minutes and lake_fullvacuum_meta_expired_seconds even when this is "
+            + "smaller, because vacuum reads recently finished jobs.")
     public static long tablet_reshard_history_job_keep_max_ms = 3 * 24 * 3600 * 1000; // 3 days
 
     /**

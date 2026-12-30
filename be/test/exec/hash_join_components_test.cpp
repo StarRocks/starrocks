@@ -126,8 +126,8 @@ protected:
         return num_rows;
     }
 
-    Status append_build_rows(int32_t first_key) {
-        std::vector<int32_t> values(kNumRows);
+    Status append_build_rows(int32_t first_key, int64_t num_rows = kNumRows) {
+        std::vector<int32_t> values(num_rows);
         std::iota(values.begin(), values.end(), first_key);
         auto chunk = std::make_shared<Chunk>();
         for (int i = 0; i < kNumBuildColumns; ++i) {
@@ -191,6 +191,26 @@ TEST_F(AdaptivePartitionHashJoinBuilderTest, reset_after_spill_start_drops_every
     ASSERT_EQ(1, partition_nums());
     ASSERT_EQ(1, num_builders());
     ASSERT_EQ(kNumRows, num_hash_table_rows());
+}
+
+TEST_F(AdaptivePartitionHashJoinBuilderTest, partitions_are_merged_into_a_table_of_exact_size) {
+    set_always_use_partition_join(true);
+    prepare_builder();
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_OK(append_build_rows(i * 4096, 4096));
+    }
+    ASSERT_EQ(kNumPartitions, num_builders());
+    // Without the failpoint the thresholds, which are zero, ask for one hash table.
+    set_always_use_partition_join(false);
+    ASSERT_OK(builder()->build(_runtime_state.get()));
+    ASSERT_EQ(1, partition_nums());
+    ASSERT_EQ(100 * 4096, num_hash_table_rows());
+    size_t unused_build_bytes = 0;
+    builder()->visitHt([&unused_build_bytes](JoinHashTable* ht) {
+        unused_build_bytes = ht->get_build_chunk()->container_memory_usage() - ht->get_build_chunk()->bytes_usage();
+    });
+    // The size counts the dummy row of each of the other 15 hash tables, which is not copied.
+    ASSERT_EQ((kNumPartitions - 1) * kNumBuildColumns * sizeof(int32_t), unused_build_bytes);
 }
 
 TEST_F(AdaptivePartitionHashJoinBuilderTest, build_info_without_build_creates_missing_hash_tables) {

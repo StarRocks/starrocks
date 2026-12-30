@@ -392,6 +392,8 @@ public class StmtExecutor {
     private Optional<Boolean> isForwardToLeaderOpt = Optional.empty();
     private HttpResultSender httpResultSender;
     private PrepareStmtContext prepareStmtContext = null;
+    // null when the session still has the settings the statement was parsed with
+    private PreparedQuery.ParserSettings parserSettings = null;
     private boolean isInternalStmt = false;
     // Stores the last generated exec plan, used to dump the plan to fe.plan.log on query failure.
     private ExecPlan lastExecPlan = null;
@@ -425,6 +427,8 @@ public class StmtExecutor {
         this(ctx, parsedStmt, false, deploymentFinished);
     }
 
+    // ctx stays marked as INTERNAL. A caller that runs an internal statement in the session of a client has to wrap it
+    // in ConnectContext.keepQuerySource(), or the statements of the client count as internal from then on.
     public static StmtExecutor newInternalExecutor(ConnectContext ctx, StatementBase parsedStmt) {
         // Set query source to INTERNAL for system/internal queries only if not already set
         if (ctx.getQuerySource().equals(QueryDetail.QuerySource.EXTERNAL)) {
@@ -657,6 +661,11 @@ public class StmtExecutor {
 
     public StatementBase getParsedStmt() {
         return parsedStmt;
+    }
+
+    // A packet is parsed as a whole, so a SET in it may have changed the settings before this statement runs.
+    void setParserSettings(PreparedQuery.ParserSettings parserSettings) {
+        this.parserSettings = parserSettings;
     }
 
     public String getPreparedStmtId() {
@@ -900,7 +909,8 @@ public class StmtExecutor {
                                 executeStmt.getStmtName());
                     }
                     PrepareStmt prepareStmt = prepareStmtContext.getStmt();
-                    parsedStmt = prepareStmt.assignValues(executeStmt.getParamsExpr());
+                    parsedStmt = prepareStmtContext.getStmtToExecute(context)
+                            .assignValues(executeStmt.getParamsExpr());
                     parsedStmt.setOrigStmt(originStmt);
 
                     if (prepareStmt.getInnerStmt().isExistQueryScopeHint()) {
@@ -1054,6 +1064,11 @@ public class StmtExecutor {
 
         RecursiveCTEExecutor cteExecutor = null;
         try {
+            if (parsedStmt instanceof PrepareStmt prepareStmt) {
+                // before the hints of the statement change the session
+                prepareStmtContext = new PrepareStmtContext(prepareStmt, context, null,
+                        parserSettings != null ? parserSettings : PreparedQuery.ParserSettings.of(sessionVariableBackup));
+            }
             context.getState().setIsQuery(context.isQueryStmt(parsedStmt));
             if (parsedStmt.isExistQueryScopeHint()) {
                 processQueryScopeHint();
@@ -1179,6 +1194,7 @@ public class StmtExecutor {
                         new ExecuteExceptionHandler.RetryContext(0, execPlan, context, parsedStmt);
                 for (int i = 0; i < retryTime; i++) {
                     boolean needRetry = false;
+                    Throwable failure = null;
                     retryContext.setRetryTime(i);
                     // The plan this attempt actually runs. A previous iteration's
                     // ExecuteExceptionHandler.handle() may have replaced it via rebuildExecPlan(), so the
@@ -1205,12 +1221,17 @@ public class StmtExecutor {
                             LOG.info("transfer QueryId: {} to {}", DebugUtil.printId(context.getQueryId()),
                                     DebugUtil.printId(uuid));
                             context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
+                            // The failed attempt left its error in the state, and the profile of this one reads it.
+                            boolean isQuery = context.getState().isQuery();
+                            context.getState().reset();
+                            context.getState().setIsQuery(isQuery);
                             retryContext.prepareRetry();
                         }
 
                         handleQueryStmt(attemptPlan);
                         break;
                     } catch (Exception e) {
+                        failure = e;
                         // For Arrow Flight SQL, FE doesn't know whether the client has already pull data from BE.
                         // So FE cannot decide whether it is able to retry.
                         if (i == retryTime - 1 || context.isArrowFlightSql()) {
@@ -1236,6 +1257,9 @@ public class StmtExecutor {
                         } else {
                             throw e;
                         }
+                    } catch (Error e) {
+                        failure = e;
+                        throw e;
                     } finally {
                         recordScanStatsAttempt(i, attemptStartMs, attemptPlan, needRetry);
                         boolean isAsync = false;
@@ -1248,6 +1272,13 @@ public class StmtExecutor {
                                 // reset compute resource
                                 context.ensureCurrentComputeResourceAvailable();
                             } else {
+                                if (failure != null) {
+                                    // The final profile is built below from the state, before the exception reaches
+                                    // the handlers of this method, and a failure that no BE reported, e.g. the client
+                                    // is gone, has not touched the state yet. Not for an attempt that is retried:
+                                    // MySQLReadListener stops the query of a client that left only while it is running.
+                                    context.getState().setError(LogUtil.getUnwoundExceptionMessage(failure));
+                                }
                                 // Release all resources after the query finish as soon as possible, as query profile is
                                 // asynchronous which can be delayed a long time.
                                 if (coord != null) {
@@ -1622,22 +1653,30 @@ public class StmtExecutor {
                             throw new SemanticException(PARSER_ERROR_MSG.invalidUserVariableHint(entry.getKey(),
                                     "the user variable name in the hint must not match any existing variable names"));
                         }
-                        SetStmtAnalyzer.analyzeUserVariable(entry.getValue());
-                        SetStmtAnalyzer.calcuteUserVariable(entry.getValue());
-                        if (entry.getValue().getEvaluatedExpression() == null) {
+                        // Every EXECUTE of a prepared statement shares this hint, so compute the value in a copy.
+                        UserVariable hinted = entry.getValue();
+                        UserVariable userVariable = new UserVariable(hinted.getVariable(),
+                                hinted.getUnevaluatedExpression(), hinted.isFromHint(), hinted.getPos());
+                        SetStmtAnalyzer.analyzeUserVariable(userVariable);
+                        SetStmtAnalyzer.calcuteUserVariable(userVariable);
+                        if (userVariable.getEvaluatedExpression() == null) {
+                            // reset() below also clears this flag of the statement that has the hint, and nothing
+                            // sets it again: the audit log and the query metrics would not count it as a query.
+                            boolean isQuery = context.getState().isQuery();
                             try {
                                 final UUID uuid = UUIDUtil.genUUID();
                                 context.setQueryId(uuid);
                                 context.setExecutionId(UUIDUtil.toTUniqueId(uuid));
-                                entry.getValue().deriveUserVariableExpressionResult(context);
+                                userVariable.deriveUserVariableExpressionResult(context);
                             } finally {
                                 context.setQueryId(queryId);
                                 context.setExecutionId(executionId);
                                 context.resetReturnRows();
                                 context.getState().reset();
+                                context.getState().setIsQuery(isQuery);
                             }
                         }
-                        clonedUserVars.put(entry.getKey(), entry.getValue());
+                        clonedUserVars.put(entry.getKey(), userVariable);
                     }
                 }
             }
@@ -1915,9 +1954,14 @@ public class StmtExecutor {
         return subStmtExecutors;
     }
 
-    // Because this is called by other thread
-    public void cancel(String cancelledMessage) {
+    // Publish cancellation without waiting on the coordinator's deployment lock. The caller must
+    // still call cancel() to stop dispatched work once it has released the task scheduler lock.
+    public void markCancelled() {
         cancelled = true;
+    }
+
+    public void cancel(String cancelledMessage) {
+        markCancelled();
         if (parsedStmt instanceof DeleteStmt && ((DeleteStmt) parsedStmt).shouldHandledByDeleteHandler()) {
             DeleteStmt deleteStmt = (DeleteStmt) parsedStmt;
             long jobId = deleteStmt.getJobId();
@@ -2209,7 +2253,8 @@ public class StmtExecutor {
 
         RowBatch batch = null;
         if (context instanceof HttpConnectContext) {
-            batch = httpResultSender.sendQueryResult(coord, execPlan, parsedStmt.getOrigStmt().getOrigStmt());
+            batch = httpResultSender.sendQueryResult(coord, execPlan,
+                    SqlCredentialRedactor.redact(parsedStmt.getOrigStmt().getOrigStmt()));
         } else {
             final boolean isArrowFlight = context.isArrowFlightSql() && deploymentFinished != null;
             if (isArrowFlight && !isExplainAnalyze && !isOutfileQuery) {
@@ -2344,10 +2389,14 @@ public class StmtExecutor {
     public void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
         if (batch != null && parsedStmt.getOrigStmt() != null && parsedStmt.getOrigStmt().getOrigStmt() != null) {
             statisticsForAuditLog = batch.getQueryStatistics();
-            if (!isOutfileQuery) {
-                context.getState().setEof();
-            } else {
-                context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
+            // The batch that reports a failure carries statistics as well. Recording them must not turn the error
+            // in the state into a success.
+            if (batch.getInternalErrorCode() == null) {
+                if (!isOutfileQuery) {
+                    context.getState().setEof();
+                } else {
+                    context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
+                }
             }
 
             // A failed batch is still passed here so its statistics reach the audit log, but its
@@ -3365,7 +3414,8 @@ public class StmtExecutor {
         boolean isBinaryRowFormat = context.getCommand() == MysqlCommand.COM_STMT_PREPARE;
         // register prepareStmt
         LOG.debug("add prepared statement {}, isBinaryProtocol {}", prepareStmt.getName(), isBinaryRowFormat);
-        context.putPreparedStmt(prepareStmt.getName(), new PrepareStmtContext(prepareStmt, context, execPlan));
+        prepareStmtContext.setExecPlan(execPlan);
+        context.putPreparedStmt(prepareStmt.getName(), prepareStmtContext);
         if (isBinaryRowFormat) {
             sendStmtPrepareOK(prepareStmt);
         }
@@ -4241,13 +4291,14 @@ public class StmtExecutor {
                 } else {
                     attachment = new InsertTxnCommitAttachment(loadedRows);
                 }
-                VisibleStateWaiter visibleWaiter = transactionMgr.retryCommitOnRateLimitExceeded(
-                        database,
-                        transactionId,
-                        TabletCommitInfo.fromThrift(coord.getCommitInfos()),
-                        TabletFailInfo.fromThrift(coord.getFailInfos()),
-                        attachment,
-                        jobDeadLineMs - System.currentTimeMillis());
+                List<TabletCommitInfo> commitInfos = TabletCommitInfo.fromThrift(coord.getCommitInfos());
+                List<TabletFailInfo> failInfos = TabletFailInfo.fromThrift(coord.getFailInfos());
+                long remainingMs = jobDeadLineMs - System.currentTimeMillis();
+                VisibleStateWaiter visibleWaiter = context.isOptimizeRewrite()
+                        ? transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs, this::isCancelled)
+                        : transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs);
 
                 // A shadow rewrite runs on the alter scheduler thread that runs every other alter job of its kind,
                 // and its job checks a committed rewrite again on later ticks. Waiting until the INSERT deadline

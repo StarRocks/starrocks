@@ -37,6 +37,7 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.LabelAlreadyUsedException;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.http.HttpConnectContext;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.ResultSink;
@@ -204,7 +205,8 @@ public class StatementPlanner {
                         () -> new MergeIntoPlanner().plan(mergeIntoStmt, session)), stmt, session);
             }
         } catch (OutOfMemoryError e) {
-            LOG.warn("planner out of memory, sql is:" + stmt.getOrigStmt().getOrigStmt());
+            LOG.warn("planner out of memory, sql is:" +
+                    LogUtil.redactSqlForLog(stmt.getOrigStmt().getOrigStmt(), stmt));
             throw e;
         } catch (Throwable e) {
             if (stmt instanceof DmlStmt) {
@@ -691,7 +693,7 @@ public class StatementPlanner {
         }
 
         boolean isShortCircuit = !session.getSessionVariable().isGroupedRangeScan()
-                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session);
+                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
         OptExpression optimizedPlan;
         try (Timer ignored = Tracers.watchScope("Optimizer")) {
             // 2. Optimize logical plan and build physical plan
@@ -782,7 +784,7 @@ public class StatementPlanner {
 
                 boolean isShortCircuit =
                         !session.getSessionVariable().isGroupedRangeScan()
-                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session);
+                        && ShortCircuitPlanner.checkSupportShortCircuitRead(logicalPlan.getRoot(), session, resultSinkType);
                 OptExpression optimizedPlan;
                 try (Timer ignored = Tracers.watchScope("Optimizer")) {
                     OptimizerContext optimizerContext = OptimizerFactory.initContext(session, columnRefFactory);

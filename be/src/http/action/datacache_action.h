@@ -27,6 +27,7 @@
 
 namespace starrocks {
 
+class DataCacheHitRateCounter;
 class LocalDiskCacheEngine;
 class LocalMemCacheEngine;
 
@@ -42,6 +43,7 @@ public:
     RequiredPrivilege required_privilege() const override { return RequiredPrivilege::OPERATE; }
 
 private:
+    const DataCacheHitRateCounter* _hit_rate_counter() const;
     bool _check_request(HttpRequest* req);
     void _handle(HttpRequest* req, const std::function<void(rapidjson::Document& root)>& func);
     void _handle_stat(HttpRequest* req);
@@ -51,6 +53,9 @@ private:
 
     LocalDiskCacheEngine* _disk_cache;
     LocalMemCacheEngine* _mem_cache;
+#ifdef BE_TEST
+    const DataCacheHitRateCounter* _hit_rate_counter_for_test = nullptr;
+#endif
 };
 
 } // namespace starrocks

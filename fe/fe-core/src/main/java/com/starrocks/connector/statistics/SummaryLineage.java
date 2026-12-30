@@ -37,7 +37,12 @@ public interface SummaryLineage {
      * and still counts the rows removed or overwritten since, until the summary of the scanned version is published.
      */
     static SummaryLineage versionsBehind() {
-        return (keptVersion, version) -> version > keptVersion && version - keptVersion <= MAX_VERSIONS_BEHIND
+        return versionsBehind(MAX_VERSIONS_BEHIND);
+    }
+
+    /** As {@link #versionsBehind()}, at most {@code max} versions behind. */
+    static SummaryLineage versionsBehind(int max) {
+        return (keptVersion, version) -> version > keptVersion && version - keptVersion <= max
                 ? (int) (version - keptVersion) : -1;
     }
 

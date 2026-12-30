@@ -27,6 +27,7 @@ import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
+import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
@@ -58,12 +59,33 @@ import java.util.Set;
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
 
 public class ColumnDefAnalyzer {
+    public static final String ADDED_NATIVE_GEO_REQUIRES_NULLABLE = "Added native GEO value columns must be nullable";
+
     private static final Set<String> CHARSET_NAMES;
 
     static {
         CHARSET_NAMES = Sets.newHashSet();
         CHARSET_NAMES.add("utf8");
         CHARSET_NAMES.add("gbk");
+    }
+
+    static void validateNativeGeoColumn(ColumnDef column, boolean internalOlap, KeysType keysType,
+                                        boolean allowAggregateKeys) {
+        if (!internalOlap) {
+            throw new SemanticException("Native GEO columns require an internal OLAP table", column.getPos());
+        }
+        if (keysType != KeysType.DUP_KEYS && (!allowAggregateKeys || keysType != KeysType.AGG_KEYS)) {
+            throw new SemanticException(allowAggregateKeys
+                    ? "Native GEO columns require a DUPLICATE KEY or AGGREGATE KEY table"
+                    : "Native GEO columns require a DUPLICATE KEY table", column.getPos());
+        }
+        if (column.isGeneratedColumn()) {
+            throw new SemanticException("Generated columns cannot have a native GEO type", column.getPos());
+        }
+        ColumnDef.DefaultValueDef defaultValue = column.getDefaultValueDef();
+        if (defaultValue.isSet && defaultValue != ColumnDef.DefaultValueDef.NULL_DEFAULT_VALUE) {
+            throw new SemanticException("Native GEO columns only support DEFAULT NULL", column.getPos());
+        }
     }
 
     public static void analyze(ColumnDef columnDef, boolean isOlap) throws AnalysisException {

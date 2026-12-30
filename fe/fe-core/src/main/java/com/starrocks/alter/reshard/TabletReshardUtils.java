@@ -245,17 +245,21 @@ public class TabletReshardUtils {
      * Whether {@code ALTER TABLE ... COMPACT} on this table should run as UNSHARE compaction when a
      * partition has a tablet that still shares files with its split siblings.
      *
-     * <p>True for a shared-data, range-distributed table with file bundling whose merge is supported. A
-     * tablet merge only accepts a tablet that owns all of its files, and UNSHARE compaction is what
-     * rewrites the shared ones into private files, so compacting such a table that way is what makes a
-     * later merge possible: an ordinary compaction can leave shared files behind for good, as it does on
-     * a tablet that got no new writes since the split. Other tables keep the ordinary manual compaction:
-     * a table whose merge is unsupported gains nothing from the extra rewrite, and without file bundling
-     * UNSHARE is not served at all.
+     * <p>True for a shared-data, range-distributed table whose merge is supported. A tablet merge only
+     * accepts a tablet that owns all of its files, and UNSHARE compaction is what rewrites the shared ones
+     * into private files, so compacting such a table that way is what makes a later merge possible: an
+     * ordinary compaction can leave shared files behind for good, as it does on a tablet that got no new
+     * writes since the split. A table whose merge is unsupported gains nothing from the extra rewrite and
+     * keeps the ordinary manual compaction.
+     *
+     * <p>File bundling is not needed, unlike for the UNSHARE a split schedules (see
+     * {@link #splitRewritesEveryShard}). There reads stay on the parent until every child is rewritten,
+     * which the aggregate compaction of file bundling verifies. Here each tablet reads its shared files
+     * within its own range and is done on its own, so one that fails is left to a later COMPACT.
      */
     public static boolean compactUnsharesSharedFiles(OlapTable table) {
         return table != null && table.isCloudNativeTable() && table.isRangeDistribution()
-                && table.isFileBundling() && !tabletMergeUnsupported(table);
+                && !tabletMergeUnsupported(table);
     }
 
     /** Per-tablet split fan-out cap for this table. */

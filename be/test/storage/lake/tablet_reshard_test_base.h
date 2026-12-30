@@ -575,7 +575,8 @@ protected:
     Status publish_resharding_merge(const std::vector<TabletMetadataPtr>& sources, int64_t merged_tablet,
                                     int64_t base_version, int64_t new_version, int64_t txn_id,
                                     std::unordered_map<int64_t, TabletMetadataPtr>& tablet_metadatas,
-                                    const std::function<void()>& before_merge = {}) {
+                                    const std::function<void()>& before_merge = {},
+                                    bool skip_write_tablet_metadata = false) {
         for (const auto& source : merge_fixture_sources(sources)) RETURN_IF_ERROR(put_tablet_metadata(source));
         if (before_merge) before_merge();
         ReshardingTabletInfoPB resharding_tablet;
@@ -590,7 +591,7 @@ protected:
         txn_info.set_gtid(1);
         std::unordered_map<int64_t, TabletRangePB> tablet_ranges;
         return lake::publish_resharding_tablet(_tablet_manager.get(), resharding_tablet, base_version, new_version,
-                                               txn_info, false, tablet_metadatas, tablet_ranges);
+                                               txn_info, skip_write_tablet_metadata, tablet_metadatas, tablet_ranges);
     }
 
     StatusOr<TabletMetadataPtr> merge_modern_shared_occurrences(const TabletMetadataPtr& child_a,

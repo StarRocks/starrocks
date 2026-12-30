@@ -17,16 +17,40 @@ package com.starrocks.catalog;
 import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
+import com.starrocks.type.GeoTypeDescriptor.EdgeAlgorithm;
+import com.starrocks.type.GeoTypeDescriptor.LogicalType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Test;
 
 import static com.starrocks.catalog.SchemaChangeTypeCompatibility.canReuseZonemapIndex;
+import static com.starrocks.catalog.SchemaChangeTypeCompatibility.isSchemaChangeAllowed;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class SchemaChangeTypeCompatibilityTest {
+
+    @Test
+    public void testNativeGeoSchemaChangeRequiresFullDescriptor() {
+        GeoType planar = GeoType.createGeometryType("EPSG:3857");
+        assertTrue(isSchemaChangeAllowed(planar, GeoType.createGeometryType("epsg:3857")));
+        assertFalse(isSchemaChangeAllowed(planar, GeoType.createGeometryType("EPSG:03857")));
+        assertFalse(isSchemaChangeAllowed(planar, GeoType.createGeometryType(
+                new GeoTypeDescriptor(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, "EPSG:3857", null))));
+        GeoType local = GeoType.createGeometryType("LOCAL:CITY");
+        assertTrue(isSchemaChangeAllowed(local, GeoType.createGeometryType("local:city")));
+        assertFalse(isSchemaChangeAllowed(local, GeoType.createGeometryType(
+                new GeoTypeDescriptor(LogicalType.GEOMETRY, EdgeAlgorithm.PLANAR, "LOCAL:CITY", 3857))));
+        GeoType sphere = GeoType.createGeographyType("OGC:CRS84");
+        assertFalse(isSchemaChangeAllowed(sphere, GeoType.createGeographyType(
+                new GeoTypeDescriptor(LogicalType.GEOGRAPHY, EdgeAlgorithm.VINCENTY, "OGC:CRS84", 4326))));
+        assertFalse(isSchemaChangeAllowed(sphere, new ScalarType(PrimitiveType.GEOGRAPHY)));
+        assertTrue(isSchemaChangeAllowed(IntegerType.INT, IntegerType.BIGINT));
+    }
 
     @Test
     public void testZoneMapIndexReuse() {

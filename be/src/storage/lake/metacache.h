@@ -54,7 +54,10 @@ public:
 
     DISALLOW_COPY_AND_MOVE(Metacache);
 
-    std::shared_ptr<const TabletMetadataPB> lookup_tablet_metadata(const MetacacheKey& key);
+    // |count_stats| false leaves the lookup out of the tablet metadata cache hit and miss counters, for a probe whose
+    // miss does not lead to a read from storage (e.g. publish checking whether the version it is about to build
+    // already exists) or for a second lookup of a key the caller has already counted.
+    std::shared_ptr<const TabletMetadataPB> lookup_tablet_metadata(const MetacacheKey& key, bool count_stats = true);
 
     std::shared_ptr<const TxnLogPB> lookup_txn_log(const MetacacheKey& key);
 
@@ -124,6 +127,12 @@ public:
     std::vector<size_t> tablet_metadata_shard_memory_usages() const;
 
     std::vector<size_t> segment_metadata_shard_memory_usages() const;
+
+#ifdef BE_TEST
+    // Totals behind lake_metadata_cache_hit_minute and lake_metadata_cache_miss_minute.
+    static uint64_t TEST_tablet_metadata_hit_count();
+    static uint64_t TEST_tablet_metadata_miss_count();
+#endif
 
 private:
     static void cache_value_deleter(const CacheKey& key, void* value);

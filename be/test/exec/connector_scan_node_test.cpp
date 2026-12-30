@@ -49,6 +49,7 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_filter.h"
 #include "runtime/runtime_state.h"
+#include "storage/lake/rowset.h"
 #include "storage/query/olap_morsel_queue.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/rowid_range_option.h"
@@ -1725,15 +1726,33 @@ protected:
     }
     // Start the root morsel of `driver` and let its IO task stop after one chunk, keeping the chunk source idle.
     void read_one_chunk(int driver) {
-        ASSERT_TRUE(ops[driver]->pull_chunk(state.get()).ok());
-        ASSERT_TRUE(wait_idle(driver));
-        ASSERT_TRUE(ops[driver]->_get_scan_status().ok());
-        ASSERT_EQ(1, factory->get_chunk_buffer().size(driver));
         auto result = ops[driver]->pull_chunk(state.get());
         ASSERT_TRUE(result.ok()) << result.status();
+        ASSERT_TRUE(wait_idle(driver));
+        ASSERT_TRUE(ops[driver]->_get_scan_status().ok());
+        // The call that starts the IO task already returns the chunk if the task is fast enough.
+        if (result.value() == nullptr) {
+            ASSERT_EQ(1, factory->get_chunk_buffer().size(driver));
+            result = ops[driver]->pull_chunk(state.get());
+            ASSERT_TRUE(result.ok()) << result.status();
+        }
         ASSERT_NE(nullptr, result.value());
         ASSERT_EQ(1, result.value()->num_rows());
         ASSERT_TRUE(wait_idle(driver));
+    }
+
+    // A coarse range of a prepared physical split, which is split again when it is read, so a split source too.
+    pipeline::MorselPtr initial_coarse_split() {
+        auto range = create_scan_ranges_cloud(1)[0];
+        range.scan_range.internal_scan_range.__set_tablet_id(1000);
+        auto morsel = std::make_unique<pipeline::ScanMorsel>(node->id(), range);
+        auto context = std::make_unique<pipeline::LakeSplitContext>();
+        context->rowid_range = std::make_shared<RowidRangeOption>();
+        context->rowid_range_source = pipeline::LakeSplitContext::RowidRangeSource::INITIAL_COARSE;
+        context->prepared_tablet_read_state = std::make_shared<lake::PreparedTabletReadState>();
+        context->prepared_segment_read_state = std::make_shared<lake::PreparedSegmentReadState>();
+        morsel->set_split_context(std::move(context));
+        return morsel;
     }
 
     std::shared_ptr<RuntimeState> state;
@@ -1956,6 +1975,51 @@ TEST_F(RandomSplitFinishingTest, UnmeasurableChunkSourceKeepsItsGuess) {
     read_one_chunk(0);
     ASSERT_FALSE(HasFatalFailure());
     EXPECT_EQ(guess, query->connector_scan_mem_tracker()->consumption());
+}
+
+// A root being read may publish coarse splits that are split sources too, appended to the queue of any driver. One
+// appended to a driver that has already finished would be read and reported by nobody.
+TEST_F(RandomSplitFinishingTest, SplitSourcesPublishedAfterFinishingAreReported) {
+    init({1, 0, 0});
+    ASSERT_FALSE(HasFatalFailure());
+    read_one_chunk(0);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_OK(ops[2]->set_finishing(state.get()));
+    EXPECT_TRUE(queues->create(1)->has_more_from_split());
+
+    // The root of driver 0 publishes one coarse split for each driver.
+    pipeline::Morsels splits;
+    for (int i = 0; i < kDop; ++i) {
+        splits.emplace_back(initial_coarse_split());
+    }
+    ASSERT_OK(ops[0]->append_morsels(std::move(splits)));
+    EXPECT_TRUE(queues->create(2)->empty());
+
+    // Each finishing driver reports the split sources it holds; none is left in the queue of driver 2.
+    ASSERT_OK(ops[0]->set_finishing(state.get()));
+    EXPECT_TRUE(queues->create(1)->has_more_from_split());
+    ASSERT_OK(ops[1]->set_finishing(state.get()));
+    EXPECT_FALSE(queues->create(1)->has_more_from_split());
+}
+
+TEST_F(RandomSplitFinishingTest, SplitMorselIsHandedBackWhenEveryQueueIsClosed) {
+    init({0, 0, 0});
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(queues->close_queue(0).empty());
+    ASSERT_TRUE(queues->close_queue(2).empty());
+    auto appended = queues->append_split_morsel(initial_coarse_split());
+    ASSERT_OK(appended.status());
+    EXPECT_EQ(nullptr, appended.value());
+    EXPECT_FALSE(queues->create(1)->empty());
+
+    // The morsel left in a queue is taken when it closes, and no queue takes a morsel after the last one closes.
+    EXPECT_EQ(1, queues->close_queue(1).size());
+    auto handed_back = queues->append_split_morsel(initial_coarse_split());
+    ASSERT_OK(handed_back.status());
+    EXPECT_NE(nullptr, handed_back.value());
+    for (int driver = 0; driver < kDop; ++driver) {
+        EXPECT_TRUE(queues->create(driver)->empty());
+    }
 }
 
 } // namespace starrocks

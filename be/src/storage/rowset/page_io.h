@@ -69,6 +69,8 @@ struct PageReadOptions {
     bool verify_checksum = true;
     // whether to use page cache in read path
     bool use_page_cache = true;
+    // what the page is for, so the page cache can tell data from index pages
+    PageCacheKind page_cache_kind = PageCacheKind::DATA;
     // page encoding type
     EncodingTypePB encoding_type = UNKNOWN_ENCODING;
     // Per-column ZSTD dictionary this page may reference, or null. Read side only:

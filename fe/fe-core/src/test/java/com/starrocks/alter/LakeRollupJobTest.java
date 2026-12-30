@@ -31,6 +31,8 @@ import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.ErrorCode;
+import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.NoAliveBackendException;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -61,8 +63,11 @@ import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.system.ComputeNode;
+import com.starrocks.system.SystemInfoService;
 import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AgentTask;
+import com.starrocks.task.AgentTaskQueue;
 import com.starrocks.task.AlterReplicaTask;
 import com.starrocks.task.CreateReplicaTask;
 import com.starrocks.thrift.TAlterTabletReqV2;
@@ -72,6 +77,7 @@ import com.starrocks.utframe.LockProbe;
 import com.starrocks.utframe.MockedWarehouseManager;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.cngroup.CRAcquireContext;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Invocation;
 import mockit.Mock;
@@ -749,6 +755,52 @@ public class LakeRollupJobTest {
         } finally {
             rollupHandler.clearJobs();
         }
+    }
+
+    // Same as LakeTableSchemaChangeJobTest#testDroppedNodeCancelsRunningJob. Without a compute resource left, run()
+    // returns before runRunningJob().
+    @Test
+    public void testDroppedNodeCancelsRunningJob() throws Exception {
+        String tableName = "base_table_dropped_node";
+        starRocksAssert.withTable("CREATE TABLE " + tableName + " (k1 date, k2 int, k3 int)\n" +
+                "DISTRIBUTED BY HASH(k2) BUCKETS 3");
+        LakeRollupJob job = createJob(
+                "create materialized view mv_dropped_node as select k2, k1 from " + tableName + " order by k2;");
+        List<AgentTask> tasks = new ArrayList<>();
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public void sendAgentTask(AgentBatchTask batchTask) {
+                tasks.addAll(batchTask.getAllTasks());
+            }
+        };
+        job.runPendingJob();
+        job.runWaitingTxnJob();
+        job.runRunningJob();
+        Assertions.assertEquals(AlterJobV2.JobState.RUNNING, job.getJobState());
+        AgentTaskQueue.addTaskList(tasks);
+
+        long droppedNodeId = tasks.get(0).getBackendId();
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public ComputeNode getBackendOrComputeNode(Invocation invocation, long nodeId) {
+                return nodeId == droppedNodeId ? null : invocation.proceed(nodeId);
+            }
+        };
+        AlterCancelException exception = Assertions.assertThrows(AlterCancelException.class, job::runRunningJob);
+        Assertions.assertTrue(exception.getMessage().contains("node " + droppedNodeId + " was dropped"),
+                exception.getMessage());
+
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public ComputeResource acquireComputeResource(CRAcquireContext acquireContext) {
+                throw ErrorReportException.report(ErrorCode.ERR_WAREHOUSE_UNAVAILABLE, "test_wh");
+            }
+        };
+        job.run();
+        Assertions.assertEquals(AlterJobV2.JobState.CANCELLED, job.getJobState());
+        Assertions.assertTrue(job.errMsg.contains("node " + droppedNodeId + " was dropped"), job.errMsg);
+        OlapTable baseTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB).getTable(tableName);
+        Assertions.assertFalse(baseTable.hasMaterializedIndex("mv_dropped_node"));
     }
 
     @Test

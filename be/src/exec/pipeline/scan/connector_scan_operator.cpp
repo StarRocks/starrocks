@@ -674,17 +674,11 @@ Status ConnectorScanOperator::set_finishing(RuntimeState* state) {
     }
 
     // Decide for every morsel before reporting any of them: has_more_from_split() turns false after the last one.
+    // The queue is closed, so a split morsel published later goes to another driver (see append_morsels()).
     int64_t num_unread_split_sources = 0;
-    while (!_morsel_queue->empty()) {
-        auto maybe_morsel = _morsel_queue->try_get();
-        if (!maybe_morsel.ok() || maybe_morsel.value() == nullptr) {
-            LOG_IF(WARNING, !maybe_morsel.ok())
-                    << "drain morsel queue failed, fragment_instance_id=" << print_id(state->fragment_instance_id())
-                    << ", error=" << maybe_morsel.status().to_string();
-            break;
-        }
-        auto* scan_morsel = down_cast<ScanMorsel*>(maybe_morsel.value().get());
-        num_unread_split_sources += can_generate_split_tasks(scan_morsel, _morsel_queue) ? 1 : 0;
+    for (const auto& morsel : morsel_queue_factory->close_queue(_driver_sequence)) {
+        num_unread_split_sources +=
+                can_generate_split_tasks(down_cast<ScanMorsel*>(morsel.get()), _morsel_queue) ? 1 : 0;
     }
     for (int64_t i = 0; i < num_unread_split_sources; ++i) {
         Status status = mark_split_source_morsel_finished();
@@ -709,21 +703,27 @@ Status ConnectorScanOperator::append_morsels(std::vector<MorselPtr>&& morsels) {
     }
 
     auto* morsel_queue_factory = _source_factory()->morsel_queue_factory();
+    std::vector<bool> is_split_source(morsels.size(), false);
     if (morsel_queue_factory != nullptr && morsel_queue_factory->enable_random_append_split_morsel()) {
         int64_t split_source_count = 0;
-        for (const auto& morsel : morsels) {
-            split_source_count += can_generate_split_tasks(down_cast<ScanMorsel*>(morsel.get()), _morsel_queue) ? 1 : 0;
+        for (size_t i = 0; i < morsels.size(); ++i) {
+            is_split_source[i] = can_generate_split_tasks(down_cast<ScanMorsel*>(morsels[i].get()), _morsel_queue);
+            split_source_count += is_split_source[i] ? 1 : 0;
         }
         morsel_queue_factory->add_split_source_morsels(split_source_count);
     }
     if (morsel_queue_factory != nullptr && morsel_queue_factory->size() > 1 &&
         morsel_queue_factory->enable_random_append_split_morsel()) {
         auto notify = defer_notify([&]() { return true; });
-        for (auto& morsel : morsels) {
-            Morsels one;
-            one.emplace_back(std::move(morsel));
-            ASSIGN_OR_RETURN(int driver_seq, morsel_queue_factory->next_driver_seq());
-            RETURN_IF_ERROR(morsel_queue_factory->append_morsels(driver_seq, std::move(one)));
+        // A morsel is handed back when every driver has finished: nobody reads a split source among them, so it is
+        // reported here, after all the morsels are counted above.
+        int64_t num_unread_split_sources = 0;
+        for (size_t i = 0; i < morsels.size(); ++i) {
+            ASSIGN_OR_RETURN(MorselPtr unread, morsel_queue_factory->append_split_morsel(std::move(morsels[i])));
+            num_unread_split_sources += unread != nullptr && is_split_source[i] ? 1 : 0;
+        }
+        for (int64_t i = 0; i < num_unread_split_sources; ++i) {
+            RETURN_IF_ERROR(mark_split_source_morsel_finished());
         }
         return Status::OK();
     }

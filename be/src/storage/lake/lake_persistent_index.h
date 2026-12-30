@@ -141,9 +141,7 @@ public:
     void update_data_version(int64_t version) { _data_version = version; }
 
     // At most one thread reads or writes the index proper. The publish path holds this across a whole
-    // apply. It is not merely publish-internal bookkeeping: a point lookup from the load path
-    // (DeltaWriterImpl::fill_auto_increment_id, via get_rowids_from_pkindex(need_lock=true)) contends
-    // for it, which is the reason it exists.
+    // apply.
     std::unique_ptr<std::lock_guard<std::shared_timed_mutex>> fetch_guard() {
         return std::make_unique<std::lock_guard<std::shared_timed_mutex>>(_mutex);
     }
@@ -237,6 +235,9 @@ public:
     // tablet cannot keep as they are (see pick_unshare_candidates) instead of picking by size.
     static Status parallel_major_compact(LakePersistentIndexParallelCompactMgr* compact_mgr, TabletManager* tablet_mgr,
                                          const TabletMetadataPtr& metadata, TxnLogPB* txn_log, bool unshare = false);
+
+    // Whether the index holds a fileset of the input sstables of |op_compaction|.
+    bool has_compaction_inputs(const TxnLogPB_OpCompaction& op_compaction) const;
 
     // Replaces the input sstable filesets of |op_compaction| with its output sstables. If none of the input filesets
     // is in the index (a full replication or an index rebuild replaced them), leaves the index unchanged: sets

@@ -517,6 +517,20 @@ SPLIT 不受影响；排序键即主键的主键表仍可正常 MERGE。
 
 ### 修改列（添加/删除列，改变列的顺序或注释）
 
+#### 原生 GEO 列（实验性）
+
+在 FE 启用 [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table)
+后，`ADD COLUMN` 和 `ADD COLUMN (...)` 仅支持向内部持久化 OLAP `DUPLICATE KEY` 表添加可空的 `GEOGRAPHY` 和
+`GEOMETRY('CRS')` 值列。可以使用 `AFTER`，并省略默认值或指定 `DEFAULT NULL`。
+已有行的新增列读取为 SQL `NULL`。
+临时表不支持 `ALTER TABLE`。
+
+`DROP COLUMN`、`RENAME COLUMN` 和列重排序遵循 `DUPLICATE KEY` 表的常规规则。
+可使用 `MODIFY COLUMN` 更改 GEO 列的位置或注释，也可将已有的 `NOT NULL` GEO 列改为可空。请保留完整的 GEO 描述符，包括类型和 CRS。
+在完整的 `MODIFY COLUMN` 定义中，显式指定 `NULL` 或省略可空性属性都会使列可空。
+要保留 `NOT NULL`，请显式指定并省略默认值。仅可空列允许 `DEFAULT NULL`。
+不支持将可空 GEO 列改为 `NOT NULL`、转换类型或更改描述符。CRS 标识不区分大小写，但 `EPSG:3857` 和 `EPSG:03857` 是不同的 CRS。
+
 #### 在指定索引的指定位置添加列
 
 语法：

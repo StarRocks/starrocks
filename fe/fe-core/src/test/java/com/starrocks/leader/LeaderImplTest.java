@@ -387,6 +387,42 @@ public class LeaderImplTest {
     }
 
     @Test
+    public void testAlterFinishFromDroppedNodeGoesToItsJob(@Mocked GlobalStateMgr globalStateMgr,
+                                                           @Mocked NodeMgr nodeMgr,
+                                                           @Mocked SystemInfoService clusterInfo,
+                                                           @Mocked SchemaChangeHandler schemaChangeHandler) {
+        expectLeaderAcceptingAlterFinish(globalStateMgr, nodeMgr, clusterInfo, schemaChangeHandler);
+        new Expectations() {
+            {
+                clusterInfo.getBackendWithBePort(ALTER_BE_HOST, ALTER_BE_PORT);
+                result = null;
+                minTimes = 0;
+
+                clusterInfo.getComputeNodeWithBePort(ALTER_BE_HOST, ALTER_BE_PORT);
+                result = null;
+                minTimes = 0;
+            }
+        };
+        AlterReplicaTask task = newAlterTask(NEW_JOB_ID);
+        Assertions.assertTrue(AgentTaskQueue.addTask(task));
+
+        // The report is still refused, but the job it names can delete what the dropped node wrote.
+        TMasterResult result = leader.finishTask(alterFinishRequest(TStatusCode.OK, OLD_JOB_ID));
+        Assertions.assertEquals(TStatusCode.CANCELLED, result.getStatus().getStatus_code());
+        leader.finishTask(alterFinishRequest(TStatusCode.OK, null));
+
+        Assertions.assertSame(task, AgentTaskQueue.getTask(ALTER_BE_ID, TTaskType.ALTER, tabletId));
+        new Verifications() {
+            {
+                schemaChangeHandler.handleFinishReportOfRemovedAlterTask(OLD_JOB_ID, tabletId, -1);
+                times = 1;
+                schemaChangeHandler.handleFinishAlterTask((AlterReplicaTask) any);
+                times = 0;
+            }
+        };
+    }
+
+    @Test
     public void testAlterFinishKeepsTaskQueuedInItsPlace(@Mocked GlobalStateMgr globalStateMgr,
                                                          @Mocked NodeMgr nodeMgr,
                                                          @Mocked SystemInfoService clusterInfo,

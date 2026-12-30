@@ -18,6 +18,7 @@
 
 #include <boost/thread/future.hpp>
 #include <future>
+#include <unordered_map>
 
 #include "common/status.h"
 #include "common/thread/priority_thread_pool.hpp"
@@ -56,11 +57,15 @@ struct IcebergChunkSinkContext : public ConnectorSinkContext {
     std::vector<std::string> partition_column_names;
     std::vector<std::string> transform_exprs;
     std::vector<std::unique_ptr<ColumnEvaluator>> column_evaluators;
+    // The declared types to check DECIMAL values against, by column name. Empty means no check.
+    std::map<std::string, TTypeDesc> decimal_column_types;
     std::vector<std::unique_ptr<ColumnEvaluator>> partition_evaluators;
     int64_t max_file_size = 128L * 1024 * 1024;
     std::string format;
     TCompressionType::type compression_type = TCompressionType::UNKNOWN_COMPRESSION;
     std::map<std::string, std::string> options;
+    std::unordered_map<std::string, bool> column_dictionary_enabled;
+    std::unordered_map<std::string, std::string> column_encoding;
     std::vector<formats::FileColumnId> parquet_field_ids;
     // Parallel to column_names / parquet_field_ids. Empty means all columns nullable.
     std::vector<bool> nullable;

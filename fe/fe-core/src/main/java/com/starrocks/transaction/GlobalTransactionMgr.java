@@ -55,11 +55,19 @@ import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.ImageWriter;
+import com.starrocks.persist.image.ImageFormatException;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.GlobalTransactionMgrPB;
+import com.starrocks.persist.proto.TransactionStatePB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.thrift.TUniqueId;
@@ -79,6 +87,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongFunction;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
@@ -734,13 +743,37 @@ public class GlobalTransactionMgr implements MemoryTrackable {
             @NotNull List<TabletFailInfo> tabletFailInfos,
             @Nullable TxnCommitAttachment txnCommitAttachment,
             long timeoutMs) throws StarRocksException, LockTimeoutException {
+        return retryCommitOnRateLimitExceeded(db, transactionId, tabletCommitInfos, tabletFailInfos,
+                txnCommitAttachment, timeoutMs, null);
+    }
+
+    // The optional cancellation check runs under the table write lock and must not block.
+    @NotNull
+    public VisibleStateWaiter retryCommitOnRateLimitExceeded(
+            @NotNull Database db, long transactionId, @NotNull List<TabletCommitInfo> tabletCommitInfos,
+            @NotNull List<TabletFailInfo> tabletFailInfos, @Nullable TxnCommitAttachment txnCommitAttachment,
+            long timeoutMs, @Nullable BooleanSupplier cancelled) throws StarRocksException, LockTimeoutException {
         long startTime = System.currentTimeMillis();
         while (true) {
             try {
                 return commitTransactionUnderDatabaseWLock(db, transactionId, tabletCommitInfos, tabletFailInfos,
-                        txnCommitAttachment, timeoutMs);
+                        txnCommitAttachment, timeoutMs, cancelled);
             } catch (CommitRateExceededException e) {
-                throttleCommitOnRateExceed(e, startTime, timeoutMs);
+                if (cancelled == null) {
+                    throttleCommitOnRateExceed(e, startTime, timeoutMs);
+                } else {
+                    if (timeoutMs != 0 && e.getAllowCommitTime() > startTime + timeoutMs) {
+                        throw e;
+                    }
+                    // A throttled rewrite can otherwise keep its transaction open through a long sleep.
+                    long remaining;
+                    while ((remaining = e.getAllowCommitTime() - System.currentTimeMillis()) > 0) {
+                        if (cancelled.getAsBoolean()) {
+                            throw new StarRocksException("Transaction " + transactionId + " cancelled before commit");
+                        }
+                        ThreadUtil.sleepAtLeastIgnoreInterrupts(Math.min(remaining, PUBLISH_WAIT_CHECK_INTERVAL_MS));
+                    }
+                }
             } catch (LockTimeoutException e) {
                 throw e;
             } catch (Exception e) {
@@ -768,7 +801,7 @@ public class GlobalTransactionMgr implements MemoryTrackable {
         while (true) {
             try {
                 return commitTransactionUnderDatabaseWLock(db, transactionId, tabletCommitInfos, tabletFailInfos,
-                        txnCommitAttachment, timeoutMs);
+                        txnCommitAttachment, timeoutMs, null);
             } catch (CommitRateExceededException e) {
                 if (timeoutMs != 0 && e.getAllowCommitTime() > startTime + timeoutMs) {
                     throw e;
@@ -821,7 +854,8 @@ public class GlobalTransactionMgr implements MemoryTrackable {
     private VisibleStateWaiter commitTransactionUnderDatabaseWLock(
             @NotNull Database db, long transactionId, @NotNull List<TabletCommitInfo> tabletCommitInfos,
             @NotNull List<TabletFailInfo> tabletFailInfos,
-            @Nullable TxnCommitAttachment attachment, long timeoutMs) throws StarRocksException, LockTimeoutException {
+            @Nullable TxnCommitAttachment attachment, long timeoutMs, @Nullable BooleanSupplier cancelled)
+            throws StarRocksException, LockTimeoutException {
         TransactionState transactionState = getTransactionStateOrThrow(db.getId(), transactionId);
         List<Long> tableId = transactionState.getTableIdList();
         Locker locker = new Locker();
@@ -830,6 +864,11 @@ public class GlobalTransactionMgr implements MemoryTrackable {
                     "get database write lock timeout, database=" + db.getFullName() + ", timeout=" + timeoutMs + "ms");
         }
         try {
+            // A cancellation may have dropped the target partition while collecting tablet reports
+            // or waiting for a retry. Check on every attempt, serialized with partition removal.
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                throw new StarRocksException("Transaction " + transactionId + " cancelled before commit");
+            }
             return commitTransaction(db.getId(), transactionId, tabletCommitInfos, tabletFailInfos, attachment);
         } finally {
             locker.unLockTablesWithIntensiveDbLock(db.getId(), tableId, LockType.WRITE);
@@ -1544,5 +1583,41 @@ public class GlobalTransactionMgr implements MemoryTrackable {
             size += dbTxnMgr.estimateSize();
         }
         return size;
+    }
+
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.GLOBAL_TRANSACTION_MGR)) {
+            writer.writeManager(GlobalTransactionMgrPB.newBuilder().setIdGenerator(idGenerator.toProto()).build());
+            for (DatabaseTransactionMgr manager : dbIdToDatabaseTransactionMgrs.values()) {
+                manager.unprotectWriteAllTransactionStates(writer);
+            }
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(Pair.create(SectionId.GLOBAL_TRANSACTION_MGR, this::loadSection));
+    }
+
+    private void loadSection(SectionReader reader) throws IOException {
+        GlobalTransactionMgrPB manager = reader.readManager(GlobalTransactionMgrPB.parser());
+        idGenerator = TransactionIdGenerator.fromProto(manager.getIdGenerator());
+        long now = System.currentTimeMillis();
+        List<TransactionState> states = new ArrayList<>();
+        try {
+            reader.readEntries(TransactionStatePB.parser(), pb -> {
+                TransactionState state = TransactionState.fromProto(pb);
+                if (state.isExpired(now)) {
+                    LOG.info("discard expired transaction state: {}", state);
+                } else if (state.getTransactionStatus() == TransactionStatus.UNKNOWN) {
+                    LOG.info("discard unknown transaction state: {}", state);
+                } else {
+                    states.add(state);
+                }
+            });
+        } catch (IllegalArgumentException e) {
+            throw new ImageFormatException("invalid transaction entry", e);
+        }
+        // putTransactionStats sorts by commitTime before rebuilding each DB's dependency graph.
+        putTransactionStats(states);
     }
 }

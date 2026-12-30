@@ -298,6 +298,7 @@ void GlobalDriverExecutor::submit(DriverRawPtr driver) {
         fragment_ctx->event_scheduler()->attach_queue(_driver_queue.get());
     }
 
+    driver->attach_async_preconditions();
     if (driver->is_precondition_block()) {
         driver->set_driver_state(DriverState::PRECONDITION_BLOCK);
         driver->mark_precondition_not_ready();

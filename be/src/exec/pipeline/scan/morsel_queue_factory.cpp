@@ -114,6 +114,40 @@ StatusOr<int> IndividualMorselQueueFactory::next_driver_seq() {
     return seq % size;
 }
 
+StatusOr<MorselPtr> IndividualMorselQueueFactory::append_split_morsel(MorselPtr&& morsel) {
+    DCHECK(_enable_random_append_split_morsel);
+    std::lock_guard guard(_closed_queues_mutex);
+    for (size_t i = 0; i < _queue_per_driver_seq.size(); ++i) {
+        ASSIGN_OR_RETURN(int driver_seq, next_driver_seq());
+        if (_closed_queues.contains(driver_seq)) {
+            continue;
+        }
+        Morsels morsels;
+        morsels.emplace_back(std::move(morsel));
+        RETURN_IF_ERROR(append_morsels(driver_seq, std::move(morsels)));
+        return nullptr;
+    }
+    return std::move(morsel);
+}
+
+Morsels IndividualMorselQueueFactory::close_queue(int driver_seq) {
+    DCHECK(_enable_random_append_split_morsel);
+    std::lock_guard guard(_closed_queues_mutex);
+    _closed_queues.insert(driver_seq);
+    Morsels morsels;
+    MorselQueue* queue = _queue_per_driver_seq[driver_seq].get();
+    while (!queue->empty()) {
+        auto maybe_morsel = queue->try_get();
+        if (!maybe_morsel.ok() || maybe_morsel.value() == nullptr) {
+            LOG_IF(WARNING, !maybe_morsel.ok()) << "take morsels of a closed queue failed, driver_seq=" << driver_seq
+                                                << ", error=" << maybe_morsel.status().to_string();
+            break;
+        }
+        morsels.emplace_back(std::move(maybe_morsel).value());
+    }
+    return morsels;
+}
+
 void IndividualMorselQueueFactory::add_split_source_morsels(int64_t count) {
     if (!_enable_random_append_split_morsel || count <= 0) {
         return;
