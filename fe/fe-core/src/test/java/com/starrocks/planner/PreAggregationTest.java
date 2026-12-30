@@ -189,4 +189,54 @@ public class PreAggregationTest extends StarRocksTestBase {
             PlanTestBase.assertNotContains(plan, "PREAGGREGATION: OFF. Reason:");
         }
     }
+
+    @Test
+    public void testPreAggregationOffBelowLimitOrWindow() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE IF NOT EXISTS `test_agg_limit` (\n" +
+                "  `k1` varchar(32) NULL,\n" +
+                "  `v1` bigint SUM NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "AGGREGATE KEY(`k1`)\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 1\n" +
+                "PROPERTIES (\n" +
+                " \"replication_num\" = \"1\"\n" +
+                ");");
+        starRocksAssert.withTable("CREATE TABLE IF NOT EXISTS `test_uniq_limit` (\n" +
+                "  `k1` varchar(32) NULL,\n" +
+                "  `v1` bigint NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "UNIQUE KEY(`k1`)\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 1\n" +
+                "PROPERTIES (\n" +
+                " \"replication_num\" = \"1\"\n" +
+                ");");
+        String limitOff = "PREAGGREGATION: OFF. Reason: Has limit between aggregation and scan";
+        String windowOff = "PREAGGREGATION: OFF. Reason: Has window function between aggregation and scan";
+
+        // without a limit, key-only and matching value aggregations read unmerged rows
+        assertContains(getFragmentPlan("select ndv(k1) from test_agg_limit"), "PREAGGREGATION: ON");
+        assertContains(getFragmentPlan("select approx_count_distinct(k1) from test_uniq_limit"), "PREAGGREGATION: ON");
+        assertContains(getFragmentPlan("select max(k1), sum(v1) from test_agg_limit"), "PREAGGREGATION: ON");
+
+        // a LIMIT (pushed into the scan and the exchange) and a TOP-N pick rows before the aggregation
+        assertContains(getFragmentPlan("select ndv(k1) from (select k1 from test_agg_limit limit 2) t"), limitOff);
+        assertContains(getFragmentPlan("select approx_count_distinct(k1) from (select k1 from test_uniq_limit limit 2) t"),
+                limitOff);
+        assertContains(getFragmentPlan("select max(k1) from (select k1 from test_uniq_limit limit 2) t"), limitOff);
+        assertContains(getFragmentPlan("select sum(v1) from (select v1 from test_agg_limit limit 2) t"), limitOff);
+        assertContains(getFragmentPlan("select ndv(k1) from (select k1 from test_agg_limit order by k1 limit 2) t"),
+                limitOff);
+        assertContains(getFragmentPlan("select sum(v1) from (select k1, v1 from test_agg_limit order by k1 limit 2) t"),
+                limitOff);
+
+        // a window function computes over the rows the scan returns; the filter drops rows by its result
+        assertContains(getFragmentPlan("select ndv(k1) from (select k1, count(*) over (partition by k1) c " +
+                "from test_agg_limit) t where c = 1"), windowOff);
+
+        // an aggregation between the limit and the scan sees all its rows and decides for the scan
+        assertContains(getFragmentPlan("select substr(k1, 1, 1) p, sum(v1) from test_agg_limit group by p limit 2"),
+                "PREAGGREGATION: ON");
+        assertContains(getFragmentPlan("select ndv(p) from (select substr(k1, 1, 1) p, sum(v1) s " +
+                "from test_agg_limit group by p limit 2) t"), "PREAGGREGATION: ON");
+    }
 }
