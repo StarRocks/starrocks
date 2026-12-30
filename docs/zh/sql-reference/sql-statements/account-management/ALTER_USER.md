@@ -29,7 +29,7 @@ ALTER USER user_identity
 
 ## 参数说明
 
-- `user_identity`：用户标识。由登录IP（userhost） 和用户名（username）组成，写作：`username@'userhost'`。其中，`userhost` 的部分可以使用 `%` 来进行模糊匹配。如果不指定 `userhost`，默认为 `%`，即表示可以从任意 host 使用`username`连接到 StarRocks 的用户。但是，当您在使用 `SET PROPERTIES` 关键字修改用户属性时，必须指定 `username` 而非 `user_identity`。
+- `user_identity`：用户标识。由登录IP（userhost） 和用户名（username）组成，写作：`username@'userhost'`。其中，`userhost` 的部分可以使用 `%` 来进行模糊匹配。如果不指定 `userhost`，默认为 `%`，即表示可以从任意 host 使用`username`连接到 StarRocks 的用户。但是，通过 `SET PROPERTIES` 设置的属性作用于用户名，而非用户标识。详见 `SET PROPERTIES` 下方的提示。
 
 - `auth_option`：用户的认证方式。目前，StarRocks 支持原生密码、mysql_native_password 和 LDAP 三种认证方式。其中，原生密码与 mysql_native_password 认证方式的内在逻辑相同，仅在具体设置语法上有轻微差别。同一个 user identity 只能使用一种认证方式。通过 ALTER 语句可以变更用户的认证方式和密码。
 
@@ -81,7 +81,7 @@ ALTER USER user_identity
   ```
 
   :::tip
-  - `SET PROPERTIES` 作用于用户本身而非用户标识。当您在 `ALTER USER` 语句中使用 `SET PROPERTIES` 关键字修改用户属性时，必须指定 `username` 而非 `user_identity`。
+  - `SET PROPERTIES` 作用于用户名，而非用户标识。您可以在 `ALTER USER` 语句中指定 `username` 或 `user_identity`，但用户名相同的所有用户标识共享同一组属性。例如，为 `'jack'@'192.168.%'` 设置的属性同样作用于 `'jack'@'%'`。
   - 全局变量和只读变量无法为单个用户设置。
   - 变量按照以下顺序生效：SET_VAR > Session > 用户属性 > Global。
   - 您可以通过 [SHOW PROPERTY](./SHOW_PROPERTY.md) 查看特定用户的属性。
