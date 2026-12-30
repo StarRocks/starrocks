@@ -163,6 +163,11 @@ public class NormalizePredicateRule extends BottomUpScalarOperatorRewriteRule {
                         (parent.isOr() && OperatorType.COMPOUND.equals(child.getOpType()) &&
                                 ((CompoundPredicateOperator) child).isOr())) {
                     CompoundPredicateOperator compoundChild = (CompoundPredicateOperator) (child);
+                    if (compoundChild.getCompoundTreeUniqueLeaves() == null) {
+                        // The rewriter has not visited this child: visitInPredicate has just created it for
+                        // `a IN (b, c, d)`. Without its leaves they would be lost when the tree is rebuilt.
+                        getOptimizedCompoundTree(compoundChild);
+                    }
                     if (compoundTreeUniqueLeaves == null) {
                         compoundTreeUniqueLeaves = compoundChild.getCompoundTreeUniqueLeaves();
                     } else {

@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.rewrite.scalar;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
@@ -27,6 +28,8 @@ import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -117,6 +120,54 @@ public class NormalizePredicateRuleTest {
                 .rewrite(root, Lists.newArrayList(new NormalizePredicateRule(), new SimplifiedPredicateRule()));
 
         assertTrue(result.isConstantTrue());
+    }
+
+    // `a IN (b, c, ...)` becomes a tree of ORs that the rewriter does not visit again. All its leaves must survive
+    // when a duplicate elsewhere in the tree makes the rule rebuild it.
+    @Test
+    public void testInColumnsWithDuplicatePredicate() {
+        ColumnRefOperator k = new ColumnRefOperator(100, IntegerType.INT, "k", true);
+        for (int size = 2; size <= 9; size++) {
+            for (boolean isNotIn : new boolean[] {false, true}) {
+                CompoundPredicateOperator.CompoundType type = isNotIn ? CompoundPredicateOperator.CompoundType.AND :
+                        CompoundPredicateOperator.CompoundType.OR;
+                List<ScalarOperator> args = Lists.newArrayList();
+                for (int i = 0; i <= size; i++) {
+                    args.add(new ColumnRefOperator(i, IntegerType.INT, "c" + i, true));
+                }
+                ScalarOperator single = new BinaryPredicateOperator(BinaryType.EQ, k, ConstantOperator.createInt(1));
+
+                ScalarOperator onlyIn = rewriteNormalize(new InPredicateOperator(isNotIn, args));
+                assertEquals(size, leaves(onlyIn, type).size());
+
+                ScalarOperator oneMore = rewriteNormalize(new CompoundPredicateOperator(type,
+                        new InPredicateOperator(isNotIn, args), single));
+                assertEquals(size + 1, leaves(oneMore, type).size());
+
+                ScalarOperator duplicate = rewriteNormalize(new CompoundPredicateOperator(type,
+                        new CompoundPredicateOperator(type, new InPredicateOperator(isNotIn, args), single),
+                        single.clone()));
+                assertEquals(size + 1, leaves(duplicate, type).size());
+                assertEquals(Sets.newHashSet(leaves(oneMore, type)), Sets.newHashSet(leaves(duplicate, type)));
+
+                ScalarOperator twice = rewriteNormalize(new CompoundPredicateOperator(type,
+                        new InPredicateOperator(isNotIn, args), new InPredicateOperator(isNotIn, args)));
+                assertEquals(size, leaves(twice, type).size());
+            }
+        }
+    }
+
+    private static ScalarOperator rewriteNormalize(ScalarOperator predicate) {
+        return new ScalarOperatorRewriter().rewrite(predicate, Lists.newArrayList(new NormalizePredicateRule()));
+    }
+
+    private static List<ScalarOperator> leaves(ScalarOperator op, CompoundPredicateOperator.CompoundType type) {
+        if (op instanceof CompoundPredicateOperator compound && compound.getCompoundType() == type) {
+            List<ScalarOperator> result = Lists.newArrayList();
+            op.getChildren().forEach(child -> result.addAll(leaves(child, type)));
+            return result;
+        }
+        return Lists.newArrayList(op);
     }
 
     @Test
