@@ -1136,6 +1136,26 @@ class StarrocksSQLApiLib(object):
         result = self.execute_sql(sql)
         tools.assert_true(result["status"], "create Paimon DDL catalog failed: %s" % result.get("msg"))
 
+    def skip_on_centos_be(self):
+        """Skip cases whose native dependency is omitted on CentOS 7 BE/CN builds (e.g. Paimon Lumina)."""
+        endpoints = []
+        for sql in ("show backends;", "show compute nodes;"):
+            res = self.execute_sql(sql, ori=True)
+            tools.assert_true(res["status"], res["msg"])
+            cols = {col[0]: idx for idx, col in enumerate(res["desc"])}
+            ip_idx = cols.get("IP", cols.get("Host", 1))
+            port_idx = cols.get("HttpPort", 4)
+            alive_idx = cols.get("Alive")
+            for row in res["result"]:
+                if alive_idx is not None and str(row[alive_idx]).lower() != "true":
+                    continue
+                endpoints.append((row[ip_idx], row[port_idx]))
+        tools.assert_true(len(endpoints) > 0, "no alive backends or compute nodes found")
+        for host, port in dict.fromkeys(endpoints):
+            page = self.get_http_request(f"http://{host}:{port}/", params={"raw": "1"})
+            if re.search(r"Build distributor id:\s*centos\b", page, re.IGNORECASE):
+                raise SkipTest("Skipped on CentOS BE/CN build")
+
     def assert_paimon_global_index_trace(self, query, required, forbidden):
         """Check positive and negative Global Index evidence from one planning run."""
         if isinstance(required, str) or isinstance(forbidden, str) or not required:
