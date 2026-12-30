@@ -1,10 +1,10 @@
 -- name: test_grouping_sets_merged_aggregate
-create table t_gs (k int not null, b int, g int, v int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
-insert into t_gs values (1, 1, 1, 10), (2, 1, 2, 20), (3, 2, 1, 30), (4, 2, 2, 40), (5, null, 1, 50), (6, 3, null, 60);
-select a, sum(x) from (select b a, g, sum(v) x from t_gs group by cube(b, g)) t group by a order by a, 2;
-select a, max(x), min(a) from (select b a, g, max(v) x from t_gs group by rollup(b, g, k)) t group by a order by a, 2;
-select distinct b, grouping(b) x from t_gs group by rollup(b, g, k) order by b, x;
-select a, sum(x) from (select b a, g, sum(v) x from t_gs group by grouping sets((b), (b, g))) t group by a order by a, 2;
+create table t_gs_${uuid0} (k int not null, b int, g int, v int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+insert into t_gs_${uuid0} values (1, 1, 1, 10), (2, 1, 2, 20), (3, 2, 1, 30), (4, 2, 2, 40), (5, null, 1, 50), (6, 3, null, 60);
+select a, sum(x) from (select b a, g, sum(v) x from t_gs_${uuid0} group by cube(b, g)) t group by a order by a, 2;
+select a, max(x), min(a) from (select b a, g, max(v) x from t_gs_${uuid0} group by rollup(b, g, k)) t group by a order by a, 2;
+select distinct b, grouping(b) x from t_gs_${uuid0} group by rollup(b, g, k) order by b, x;
+select a, sum(x) from (select b a, g, sum(v) x from t_gs_${uuid0} group by grouping sets((b), (b, g))) t group by a order by a, 2;
 set enable_rewrite_groupingsets_to_union_all = true;
-select a, sum(x) from (select b a, g, sum(v) x from t_gs group by cube(b, g)) t group by a order by a, 2;
-select a, sum(x) from (select b a, g, sum(v) x from t_gs group by grouping sets((b), (b, g))) t group by a order by a, 2;
+select a, sum(x) from (select b a, g, sum(v) x from t_gs_${uuid0} group by cube(b, g)) t group by a order by a, 2;
+select a, sum(x) from (select b a, g, sum(v) x from t_gs_${uuid0} group by grouping sets((b), (b, g))) t group by a order by a, 2;

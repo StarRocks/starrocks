@@ -1,25 +1,25 @@
 -- name: test_grouping_sets_merged_aggregate
-create table t_gs (k int not null, b int, g int, v int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+create table t_gs_${uuid0} (k int not null, b int, g int, v int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
 -- result:
 -- !result
-insert into t_gs values (1, 1, 1, 10), (2, 1, 2, 20), (3, 2, 1, 30), (4, 2, 2, 40), (5, null, 1, 50), (6, 3, null, 60);
+insert into t_gs_${uuid0} values (1, 1, 1, 10), (2, 1, 2, 20), (3, 2, 1, 30), (4, 2, 2, 40), (5, null, 1, 50), (6, 3, null, 60);
 -- result:
 -- !result
-select a, sum(x) from (select b a, g, sum(v) x from t_gs group by cube(b, g)) t group by a order by a, 2;
+select a, sum(x) from (select b a, g, sum(v) x from t_gs_${uuid0} group by cube(b, g)) t group by a order by a, 2;
 -- result:
 None	520
 1	60
 2	140
 3	120
 -- !result
-select a, max(x), min(a) from (select b a, g, max(v) x from t_gs group by rollup(b, g, k)) t group by a order by a, 2;
+select a, max(x), min(a) from (select b a, g, max(v) x from t_gs_${uuid0} group by rollup(b, g, k)) t group by a order by a, 2;
 -- result:
 None	60	None
 1	20	1
 2	40	2
 3	60	3
 -- !result
-select distinct b, grouping(b) x from t_gs group by rollup(b, g, k) order by b, x;
+select distinct b, grouping(b) x from t_gs_${uuid0} group by rollup(b, g, k) order by b, x;
 -- result:
 None	0
 None	1
@@ -27,7 +27,7 @@ None	1
 2	0
 3	0
 -- !result
-select a, sum(x) from (select b a, g, sum(v) x from t_gs group by grouping sets((b), (b, g))) t group by a order by a, 2;
+select a, sum(x) from (select b a, g, sum(v) x from t_gs_${uuid0} group by grouping sets((b), (b, g))) t group by a order by a, 2;
 -- result:
 None	100
 1	60
@@ -37,14 +37,14 @@ None	100
 set enable_rewrite_groupingsets_to_union_all = true;
 -- result:
 -- !result
-select a, sum(x) from (select b a, g, sum(v) x from t_gs group by cube(b, g)) t group by a order by a, 2;
+select a, sum(x) from (select b a, g, sum(v) x from t_gs_${uuid0} group by cube(b, g)) t group by a order by a, 2;
 -- result:
 None	520
 1	60
 2	140
 3	120
 -- !result
-select a, sum(x) from (select b a, g, sum(v) x from t_gs group by grouping sets((b), (b, g))) t group by a order by a, 2;
+select a, sum(x) from (select b a, g, sum(v) x from t_gs_${uuid0} group by grouping sets((b), (b, g))) t group by a order by a, 2;
 -- result:
 None	100
 1	60
