@@ -16,6 +16,7 @@ package com.starrocks.catalog;
 
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.type.BooleanType;
+import com.starrocks.type.Type;
 
 import java.util.Objects;
 
@@ -76,5 +77,10 @@ public class BoolVariant extends Variant {
     @Override
     public int hashCode() {
         return Objects.hash(value);
+    }
+
+    BoolVariant(Type type, boolean value) {
+        super(type);
+        this.value = value;
     }
 }
