@@ -165,7 +165,7 @@ subprojects {
             implementation("commons-cli:commons-cli:1.4")
             implementation("commons-codec:commons-codec:1.13")
             implementation("commons-collections:commons-collections:3.2.2")
-            implementation("commons-io:commons-io:2.16.1")
+            implementation("commons-io:commons-io:2.22.0")
             implementation("commons-lang:commons-lang:2.4")
             implementation("commons-validator:commons-validator:1.7")
             implementation("de.jflex:jflex:1.4.3")
@@ -194,10 +194,14 @@ subprojects {
             implementation("org.apache.arrow:flight-sql:${project.ext["arrow.version"]}")
             implementation("org.apache.arrow:flight-sql-jdbc-driver:${project.ext["arrow.version"]}")
             implementation("org.apache.avro:avro:${project.ext["avro.version"]}")
+            // 2.15.1 fixes CVE-2026-45205
+            implementation("org.apache.commons:commons-configuration2:2.15.1")
             implementation("org.apache.commons:commons-dbcp2:2.9.0")
-            // 3.18.0 fixes CVE-2025-48924
-            implementation("org.apache.commons:commons-lang3:3.18.0")
+            // 3.18.0+ fixes CVE-2025-48924; 3.20.0 matches commons-configuration2 2.15.1
+            implementation("org.apache.commons:commons-lang3:3.20.0")
             implementation("org.apache.commons:commons-pool2:2.3")
+            // commons-configuration2 2.15.1 requires commons-text >= 1.12.0 for StringLookup.apply
+            implementation("org.apache.commons:commons-text:1.15.0")
             // Required by fluss-flink-common, which declares flink-core with provided scope.
             implementation("org.apache.flink:flink-core:1.20.1")
             implementation("org.apache.fluss:fluss-client:${project.ext["fluss.version"]}")
