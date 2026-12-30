@@ -252,6 +252,38 @@ public class QueryPlannerTest {
         Assertions.assertEquals(0, GlobalStateMgr.getCurrentState().getSqlBlackList().getBlackLists().size());
     }
 
+    private static void executeSql(String sql) throws Exception {
+        connectContext.getState().setError("");
+        StatementBase statement = SqlParser.parseSingleStatement(sql, connectContext.getSessionVariable().getSqlMode());
+        new StmtExecutor(connectContext, statement).execute();
+    }
+
+    private static void assertExecuteIsBlocked(boolean blocked, String sql) throws Exception {
+        executeSql(sql);
+        String error = connectContext.getState().getErrorMessage();
+        Assertions.assertEquals(blocked, error.contains("Access denied; This sql is in blacklist"), sql + ": " + error);
+    }
+
+    @Test
+    public void testSqlBlackListWithPreparedStatement() throws Exception {
+        executeSql("prepare p_text from 'select k1 from test.baseall'");
+        executeSql("prepare p_param from 'select k1 from test.baseall where k1 = ?'");
+        executeSql("prepare p_bare from select  k1 from test.baseall where k1 = ?");
+        executeSql("prepare p_other from 'select k2 from test.baseall'");
+        executeSql("set @v = 1");
+
+        setFrontendConfig("enable_sql_blacklist", "true");
+        // anchored: matches the query, not the PREPARE around it
+        executeSql("add sqlblacklist \"^select k1 from .+\"");
+
+        assertExecuteIsBlocked(true, "execute p_text");
+        // the text of the EXECUTE must not replace the text of the query
+        assertExecuteIsBlocked(true, "execute p_text");
+        assertExecuteIsBlocked(true, "execute p_param using @v");
+        assertExecuteIsBlocked(true, "execute p_bare using @v");
+        assertExecuteIsBlocked(false, "execute p_other");
+    }
+
     @Test
     public void testSqlBlackListWithLineSeparators() throws Exception {
         String setEnableSqlBlacklist = "admin set frontend config (\"enable_sql_blacklist\" = \"true\")";

@@ -1161,10 +1161,12 @@ public class StmtExecutor {
                     LOG.debug("skip sql blacklist check for statistics connection or job. stmt: {}",
                             origStmt.originStmt);
                 } else if (origStmt != null) {
-                    String originSql = origStmt.originStmt.trim()
-                            .toLowerCase().replaceAll(" +", " ");
                     // If this sql is in blacklist, show message.
-                    GlobalStateMgr.getCurrentState().getSqlBlackList().verifying(originSql);
+                    verifySqlBlackList(origStmt);
+                    if (prepareStmtContext != null && prepareStmtContext.getQueryText() != null) {
+                        // origStmt is the text of the EXECUTE, or the query printed from its AST for COM_STMT_EXECUTE
+                        verifySqlBlackList(prepareStmtContext.getQueryText());
+                    }
                     if (Config.enable_sql_digest || context.getSessionVariable().isEnableSQLDigest()) {
                         String digest = ConnectProcessor.computeStatementDigest(parsedStmt);
                         if (!digest.isEmpty()) {
@@ -2845,6 +2847,11 @@ public class StmtExecutor {
                             tableName.getTbl())
             );
         }
+    }
+
+    private static void verifySqlBlackList(OriginStatement stmt) throws AnalysisException {
+        String sql = stmt.originStmt.trim().toLowerCase().replaceAll(" +", " ");
+        GlobalStateMgr.getCurrentState().getSqlBlackList().verifying(sql);
     }
 
     private void handleAddSqlBlackListStmt() {
