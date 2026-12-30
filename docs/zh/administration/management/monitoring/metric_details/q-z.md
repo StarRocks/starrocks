@@ -782,6 +782,7 @@ description: "Alphabetical q - z"
 - 描述: Stream Load请求的总数量。
 
 ##### 分割
+<<<<<<< HEAD:docs/zh/administration/management/monitoring/metric_details/q-z.md
 
 ## `tablet_base_max_compaction_score`
 
@@ -957,3 +958,5 @@ description: "Alphabetical q - z"
 - 描述：等待执行的累积压缩任务数量。
 
 ## `writable_blocks_total (Deprecated)`
+=======
+>>>>>>> e480be6 ([Enhancement] Add per query timeout budget for sync statistics (#76611)):docs/zh/administration/management/monitoring/metric_details/s.md

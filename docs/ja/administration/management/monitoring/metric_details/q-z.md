@@ -782,6 +782,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 説明: Stream Loadリクエストの合計数。
 
 ##### SPLIT
+<<<<<<< HEAD:docs/ja/administration/management/monitoring/metric_details/q-z.md
 
 ## `tablet_base_max_compaction_score`
 
@@ -957,3 +958,5 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - Description: 実行を待機している累積コンパクションタスクの数。
 
 ## `writable_blocks_total (Deprecated)`
+=======
+>>>>>>> e480be6 ([Enhancement] Add per query timeout budget for sync statistics (#76611)):docs/ja/administration/management/monitoring/metric_details/s.md
