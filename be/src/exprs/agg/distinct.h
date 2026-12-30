@@ -497,15 +497,22 @@ public:
         if constexpr (IsSlice<T>) {
             this->data(state).deserialize_and_merge(ctx->mem_pool(), (const uint8_t*)slice.data, slice.size);
         } else {
-            // slice size larger than `MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA`, means which is a hash set
-            // that's said, size of hash set serialization data should be larger than `MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA`
-            // otherwise this slice could be reinterpreted as a single value going be to inserted into hashset.
-            if (slice.size >= MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA) {
-                this->data(state).deserialize_and_merge((const uint8_t*)slice.data, slice.size);
-            } else {
+            // The slice is either the raw bytes of one key, written by convert_to_serialize_format(), or a serialized hash
+            // set. Only the size tells them apart, and a hash set never has the size of one key: with n > 0 keys it takes
+            // at least sizeof(size_t) + n * sizeof(T) bytes, and an empty one MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA bytes.
+            // Do not compare with that minimum instead: a DECIMAL256 key (32 bytes) is longer than it.
+            static_assert(sizeof(T) != MIN_SIZE_OF_HASH_SET_SERIALIZED_DATA,
+                          "a raw key cannot be told from an empty serialized hash set");
+            if (slice.size == sizeof(T)) {
                 T key;
                 memcpy(&key, slice.data, sizeof(T));
+<<<<<<< HEAD
                 this->data(state).update(key);
+=======
+                this->data(state).update(ctx->mem_pool(), key);
+            } else {
+                this->data(state).deserialize_and_merge((const uint8_t*)slice.data, slice.size);
+>>>>>>> 99e060a ([BugFix] Fix wrong results of multi_distinct_count/sum on DECIMAL256 (#88761))
             }
         }
     }
