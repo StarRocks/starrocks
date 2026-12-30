@@ -105,6 +105,7 @@ import com.starrocks.scheduler.Task;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.analyzer.ColumnDefAnalyzer;
 import com.starrocks.sql.analyzer.FeNameFormat;
 import com.starrocks.sql.analyzer.IndexAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -2271,9 +2272,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
                 Column col = getColumnFromSchemaMap(originSchemaMap, alterColumn.getName(), true,
                         CaseSensibility.COLUMN.getCaseSensibility());
-                if (col != null && !alterColumn.equals(col)) {
-                    col.checkSchemaChangeAllowed(alterColumn);
-                }
+                checkSchemaChangeAllowed(col, alterColumn);
             }
 
             // 3. check partition key
@@ -2305,6 +2304,16 @@ public class SchemaChangeHandler extends AlterHandler {
         } // end for indices
 
         return dataBuilder.build();
+    }
+
+    private static void checkSchemaChangeAllowed(Column original, Column updated) throws DdlException {
+        if (updated.getType().isGeoType() && !updated.isAllowNull()
+                && (original == null || !original.getColumnId().equalsIgnoreCase(updated.getColumnId()))) {
+            throw new DdlException(ColumnDefAnalyzer.ADDED_NATIVE_GEO_REQUIRES_NULLABLE);
+        }
+        if (original != null && !updated.equals(original)) {
+            original.checkSchemaChangeAllowed(updated);
+        }
     }
 
     private void calculateShortKey(OlapTable olapTable, long alterIndexMetaId, List<Column> alterSchema,
