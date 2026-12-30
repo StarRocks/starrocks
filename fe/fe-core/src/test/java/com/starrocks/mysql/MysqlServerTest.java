@@ -35,14 +35,35 @@
 package com.starrocks.mysql;
 
 import com.starrocks.utframe.UtFrameUtils;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.Appender;
+import org.apache.logging.log4j.core.Logger;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+import org.xnio.OptionMap;
+import org.xnio.StarRocksThreadExitHook;
+import org.xnio.StreamConnection;
+import org.xnio.Xnio;
 import org.xnio.XnioIoThread;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.nio.channels.Selector;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -195,5 +216,88 @@ public class MysqlServerTest {
         Assertions.assertTrue(text.contains("heap"));
 
         Assertions.assertDoesNotThrow(() -> MysqlServer.writeFatalStderrFallback(null, null, null));
+    }
+
+    @Test
+    public void testExitedTaskThreadsCloseTheirSelectors() throws Exception {
+        int numThreads = 4;
+        MysqlServer server = new MysqlServer(0, null);
+        ThreadPoolExecutor pool = server.getTaskService();
+        Xnio xnio = server.getXnioWorker().getXnio();
+        Field threadLocalField = xnio.getClass().getDeclaredField("selectorThreadLocal");
+        threadLocalField.setAccessible(true);
+        ThreadLocal<?> selectorThreadLocal = (ThreadLocal<?>) threadLocalField.get(xnio);
+
+        // Keep the holders reachable: once a holder is garbage, its finalizer closes the selector as well.
+        List<Object> holders = new CopyOnWriteArrayList<>();
+        List<Thread> threads = new CopyOnWriteArrayList<>();
+        CyclicBarrier allThreadsBusy = new CyclicBarrier(numThreads);
+        try (ServerSocket peer = new ServerSocket(0, numThreads, InetAddress.getLoopbackAddress())) {
+            List<Future<?>> tasks = new ArrayList<>();
+            for (int i = 0; i < numThreads; i++) {
+                tasks.add(pool.submit(() -> {
+                    allThreadsBusy.await(30, TimeUnit.SECONDS);
+                    try (StreamConnection connection = server.getXnioWorker()
+                            .openStreamConnection(peer.getLocalSocketAddress(), null, OptionMap.EMPTY).get()) {
+                        // The peer sends nothing, so the thread waits on its selector.
+                        connection.getSourceChannel().awaitReadable(10, TimeUnit.MILLISECONDS);
+                    }
+                    holders.add(selectorThreadLocal.get());
+                    threads.add(Thread.currentThread());
+                    return null;
+                }));
+            }
+            for (Future<?> task : tasks) {
+                task.get(60, TimeUnit.SECONDS);
+            }
+            Assertions.assertEquals(numThreads, holders.size());
+            Assertions.assertEquals(numThreads, openSelectors(holders));
+
+            pool.setKeepAliveTime(10, TimeUnit.MILLISECONDS);
+            // Join the threads: the pool stops counting a thread before the thread runs its exit action.
+            for (Thread thread : threads) {
+                thread.join(30_000);
+                Assertions.assertFalse(thread.isAlive());
+            }
+            Assertions.assertEquals(0, openSelectors(holders));
+        } finally {
+            server.shutdownWorker();
+            pool.shutdownNow();
+        }
+    }
+
+    private static int openSelectors(List<Object> holders) throws ReflectiveOperationException {
+        int open = 0;
+        for (Object holder : holders) {
+            Field selectorField = holder.getClass().getDeclaredField("selector");
+            selectorField.setAccessible(true);
+            if (((Selector) selectorField.get(holder)).isOpen()) {
+                open++;
+            }
+        }
+        return open;
+    }
+
+    @Test
+    public void testThreadExitHookFailureIsLoggedOnce() {
+        MysqlServer server = new MysqlServer(0, null);
+        Appender appender = Mockito.mock(Appender.class);
+        Mockito.when(appender.getName()).thenReturn("thread-exit-hook-test");
+        Mockito.when(appender.isStarted()).thenReturn(true);
+        Logger logger = (Logger) LogManager.getLogger(MysqlServer.class);
+        logger.addAppender(appender);
+        try (MockedStatic<StarRocksThreadExitHook> hook = Mockito.mockStatic(StarRocksThreadExitHook.class)) {
+            hook.when(() -> StarRocksThreadExitHook.run(Mockito.any())).thenThrow(new IllegalAccessError("injected"));
+            // run() executes the thread's body here, on the only thread that sees the static mock.
+            server.getTaskService().getThreadFactory().newThread(() -> { }).run();
+            server.getTaskService().getThreadFactory().newThread(() -> { }).run();
+
+            hook.verify(() -> StarRocksThreadExitHook.run(Mockito.any()), Mockito.times(2));
+            Mockito.verify(appender, Mockito.times(1))
+                    .append(Mockito.argThat(event -> event.getLevel() == Level.ERROR));
+        } finally {
+            logger.removeAppender(appender);
+            server.shutdownWorker();
+        }
     }
 }
