@@ -19,6 +19,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.planner.MetaScanNode;
 import com.starrocks.planner.ScanNode;
 import com.starrocks.planner.SlotDescriptor;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.thrift.TPrimitiveType;
 import com.starrocks.thrift.TSlotDescriptor;
 import com.starrocks.thrift.TTypeDesc;
@@ -136,5 +137,31 @@ public class MetaScanSlotTypeTest extends PlanTestBase {
         assertScalar(slotByPrefix(slots, "count_c"), TPrimitiveType.BIGINT);
         assertScalar(slotByPrefix(slots, "column_size_c"), TPrimitiveType.BIGINT);
         assertArrayOfVarchar(slotByPrefix(slots, "dict_merge_c"));
+    }
+
+    @Test
+    public void testColumnSizeRequiresMetaHint() {
+        boolean rewriteSimpleAgg = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
+        try {
+            for (String fn : List.of("column_size", "column_compressed_size")) {
+                for (String sql : List.of(
+                        "select " + fn + "(k) from meta_slot_t",
+                        "select count(*), " + fn + "(k) from meta_slot_t",
+                        "select " + fn + "(k), count(k) from meta_slot_t",
+                        "select " + fn + "(k) from meta_slot_t where k > 1")) {
+                    assertRejected(sql, fn + " requires the [_META_] hint on the queried table");
+                }
+                assertRejected("select " + fn + "(k) from meta_slot_t [_META_] group by c",
+                        fn + " is only supported directly over the meta scan of a single table");
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(rewriteSimpleAgg);
+        }
+    }
+
+    private void assertRejected(String sql, String expectedMessage) {
+        SemanticException e = Assertions.assertThrows(SemanticException.class, () -> getFragmentPlan(sql), sql);
+        Assertions.assertTrue(e.getMessage().contains(expectedMessage), "for " + sql + " got: " + e.getMessage());
     }
 }
