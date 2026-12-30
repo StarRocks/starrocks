@@ -29,6 +29,7 @@
 #include "common/config_ingest_fwd.h"
 #include "common/logging.h"
 #include "storage/chunk_helper.h"
+#include "storage/datum_variant.h"
 #include "storage/lake/delta_writer.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/metacache.h"
@@ -38,6 +39,8 @@
 #include "storage/lake/test_util.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/tablet_schema.h"
+#include "storage/types.h"
+#include "storage/variant_tuple.h"
 
 namespace starrocks::lake {
 
@@ -628,6 +631,84 @@ TEST_F(LakeAutoIncrementPartialUpdateTest, test_partial_segment_stays_out_of_met
 
     // Half the keys are new, so the tablet ends up with 1.5 chunks worth of rows.
     EXPECT_EQ(kChunkSize + kChunkSize / 2, check(version, [](int c0, int c1, int c2) { return c1 > 0; }));
+}
+
+// A SPLIT child is handed its siblings' rows too, and its index can still resolve their keys to a rowset the split
+// pruned away. Publish must not look those locations up, and it did when all of the following held: the table is
+// ordered by a separate sort key (so the segment is read whole and the siblings' rows are masked, not skipped), the
+// load omits the AUTO_INCREMENT column, and it is published in a batch.
+TEST_F(LakeAutoIncrementPartialUpdateTest, test_batch_cross_publish_ignores_pruned_sibling_rows) {
+    constexpr int kOwnedLower = 3;
+    constexpr int kOwnedUpper = 9;
+    constexpr int kOwnedRows = kOwnedUpper - kOwnedLower;
+
+    recreate_schema(1);
+    // This tablet owns the keys [kOwnedLower, kOwnedUpper), and its segments are ordered by c2.
+    auto* schema_pb = _tablet_metadata->mutable_schema();
+    schema_pb->set_id(next_id());
+    schema_pb->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+    schema_pb->add_sort_key_idxes(2);
+    schema_pb->add_sort_key_unique_ids(schema_pb->column(2).unique_id());
+    auto set_bound = [](auto* bound, int value) {
+        VariantTuple tuple;
+        tuple.append(DatumVariant(get_type_info(LogicalType::TYPE_INT), Datum(value)));
+        tuple.to_proto(bound);
+    };
+    auto* range_pb = _tablet_metadata->mutable_range();
+    set_bound(range_pb->mutable_lower_bound(), kOwnedLower);
+    range_pb->set_lower_bound_included(true);
+    set_bound(range_pb->mutable_upper_bound(), kOwnedUpper);
+    range_pb->set_upper_bound_included(false);
+    _tablet_schema = TabletSchema::create(*schema_pb);
+    ASSERT_TRUE(_tablet_schema->has_separate_primary_sort_key());
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    ASSERT_OK(_tablet_mgr->create_schema_file(_tablet_metadata->id(), _tablet_metadata->schema()));
+
+    start_auto_increment_ids();
+    DeferOp clear_sync_point([]() {
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    const auto tablet_id = _tablet_metadata->id();
+
+    // What convert_txn_log_for_splitting leaves behind.
+    auto write_shared = [&](int64_t value_offset) {
+        auto txn_id = write_without_auto_increment_column(value_offset);
+        ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+        auto shared_log = std::make_shared<TxnLog>(*txn_log);
+        auto* rowset = shared_log->mutable_op_write()->mutable_rowset();
+        rowset->mutable_range()->CopyFrom(_tablet_metadata->range());
+        for (auto& segment_meta : *rowset->mutable_segment_metas()) {
+            segment_meta.set_shared(true);
+        }
+        CHECK_OK(_tablet_mgr->put_txn_log(shared_log));
+        return txn_id;
+    };
+
+    // v2 indexes every key, the siblings' included. v3 moves the owned keys to a rowset of their own.
+    ASSERT_OK(publish_single_version(tablet_id, 2, write_without_auto_increment_column(100)).status());
+    std::map<int, int> ids;
+    ASSERT_EQ(kChunkSize, check(2, [&](int c0, int c1, int c2) { return ids.emplace(c0, c1).second; }));
+    ASSERT_OK(publish_single_version(tablet_id, 3, write_shared(200)).status());
+
+    // The first rowset now holds live rows of the siblings only. Prune it as a split does; the index still has their
+    // keys.
+    {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, 3));
+        ASSERT_EQ(2, metadata->rowsets_size());
+        ASSERT_EQ(kOwnedRows, metadata->rowsets(0).num_dels());
+        auto pruned = std::make_shared<TabletMetadata>(*metadata);
+        pruned->mutable_rowsets()->DeleteSubrange(0, 1);
+        ASSERT_OK(_tablet_mgr->put_tablet_metadata(pruned));
+    }
+    ASSERT_EQ(kOwnedRows, check(3, [&](int c0, int c1, int c2) { return c1 == ids[c0] && c2 == c0 + 200; }));
+
+    std::vector<int64_t> txn_ids{write_shared(300), write_shared(400)};
+    ASSERT_OK(batch_publish(tablet_id, 3, 5, txn_ids).status());
+    ASSERT_EQ(kOwnedRows, check(5, [&](int c0, int c1, int c2) {
+                  return c0 >= kOwnedLower && c0 < kOwnedUpper && c1 == ids[c0] && c2 == c0 + 400;
+              }));
 }
 
 } // namespace starrocks::lake
