@@ -14,6 +14,14 @@
 
 #include <gtest/gtest.h>
 
+<<<<<<< HEAD
+=======
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
+#include "column/chunk_factory.h"
+#include "common/config_storage_fwd.h"
+#include "gutil/walltime.h"
+>>>>>>> f937e32 ([BugFix] Fail the publish when building the binlog of a rowset fails (#88977))
 #include "storage/binlog_test_base.h"
 #include "storage/chunk_helper.h"
 #include "storage/rowset/rowset_factory.h"
@@ -199,6 +207,62 @@ TEST_F(TabletBinlogTest, test_publish_out_of_order) {
         file_metas.push_back(it.second->file_meta());
     }
     verify_dup_key_multiple_versions(version_infos, _tablet->schema_hash_path(), file_metas);
+}
+
+// A version whose binlog can't be persisted must not be published without it, and publishing the same rowset again
+// must leave no gap in the binlog. Version 2 fails on a newly created binlog file, version 5 on the reused active one.
+TEST_F(TabletBinlogTest, test_retry_after_build_failure) {
+    std::vector<DupKeyVersionInfo> version_infos;
+    BinlogManager* binlog_manager = _tablet->binlog_manager();
+    auto fail_then_retry = [&](int64_t version) {
+        SCOPED_TRACE(version);
+        RowsetSharedPtr rowset;
+        create_rowset(_tablet, {10, 10}, &rowset);
+        size_t num_binlog_files = binlog_manager->alive_binlog_files().size();
+        {
+            constexpr const char* kPoint = "PosixWritableFile::sync:after_fdatasync";
+            SyncPoint::GetInstance()->SetCallBack(
+                    kPoint, [](void* arg) { *static_cast<Status*>(arg) = Status::IOError("injected sync error"); });
+            SyncPoint::GetInstance()->EnableProcessing();
+            DeferOp disarm([&]() {
+                SyncPoint::GetInstance()->ClearCallBack(kPoint);
+                SyncPoint::GetInstance()->DisableProcessing();
+            });
+            // the publish can be retried more than once before the disk recovers
+            for (int i = 0; i < 2; i++) {
+                auto st = _tablet->add_inc_rowset(rowset, version);
+                ASSERT_FALSE(st.ok());
+                ASSERT_FALSE(st.is_already_exist()) << st;
+                ASSERT_NE(std::string::npos, st.message().find("injected sync error")) << st;
+                ASSERT_EQ(version - 1, _tablet->max_version().second);
+                ASSERT_TRUE(_tablet->get_inc_rowset_by_version(Version(version, version)) == nullptr);
+                ASSERT_EQ(num_binlog_files, binlog_manager->alive_binlog_files().size());
+            }
+        }
+        ASSERT_OK(_tablet->add_inc_rowset(rowset, version));
+        version_infos.emplace_back(version, 2, 10, rowset->creation_time() * 1000000);
+    };
+
+    fail_then_retry(2);
+    ingest_random_binlog(_tablet, 3, 2, &version_infos);
+    fail_then_retry(5);
+    ingest_random_binlog(_tablet, 6, 5, &version_infos);
+
+    std::vector<BinlogFileMetaPBPtr> file_metas;
+    for (const auto& it : binlog_manager->alive_binlog_files()) {
+        file_metas.push_back(it.second->file_meta());
+    }
+    verify_dup_key_multiple_versions(version_infos, _tablet->schema_hash_path(), file_metas);
+
+    // the binlog files can also be recovered from disk for all of the versions
+    BinlogManager recovered(_tablet->tablet_id(), _tablet->schema_hash_path(), config::binlog_file_max_size,
+                            config::binlog_page_max_size, _tablet->tablet_schema()->compression_type(),
+                            std::make_shared<DupKeyRowsetFetcher>(*_tablet));
+    std::vector<int64_t> versions;
+    for (const auto& info : version_infos) {
+        versions.push_back(info.version);
+    }
+    ASSERT_OK(recovered.init(BinlogLsn(2, 0), versions));
 }
 
 TEST_F(TabletBinlogTest, test_load) {
