@@ -16,7 +16,9 @@ PROPERTIES ('replication_num' = '1');
 INSERT INTO t SELECT x, x % 11, if(x % 3 = 0 or x % 11 = 10, NULL, (x * 31) % 4001), if(x % 7 = 0 or x % 11 = 10, NULL, concat('s', (x * 7919) % 5003)), if(x % 5 = 0 or x % 11 = 10, NULL, x / 8.0) FROM table(generate_series(1, 20000)) s(x);
 
 select count(v), sum(v), min(v), max(v), round(avg(v), 6), ndv(v), count(distinct v), sum(distinct v) from t;
-select count(s), min(s), max(s), ndv(s), approx_count_distinct(s), ds_hll_count_distinct(s), ds_theta_count_distinct(s) from t;
+-- s has 5003 distinct values, more than the 4096 a theta sketch keeps, so its count is an estimate that depends on how
+-- the rows are split among sketches (tablets, drivers, aggregation stages): check the range, not the value.
+select count(s), min(s), max(s), ndv(s), approx_count_distinct(s), ds_hll_count_distinct(s), ds_theta_count_distinct(s) between 4750 and 5250 from t;
 select count(d), sum(d), min(d), max(d), round(avg(d), 6), round(variance(v), 2), round(stddev(d), 2) from t;
 select g, count(v), sum(v), min(v), max(v), round(avg(v), 6), ndv(v), count(s), min(s), max(s), ndv(s), sum(d), max(d) from t group by g order by g;
 select g, ds_hll_count_distinct(v), ds_theta_count_distinct(s), count(distinct s), round(variance(d), 2) from t group by g order by g;

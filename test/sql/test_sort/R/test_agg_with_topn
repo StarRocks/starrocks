@@ -1586,6 +1586,9 @@ select l_shipdate, l_partkey, l_linenumber, l_shipmode, l_comment, avg(l_extende
 drop table if exists lineitem;
 -- result:
 -- !result
+set chunk_size=4096;
+-- result:
+-- !result
 CREATE TABLE `t0` (
   `c0` int(11) NULL COMMENT "",
   `c1` varchar(20) NULL COMMENT "",

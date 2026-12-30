@@ -29,10 +29,10 @@
     {"group": "runtime_filter", "variable": "enable_join_runtime_filter_push_down", "default": "true", "values": ["false"]},
 
     {"group": "low_cardinality", "variable": "cbo_enable_low_cardinality_optimize", "default": "true", "values": ["false"],
-     "keep_default_if_calls": ["wait_global_dict_ready", "try_collect_dict_N_times", "assert_has_global_dict"]},
+     "keep_default_if_calls": ["wait_global_dict_ready", "try_collect_dict_N_times", "assert_has_global_dict", "wait_analyze_finish"]},
     {"group": "low_cardinality", "variable": "low_cardinality_optimize_v2", "default": "true", "values": ["false"],
      "requires": {"cbo_enable_low_cardinality_optimize": "true"},
-     "keep_default_if_calls": ["wait_global_dict_ready", "try_collect_dict_N_times", "assert_has_global_dict"],
+     "keep_default_if_calls": ["wait_global_dict_ready", "try_collect_dict_N_times", "assert_has_global_dict", "wait_analyze_finish"],
      "note": "The dictionary of an ARRAY<STRING> column is only collected with v2 on."},
 
     {"group": "optimizer", "variable": "new_planner_agg_stage", "default": "0", "values": ["1", "2", "3", "4"]},
