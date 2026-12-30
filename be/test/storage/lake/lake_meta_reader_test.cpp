@@ -370,6 +370,11 @@ TEST_F(LakeMetaReaderTest, test_extended_json_subfield_without_root_default_valu
 // literal, as it is in a numeric flat JSON sub-column, and the default holds the date written out. A boolean is no
 // date.
 TEST_F(LakeMetaReaderTest, test_extended_json_subfield_string_default_by_subfield_type) {
+    // See test_extended_json_subfield_inherits_root_default_value.
+    auto* tablet_mgr = ExecEnv::GetInstance()->lake_tablet_manager();
+    auto backup_lp = tablet_mgr->TEST_set_location_provider(_lp);
+    DeferOp restore_lp([&] { (void)tablet_mgr->TEST_set_location_provider(backup_lp); });
+
     struct Case {
         std::string json_default;
         TypeDescriptor subfield_type;
@@ -392,7 +397,7 @@ TEST_F(LakeMetaReaderTest, test_extended_json_subfield_string_default_by_subfiel
     for (const auto& c : cases) {
         SCOPED_TRACE(c.json_default + " as " + c.subfield_type.debug_string());
         auto metadata = generate_json_tablet_metadata(c.json_default);
-        ASSERT_OK(_tablet_mgr->put_tablet_metadata(*metadata));
+        ASSERT_OK(tablet_mgr->put_tablet_metadata(*metadata));
 
         std::vector<ColumnAccessPathPtr> paths;
         paths.emplace_back(make_extended_json_path("j", "f2", c.subfield_type));
