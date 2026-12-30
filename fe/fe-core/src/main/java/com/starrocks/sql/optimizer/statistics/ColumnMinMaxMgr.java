@@ -140,7 +140,11 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
         return Optional.empty();
     }
 
+<<<<<<< HEAD
     // The number of tablets the [_META_] scan of genMinMaxSql reads: the latest base index of every
+=======
+    // The number of tablets a whole-table [_META_] scan reads: the queryable base index of every
+>>>>>>> 81f81d0 ([BugFix] Limit the tablets of a table whose global dictionary is collected (#88544))
     // physical partition (see MetaScanNode#computeRangeLocations). Walks all partitions, so only call it when
     // a collection is about to run.
     @VisibleForTesting
