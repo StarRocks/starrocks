@@ -1579,12 +1579,6 @@ public class FunctionSet {
                     Lists.newArrayList(type), arrayType, arrayType,
                     false, true, false));
         }
-<<<<<<< HEAD
-        addBuiltin(AggregateFunction.createBuiltin(FunctionSet.ARRAY_AGG_DISTINCT,
-                Lists.newArrayList(Type.TIME), Type.ARRAY_DATETIME, Type.ARRAY_DATETIME,
-                false, true, false));
-=======
->>>>>>> 0353fd3 ([BugFix] Drop the array_agg_distinct and map_agg TIME overloads the BE never implemented (#88940))
     }
 
     private void registerBuiltinMapAggFunction() {
@@ -1604,18 +1598,6 @@ public class FunctionSet {
                     Lists.newArrayList(keyType, Type.ANY_ELEMENT), Type.ANY_MAP, null,
                     false, false, false));
         }
-<<<<<<< HEAD
-        addBuiltin(AggregateFunction.createBuiltin(FunctionSet.MAP_AGG,
-                Lists.newArrayList(Type.TIME, Type.ANY_ELEMENT), Type.ANY_MAP, null,
-=======
-    }
-
-    private void registerBuiltinSumMapFunction() {
-        // sum_map takes a MAP as input and returns a MAP with summed values
-        addBuiltin(AggregateFunction.createBuiltin(FunctionSet.SUM_MAP,
-                Lists.newArrayList(AnyMapType.ANY_MAP), AnyMapType.ANY_MAP, null,
->>>>>>> 0353fd3 ([BugFix] Drop the array_agg_distinct and map_agg TIME overloads the BE never implemented (#88940))
-                false, false, false));
     }
 
     private void registerBuiltinArrayUniqueAggFunction() {

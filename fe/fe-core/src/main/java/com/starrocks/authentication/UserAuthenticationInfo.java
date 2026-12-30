@@ -41,12 +41,14 @@ public class UserAuthenticationInfo implements Writable {
     @Expose(serialize = false)
     private boolean isAnyHost;
     @Expose(serialize = false)
-    protected PatternMatcher userPattern;
-    @Expose(serialize = false)
     protected PatternMatcher hostPattern;
 
+    /**
+     * Match the user name literally. Unlike the host, a user name is not a pattern: '_' is an ordinary
+     * character in it, so 'a_c' must not match a login as 'abc'.
+     */
     public boolean matchUser(String remoteUser) {
-        return isAnyUser || userPattern.match(remoteUser);
+        return isAnyUser || origUser.equals(remoteUser);
     }
 
     public boolean matchHost(String remoteHost) {
@@ -56,7 +58,6 @@ public class UserAuthenticationInfo implements Writable {
     public void analyze() throws AuthenticationException {
         isAnyUser = origUser.equals(ANY_USER);
         isAnyHost = origHost.equals(ANY_HOST);
-        userPattern = PatternMatcher.createMysqlPattern(origUser, CaseSensibility.USER.getCaseSensibility());
         hostPattern = PatternMatcher.createMysqlPattern(origHost, CaseSensibility.HOST.getCaseSensibility());
     }
 
