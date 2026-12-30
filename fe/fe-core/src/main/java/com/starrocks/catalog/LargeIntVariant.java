@@ -17,6 +17,7 @@ package com.starrocks.catalog;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.Int128;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
 
 import java.math.BigInteger;
 
@@ -83,5 +84,10 @@ public class LargeIntVariant extends Variant {
     @Override
     public int hashCode() {
         return value.hashCode();
+    }
+
+    LargeIntVariant(Type type, Int128 value) {
+        super(type);
+        this.value = value;
     }
 }

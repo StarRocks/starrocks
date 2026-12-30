@@ -49,6 +49,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.Pair;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.io.Writable;
 import com.starrocks.common.util.LeaderDaemon;
@@ -56,11 +57,23 @@ import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.RecoverInfo;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.CatalogRecycleBinPB;
+import com.starrocks.persist.proto.PartitionPB;
+import com.starrocks.persist.proto.RecycleDatabaseInfoPB;
+import com.starrocks.persist.proto.RecycleMaterializedIndexInfoPB;
+import com.starrocks.persist.proto.RecyclePartitionInfoPB;
+import com.starrocks.persist.proto.RecycleTableInfoPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.thrift.TStorageMedium;
@@ -70,6 +83,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -1530,6 +1544,16 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
     }
 
     @VisibleForTesting
+    synchronized RecycleDatabaseInfo getRecycleDatabaseInfo(long dbId) {
+        return idToDatabase.get(dbId);
+    }
+
+    @VisibleForTesting
+    synchronized RecycleMaterializedIndexInfo getRecycleMaterializedIndexInfo(long indexId) {
+        return idToIndex.get(indexId);
+    }
+
+    @VisibleForTesting
     synchronized boolean isDeletingPartition(long id) {
         RecyclePartitionInfo info = getRecyclePartitionInfo(id);
         return info != null && asyncDeleteForPartitions.get(info) != null;
@@ -1615,8 +1639,27 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
             return recoverable;
         }
 
+        public RecycleDatabaseInfoPB toProto() {
+            RecycleDatabaseInfoPB.Builder builder = RecycleDatabaseInfoPB.newBuilder().setRecoverable(recoverable);
+            if (db != null) {
+                builder.setDatabase(db.toProto());
+            }
+            if (tableNames != null) {
+                builder.addAllTableNames(tableNames);
+            }
+            return builder.build();
+        }
 
-
+        public static RecycleDatabaseInfo fromProto(RecycleDatabaseInfoPB pb) {
+            RecycleDatabaseInfo info = new RecycleDatabaseInfo();
+            Preconditions.checkArgument(pb.hasDatabase(), "missing recycled database definition");
+            info.db = Database.fromProto(pb.getDatabase());
+            info.tableNames.addAll(pb.getTableNamesList());
+            if (pb.hasRecoverable()) {
+                info.recoverable = pb.getRecoverable();
+            }
+            return info;
+        }
     }
 
     static class RecycleTableInfo implements Writable {
@@ -1657,8 +1700,60 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
             return recoverable;
         }
 
+        /** Image v3 form: the table as TablePB, which carries no partitions, plus its partitions. */
+        public RecycleTableInfoPB toProto() throws IOException {
+            RecycleTableInfoPB.Builder builder = RecycleTableInfoPB.newBuilder()
+                    .setDbId(dbId)
+                    .setRecoverable(recoverable);
+            if (table != null) {
+                builder.setTable(table.toProto());
+            }
+            if (table instanceof OlapTable) {
+                OlapTable olapTable = (OlapTable) table;
+                for (Partition partition : olapTable.getPartitions()) {
+                    builder.addPartitions(partition.toProto());
+                }
+                for (Partition partition : olapTable.getTempPartitions()) {
+                    builder.addTempPartitions(partition.toProto());
+                }
+            }
+            return builder.build();
+        }
 
+        public static RecycleTableInfo fromProto(RecycleTableInfoPB pb) throws IOException {
+            RecycleTableInfo info = new RecycleTableInfo();
+            info.dbId = pb.getDbId();
+            if (pb.hasRecoverable()) {
+                info.recoverable = pb.getRecoverable();
+            }
+            Preconditions.checkArgument(pb.hasTable(), "missing recycled table in database %s", info.dbId);
+            Table table = Table.fromProto(pb.getTable());
+            info.table = table;
+            Preconditions.checkArgument(table instanceof OlapTable ||
+                    (pb.getPartitionsCount() == 0 && pb.getTempPartitionsCount() == 0),
+                    "partitions on recycled table %s of type %s", table.getId(), table.getType());
+            if (table instanceof OlapTable) {
+                OlapTable olapTable = (OlapTable) table;
+                for (PartitionPB partition : pb.getPartitionsList()) {
+                    loadPartition(olapTable, partition, false);
+                }
+                for (PartitionPB partition : pb.getTempPartitionsList()) {
+                    loadPartition(olapTable, partition, true);
+                }
+            }
+            return info;
+        }
 
+        private static void loadPartition(OlapTable table, PartitionPB pb, boolean temp) {
+            Preconditions.checkArgument(!pb.getName().isEmpty(), "missing name of partition %s in recycled table %s",
+                    pb.getId(), table.getId());
+            Partition partition = Partition.fromProto(pb);
+            if (temp) {
+                table.addTempPartition(partition);
+            } else {
+                table.addPartitionForImageLoad(partition);
+            }
+        }
     }
 
     public synchronized List<Long> getAllDbIds() {
@@ -1716,24 +1811,11 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
 
     public void load(SRMetaBlockReader reader) throws IOException, SRMetaBlockException, SRMetaBlockEOFException {
         physicalPartitionIdToPartitionId.clear();
-        reader.readCollection(RecycleDatabaseInfo.class, recycleDatabaseInfo -> {
-            idToDatabase.put(recycleDatabaseInfo.db.getId(), recycleDatabaseInfo);
-        });
+        reader.readCollection(RecycleDatabaseInfo.class, this::loadDatabaseInfo);
 
-        reader.readCollection(RecycleTableInfo.class, recycleTableInfo -> {
-            idToTableInfo.put(recycleTableInfo.dbId, recycleTableInfo.table.getId(), recycleTableInfo);
-            if (recycleTableInfo.getTable().isTemporaryTable()) {
-                // As recycleTable keeps it, also when an older version recycled it under its name or as recoverable.
-                recycleTableInfo.setRecoverable(false);
-            } else {
-                nameToTableInfo.put(recycleTableInfo.getDbId(), recycleTableInfo.getTable().getName(),
-                        recycleTableInfo);
-            }
-        });
+        reader.readCollection(RecycleTableInfo.class, this::loadTableInfo);
 
-        reader.readCollection(RecyclePartitionInfoV2.class, recyclePartitionInfo -> {
-            putPartitionToRecycleBin(recyclePartitionInfo);
-        });
+        reader.readCollection(RecyclePartitionInfoV2.class, this::putPartitionToRecycleBin);
 
         idToRecycleTime = (Map<Long, Long>) reader.readJson(new TypeToken<Map<Long, Long>>() {
         }.getType());
@@ -1742,13 +1824,127 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
         // this field existed ends earlier, so the read throws SRMetaBlockEOFException -- treat that as
         // "no recycled indexes" and continue.
         try {
-            reader.readCollection(RecycleMaterializedIndexInfo.class, info -> {
-                idToIndex.put(info.getIndexId(), info);
-            });
+            reader.readCollection(RecycleMaterializedIndexInfo.class, this::loadIndexInfo);
         } catch (SRMetaBlockEOFException e) {
             LOG.info("No recycled materialized indexes in image (older format), skip");
         }
 
+        finishLoad();
+    }
+
+    /** Image v3 stores each recycled object list in its own section, in v2 order. */
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.CATALOG_RECYCLE_BIN_DB)) {
+            writer.writeManager(CatalogRecycleBinPB.newBuilder()
+                    .putAllIdToRecycleTime(ProtoMaps.withoutNullValues(idToRecycleTime)).build());
+            for (RecycleDatabaseInfo info : idToDatabase.values()) {
+                writer.writeEntry(info.toProto());
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.CATALOG_RECYCLE_BIN_TABLE)) {
+            for (Map<Long, RecycleTableInfo> tables : idToTableInfo.rowMap().values()) {
+                for (RecycleTableInfo info : tables.values()) {
+                    writer.writeEntry(info.toProto());
+                }
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.CATALOG_RECYCLE_BIN_PARTITION)) {
+            for (RecyclePartitionInfo info : idToPartition.values()) {
+                writer.writeEntry(persistedForm(info).toProto());
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.CATALOG_RECYCLE_BIN_INDEX)) {
+            for (RecycleMaterializedIndexInfo info : idToIndex.values()) {
+                writer.writeEntry(info.toProto());
+            }
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(
+                Pair.create(SectionId.CATALOG_RECYCLE_BIN_DB, this::loadDatabaseSection),
+                Pair.create(SectionId.CATALOG_RECYCLE_BIN_TABLE, this::loadTableSection),
+                Pair.create(SectionId.CATALOG_RECYCLE_BIN_PARTITION, this::loadPartitionSection),
+                Pair.create(SectionId.CATALOG_RECYCLE_BIN_INDEX, this::loadIndexSection));
+    }
+
+    private void loadDatabaseSection(SectionReader reader) throws IOException {
+        physicalPartitionIdToPartitionId.clear();
+        CatalogRecycleBinPB pb = reader.readManager(CatalogRecycleBinPB.parser());
+        idToRecycleTime = Maps.newHashMap(pb.getIdToRecycleTimeMap());
+        reader.readEntries(RecycleDatabaseInfoPB.parser(),
+                entry -> loadDatabaseInfo(RecycleDatabaseInfo.fromProto(entry)));
+    }
+
+    private void loadTableSection(SectionReader reader) throws IOException {
+        try {
+            reader.readEntries(RecycleTableInfoPB.parser(), entry -> {
+                try {
+                    loadTableInfo(RecycleTableInfo.fromProto(entry));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    private void loadPartitionSection(SectionReader reader) throws IOException {
+        try {
+            reader.readEntries(RecyclePartitionInfoPB.parser(), entry -> {
+                try {
+                    putPartitionToRecycleBin(RecyclePartitionInfo.fromProto(entry));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    private void loadIndexSection(SectionReader reader) throws IOException {
+        reader.readEntries(RecycleMaterializedIndexInfoPB.parser(),
+                entry -> loadIndexInfo(RecycleMaterializedIndexInfo.fromProto(entry)));
+        finishLoad();
+    }
+
+    // RecyclePartitionInfoV1 predates the RecyclePartitionInfoV2 hierarchy and is written in its
+    // RecycleRangePartitionInfo form.
+    private static RecyclePartitionInfo persistedForm(RecyclePartitionInfo recyclePartitionInfo) {
+        if (recyclePartitionInfo instanceof RecyclePartitionInfoV1) {
+            RecyclePartitionInfoV1 recyclePartitionInfoV1 = (RecyclePartitionInfoV1) recyclePartitionInfo;
+            return new RecycleRangePartitionInfo(
+                    recyclePartitionInfoV1.dbId, recyclePartitionInfoV1.tableId, recyclePartitionInfoV1.partition,
+                    recyclePartitionInfoV1.range, recyclePartitionInfoV1.dataProperty,
+                    recyclePartitionInfoV1.replicationNum,
+                    null);
+        }
+        return recyclePartitionInfo;
+    }
+
+    private void loadDatabaseInfo(RecycleDatabaseInfo recycleDatabaseInfo) {
+        idToDatabase.put(recycleDatabaseInfo.db.getId(), recycleDatabaseInfo);
+    }
+
+    private void loadTableInfo(RecycleTableInfo recycleTableInfo) {
+        idToTableInfo.put(recycleTableInfo.dbId, recycleTableInfo.table.getId(), recycleTableInfo);
+        if (recycleTableInfo.getTable().isTemporaryTable()) {
+            // As recycleTable keeps it, also when an older version recycled it under its name or as recoverable.
+            recycleTableInfo.setRecoverable(false);
+        } else {
+            nameToTableInfo.put(recycleTableInfo.getDbId(), recycleTableInfo.getTable().getName(),
+                    recycleTableInfo);
+        }
+    }
+
+    private void loadIndexInfo(RecycleMaterializedIndexInfo info) {
+        idToIndex.put(info.getIndexId(), info);
+    }
+
+    /** The post-load steps shared by the v2 and v3 image loads. */
+    private void finishLoad() {
         if (!isCheckpointThread()) {
             // add tablet in Recycle bin to TabletInvertedIndex
             addTabletToInvertedIndex();

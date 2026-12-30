@@ -47,9 +47,10 @@ public:
                            bool exception_if_failed = false);
 
 private:
+    // parent: the cast of an ARRAY, MAP or STRUCT that this one casts an element of
     static StatusOr<Expr*> create_cast_expr(ObjectPool* pool, const TypeDescriptor& from_type,
                                             const TypeDescriptor& cast_type, bool allow_throw_exception,
-                                            bool cast_by_name = false, bool check_decimal_precision = false);
+                                            bool cast_by_name = false, const TExprNode* parent = nullptr);
     static StatusOr<Expr*> create_cast_expr(ObjectPool* pool, const TExprNode& node, const TypeDescriptor& from_type,
                                             const TypeDescriptor& to_type, bool allow_throw_exception);
     static Expr* create_json_to_complex_type_cast(ObjectPool* pool, const TExprNode& node, LogicalType from_type,

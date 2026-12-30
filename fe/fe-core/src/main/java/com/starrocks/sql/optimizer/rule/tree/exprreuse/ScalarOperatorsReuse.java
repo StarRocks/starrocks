@@ -255,7 +255,7 @@ public class ScalarOperatorsReuse {
         public ScalarOperator visitCastOperator(CastOperator operator, Void context) {
             CastOperator newOperator = new CastOperator(operator.getType(),
                     operator.getChild(0).accept(this, null),
-                    operator.isImplicit());
+                    operator.isImplicit(), operator.keepsDecimalOverflow());
             return tryRewrite(newOperator);
         }
 

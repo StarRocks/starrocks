@@ -372,6 +372,11 @@ public class ExecExprTest {
         TExprNode implicit = new TExprNode();
         new ExecCast(decimal52, bigint, true).toThrift(implicit);
         assertFalse(implicit.isSetCast_decimal_check_precision());
+        assertFalse(implicit.isSetCast_keep_decimal_overflow());
+
+        TExprNode keepsOverflow = new TExprNode();
+        new ExecCast(decimal52, bigint, true, true).clone().toThrift(keepsOverflow);
+        assertTrue(keepsOverflow.isCast_keep_decimal_overflow());
     }
 
     @Test

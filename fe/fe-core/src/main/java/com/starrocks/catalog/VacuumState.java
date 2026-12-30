@@ -15,6 +15,7 @@
 package com.starrocks.catalog;
 
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.proto.VacuumStatePB;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -146,5 +147,37 @@ public class VacuumState {
         nextProposeStartVersion = 0;
         passStartVersion = 0;
         passStartIndexIds = new HashSet<>();
+    }
+
+    public VacuumStatePB toProto() {
+        return VacuumStatePB.newBuilder()
+                .setToDeleteLow(toDeleteLow)
+                .setToDeleteHigh(toDeleteHigh)
+                .setNextProposeStartVersion(nextProposeStartVersion)
+                .setPassStartVersion(passStartVersion)
+                .addAllPassStartIndexIds(passStartIndexIds)
+                .setMinRetainedVersion(minRetainedVersion)
+                .build();
+    }
+
+    public static VacuumState fromProto(VacuumStatePB pb) {
+        VacuumState state = new VacuumState();
+        if (pb.hasToDeleteLow()) {
+            state.toDeleteLow = pb.getToDeleteLow();
+        }
+        if (pb.hasToDeleteHigh()) {
+            state.toDeleteHigh = pb.getToDeleteHigh();
+        }
+        if (pb.hasNextProposeStartVersion()) {
+            state.nextProposeStartVersion = pb.getNextProposeStartVersion();
+        }
+        if (pb.hasPassStartVersion()) {
+            state.passStartVersion = pb.getPassStartVersion();
+        }
+        state.passStartIndexIds = new HashSet<>(pb.getPassStartIndexIdsList());
+        if (pb.hasMinRetainedVersion()) {
+            state.minRetainedVersion = pb.getMinRetainedVersion();
+        }
+        return state;
     }
 }

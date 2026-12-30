@@ -600,6 +600,9 @@ public final class ExprToThrift {
                     msg.isCast_struct_by_name())) {
                 msg.setCast_decimal_check_precision(true);
             }
+            if (node.keepsDecimalOverflow()) {
+                msg.setCast_keep_decimal_overflow(true);
+            }
             return null;
         }
 

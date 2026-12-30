@@ -32,8 +32,10 @@ public final class ProtoInstanceAssertions {
                     "warehouse")),
             Map.entry("DistributionInfoPB", List.of("hash", "random", "")),
             Map.entry("PartitionInfoPB", List.of("", "range", "list", "expression_range", "expression_range_v2")),
+            Map.entry("RecyclePartitionInfoPB", List.of("range", "range", "", "", "", "")),
             Map.entry("TablePB", List.of("mysql", "olap", "external_olap", "view", "es", "hive", "iceberg", "hudi", "jdbc",
                     "materialized_view", "lake", "file", "lake_materialized_view")),
+            Map.entry("TabletPB", List.of("local", "lake")),
             Map.entry("TvrVersionRangePB", List.of("", "")),
             Map.entry("FunctionPB", List.of(
                     "scalar", "aggregate", "table", "sql")),
@@ -41,7 +43,9 @@ public final class ProtoInstanceAssertions {
                     "spark_resource", "hive_resource", "iceberg_resource", "hudi_resource", "odbc_catalog_resource",
                     "jdbc_resource")),
             Map.entry("TypePB", List.of(
-                    "scalar", "array", "map", "struct", "", "", "")));
+                    "scalar", "array", "map", "struct", "", "", "")),
+            Map.entry("VariantPB", List.of("bool_value", "int_value", "large_int_value", "string_value", "date",
+                    "decimal_value", "", "", "", "string_bytes")));
 
     private ProtoInstanceAssertions() {
     }
