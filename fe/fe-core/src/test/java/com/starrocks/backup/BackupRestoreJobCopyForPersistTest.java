@@ -17,17 +17,66 @@ package com.starrocks.backup;
 import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.ColumnId;
+import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.RandomDistributionInfo;
+import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.FeConstants;
 import com.starrocks.persist.ColocatePersistInfo;
 import com.starrocks.persist.TableRefPersist;
+import com.starrocks.sql.ast.AggregateType;
+import com.starrocks.sql.ast.KeysType;
+import com.starrocks.thrift.TStorageType;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.reflect.Field;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
 public class BackupRestoreJobCopyForPersistTest {
+    @Test
+    public void testBackupMetaGeoRoundTrip(@TempDir Path dir) throws Exception {
+        var geography = GeoType.createGeographyType("OGC:CRS84");
+        var geometry = GeoType.createGeometryType("EPSG:03857");
+        var custom = GeoType.createGeometryType("LOCAL:GRID");
+        List<Column> columns = List.of(
+                new Column("k", IntegerType.INT, true, null, null, false, null, "", 1),
+                new Column("g", geography, false, AggregateType.NONE, null, true, null, "", 2),
+                new Column("shape", geometry, false, AggregateType.NONE, null, true, null, "", 3),
+                new Column("local_shape", custom, false, AggregateType.NONE, null, true, null, "", 4));
+        columns.get(2).setColumnId(ColumnId.create("original_shape"));
+        var table = new OlapTable(10L, "geo_table", columns, KeysType.DUP_KEYS, new SinglePartitionInfo(),
+                new RandomDistributionInfo(1));
+        table.setBaseIndexMetaId(20L);
+        table.setIndexMeta(20L, table.getName(), columns, 0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+
+        Path file = dir.resolve("backup.meta");
+        new BackupMeta(List.of(table)).writeToFile(file.toFile());
+        BackupMeta restored = BackupMeta.fromFile(file.toString(), FeConstants.STARROCKS_META_VERSION);
+        var reopened = Assertions.assertInstanceOf(OlapTable.class, restored.getTable(table.getName()));
+        Assertions.assertSame(reopened, restored.getTable(table.getId()));
+        Assertions.assertEquals(columns.size(), reopened.getBaseSchema().size());
+        for (int i = 0; i < columns.size(); i++) {
+            Column expected = columns.get(i);
+            Column actual = reopened.getBaseSchema().get(i);
+            Assertions.assertEquals(expected.getColumnId(), actual.getColumnId());
+            Assertions.assertEquals(expected.getUniqueId(), actual.getUniqueId());
+            Assertions.assertEquals(expected.isAllowNull(), actual.isAllowNull());
+            Assertions.assertEquals(expected.getType().getPrimitiveType(), actual.getType().getPrimitiveType());
+            if (expected.getType() instanceof GeoType expectedGeo) {
+                GeoType actualGeo = Assertions.assertInstanceOf(GeoType.class, actual.getType());
+                Assertions.assertEquals(expectedGeo.getGeoDescriptor(), actualGeo.getGeoDescriptor());
+            }
+        }
+    }
+
     @Test
     public void testBackupJobCopyForPersist() throws Exception {
         BackupJob job = new BackupJob();

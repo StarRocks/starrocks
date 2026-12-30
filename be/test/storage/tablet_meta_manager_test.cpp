@@ -186,6 +186,7 @@ TEST_F(TabletMetaManagerTest, checkpoint_preserves_geo_in_historical_schema_vers
 
 TEST_F(TabletMetaManagerTest, geo_metadata_round_trips_through_file_memory_and_bytes) {
     auto pb = geo_tablet_meta();
+    pb.mutable_schema()->set_next_column_unique_id(4);
     auto tablet_meta = TabletMeta::create();
     auto schema = TabletSchema::create(pb.schema());
     const GeoTypeDescriptor geography{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84",
@@ -206,9 +207,21 @@ TEST_F(TabletMetaManagerTest, geo_metadata_round_trips_through_file_memory_and_b
     ASSERT_OK(from_file.create_from_file(path));
     ASSERT_OK(from_memory.create_from_memory(framed));
     ASSERT_OK(from_bytes.deserialize(raw));
+    TabletMeta repeated;
+    ASSERT_OK(repeated.create_from_file(path));
+    EXPECT_EQ(from_file.tablet_schema_ptr().get(), repeated.tablet_schema_ptr().get());
     for (const auto* loaded : {&from_file, &from_memory, &from_bytes}) {
         const auto& schema = loaded->tablet_schema();
         ASSERT_EQ(3, schema.num_columns());
+        EXPECT_EQ(4, schema.next_column_unique_id());
+        EXPECT_EQ(TYPE_INT, schema.column(0).type());
+        EXPECT_EQ(nullptr, schema.column(0).geo_descriptor());
+        EXPECT_EQ(1, schema.column(0).unique_id());
+        EXPECT_FALSE(schema.column(0).is_nullable());
+        EXPECT_EQ(2, schema.column(1).unique_id());
+        EXPECT_FALSE(schema.column(1).is_nullable());
+        EXPECT_EQ(3, schema.column(2).unique_id());
+        EXPECT_TRUE(schema.column(2).is_nullable());
         ASSERT_EQ(TYPE_GEOGRAPHY, schema.column(2).type());
         ASSERT_EQ(TYPE_GEOMETRY, schema.column(1).type());
         ASSERT_NE(nullptr, schema.column(2).geo_descriptor());
@@ -216,6 +229,59 @@ TEST_F(TabletMetaManagerTest, geo_metadata_round_trips_through_file_memory_and_b
         EXPECT_EQ(geography, *schema.column(2).geo_descriptor());
         EXPECT_EQ(GeoTypeDescriptor::from_protobuf(pb.schema().column(1).geo()), *schema.column(1).geo_descriptor());
     }
+}
+
+TEST_F(TabletMetaManagerTest, geo_header_reopen_preserves_distinct_crs_with_same_srid) {
+    auto meta_pb = geo_tablet_meta();
+    meta_pb.mutable_schema()->set_id(50732);
+    meta_pb.mutable_schema()->mutable_column(1)->set_is_nullable(true);
+    const auto resident_path = _data_dir->path() + "/resident.hdr";
+    ASSERT_OK(TabletMeta::save(resident_path, meta_pb));
+    TabletMeta resident;
+    ASSERT_OK(resident.create_from_file(resident_path));
+
+    const GeoTypeDescriptor incoming_desc{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857};
+    *meta_pb.mutable_schema()->mutable_column(1)->mutable_geo() = incoming_desc.to_protobuf();
+    TabletMeta incoming;
+    incoming.init_from_pb(&meta_pb, false);
+    const auto incoming_path = _data_dir->path() + "/incoming.hdr";
+    ASSERT_OK(incoming.save(incoming_path));
+
+    std::ifstream file(incoming_path, std::ios::binary);
+    ASSERT_TRUE(file);
+    std::string framed(std::istreambuf_iterator<char>{file}, {});
+    TabletMeta from_memory;
+    ASSERT_OK(from_memory.create_from_memory(framed));
+    ASSERT_NE(nullptr, from_memory.tablet_schema().column(1).geo_descriptor());
+    EXPECT_EQ(incoming_desc, *from_memory.tablet_schema().column(1).geo_descriptor());
+
+    TabletMeta reopened;
+    ASSERT_OK(reopened.create_from_file(incoming_path));
+    EXPECT_NE(resident.tablet_schema_ptr().get(), reopened.tablet_schema_ptr().get());
+    const auto* descriptor = reopened.tablet_schema().column(1).geo_descriptor();
+    ASSERT_NE(nullptr, descriptor);
+    EXPECT_EQ(incoming_desc.crs, descriptor->crs) << "descriptor after header reopen";
+    EXPECT_EQ(incoming_desc, *descriptor);
+    const GeoTypeDescriptor resident_desc{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857};
+    ASSERT_NE(nullptr, resident.tablet_schema().column(1).geo_descriptor());
+    EXPECT_EQ(resident_desc, *resident.tablet_schema().column(1).geo_descriptor());
+
+    const auto resaved_path = _data_dir->path() + "/resaved.hdr";
+    ASSERT_OK(reopened.save(resaved_path));
+    std::ifstream resaved_file(resaved_path, std::ios::binary);
+    ASSERT_TRUE(resaved_file);
+    std::string resaved_bytes(std::istreambuf_iterator<char>{resaved_file}, {});
+    TabletMeta resaved;
+    ASSERT_OK(resaved.create_from_memory(resaved_bytes));
+    const auto* resaved_desc = resaved.tablet_schema().column(1).geo_descriptor();
+    ASSERT_NE(nullptr, resaved_desc);
+    EXPECT_EQ(incoming_desc.crs, resaved_desc->crs) << "descriptor in independently read resaved header";
+    EXPECT_EQ(incoming_desc, *resaved_desc);
+
+    std::ifstream original_file(incoming_path, std::ios::binary);
+    ASSERT_TRUE(original_file);
+    std::string original_bytes(std::istreambuf_iterator<char>{original_file}, {});
+    EXPECT_EQ(framed, original_bytes) << "original header bytes after reopen and resave";
 }
 
 TEST_F(TabletMetaManagerTest, reads_legacy_non_geo_schema_without_geo_field) {

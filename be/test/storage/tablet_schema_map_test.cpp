@@ -19,6 +19,8 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -267,6 +269,53 @@ TEST_F(TabletSchemaMapTest, test_get_erase) {
     schema_map.erase(1);
     auto get_schema_3 = schema_map.get(1);
     ASSERT_TRUE(get_schema_3 == nullptr);
+}
+
+TEST_F(TabletSchemaMapTest, test_emplace_preserves_geo_descriptors) {
+    TabletSchemaMap schema_map;
+    auto resident_pb = _gen_schema_pb(1, 1);
+    resident_pb.set_keys_type(DUP_KEYS);
+    resident_pb.set_next_column_unique_id(2);
+    auto* value = resident_pb.add_column();
+    value->set_unique_id(1);
+    value->set_name("shape");
+    value->set_type("GEOMETRY");
+    value->set_is_nullable(true);
+    const GeoTypeDescriptor geometry{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857};
+    *value->mutable_geo() = geometry.to_protobuf();
+    const auto [resident, inserted] = schema_map.emplace(resident_pb);
+    ASSERT_TRUE(inserted);
+
+    const auto equivalent = TabletSchema::create(resident_pb);
+    EXPECT_EQ(resident.get(), schema_map.emplace(resident_pb).first.get());
+    EXPECT_EQ(resident.get(), schema_map.emplace(equivalent).first.get());
+
+    const GeoTypeDescriptor different[] = {
+            {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857},
+            {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", std::nullopt},
+            {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84", 4326},
+    };
+    for (const auto& descriptor : different) {
+        SCOPED_TRACE(descriptor.crs + " SRID=" + (descriptor.srid ? std::to_string(*descriptor.srid) : "absent"));
+        const bool geography = descriptor.logical_type == GEO_LOGICAL_TYPE_GEOGRAPHY;
+        auto incoming_pb = resident_pb;
+        auto* incoming_value = incoming_pb.mutable_column(1);
+        incoming_value->set_type(geography ? "GEOGRAPHY" : "GEOMETRY");
+        *incoming_value->mutable_geo() = descriptor.to_protobuf();
+        const auto incoming = TabletSchema::create(incoming_pb);
+        for (const auto& schema : {schema_map.emplace(incoming_pb).first, schema_map.emplace(incoming).first}) {
+            EXPECT_NE(resident.get(), schema.get());
+            const auto& column = schema->column(1);
+            EXPECT_EQ(geography ? TYPE_GEOGRAPHY : TYPE_GEOMETRY, column.type());
+            EXPECT_EQ(value->unique_id(), column.unique_id());
+            EXPECT_TRUE(column.is_nullable());
+            ASSERT_NE(nullptr, column.geo_descriptor());
+            EXPECT_EQ(descriptor, *column.geo_descriptor());
+        }
+    }
+    EXPECT_EQ(resident.get(), schema_map.emplace(resident_pb).first.get());
+    ASSERT_NE(nullptr, resident->column(1).geo_descriptor());
+    EXPECT_EQ(geometry, *resident->column(1).geo_descriptor());
 }
 
 // emplace() checks the column unique ids of a cached schema after releasing the shard lock. The check reads every

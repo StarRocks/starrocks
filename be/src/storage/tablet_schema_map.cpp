@@ -36,11 +36,24 @@ bool TabletSchemaMap::check_schema_unique_id(const TabletSchemaPB& schema_pb, co
         return false;
     }
 
-    for (size_t i = 0; i < schema_ptr->num_columns(); ++i) {
-        int32_t pb_unique_id = schema_pb.column(i).unique_id();
-        int32_t unique_id = schema_ptr->column(i).unique_id();
-        if (pb_unique_id != unique_id) {
+    const auto& columns = schema_ptr->columns();
+    for (size_t i = 0; i < columns.size(); ++i) {
+        const auto& pb_column = schema_pb.column(i);
+        const auto& column = columns[i];
+        if (pb_column.unique_id() != column.unique_id()) {
             return false;
+        }
+        const auto* geo = column.geo_descriptor();
+        if (UNLIKELY(pb_column.has_geo() || geo != nullptr)) {
+            if (!pb_column.has_geo() || geo == nullptr) {
+                return false;
+            }
+            const auto& pb_geo = pb_column.geo();
+            if (pb_geo.logical_type() != geo->logical_type || pb_geo.edge_algorithm() != geo->edge_algorithm ||
+                pb_geo.crs() != geo->crs || pb_geo.has_srid() != geo->srid.has_value() ||
+                (pb_geo.has_srid() && pb_geo.srid() != *geo->srid)) {
+                return false;
+            }
         }
     }
 
@@ -53,8 +66,17 @@ bool TabletSchemaMap::check_schema_unique_id(const TabletSchemaCSPtr& in_schema,
         return false;
     }
 
-    for (auto i = 0; i < in_schema->num_columns(); i++) {
-        if (in_schema->column(i).unique_id() != ori_schema->column(i).unique_id()) {
+    const auto& in_columns = in_schema->columns();
+    const auto& ori_columns = ori_schema->columns();
+    for (size_t i = 0; i < in_columns.size(); ++i) {
+        const auto& in_column = in_columns[i];
+        const auto& ori_column = ori_columns[i];
+        if (in_column.unique_id() != ori_column.unique_id()) {
+            return false;
+        }
+        const auto* in_geo = in_column.geo_descriptor();
+        const auto* ori_geo = ori_column.geo_descriptor();
+        if (UNLIKELY(in_geo != ori_geo) && (in_geo == nullptr || ori_geo == nullptr || *in_geo != *ori_geo)) {
             return false;
         }
     }
