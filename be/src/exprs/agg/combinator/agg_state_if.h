@@ -14,15 +14,11 @@
 
 #pragma once
 
-#include <cstdlib>
 #include <cstring>
-#include <new>
 #include <utility>
 #include <vector>
 
-#include "base/bit/bit_util.h"
 #include "base/simd/simd.h"
-#include "base/utility/defer_op.h"
 #include "column/column_helper.h"
 #include "exprs/agg/aggregate.h"
 #include "exprs/agg/combinator/agg_state_combinator.h"
@@ -65,32 +61,8 @@ public:
                                      MutableColumnPtr& dst) const override {
         const size_t num_args = ctx->get_num_args();
         Columns args(srcs.begin(), srcs.begin() + num_args);
-        auto rejected_rows = build_rejected_rows(chunk_size, srcs[num_args].get());
-        // A row skipped for a NULL argument turns into a NULL intermediate, the state of an empty group.
-        if (_skips_null_rows && dst->is_nullable()) {
-            args[0] = agg_helpers::add_nulls(chunk_size, args[0].get(), std::move(rejected_rows));
-            _function->convert_to_serialize_format(ctx, args, chunk_size, dst);
-            return;
-        }
-        const Filter& filter = rejected_rows->get_data();
-        if (SIMD::count_nonzero(filter) == 0) {
-            _function->convert_to_serialize_format(ctx, args, chunk_size, dst);
-            return;
-        }
-        if (_function->convert_to_serialize_format_skipping(ctx, args, chunk_size, filter, dst)) {
-            return;
-        }
-
-        // Serialize every row, then pick each row's own state or the empty one (appended after the rows).
-        MutableColumnPtr row_states = dst->clone_empty();
-        _function->convert_to_serialize_format(ctx, args, chunk_size, row_states);
-        DCHECK_EQ(chunk_size, row_states->size());
-        row_states->append(*serialize_empty_state(ctx, *dst), 0, 1);
-        std::vector<uint32_t> indexes(chunk_size);
-        for (size_t i = 0; i < chunk_size; ++i) {
-            indexes[i] = filter[i] ? static_cast<uint32_t>(chunk_size) : static_cast<uint32_t>(i);
-        }
-        dst->append_selective(*row_states, indexes.data(), 0, static_cast<uint32_t>(chunk_size));
+        _function->convert_to_serialize_format_skipping(ctx, args, chunk_size,
+                                                        build_rejected_rows(chunk_size, srcs[num_args].get()), dst);
     }
 
     void finalize_to_column(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
@@ -222,21 +194,6 @@ private:
         std::vector<const Column*> _columns;
         ColumnPtr _masked_first;
     };
-
-    MutableColumnPtr serialize_empty_state(FunctionContext* ctx, const Column& like) const {
-        const size_t align_size = _function->alignof_size();
-        const size_t state_size = BitUtil::round_up(_function->size(), align_size);
-        auto empty_state = reinterpret_cast<AggDataPtr>(BitUtil::safe_aligned_alloc(align_size, state_size));
-        if (empty_state == nullptr) {
-            throw std::bad_alloc();
-        }
-        DeferOp free_state([&]() { std::free(empty_state); });
-        _function->create(ctx, empty_state);
-        DeferOp destroy_state([&]() { _function->destroy(ctx, empty_state); });
-        MutableColumnPtr empty_column = like.clone_empty();
-        _function->serialize_to_column(ctx, empty_state, empty_column.get());
-        return empty_column;
-    }
 
     const bool _skips_null_rows = _function->skips_rows_with_null_first_argument();
 };

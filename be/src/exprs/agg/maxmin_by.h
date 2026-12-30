@@ -487,18 +487,13 @@ public:
         }
     }
 
-    // A skipped row gets a NULL key, which turns it into a NULL intermediate.
-    bool convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
-                                              const Filter& skipped, MutableColumnPtr& dst) const override {
-        if (!dst->is_nullable()) {
-            return false;
-        }
-        auto nulls = NullColumn::create();
-        nulls->get_data().assign(skipped.begin(), skipped.begin() + chunk_size);
+    // A skipped row gets a NULL key, which convert_to_serialize_format() turns into a NULL intermediate without
+    // serializing the row.
+    void convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                              NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
         Columns args = src;
-        args[1] = agg_helpers::add_nulls(chunk_size, src[1].get(), std::move(nulls));
+        args[1] = agg_helpers::add_nulls(chunk_size, src[1].get(), std::move(skipped));
         convert_to_serialize_format(ctx, args, chunk_size, dst);
-        return true;
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
@@ -752,18 +747,13 @@ public:
         }
     }
 
-    // A skipped row gets a NULL key, which turns it into a NULL intermediate.
-    bool convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
-                                              const Filter& skipped, MutableColumnPtr& dst) const override {
-        if (!dst->is_nullable()) {
-            return false;
-        }
-        auto nulls = NullColumn::create();
-        nulls->get_data().assign(skipped.begin(), skipped.begin() + chunk_size);
+    // A skipped row gets a NULL key, which convert_to_serialize_format() turns into a NULL intermediate without
+    // serializing the row.
+    void convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                              NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
         Columns args = src;
-        args[1] = agg_helpers::add_nulls(chunk_size, src[1].get(), std::move(nulls));
+        args[1] = agg_helpers::add_nulls(chunk_size, src[1].get(), std::move(skipped));
         convert_to_serialize_format(ctx, args, chunk_size, dst);
-        return true;
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,

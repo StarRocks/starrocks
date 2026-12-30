@@ -2248,6 +2248,31 @@ static ColumnPtr build_predicate(const std::vector<uint8_t>& values, const std::
     return NullableColumn::create(std::move(data), std::move(null_column));
 }
 
+// count merges its intermediate counts whatever their NULL flags, so streaming pre-aggregation must give a rejected
+// row a count of 0.
+TEST_F(AggStateFunctionsTest, test_agg_state_if_count_streaming) {
+    const std::vector<TypeDescriptor> arg_types{TYPE_TINYINT_DESC};
+    auto utils = std::make_unique<FunctionUtils>(nullptr, TYPE_BIGINT_DESC, arg_types);
+    auto* ctx = utils->get_fn_ctx();
+    for (bool nullable : {false, true}) {
+        AggStateDesc desc("count", TYPE_BIGINT_DESC, arg_types, nullable, 7);
+        const AggregateFunction* func = get_aggregate_function(desc);
+        ASSERT_NE(func, nullptr);
+        AggStateIf if_func(desc, func);
+        const size_t num_rows = 6;
+        Columns srcs{ColumnHelper::create_const_column<TYPE_TINYINT>(1, num_rows),
+                     build_predicate({1, 0, 1, 1, 0, 1}, {0, 0, 0, 1, 0, 0})};
+        MutableColumnPtr serialized = Int64Column::create();
+        if_func.convert_to_serialize_format(ctx, srcs, num_rows, serialized);
+        ASSERT_EQ(num_rows, serialized->size());
+        auto state = ManagedAggrState::create(ctx, func);
+        if_func.merge_batch_single_state(ctx, state->state(), serialized.get(), 0, num_rows);
+        auto result = Int64Column::create();
+        if_func.finalize_to_column(ctx, state->state(), result.get());
+        EXPECT_EQ("3", result->debug_item(0));
+    }
+}
+
 // sum skips NULL rows, so AggStateIf keeps its batch interfaces by making the argument NULL in the rejected rows.
 TEST_F(AggStateFunctionsTest, test_agg_state_if_null_skipping_aggregate) {
     const std::vector<TypeDescriptor> args{TYPE_BIGINT_DESC};
@@ -2268,6 +2293,13 @@ TEST_F(AggStateFunctionsTest, test_agg_state_if_null_skipping_aggregate) {
                              ColumnHelper::create_const_null_column(values->size()), "NULL");
     check_agg_state_if_paths("sum", TYPE_BIGINT_DESC, args, TYPE_BIGINT_DESC, {values},
                              ColumnHelper::create_const_column<TYPE_BOOLEAN>(1, values->size()), "31");
+
+    // bool_or has no nullable wrapper, and its streaming intermediate is the input column itself.
+    ColumnPtr flags = ColumnTestHelper::build_column<uint8_t>({0, 1, 0, 0, 0, 0});
+    check_agg_state_if_paths("bool_or", TYPE_BOOLEAN_DESC, {TYPE_BOOLEAN_DESC}, TYPE_BOOLEAN_DESC, {flags}, predicate,
+                             "0");
+    check_agg_state_if_paths("bool_or", TYPE_BOOLEAN_DESC, {TYPE_BOOLEAN_DESC}, TYPE_BOOLEAN_DESC, {flags},
+                             build_predicate({1, 1, 1, 1, 1, 1}, {}), "1");
 }
 
 // max_by ranks a row whose value is NULL, and array_agg keeps NULL elements: AggStateIf must skip the rejected rows

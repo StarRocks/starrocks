@@ -693,9 +693,15 @@ public:
         }
     }
 
-    // A skipped row gets empty arrays.
-    bool convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
-                                              const Filter& skipped, MutableColumnPtr& dst) const override {
+    // A skipped row gets empty arrays: merge() ignores the NULL flag of a row.
+    void convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                              NullColumn::MutablePtr skipped_rows,
+                                              MutableColumnPtr& dst) const override {
+        const auto& skipped = skipped_rows->get_data();
+        if (SIMD::count_nonzero(skipped) == 0) {
+            convert_to_serialize_format(ctx, src, chunk_size, dst);
+            return;
+        }
         std::vector<uint32_t> kept;
         kept.reserve(chunk_size);
         for (size_t i = 0; i < chunk_size; ++i) {
@@ -736,7 +742,6 @@ public:
                 offsets[base + i] = offset;
             }
         }
-        return true;
     }
 
     void reset(FunctionContext* ctx, const Columns& args, AggDataPtr __restrict state) const override {

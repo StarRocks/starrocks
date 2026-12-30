@@ -343,15 +343,28 @@ public:
     virtual bool is_first_value_only() const { return false; }
 
     // Whether every update interface skips a row whose first argument is NULL, so that a caller can drop rows by
-    // making that argument NULL in them (the _if combinator does). Also, convert_to_serialize_format() then turns
-    // such a row into a NULL intermediate, which adds nothing on merge.
+    // making that argument NULL in them (the _if combinator does).
     virtual bool skips_rows_with_null_first_argument() const { return false; }
 
-    // Like convert_to_serialize_format(), but a row with skipped[i] set becomes the intermediate state of an empty
-    // group. Returns false, having appended nothing, if the function doesn't implement it.
-    virtual bool convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
-                                                      const Filter& skipped, MutableColumnPtr& dst) const {
-        return false;
+    // Like convert_to_serialize_format(), but a row flagged in `skipped` becomes the intermediate state of an empty
+    // group, which adds nothing on merge. The flags may be taken over, e.g. as the null column of an argument. By
+    // default a skipped row becomes a NULL intermediate: override this if merge() doesn't skip NULL rows.
+    virtual void convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                                      NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const {
+        convert_to_serialize_format(ctx, src, chunk_size, dst);
+        if (!dst->is_nullable()) {
+            const size_t num_rows = dst->size();
+            dst = NullableColumn::create(std::move(dst), NullColumn::create(num_rows, 0));
+        }
+        auto* nullable_dst = down_cast<NullableColumn*>(dst.get());
+        auto& nulls = nullable_dst->null_column_data();
+        DCHECK_GE(nulls.size(), chunk_size);
+        uint8_t* __restrict tail = nulls.data() + nulls.size() - chunk_size;
+        const uint8_t* __restrict skipped_data = skipped->get_data().data();
+        for (size_t i = 0; i < chunk_size; ++i) {
+            tail[i] |= skipped_data[i];
+        }
+        nullable_dst->update_has_null();
     }
 
     // Contains a loop with calls to "merge" function.
