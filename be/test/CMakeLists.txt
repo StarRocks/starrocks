@@ -124,6 +124,7 @@ set(EXEC_FILES
         ./exec/chunks_sorter_heap_sort_test.cpp
         ./exec/chunks_sorter_test.cpp
         ./exec/connector_scan_node_test.cpp
+        ./exec/short_circuit_test.cpp
         ./exec/csv_scanner_test.cpp
         ./exec/orc_scanner_test.cpp
         ./exec/file_scanner_test.cpp
