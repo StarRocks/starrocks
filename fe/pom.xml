@@ -90,20 +90,7 @@ under the License.
         <hbase.version>2.6.2</hbase.version>
         <lz4-java.version>1.11.4</lz4-java.version>
         <async-profiler.version>4.0</async-profiler.version>
-<<<<<<< HEAD
-=======
-        <maven.surefire.plugin.version>3.2.5</maven.surefire.plugin.version>
-        <!-- Stay on 1.49.4: the hazendaz 2.2.0+ line regresses @Mocked on some third-party classes
-             (ASM frame merge AIOOBE on delta-kernel Metadata, VerifyError on iceberg REST catalog
-             classes). 1.49.4 cannot redefine sealed JDK classes (java.net.InetAddress on JDK 19+),
-             so tests must not JMockit-mock those; use Mockito for them instead. -->
-        <jmockit.version>1.49.4</jmockit.version>
-        <!-- Mockito 5.x ships a Byte Buddy that understands Java 21 class files;
-             keep byte-buddy and byte-buddy-agent on the version mockito-core declares -->
-        <mockito.version>5.23.0</mockito.version>
         <assertj.version>3.27.7</assertj.version>
-        <bytebuddy.version>1.17.7</bytebuddy.version>
->>>>>>> 99be760 ([BugFix][CVE] Bump assertj-core to 3.27.7 for CVE-2026-24400 (#88603))
         <bouncycastle.version>1.86</bouncycastle.version>
         <thrift.version>0.24.0</thrift.version>
         <httpclient5.version>5.6.4</httpclient5.version>
@@ -417,24 +404,6 @@ under the License.
                 <scope>test</scope>
             </dependency>
 
-<<<<<<< HEAD
-=======
-            <!-- https://mvnrepository.com/artifact/com.unboundid/unboundid-ldapsdk -->
-            <!-- In-process LDAP directory server for tests. Used under the Apache License 2.0,
-                 which this SDK offers as of version 5.0.0. -->
-            <dependency>
-                <groupId>com.unboundid</groupId>
-                <artifactId>unboundid-ldapsdk</artifactId>
-                <version>${unboundid.ldapsdk.version}</version>
-                <scope>test</scope>
-            </dependency>
-            <!-- https://mvnrepository.com/artifact/org.mockito/mockito-core -->
-            <dependency>
-                <groupId>org.mockito</groupId>
-                <artifactId>mockito-core</artifactId>
-                <version>${mockito.version}</version>
-                <scope>test</scope>
-            </dependency>
             <!-- https://mvnrepository.com/artifact/org.assertj/assertj-core -->
             <dependency>
                 <groupId>org.assertj</groupId>
@@ -442,20 +411,7 @@ under the License.
                 <version>${assertj.version}</version>
                 <scope>test</scope>
             </dependency>
-            <!-- assertj-core also pulls byte-buddy; pin both artifacts so Maven's
-                 nearest-wins mediation cannot hand Mockito a pre-Java-21 Byte Buddy -->
-            <dependency>
-                <groupId>net.bytebuddy</groupId>
-                <artifactId>byte-buddy</artifactId>
-                <version>${bytebuddy.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>net.bytebuddy</groupId>
-                <artifactId>byte-buddy-agent</artifactId>
-                <version>${bytebuddy.version}</version>
-            </dependency>
 
->>>>>>> 99be760 ([BugFix][CVE] Bump assertj-core to 3.27.7 for CVE-2026-24400 (#88603))
             <dependency>
                 <groupId>com.starrocks</groupId>
                 <artifactId>jprotobuf-starrocks</artifactId>
