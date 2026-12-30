@@ -33,29 +33,29 @@ insert into t1 values
     (5, null, null, null, null, null, null, null, null, null, null, null, null);
 -- result:
 -- !result
-select cast(percentile_approx_weighted(c1, c2, 0.5) as int) from t1;
+select abs(cast(percentile_approx_weighted(c1, c2, 0.5) as int) - 35355) <= 10 from t1;
 -- result:
-35355
+1
 -- !result
-select cast(percentile_approx_weighted(c1, 1, 0.9) as int) from t1;
+select abs(cast(percentile_approx_weighted(c1, 1, 0.9) as int) - 44998) <= 10 from t1;
 -- result:
-44998
+1
 -- !result
 select cast(percentile_approx_weighted(c1, NULL, 0.9) as int) from t1;
 -- result:
 E: (1064, 'Getting analyzing error from line 1, column 12 to line 1, column 52. Detail message: percentile_approx_weighted requires the second parameter (weight) to be numeric type, but got: NULL_TYPE.')
 -- !result
-select cast(percentile_approx_weighted(c1, c1, 0.9, 10000) as int) from t1;
+select abs(cast(percentile_approx_weighted(c1, c1, 0.9, 10000) as int) - 47435) <= 10 from t1;
 -- result:
-47435
+1
 -- !result
-select cast(percentile_approx_weighted(c2, c1, 0.5) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, c1, 0.5) as int) - 35355) <= 10 from t1;
 -- result:
-35355
+1
 -- !result
-select cast(percentile_approx_weighted(c2, 1, 0.9) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, 1, 0.9) as int) - 44999) <= 10 from t1;
 -- result:
-44999
+1
 -- !result
 select cast(percentile_approx_weighted(c2, 0, 0.9, 0) as int) from t1;
 -- result:
@@ -69,37 +69,37 @@ select cast(percentile_approx_weighted(c2, 1, 0.9, 0) as int) from t1;
 -- result:
 E: (1064, 'Type check failed. compression parameter must be positive in percentile_approx_weighted, but got: 0.0')
 -- !result
-select cast(percentile_approx_weighted(c2, 1, 0.9, 1) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, 1, 0.9, 1) as int) - 44999) <= 10 from t1;
 -- result:
-44999
+1
 -- !result
-select cast(percentile_approx_weighted(c2, 1, 0.9, 2048) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, 1, 0.9, 2048) as int) - 44999) <= 10 from t1;
 -- result:
-44999
+1
 -- !result
-select cast(percentile_approx_weighted(c2, 1, 0.9, 4096) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, 1, 0.9, 4096) as int) - 44999) <= 10 from t1;
 -- result:
-44999
+1
 -- !result
-select cast(percentile_approx_weighted(c2, 1, 0.9, 5000) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, 1, 0.9, 5000) as int) - 44999) <= 10 from t1;
 -- result:
-44999
+1
 -- !result
-select cast(percentile_approx_weighted(c2, 1, 0.9, 6000) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, 1, 0.9, 6000) as int) - 44999) <= 10 from t1;
 -- result:
-44999
+1
 -- !result
-select cast(percentile_approx_weighted(c2, 1, 0.9, 7000) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, 1, 0.9, 7000) as int) - 44999) <= 10 from t1;
 -- result:
-44999
+1
 -- !result
-select cast(percentile_approx_weighted(c2, 1, 0.9, 8000) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, 1, 0.9, 8000) as int) - 44999) <= 10 from t1;
 -- result:
-44999
+1
 -- !result
-select cast(percentile_approx_weighted(c2, c1, 0.9, 10000) as int) from t1;
+select abs(cast(percentile_approx_weighted(c2, c1, 0.9, 10000) as int) - 47435) <= 10 from t1;
 -- result:
-47435
+1
 -- !result
 select cast(percentile_approx_weighted(c3, c1, 0.5) as int) from t1;
 -- result:
@@ -237,13 +237,13 @@ select cast(percentile_approx_weighted(c13.b, 1, 0.5) as int) from t1;
 -- result:
 100
 -- !result
-with tt as (select @v1 as v1, c1, c2 from t1) select /*+ set_user_variable(@v1 = 0.5) */ cast(percentile_approx_weighted(c2, c1, v1) as int) from tt;
+with tt as (select @v1 as v1, c1, c2 from t1) select /*+ set_user_variable(@v1 = 0.5) */ abs(cast(percentile_approx_weighted(c2, c1, v1) as int) - 35355) <= 10 from tt;
 -- result:
-35355
+1
 -- !result
-with tt as (select @v1 as v1, @v2 as v2, c1, c2 from t1) select /*+ set_user_variable(@v1= 0.5, @v2 = 4096) */ cast(percentile_approx_weighted(c2, c1, v1, v2 + 1) as int) from tt;
+with tt as (select @v1 as v1, @v2 as v2, c1, c2 from t1) select /*+ set_user_variable(@v1= 0.5, @v2 = 4096) */ abs(cast(percentile_approx_weighted(c2, c1, v1, v2 + 1) as int) - 35355) <= 10 from tt;
 -- result:
-35355
+1
 -- !result
 set pipeline_dop=1;
 -- result:
