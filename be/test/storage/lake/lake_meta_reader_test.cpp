@@ -48,8 +48,8 @@
 #include "test_util.h"
 #include "testutil/assert.h"
 #include "testutil/id_generator.h"
-#include "util/defer_op.h"
 #include "types/logical_type.h"
+#include "util/defer_op.h"
 #include "util/json.h"
 
 namespace starrocks::lake {
