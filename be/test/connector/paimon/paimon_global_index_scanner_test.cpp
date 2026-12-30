@@ -21,14 +21,18 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <future>
+#include <latch>
 #include <limits>
 #include <numeric>
 #include <set>
+#include <string_view>
 
 #include "base/coding.h"
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "common/runtime_profile.h"
 #include "connector/hive/hive_connector.h"
@@ -36,6 +40,7 @@
 #include "connector/paimon/paimon_global_index_test_util.h"
 #include "formats/parquet/parquet_test_util/util.h"
 #include "fs/fs_memory.h"
+#include "runtime/current_thread.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks {
@@ -875,6 +880,85 @@ TEST_F(PaimonGlobalIndexScannerTest, RejectsInvalidNodeRequestBeforeOpeningFiles
     EXPECT_FALSE(PaimonGlobalIndexScannerTestAccessor::has_resources(_scanner));
 }
 
+TEST_F(PaimonGlobalIndexScannerTest, RejectsUnsupportedVersionsWithoutOpeningAnnFiles) {
+    // A protocol rejection is not a rolling-upgrade success. Both a legacy FE
+    // request and a future FE request must fail before the optional plugin or I/O.
+    for (int version : {0, 4, 5, 7, std::numeric_limits<int32_t>::max()}) {
+        SCOPED_TRACE(version);
+        set_task(valid_ann_range());
+        node_request().__set_version(version);
+        auto status = _scanner.do_open(&_state);
+        EXPECT_TRUE(status.is_invalid_argument()) << status;
+        EXPECT_NE(std::string::npos, status.message().find("protocol version"));
+        EXPECT_TRUE(_source.opened_paths.empty());
+        EXPECT_FALSE(PaimonGlobalIndexScannerTestAccessor::has_resources(_scanner));
+        _scanner.do_close(&_state);
+    }
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, ConcurrentAnnBudgetRejectionsReleaseResources) {
+    constexpr int kScanners = 8;
+    MemTracker parent(-1, "ANN pool");
+    auto tracker = std::make_shared<MemTracker>(4096, "shared ANN query", &parent);
+    tracker->consume(3072);
+    DeferOp release([&] { tracker->release(3072); });
+
+    struct ProbeResult {
+        bool mem_limit_exceeded;
+        bool ann_budget_checked;
+        bool no_io;
+        bool no_resources;
+    };
+    std::latch start(kScanners);
+    std::vector<std::future<ProbeResult>> workers;
+    // A failed launch or worker setup must not strand peers at the latch while future destructors join them.
+    workers.reserve(kScanners);
+    CancelableDefer release_unlaunched([&] { start.count_down(kScanners - workers.size()); });
+    for (int i = 0; i < kScanners; ++i) {
+        workers.push_back(std::async(std::launch::async, [&] {
+            CancelableDefer release_unready([&] { start.count_down(); });
+            RuntimeState state{TUniqueId(), TQueryOptions(), TQueryGlobals(), static_cast<ExecEnv*>(nullptr)};
+            state.init_mem_trackers(tracker);
+            auto task = valid_ann_range();
+            task.range.index_files[0].__set_file_size(2048);
+            task.range.index_files[0].__set_metadata(
+                    R"({"index.dimension":"4","index.type":"bruteforce","distance.metric":"l2","encoding.type":"rawf32"})");
+            THdfsScanRange range;
+            range.__set_paimon_global_index_scan_range(task.range);
+            RecordingFileSystem source;
+            HdfsScannerContext context;
+            context.scan_range = &range;
+            context.table_specific.paimon_global_index_request = &task.request;
+            context.fs = &source;
+            context.materialize_slots = _context.materialize_slots;
+            release_unready.cancel();
+            start.arrive_and_wait();
+            // Destroy the scanner and its error Status under the same tracker that charged them.
+            // Return only flags so no owning Status escapes this scope.
+            SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(tracker.get());
+            PaimonGlobalIndexScanner scanner;
+            auto status = scanner.init(&state, &context);
+            if (status.ok()) status = scanner.do_open(&state);
+            scanner.do_close(&state);
+            const bool ann_budget_checked =
+                    status.message().find("bruteforce index requires 2048 bytes") != std::string_view::npos;
+            return ProbeResult{status.is_mem_limit_exceeded(), ann_budget_checked, source.opened_paths.empty(),
+                               !PaimonGlobalIndexScannerTestAccessor::has_resources(scanner)};
+        }));
+    }
+    release_unlaunched.cancel();
+    for (auto& worker : workers) {
+        const auto result = worker.get();
+        EXPECT_TRUE(result.mem_limit_exceeded);
+        EXPECT_TRUE(result.ann_budget_checked);
+        EXPECT_TRUE(result.no_io);
+        EXPECT_TRUE(result.no_resources);
+    }
+    // try_consume must roll back every failed probe, including the ancestor tracker.
+    EXPECT_EQ(3072, tracker->consumption());
+    EXPECT_EQ(3072, parent.consumption());
+}
+
 TEST_F(PaimonGlobalIndexScannerTest, RejectsV5ScanRangeWithoutNodeRequestBeforeOpeningFiles) {
     request().__set_deprecated_protocol_version(5);
     request().__set_deprecated_table_path("/table");
@@ -1175,6 +1259,54 @@ TEST_F(PaimonGlobalIndexScannerTest, ObservesCancellationAfterAnnReaderReturns) 
     EXPECT_TRUE(next(&chunk).is_cancelled());
 }
 
+TEST_F(PaimonGlobalIndexScannerTest, CancellingOneAnnRangeDoesNotCancelAnotherRange) {
+    ASSERT_OK(_scanner.do_open(&_state));
+    // These RuntimeStates represent independent queries. Cancelling one query
+    // must not poison another query's scanner or its SDK callbacks.
+    RuntimeState other_state{TUniqueId(), TQueryOptions(), TQueryGlobals(), static_cast<ExecEnv*>(nullptr)};
+    other_state.init_mem_trackers(TUniqueId());
+    RecordingFileSystem other_source;
+    auto other_range = _range;
+    HdfsScannerContext other_context;
+    other_context.fs = &other_source;
+    other_context.scan_range = &other_range;
+    other_context.table_specific.paimon_global_index_request = &_node_request;
+    other_context.materialize_slots = _context.materialize_slots;
+    PaimonGlobalIndexScanner other;
+    ASSERT_OK(other.init(&other_state, &other_context));
+    DeferOp close_other([&] { other.do_close(&other_state); });
+    ASSERT_OK(other.do_open(&other_state));
+
+    set_task(valid_ann_range());
+    other_range.__set_paimon_global_index_scan_range(request());
+    ASSERT_OK(PaimonGlobalIndexScannerTestAccessor::reparse(&_scanner));
+    ASSERT_OK(PaimonGlobalIndexScannerTestAccessor::reparse(&other));
+    auto result = std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{{2, 1}});
+    auto cancelled_reader = std::make_shared<RecordingAnnReader>(result);
+    auto live_reader = std::make_shared<RecordingAnnReader>(result);
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 17, cancelled_reader);
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&other, 17, live_reader);
+    auto cancelled_adapter = PaimonGlobalIndexScannerTestAccessor::file_system(&_scanner);
+    _state.set_is_cancelled(true);
+    ChunkPtr cancelled_chunk = std::make_shared<Chunk>();
+    EXPECT_TRUE(next(&cancelled_chunk).is_cancelled());
+    EXPECT_EQ(0, cancelled_chunk->num_rows());
+    _scanner.do_close(&_state);
+    EXPECT_TRUE(cancelled_adapter->Open(request().index_files[0].path).status().IsCancelled());
+    EXPECT_EQ(nullptr, cancelled_reader->last_search);
+
+    ChunkPtr live_chunk = std::make_shared<Chunk>();
+    ASSERT_OK(other.do_get_next(&other_state, &live_chunk));
+    ASSERT_EQ(1, live_chunk->num_rows());
+    auto bytes = live_chunk->get_column_by_slot_id(2)->get(0).get_slice();
+    ASSERT_EQ(16, bytes.size);
+    const auto* data = reinterpret_cast<const uint8_t*>(bytes.data);
+    EXPECT_EQ(1, decode_fixed32_le(data));
+    EXPECT_EQ(102, decode_fixed64_le(data + 4));
+    EXPECT_NE(nullptr, live_reader->last_search);
+    EXPECT_TRUE(other.do_get_next(&other_state, &live_chunk).is_end_of_file());
+}
+
 TEST_F(PaimonGlobalIndexScannerTest, FiltersNonemptyCandidatesAcrossDifferentSegmentBoundaries) {
     ASSERT_NO_FATAL_FAILURE(prepare_filtered_segments());
     ASSERT_OK(_scanner.do_open(&_state));
@@ -1247,6 +1379,10 @@ TEST_F(PaimonGlobalIndexScannerTest, FilteredDiskAnnExcludesNearestVectors) {
     // Loading the plugin registers its factory for the lifetime of the test process.
     if (dlopen("libpaimon_lumina_index.so", RTLD_NOW | RTLD_LOCAL) == nullptr) {
         const std::string error = dlerror();
+        if (const char* required = std::getenv("STARROCKS_REQUIRE_PAIMON_LUMINA");
+            required != nullptr && std::string_view(required) == "1") {
+            FAIL() << "Required Lumina runtime could not be loaded: " << error;
+        }
         if (error.starts_with("libpaimon_lumina_index.so:") && error.find("No such file") != std::string::npos) {
             GTEST_SKIP() << error;
         }
@@ -1311,6 +1447,72 @@ TEST_F(PaimonGlobalIndexScannerTest, FilteredDiskAnnExcludesNearestVectors) {
         EXPECT_NE(std::string::npos, status.message().find("expected 10 (k=10, eligible=1024)")) << status;
         EXPECT_EQ(0, chunk->num_rows());
     }
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, BruteforceLuminaReturnsExactFilteredRows) {
+    if (dlopen("libpaimon_lumina_index.so", RTLD_NOW | RTLD_LOCAL) == nullptr) {
+        const std::string error = dlerror();
+        if (const char* required = std::getenv("STARROCKS_REQUIRE_PAIMON_LUMINA");
+            required != nullptr && std::string_view(required) == "1") {
+            FAIL() << "Required Lumina runtime could not be loaded: " << error;
+        }
+        if (error.starts_with("libpaimon_lumina_index.so:") && error.find("No such file") != std::string::npos) {
+            GTEST_SKIP() << error;
+        }
+        FAIL() << error;
+    }
+    constexpr int kRows = 8;
+    constexpr int kTopK = 3;
+    // The three nearest rows are ineligible. Among five eligible rows, neither row-ID order
+    // nor taking the first three filter hits gives the nearest three to [10, 0].
+    constexpr float kCoordinates[kRows] = {10, 9, 11, 1, 13, 14, 25, 15};
+    auto task = valid_filtered_ann_range();
+    task.range.index_files.clear();
+    task.range.__set_range_to(task.range.range_from + kRows - 1);
+    task.request.vector.__set_query_vector_f32_le(encode_f32_le({10, 0}));
+    task.request.vector.__set_k(kTopK);
+    task.request.__set_result_bytes_limit(4 + 12 * kTopK);
+    set_task(task);
+
+    auto indexer = paimon::GlobalIndexerFactory::Get("lumina", {{"lumina.index.type", "bruteforce"},
+                                                                {"lumina.index.dimension", "2"},
+                                                                {"lumina.distance.metric", "l2"},
+                                                                {"lumina.encoding.type", "rawf32"}});
+    ASSERT_TRUE(indexer.ok()) << indexer.status().ToString();
+    ASSERT_NE(nullptr, indexer.value());
+    auto coordinates = std::make_shared<arrow::FloatBuilder>();
+    arrow::ListBuilder vectors(arrow::default_memory_pool(), coordinates);
+    std::vector<int64_t> ids(kRows);
+    std::iota(ids.begin(), ids.end(), 0);
+    for (int i = 0; i < kRows; ++i) {
+        ASSERT_TRUE(vectors.Append().ok());
+        ASSERT_TRUE(coordinates->Append(kCoordinates[i]).ok());
+        ASSERT_TRUE(coordinates->Append(0).ok());
+    }
+    auto array = vectors.Finish();
+    ASSERT_TRUE(array.ok());
+    ASSERT_NO_FATAL_FAILURE(
+            write_segment(*indexer.value(), 18, "vec", request().range_from, array.ValueOrDie(), std::move(ids)));
+    ASSERT_NO_FATAL_FAILURE(add_segment(17, "k", request().range_from, {0, 0, 0, 10, 10, 10, 10, 10}));
+
+    // A real plugin must execute the exact prefilter and retrieve the nearest three eligible rows.
+    // Unlike the DiskANN underfill guard, NotSupported is not success here.
+    ASSERT_OK(_scanner.do_open(&_state));
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    ASSERT_OK(next(&chunk));
+    ASSERT_EQ(1, chunk->num_rows());
+    const auto bytes = chunk->get_column_by_slot_id(2)->get(0).get_slice();
+    ASSERT_EQ(4 + 12 * kTopK, bytes.size);
+    const auto* data = reinterpret_cast<const uint8_t*>(bytes.data);
+    ASSERT_EQ(kTopK, decode_fixed32_le(data));
+    std::set<uint64_t> hits;
+    for (int i = 0; i < kTopK; ++i) {
+        EXPECT_TRUE(hits.insert(decode_fixed64_le(data + 4 + 12 * i)).second);
+    }
+    EXPECT_EQ((std::set<uint64_t>{104, 105, 107}), hits);
+    EXPECT_TRUE(next(&chunk).is_end_of_file());
+    _scanner.do_close(&_state);
+    EXPECT_FALSE(PaimonGlobalIndexScannerTestAccessor::has_resources(_scanner));
 }
 
 TEST_F(PaimonGlobalIndexScannerTest, RejectsProviderRowsOutsideNonemptyScalarCandidates) {
