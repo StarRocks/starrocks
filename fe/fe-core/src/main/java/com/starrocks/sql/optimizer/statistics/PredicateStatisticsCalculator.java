@@ -32,6 +32,7 @@ import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
+import com.starrocks.sql.optimizer.rewrite.scalar.FoldConstantsRule;
 import com.starrocks.sql.spm.SPMFunctions;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.ScalarType;
@@ -306,6 +307,21 @@ public class PredicateStatisticsCalculator {
             return StatisticsEstimateUtils.adjustStatisticsByRowCount(builder.build(), rowCount);
         }
 
+        // Most comparisons of two constants are folded before the estimate, but a rewrite can leave one behind, such as
+        // `false = false`. The query is valid, so estimate it.
+        private Statistics estimateConstantComparison(BinaryPredicateOperator predicate) {
+            ScalarOperator left = predicate.getChild(0);
+            ScalarOperator right = predicate.getChild(1);
+            if (!left.isConstantNull() && !right.isConstantNull() && !left.getType().equals(right.getType())) {
+                return visit(predicate, null);
+            }
+            ScalarOperator result = new FoldConstantsRule().visitBinaryPredicate(predicate, null);
+            if (!result.isConstantRef()) {
+                return visit(predicate, null);
+            }
+            return result.isConstantTrue() ? statistics : statistics.withOutputRowCount(0.0);
+        }
+
         @Override
         public Statistics visitBinaryPredicate(BinaryPredicateOperator predicate, Void context) {
             if (!checkNeedEvalEstimate(predicate)) {
@@ -313,9 +329,9 @@ public class PredicateStatisticsCalculator {
             }
             ScalarOperator leftChild = predicate.getChild(0);
             ScalarOperator rightChild = predicate.getChild(1);
-            Preconditions.checkState(!(leftChild.isConstantRef() && rightChild.isConstantRef()),
-                    "ConstantRef-cmp-ConstantRef not supported here, %s should be eliminated earlier",
-                    predicate);
+            if (leftChild.isConstantRef() && rightChild.isConstantRef()) {
+                return estimateConstantComparison(predicate);
+            }
             Preconditions.checkState(!(leftChild.isConstant() && rightChild.isVariable()),
                     "Constant-cmp-Column not supported here, %s should be deal earlier", predicate);
             // For CastOperator, we need use child as column statistics
