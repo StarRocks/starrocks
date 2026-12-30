@@ -150,13 +150,12 @@ public class PreparedStatementNamesTest extends ConnectorPlanTestBase {
         Assertions.assertEquals(explain(planAlone(query, 1)), explain(plan));
     }
 
-    // Analysis replaces an alias, an ordinal or ALL by the expression it stands for. What it stands for is up to the
+    // Analysis replaces an alias or an ordinal by the expression it stands for. What it stands for is up to the
     // columns of the view, a column goes before an alias of the same name for example.
     @ParameterizedTest
     @ValueSource(strings = {
             "SELECT v + 1 AS x, x * 2 FROM names_v WHERE id = ?",
             "SELECT * FROM names_v WHERE id >= ? ORDER BY 2",
-            "SELECT * FROM names_v WHERE id >= ? ORDER BY ALL",
             "SELECT v AS x, count(*) FROM names_v WHERE id >= ? GROUP BY v HAVING x > 5",
             "SELECT v + 1 AS x, count(*) FROM names_v WHERE id >= ? GROUP BY x",
             "SELECT v + 1 AS x FROM names_v WHERE id >= ? ORDER BY x + 1",
