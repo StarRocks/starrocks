@@ -447,7 +447,12 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             ScalarOperatorRewriteContext subContext = new ScalarOperatorRewriteContext();
             // Element adaptation is not an explicit scalar CHAR cast; preserve the BE array-cast semantics.
             List<ScalarOperator> newArguments = arg0.getChildren().stream()
+<<<<<<< HEAD
                     .map(arg -> visitCastOperator(new CastOperator(arrayElemType, arg, true), subContext))
+=======
+                    .map(arg -> visitCastOperator(new CastOperator(arrayElemType, arg, implicitElements,
+                            operator.keepsDecimalOverflow()), subContext))
+>>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
                     .collect(Collectors.toList());
             if (newArguments.stream().allMatch(arg -> arg != null && arg.isConstantRef())) {
                 return new ArrayOperator(operator.getType(), operator.isNullable(), newArguments);
@@ -467,6 +472,9 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Fold cast constant error: " + operator + ", " + child.toString());
             }
+            return operator;
+        } else if (operator.keepsDecimalOverflow() && result.get().isNull()) {
+            // The BE does not make an overflow NULL
             return operator;
         } else {
             return result.get();

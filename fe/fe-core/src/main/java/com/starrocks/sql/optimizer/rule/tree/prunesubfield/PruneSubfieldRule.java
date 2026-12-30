@@ -228,7 +228,11 @@ public class PruneSubfieldRule extends TransformationRule {
                 } else if (SUPPORT_CAST_TYPE.containsKey(cast.getType().getPrimitiveType())) {
                     Function func = SUPPORT_CAST_TYPE.get(cast.getType().getPrimitiveType());
                     return new CastOperator(cast.getType(), new CallOperator(func.functionName(), func.getReturnType(),
+<<<<<<< HEAD
                             childCall.getChildren(), func));
+=======
+                            childCall.getChildren(), func), cast.isImplicit(), cast.keepsDecimalOverflow());
+>>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
                 }
             }
             return cast;

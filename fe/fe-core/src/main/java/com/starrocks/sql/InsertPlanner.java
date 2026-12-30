@@ -90,7 +90,7 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
-import com.starrocks.sql.common.TypeManager;
+import com.starrocks.sql.common.WriteAssignment;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Optimizer;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -721,9 +721,13 @@ public class InsertPlanner {
                 dataSink = new MysqlTableSink((MysqlTable) targetTable);
             } else if (targetTable instanceof IcebergTable) {
                 descriptorTable.addReferencedTable(targetTable);
-                dataSink = new IcebergTableSink((IcebergTable) targetTable, tupleDesc,
+                IcebergTableSink icebergTableSink = new IcebergTableSink((IcebergTable) targetTable, tupleDesc,
                         isKeyPartitionStaticInsert(insertStmt, queryRelation), session.getSessionVariable(),
                         insertStmt.getTargetBranch());
+                if (!WriteAssignment.of(insertStmt).isChecked()) {
+                    icebergTableSink.skipValueCheck();
+                }
+                dataSink = icebergTableSink;
             } else if (targetTable instanceof HiveTable) {
                 dataSink = new HiveTableSink((HiveTable) targetTable, tupleDesc,
                         isKeyPartitionStaticInsert(insertStmt, queryRelation), session.getSessionVariable());
@@ -896,6 +900,7 @@ public class InsertPlanner {
         RelationFields fields = insertStatement.getQueryStatement().getQueryRelation().getRelationFields();
         Table targetTable = insertStatement.getTargetTable();
         List<String> targetColumnNames = insertStatement.getTargetColumnNames();
+        WriteAssignment assignment = WriteAssignment.of(insertStatement);
 
         // The values rows do not contain the columns skipped by needToSkip() (e.g. partition columns of
         // a static partition insert, which may be at any position for Iceberg tables) nor generated
@@ -934,7 +939,7 @@ public class InsertPlanner {
                                 IcebergApiConverter.resolveInsertDefaultValue(targetTable, targetColumn, session));
                     }
                 }
-                row.set(valueIdx, TypeManager.addCastExpr(value, targetColumn.getType()));
+                row.set(valueIdx, assignment.cast(value, targetColumn.getType()));
             }
             fields.getFieldByIndex(valueIdx).setType(targetColumn.getType());
         }
@@ -1210,13 +1215,13 @@ public class InsertPlanner {
         Map<ColumnRefOperator, ScalarOperator> columnRefMap = new HashMap<>();
         ScalarOperatorRewriter rewriter = new ScalarOperatorRewriter();
         List<ScalarOperatorRewriteRule> rewriteRules = Arrays.asList(new FoldConstantsRule());
+        WriteAssignment assignment = WriteAssignment.of(insertStatement);
         for (int columnIdx = 0; columnIdx < outputFullSchema.size(); ++columnIdx) {
             checkGeoAssignment(outputColumns.get(columnIdx).getType(), outputFullSchema.get(columnIdx));
             if (!outputFullSchema.get(columnIdx).getType().matchesType(outputColumns.get(columnIdx).getType())) {
                 Column c = outputFullSchema.get(columnIdx);
                 ColumnRefOperator k = columnRefFactory.create(c.getName(), c.getType(), c.isAllowNull());
-                ScalarOperator castOperator = new CastOperator(outputFullSchema.get(columnIdx).getType(),
-                        outputColumns.get(columnIdx), true);
+                ScalarOperator castOperator = assignment.cast(outputColumns.get(columnIdx), c.getType());
                 columnRefMap.put(k, rewriter.rewrite(castOperator, rewriteRules));
                 outputColumns.set(columnIdx, k);
             } else {

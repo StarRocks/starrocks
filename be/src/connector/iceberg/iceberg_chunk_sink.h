@@ -56,6 +56,8 @@ struct IcebergChunkSinkContext : public ConnectorSinkContext {
     std::vector<std::string> partition_column_names;
     std::vector<std::string> transform_exprs;
     std::vector<std::unique_ptr<ColumnEvaluator>> column_evaluators;
+    // The declared types to check DECIMAL values against, by column name. Empty means no check.
+    std::map<std::string, TTypeDesc> decimal_column_types;
     std::vector<std::unique_ptr<ColumnEvaluator>> partition_evaluators;
     int64_t max_file_size = 128L * 1024 * 1024;
     std::string format;

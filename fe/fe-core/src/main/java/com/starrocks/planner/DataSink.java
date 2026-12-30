@@ -34,15 +34,25 @@
 
 package com.starrocks.planner;
 
+<<<<<<< HEAD
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
+=======
+import com.starrocks.catalog.Column;
+>>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 import com.starrocks.catalog.MysqlTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.thrift.TTypeDesc;
+import com.starrocks.type.TypeSerializer;
+
+import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * A DataSink describes the destination of a plan fragment's output rows.
@@ -75,6 +85,13 @@ public abstract class DataSink {
 
     public PlanFragment getFragment() {
         return fragment_;
+    }
+
+    // The declared type of each column of the table with a DECIMAL in it, for the BE to check the values against
+    protected static Map<String, TTypeDesc> getDecimalColumnTypes(Table table) {
+        return table.getFullSchema().stream()
+                .filter(column -> CastOperator.containsDecimalV3(column.getType()))
+                .collect(Collectors.toMap(Column::getName, column -> TypeSerializer.toThrift(column.getType())));
     }
 
     public abstract PlanNodeId getExchNodeId();

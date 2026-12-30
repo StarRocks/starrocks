@@ -26,6 +26,12 @@ import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
+<<<<<<< HEAD
+=======
+import com.starrocks.thrift.TParquetEncryptionInfo;
+import com.starrocks.thrift.TTypeDesc;
+import org.apache.iceberg.Schema;
+>>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 import org.apache.iceberg.Table;
 
 import static com.starrocks.sql.ast.OutFileClause.PARQUET_COMPRESSION_TYPE_MAP;
@@ -46,6 +52,7 @@ public class IcebergTableSink extends DataSink {
     private final String tableIdentifier;
     private final CloudConfiguration cloudConfiguration;
     private String targetBranch;
+    private Map<String, TTypeDesc> decimalColumnTypes;
 
     public IcebergTableSink(IcebergTable icebergTable, TupleDescriptor desc, boolean isStaticPartitionSink,
                             SessionVariable sessionVariable, String targetBranch) {
@@ -63,9 +70,14 @@ public class IcebergTableSink extends DataSink {
                 sessionVariable.getConnectorSinkCompressionCodec());
         this.targetMaxFileSize = IcebergUtil.resolveTargetMaxFileSize(nativeTable, sessionVariable);
         this.targetBranch = targetBranch;
+        this.decimalColumnTypes = getDecimalColumnTypes(icebergTable);
 
         String catalogName = icebergTable.getCatalogName();
         this.cloudConfiguration = IcebergUtil.getVendedCloudConfiguration(catalogName, icebergTable);
+    }
+
+    public void skipValueCheck() {
+        decimalColumnTypes = Map.of();
     }
 
     public String getTargetBranch() {
@@ -100,6 +112,17 @@ public class IcebergTableSink extends DataSink {
         cloudConfiguration.toThrift(tCloudConfiguration);
         tIcebergTableSink.setCloud_configuration(tCloudConfiguration);
 
+<<<<<<< HEAD
+=======
+        if (!decimalColumnTypes.isEmpty()) {
+            tIcebergTableSink.setDecimal_column_types(decimalColumnTypes);
+        }
+
+        if (encryptionInfo != null) {
+            tIcebergTableSink.setParquet_encryption_info(encryptionInfo);
+        }
+
+>>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
         tDataSink.setIceberg_table_sink(tIcebergTableSink);
         return tDataSink;
     }

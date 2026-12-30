@@ -362,6 +362,27 @@ public class ExecExprTest {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testExecCastChecksDecimalPrecisionOnlyWhenExplicit() {
+        DecimalType decimal52 = new DecimalType(com.starrocks.type.PrimitiveType.DECIMAL32, 5, 2);
+        ExecSlotRef bigint = makeSlotRef(1, 0, IntegerType.BIGINT, true);
+        TExprNode explicit = new TExprNode();
+        new ExecCast(decimal52, bigint, false).toThrift(explicit);
+        assertTrue(explicit.isCast_decimal_check_precision());
+
+        TExprNode implicit = new TExprNode();
+        new ExecCast(decimal52, bigint, true).toThrift(implicit);
+        assertFalse(implicit.isSetCast_decimal_check_precision());
+        assertFalse(implicit.isSetCast_keep_decimal_overflow());
+
+        TExprNode keepsOverflow = new TExprNode();
+        new ExecCast(decimal52, bigint, true, true).clone().toThrift(keepsOverflow);
+        assertTrue(keepsOverflow.isCast_keep_decimal_overflow());
+    }
+
+    @Test
+>>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
     public void testExecCastIsSelfMonotonic() {
         // Cast is NOT self-monotonic: narrowing casts can overflow to NULL, breaking order
         ExecLiteral child = makeIntLiteral(1);

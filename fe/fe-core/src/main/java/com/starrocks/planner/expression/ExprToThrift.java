@@ -592,6 +592,16 @@ public final class ExprToThrift {
                     msg.setCast_struct_by_name(true);
                 }
             }
+<<<<<<< HEAD
+=======
+            if (CastOperator.checksDecimalPrecision(childType, node.getType(), node.isImplicit(),
+                    msg.isCast_struct_by_name())) {
+                msg.setCast_decimal_check_precision(true);
+            }
+            if (node.keepsDecimalOverflow()) {
+                msg.setCast_keep_decimal_overflow(true);
+            }
+>>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
             return null;
         }
 

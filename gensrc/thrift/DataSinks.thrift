@@ -347,6 +347,30 @@ struct TIcebergTableSink {
     12: optional TIcebergTableSinkExt ext
     // Parquet encryption info for encrypted Iceberg tables
     13: optional PlanNodes.TParquetEncryptionInfo parquet_encryption_info
+<<<<<<< HEAD
+=======
+    // Explicit data-file Parquet writer sizes. Unset preserves BE defaults.
+    14: optional i32 parquet_page_size_bytes
+    15: optional i32 parquet_dict_size_bytes
+    16: optional i32 parquet_row_group_size_bytes
+    // Explicit compression level for Parquet data files. Unset uses the codec default.
+    17: optional i32 parquet_compression_level
+    // Explicit data-page version for Parquet data files. Unset uses the BE default (v1).
+    18: optional string parquet_data_page_version
+    // Explicit max rows per Parquet data page. Unset uses the Arrow writer default (20000).
+    19: optional i32 parquet_page_row_limit
+    // Per-column Parquet compression for data files. Unset when no Iceberg
+    // write.parquet.compression-codec.column.* / compression-level.column.* properties are set.
+    20: optional map<string, Types.TCompressionType> parquet_column_compression_codec
+    21: optional map<string, i32> parquet_column_compression_level
+    // Per-column dictionary encoding for Parquet data files. Unset keeps Arrow's default (on).
+    22: optional map<string, bool> parquet_column_dict_encoding_enabled
+    // Per-column non-dictionary value encoding for Parquet data files. Unset keeps PLAIN fallback.
+    23: optional map<string, string> parquet_column_encoding
+    // The declared type of each column with a DECIMAL in it. The BE fails a write of a value with more digits than it
+    // allows. Unset means no check.
+    24: optional map<string, Types.TTypeDesc> decimal_column_types
+>>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 }
 
 struct THiveTableSink {
@@ -359,6 +383,9 @@ struct THiveTableSink {
     7: optional CloudConfiguration.TCloudConfiguration cloud_configuration
     8: optional i64 target_max_file_size
     9: optional Descriptors.TTextFileDesc text_file_desc // for textfile format
+    // The declared type of each data column with a DECIMAL in it. The BE fails a write of a value with more digits than
+    // it allows. Unset means no check.
+    10: optional map<string, Types.TTypeDesc> decimal_column_types
 }
 
 struct TTableFunctionTableSink {
