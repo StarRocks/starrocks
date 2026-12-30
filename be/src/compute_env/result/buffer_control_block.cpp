@@ -194,6 +194,9 @@ Status BufferControlBlock::add_to_result_buffer(std::vector<std::unique_ptr<TFet
         result.reset();
         {
             std::unique_lock<std::mutex> l(_lock);
+            if (_is_cancelled) {
+                return Status::Cancelled("Cancelled BufferControlBlock::add_to_result_buffer");
+            }
             _buffer_bytes += ser_res->attachment.length();
             _batch_queue.push_back(std::move(ser_res));
             l.unlock();
@@ -367,6 +370,11 @@ Status BufferControlBlock::close(Status exec_status) {
     }
     _is_close = true;
     _status = std::move(exec_status);
+    if (_status.is_shutdown()) {
+        // A producer may still be waiting for space when shutdown closes the buffer.
+        _is_cancelled = true;
+        _data_removal.notify_all();
+    }
     // notify blocked get thread
     _data_arriaval.notify_all();
     if (!_waiting_rpc.empty()) {

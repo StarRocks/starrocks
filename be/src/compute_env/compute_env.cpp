@@ -277,6 +277,7 @@ Status ComputeEnv::init_profile_report_worker(ProfileReportWorkerOptions options
 }
 
 void ComputeEnv::stop() {
+    stop_result_mgr();
     if (_ai_executor != nullptr) {
         _ai_executor->shutdown();
     }
@@ -285,7 +286,6 @@ void ComputeEnv::stop() {
         _stream_mgr->close();
     }
     _stop_workgroup();
-    _stop_result_mgr();
 }
 
 void ComputeEnv::_stop_stream_load_pipes() {
@@ -310,7 +310,7 @@ Status ComputeEnv::_start_result_mgr() {
     return _result_mgr == nullptr ? Status::OK() : _result_mgr->init();
 }
 
-void ComputeEnv::_stop_result_mgr() {
+void ComputeEnv::stop_result_mgr() {
     if (_result_mgr != nullptr) {
         _result_mgr->stop();
     }
@@ -330,6 +330,7 @@ void ComputeEnv::_destroy_load_path() {
 }
 
 void ComputeEnv::destroy() {
+    stop_result_mgr();
     // Most process shutdown paths call stop() first, but initialization failures and tests may destroy directly.
     // Drain AI callbacks before tearing down the execution resources they can wake, while retaining the rejecting
     // facade until all other ComputeEnv resources have been released.
@@ -353,7 +354,6 @@ void ComputeEnv::destroy() {
         _workgroup_manager->destroy();
     }
     _workgroup_manager.reset();
-    _stop_result_mgr();
     _result_queue_mgr.reset();
     _result_mgr.reset();
     _destroy_stream_context_mgr();
