@@ -32,6 +32,9 @@ public:
     virtual void cancel_trigger() = 0;
     virtual void all_trigger() = 0;
     virtual void runtime_filter_timeout_trigger() = 0;
+    // Something other than the driver's source or sink changed (e.g. an operator in the middle finished because of
+    // state it shares with the other drivers of its pipeline): re-check the whole driver.
+    virtual void reschedule_trigger() { cancel_trigger(); }
     virtual std::string debug_string() const = 0;
 };
 
@@ -58,6 +61,12 @@ public:
     }
 
     void notify_runtime_filter_timeout();
+
+    void notify_reschedule_observers() {
+        for (auto* observer : _observers) {
+            observer->reschedule_trigger();
+        }
+    }
 
     size_t num_observers() const { return _observers.size(); }
 

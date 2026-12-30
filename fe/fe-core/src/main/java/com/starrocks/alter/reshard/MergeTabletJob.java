@@ -114,6 +114,11 @@ public class MergeTabletJob extends TabletReshardJob {
     }
 
     @Override
+    public long getEndTransactionId() {
+        return endTransactionId;
+    }
+
+    @Override
     public long getTransactionId() {
         return transactionId;
     }

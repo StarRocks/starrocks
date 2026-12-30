@@ -248,12 +248,27 @@ public:
     template <typename From, typename To>
     static inline bool from_float(FloatType<From> value, DecimalType<To> const& scale_factor,
                                   DecimalType<To>* dec_value) {
+        return from_float_with_double_scale_factor<From, To>(value, static_cast<double>(scale_factor), dec_value);
+    }
+
+    // For a loop, which converts the scale factor once: that is a slow function call for an int256_t.
+    template <typename From, typename To>
+    static inline bool from_float_with_double_scale_factor(FloatType<From> value, double scale_factor,
+                                                           DecimalType<To>* dec_value) {
         double delta = value >= 0 ? 0.5 : -0.5; // go to the nearest integer
         // Round the product on its own: GCC fuses `a * b + c` into an FMA even across statements.
         double scaled = scale_factor * static_cast<double>(value);
 #if __has_builtin(__builtin_assoc_barrier)
         scaled = __builtin_assoc_barrier(scaled);
 #endif
+        if constexpr (is_decimal128<To> || is_decimal256<To>) {
+            // CPUs have no instruction that converts a double to int128 or int256, so static_cast<To> calls a function.
+            // Most values fit in int64, which is one instruction. NaN is not below the limit and takes the slow path.
+            if (LIKELY(std::abs(scaled + delta) < 0x1p63)) {
+                *dec_value = static_cast<int64_t>(scaled + delta);
+                return false;
+            }
+        }
         *dec_value = static_cast<To>(scaled + delta);
         if constexpr (is_decimal32<To> || is_decimal64<To>) {
             // Depending on the compiler implement, std::numeric_limits<T>::max() or std::numeric_limits<T>::max() both could be returned,

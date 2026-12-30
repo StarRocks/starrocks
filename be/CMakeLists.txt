@@ -896,12 +896,15 @@ if (APPLE)
     set(WRAP_FORCE_UNDEFINED_FLAGS "")
 else()
     set(WRAP_LINKER_FLAGS "-Wl,-wrap,__cxa_throw -Wl,-wrap,__floattidf")
-    # -wrap adds the __wrap_* reference as a WEAK undefined symbol, and a weak reference never
-    # pulls the defining member out of a static archive. Without this, a binary that links
-    # Runtime as an archive can end up with __wrap___cxa_throw resolved to address 0, and then
-    # every throw from its own objects jumps to null. Force the reference so the definition in
-    # runtime/exception_stack.cpp is always linked. Only valid where Runtime is on the link line.
-    set(WRAP_FORCE_UNDEFINED_FLAGS "-Wl,-u,__wrap___cxa_throw")
+    # The __wrap_* reference that -wrap adds can be a WEAK undefined symbol (lld copies the binding
+    # of the wrapped symbol), and a weak reference never pulls the defining member out of a static
+    # archive. The wrapper then resolves to address 0 and every call to it jumps to null:
+    # - __wrap___cxa_throw (runtime/exception_stack.cpp): every throw from the binary's own objects.
+    # - __wrap___floattidf (types/int128_to_double.cpp): every __int128 to double conversion, once an
+    #   archive with a weak __floattidf is linked, e.g. the Rust compiler builtins in libwasmtime.a.
+    # Force both references so the definitions are always linked. Only valid where Runtime and Types
+    # are on the link line.
+    set(WRAP_FORCE_UNDEFINED_FLAGS "-Wl,-u,__wrap___cxa_throw -Wl,-u,__wrap___floattidf")
 endif()
 
 FUNCTION(ADD_BE_LIB LIB_NAME)

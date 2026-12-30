@@ -5965,9 +5965,13 @@ public class Config extends ConfigBase {
     public static long tablet_reshard_job_scheduler_interval_ms = 10;
 
     /**
-     * The max keep time of tablet reshard history jobs.
+     * How long a finished tablet reshard job is kept. Vacuum reads recently finished jobs, so a finished job is kept
+     * for at least lake_autovacuum_grace_period_minutes and lake_fullvacuum_meta_expired_seconds even when this is
+     * smaller.
      */
-    @ConfField(mutable = true, comment = "The max keep time of tablet reshard history jobs.")
+    @ConfField(mutable = true, comment = "How long a finished tablet reshard job is kept. A finished job is kept for at "
+            + "least lake_autovacuum_grace_period_minutes and lake_fullvacuum_meta_expired_seconds even when this is "
+            + "smaller, because vacuum reads recently finished jobs.")
     public static long tablet_reshard_history_job_keep_max_ms = 3 * 24 * 3600 * 1000; // 3 days
 
     /**

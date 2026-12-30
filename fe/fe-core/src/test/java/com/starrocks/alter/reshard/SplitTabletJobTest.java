@@ -156,10 +156,12 @@ public class SplitTabletJobTest {
         tabletReshardJob.run();
         Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, tabletReshardJob.getJobState());
         Assertions.assertEquals(OlapTable.OlapTableState.TABLET_RESHARD, table.getState());
+        Assertions.assertEquals(0, tabletReshardJob.getEndTransactionId(), "no layout installed yet");
 
         tabletReshardJob.run();
         Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, tabletReshardJob.getJobState());
         Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+        Assertions.assertTrue(tabletReshardJob.getEndTransactionId() > 0, "the new layout was installed");
 
         long newVersion = physicalPartition.getVisibleVersion();
         Assertions.assertTrue(newVersion == oldVersion + 1);
