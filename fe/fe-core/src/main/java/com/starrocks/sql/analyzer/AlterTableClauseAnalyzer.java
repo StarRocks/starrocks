@@ -791,7 +791,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                 && column.getType() instanceof GeoType;
         if (allowNativeGeo) {
             KeysType keysType = isOlap ? ((OlapTable) table).getKeysType() : null;
-            ColumnDefAnalyzer.validateNativeGeoColumn(column, isOlap, keysType);
+            ColumnDefAnalyzer.validateNativeGeoColumn(column, isOlap, keysType, /* allowAggregateKeys */ false);
             if (addingColumn && !column.isAllowNull()) {
                 throw new SemanticException(ColumnDefAnalyzer.ADDED_NATIVE_GEO_REQUIRES_NULLABLE, column.getPos());
             }

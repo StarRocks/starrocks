@@ -69,12 +69,15 @@ public class ColumnDefAnalyzer {
         CHARSET_NAMES.add("gbk");
     }
 
-    static void validateNativeGeoColumn(ColumnDef column, boolean internalOlap, KeysType keysType) {
+    static void validateNativeGeoColumn(ColumnDef column, boolean internalOlap, KeysType keysType,
+                                        boolean allowAggregateKeys) {
         if (!internalOlap) {
             throw new SemanticException("Native GEO columns require an internal OLAP table", column.getPos());
         }
-        if (keysType != KeysType.DUP_KEYS) {
-            throw new SemanticException("Native GEO columns require a DUPLICATE KEY table", column.getPos());
+        if (keysType != KeysType.DUP_KEYS && (!allowAggregateKeys || keysType != KeysType.AGG_KEYS)) {
+            throw new SemanticException(allowAggregateKeys
+                    ? "Native GEO columns require a DUPLICATE KEY or AGGREGATE KEY table"
+                    : "Native GEO columns require a DUPLICATE KEY table", column.getPos());
         }
         if (column.isGeneratedColumn()) {
             throw new SemanticException("Generated columns cannot have a native GEO type", column.getPos());
