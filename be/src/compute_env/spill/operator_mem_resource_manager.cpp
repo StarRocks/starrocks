@@ -58,6 +58,26 @@ void OperatorMemoryResourceManager::close() {
     _query_spill_manager = nullptr;
 }
 
+std::function<void()> OperatorMemoryResourceManager::running_callback() const {
+    return [idle_reservation = _res_guard.idle_reservation()] {
+        if (idle_reservation != nullptr) {
+            idle_reservation->release();
+        }
+    };
+}
+
+OperatorMemoryResourceManager::IdleReservation::IdleReservation(QuerySpillManager* query_spill_manager, size_t bytes)
+        : _query_spill_manager(query_spill_manager), _bytes(bytes) {
+    _query_spill_manager->inc_idle_reserve_bytes(bytes);
+}
+
+void OperatorMemoryResourceManager::IdleReservation::release() {
+    // The load keeps the call for every chunk cheap.
+    if (_bytes.load(std::memory_order_relaxed) > 0) {
+        _query_spill_manager->dec_idle_reserve_bytes(_bytes.exchange(0));
+    }
+}
+
 void OperatorMemoryResourceManager::ResGuard::reset() noexcept {
     auto* query_spill_manager = _manager.query_spill_manager();
     if (query_spill_manager == nullptr) {
@@ -66,12 +86,14 @@ void OperatorMemoryResourceManager::ResGuard::reset() noexcept {
         return;
     }
 
+    mark_running();
     query_spill_manager->dec_reserve_bytes(_reserved_bytes);
 
     if (_spill_operators > 0) {
         query_spill_manager->decrease_spillable_operators();
     }
 
+    _idle_reservation.reset();
     _reserved_bytes = 0;
     _spill_operators = 0;
 }
@@ -79,7 +101,15 @@ void OperatorMemoryResourceManager::ResGuard::reset() noexcept {
 void OperatorMemoryResourceManager::ResGuard::inc_reserve_bytes(size_t bytes) {
     auto* query_spill_manager = _manager.query_spill_manager();
     query_spill_manager->inc_reserve_bytes(bytes);
+    DCHECK(_idle_reservation == nullptr);
+    _idle_reservation = std::make_shared<IdleReservation>(query_spill_manager, bytes);
     _reserved_bytes += bytes;
+}
+
+void OperatorMemoryResourceManager::ResGuard::mark_running() {
+    if (_idle_reservation != nullptr) {
+        _idle_reservation->release();
+    }
 }
 
 void OperatorMemoryResourceManager::ResGuard::inc_spillable_operators() {

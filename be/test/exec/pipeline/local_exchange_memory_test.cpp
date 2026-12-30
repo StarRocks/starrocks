@@ -135,6 +135,34 @@ TEST_F(LocalExchangeMemoryTest, passthrough_add_pull_accounting) {
     EXPECT_EQ(0, _memory_manager->get_memory_usage());
 }
 
+// Each way to buffer a chunk reports the first one, once, and a finished source buffers nothing.
+TEST_F(LocalExchangeMemoryTest, first_buffered_chunk_reported_once) {
+    std::vector<int> num_calls(_dop, 0);
+    for (size_t i = 0; i < _dop; i++) {
+        _source(i)->set_first_chunk_buffered_callback([&num_calls, i] { ++num_calls[i]; });
+    }
+    EXPECT_EQ((std::vector<int>{0, 0, 0}), num_calls);
+
+    auto indexes = std::make_shared<std::vector<uint32_t>>(std::vector<uint32_t>{0, 1, 2, 3});
+    for (int round = 0; round < 2; round++) {
+        _source(0)->add_chunk(_make_int_chunk(4));
+
+        auto chunk = _make_int_chunk(4);
+        auto entry = std::make_shared<ChunkBufferMemoryEntry>(_memory_manager.get(), chunk->memory_usage(), 4);
+        ASSERT_OK(_source(1)->add_chunk(chunk, indexes, 0, 4, entry));
+
+        ASSERT_OK(_source(2)->add_chunk({std::string("key")}, {}, _make_int_chunk(4)->clone_unique()));
+        EXPECT_EQ((std::vector<int>{1, 1, 1}), num_calls);
+    }
+
+    auto finished = _source_op_factory->create(_dop, 0);
+    auto* finished_source = down_cast<LocalExchangeSourceOperator*>(finished.get());
+    finished_source->set_first_chunk_buffered_callback([&num_calls] { ++num_calls[0]; });
+    ASSERT_OK(finished_source->set_finishing(_runtime_state.get()));
+    finished_source->add_chunk(_make_int_chunk(4));
+    EXPECT_EQ(1, num_calls[0]);
+}
+
 // Partition shuffle fan-out: a chunk shared across N source shards must add its memory
 // to the manager exactly once, not N times.
 TEST_F(LocalExchangeMemoryTest, partition_fanout_accounts_chunk_once) {
