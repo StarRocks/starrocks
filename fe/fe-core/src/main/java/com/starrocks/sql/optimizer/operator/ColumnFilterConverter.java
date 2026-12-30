@@ -223,7 +223,30 @@ public class ColumnFilterConverter {
 
         Optional<List<Expr>> optPartitionExprs = getPartitionExprs(table);
         if (optPartitionExprs.isPresent()) {
+<<<<<<< HEAD
             predicate = convertPredicate(predicate, optPartitionExprs.get());
+=======
+            ScalarOperator mapped = convertPredicate(predicate, optPartitionExprs.get());
+            if (mapped == predicate && optPartitionExprs.get().size() == 1
+                    && predicate instanceof BinaryPredicateOperator
+                    && predicate.getChild(0) instanceof ColumnRefOperator columnRef
+                    && changesDomain(optPartitionExprs.get().get(0), columnRef)) {
+                // The partition expression did not map this bound, so it is still a value of the source column,
+                // not a partition value. The pruner would convert it to the partition key's type on its own terms,
+                // not through the expression: a string goes through a strict date parse that drops a time part, so
+                // b < '2024-01-02 00:00:00' would become < 2024-01-02 on a str2date() partition and prune away the
+                // partition of '2024-01-02', a smaller string. Next to a mapped bound on the same column, the two
+                // literals would not even compare. Such a bound does not prune.
+                return;
+            }
+            if (mapped != predicate && optPartitionExprs.get().size() == 1
+                    && predicate.getChild(0) instanceof ColumnRefOperator columnRef
+                    && predicate.getChild(1) instanceof ConstantOperator) {
+                plateaus = plateausAt(optPartitionExprs.get().get(0), columnRef,
+                        (ConstantOperator) predicate.getChild(1));
+            }
+            predicate = mapped;
+>>>>>>> a8087d1 ([BugFix] Do not prune by a bound that a str2date partition expression does not parse (#88945))
         }
 
         if (!checkColumnRefCanPartition(predicate.getChild(0), table)) {
@@ -260,6 +283,20 @@ public class ColumnFilterConverter {
         }
 
         predicate.accept(COLUMN_FILTER_VISITOR, result);
+    }
+
+    /**
+     * Whether the partition expression takes {@code columnRef} into another domain, so that a value of the column
+     * is not a partition value: str2date() or a cast turns a string into a date, from_unixtime() a number into a
+     * DATETIME. date_trunc() keeps the column's own type and does not.
+     */
+    private static boolean changesDomain(Expr partitionExpr, ColumnRefOperator columnRef) {
+        if (!PartitionUtil.isConvertToDate(partitionExpr.getType(), columnRef.getType())) {
+            return false;
+        }
+        List<SlotRef> slots = new ArrayList<>();
+        partitionExpr.collect(SlotRef.class, slots);
+        return slots.stream().anyMatch(slot -> columnRef.getName().equalsIgnoreCase(slot.getColumnName()));
     }
 
     // Build a PartitionColumnFilter range for date_trunc predicates. Returns true if handled.
