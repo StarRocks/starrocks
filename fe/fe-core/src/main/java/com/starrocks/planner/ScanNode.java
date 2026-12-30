@@ -40,6 +40,10 @@ import com.starrocks.analysis.Expr;
 import com.starrocks.analysis.SlotDescriptor;
 import com.starrocks.analysis.TupleDescriptor;
 import com.starrocks.catalog.ColumnAccessPath;
+<<<<<<< HEAD
+=======
+import com.starrocks.catalog.Table;
+>>>>>>> ec9b5ea ([Enhancement] Adding a config for max number of dict columns in ScanNodes verbose explain. It is currently hardcoded to 5 (#77469))
 import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.connector.RemoteFilesSampleStrategy;
