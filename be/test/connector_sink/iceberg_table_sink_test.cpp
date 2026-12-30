@@ -31,6 +31,8 @@
 #include "exec/data_sinks/iceberg_table_sink_pipeline_builder.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/empty_set_operator.h"
+#include "exec/pipeline/exchange/local_exchange.h"
+#include "exec/pipeline/exchange/local_exchange_sink_operator.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/pipeline_builder.h"
 #include "exec/pipeline/sink/connector_sink_operator.h"
@@ -930,8 +932,6 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     EXPECT_EQ(row_delta_ctx->data_sink_ctx->column_encoding.at("c1"), "DELTA_BINARY_PACKED");
 }
 
-<<<<<<< HEAD
-=======
 // The FE runs an unpartitioned UPDATE / MERGE / DELETE with the same DOP on both sides of the sink. Writer scaling
 // must still get its exchange, or every sink driver writes its own files however few the rows are.
 TEST_F(IcebergTableSinkTest, row_delta_scales_writers_when_source_and_sink_dop_are_equal) {
@@ -1025,76 +1025,6 @@ TEST_F(IcebergTableSinkTest, row_delta_scales_writers_when_source_and_sink_dop_a
     EXPECT_EQ(build(/*source_dop=*/1, /*dop=*/1, /*enable_scaling=*/true), nullptr);
 }
 
-// Drives create_dv_delete_sink_context() end-to-end via decompose_to_pipeline for a V3 DELETE:
-// format_version >= 3 routes the ICEBERG_DELETE_SINK to the deletion-vector sub-mode (an
-// IcebergDvSinkProvider) and keys the local exchange on _file (output_exprs[0]).
-TEST_F(IcebergTableSinkTest, decompose_to_pipeline_dv_delete_sink) {
-    // Delete rows carry [_file, _pos]; create_dv_delete_sink_context requires _file first.
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    auto file_slot = slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                             .column_name("_file")
-                             .column_pos(0)
-                             .nullable(false)
-                             .build();
-    auto pos_slot =
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(false).build();
-    TTupleDescriptorBuilder tuple_desc_builder;
-    tuple_desc_builder.add_slot(file_slot);
-    tuple_desc_builder.add_slot(pos_slot);
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    TIcebergTable t_iceberg_table;
-    TColumn file_col, pos_col;
-    file_col.__set_column_name("_file");
-    pos_col.__set_column_name("_pos");
-    t_iceberg_table.__set_columns({file_col, pos_col});
-
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_DELETE_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_target_table_id(0);
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_data_location("s3://bucket/table/data/");
-    iceberg_table_sink.__set_format_version(3); // >= 3 selects the deletion-vector sub-mode
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    // Real SLOT_REF exprs (typed) so the _file-keyed local exchange over output_exprs[0] builds.
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0, TypeDescriptor::from_logical_type(LogicalType::TYPE_VARCHAR)),
-                                make_slot_ref_expr(1, TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT))};
-    IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(1, 1)};
-
-    EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
-
-    auto* connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(
-            const_cast<pipeline::Pipeline*>(context->last_pipeline())->sink_operator_factory());
-    ASSERT_NE(connector_sink_factory, nullptr);
-    auto* dv_provider =
-            dynamic_cast<connector::IcebergDvSinkProvider*>(connector_sink_factory->_data_sink_provider.get());
-    ASSERT_NE(dv_provider, nullptr);
-    auto* dv_ctx = dv_provider->_ctx.get();
-    ASSERT_NE(dv_ctx, nullptr);
-    EXPECT_EQ(dv_ctx->path, "s3://bucket/table/data/");
-    EXPECT_EQ(dv_ctx->writer_tag, "delete");
-    EXPECT_EQ(dv_ctx->column_slot_map.size(), 2);
-    EXPECT_EQ(dv_ctx->column_slot_map.count("_file"), 1);
-    EXPECT_EQ(dv_ctx->column_slot_map.count("_pos"), 1);
-}
-
->>>>>>> bb2b8cef3ed ([Enhancement][RB-2631] Scale connector sink writers when the source and sink DOP are equal (#75715))
 // UpdatePlanner derives row-delta data slot nullability from the feeding output expression,
 // so it can be the exact opposite of the target column's Iceberg nullability. Slots are set
 // to that inverted state here to pin that the sink follows the schema, not the slot.
