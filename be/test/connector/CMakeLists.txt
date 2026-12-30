@@ -35,6 +35,7 @@ add_executable(connector_common_test
         ${BE_TEST_MACOS_LINK_STUBS}
         ${BE_TEST_JNI_ENV_STUB}
         common/connector_common_test.cpp
+        common/decimal_range_checker_test.cpp
         common/partition_chunk_writer_test.cpp
         common/partition_chunk_writer_memory_manager_test.cpp
 )

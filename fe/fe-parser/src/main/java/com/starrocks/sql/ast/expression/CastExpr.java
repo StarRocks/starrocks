@@ -32,6 +32,10 @@ public class CastExpr extends Expr {
     // True if this cast does not change the type.
     private boolean noOp = false;
 
+    // True for a cast to the type of a column whose sink checks its DECIMAL values: one past the range of the storage type
+    // is not NULL, but a value that the sink reports.
+    private final boolean keepsDecimalOverflow;
+
     public CastExpr(Type targetType, Expr e) {
         this(targetType, e, NodePosition.ZERO);
     }
@@ -43,11 +47,13 @@ public class CastExpr extends Expr {
         type = targetType;
         targetTypeDef = null;
         isImplicit = true;
+        keepsDecimalOverflow = false;
 
         children.add(e);
         Type childType = getChild(0).getType();
 
-        if (childType.matchesType(type)) {
+        // The child may not have a type before the analysis
+        if (childType != null && childType.isValid() && childType.matchesType(type)) {
             noOp = true;
         }
         analysisDone();
@@ -66,14 +72,28 @@ public class CastExpr extends Expr {
         Preconditions.checkNotNull(e);
         this.targetTypeDef = targetTypeDef;
         isImplicit = false;
+        keepsDecimalOverflow = false;
         children.add(e);
     }
 
     protected CastExpr(CastExpr other) {
+        this(other, other.keepsDecimalOverflow);
+    }
+
+    private CastExpr(CastExpr other, boolean keepsDecimalOverflow) {
         super(other);
         targetTypeDef = other.targetTypeDef;
         isImplicit = other.isImplicit;
         noOp = other.noOp;
+        this.keepsDecimalOverflow = keepsDecimalOverflow;
+    }
+
+    public CastExpr withDecimalOverflowKept(boolean keepsDecimalOverflow) {
+        return new CastExpr(this, keepsDecimalOverflow);
+    }
+
+    public boolean keepsDecimalOverflow() {
+        return keepsDecimalOverflow;
     }
 
     public TypeDef getTargetTypeDef() {
@@ -132,7 +152,7 @@ public class CastExpr extends Expr {
             return false;
         }
 
-        return isImplicit == castExpr.isImplicit;
+        return isImplicit == castExpr.isImplicit && keepsDecimalOverflow == castExpr.keepsDecimalOverflow;
     }
 
     @Override

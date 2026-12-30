@@ -23,6 +23,7 @@
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
 #include "connector/common/connector_sink_profile.h"
+#include "connector/common/decimal_range_checker.h"
 #include "connector/common/partition_chunk_writer.h"
 #include "connector_primitive/connector_sink.h"
 #include "formats/column_evaluator.h"
@@ -73,7 +74,13 @@ public:
 
     void register_memory_candidates(SinkOperatorMemoryManager* op_mem_mgr) override;
 
+    // Before init(). An add() fails when a checker does.
+    void set_decimal_range_checkers(std::vector<DecimalRangeChecker> checkers) {
+        _decimal_range_checkers = std::move(checkers);
+    }
+
 protected:
+    Status check_decimal_ranges(const ChunkPtr& chunk) const;
     void push_rollback_action(const std::function<void()>& action);
     void init_profile();
 
@@ -84,6 +91,7 @@ protected:
     std::vector<std::string> _partition_column_names;
     std::vector<std::unique_ptr<ColumnEvaluator>> _partition_column_evaluators;
     std::unique_ptr<PartitionChunkWriterFactory> _partition_chunk_writer_factory;
+    std::vector<DecimalRangeChecker> _decimal_range_checkers;
     RuntimeState* _state = nullptr;
     bool _support_null_partition{false};
     std::vector<std::function<void()>> _rollback_actions;

@@ -460,7 +460,8 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             // element of an explicit cast is checked against its precision, as the BE does.
             boolean implicitElements = operator.isImplicit() || !arrayElemType.isDecimalV3();
             List<ScalarOperator> newArguments = arg0.getChildren().stream()
-                    .map(arg -> visitCastOperator(new CastOperator(arrayElemType, arg, implicitElements), subContext))
+                    .map(arg -> visitCastOperator(new CastOperator(arrayElemType, arg, implicitElements,
+                            operator.keepsDecimalOverflow()), subContext))
                     .collect(Collectors.toList());
             if (newArguments.stream().allMatch(arg -> arg != null && arg.isConstantRef())) {
                 return new ArrayOperator(operator.getType(), operator.isNullable(), newArguments);
@@ -480,6 +481,9 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Fold cast constant error: " + operator + ", " + child.toString());
             }
+            return operator;
+        } else if (operator.keepsDecimalOverflow() && result.get().isNull()) {
+            // The BE does not make an overflow NULL
             return operator;
         } else {
             return result.get();

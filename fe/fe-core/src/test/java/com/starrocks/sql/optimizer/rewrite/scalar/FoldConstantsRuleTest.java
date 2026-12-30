@@ -173,6 +173,28 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
+    public void applyCastForWriteOfDecimal() {
+        Type decimal72 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 7, 2);
+        ArrayType arrayType = new ArrayType(decimal72);
+        assertEquals(ConstantOperator.createNull(decimal72),
+                rule.apply(new CastOperator(decimal72, ConstantOperator.createInt(45447405), true), null));
+        // The BE does not make an overflow of a cast for a write NULL
+        ConstantOperator overflow = ConstantOperator.createInt(45447405);
+        CastOperator scalar = new CastOperator(decimal72, overflow, true, true);
+        assertEquals(scalar, rule.apply(scalar, null));
+        CastOperator array = new CastOperator(arrayType, new ArrayOperator(new ArrayType(IntegerType.INT), false,
+                Lists.newArrayList(ConstantOperator.createInt(1), overflow)), true, true);
+        assertEquals(array, rule.apply(array, null));
+        // The sink sees a value that is past the precision only
+        for (int value : List.of(1, 123456)) {
+            assertEquals(ConstantOperator.createDecimal(new BigDecimal(value), decimal72),
+                    rule.apply(new CastOperator(decimal72, ConstantOperator.createInt(value), true, true), null));
+        }
+        assertEquals(ConstantOperator.createNull(decimal72), rule.apply(
+                new CastOperator(decimal72, ConstantOperator.createNull(IntegerType.INT), true, true), null));
+    }
+
+    @Test
     public void applyCastToDecimalPastPrecision() {
         Type decimal3 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
         Type decimal5 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 5, 2);
