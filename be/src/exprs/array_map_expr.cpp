@@ -145,23 +145,12 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_lambda_expr(ExprContext* context, Chu
                 // we should unpack the const column before evaluation
                 size_t elements_num = array_column->get_element_size(0);
                 auto new_elements_column = elements_column->clone_empty();
-<<<<<<< HEAD
-                offsets_column = UInt32Column::create();
-                // replicate N time and ignore null
-                size_t repeat_times = input_elements[i]->size() - null_rows;
-                size_t offset = 0;
-                offsets_column->append(0);
-                for (size_t i = 0; i < repeat_times; i++) {
-                    new_elements_column->append(*elements_column, 0, elements_num);
-                    offset += elements_num;
-                    offsets_column->append(offset);
-=======
                 auto new_offsets_column = UInt32Column::create();
                 // Replicate the array once per row. A null row gets an empty array, but it still needs its own
                 // offset: the result has one offset and one null flag per row, and the other arguments keep an
                 // empty array for the null rows too.
                 const size_t num_rows = input_elements[i]->size();
-                const uint8_t* null_data = null_rows > 0 ? result_null_column->immutable_data().data() : nullptr;
+                const uint8_t* null_data = null_rows > 0 ? result_null_column->get_data().data() : nullptr;
                 size_t offset = 0;
                 new_offsets_column->reserve(num_rows + 1);
                 new_offsets_column->append(0);
@@ -171,29 +160,23 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_lambda_expr(ExprContext* context, Chu
                         offset += elements_num;
                     }
                     new_offsets_column->append(offset);
->>>>>>> 301517a ([BugFix] Fix array_map crash and wrong result with a constant and a nullable array (#88467))
                 }
-                elements_column->swap_column(*new_elements_column);
+                elements_column = std::move(new_elements_column);
+                offsets_column = std::move(new_offsets_column);
             }
         } else {
-<<<<<<< HEAD
-            if (result_null_column != nullptr) {
-                data_column->empty_null_in_complex_column(result_null_column->get_data(),
-                                                          array_column->offsets().get_data());
-=======
             // The null flags are those of all the arguments together, so a row can be null here although this
             // argument has a value. The argument may be a column of the input chunk, which other expressions
             // read too: empty those rows in a copy.
             if (null_rows > 0 &&
                 array_column->get_total_elements_num(result_null_column) != array_column->elements().size()) {
                 auto new_data_column = data_column->clone();
-                new_data_column->empty_null_in_complex_column(result_null_column->immutable_data(),
-                                                              array_column->offsets().immutable_data());
+                new_data_column->empty_null_in_complex_column(result_null_column->get_data(),
+                                                              array_column->offsets().get_data());
                 data_column = std::move(new_data_column);
                 array_column = down_cast<const ArrayColumn*>(data_column.get());
                 elements_column = array_column->elements_column();
                 offsets_column = array_column->offsets_column();
->>>>>>> 301517a ([BugFix] Fix array_map crash and wrong result with a constant and a nullable array (#88467))
             }
         }
 
