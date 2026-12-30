@@ -32,14 +32,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
-<<<<<<< HEAD
-=======
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
->>>>>>> ddc60d9b224 ([Enhancement][RB-3330] Do not push an aggregation down when an instance has fewer rows than groups (#75857))
 /**
  * Auto-mode aggregation push down below a join must not shuffle rows that the plan without it would not move, and
  * must keep the push downs that still reduce.

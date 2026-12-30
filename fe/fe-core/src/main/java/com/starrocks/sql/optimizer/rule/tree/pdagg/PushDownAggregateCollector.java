@@ -845,7 +845,9 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
         StatisticsCalculator statisticsCalculator = new StatisticsCalculator(expressionContext, factory, optimizerContext);
         statisticsCalculator.estimatorStats();
 
-        if (!checkStatistics(context, allGroupByColumns, expressionContext.getStatistics())) {
+        Statistics statistics = expressionContext.getStatistics();
+
+        if (!checkStatistics(context, allGroupByColumns, statistics)) {
             return false;
         }
 
@@ -858,20 +860,12 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
         boolean checkReduction = sessionVariable.getCboPushDownAggregateMode() == PUSH_DOWN_AGG_AUTO
                 && sessionVariable.isCboPushDownAggregateCheckReduction()
                 && "global".equalsIgnoreCase(sessionVariable.getCboPushDownAggregate())
-<<<<<<< HEAD
-                && optExpression.getOp() instanceof LogicalScanOperator
-=======
->>>>>>> ddc60d9b224 ([Enhancement][RB-3330] Do not push an aggregation down when an instance has fewer rows than groups (#75857))
                 && context.belowBroadcastableJoinProbe
-                && !isGroupedByDistribution(input, allGroupByColumns);
-        boolean isScan = input.getOp() instanceof LogicalScanOperator;
+                && !isGroupedByDistribution(optExpression, allGroupByColumns);
+        boolean isScan = optExpression.getOp() instanceof LogicalScanOperator;
         if (checkReduction
                 && isScan
                 && context.origAggReducedLocally
-<<<<<<< HEAD
-                && !isGroupedByDistribution(optExpression, allGroupByColumns)
-                && !isReducedLocally(allGroupByColumns, expressionContext.getStatistics(), false)) {
-=======
                 && !isReducedLocally(allGroupByColumns, statistics, false, MEDIUM_AGGREGATE_EFFECT_COEFFICIENT)) {
             return false;
         }
@@ -884,7 +878,6 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
                 && context.maxRowsMultiplied <= PUSH_DOWN_REFUSAL_MAX_ROWS_MULTIPLIED
                 && hasMoreGroupsThanInstanceRows(allGroupByColumns, statistics)) {
             context.moreGroupsThanRows = true;
->>>>>>> ddc60d9b224 ([Enhancement][RB-3330] Do not push an aggregation down when an instance has fewer rows than groups (#75857))
             return false;
         }
 
@@ -930,13 +923,6 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
         if (ConnectContext.get() == null || groupBys.isEmpty()) {
             return !certain;
         }
-<<<<<<< HEAD
-        int execNodes = connectContext.getAliveBackendNumber() +
-                connectContext.getGlobalStateMgr().getNodeMgr().getClusterInfo().getAliveComputeNodeNumber();
-        int instances = Math.max(1, execNodes) *
-                Math.max(1, sessionVariable.getDegreeOfParallelism(connectContext.getCurrentWarehouseId()));
-=======
->>>>>>> ddc60d9b224 ([Enhancement][RB-3330] Do not push an aggregation down when an instance has fewer rows than groups (#75857))
         double rows = statistics.getOutputRowCount();
 
         double groups = 1;
