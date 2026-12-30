@@ -787,6 +787,41 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
         return newQueryProjection;
     }
 
+    /**
+     * The arguments of a DISTINCT aggregate must be columns: it is computed by grouping by the columns that the function
+     * uses, so COUNT(DISTINCT f(k)) would count the distinct values of k. The rewrite replaces an argument by an
+     * expression on the output of the mv, add those to the projection below the new aggregation.
+     */
+    private Map<ColumnRefOperator, CallOperator> projectDistinctArguments(
+            RewriteContext rewriteContext,
+            Map<ColumnRefOperator, CallOperator> aggregations,
+            OptExpression mvOptExpr) {
+        Map<ScalarOperator, ColumnRefOperator> argumentColumns = Maps.newHashMap();
+        Map<ColumnRefOperator, CallOperator> result = Maps.newHashMap();
+        for (Map.Entry<ColumnRefOperator, CallOperator> entry : aggregations.entrySet()) {
+            CallOperator call = entry.getValue();
+            if (call.isDistinct()) {
+                List<ScalarOperator> arguments = call.getChildren().stream()
+                        .map(arg -> arg.isColumnRef() || arg.isConstant() ? arg :
+                                argumentColumns.computeIfAbsent(arg, op -> rewriteContext.getQueryRefFactory()
+                                        .create(op, op.getType(), op.isNullable())))
+                        .collect(Collectors.toList());
+                call = new CallOperator(call.getFnName(), call.getType(), arguments, call.getFunction(),
+                        call.isDistinct(), call.isRemovedDistinct());
+            }
+            result.put(entry.getKey(), call);
+        }
+        if (argumentColumns.isEmpty()) {
+            return aggregations;
+        }
+
+        Map<ColumnRefOperator, ScalarOperator> projection = Maps.newHashMap(mvOptExpr.getRowOutputInfo().getColumnRefMap());
+        ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(Maps.newHashMap(projection));
+        argumentColumns.forEach((argument, column) -> projection.put(column, rewriter.rewrite(argument)));
+        mvOptExpr.getOp().setProjection(new Projection(projection));
+        return result;
+    }
+
     private OptExpression createNewAggregate(
             RewriteContext rewriteContext,
             LogicalAggregationOperator queryAgg,
@@ -794,6 +829,8 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
             Map<ColumnRefOperator, ScalarOperator> queryColumnRefToScalarMap,
             OptExpression mvOptExpr,
             Map<ColumnRefOperator, ScalarOperator> newProjection) {
+        newAggregations = projectDistinctArguments(rewriteContext, newAggregations, mvOptExpr);
+
         // newGroupKeys may have duplicate because of EquivalenceClasses
         // remove duplicate here as new grouping keys
         List<ColumnRefOperator> originalGroupKeys = queryAgg.getGroupingKeys();
