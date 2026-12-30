@@ -79,6 +79,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+<<<<<<< HEAD
+=======
+import java.util.function.BooleanSupplier;
+import java.util.function.LongFunction;
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
 
@@ -604,13 +609,37 @@ public class GlobalTransactionMgr implements MemoryTrackable {
             @NotNull List<TabletFailInfo> tabletFailInfos,
             @Nullable TxnCommitAttachment txnCommitAttachment,
             long timeoutMs) throws StarRocksException, LockTimeoutException {
+        return retryCommitOnRateLimitExceeded(db, transactionId, tabletCommitInfos, tabletFailInfos,
+                txnCommitAttachment, timeoutMs, null);
+    }
+
+    // The optional cancellation check runs under the table write lock and must not block.
+    @NotNull
+    public VisibleStateWaiter retryCommitOnRateLimitExceeded(
+            @NotNull Database db, long transactionId, @NotNull List<TabletCommitInfo> tabletCommitInfos,
+            @NotNull List<TabletFailInfo> tabletFailInfos, @Nullable TxnCommitAttachment txnCommitAttachment,
+            long timeoutMs, @Nullable BooleanSupplier cancelled) throws StarRocksException, LockTimeoutException {
         long startTime = System.currentTimeMillis();
         while (true) {
             try {
                 return commitTransactionUnderDatabaseWLock(db, transactionId, tabletCommitInfos, tabletFailInfos,
-                        txnCommitAttachment, timeoutMs);
+                        txnCommitAttachment, timeoutMs, cancelled);
             } catch (CommitRateExceededException e) {
-                throttleCommitOnRateExceed(e, startTime, timeoutMs);
+                if (cancelled == null) {
+                    throttleCommitOnRateExceed(e, startTime, timeoutMs);
+                } else {
+                    if (timeoutMs != 0 && e.getAllowCommitTime() > startTime + timeoutMs) {
+                        throw e;
+                    }
+                    // A throttled rewrite can otherwise keep its transaction open through a long sleep.
+                    long remaining;
+                    while ((remaining = e.getAllowCommitTime() - System.currentTimeMillis()) > 0) {
+                        if (cancelled.getAsBoolean()) {
+                            throw new StarRocksException("Transaction " + transactionId + " cancelled before commit");
+                        }
+                        ThreadUtil.sleepAtLeastIgnoreInterrupts(Math.min(remaining, PUBLISH_WAIT_CHECK_INTERVAL_MS));
+                    }
+                }
             } catch (LockTimeoutException e) {
                 throw e;
             } catch (Exception e) {
@@ -621,6 +650,59 @@ public class GlobalTransactionMgr implements MemoryTrackable {
     }
 
     /**
+<<<<<<< HEAD
+=======
+     * The same as {@link #retryCommitOnRateLimitExceeded}, for a caller on the pool of a leader daemon, which a
+     * demotion stops with shutdownNow() and then waits for: the wait for the time the commit rate limit allows the
+     * commit at ends when the thread is interrupted or this FE is leaving the leader role, instead of sleeping through
+     * the interrupt and keeping the daemon from quiescing.
+     *
+     * @throws InterruptedException if the thread is interrupted while it waits for the allowed commit time
+     */
+    @NotNull
+    public VisibleStateWaiter retryCommitOnRateLimitExceededInterruptibly(
+            @NotNull Database db, long transactionId, @NotNull List<TabletCommitInfo> tabletCommitInfos,
+            @NotNull List<TabletFailInfo> tabletFailInfos,
+            @Nullable TxnCommitAttachment txnCommitAttachment,
+            long timeoutMs) throws StarRocksException, LockTimeoutException, InterruptedException {
+        long startTime = System.currentTimeMillis();
+        while (true) {
+            try {
+                return commitTransactionUnderDatabaseWLock(db, transactionId, tabletCommitInfos, tabletFailInfos,
+                        txnCommitAttachment, timeoutMs, null);
+            } catch (CommitRateExceededException e) {
+                if (timeoutMs != 0 && e.getAllowCommitTime() > startTime + timeoutMs) {
+                    throw e;
+                }
+                waitForAllowedCommitTime(transactionId, e.getAllowCommitTime());
+            } catch (LockTimeoutException e) {
+                throw e;
+            } catch (Exception e) {
+                LOG.warn("fail to commit", e);
+                throw new StarRocksException("fail to execute commit task: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    // Sleeps until allowCommitTimeMs. Every PUBLISH_WAIT_CHECK_INTERVAL_MS it checks whether this FE is leaving the
+    // leader role, which also ends the wait of a thread whose interrupt was cleared before the wait.
+    private void waitForAllowedCommitTime(long transactionId, long allowCommitTimeMs)
+            throws StarRocksException, InterruptedException {
+        while (true) {
+            long leftMs = allowCommitTimeMs - System.currentTimeMillis();
+            if (leftMs <= 0) {
+                return;
+            }
+            if (globalStateMgr.shouldStopPublishWaitAfterCommit()) {
+                throw new StarRocksException("stop waiting to commit txn " + transactionId
+                        + " because this FE is leaving the leader role");
+            }
+            Thread.sleep(Math.min(leftMs, PUBLISH_WAIT_CHECK_INTERVAL_MS));
+        }
+    }
+
+    /**
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
      * Handles the case when the commit rate exceeds the limit.
      *
      * @param e           The CommitRateExceededException to handle.
@@ -641,8 +723,14 @@ public class GlobalTransactionMgr implements MemoryTrackable {
     private VisibleStateWaiter commitTransactionUnderDatabaseWLock(
             @NotNull Database db, long transactionId, @NotNull List<TabletCommitInfo> tabletCommitInfos,
             @NotNull List<TabletFailInfo> tabletFailInfos,
+<<<<<<< HEAD
             @Nullable TxnCommitAttachment attachment, long timeoutMs) throws StarRocksException, LockTimeoutException {
         TransactionState transactionState = getTransactionState(db.getId(), transactionId);
+=======
+            @Nullable TxnCommitAttachment attachment, long timeoutMs, @Nullable BooleanSupplier cancelled)
+            throws StarRocksException, LockTimeoutException {
+        TransactionState transactionState = getTransactionStateOrThrow(db.getId(), transactionId);
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
         List<Long> tableId = transactionState.getTableIdList();
         Locker locker = new Locker();
         if (!locker.tryLockTablesWithIntensiveDbLock(db.getId(), tableId, LockType.WRITE, timeoutMs, TimeUnit.MILLISECONDS)) {
@@ -650,6 +738,11 @@ public class GlobalTransactionMgr implements MemoryTrackable {
                     "get database write lock timeout, database=" + db.getFullName() + ", timeout=" + timeoutMs + "ms");
         }
         try {
+            // A cancellation may have dropped the target partition while collecting tablet reports
+            // or waiting for a retry. Check on every attempt, serialized with partition removal.
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                throw new StarRocksException("Transaction " + transactionId + " cancelled before commit");
+            }
             return commitTransaction(db.getId(), transactionId, tabletCommitInfos, tabletFailInfos, attachment);
         } finally {
             locker.unLockTablesWithIntensiveDbLock(db.getId(), tableId, LockType.WRITE);

@@ -52,6 +52,16 @@ public class SqlTaskRunProcessor extends BaseTaskRunProcessor {
 
             executor = StmtExecutor.newInternalExecutor(ctx, sqlStmt);
             ctx.setExecutor(executor);
+<<<<<<< HEAD
+=======
+            // Pair with TaskRun.kill() after publishing the executor. A later kill sees this executor.
+            String reason = context.getTaskRun() == null ? null : context.getTaskRun().getKillReason();
+            if (reason != null) {
+                ctx.getState().setError(reason);
+                return Constants.TaskRunState.FAILED;
+            }
+            ctx.setMultiStmt(false);
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
             ctx.setThreadLocalInfo();
             executor.addRunningQueryDetail(sqlStmt);
             executor.execute();

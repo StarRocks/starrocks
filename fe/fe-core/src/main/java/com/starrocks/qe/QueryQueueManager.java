@@ -107,10 +107,22 @@ public class QueryQueueManager {
                 }
 
                 Future<LogicalSlot> slotFuture = slotProvider.requireSlot(slotRequirement);
+                // A cancelled rewrite may have missed cancelSlotRequirement before registration.
+                // Release either the pending request or a slot granted concurrently, also on retry.
+                checkRewriteCancellation(context, coord);
 
                 // Wait for slot allocated.
                 try {
+<<<<<<< HEAD
                     allocatedSlot = slotFuture.get(deadlineEpochMs - currentMs, TimeUnit.MILLISECONDS);
+=======
+                    if (!awaitSlot(context, coord, slotFuture, deadlineEpochMs)) {
+                        return;
+                    }
+                    checkRewriteCancellation(context, coord);
+                    allocatedSlot = slotRequirement;
+                    coord.markSlotAdmitted();
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
                 } catch (ExecutionException e) {
                     LOG.warn("[Slot] failed to allocate resource to query [slot={}]", slotRequirement, e);
                     if (e.getCause() instanceof RecoverableException) {
@@ -142,6 +154,56 @@ public class QueryQueueManager {
         }
     }
 
+<<<<<<< HEAD
+=======
+    private static void checkRewriteCancellation(ConnectContext context, DefaultCoordinator coord)
+            throws StarRocksException {
+        if (context.isOptimizeRewrite() && context.isStatementCancelled()) {
+            coord.onReleaseSlots();
+            throw new StarRocksException("OPTIMIZE rewrite cancelled during queue admission");
+        }
+    }
+
+    private boolean borrowParentSlot(ConnectContext context, DefaultCoordinator coord) {
+        for (ConnectContext parent = context.getParent(); parent != null; parent = parent.getParent()) {
+            StmtExecutor executor = parent.getExecutor();
+            if (executor != null && executor.getCoordinator() instanceof DefaultCoordinator parentCoordinator
+                    && coord.borrowQueueSlot(parentCoordinator)) {
+                Tracers.record(Tracers.Module.SCHEDULER, "InternalQuery.QueueAdmission", "shared with parent");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean awaitSlot(ConnectContext context, DefaultCoordinator coord, Future<LogicalSlot> future,
+                              long deadlineMs) throws InterruptedException, ExecutionException, TimeoutException {
+        if (!context.isMetadataContext()) {
+            future.get(deadlineMs - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
+            return true;
+        }
+        // Do not submit a new request on each poll. The parent may gain admission while this child is queued.
+        while (true) {
+            SimpleExecutor.checkInternalQueryState(context);
+            if (!future.isDone() && borrowParentSlot(context, coord)) {
+                return false;
+            }
+            long waitMs = deadlineMs - System.currentTimeMillis();
+            if (waitMs <= 0) {
+                throw new TimeoutException();
+            }
+            try {
+                future.get(Math.min(waitMs, 100), TimeUnit.MILLISECONDS);
+                SimpleExecutor.checkInternalQueryState(context);
+                Tracers.record(Tracers.Module.SCHEDULER, "InternalQuery.QueueAdmission", "independent");
+                return true;
+            } catch (TimeoutException e) {
+                // Recheck both query deadlines and cancellation even when the queue timeout is much longer.
+            }
+        }
+    }
+
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
     private LogicalSlot createSlot(ConnectContext context, DefaultCoordinator coord) throws StarRocksException {
         Pair<String, Integer> selfIpAndPort = GlobalStateMgr.getCurrentState().getNodeMgr().getSelfIpAndRpcPort();
         Frontend frontend = GlobalStateMgr.getCurrentState().getNodeMgr().getFeByHost(selfIpAndPort.first);

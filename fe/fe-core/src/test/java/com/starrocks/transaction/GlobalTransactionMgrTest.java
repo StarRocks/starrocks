@@ -91,6 +91,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
@@ -106,6 +109,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+<<<<<<< HEAD
+=======
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -947,6 +958,126 @@ public class GlobalTransactionMgrTest {
                 Collections.emptyList(), Collections.emptyList(), 10, null));
     }
 
+<<<<<<< HEAD
+=======
+    @ParameterizedTest
+    @ValueSource(longs = {0, 60000})
+    @Timeout(10)
+    public void testCancellationRecheckedOnCommitRetry(long delayMs) throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr mgr = spy(new GlobalTransactionMgr(GlobalStateMgr.getCurrentState()));
+        doReturn(new TransactionState()).when(mgr).getTransactionState(db.getId(), 1001L);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        Mockito.doAnswer(invocation -> {
+            cancelled.set(true);
+            throw new CommitRateExceededException(1001L, System.currentTimeMillis() + delayMs);
+        }).doReturn(new VisibleStateWaiter(new TransactionState())).when(mgr)
+                .commitTransaction(db.getId(), 1001L, List.of(), List.of(), null);
+        StarRocksException error = Assertions.assertThrows(StarRocksException.class, () ->
+                mgr.retryCommitOnRateLimitExceeded(db, 1001L, List.of(), List.of(), null, 120000, cancelled::get));
+        Assertions.assertTrue(error.getMessage().contains("cancelled before commit"), error.getMessage());
+        Mockito.verify(mgr).commitTransaction(db.getId(), 1001L, List.of(), List.of(), null);
+    }
+
+    // Like retryCommitOnRateLimitExceeded, the interruptible retry commits once the commit rate limit allows it.
+    @Test
+    public void testInterruptibleRetryCommitCommitsAtTheAllowedCommitTime() throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr globalTransactionMgr = spy(new GlobalTransactionMgr(leaderState(false)));
+        DatabaseTransactionMgr dbTransactionMgr = spy(new DatabaseTransactionMgr(10L, GlobalStateMgr.getCurrentState()));
+        VisibleStateWaiter waiter = new VisibleStateWaiter(new TransactionState());
+        doReturn(new TransactionState()).when(globalTransactionMgr).getTransactionState(db.getId(), 1001L);
+        doReturn(dbTransactionMgr).when(globalTransactionMgr).getDatabaseTransactionMgr(db.getId());
+        doThrow(new CommitRateExceededException(1001L, System.currentTimeMillis() + 50L))
+                .doReturn(waiter)
+                .when(dbTransactionMgr)
+                .commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+
+        Assertions.assertSame(waiter, globalTransactionMgr.retryCommitOnRateLimitExceededInterruptibly(db, 1001L,
+                Collections.emptyList(), Collections.emptyList(), null, 10_000L));
+        Mockito.verify(dbTransactionMgr, Mockito.times(2))
+                .commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+    }
+
+    // An interrupt, as from the shutdownNow() of a demotion on the pool of a leader daemon, ends the wait for the
+    // allowed commit time at once.
+    @Test
+    public void testInterruptibleRetryCommitStopsWaitingOnInterrupt() throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr globalTransactionMgr = spy(new GlobalTransactionMgr(leaderState(false)));
+        DatabaseTransactionMgr dbTransactionMgr = spy(new DatabaseTransactionMgr(10L, GlobalStateMgr.getCurrentState()));
+        doReturn(new TransactionState()).when(globalTransactionMgr).getTransactionState(db.getId(), 1001L);
+        doReturn(dbTransactionMgr).when(globalTransactionMgr).getDatabaseTransactionMgr(db.getId());
+        CountDownLatch commitDelayed = new CountDownLatch(1);
+        Mockito.doAnswer(invocation -> {
+            commitDelayed.countDown();
+            throw new CommitRateExceededException(1001L, System.currentTimeMillis() + 60_000L);
+        }).when(dbTransactionMgr).commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread committer = new Thread(() -> {
+            try {
+                globalTransactionMgr.retryCommitOnRateLimitExceededInterruptibly(db, 1001L, Collections.emptyList(),
+                        Collections.emptyList(), null, 120_000L);
+            } catch (Throwable e) {
+                thrown.set(e);
+            }
+        }, "interruptible-commit");
+        committer.start();
+        Assertions.assertTrue(commitDelayed.await(30, TimeUnit.SECONDS));
+        committer.interrupt();
+        committer.join(10_000L);
+
+        Assertions.assertFalse(committer.isAlive(), "the commit kept waiting for the allowed commit time");
+        Assertions.assertTrue(thrown.get() instanceof InterruptedException, String.valueOf(thrown.get()));
+    }
+
+    // Once this FE is leaving the leader role, the wait for the allowed commit time ends, also without an interrupt.
+    @Test
+    public void testInterruptibleRetryCommitStopsWaitingWhenLeavingTheLeaderRole() throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr globalTransactionMgr = spy(new GlobalTransactionMgr(leaderState(true)));
+        DatabaseTransactionMgr dbTransactionMgr = spy(new DatabaseTransactionMgr(10L, GlobalStateMgr.getCurrentState()));
+        doReturn(new TransactionState()).when(globalTransactionMgr).getTransactionState(db.getId(), 1001L);
+        doReturn(dbTransactionMgr).when(globalTransactionMgr).getDatabaseTransactionMgr(db.getId());
+        doThrow(new CommitRateExceededException(1001L, System.currentTimeMillis() + 60_000L))
+                .when(dbTransactionMgr)
+                .commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+
+        long startMs = System.currentTimeMillis();
+        StarRocksException e = Assertions.assertThrows(StarRocksException.class,
+                () -> globalTransactionMgr.retryCommitOnRateLimitExceededInterruptibly(db, 1001L,
+                        Collections.emptyList(), Collections.emptyList(), null, 120_000L));
+        Assertions.assertTrue(e.getMessage().contains("leaving the leader role"), e.getMessage());
+        Assertions.assertTrue(System.currentTimeMillis() - startMs < 30_000L);
+    }
+
+    // Like retryCommitOnRateLimitExceeded, the interruptible retry fails at once when the commit rate limit allows the
+    // commit only after the timeout.
+    @Test
+    public void testInterruptibleRetryCommitFailsWhenAllowedOnlyAfterTheTimeout() throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr globalTransactionMgr = spy(new GlobalTransactionMgr(leaderState(false)));
+        DatabaseTransactionMgr dbTransactionMgr = spy(new DatabaseTransactionMgr(10L, GlobalStateMgr.getCurrentState()));
+        doReturn(new TransactionState()).when(globalTransactionMgr).getTransactionState(db.getId(), 1001L);
+        doReturn(dbTransactionMgr).when(globalTransactionMgr).getDatabaseTransactionMgr(db.getId());
+        doThrow(new CommitRateExceededException(1001L, System.currentTimeMillis() + 60_000L))
+                .when(dbTransactionMgr)
+                .commitTransaction(1001L, Collections.emptyList(), Collections.emptyList(), null);
+
+        Assertions.assertThrows(CommitRateExceededException.class,
+                () -> globalTransactionMgr.retryCommitOnRateLimitExceededInterruptibly(db, 1001L,
+                        Collections.emptyList(), Collections.emptyList(), null, 10L));
+    }
+
+    // the state of an FE that is leaving the leader role or not, which the wait for the allowed commit time checks
+    private static GlobalStateMgr leaderState(boolean leaving) {
+        GlobalStateMgr state = Mockito.mock(GlobalStateMgr.class);
+        Mockito.when(state.shouldStopPublishWaitAfterCommit()).thenReturn(leaving);
+        return state;
+    }
+
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
     @Test
     public void testRetryCommitPreparedOnRateLimitExceeded() throws StarRocksException {
         Database db = new Database(10, "db0");

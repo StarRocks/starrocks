@@ -32,6 +32,11 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Config;
+<<<<<<< HEAD
+=======
+import com.starrocks.common.Status;
+import com.starrocks.common.jmockit.Deencapsulation;
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
 import com.starrocks.common.proc.OptimizeProcDir;
 import com.starrocks.common.util.ThreadUtil;
 import com.starrocks.common.util.UUIDUtil;
@@ -44,17 +49,36 @@ import com.starrocks.persist.PartitionPersistInfoV2;
 import com.starrocks.persist.ReplacePartitionOperationLog;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
+<<<<<<< HEAD
+=======
+import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.DefaultCoordinator;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.StmtExecutor;
+import com.starrocks.qe.scheduler.QueryRuntimeProfile;
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskManager;
+<<<<<<< HEAD
+=======
+import com.starrocks.scheduler.TaskRun;
+import com.starrocks.scheduler.TaskRunBuilder;
+import com.starrocks.scheduler.TaskRunManager;
+import com.starrocks.scheduler.TaskRunScheduler;
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
 import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.analyzer.DDLTestBase;
 import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.task.LoadEtlTask;
+import com.starrocks.thrift.TTabletCommitInfo;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.PublishVersionDaemon;
 import com.starrocks.transaction.TabletCommitInfo;
@@ -69,6 +93,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -77,7 +103,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+<<<<<<< HEAD
+=======
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 public class OptimizeJobV2Test extends DDLTestBase {
@@ -1156,6 +1190,374 @@ public class OptimizeJobV2Test extends DDLTestBase {
         return spy;
     }
 
+<<<<<<< HEAD
+=======
+    // ---- pruning the per-partition data of a done job -------------------------------------------
+
+    @Test
+    public void testLeaderPrunesFinishedJob() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_prune_finished");
+        OptimizeJobV2 job = submitOptimize(table);
+        runToRunning(job);
+        Assertions.assertEquals(List.of(2, 2, 0, 0), partitionListSizes(job));
+        job.errMsg = "waiting for table to be stable";
+
+        runToFinished(job);
+
+        Assertions.assertEquals("", optimizeMessage(job));
+        assertPruned(job);
+        List<OptimizeJobV2> entries = readJournaledEntries(job.getJobId());
+        OptimizeJobV2 finishedEntry = entries.get(entries.size() - 1);
+        Assertions.assertEquals(JobState.FINISHED, finishedEntry.getJobState());
+        Assertions.assertEquals("", optimizeMessage(finishedEntry));
+        Assertions.assertEquals(List.of(2, 2, 2, 2), partitionListSizes(finishedEntry));
+        // The temp partitions replaced the source ones before the prune.
+        Assertions.assertEquals(new HashSet<>(finishedEntry.getTmpPartitionIds()), partitionIds(table.getPartitions()));
+        Assertions.assertEquals(2, table.getDefaultDistributionInfo().getBucketNum());
+        assertShowAlterUnchangedByPrune(finishedEntry);
+    }
+
+    @Test
+    public void testExpiredOptimizeRetriesCancellationBeforeSwap() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_timeout");
+        OptimizeJobV2 job = submitOptimize(table);
+        runToRunning(job);
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(job.getDbId());
+        markAllRewriteTasksSucceeded(db, job);
+        Set<Long> original = partitionIds(table.getPartitions());
+        job.createTimeMs = System.currentTimeMillis() - job.getTimeoutMs() - 1;
+        // Simulate the failed lock attempt without waiting five seconds for the scheduler.
+        Mockito.doReturn(false).doCallRealMethod().when(job).cancelImpl("Timeout");
+        job.run();
+        Assertions.assertEquals(JobState.RUNNING, job.getJobState());
+        Assertions.assertEquals(original, partitionIds(table.getPartitions()));
+        job.run();
+        Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+        Assertions.assertEquals(original, partitionIds(table.getPartitions()));
+        Assertions.assertTrue(table.getTempPartitions().isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCancelStopsPendingAndRunningRewrites(boolean afterExecution) throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_cancel_rewrites");
+        OptimizeJobV2 job = submitOptimize(table);
+        TaskManager manager = GlobalStateMgr.getCurrentState().getTaskManager();
+        TaskRunScheduler scheduler = manager.getTaskRunScheduler();
+        ConnectContext previous = ConnectContext.get();
+        int oldConcurrency = Config.task_runs_concurrency;
+        Config.task_runs_concurrency = 0;
+        try {
+            // Keep dispatch out while we advance just one of the two submitted runs, then release
+            // taskRunLock so async cancellation archival can acquire it during executeTaskRun().
+            TaskRun running;
+            TaskRun pending;
+            OptimizeTask first;
+            Assertions.assertTrue(manager.getTaskRunManager().tryTaskRunLock());
+            try {
+                runToRunning(job);
+                first = job.getOptimizeTasks().get(0);
+                TaskRunStatus queued = scheduler.getRunnableTaskRun(first.getId()).getStatus();
+                scheduler.removePendingTask(first);
+                // Publish is stopped in this suite. Bound the visibility wait if a regression lets the INSERT commit.
+                running = TaskRunBuilder.newBuilder(first)
+                        .properties(Map.of(SessionVariable.INSERT_TIMEOUT, "5")).build();
+                running.initStatus(queued.getQueryId(), queued.getCreateTime()).setState(Constants.TaskRunState.RUNNING);
+                scheduler.addRunningTaskRun(running);
+                pending = scheduler.getRunnableTaskRun(job.getOptimizeTasks().get(1).getId());
+            } finally {
+                manager.getTaskRunManager().taskRunUnlock();
+            }
+
+            // Plan the real rewrite and open its transaction. Cancel at dispatch or after the
+            // coordinator has reported success, before the INSERT commits.
+            DefaultCoordinator coordinator = Mockito.mock(DefaultCoordinator.class);
+            Mockito.when(coordinator.getQueryRuntimeProfile()).thenReturn(Mockito.mock(QueryRuntimeProfile.class));
+            Mockito.when(coordinator.isDone()).thenReturn(true);
+            Mockito.when(coordinator.getExecStatus()).thenAnswer(invocation ->
+                    running.getRunCtx().getExecutor().isCancelled() ? Status.CANCELLED : Status.OK);
+            if (afterExecution) {
+                // Collect real reports before dropping the partition. The INSERT has already
+                // observed coordinator success when it starts reading these reports.
+                List<TTabletCommitInfo> reports = new ArrayList<>();
+                Partition target = table.getPartition(first.getTempPartitionName(), true);
+                for (Tablet tablet : target.getDefaultPhysicalPartition().getLatestBaseIndex().getTablets()) {
+                    for (Replica replica : ((LocalTablet) tablet).getImmutableReplicas()) {
+                        reports.add(new TTabletCommitInfo(tablet.getId(), replica.getBackendId()));
+                    }
+                }
+                Assertions.assertFalse(reports.isEmpty());
+                Mockito.when(coordinator.getCommitInfos()).thenAnswer(invocation -> {
+                    if (!job.isDone()) {
+                        job.cancel("user cancelled");
+                    }
+                    return reports;
+                });
+                Mockito.when(coordinator.getLoadCounters()).thenReturn(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "1"));
+            } else {
+                Mockito.doAnswer(invocation -> {
+                    job.cancel("user cancelled");
+                    return null;
+                }).when(coordinator).exec();
+            }
+            Constants.TaskRunState result;
+            try (var ignored = Mockito.mockConstruction(DefaultCoordinator.Factory.class, (factory, context) ->
+                    Mockito.when(factory.createInsertScheduler(Mockito.any(), Mockito.any(), Mockito.any(),
+                            Mockito.any(), Mockito.any())).thenReturn(coordinator))) {
+                result = running.executeTaskRun();
+            }
+            long txnId = ((InsertStmt) running.getRunCtx().getExecutor().getParsedStmt()).getTxnId();
+            testTxnIdToDbId.put(txnId, job.getDbId());
+            Assertions.assertEquals(Constants.TaskRunState.FAILED, result);
+            Mockito.verify(coordinator).cancel("Cancelled by OPTIMIZE job " + job.getJobId());
+            Assertions.assertTrue(running.getFuture().isCompletedExceptionally());
+            TransactionState txn = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                    .getTransactionState(job.getDbId(), txnId);
+            Assertions.assertEquals(TransactionStatus.ABORTED, txn.getTransactionStatus());
+            if (afterExecution) {
+                Assertions.assertTrue(txn.getReason().contains("cancelled before commit"), txn.getReason());
+            }
+            Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+            Assertions.assertTrue(table.getTempPartitions().isEmpty());
+            Assertions.assertTrue(pending.getFuture().isCancelled());
+            for (TaskRun run : List.of(pending, running)) {
+                Assertions.assertNull(scheduler.getRunnableTaskRun(run.getTaskId()));
+                TaskRunStatus archived = manager.getTaskRunHistory().getTask(run.getStatus().getQueryId());
+                Assertions.assertEquals(Constants.TaskRunState.FAILED, archived.getState());
+                Assertions.assertTrue(archived.getFinishTime() > 0);
+                Assertions.assertTrue(archived.getErrorMessage().contains(String.valueOf(job.getJobId())));
+            }
+        } finally {
+            ConnectContext.set(previous);
+            Config.task_runs_concurrency = oldConcurrency;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSlowRewriteDeploymentDoesNotBlockSiblingAlterJob(boolean manualCancel) throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_slow_deploy_" + manualCancel);
+        OptimizeJobV2 job = submitOptimize(table);
+        TaskManager manager = GlobalStateMgr.getCurrentState().getTaskManager();
+        TaskRunScheduler scheduler = manager.getTaskRunScheduler();
+        SchemaChangeHandler handler = GlobalStateMgr.getCurrentState().getSchemaChangeHandler();
+        int oldConcurrency = Config.task_runs_concurrency;
+        Config.task_runs_concurrency = 0;
+        CountDownLatch notifying = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        try {
+            TaskRun running;
+            Assertions.assertTrue(manager.getTaskRunManager().tryTaskRunLock());
+            try {
+                runToRunning(job);
+                OptimizeTask first = job.getOptimizeTasks().get(0);
+                TaskRunStatus queued = scheduler.getRunnableTaskRun(first.getId()).getStatus();
+                scheduler.removePendingTask(first);
+                running = TaskRunBuilder.newBuilder(first).build();
+                running.initStatus(queued.getQueryId(), queued.getCreateTime()).setState(Constants.TaskRunState.RUNNING);
+                ConnectContext ctx = Mockito.mock(ConnectContext.class);
+                StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+                Mockito.when(ctx.getExecutor()).thenReturn(executor);
+                Mockito.doAnswer(invocation -> {
+                    notifying.countDown();
+                    Assertions.assertTrue(resume.await(10, TimeUnit.SECONDS));
+                    return null;
+                }).when(ctx).kill(Mockito.eq(false), Mockito.anyString());
+                Deencapsulation.setField(running, "runCtx", ctx);
+                scheduler.addRunningTaskRun(running);
+            } finally {
+                manager.getTaskRunManager().taskRunUnlock();
+            }
+
+            AtomicBoolean siblingAdvanced = new AtomicBoolean(false);
+            AlterJobV2 sibling = Mockito.mock(AlterJobV2.class);
+            sibling.jobState = JobState.PENDING;
+            Mockito.doAnswer(invocation -> {
+                siblingAdvanced.set(true);
+                return null;
+            }).when(sibling).run();
+
+            CompletableFuture<Boolean> manualFuture = null;
+            if (manualCancel) {
+                manualFuture = CompletableFuture.supplyAsync(() -> job.cancel("user cancelled"));
+                Assertions.assertTrue(notifying.await(5, TimeUnit.SECONDS));
+                // Manual cancellation must release the job monitor while waiting on coordinator notification.
+                handler.runAlterJobV2(List.of(job, sibling));
+            } else {
+                job.createTimeMs = System.currentTimeMillis() - job.getTimeoutMs() - 1;
+                // Timeout cancellation must not block the serial ALTER scheduler on a slow deploy RPC.
+                handler.runAlterJobV2(List.of(job, sibling));
+                Assertions.assertTrue(notifying.await(5, TimeUnit.SECONDS));
+            }
+
+            Assertions.assertTrue(siblingAdvanced.get());
+            Assertions.assertEquals(JobState.RUNNING, job.getJobState());
+            Mockito.verify(running.getRunCtx().getExecutor()).markCancelled();
+
+            resume.countDown();
+            if (manualCancel) {
+                Assertions.assertTrue(manualFuture.get(5, TimeUnit.SECONDS));
+            } else {
+                long deadline = System.currentTimeMillis() + 5000L;
+                while (job.getJobState() != JobState.CANCELLED && System.currentTimeMillis() < deadline) {
+                    handler.runAlterJobV2(List.of(job));
+                    if (job.getJobState() != JobState.CANCELLED) {
+                        Thread.sleep(20);
+                    }
+                }
+            }
+            Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+            Assertions.assertTrue(table.getTempPartitions().isEmpty());
+            TaskRunStatus archived = manager.getTaskRunHistory().getTask(running.getStatus().getQueryId());
+            Assertions.assertNotNull(archived);
+            Assertions.assertEquals(Constants.TaskRunState.FAILED, archived.getState());
+            Assertions.assertTrue(archived.getErrorMessage().contains(String.valueOf(job.getJobId())));
+        } finally {
+            resume.countDown();
+            Config.task_runs_concurrency = oldConcurrency;
+        }
+    }
+
+    @Test
+    public void testLeaderPrunesCancelledJob() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_prune_cancelled");
+        OptimizeJobV2 job = submitOptimize(table);
+        runToRunning(job);
+        List<Long> tempTabletIds = tabletIds(table.getTempPartitions());
+        assertInInvertedIndex(tempTabletIds);
+
+        Assertions.assertTrue(job.cancel("cancel"));
+
+        Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+        assertPruned(job);
+        assertTempPartitionsDropped(table, tempTabletIds);
+        List<OptimizeJobV2> entries = readJournaledEntries(job.getJobId());
+        OptimizeJobV2 cancelledEntry = entries.get(entries.size() - 1);
+        Assertions.assertEquals(JobState.CANCELLED, cancelledEntry.getJobState());
+        Assertions.assertEquals(List.of(2, 2, 0, 0), partitionListSizes(cancelledEntry));
+        assertShowAlterUnchangedByPrune(cancelledEntry);
+    }
+
+    @Test
+    public void testFollowerReplayPrunesFinishedJob() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_follower_finished");
+        // The follower starts from the catalog as it was before the optimize.
+        UtFrameUtils.PseudoImage initialImage = saveMetastore();
+        OptimizeJobV2 job = submitOptimize(table);
+        runToRunning(job);
+        runToFinished(job);
+
+        LocalMetastore followerMetastore = loadMetastore(initialImage);
+        OlapTable followerTable = tableIn(followerMetastore, table);
+        SchemaChangeHandler followerHandler = new SchemaChangeHandler();
+        OptimizeJobV2 finishedEntry =
+                (OptimizeJobV2) replayUpToFinalEntry(followerMetastore, followerHandler, job.getJobId(), 1);
+        // The handler keeps the first replayed entry and applies the later ones to it.
+        OptimizeJobV2 retained = (OptimizeJobV2) followerHandler.getAlterJobsV2().get(job.getJobId());
+        Assertions.assertEquals(JobState.WAITING_TXN, retained.getJobState());
+        Assertions.assertEquals(List.of(0, 2, 0, 0), partitionListSizes(retained));
+        Assertions.assertEquals(new HashSet<>(finishedEntry.getTmpPartitionIds()),
+                partitionIds(followerTable.getPartitions()));
+        Assertions.assertEquals(OlapTableState.OPTIMIZE, followerTable.getState());
+
+        replayOn(followerMetastore, followerHandler, finishedEntry);
+
+        Assertions.assertSame(retained, followerHandler.getAlterJobsV2().get(job.getJobId()));
+        Assertions.assertEquals(JobState.FINISHED, retained.getJobState());
+        assertPruned(retained);
+        // The retained job took over the partition names of the entry; pruning it left the entry intact.
+        Assertions.assertEquals(List.of(2, 2, 2, 2), partitionListSizes(finishedEntry));
+        Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
+    }
+
+    @Test
+    public void testFollowerReplayOfFinishedJobKeepsLiveTabletsUnmarked() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_follower_force_delete");
+        // The follower starts from the catalog as it was before the optimize.
+        UtFrameUtils.PseudoImage initialImage = saveMetastore();
+        OptimizeJobV2 job = submitOptimize(table);
+        runToRunning(job);
+        runToFinished(job);
+
+        LocalMetastore followerMetastore = loadMetastore(initialImage);
+        OlapTable followerTable = tableIn(followerMetastore, table);
+        SchemaChangeHandler followerHandler = new SchemaChangeHandler();
+        OptimizeJobV2 finishedEntry =
+                (OptimizeJobV2) replayUpToFinalEntry(followerMetastore, followerHandler, job.getJobId(), 1);
+        // The swap already made the temp partitions of the entry the live partitions of the table.
+        Assertions.assertEquals(new HashSet<>(finishedEntry.getTmpPartitionIds()),
+                partitionIds(followerTable.getPartitions()));
+        List<Long> liveTabletIds = tabletIds(followerTable.getPartitions());
+        assertInInvertedIndex(liveTabletIds);
+        assertNotMarkedForceDelete(liveTabletIds);
+
+        replayOn(followerMetastore, followerHandler, finishedEntry);
+
+        assertNotMarkedForceDelete(liveTabletIds);
+        Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
+    }
+
+    @Test
+    public void testFollowerReplayDropsTempPartitionsOfCancelledJob() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_follower_cancelled");
+        // The follower starts from the catalog as it was before the optimize.
+        UtFrameUtils.PseudoImage initialImage = saveMetastore();
+        OptimizeJobV2 job = submitOptimize(table);
+        runToRunning(job);
+        Assertions.assertTrue(job.cancel("cancel"));
+
+        LocalMetastore followerMetastore = loadMetastore(initialImage);
+        OlapTable followerTable = tableIn(followerMetastore, table);
+        SchemaChangeHandler followerHandler = new SchemaChangeHandler();
+        OptimizeJobV2 cancelledEntry =
+                (OptimizeJobV2) replayUpToFinalEntry(followerMetastore, followerHandler, job.getJobId(), 0);
+        OptimizeJobV2 retained = (OptimizeJobV2) followerHandler.getAlterJobsV2().get(job.getJobId());
+        Assertions.assertEquals(List.of(0, 2, 0, 0), partitionListSizes(retained));
+        Assertions.assertEquals(new HashSet<>(retained.getTmpPartitionIds()),
+                partitionIds(followerTable.getTempPartitions()));
+        List<Long> tempTabletIds = tabletIds(followerTable.getTempPartitions());
+        assertInInvertedIndex(tempTabletIds);
+
+        replayOn(followerMetastore, followerHandler, cancelledEntry);
+
+        // The CANCELLED replay drops the temp partitions the retained job lists; the prune comes after it.
+        Assertions.assertSame(retained, followerHandler.getAlterJobsV2().get(job.getJobId()));
+        Assertions.assertEquals(JobState.CANCELLED, retained.getJobState());
+        assertPruned(retained);
+        assertTempPartitionsDropped(followerTable, tempTabletIds);
+        Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
+    }
+
+    @Test
+    public void testLoadPrunesDoneJobFromImage() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_prune_image");
+        OptimizeJobV2 job = submitOptimize(table);
+        runToRunning(job);
+        runToFinished(job);
+        // Images written by older versions hold the done job with its partition lists, as the journal entry does.
+        List<OptimizeJobV2> entries = readJournaledEntries(job.getJobId());
+        OptimizeJobV2 doneJob = entries.get(entries.size() - 1);
+        Assertions.assertEquals(List.of(2, 2, 2, 2), partitionListSizes(doneJob));
+        AlterJobMgr alterJobMgr = newAlterJobMgr();
+        alterJobMgr.getSchemaChangeHandler().addAlterJobV2(doneJob);
+        // SHOW ALTER of the loaded job must match that of a job that went through the same serialization.
+        List<List<Comparable>> expectedRows = new ArrayList<>();
+        gsonCopy(doneJob).getInfo(expectedRows);
+
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        alterJobMgr.save(image.getImageWriter());
+        AlterJobMgr restoredMgr = loadAlterJobMgr(image);
+
+        OptimizeJobV2 restored =
+                (OptimizeJobV2) restoredMgr.getSchemaChangeHandler().getAlterJobsV2().get(job.getJobId());
+        assertPruned(restored);
+        List<List<Comparable>> restoredRows = new ArrayList<>();
+        restored.getInfo(restoredRows);
+        Assertions.assertFalse(expectedRows.isEmpty());
+        Assertions.assertEquals(expectedRows, restoredRows);
+    }
+
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
     // ---- expiry of the rewrite tasks registered in TaskManager ------------------------------------
 
     @Test

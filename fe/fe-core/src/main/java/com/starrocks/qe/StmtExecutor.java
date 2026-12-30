@@ -1754,8 +1754,19 @@ public class StmtExecutor {
         return subStmtExecutors;
     }
 
+<<<<<<< HEAD
     // Because this is called by other thread
     public void cancel(String cancelledMessage) {
+=======
+    // Publish cancellation without waiting on the coordinator's deployment lock. The caller must
+    // still call cancel() to stop dispatched work once it has released the task scheduler lock.
+    public void markCancelled() {
+        cancelled = true;
+    }
+
+    public void cancel(String cancelledMessage) {
+        markCancelled();
+>>>>>>> d06dbef ([BugFix] Cancel rewrite tasks when cancelling offline ALTER TABLE OPTIMIZE (#87211))
         if (parsedStmt instanceof DeleteStmt && ((DeleteStmt) parsedStmt).shouldHandledByDeleteHandler()) {
             DeleteStmt deleteStmt = (DeleteStmt) parsedStmt;
             long jobId = deleteStmt.getJobId();
@@ -3796,13 +3807,14 @@ public class StmtExecutor {
                 } else {
                     attachment = new InsertTxnCommitAttachment(loadedRows);
                 }
-                VisibleStateWaiter visibleWaiter = transactionMgr.retryCommitOnRateLimitExceeded(
-                        database,
-                        transactionId,
-                        TabletCommitInfo.fromThrift(coord.getCommitInfos()),
-                        TabletFailInfo.fromThrift(coord.getFailInfos()),
-                        attachment,
-                        jobDeadLineMs - System.currentTimeMillis());
+                List<TabletCommitInfo> commitInfos = TabletCommitInfo.fromThrift(coord.getCommitInfos());
+                List<TabletFailInfo> failInfos = TabletFailInfo.fromThrift(coord.getFailInfos());
+                long remainingMs = jobDeadLineMs - System.currentTimeMillis();
+                VisibleStateWaiter visibleWaiter = context.isOptimizeRewrite()
+                        ? transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs, this::isCancelled)
+                        : transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs);
 
                 long publishWaitMs = Config.enable_sync_publish ? jobDeadLineMs - System.currentTimeMillis() :
                         context.getSessionVariable().getTransactionVisibleWaitTimeout() * 1000;
