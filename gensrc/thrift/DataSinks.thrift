@@ -366,22 +366,9 @@ struct TIcebergTableSink {
     22: optional map<string, bool> parquet_column_dict_encoding_enabled
     // Per-column non-dictionary value encoding for Parquet data files. Unset keeps PLAIN fallback.
     23: optional map<string, string> parquet_column_encoding
-<<<<<<< HEAD
-=======
     // The declared type of each column with a DECIMAL in it. The BE fails a write of a value with more digits than it
     // allows. Unset means no check.
     24: optional map<string, Types.TTypeDesc> decimal_column_types
-
-    // Enterprise-only fields start at 50, reserve some fields for upstream StarRocks so a sync
-    // never collides on ordinals.
-    // Iceberg table format version. BE selects the DV write sub-mode when >= 3.
-    50: optional i32 format_version
-    // Per-data-file previous deletes (old DV / position deletes) to merge into the new DV.
-    51: optional list<Types.TIcebergPreviousDeleteFile> previous_delete_files
-    // Row delta: the file shuffle columns, right before op_code (MIXED) or last (UPDATE). The BE hashes them in the
-    // local exchange before the sink and does not write them. Unset means 0.
-    52: optional i32 row_delta_file_shuffle_column_count
->>>>>>> 0ded5e65ae3... [BugFix][RB-3273] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#75799)
 }
 
 struct THiveTableSink {

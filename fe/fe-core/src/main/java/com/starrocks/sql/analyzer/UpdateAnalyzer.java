@@ -48,11 +48,7 @@ import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.TypeManager;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.common.WriteAssignment;
-import com.starrocks.type.IntegerType;
->>>>>>> 0ded5e65ae3... [BugFix][RB-3273] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#75799)
 import com.starrocks.type.NullType;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.table.FileStoreTable;

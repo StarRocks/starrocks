@@ -339,7 +339,7 @@ public class MergeIntoAnalyzer {
                                                 List<MergeWhenClause> notMatchedClauses,
                                                 IcebergTable icebergTable) {
         // Build matched branch expression
-        Expr matchedExpr = buildMatchedDataExpr(matchedClauses, col, targetSlotTableName);
+        Expr matchedExpr = buildMatchedDataExpr(matchedClauses, col, targetSlotTableName, icebergTable);
 
         // Build not-matched branch expression
         Expr notMatchedExpr = buildNotMatchedDataExpr(notMatchedClauses, col, stmt, icebergTable);
@@ -363,7 +363,7 @@ public class MergeIntoAnalyzer {
      * If there are multiple conditional MATCHED clauses, build nested CASE.
      */
     private static Expr buildMatchedDataExpr(List<MergeWhenClause> matchedClauses, Column col,
-                                             TableName targetSlotTableName) {
+                                             TableName targetSlotTableName, IcebergTable icebergTable) {
         if (matchedClauses.isEmpty()) {
             // No matched clauses — use target column as fallback (row will be NO_OP)
             return new SlotRef(targetSlotTableName, col.getName());
@@ -371,7 +371,7 @@ public class MergeIntoAnalyzer {
 
         if (matchedClauses.size() == 1) {
             MergeWhenClause clause = matchedClauses.get(0);
-            Expr value = getMatchedColumnValue(clause, col, targetSlotTableName);
+            Expr value = getMatchedColumnValue(clause, col, targetSlotTableName, icebergTable);
             Expr condition = clause.getOptionalCondition();
             if (condition != null) {
                 // Wrap in CASE so the update value is only evaluated when the
@@ -393,7 +393,7 @@ public class MergeIntoAnalyzer {
         List<CaseWhenClause> whenClauses = new ArrayList<>();
         for (MergeWhenClause clause : matchedClauses) {
             Expr condition = clause.getOptionalCondition();
-            Expr value = getMatchedColumnValue(clause, col, targetSlotTableName);
+            Expr value = getMatchedColumnValue(clause, col, targetSlotTableName, icebergTable);
             if (condition != null) {
                 whenClauses.add(new CaseWhenClause(condition, value));
             } else {
@@ -414,7 +414,7 @@ public class MergeIntoAnalyzer {
      * Get the data column value for a single MATCHED clause.
      */
     private static Expr getMatchedColumnValue(MergeWhenClause clause, Column col,
-                                              TableName targetSlotTableName) {
+                                              TableName targetSlotTableName, IcebergTable icebergTable) {
         if (clause instanceof MergeWhenMatchedUpdateClause updateClause) {
             // If the same column is assigned multiple times in one SET list
             // (`SET a = 1, a = 2`), the LAST assignment wins — matches StarRocks
@@ -490,12 +490,8 @@ public class MergeIntoAnalyzer {
      */
     private static Expr getNotMatchedColumnValue(MergeWhenNotMatchedInsertClause insertClause,
                                                  Column col, MergeIntoStmt stmt,
-<<<<<<< HEAD
                                                  IcebergTable icebergTable) {
-=======
-                                                 IcebergTable icebergTable, ConnectContext session) {
         WriteAssignment assignment = WriteAssignment.to(icebergTable);
->>>>>>> 0ded5e65ae3... [BugFix][RB-3273] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#75799)
         if (insertClause.isStar()) {
             // INSERT * resolves source columns by NAME match against the target
             // column name (not by position). The source must expose a column whose
