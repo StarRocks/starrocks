@@ -618,7 +618,25 @@ else()
     message(FATAL_ERROR "Unknown build type: ${CMAKE_BUILD_TYPE}")
 endif()
 
+<<<<<<< HEAD
 set(WRAP_LINKER_FLAGS "-Wl,-wrap,__cxa_throw -Wl,-wrap,__floattidf")
+=======
+if (APPLE)
+    set(WRAP_LINKER_FLAGS "")
+    set(WRAP_FORCE_UNDEFINED_FLAGS "")
+else()
+    set(WRAP_LINKER_FLAGS "-Wl,-wrap,__cxa_throw -Wl,-wrap,__floattidf")
+    # The __wrap_* reference that -wrap adds can be a WEAK undefined symbol (lld copies the binding
+    # of the wrapped symbol), and a weak reference never pulls the defining member out of a static
+    # archive. The wrapper then resolves to address 0 and every call to it jumps to null:
+    # - __wrap___cxa_throw (runtime/exception_stack.cpp): every throw from the binary's own objects.
+    # - __wrap___floattidf (types/int128_to_double.cpp): every __int128 to double conversion, once an
+    #   archive with a weak __floattidf is linked, e.g. the Rust compiler builtins in libwasmtime.a.
+    # Force both references so the definitions are always linked. Only valid where Runtime and Types
+    # are on the link line.
+    set(WRAP_FORCE_UNDEFINED_FLAGS "-Wl,-u,__wrap___cxa_throw -Wl,-u,__wrap___floattidf")
+endif()
+>>>>>>> 77cbaa0 ([BugFix] Always link the __int128 to double wrapper into BE (#88946))
 
 FUNCTION(ADD_BE_LIB LIB_NAME)
     IF(ENABLE_MULTI_DYNAMIC_LIBS)
