@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import com.starrocks.common.Pair;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.JoinOperator;
@@ -29,11 +30,14 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalHashJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalNestLoopJoinOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.Type;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.ast.expression.BinaryType.EQ_FOR_NULL;
@@ -346,6 +350,46 @@ public class JoinHelper {
                     leftColumns.containsAll(rightUsedColumns) && rightColumns.containsAll(leftUsedColumns);
         }
         return false;
+    }
+
+    /**
+     * An equality conjunct that compares the two inputs of a join is a hash join key, and must be a comparison of two
+     * columns: distribution is derived from columns, so an operand of several columns cannot be handled at all, and for
+     * an operand like CAST(col) the data would be shuffled by col, which does not match the other side.
+     * PushDownJoinOnExpressionToChildProject does it for joins as written. A join reorder has to do it again, since an
+     * operand that read both inputs before can read only one of them after it.
+     *
+     * @param createColumn creates the column for an operand
+     * @param leftOperands the operands that the left input has to output now, by their new column
+     * @param rightOperands the same for the right input
+     * @return the predicate that uses the new columns
+     */
+    public static ScalarOperator replaceEqualityOperandsWithColumns(ScalarOperator onPredicate,
+                                                                    ColumnRefSet leftColumns,
+                                                                    ColumnRefSet rightColumns,
+                                                                    Function<ScalarOperator, ColumnRefOperator> createColumn,
+                                                                    Map<ColumnRefOperator, ScalarOperator> leftOperands,
+                                                                    Map<ColumnRefOperator, ScalarOperator> rightOperands) {
+        List<ScalarOperator> conjuncts = Lists.newArrayList();
+        Map<ScalarOperator, ColumnRefOperator> operandColumns = Maps.newHashMap();
+        for (ScalarOperator conjunct : Utils.extractConjuncts(onPredicate)) {
+            if (isEqualBinaryPredicate(leftColumns, rightColumns, conjunct)) {
+                List<ScalarOperator> operands = Lists.newArrayList();
+                for (ScalarOperator operand : conjunct.getChildren()) {
+                    if (operand.isColumnRef()) {
+                        operands.add(operand);
+                        continue;
+                    }
+                    ColumnRefOperator column = operandColumns.computeIfAbsent(operand, createColumn);
+                    (leftColumns.containsAll(operand.getUsedColumns()) ? leftOperands : rightOperands)
+                            .put(column, operand);
+                    operands.add(column);
+                }
+                conjunct = new BinaryPredicateOperator(((BinaryPredicateOperator) conjunct).getBinaryType(), operands);
+            }
+            conjuncts.add(conjunct);
+        }
+        return operandColumns.isEmpty() ? onPredicate : Utils.compoundAnd(conjuncts);
     }
 
     public static boolean onlyBroadcast(JoinOperator type, List<BinaryPredicateOperator> equalOnPredicate,
