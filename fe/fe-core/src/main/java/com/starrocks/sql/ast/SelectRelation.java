@@ -210,7 +210,8 @@ public class SelectRelation extends QueryRelation {
     }
 
     public boolean hasAggregation() {
-        return !(groupBy.isEmpty() && aggregate.isEmpty()) || isDistinct;
+        // both are null until the relation is analyzed
+        return isDistinct || (groupBy != null && !groupBy.isEmpty()) || (aggregate != null && !aggregate.isEmpty());
     }
 
     public List<AnalyticExpr> getOutputAnalytic() {
