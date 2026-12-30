@@ -28,6 +28,7 @@
 #include "storage/rowset_update_state.h"
 #include "storage/task/engine_checksum_task.h"
 #include "storage/txn_manager.h"
+#include "testutil/exprs_test_helper.h"
 #include "testutil/sync_point.h"
 #include "util/failpoint/fail_point.h"
 #include "util/starrocks_metrics.h"
@@ -3200,7 +3201,7 @@ TEST_F(TabletUpdatesTest, get_column_values_string_null_text_default) {
     v_text.__set_is_key(false);
     v_text.__set_is_allow_null(true);
     v_text.__set_default_value("NULL");
-    v_text.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 10));
+    v_text.__set_type_desc(ExprsTestHelper::create_varchar_type_desc(10));
     request.tablet_schema.columns.emplace_back(v_text);
 
     // v_null VARCHAR(10) NULL DEFAULT NULL
@@ -3208,7 +3209,7 @@ TEST_F(TabletUpdatesTest, get_column_values_string_null_text_default) {
     v_null.column_name = "v_null";
     v_null.__set_is_key(false);
     v_null.__set_is_allow_null(true);
-    v_null.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 10));
+    v_null.__set_type_desc(ExprsTestHelper::create_varchar_type_desc(10));
     request.tablet_schema.columns.emplace_back(v_null);
 
     ASSERT_OK(StorageEngine::instance()->create_tablet(request));
@@ -3223,7 +3224,7 @@ TEST_F(TabletUpdatesTest, get_column_values_string_null_text_default) {
     MutableColumns read_columns(read_column_ids.size());
     for (size_t i = 0; i < read_column_ids.size(); i++) {
         const auto& tablet_column = tablet->tablet_schema()->column(read_column_ids[i]);
-        auto column = ChunkFactory::column_from_field_type(tablet_column.type(), tablet_column.is_nullable());
+        auto column = ChunkHelper::column_from_field_type(tablet_column.type(), tablet_column.is_nullable());
         read_columns[i] = column->clone_empty();
     }
     // No existing row to read, only the default row a new key takes.
