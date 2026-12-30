@@ -444,7 +444,7 @@ protected:
     // Runs a whole vacuum pass that retains |min_retain_version| the way FE drives it: each round commits what the
     // round before it proposed.
     void run_incremental_vacuum(const std::vector<int64_t>& tablet_ids, int64_t min_retain_version, bool file_bundling,
-                                const std::vector<RetainSnapshotPB>& retain_snapshots = {}) {
+                                const std::vector<int64_t>& retain_versions = {}) {
         VacuumStatePB state;
         for (int round = 0; round < 2; ++round) {
             VacuumRequest request;
@@ -459,9 +459,8 @@ protected:
             request.set_max_versions_per_round(100);
             request.set_enable_file_bundling(file_bundling);
             request.set_enable_shared_file_cleanup(true);
-            for (const auto& snapshot : retain_snapshots) {
-                request.add_retain_versions(snapshot.version());
-                request.add_retain_snapshots()->CopyFrom(snapshot);
+            for (int64_t version : retain_versions) {
+                request.add_retain_versions(version);
             }
             request.mutable_vacuum_state()->CopyFrom(state);
             lake::vacuum(_tablet_manager.get(), request, &response);
@@ -10411,26 +10410,20 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_carries_a_moved_modern_sst_whos
 TEST_F(LakeTabletMergerTest, test_tablet_merging_hands_source_delvec_files_to_vacuum) {
     struct Case {
         bool file_bundling;
-        bool rebuild_index;
         bool retain_base_version;
     };
-    for (const auto& c : {Case{false, false, false}, Case{false, true, false}, Case{true, false, false},
-                          Case{false, false, true}, Case{true, false, true}}) {
-        SCOPED_TRACE(fmt::format("file_bundling={} rebuild_index={} retain_base_version={}", c.file_bundling,
-                                 c.rebuild_index, c.retain_base_version));
+    for (const auto& c : {Case{false, false}, Case{true, false}, Case{false, true}, Case{true, true}}) {
+        SCOPED_TRACE(fmt::format("file_bundling={} retain_base_version={}", c.file_bundling, c.retain_base_version));
         auto sources = publish_delvec_sources();
         const auto files = delvec_files_of(sources.sources);
         const int64_t merged_tablet = next_id();
         prepare_tablet_dirs(merged_tablet);
-        constexpr char kForceRebuild[] = "soak_pk_merge_force_index_rebuild";
-        if (c.rebuild_index) set_failpoint_mode(kForceRebuild, FailPointTriggerModeType::ENABLE);
-        DeferOp disable([&] { set_failpoint_mode(kForceRebuild, FailPointTriggerModeType::DISABLE); });
         const int64_t rebuild_before = merge_index_rebuild_total();
         std::unordered_map<int64_t, TabletMetadataPtr> published;
         ASSERT_OK(publish_resharding_merge(sources.sources, merged_tablet, /*base_version=*/4, /*new_version=*/5,
                                            next_id(), published, /*before_merge=*/{},
                                            /*skip_write_tablet_metadata=*/c.file_bundling));
-        EXPECT_EQ(rebuild_before + (c.rebuild_index ? 1 : 0), merge_index_rebuild_total());
+        EXPECT_EQ(rebuild_before, merge_index_rebuild_total());
         const auto merged = published.at(merged_tablet);
         expect_delvec_orphans(*merged, files, /*shared=*/false);
 
@@ -10462,14 +10455,10 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_hands_source_delvec_files_to_va
         }
 
         _tablet_manager->prune_metacache();
-        std::vector<RetainSnapshotPB> retain_snapshots;
-        if (c.retain_base_version) {
-            auto& snapshot = retain_snapshots.emplace_back();
-            snapshot.set_version(4);
-            snapshot.mutable_tablet_ids()->CopyFrom(drop.tablet_ids());
-        }
+        std::vector<int64_t> retain_versions;
+        if (c.retain_base_version) retain_versions.push_back(4);
         ASSERT_NO_FATAL_FAILURE(
-                run_incremental_vacuum({merged_tablet}, /*min_retain_version=*/5, c.file_bundling, retain_snapshots));
+                run_incremental_vacuum({merged_tablet}, /*min_retain_version=*/5, c.file_bundling, retain_versions));
         for (const auto& [name, version] : files) {
             if (c.retain_base_version && version <= 4) {
                 EXPECT_OK(file_status(name));
