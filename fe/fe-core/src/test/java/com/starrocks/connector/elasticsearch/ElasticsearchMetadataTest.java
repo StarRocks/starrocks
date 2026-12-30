@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class ElasticsearchMetadataTest {
@@ -39,6 +40,36 @@ public class ElasticsearchMetadataTest {
         ElasticsearchMetadata metadata = new ElasticsearchMetadata(client, new HashMap<>(), "catalog");
         Assertions.assertNull(metadata.getTable(new ConnectContext(), "default_db", "not_exist_index"));
         Assertions.assertNull(metadata.getTable(new ConnectContext(), "aaaa", "tbl"));
+    }
+
+    @Test
+    public void testGetTablePreservesCatalogProperties(@Mocked EsRestClient client) {
+        new Expectations() {
+            {
+                client.getMapping(anyString);
+                result = "{\"index\":{\"mappings\":{\"properties\":{\"id\":{\"type\":\"integer\"}}}}}";
+                client.version();
+                result = EsMajorVersion.V_7_X;
+                client.searchShards("table_a");
+                result = new EsShardPartitions("table_a");
+                client.searchShards("table_b");
+                result = new EsShardPartitions("table_b");
+            }
+        };
+
+        String hosts = "http://127.0.0.1:9200";
+        ConnectContext context = new ConnectContext();
+        for (Map<String, String> original : List.of(Map.of(EsTable.KEY_HOSTS, hosts),
+                Map.of(EsTable.KEY_HOSTS, hosts, EsTable.KEY_INDEX, "original_index"))) {
+            Map<String, String> properties = new HashMap<>(original);
+            ElasticsearchMetadata metadata = new ElasticsearchMetadata(client, properties, "catalog");
+            for (String name : List.of("table_a", "table_b")) {
+                EsTable table = (EsTable) metadata.getTable(context, ElasticsearchMetadata.DEFAULT_DB, name);
+                Assertions.assertNotNull(table);
+                Assertions.assertEquals(name, table.getIndexName());
+                Assertions.assertEquals(original, properties);
+            }
+        }
     }
 
     @Test
