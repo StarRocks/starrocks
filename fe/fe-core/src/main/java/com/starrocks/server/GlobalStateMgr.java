@@ -46,6 +46,7 @@ import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.alter.SystemHandler;
 import com.starrocks.alter.reshard.TabletReshardJobMgr;
 import com.starrocks.authentication.AuthenticationMgr;
+import com.starrocks.authentication.InitialRootPassword;
 import com.starrocks.authentication.JwkMgr;
 import com.starrocks.authorization.AccessControlProvider;
 import com.starrocks.authorization.AuthorizationMgr;
@@ -1551,6 +1552,9 @@ public class GlobalStateMgr {
         publishLeaderLease(getEpoch());
 
         runLeaderBootstrapActions();
+
+        // Before isReady is set, because the client ports open after that.
+        new InitialRootPassword(authenticationMgr).initialize();
 
         // MUST set leader ip before starting checkpoint thread.
         // because checkpoint thread need this info to select non-leader FE to push image

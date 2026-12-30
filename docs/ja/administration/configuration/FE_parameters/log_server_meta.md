@@ -1031,6 +1031,39 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：セキュリティインテグレーションのユーザーが、MySQL ログインのパスワード（`mysql_clear_password` プラグイン）として JWT を渡せるようにするかどうか。`true` に設定すると、そのパスワードが JWT の形をしている場合、StarRocks はまずそれをトークンとして `authentication_chain` 上の JWT および OAuth 2.0 セキュリティインテグレーションに渡し、どれも受け入れなかった場合にのみパスワードとして LDAP セキュリティインテグレーションに渡します。これにより、`authentication_openid_connect_client` プラグインを持たない MySQL クライアントでも、LDAP セキュリティインテグレーションと `authentication_chain` を共有する JWT セキュリティインテグレーションでログインできます。`false` の場合、そのようなパスワードはそのまま LDAP セキュリティインテグレーションに渡されます。この設定項目は MySQL プロトコルにのみ適用されます。HTTP と Arrow Flight はトークンを `Bearer` で運ぶため、`Basic` のパスワードがトークンとして扱われることはありません。たまたまトークンの形をしたパスワードは、パスワードの経路に入る前にトークン検証が 1 回拒否されるだけのコストがかかります。認証メトリクスにはそのログインの最終結果だけが計上されます。
 - 導入時期：v4.2.1
 
+:::product oss enterprise anywhere
+### `initial_root_password_mode`
+
+- デフォルト：empty
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：`root` ユーザーがネイティブ認証を使用していてパスワードを持たない場合に、FE がそのパスワードを設定する方法。Leader FE は接続を受け付ける前にこの設定を適用し、既存のパスワードを置き換えることはありません。すべての FE に同じ値を設定してください。手順については、[root の初期パスワードの設定](../../user_privs/authentication/native_authentication.md#root-の初期パスワードの設定) を参照してください。有効な値：
+  - `empty`：FE はパスワードを設定しません。
+  - `generate`：FE はランダムなパスワードを生成し、`meta_dir` 内のファイル `initial_root_password` に書き込みます。
+  - `hash`：FE は `initial_root_password_hash_file` または `initial_root_password_hash` で指定されたパスワードハッシュを使用します。
+- 導入時期：-
+
+### `initial_root_password_hash_file`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：`root` の初期パスワードのハッシュを保存したファイルのパス。ハッシュの形式は `password()` 関数の戻り値と同じです。`initial_root_password_mode` が `hash` の場合にのみ有効です。この項目と `initial_root_password_hash` は、どちらか一方のみを設定してください。
+- 導入時期：-
+
+### `initial_root_password_hash`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：`root` の初期パスワードのハッシュ。形式は `password()` 関数の戻り値と同じです。`initial_root_password_mode` が `hash` の場合にのみ有効です。この項目と `initial_root_password_hash_file` は、どちらか一方のみを設定してください。`ADMIN SHOW FRONTEND CONFIG` ではこの値がマスクされます。
+- 導入時期：-
+
+:::
+
 ### `http_web_page_display_hardware`
 
 - デフォルト：true

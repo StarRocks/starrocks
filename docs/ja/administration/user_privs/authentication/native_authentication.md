@@ -20,6 +20,79 @@ StarRocks のネイティブ認証は、パスワードベースの認証方法�
 
 StarRocks クラスターが作成されると、システムは自動的に root 権限を持つ `root` ユーザーを生成します。`root` ユーザーとロールはシステムのすべての権限を持っているため、新しいユーザーとロールを作成して、リスクのある操作を防ぐことをお勧めします。`root` ユーザーのパスワードを適切に管理してください。
 
+## root の初期パスワードの設定
+
+デフォルトでは、新しいクラスターの `root` ユーザーにはパスワードがありません。FE が接続を受け付ける前にパスワードを設定するには、クラスターを起動する前に、すべての FE ノードの **fe/conf/fe.conf** で `initial_root_password_mode` を設定します。FE がパスワードを設定するのは、`root` がネイティブ認証を使用していてパスワードを持たない場合のみです。既存のパスワードを置き換えることはありません。
+
+### ランダムなパスワードを生成する
+
+1. すべての FE ノードの **fe/conf/fe.conf** に次の設定項目を追加し、FE を起動します。
+
+   ```Properties
+   initial_root_password_mode = generate
+   ```
+
+2. Leader FE でパスワードを読み取ります。`<meta_dir>` は FE のメタデータディレクトリです。最初の起動後に Leader が切り替わった場合は、**fe.log** で `generated the initial password of root` を検索し、ファイルがある FE を確認します。
+
+   ```Bash
+   cat <meta_dir>/initial_root_password
+   ```
+
+3. このパスワードを使用して `root` として StarRocks に接続し、[パスワードを変更](#ユーザーのパスワードのリセット)します。その後、ファイルは削除できます。
+
+### パスワードのハッシュを指定する
+
+この方法では、クラスターが平文のパスワードを受け取ることはありません。
+
+1. パスワードを決め、信頼できるマシンでそのハッシュを計算します。コマンドが入力を待機したら、パスワードを入力します。
+
+   ```Bash
+   IFS= read -rs PASSWORD
+   echo "*$(printf '%s' "$PASSWORD" | openssl dgst -sha1 -binary | openssl dgst -sha1 | awk '{print $NF}')"
+   ```
+
+   ハッシュは、アスタリスク（`*`）とそれに続く 40 桁の 16 進数で構成されます。`password()` 関数は同じハッシュを大文字で返します。
+
+2. すべての FE ノードで、FE が読み取れるファイルにハッシュを保存し、**fe/conf/fe.conf** に次の設定項目を追加して、FE を起動します。
+
+   ```Properties
+   initial_root_password_mode = hash
+   initial_root_password_hash_file = <path_of_the_hash_file>
+   ```
+
+   FE が有効なハッシュを読み取れない場合、理由を **fe.log** に書き込んで終了します。
+
+3. 決めたパスワードを使用して `root` として StarRocks に接続します。その後、ハッシュファイルは削除できます。
+
+### Kubernetes で初期パスワードを設定する
+
+FE、BE、CN の Pod は `root` としてログインしてクラスターに参加するため、環境変数 `MYSQL_PWD` でパスワードを渡す必要があります。`generate` モードで生成されるパスワードは Pod の起動前にはわからないため、`hash` モードを使用してください。
+
+1. パスワード用の Secret と、そのハッシュ用の Secret を作成します。
+
+   ```Bash
+   kubectl create secret generic starrocks-root-pass --from-literal=password='<password>'
+   kubectl create secret generic starrocks-root-hash --from-literal=hash='<hash>'
+   ```
+
+2. `kube-starrocks` Helm Chart の values ファイルに次の設定を追加します。`starrocksFESpec.config` の既存の項目はそのまま残してください。`initPassword` はパスワードを各 Pod に渡します。
+
+   ```YAML
+   starrocks:
+     initPassword:
+       enabled: true
+       passwordSecret: starrocks-root-pass
+     starrocksFESpec:
+       config: |
+         initial_root_password_mode = hash
+         initial_root_password_hash_file = /etc/starrocks-root-hash/hash
+       secrets:
+         - name: starrocks-root-hash
+           mountPath: /etc/starrocks-root-hash
+   ```
+
+3. この values ファイルを使用してクラスターをデプロイします。[Helm を使用して StarRocks をデプロイする](../../../deployment/helm.md) を参照してください。
+
 ## ユーザーの作成
 
 ユーザーを作成する際には、ユーザーの識別情報、認証方法、およびオプションでデフォルトのロールを指定できます。ユーザーに対してネイティブ認証を有効にするには、パスワードをプレーンテキストまたは暗号化された形式で明示的に指定する必要があります。

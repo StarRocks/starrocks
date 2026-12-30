@@ -1048,6 +1048,39 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 是否允许安全集成用户把 JWT 当作 MySQL 登录的口令提交（`mysql_clear_password` 插件）。设为 `true` 后，这样的口令形状像一个 JWT 时，StarRocks 先把它当 token 交给 `authentication_chain` 中的 JWT 和 OAuth 2.0 安全集成验证，没有任何一个接受时才把它当口令交给 LDAP 安全集成。这样没有 `authentication_openid_connect_client` 插件的 MySQL 客户端也能通过与 LDAP 安全集成同在 `authentication_chain` 中的 JWT 安全集成登录。设为 `false` 时，这样的口令直接交给 LDAP 安全集成。该配置项只作用于 MySQL 协议：HTTP 和 Arrow Flight 以 `Bearer` 携带 token，它们的 `Basic` 口令不会被当作 token。一个碰巧长得像 token 的口令会在走口令路径之前多经历一次被拒绝的 token 校验；认证指标只按这次登录的最终结果计数。
 - 引入版本: v4.2.1
 
+:::product oss enterprise anywhere
+### `initial_root_password_mode`
+
+- 默认值: empty
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: `root` 用户使用本地身份验证且没有密码时，FE 如何为其设置密码。Leader FE 在接受连接之前执行该设置，不会替换已有的密码。所有 FE 上的取值需保持一致。操作步骤参见[设置 root 用户的初始密码](../../user_privs/authentication/native_authentication.md#设置-root-用户的初始密码)。有效值：
+  - `empty`：FE 不设置密码。
+  - `generate`：FE 生成随机密码，并写入 `meta_dir` 下的 `initial_root_password` 文件。
+  - `hash`：FE 使用 `initial_root_password_hash_file` 或 `initial_root_password_hash` 指定的密码哈希值。
+- 引入版本: -
+
+### `initial_root_password_hash_file`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: 保存 `root` 初始密码哈希值的文件路径。哈希值的格式与 `password()` 函数的返回值相同。仅当 `initial_root_password_mode` 为 `hash` 时生效。该配置项与 `initial_root_password_hash` 只能设置其中一个。
+- 引入版本: -
+
+### `initial_root_password_hash`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: `root` 初始密码的哈希值，格式与 `password()` 函数的返回值相同。仅当 `initial_root_password_mode` 为 `hash` 时生效。该配置项与 `initial_root_password_hash_file` 只能设置其中一个。`ADMIN SHOW FRONTEND CONFIG` 会对该值进行掩码处理。
+- 引入版本: -
+
+:::
+
 ### `http_web_page_display_hardware`
 
 - 默认值: true

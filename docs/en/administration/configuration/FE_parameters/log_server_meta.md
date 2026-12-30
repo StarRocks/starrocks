@@ -1049,6 +1049,39 @@ This topic introduces the following types of FE configurations:
 - Description: Whether a security-integration user may present a JWT as the password of a MySQL login (the `mysql_clear_password` plugin). When set to `true` and such a password has the shape of a JWT, StarRocks first offers it as a token to the JWT and OAuth 2.0 security integrations on `authentication_chain`, and only if none accepts it tries it as a password against the LDAP security integrations. This lets a MySQL client without the `authentication_openid_connect_client` plugin log in through a JWT security integration that shares `authentication_chain` with an LDAP one. When set to `false`, such a password goes straight to the LDAP security integrations. This item applies to the MySQL protocol only: HTTP and Arrow Flight carry a token as `Bearer`, and their `Basic` passwords are never read as tokens. A password that merely looks like a token costs one refused token verification before the password path; the login is counted in the authentication metrics by its final outcome only.
 - Introduced in: v4.2.1
 
+:::product oss enterprise anywhere
+### `initial_root_password_mode`
+
+- Default: empty
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: How the FE sets the password of the `root` user while `root` uses native authentication and has no password. The leader FE applies it before it accepts connections, and never replaces an existing password. Set the same value on all FEs. For the procedure, see [Set the initial password of root](../../user_privs/authentication/native_authentication.md#set-the-initial-password-of-root). Valid values:
+  - `empty`: The FE sets no password.
+  - `generate`: The FE generates a random password and writes it to the file `initial_root_password` in `meta_dir`.
+  - `hash`: The FE uses the password hash specified by `initial_root_password_hash_file` or `initial_root_password_hash`.
+- Introduced in: -
+
+### `initial_root_password_hash_file`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: The path of the file that holds the hash of the initial `root` password, in the format returned by the `password()` function. It takes effect only when `initial_root_password_mode` is `hash`. Set either this item or `initial_root_password_hash`, not both.
+- Introduced in: -
+
+### `initial_root_password_hash`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: The hash of the initial `root` password, in the format returned by the `password()` function. It takes effect only when `initial_root_password_mode` is `hash`. Set either this item or `initial_root_password_hash_file`, not both. `ADMIN SHOW FRONTEND CONFIG` masks the value.
+- Introduced in: -
+
+:::
+
 ### `http_web_page_display_hardware`
 
 - Default: true

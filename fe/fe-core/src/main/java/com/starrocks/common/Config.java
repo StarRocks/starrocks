@@ -2638,6 +2638,21 @@ public class Config extends ConfigBase {
     @ConfField
     public static boolean enable_auth_check = true;
 
+    @ConfField(comment = "How FE sets the password of the built-in root user while root has none. " +
+            "empty: it does not. generate: it generates a random password and writes it to " +
+            "<meta_dir>/initial_root_password on the FE that is the leader. hash: it uses the hash given by " +
+            "initial_root_password_hash_file or initial_root_password_hash. " +
+            "FE never replaces a password that is set. Set the same mode on all FEs.")
+    public static String initial_root_password_mode = "empty";
+
+    @ConfField(comment = "Path of the file that holds the initial password hash of root, in the format that " +
+            "PASSWORD() returns. Used when initial_root_password_mode is hash.")
+    public static String initial_root_password_hash_file = "";
+
+    @ConfField(sensitive = true, comment = "The initial password hash of root, in the format that PASSWORD() " +
+            "returns. Used when initial_root_password_mode is hash and initial_root_password_hash_file is not set.")
+    public static String initial_root_password_hash = "";
+
     /**
      * If set to false, auth check for StarRocks external table will be disabled. The check
      * only happens on the target cluster.
