@@ -37,7 +37,7 @@
         <hadoop.version>3.4.3</hadoop.version>
         <zookeeper.version>3.8.8</zookeeper.version>
         <iceberg.version>1.12.0</iceberg.version>
-        <log4j2.version>2.23.1</log4j2.version>
+        <log4j2.version>2.26.1</log4j2.version>
         <junit.version>5.10.3</junit.version>
         <hive-apache.version>3.1.2-22</hive-apache.version>
         <jni-connector.version>1.0.0</jni-connector.version>
@@ -855,6 +855,8 @@
                                         <exclude>org.eclipse.jetty:jetty-http</exclude>
                                         <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
+                                        <!-- log4j below 2.26.1 is affected by CVE-2025-68161, CVE-2026-34477/79/80/81, CVE-2026-49844 -->
+                                        <exclude>org.apache.logging.log4j:*:[,2.26.1)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>

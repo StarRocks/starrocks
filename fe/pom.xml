@@ -50,7 +50,7 @@ under the License.
         <junit-platform.version>1.8.2</junit-platform.version>
         <unboundid.ldapsdk.version>7.0.5</unboundid.ldapsdk.version>
         <jprotobuf-starrocks.version>1.0.0</jprotobuf-starrocks.version>
-        <log4j.version>2.19.0</log4j.version>
+        <log4j.version>2.26.1</log4j.version>
         <jackson.version>2.21.8</jackson.version>
         <!-- jackson-annotations doesn't have 2.21.8 version released -->
         <jackson-annotations.version>2.21</jackson-annotations.version>
@@ -1954,6 +1954,8 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- log4j below 2.26.1 is affected by CVE-2025-68161, CVE-2026-34477/79/80/81, CVE-2026-49844 -->
+                                        <exclude>org.apache.logging.log4j:*:[,2.26.1)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
