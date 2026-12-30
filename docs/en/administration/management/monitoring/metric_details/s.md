@@ -478,9 +478,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## `starrocks_fe_memory_usage`
 
-- Unit: Bytes or Count
-- Type: Instantaneous
-- Description: Indicates the memory statistics for various modules under the specific warehouse. For a shared-nothing cluster, this item only monitors the default warehouse.
+- Unit: Bytes
+- Type: Instantaneous (Gauge)
+- Labels: `module`, `className`
+- Description: The latest memory usage estimate for each tracked class in an FE module. When you query `sys.fe_memory_usage` or access `/api/memory_usage` locally on the FE, the FE computes an estimate on demand or reuses a cached result.
+  - This metric is absent until the first estimate is available. Scraping `/metrics` does not trigger a new estimate.
+  - [`starrocks_fe_object_count`](./i-p.md#object_count) can change while the memory estimate stays the same. The two values can come from different sampling times.
 
 ## `starrocks_fe_meta_log_count`
 
