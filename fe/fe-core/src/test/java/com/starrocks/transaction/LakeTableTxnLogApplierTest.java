@@ -35,6 +35,7 @@ import com.starrocks.lake.compaction.CompactionTxnCommitAttachment;
 import com.starrocks.lake.compaction.PartitionIdentifier;
 import com.starrocks.lake.compaction.PartitionStatistics;
 import com.starrocks.lake.compaction.Quantiles;
+import com.starrocks.persist.proto.PartitionCommitInfoPB;
 import com.starrocks.proto.TabletStatPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
@@ -110,6 +111,33 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
                 Mockito.verify(manager).removeGlobalDictsNotValidatedBy(table, List.of(a, b));
                 Mockito.verifyNoMoreInteractions(manager);
             }
+        }
+    }
+
+    @Test
+    public void testDictionaryIdentityNullSlotSurvivesProtoRoundTrip() throws Exception {
+        LakeTable table = buildLakeTable();
+        TransactionState state = newTransactionState();
+        state.setTransactionStatus(TransactionStatus.VISIBLE);
+        ColumnId a = ColumnId.create("a");
+        ColumnId b = ColumnId.create("b");
+        ColumnId c = ColumnId.create("c");
+        PartitionCommitInfo source = new PartitionCommitInfo(physicalPartitionId, 2, 200,
+                List.of(), List.of(a, b, c), List.of(100L, 101L, 102L));
+        source.setDictContentIdentities(Arrays.asList(0L, null, -7L));
+        PartitionCommitInfo restored = PartitionCommitInfo.fromProto(
+                PartitionCommitInfoPB.parseFrom(source.toProto().toByteArray()));
+        TableCommitInfo commit = new TableCommitInfo(tableId);
+        commit.addPartitionCommitInfo(restored);
+        IDictManager manager = Mockito.mock(IDictManager.class);
+        try (MockedStatic<IDictManager> mocked = Mockito.mockStatic(IDictManager.class)) {
+            mocked.when(IDictManager::getInstance).thenReturn(manager);
+            new LakeTableTxnLogApplier(table).applyVisibleLog(state, commit, null);
+            Mockito.verify(manager).updateGlobalDict(table, a, 100L, 200L, 0L);
+            Mockito.verify(manager).updateGlobalDict(table, b, 101L, 200L, null);
+            Mockito.verify(manager).updateGlobalDict(table, c, 102L, 200L, -7L);
+            Mockito.verify(manager).removeGlobalDictsNotValidatedBy(table, List.of(a, b, c));
+            Mockito.verifyNoMoreInteractions(manager);
         }
     }
 

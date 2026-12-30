@@ -16,20 +16,25 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "column/chunk.h"
 #include "common/status.h"
+#include "common/statusor.h"
+#include "common/thread/threadpool.h"
+#include "connector/common/connector_sink_profile.h"
 #include "connector/common/partition_chunk_writer.h"
 #include "connector/common/partitioned_connector_chunk_sink.h"
 #include "formats/file_writer.h"
+#include "runtime/memory/counting_allocator.h"
 
 namespace starrocks {
 class PriorityThreadPool;
 class RuntimeState;
 
 namespace connector {
-struct SortOrdering;
 
 // Context for IcebergDeleteSink
 // Contains configuration needed to write delete files
@@ -60,9 +65,6 @@ struct IcebergDeleteSinkContext : public ConnectorSinkContext {
     // Thread pool for async IO
     PriorityThreadPool* executor = nullptr;
 
-    // Sort ordering (required by Iceberg spec: sorted by file_path, then pos)
-    std::shared_ptr<SortOrdering> sort_ordering;
-
     // Output expressions from FE (to find column slots)
     std::vector<TExpr> output_exprs;
 
@@ -92,14 +94,20 @@ private:
 };
 
 // IcebergDeleteSink writes position delete files for Iceberg Merge-On-Read operations.
-// It receives chunks with columns: file_path, row_position and writes them to Parquet delete files.
+//
+// It keeps the deleted positions of each source data file in a bitmap and writes them at finish(), one or more delete
+// files per source data file. A bitmap returns the positions in the ascending order the Iceberg spec asks for, and takes
+// about one bit per row of the source data file at most, so nothing is sorted or spilled.
 class IcebergDeleteSink final : public PartitionedConnectorChunkSink {
 public:
     IcebergDeleteSink(std::vector<std::string> partition_columns, std::vector<std::string> transform_exprs,
                       std::vector<std::unique_ptr<ColumnEvaluator>>&& partition_column_evaluators,
                       std::unique_ptr<PartitionChunkWriterFactory> partition_chunk_writer_factory, RuntimeState* state,
                       std::unordered_map<std::string, TExprNode> column_slot_map, bool count_loaded_rows = true);
-    ~IcebergDeleteSink() override = default;
+    ~IcebergDeleteSink() override;
+
+    Status init(formats::AsyncFlushStreamPoller* poller, RuntimeProfile* profile,
+                SinkMemoryManager* sink_mem_mgr) override;
 
     void callback_on_commit(const CommitResult& result) override;
 
@@ -110,6 +118,18 @@ public:
     bool is_finished() override;
 
 private:
+    // The positions deleted from one source data file.
+    struct SourceFileDeletes;
+    using SourceFileDeletesPtr = std::unique_ptr<SourceFileDeletes>;
+
+    StatusOr<SourceFileDeletes*> _get_or_create_deletes(std::string_view file_path, Chunk* chunk);
+
+    // These run in the background after finish().
+    Status _write_all_deletes();
+    Status _write_deletes(const SourceFileDeletes& deletes);
+    Status _write_positions(const SourceFileDeletes& deletes, PartitionChunkWriter* writer);
+    void _report_write_failure(const Status& status);
+
     std::vector<std::string> _transform_exprs;
 
     // Column name to slot reference mapping (stores slot_ref and type)
@@ -117,13 +137,21 @@ private:
 
     bool _count_loaded_rows;
 
-    // Map: file_path -> writer for file-level delete files.
-    // Keying strictly by file_path ensures a single referenced data file is never split across multiple
-    // delete files within a sink driver even when recomputed row partitions differ.
-    std::unordered_map<std::string, PartitionChunkWriterPtr> _file_writers;
+    // Counts the bitmaps' allocations.
+    CountingAllocatorWithHook _bitmap_allocator;
 
-    Status write_file_level_chunk(const std::string& partition, const std::vector<int8_t>& partition_field_null_list,
-                                  const ChunkPtr& chunk, const std::string& file_path);
+    // Keying strictly by file path ensures a single referenced data file is never split across partitions within a sink
+    // driver even when recomputed row partitions differ. The keys point into the values.
+    std::unordered_map<std::string_view, SourceFileDeletesPtr> _deletes_by_file;
+
+    // The counters of the delete files, apart from those of the data files in _sink_profile.
+    ConnectorSinkProfile _delete_profile;
+    RuntimeProfile::Counter* _add_timer = nullptr;
+    RuntimeProfile::Counter* _bitmap_peak_bytes = nullptr;
+
+    bool _write_done_seen = false;
+    // Declared last, so that it waits for the running write before anything the write uses is destroyed.
+    std::unique_ptr<ThreadPoolToken> _write_token;
 };
 
 } // namespace connector
