@@ -139,6 +139,8 @@ public:
 
     size_t size() const { return _chunks.size(); }
 
+    const std::deque<ChunkPtr>& chunks() const { return _chunks; }
+
     bool is_empty() const { return _chunks.empty() || _chunks.front()->is_empty(); }
 
     bool not_empty() const { return !is_empty(); }
@@ -820,12 +822,24 @@ Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeSta
 
     // merge all partition data to the first partition
     if (_stage == Stage::BUFFERING) {
+        TRY_CATCH_BAD_ALLOC(_builders[0]->hash_table().reserve_build_rows(_unpartition_chunks));
         _mem_tracker.set(0);
         for (const auto& unpartition_chunk : _unpartition_chunks) {
             RETURN_IF_ERROR(_builders[0]->do_append_chunk(state, unpartition_chunk));
         }
         _unpartition_chunks.clear();
     } else {
+        {
+            std::vector<ChunkPtr> chunks;
+            for (size_t i = 0; i < _builders.size(); ++i) {
+                if (i != 0) {
+                    chunks.push_back(_builders[i]->hash_table().get_build_chunk());
+                }
+                const auto& channel_chunks = _partition_input_channels[i].chunks();
+                chunks.insert(chunks.end(), channel_chunks.begin(), channel_chunks.end());
+            }
+            TRY_CATCH_BAD_ALLOC(_builders[0]->hash_table().reserve_build_rows(chunks));
+        }
         for (size_t i = 0; i < _builders.size(); ++i) {
             if (i != 0) {
                 _builders[0]->hash_table().merge_ht(_builders[i]->hash_table());

@@ -2436,6 +2436,7 @@ TEST_F(JoinHashMapTest, ColumnViewBuildColumnJoinHashTable) {
     auto probe_chunk = create_binary_probe_chunk(5, 1, false);
     Columns build_key_columns{build_chunk->columns()[0]};
     Columns probe_key_columns{probe_chunk->columns()[0]};
+    hash_table.reserve_build_rows({build_chunk});
     hash_table.append_chunk(build_chunk, build_key_columns);
     for (const auto& column : hash_table.get_build_chunk()->columns()) {
         ASSERT_TRUE(column->is_view());
@@ -2454,6 +2455,39 @@ TEST_F(JoinHashMapTest, ColumnViewBuildColumnJoinHashTable) {
         check_binary_column(column, 5, (slot_id % 3) * 10 + 1);
     }
 
+    hash_table.close();
+}
+
+// reserve_build_rows() allocates the build columns, including the bytes of strings, at exactly the size that they have
+// after the chunks are appended.
+TEST_F(JoinHashMapTest, ReserveBuildRows) {
+    TDescriptorTableBuilder row_desc_builder;
+    add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_VARCHAR, true);
+    add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_VARCHAR, true);
+    auto probe_record_desc = create_probe_desc(&row_desc_builder);
+    auto build_record_desc = create_build_desc(&row_desc_builder);
+
+    HashTableParam param = create_table_param(TJoinOp::INNER_JOIN, 6);
+    param.join_keys.emplace_back(JoinKeyDesc{&_varchar_type, false, nullptr});
+    param.probe_record_desc = probe_record_desc.get();
+    param.build_record_desc = build_record_desc.get();
+
+    JoinHashTable hash_table;
+    hash_table.create(param);
+
+    // The table already holds rows when the partitions are merged into it.
+    const std::vector<ChunkPtr> chunks{create_binary_build_chunk(10, false), create_binary_build_chunk(1000, false),
+                                       create_binary_build_chunk(300, false)};
+    hash_table.append_chunk(chunks[0], {chunks[0]->columns()[0]});
+    hash_table.reserve_build_rows({chunks[1], chunks[2]});
+    hash_table.append_chunk(chunks[1], {chunks[1]->columns()[0]});
+    hash_table.append_chunk(chunks[2], {chunks[2]->columns()[0]});
+    ASSERT_EQ(1310, hash_table.get_row_count());
+    for (const auto& column : hash_table.get_build_chunk()->columns()) {
+        // NullableColumn::byte_size() leaves out the last offset of the strings.
+        const auto* data_column = ColumnHelper::get_data_column(column.get());
+        ASSERT_EQ(data_column->byte_size(), data_column->container_memory_usage());
+    }
     hash_table.close();
 }
 
