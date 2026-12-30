@@ -242,6 +242,22 @@ public class FullVacuumDaemon extends LeaderDaemon implements Writable {
         if (partition.getMinRetainVersion() > 0) {
             maxCheckVersion = Math.min(maxCheckVersion, partition.getMinRetainVersion());
         }
+<<<<<<< HEAD
+=======
+        // Lower maxCheckVersion to the oldest version still referenced by a bookmark holder.
+        long oldestReferencedVersion = GlobalStateMgr.getCurrentState().getBookmarkManager()
+                .getPhysicalPartitionFenceVersion(db.getId(), table.getId(),
+                        partition.getParentId(), partition.getId())
+                .orElse(Long.MAX_VALUE);
+        if (oldestReferencedVersion < maxCheckVersion) {
+            maxCheckVersion = oldestReferencedVersion;
+        }
+        // Keep the versions a split or merge made visible at its takeover, which carry older commit times (see
+        // TabletReshardJobMgr#getVacuumHoldVersion), and the version below them, which the job reads its tablets at.
+        long reshardHoldVersion = GlobalStateMgr.getCurrentState().getTabletReshardJobMgr()
+                .getVacuumHoldVersion(table.getId(), partition.getId(), graceTimestamp);
+        maxCheckVersion = Math.min(maxCheckVersion, reshardHoldVersion - 1);
+>>>>>>> 9a3d6170432 ([BugFix][RB-3009] Hold vacuum until a tablet split or merge is past the grace period (#75826))
         vacuumFullRequest.setMinCheckVersion(minCheckVersion);
         vacuumFullRequest.setMaxCheckVersion(maxCheckVersion);
         vacuumFullRequest.setRetainVersions(retainVersions);

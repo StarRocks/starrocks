@@ -418,9 +418,12 @@ public abstract class TabletReshardJob implements Writable {
         return finishedTimeMs;
     }
 
+    // A done job is also kept while vacuum may still have to wait for it (see TabletReshardJobMgr#getVacuumHoldVersion)
     public boolean isExpired() {
-        return isDone() &&
-                (System.currentTimeMillis() - finishedTimeMs) > Config.tablet_reshard_history_job_keep_max_ms;
+        long keepMs = Math.max(Config.tablet_reshard_history_job_keep_max_ms,
+                Math.max(Config.lake_autovacuum_grace_period_minutes * 60 * 1000L,
+                        Config.lake_fullvacuum_meta_expired_seconds * 1000L));
+        return isDone() && (System.currentTimeMillis() - finishedTimeMs) > keepMs;
     }
 
     public boolean isDone() {
@@ -663,6 +666,10 @@ public abstract class TabletReshardJob implements Writable {
     public abstract long getTransactionId();
 
     public abstract Map<Long, ReshardingPhysicalPartition> getReshardingPhysicalPartitions();
+
+    // 0 until the CLEANING record installs the new layout; never reset afterwards, so a job that installed its layout
+    // keeps a positive value whatever state it ends in
+    public abstract long getEndTransactionId();
 
     protected abstract void initLocked(OlapTable table) throws StarRocksException;
 

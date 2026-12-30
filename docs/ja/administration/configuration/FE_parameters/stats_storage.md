@@ -733,7 +733,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：秒
 - 変更可能：Yes
-- 説明：分割が完全な UNSHARE 再書き込みを伴うテーブルについて、直前の tablet reshard ジョブが完了してから自動分割が再度トリガーされるまでの待機期間。コンパクションスロットが占有されている間に蓄積した小さなファイルを size-tiered コンパクションが処理するための時間を確保します。`0` 以下の値では待機が無効になります。この間隔は直前のジョブが保持されている間、つまり最長で `tablet_reshard_history_job_keep_max_ms` までしか適用できない点に注意してください。
+- 説明：分割が完全な UNSHARE 再書き込みを伴うテーブルについて、直前の tablet reshard ジョブが完了してから自動分割が再度トリガーされるまでの待機期間。コンパクションスロットが占有されている間に蓄積した小さなファイルを size-tiered コンパクションが処理するための時間を確保します。`0` 以下の値では待機が無効になります。この間隔は直前のジョブが保持されている間しか適用できない点に注意してください（保持期間は `tablet_reshard_history_job_keep_max_ms` を参照）。
 - 導入時期：v4.2.0
 
 ### `tablet_reshard_min_split_size`
@@ -751,7 +751,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Milliseconds
 - 変更可能：Yes
-- 説明：過去のタブレット SPLIT/MERGE ジョブの最大保持期間。
+- 説明：完了したタブレット SPLIT/MERGE ジョブの保持期間。vacuum は最近完了したジョブを参照して削除してはならないバージョンを判断するため、この値の方が小さい場合でも、完了したジョブは少なくとも `lake_autovacuum_grace_period_minutes` の間、かつ full vacuum のメタデータ有効期限（デフォルトは 2 日）以上保持されます。
 - 導入時期：v4.1.0
 
 ### `tablet_reshard_colocate_checker_membership_batch_size`

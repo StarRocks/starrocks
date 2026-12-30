@@ -297,8 +297,23 @@ public class AutovacuumDaemon extends LeaderDaemon {
         // in-flight pass from the stale-partition filter -- it is still paced by the naptime check below.
         // Otherwise the stale filter short-circuits here, the persisted proposal is never committed, and the
         // remaining backlog is stranded until an unrelated write refreshes visibleVersionTime.
+<<<<<<< HEAD
         if (partition.getVisibleVersionTime() <= staleTime && partition.getMetadataSwitchVersion() == 0
                 && !partition.getVacuumState().isInFlight()) {
+=======
+        // The same goes for a partition that no pass has vacuumed up to its latest reshard yet: a bookmark may
+        // have held that pass back for longer than the stale threshold (see vacuumPartitionImpl), and so may the
+        // reshard itself, of any index.
+        // The OrNull variant is deliberate: this runs both under the collection's table read lock and lock-free
+        // from submitPendingCandidates, and a schedulability decision does not warrant taking a lock -- the
+        // request path re-reads the takeover under the table lock and remains authoritative.
+        MaterializedIndex latestBaseIndex = partition.getLatestBaseIndexOrNull();
+        long baseTakeover = latestBaseIndex == null ? 0 : latestBaseIndex.getTakeoverVersion();
+        if (partition.getVisibleVersionTime() <= staleTime && partition.getMetadataSwitchVersion() == 0
+                && !partition.getVacuumState().isInFlight()
+                && partition.getVacuumState().getMinRetainedVersion() >= baseTakeover
+                && !hasTakeoverAbove(partition, partition.getVacuumState().getMinRetainedVersion())) {
+>>>>>>> 9a3d6170432 ([BugFix][RB-3009] Hold vacuum until a tablet split or merge is past the grace period (#75826))
             return false;
         }
         // empty partition
@@ -346,6 +361,15 @@ public class AutovacuumDaemon extends LeaderDaemon {
         // TODO(zhangqiang)
         // add partition data size and storage size on S3 to decide vacuum or not
         return true;
+    }
+
+    private static boolean hasTakeoverAbove(PhysicalPartition partition, long version) {
+        for (MaterializedIndex index : partition.getLatestMaterializedIndices(IndexExtState.VISIBLE)) {
+            if (index.getTakeoverVersion() > version) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void collectTableCandidates(Database db, OlapTable table, List<VacuumCandidate> candidates) {
@@ -651,7 +675,69 @@ public class AutovacuumDaemon extends LeaderDaemon {
             committingFinalBand = false;
         }
 
+<<<<<<< HEAD
         ClusterSnapshotMgr clusterSnapshotMgr = GlobalStateMgr.getCurrentState().getClusterSnapshotMgr();
+=======
+        // A pass whose floor is above a bookmark would delete what the bookmark reads. This version never starts one
+        // (see heldByBookmark below), but a version that clamped the floor to the takeover regardless of bookmarks may
+        // have left one in flight, for example across an FE upgrade. Its band is not sent for commit: the round goes
+        // out as a fresh one. While the bookmark is below the takeover that round is held, so the persisted state is
+        // kept and the pass resumes once the bookmark reaches its floor.
+        if (state.isInFlight() && passStartVersion > oldestReferencedVersion) {
+            LOG.info("incremental vacuum {}.{}.{} holding in-flight pass: pending=[{},{}) resume_from={} "
+                            + "pass_start_version={} is above bookmark version {}",
+                    db.getFullName(), table.getName(), partition.getId(), toDeleteLow, toDeleteHigh,
+                    nextProposeStart, passStartVersion, oldestReferencedVersion);
+            toDeleteLow = 0;
+            toDeleteHigh = 0;
+            nextProposeStart = 0;
+            passStartVersion = 0;
+            freshRound = true;
+            committingFinalBand = false;
+        }
+
+        ClusterSnapshotMgr clusterSnapshotMgr = GlobalStateMgr.getCurrentState().getClusterSnapshotMgr();
+        long graceTimestamp = startTime / MILLISECONDS_PER_SECOND - Config.lake_autovacuum_grace_period_minutes * 60;
+        if (vacuumImmediatelyPartition(partition)) {
+            // If the partition is in the ignore list, we set graceTimestamp to startTime.
+            // This means that the vacuum operation will not be delayed by graceTimestamp.
+            // So version will be vacuumed immediately.
+            graceTimestamp = startTime / MILLISECONDS_PER_SECOND;
+        }
+        graceTimestamp = Math.min(graceTimestamp,
+                Math.max(clusterSnapshotMgr.getSafeDeletionTimeMs() / MILLISECONDS_PER_SECOND, 1));
+
+        // Like a bookmark below the takeover, a split or merge of the partition holds it for a while after the
+        // takeover (see TabletReshardJobMgr#getVacuumHoldVersion). A pass in flight is held too and resumes afterwards.
+        boolean heldByReshard = GlobalStateMgr.getCurrentState().getTabletReshardJobMgr()
+                .getVacuumHoldVersion(table.getId(), partition.getId(), graceTimestamp) != Long.MAX_VALUE;
+        if (heldByReshard) {
+            toDeleteLow = 0;
+            toDeleteHigh = 0;
+            nextProposeStart = 0;
+            passStartVersion = 0;
+            freshRound = true;
+            committingFinalBand = false;
+        }
+
+        // Do not start a pass while such a bookmark exists. The round is still sent, because it sweeps the txn logs,
+        // but its proposal is dropped and no vacuum progress moves, so the pass starts from the same floor once the
+        // bookmark moves. A pass still in flight at this point retains at or below the bookmark, so it is safe to
+        // finish.
+        boolean heldByBookmark = freshRound && bookmarkBelowTakeover;
+        boolean held = heldByBookmark || heldByReshard;
+        if (held) {
+            // The proposal of a held round is dropped, so its walk stops at the floor. Walking on down to the last
+            // completed pass would look up every version in between, round after round, on each tablet that has no
+            // metadata at the floor, such as a tablet of a rollup created after the split.
+            for (List<TabletInfoPB> tabletInfos : nodeToTablets.values()) {
+                for (TabletInfoPB tabletInfo : tabletInfos) {
+                    tabletInfo.setMinVersion(minRetainVersion);
+                }
+            }
+        }
+
+>>>>>>> 9a3d6170432 ([BugFix][RB-3009] Hold vacuum until a tablet split or merge is past the grace period (#75826))
         boolean hasError = false;
         long vacuumedFiles = 0;
         long vacuumedFileSize = 0;
@@ -676,16 +762,7 @@ public class AutovacuumDaemon extends LeaderDaemon {
             // vacuumRequest.tabletIds is deprecated, use tabletInfos instead.
             vacuumRequest.tabletInfos = entry.getValue();
             vacuumRequest.minRetainVersion = minRetainVersion;
-            vacuumRequest.graceTimestamp =
-                    startTime / MILLISECONDS_PER_SECOND - Config.lake_autovacuum_grace_period_minutes * 60;
-            if (vacuumImmediatelyPartition(partition)) {
-                // If the partition is in the ignore list, we set graceTimestamp to startTime.
-                // This means that the vacuum operation will not be delayed by graceTimestamp.
-                // So version will be vacuumed immediately.
-                vacuumRequest.graceTimestamp = startTime / MILLISECONDS_PER_SECOND;
-            }
-            vacuumRequest.graceTimestamp = Math.min(vacuumRequest.graceTimestamp,
-                    Math.max(clusterSnapshotMgr.getSafeDeletionTimeMs() / MILLISECONDS_PER_SECOND, 1));
+            vacuumRequest.graceTimestamp = graceTimestamp;
             vacuumRequest.retainSnapshots = clusterSnapshotMgr.getVacuumRetainSnapshots(
                     db.getId(), table.getId(), partition.getParentId(), partition.getId());
             // Older BEs ignore retainSnapshots; keep their version protection during rolling upgrades.
@@ -822,7 +899,12 @@ public class AutovacuumDaemon extends LeaderDaemon {
         // BE already re-committed the previously-sent band this round (idempotent), and the next round
         // re-commits + re-proposes once grace passes, so leaving the state untouched is a safe retry that
         // never discards an in-flight band. (Absent grace blocking, an all-drained round still completes.)
+<<<<<<< HEAD
         if (!hasError && !responseFutures.isEmpty() && !anyGraceBlocked) {
+=======
+        // A round held by a bookmark or a split or merge leaves the state untouched as well.
+        if (!hasError && !responseFutures.isEmpty() && !anyGraceBlocked && !held) {
+>>>>>>> 9a3d6170432 ([BugFix][RB-3009] Hold vacuum until a tablet split or merge is past the grace period (#75826))
             updateVacuumState(db, table, partition, locker, freshRound, committingFinalBand, tablets,
                     respToDeleteLow, respToDeleteHigh, respNextProposeStart, respPassStartVersion, currentIndexIds,
                     extraFileSize, preExtraFileSize);
@@ -846,13 +928,21 @@ public class AutovacuumDaemon extends LeaderDaemon {
         LOG.info("incremental vacuum {}.{}.{} hasError={} visibleVersion={} minRetainVersion={} minActiveTxnId={} " +
                         "txnLogSweepWatermark={} pass_start_version={} committed=[{},{}) resume_from={} " +
                         "proposed=[{},{}) next_propose_start={} vacuumVersion={} vacuumedFiles={} " +
+<<<<<<< HEAD
                         "vacuumedFileSize={} cost={}ms",
+=======
+                        "vacuumedFileSize={} heldByBookmark={} heldByReshard={} cost={}ms",
+>>>>>>> 9a3d6170432 ([BugFix][RB-3009] Hold vacuum until a tablet split or merge is past the grace period (#75826))
                 db.getFullName(), table.getName(), partition.getId(), hasError,
                 visibleVersion, minRetainVersion, minActiveTxnId, txnLogSweepWatermark,
                 passStartVersion, toDeleteLow, toDeleteHigh, nextProposeStart,
                 logToDeleteLow, logToDeleteHigh, logNextProposeStart,
                 partition.getLastSuccVacuumVersion(), vacuumedFiles, vacuumedFileSize,
+<<<<<<< HEAD
                 System.currentTimeMillis() - startTime);
+=======
+                heldByBookmark, heldByReshard, System.currentTimeMillis() - startTime);
+>>>>>>> 9a3d6170432 ([BugFix][RB-3009] Hold vacuum until a tablet split or merge is past the grace period (#75826))
     }
 
     // Persist the result of one incremental vacuum round into the partition's in-memory pass state.
