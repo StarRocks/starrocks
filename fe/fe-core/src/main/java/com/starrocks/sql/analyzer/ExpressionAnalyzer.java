@@ -457,6 +457,11 @@ public class ExpressionAnalyzer {
             this.session = session;
         }
 
+        /** Analyzes the body of a lambda function in the scope of its arguments. */
+        protected void analyzeLambdaBody(Expr body, Scope lambdaScope) {
+            ExpressionAnalyzer.analyzeExpression(body, this.analyzeState, lambdaScope, this.session);
+        }
+
         @Override
         public Void visit(ParseNode node, Scope scope) {
             node.accept(this, scope);
@@ -744,7 +749,7 @@ public class ExpressionAnalyzer {
 
             // construct a new scope to analyze the lambda function
             Scope lambdaScope = new Scope(args, scope);
-            ExpressionAnalyzer.analyzeExpression(node.getChild(0), this.analyzeState, lambdaScope, this.session);
+            analyzeLambdaBody(node.getChild(0), lambdaScope);
             AIFunctionUsageAnalyzer.verifyNoAIFunctions(
                     node.getChild(0), AIFunctionUsageAnalyzer.PlacementContext.LAMBDA_FUNCTION_BODY);
             node.setType(FunctionType.FUNCTION);
@@ -2327,13 +2332,30 @@ public class ExpressionAnalyzer {
     }
 
     static class IgnoreSlotVisitor extends Visitor {
+        private final AnalyzeState analyzeState;
+        private final ConnectContext session;
+
         public IgnoreSlotVisitor(AnalyzeState analyzeState, ConnectContext session) {
             super(analyzeState, session);
+            this.analyzeState = analyzeState;
+            this.session = session;
         }
 
         @Override
         public Void visitSlot(SlotRef node, Scope scope) {
+            // The callers bind every column to a slot descriptor before folding, so a slot is left as it is. In a
+            // lambda body, a reference to an argument of the lambda is the one slot nobody bound (the substitution
+            // of the columns leaves the names the lambda binds alone): resolve it in the lambda scope, to the argument.
+            if (scope.isLambdaScope() && node.getDesc() == null) {
+                return super.visitSlot(node, scope);
+            }
             return null;
+        }
+
+        // A lambda body reads analyzed slots too, e.g. a column captured by x -> x + k: keep ignoring them there.
+        @Override
+        protected void analyzeLambdaBody(Expr body, Scope lambdaScope) {
+            new ExpressionAnalyzer(session).analyzeIgnoreSlot(body, analyzeState, lambdaScope);
         }
     }
 
