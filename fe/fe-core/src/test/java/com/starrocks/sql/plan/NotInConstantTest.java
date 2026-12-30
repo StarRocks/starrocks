@@ -67,6 +67,16 @@ public class NotInConstantTest extends PlanTestBase {
     }
 
     @Test
+    public void testComparisonSimplifiedToConjunction() throws Exception {
+        // TRUE = (v5 = 1 AND v6 = 1) is simplified to the conjunction, both conjuncts must accept NULL
+        String plan = getFragmentPlan("select * from t0 where true not in " +
+                "(select v5 = 1 and v6 = 1 from t1 where t1.v4 = t0.v1)");
+        assertContains(plan, "join op: LEFT ANTI JOIN");
+        assertContains(plan, "5: v5 = 1 IS NULL");
+        assertContains(plan, "6: v6 = 1 IS NULL");
+    }
+
+    @Test
     public void testColumnsAreNotAffected() throws Exception {
         String plan = getFragmentPlan("select * from t0 where v2 not in (select v5 from t1 where t1.v4 = t0.v1)");
         assertContains(plan, "join op: NULL AWARE LEFT ANTI JOIN");

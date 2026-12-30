@@ -69,7 +69,6 @@ public class QuantifiedApply2JoinRule extends TransformationRule {
                 ScalarOperator normalizedConjunct =
                         rewriter.rewrite(new BinaryPredicateOperator(BinaryType.EQ,
                                 left, right), ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
-                normalizedConjunct.setJoinDerived(true);
                 conjuncts.add(normalizedConjunct);
             }
             simplifiedPredicate = Utils.compoundAnd(conjuncts);
@@ -85,7 +84,8 @@ public class QuantifiedApply2JoinRule extends TransformationRule {
                     rewriter.rewrite(bpo, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
 
         }
-        simplifiedPredicate.setJoinDerived(true);
+        // Mark each conjunct: the AND of a tuple, or of a simplified comparison like TRUE = (a AND b), is split later.
+        Utils.extractConjuncts(simplifiedPredicate).forEach(conjunct -> conjunct.setJoinDerived(true));
 
         // IN to SEMI-JOIN
         // NOT IN to ANTI-JOIN or NULL_AWARE_LEFT_ANTI_JOIN
