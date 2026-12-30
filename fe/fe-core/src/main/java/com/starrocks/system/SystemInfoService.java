@@ -1238,6 +1238,19 @@ public class SystemInfoService implements GsonPostProcessable {
         return Stream.concat(idToBackendRef.values().stream(), idToComputeNodeRef.values().stream());
     }
 
+    /**
+     * The version that all alive backends and compute nodes have reported in their heartbeats. Null when they run
+     * different versions, when one of them has not reported its version, or when no node is alive.
+     */
+    public String getCommonVersionOfAliveNodes() {
+        List<String> versions = backendAndComputeNodeStream()
+                .filter(ComputeNode::isAlive)
+                .map(node -> Strings.nullToEmpty(node.getVersion()))
+                .distinct()
+                .collect(Collectors.toList());
+        return versions.size() == 1 ? Strings.emptyToNull(versions.get(0)) : null;
+    }
+
     public ImmutableMap<Long, Backend> getIdToBackend() {
         return ImmutableMap.copyOf(idToBackendRef);
     }
