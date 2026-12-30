@@ -99,6 +99,11 @@ public class ColumnRefFactory {
         return create(nextId++, name, type, nullable, false);
     }
 
+    /** Makes the ids created from now on greater than {@code usedId}, an id that is in use outside this factory. */
+    public void reserveIdsUpTo(int usedId) {
+        nextId = Math.max(nextId, usedId + 1);
+    }
+
     public ColumnRefOperator create(String name, Type type, boolean nullable, boolean isLambdaArg) {
         return create(nextId++, name, type, nullable, isLambdaArg);
     }

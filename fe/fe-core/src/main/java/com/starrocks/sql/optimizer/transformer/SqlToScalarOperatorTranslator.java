@@ -215,7 +215,7 @@ public final class SqlToScalarOperatorTranslator {
     }
 
     public static ScalarOperator translate(Expr expression) {
-        IgnoreSlotVisitor visitor = new IgnoreSlotVisitor();
+        IgnoreSlotVisitor visitor = new IgnoreSlotVisitor(expression);
         return visitor.visit(expression, new Context());
     }
 
@@ -317,6 +317,10 @@ public final class SqlToScalarOperatorTranslator {
             this.cteContext = cteContext;
             this.builder = builder;
             this.subqueryPlaceholders = subqueryPlaceholders;
+        }
+
+        protected boolean isInLambdaScope() {
+            return expressionMapping.getScope().isLambdaScope();
         }
 
         @Override
@@ -1050,14 +1054,28 @@ public final class SqlToScalarOperatorTranslator {
     }
 
     static class IgnoreSlotVisitor extends Visitor {
-        public IgnoreSlotVisitor() {
+        public IgnoreSlotVisitor(Expr expression) {
             super(new ExpressionMapping(new Scope(RelationId.anonymous(), new RelationFields())),
                     new ColumnRefFactory(), Collections.emptyList(),
                     null, null, null, null);
+            // The analyzed slots keep their ids, so the column refs this translation creates, e.g. for lambda
+            // arguments, must not take one of them: the BE evaluates a lambda in a chunk that holds both its
+            // arguments and the slots its body reads.
+            List<SlotRef> slots = Lists.newArrayList();
+            expression.collect(SlotRef.class, slots);
+            for (SlotRef slot : slots) {
+                if (slot.getDesc() != null) {
+                    columnRefFactory.reserveIdsUpTo(slot.getSlotId().asInt());
+                }
+            }
         }
 
         @Override
         public ScalarOperator visitSlot(SlotRef node, Context context) {
+            if (!node.isAnalyzed() && isInLambdaScope()) {
+                // a lambda argument read in its body
+                return super.visitSlot(node, context);
+            }
             if (!node.isAnalyzed()) {
                 // IgnoreSlotVisitor is for compatibility with some old Analyze logic that has not been migrated.
                 // So if you need to visit SlotRef here, it must be the case where the old version of analyzed is true
