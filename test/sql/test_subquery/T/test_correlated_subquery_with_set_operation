@@ -1,0 +1,17 @@
+-- name: test_correlated_subquery_with_set_operation
+-- A subquery whose UNION / INTERSECT / EXCEPT branch refers to the outer query cannot be decorrelated. It used to
+-- fail with "Invalid plan", missing statistics or an empty "Unknown error"; it is now rejected with a readable error.
+-- Inside a PIVOT branch, the FOR and value columns are not visible, so they resolve to the outer table (RB-1433).
+create table t_dim (dim_id int not null, dim_name varchar(50) null, dim_val decimal(18,6) null) duplicate key(dim_id) distributed by hash(dim_id) buckets 3 properties ("replication_num" = "1");
+insert into t_dim values (1, 'a', 8), (2, 'b', 2.5), (3, null, null), (7, 'c', 6);
+select dim_id in (select dim_val from t_dim union all select dim_id as a1 from t_dim tr2 pivot (sum(dim_val) for (dim_val) in (8, 8)) where (dim_val + dim_id)) from t_dim;
+select dim_id from t_dim where dim_id in (select 7 from t_dim tr2 pivot (sum(dim_id) for (dim_val) in (2.5, 6)) where (dim_id :: boolean) union all select 1);
+select o.dim_id, o.dim_id in (select 100 union all select i.dim_id from t_dim i where i.dim_id = o.dim_id) from t_dim o order by 1;
+select o.dim_id from t_dim o where exists (select 1 from t_dim i where i.dim_id = 100 union all select 1 from t_dim i where i.dim_id = o.dim_id) order by 1;
+select o.dim_id from t_dim o where o.dim_id in (select dim_id from t_dim intersect select i.dim_id from t_dim i where i.dim_id = o.dim_id) order by 1;
+select o.dim_id from t_dim o where o.dim_id not in (select dim_id from t_dim except select i.dim_id from t_dim i where i.dim_val > o.dim_val) order by 1;
+-- still supported: set operation without outer references, and a correlated subquery inside one branch
+select dim_id, dim_id in (select dim_val from t_dim union all select 7) from t_dim order by 1;
+select dim_id from t_dim where dim_id in (select 1 union all select 7) order by 1;
+select dim_id from t_dim where dim_id < 3 union all select i.dim_id from t_dim i where exists (select 1 from t_dim j where j.dim_id = i.dim_id and j.dim_val > 5) order by 1;
+select dim_name from t_dim pivot (sum(dim_id) for (dim_val) in (2.5, 6)) order by 1;
