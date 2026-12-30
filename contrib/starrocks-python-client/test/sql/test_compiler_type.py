@@ -45,6 +45,7 @@ from starrocks.datatype import (
     TINYINT,
     VARBINARY,
     VARCHAR,
+    LeftOutCastResult,
 )
 from starrocks.dialect import StarRocksDialect
 
@@ -444,11 +445,12 @@ def _labelled_cast_of_text():
 
 
 class LeftOutCastWarningCompileTest(fixtures.TestBase):
-    """A CAST to ARRAY, MAP or STRUCT that is left out warns, unless it is a column of the statement's result.
+    """A CAST to ARRAY, MAP or STRUCT that is left out warns, unless it is a column of the statement's result
+    that the query doesn't deduplicate.
 
     The value is read from the operand's text only where the dialect reads the result. Anywhere else StarRocks
     computes on the operand's own type, here text, and a subquery's column warns where the enclosing query
-    computes on it.
+    computes on it. DISTINCT and UNION deduplicate the text, and their result's columns still hold it.
     """
 
     @testing.combinations(
@@ -502,10 +504,35 @@ class LeftOutCastWarningCompileTest(fixtures.TestBase):
     )
     def test_a_left_out_cast_elsewhere_warns(self, statement):
         with testing.expect_warnings(
-            r"The CAST to ARRAY<INTEGER> is left out, since StarRocks has no CAST of text to it .*\. Outside a "
-            r"column of the statement's result, as here, StarRocks computes on the operand's own type"
+            r"The CAST to ARRAY<INTEGER> is left out, since StarRocks has no CAST of text to it .*\. Where the "
+            r"statement computes on the value, as here, StarRocks computes on the operand's own type"
         ):
             statement().compile(dialect=_dialect_of_version((3, 3, 22)))
+
+    @testing.combinations(
+        ("result_column", lambda: sa.select(_cast_of_text()), False),
+        ("distinct", lambda: sa.select(_cast_of_text()).distinct(), True),
+        (
+            "union",
+            lambda: sa.union(sa.select(_labelled_cast_of_text()), sa.select(_labelled_cast_of_text())),
+            True,
+        ),
+        (
+            "union_in_a_union_all",
+            lambda: sa.union_all(
+                sa.union(sa.select(_labelled_cast_of_text()), sa.select(_labelled_cast_of_text())),
+                sa.select(_labelled_cast_of_text()),
+            ),
+            True,
+        ),
+        argnames="statement, deduplicated",
+        id_="iaa",
+    )
+    def test_a_result_column_reads_the_operand_text(self, statement, deduplicated):
+        """The server sends the operand's text, so the column is read from it, deduplicated or not."""
+        with testing.expect_warnings(*(["The CAST to ARRAY<INTEGER> is left out"] if deduplicated else [])):
+            compiled = statement().compile(dialect=_dialect_of_version((3, 3, 22)))
+        eq_([type(entry[3]) for entry in compiled._result_columns], [LeftOutCastResult])
 
     @testing.combinations(
         ("untyped", sa.literal_column("x"), (4, 1, 6), "the operand has no type, and may be text"),

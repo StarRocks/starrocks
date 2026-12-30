@@ -544,6 +544,58 @@ class StructuredTypeBindProcessorTest(fixtures.TestBase):
         assert _bound_document(adapted, [[[1]], None]) == '[[["1"]], null]'
 
 
+class TimeElementTest(fixtures.TestBase):
+    """A TIME element binds as the ``[-]H:MM:SS`` text StarRocks' CAST to TIME reads, and reads from the number of
+    seconds StarRocks writes for it inside a collection."""
+
+    @testing.combinations(
+        ("past_a_day", timedelta(hours=25), "25:00:00"),
+        ("negative", timedelta(minutes=-30), "-0:30:00"),
+        ("fraction", timedelta(seconds=1, microseconds=5), "0:00:01.000005"),
+        argnames="value, text",
+        id_="iaa",
+    )
+    def test_a_duration_binds_as_the_text_the_cast_reads(self, value, text):
+        """``str()`` writes ``1 day, 1:00:00``, which the CAST reads as NULL."""
+        assert _bound_document(datatype.ARRAY(datatype.TIME()), [value]) == json.dumps([text])
+
+    def test_the_seconds_starrocks_writes_read_as_a_duration(self):
+        read = _process(datatype.ARRAY(datatype.TIME()), "[90000, 1.5, null]")
+        assert read == [timedelta(hours=25), timedelta(seconds=1.5), None]
+
+
+class StringElementBytesTest(fixtures.TestBase):
+    def test_bytes_in_a_string_element_bind_as_their_text(self):
+        """A plain VARCHAR column stores bytes as their text; ``str()`` would store ``"b'ab'"``."""
+        assert _bound_document(datatype.ARRAY(datatype.VARCHAR(5)), [b"ab", bytearray(b"cd")]) == '["ab", "cd"]'
+
+
+def _integers_with_a_variant(dialect_name):
+    return datatype.ARRAY(datatype.INTEGER()).with_variant(datatype.ARRAY(datatype.VARCHAR(10)), dialect_name)
+
+
+class ElementVariantTest(fixtures.TestBase):
+    """An element type's variant for StarRocks is the type its values bind and read as, as a column's is.
+
+    SQLAlchemy 2.0 keeps a variant on the type itself, which keeps its own class and element types.
+    """
+
+    @testing.combinations(
+        ("array", lambda inner: datatype.ARRAY(inner), [["x"]], '[["x"]]'),
+        ("map_value", lambda inner: datatype.MAP(datatype.VARCHAR(5), inner), {"k": ["x"]}, '[["k"], [["x"]]]'),
+        ("struct_field", lambda inner: datatype.STRUCT(a=inner), {"a": ["x"]}, '[["x"]]'),
+        argnames="outer, value, document",
+        id_="iaaa",
+    )
+    def test_a_nested_variant_binds_and_reads_as_the_variant(self, outer, value, document):
+        type_ = outer(_integers_with_a_variant("starrocks"))
+        assert (_bound_document(type_, value), _process(type_, json.dumps(value))) == (document, value)
+
+    def test_another_dialects_variant_is_not_used(self):
+        type_ = datatype.ARRAY(_integers_with_a_variant("mysql"))
+        assert (_bound_document(type_, [[1]]), _process(type_, "[[1]]")) == ('[["1"]]', [[1]])
+
+
 class _Reversed(TypeDecorator):
     impl = datatype.VARCHAR(10)
     cache_ok = True
@@ -855,3 +907,16 @@ class StructuredTypeBindExpressionTest(fixtures.TestBase, AssertsCompiledSQL):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             self.assert_compile(sa.cast(sa.column("x", structured_type), structured_type), f"CAST(x AS {type_sql})")
+
+    def test_each_value_of_an_in_list_is_rebuilt_from_its_document(self):
+        """SQLAlchemy writes each value where the parameter is rendered last, so it is rendered once."""
+        rebuilt = "array_map(e1 -> CAST(CAST(e1 AS VARCHAR) AS INTEGER), CAST(parse_json(%s) AS ARRAY<JSON>))"
+        statement = sa.select(sa.column("a", datatype.ARRAY(datatype.INTEGER())).in_([[1], [2]]))
+        self.assert_compile(
+            statement, f"SELECT a IN ({rebuilt}, {rebuilt}) AS anon_1", render_postcompile=True
+        )
+
+    def test_a_backslash_in_a_struct_field_name_is_escaped(self):
+        """StarRocks reads backslash escapes in a string literal, so ``'a\\n'`` would name the field with a newline."""
+        sql = _insert_sql(datatype.STRUCT(**{"a\\n": datatype.INTEGER()}))
+        assert "named_struct('a\\\\n', " in sql

@@ -435,8 +435,13 @@ class StarRocksSQLCompiler(MySQLCompiler):
         StarRocks takes the label straight after the table, ``INSERT INTO t WITH LABEL l (a, b) VALUES ...``, and
         replaces ``INTO`` with ``OVERWRITE``. The base compiler renders the whole statement, so the head is rewritten
         around the table name it just emitted.
+
+        ``starrocks_overwrite`` takes only ``True`` or ``False``: text such as ``"False"`` from a setting would be
+        true, and replace the table's data.
         """
-        overwrite = bool(insert_stmt.dialect_options[self.dialect.name]["overwrite"])
+        overwrite = insert_stmt.dialect_options[self.dialect.name]["overwrite"]
+        if not isinstance(overwrite, bool):
+            raise exc.CompileError(f"starrocks_overwrite must be True or False, not {overwrite!r}")
         label = insert_stmt.dialect_options[self.dialect.name]["label"]
         if not overwrite and label is None:
             return text
@@ -738,14 +743,19 @@ class StarRocksSQLCompiler(MySQLCompiler):
         The type's result processing reads the value from the operand's text, which is right only where the
         dialect reads the value: a column of the result, or a column of a subquery that the enclosing query
         reads as it is, which is then checked where the enclosing query names it. Anywhere else StarRocks
-        computes on the operand's own type: in a comparison, ORDER BY, GROUP BY or DISTINCT, a function's
+        computes on the operand's own type: in a comparison, ORDER BY, GROUP BY, DISTINCT or UNION, a function's
         argument, a subquery the query computes on, and every stored definition, such as a view's or a
-        materialized view's, see :data:`STORED_SQL_TEXT_COMPILE_KWARG`.
+        materialized view's, see :data:`STORED_SQL_TEXT_COMPILE_KWARG`. A column of the result that DISTINCT or
+        UNION deduplicates warns, and is still read from the operand's text.
         """
         stored = bool(kw.get(STORED_SQL_TEXT_COMPILE_KWARG))
-        if not stored and self._is_select_column(element, kw) and self._how_select_columns_are_read() != "computed":
-            return
-        self._warn_of_left_out_cast(left_out_cast, stored)
+        read_as_it_is = (
+            self._is_select_column(element, kw)
+            and self._how_select_columns_are_read() != "computed"
+            and not self._select_deduplicates_its_columns()
+        )
+        if stored or not read_as_it_is:
+            self._warn_of_left_out_cast(left_out_cast, stored)
 
     def _left_out_cast_behind(self, element: ClauseElement) -> Optional[Cast]:
         """Return the left-out CAST that ``element`` is, labels and groupings apart, or that a subquery column
@@ -784,22 +794,34 @@ class StarRocksSQLCompiler(MySQLCompiler):
     def _how_select_columns_are_read(self) -> str:
         """How the columns of the SELECT being compiled are read: ``"result"``, ``"from"`` or ``"computed"``.
 
-        They are the statement's ``"result"`` for the top SELECT, and for each SELECT of a top UNION ALL. A FROM
-        item's columns are read by the enclosing query, ``"from"``, and :meth:`visit_column` checks each where
-        that query names it. They are ``"computed"`` where the SELECT compares them, under DISTINCT, UNION,
-        INTERSECT or EXCEPT, and in every other subquery, such as a scalar one, or the SELECT of an INSERT.
+        They are the statement's ``"result"`` for the top SELECT, and for each SELECT of a top UNION, INTERSECT or
+        EXCEPT: the server sends each column's value, which for a left-out CAST is its operand's text, whether
+        or not the query deduplicates the rows, see :meth:`_select_deduplicates_its_columns`. A FROM item's
+        columns are read by the enclosing query, ``"from"``, and :meth:`visit_column` checks each where that
+        query names it. They are ``"computed"`` in every other subquery, such as a scalar one, or the SELECT of
+        an INSERT.
         """
-        select = self.stack[-1]["selectable"]
-        if getattr(select, "_distinct", False) or getattr(select, "_distinct_on", ()):
-            return "computed"
-        depth = len(self.stack) - 1
-        while depth and isinstance(self.stack[depth - 1]["selectable"], CompoundSelect):
-            if self.compound_keywords[self.stack[depth - 1]["selectable"].keyword] != "UNION ALL":
-                return "computed"
-            depth -= 1
+        depth = self._depth_of_select_in_its_compounds()
         if not depth:
             return "result"
         return "from" if self._selects_compiled_as_from and self._selects_compiled_as_from[-1] else "computed"
+
+    def _select_deduplicates_its_columns(self) -> bool:
+        """Whether StarRocks compares the columns of the SELECT being compiled to deduplicate its rows: under
+        DISTINCT, and in every UNION, INTERSECT or EXCEPT but UNION ALL, however deeply compounds nest."""
+        select = self.stack[-1]["selectable"]
+        if getattr(select, "_distinct", False) or getattr(select, "_distinct_on", ()):
+            return True
+        compounds = (entry["selectable"] for entry in self.stack[self._depth_of_select_in_its_compounds() : -1])
+        return any(self.compound_keywords[compound.keyword] != "UNION ALL" for compound in compounds)
+
+    def _depth_of_select_in_its_compounds(self) -> int:
+        """Return the depth in the compile stack of the outermost of the UNION, INTERSECT and EXCEPT compounds
+        that the SELECT being compiled is a part of, or of the SELECT itself when it is not part of one."""
+        depth = len(self.stack) - 1
+        while depth and isinstance(self.stack[depth - 1]["selectable"], CompoundSelect):
+            depth -= 1
+        return depth
 
     def _warn_of_left_out_cast(self, left_out_cast: Cast, stored: bool) -> None:
         """Warn that StarRocks computes on the operand's own type where ``left_out_cast`` is left out."""
@@ -812,7 +834,7 @@ class StarRocksSQLCompiler(MySQLCompiler):
             )
         else:
             consequence = (
-                f"Outside a column of the statement's result, as here, StarRocks computes on the operand's own "
+                f"Where the statement computes on the value, as here, StarRocks computes on the operand's own "
                 f"type, not on {target}."
             )
         util.warn(

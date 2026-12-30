@@ -656,7 +656,25 @@ def _encode_structured_leaf(kind: str, value: Any, integral: bool = False) -> An
         return _encode_datetime(value)
     if kind == "binary":
         return bytes(value).hex()
+    if isinstance(value, timedelta):
+        return _time_text(value)
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8")
     return value if isinstance(value, str) else str(value)
+
+
+def _time_text(value: timedelta) -> str:
+    """Write a TIME element's ``timedelta`` as ``[-]H:MM:SS[.ffffff]``, the text StarRocks' CAST to TIME reads.
+
+    ``str()`` writes 24 hours and more as ``1 day, 0:00:00``, which the CAST reads as NULL, where the dialect
+    reads a TIME of 24 hours or more as such a ``timedelta``.
+    """
+    sign = "-" if value < timedelta(0) else ""
+    seconds, microseconds = divmod(abs(value) // timedelta(microseconds=1), 1_000_000)
+    minutes, second = divmod(seconds, 60)
+    hours, minute = divmod(minutes, 60)
+    fraction = f".{microseconds:06d}" if microseconds else ""
+    return f"{sign}{hours}:{minute:02d}:{second:02d}{fraction}"
 
 
 def _struct_values_in_field_order(type_: "STRUCT", value: Any) -> List[Any]:
@@ -690,9 +708,10 @@ def structured_value_encoder(type_: sqltypes.TypeEngine, dialect: Dialect) -> Ca
     fields in declared order, so no name or key is ever looked up in the document. A leaf goes through its
     type's own bind processing, as a plain column's value does, and is then a string (a number as exact text)
     unless it is JSON, which is nested as is. ``None`` stays JSON null. A TypeDecorator over an ARRAY, MAP or
-    STRUCT is encoded by :func:`_decorated_collection_encoder`.
+    STRUCT is encoded by :func:`_decorated_collection_encoder`, and an element type with a variant for the
+    dialect as that variant, see :func:`_element_type_for`.
     """
-    type_ = StructuredType._check_subtype(type_)
+    type_ = _element_type_for(type_, dialect)
     if isinstance(type_, sqltypes.TypeDecorator):
         collection = stored_collection_type(type_, dialect)
         if collection is not None:
@@ -793,6 +812,18 @@ def stored_collection_type(type_: sqltypes.TypeEngine, dialect: Dialect) -> Opti
     """Return the ARRAY, MAP or STRUCT that values of ``type_`` are stored as, through any TypeDecorator, or None."""
     impl = StructuredType._check_subtype(_structured_leaf_impl(type_, dialect))
     return impl if isinstance(impl, StructuredType) else None
+
+
+def _element_type_for(type_: Union[sqltypes.TypeEngine, type], dialect: Dialect) -> sqltypes.TypeEngine:
+    """Return an element type as ``dialect`` uses it: the type ``with_variant()`` gives it for the dialect, if
+    any, as an instance, with SQLAlchemy's ``ARRAY`` as this dialect's.
+
+    From SQLAlchemy 2.0 a type keeps its variants itself, and its own class and element types with them, so an
+    element type is resolved here before its class or its elements are looked at, as SQLAlchemy resolves a
+    column's type. SQLAlchemy 1.4 wraps the type in a ``Variant`` TypeDecorator, which resolves as any
+    TypeDecorator does.
+    """
+    return StructuredType._check_subtype(getattr(type_, "_variant_mapping", {}).get(dialect.name, type_))
 
 
 _JSON_TO_MAP_SINCE: Final[Tuple[int, ...]] = (3, 4, 3)
@@ -910,17 +941,27 @@ class _StructuredExpressionRenderer:
     """Render the SQL that ``StructuredBindExpression`` compiles to; lambda variables are numbered to stay unique."""
 
     def __init__(self, compiler: Any) -> None:
+        self.compiler = compiler
         self.dialect = compiler.dialect
         self.type_compiler = getattr(self.dialect, "type_compiler_instance", None) or self.dialect.type_compiler
-        self.quote_string = sqltypes.String().literal_processor(self.dialect)
         self.variable_count = 0
 
-    def render(self, type_: StructuredType, render_bound: Callable[[], str]) -> str:
+    def quote_string(self, text: str) -> str:
+        """Render ``text`` as a string literal as the compiler renders one, with each backslash doubled where the
+        server reads backslash escapes, as StarRocks does, so that a backslash in a STRUCT field's name is not
+        read as the start of an escape."""
+        return self.compiler.render_literal_value(text, sqltypes.String())
+
+    def render(self, type_: StructuredType, render_bound: Callable[[], str], expanding: bool = False) -> str:
         """Render the value of ``type_`` from the bound text: a JSON document, or array text for the server's cast.
 
         ``render_bound`` renders the bind parameter once more each time it is called, in the order of the SQL.
+        Each value of an IN list, an ``expanding`` parameter, is rebuilt from its JSON document only, since
+        SQLAlchemy writes each value into the expression where it renders the parameter last, and leaves the
+        other renderings unfilled. Bind lists there, or JSON text: other array text, which only the server's
+        cast reads, matches no row.
         """
-        if isinstance(type_, ARRAY) and server_casts_text_to(type_, self.dialect):
+        if isinstance(type_, ARRAY) and server_casts_text_to(type_, self.dialect) and not expanding:
             return self.rebuild_or_cast_text(type_, render_bound)
         return self.convert(type_, f"parse_json({render_bound()})")
 
@@ -1002,7 +1043,11 @@ def _is_json_leaf(type_: sqltypes.TypeEngine, dialect: Dialect) -> bool:
 
 @compiles(StructuredBindExpression)
 def compile_structured_bind_expression(element: StructuredBindExpression, compiler: Any, **kw: Any) -> str:
-    return _StructuredExpressionRenderer(compiler).render(element.type, lambda: compiler.process(element.bindvalue, **kw))
+    return _StructuredExpressionRenderer(compiler).render(
+        element.type,
+        lambda: compiler.process(element.bindvalue, **kw),
+        expanding=bool(getattr(element.bindvalue, "expanding", False)),
+    )
 
 
 def _check_json_path_key(element: Any) -> None:
@@ -1396,7 +1441,7 @@ def _server_text_is_json(type_: sqltypes.TypeEngine, dialect: Dialect) -> bool:
     collection holding either is not JSON, and is scanned without trying ``json`` and failing first. Both
     decoders read JSON to the same values, so this changes how fast a value is read, not what it reads as.
     """
-    type_ = StructuredType._check_subtype(type_)
+    type_ = _element_type_for(type_, dialect)
     if isinstance(type_, ARRAY):
         return _server_text_is_json(type_.item_type, dialect)
     if isinstance(type_, MAP):
@@ -1609,9 +1654,10 @@ def _element_converter(
     value is already the element's value, as a string is, so that it is not copied.
 
     ``from_operand_text`` builds the reader of :func:`operand_text_reader`, whose elements can be any JSON
-    value; see :func:`_operand_text_converter`.
+    value; see :func:`_operand_text_converter`. An element type with a variant for the dialect reads as that
+    variant, see :func:`_element_type_for`.
     """
-    type_ = StructuredType._check_subtype(type_)
+    type_ = _element_type_for(type_, dialect)
     if isinstance(type_, StructuredType):
         return _collection_converter(type_, dialect, read_binary, from_operand_text)
     impl = _structured_leaf_impl(type_, dialect)
@@ -1704,10 +1750,10 @@ def _driver_value_converter(
 ) -> Optional[Callable[[Any], Any]]:
     """Build what turns a decoded element into the driver's value for a column of ``impl``, if they differ.
 
-    The server writes a BOOLEAN as ``1`` or ``0``, a floating point number as a decimal and a binary value as
-    text, and an integer given as a dict's string key is read too; see :func:`_boolean_from_its_spelling` for a
-    BOOLEAN. A string, and the text of a date or time, already decode as the driver's value, or as the text the
-    type's own result processing reads.
+    The server writes a BOOLEAN as ``1`` or ``0``, a floating point number as a decimal, a binary value as text
+    and a TIME as its number of seconds, and an integer given as a dict's string key is read too; see
+    :func:`_boolean_from_its_spelling` for a BOOLEAN. A string, and the text of a date, already decode as the
+    driver's value, or as the text the type's own result processing reads.
     """
     if isinstance(impl, sqltypes.Boolean):
         return _boolean_from_its_spelling
@@ -1719,7 +1765,17 @@ def _driver_value_converter(
         return _as_decimal
     if isinstance(impl, sqltypes._Binary):
         return read_binary
+    if isinstance(impl, sqltypes.Time):
+        return _duration_of_time_element
     return None
+
+
+def _duration_of_time_element(value: Any) -> Any:
+    """Read a TIME element, which StarRocks writes inside a collection as its number of seconds, as the
+    ``timedelta`` the driver reads for a TIME column; text, such as an operand's, is left to TIME's reader."""
+    if isinstance(value, (int, float, Decimal)) and value.__class__ is not bool:
+        return timedelta(seconds=float(value))
+    return value
 
 
 _BOOLEAN_SPELLINGS: Final[Mapping[str, bool]] = {"true": True, "false": False, "1": True, "0": False}

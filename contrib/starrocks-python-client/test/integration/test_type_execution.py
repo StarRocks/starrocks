@@ -389,6 +389,20 @@ class LeftOutCastReadingTest(fixtures.TestBase):
         and on 3.x the elements are not selected through hex()."""
         eq_(connection.scalar(sa.select(sa.cast(sa.literal('["abc"]'), ARRAY(VARBINARY())))), [b"abc"])
 
+    @testing.combinations(
+        ("distinct", lambda cast: sa.select(cast).distinct()),
+        ("union", lambda cast: sa.union(sa.select(cast.label("a")), sa.select(cast.label("a")))),
+        argnames="deduplicated",
+        id_="ia",
+    )
+    def test_a_deduplicated_binary_element_reads_as_the_bytes_of_its_text(self, connection, deduplicated):
+        """DISTINCT and UNION deduplicate the operand's text, which the column still holds, so the element is
+        not hex-decoded either."""
+        statement = deduplicated(sa.cast(sa.literal('["abc"]'), ARRAY(VARBINARY())))
+        with testing.expect_warnings("The CAST to ARRAY<VARBINARY> is left out"):
+            rows = connection.execution_options(compiled_cache=None).execute(statement).scalars().all()
+        eq_(rows, [[b"abc"]])
+
     def test_a_type_decorator_reads_its_values(self, connection):
         eq_(connection.scalar(sa.select(sa.cast(sa.literal("[1, 2]"), _DoubledIntegers()))), [2, 4])
 

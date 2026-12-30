@@ -19,14 +19,14 @@ STRUCT; a MAP key of a DATE, DATETIME or DECIMAL is not a JSON object key either
 ``insert().values`` and through ``executemany``, and must read back as it was.
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import Column, Integer, Table, cast, literal, select, testing
 from sqlalchemy.orm import Session, declarative_base
 from sqlalchemy.testing import eq_, fixtures
 
-from starrocks.datatype import ARRAY, DATE, DATETIME, DECIMAL, INTEGER, MAP, STRUCT, VARCHAR
+from starrocks.datatype import ARRAY, DATE, DATETIME, DECIMAL, INTEGER, MAP, STRUCT, TIME, VARCHAR
 
 
 class CollectionRoundTripTest(fixtures.TestBase):
@@ -79,6 +79,20 @@ class CollectionRoundTripTest(fixtures.TestBase):
         connection.execute(table.insert(), [{"id": 2, "v": value}, {"id": 3, "v": value}])
 
         eq_(connection.execute(select(table.c.v).order_by(table.c.id)).scalars().all(), [value, value, value])
+
+
+class CollectionValuesInQueriesTest(fixtures.TestBase):
+    __backend__ = True
+    __only_on__ = "starrocks"
+
+    def test_an_array_in_an_in_list_compares_with_each_value(self, connection):
+        array = literal([2, 3], ARRAY(INTEGER()))
+        eq_(connection.execute(select(array.in_([[1], [2, 3]]), array.in_([[1], [3, 2]]))).one(), (True, False))
+
+    def test_a_time_element_of_a_day_or_more_round_trips(self, connection):
+        """StarRocks writes a TIME inside a collection as its number of seconds."""
+        value = [timedelta(hours=25), timedelta(seconds=1), None]
+        eq_(connection.scalar(select(literal(value, ARRAY(TIME())))), value)
 
 
 class CollectionValuesInOrmRowsTest(fixtures.TestBase):

@@ -142,3 +142,10 @@ class InsertOverwriteAndLabelCompileTest(fixtures.TestBase, AssertsCompiledSQL):
             insert(A).values(id=1).with_dialect_options(starrocks_label=label),
             f"INSERT INTO a WITH LABEL {label_sql} (id) VALUES (%s)",
         )
+
+    @testing.combinations(("text_false", "False"), ("zero", 0), ("one", 1), ("none", None), argnames="overwrite", id_="ia")
+    def test_an_overwrite_that_is_not_a_bool_is_rejected(self, overwrite):
+        """Text such as ``"False"`` read from a setting is true, and would replace the table's data."""
+        statement = insert(A).values(id=1).with_dialect_options(starrocks_overwrite=overwrite)
+        with expect_raises_message(exc.CompileError, "starrocks_overwrite must be True or False"):
+            statement.compile(dialect=self.__dialect__)
