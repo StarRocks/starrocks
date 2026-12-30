@@ -63,8 +63,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
+<<<<<<< HEAD
 
 import static com.starrocks.metric.MetricRepo.SYNC_STATS_LOAD_BUDGET_EXHAUSTED_TOTAL;
+=======
+>>>>>>> 3f34b33 ([Enhancement] Add timeout configuration for sync statistics load (#73902))
 
 public class CachedStatisticStorageTest {
     public static ConnectContext connectContext;
@@ -631,6 +634,7 @@ public class CachedStatisticStorageTest {
         }
     }
 
+<<<<<<< HEAD
     private static class TimeoutFuture<T> extends CompletableFuture<T> {
         private int timedGetCalls;
         private long timeout;
@@ -878,6 +882,8 @@ public class CachedStatisticStorageTest {
         }
     }
 
+=======
+>>>>>>> 3f34b33 ([Enhancement] Add timeout configuration for sync statistics load (#73902))
     @Test
     @Timeout(5)
     public void testGetColumnStatisticReturnsUnknownOnTimeout() {
@@ -947,6 +953,7 @@ public class CachedStatisticStorageTest {
             Config.sync_statistics_load_timeout_ms = originalTimeout;
         }
     }
+<<<<<<< HEAD
 
     @Test
     public void testGetCachesExposesAllNamedCacheMapWithStatsRecording() {
@@ -1032,4 +1039,6 @@ public class CachedStatisticStorageTest {
             Config.enable_statistic_cache_metrics = originalEnabled;
         }
     }
+=======
+>>>>>>> 3f34b33 ([Enhancement] Add timeout configuration for sync statistics load (#73902))
 }
