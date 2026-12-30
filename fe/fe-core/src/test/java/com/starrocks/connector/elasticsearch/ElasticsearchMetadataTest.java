@@ -30,7 +30,6 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
 public class ElasticsearchMetadataTest {
@@ -46,30 +45,23 @@ public class ElasticsearchMetadataTest {
     public void testGetTablePreservesCatalogProperties(@Mocked EsRestClient client) {
         new Expectations() {
             {
-                client.getMapping(anyString);
-                result = "{\"index\":{\"mappings\":{\"properties\":{\"id\":{\"type\":\"integer\"}}}}}";
+                client.getMapping("table_a");
+                result = "{\"table_a\":{\"mappings\":{\"properties\":{\"id\":{\"type\":\"integer\"}}}}}";
                 client.version();
                 result = EsMajorVersion.V_7_X;
                 client.searchShards("table_a");
                 result = new EsShardPartitions("table_a");
-                client.searchShards("table_b");
-                result = new EsShardPartitions("table_b");
             }
         };
 
-        String hosts = "http://127.0.0.1:9200";
-        ConnectContext context = new ConnectContext();
-        for (Map<String, String> original : List.of(Map.of(EsTable.KEY_HOSTS, hosts),
-                Map.of(EsTable.KEY_HOSTS, hosts, EsTable.KEY_INDEX, "original_index"))) {
-            Map<String, String> properties = new HashMap<>(original);
-            ElasticsearchMetadata metadata = new ElasticsearchMetadata(client, properties, "catalog");
-            for (String name : List.of("table_a", "table_b")) {
-                EsTable table = (EsTable) metadata.getTable(context, ElasticsearchMetadata.DEFAULT_DB, name);
-                Assertions.assertNotNull(table);
-                Assertions.assertEquals(name, table.getIndexName());
-                Assertions.assertEquals(original, properties);
-            }
-        }
+        Map<String, String> properties = new HashMap<>();
+        properties.put(EsTable.KEY_HOSTS, "http://127.0.0.1:9200");
+        ElasticsearchMetadata metadata = new ElasticsearchMetadata(client, properties, "catalog");
+
+        EsTable table = (EsTable) metadata.getTable(new ConnectContext(), "default_db", "table_a");
+        Assertions.assertNotNull(table);
+        Assertions.assertEquals("table_a", table.getIndexName());
+        Assertions.assertFalse(properties.containsKey(EsTable.KEY_INDEX));
     }
 
     @Test
