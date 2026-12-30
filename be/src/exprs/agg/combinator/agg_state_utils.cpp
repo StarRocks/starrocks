@@ -98,7 +98,7 @@ StatusOr<const AggregateFunction*> AggStateUtils::get_agg_state_function(const A
             return Status::InternalError(fmt::format("if combinator function {} fails to get the nested agg func: {}",
                                                      func_name, nested_func_name));
         }
-        return AggStateIf::make(agg_state_desc, nested_func);
+        return new AggStateIf(agg_state_desc, nested_func);
     } else {
         return Status::InternalError(fmt::format("Agg function combinator is not implemented: {}", func_name));
     }
