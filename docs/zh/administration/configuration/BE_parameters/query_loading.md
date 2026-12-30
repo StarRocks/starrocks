@@ -325,6 +325,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：将 Roaring Bitmap 转换为行区间时，是否直接读取 CRoaring 的 container。扫描时应用主键表的删除向量，以及读取 Bitmap 索引、倒排索引、向量索引命中的行时，都会做这一转换。开启时按 container（run、数组或 bitset）转换，不逐行解码，可以降低扫描含删除行的 Segment 的 CPU 开销。设为 `false` 时改用 CRoaring 的公开迭代器逐行解码，结果相同。仅在怀疑转换结果有误（例如升级 CRoaring 之后）时设为 `false`。
 - 引入版本：-
 
+### enable_spill_delayed_low_memory_mode
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：启用落盘的查询是否延后进入低内存模式。开启时，查询不计入自己那些尚未处理过数据的 Operator 为落盘预留的内存；进入低内存模式后，如果流式预聚合的聚合函数状态大小都固定，每个 Operator 的哈希表至少可使用 2 MB 内存。设为 `false` 时，查询计入所有 Operator 的预留内存，流式预聚合可使用的内存仅为进入该模式时哈希表的大小。如果启用落盘的查询占用内存过多，可设为 `false`。修改对正在运行的查询立即生效，但已进入低内存模式的 Operator 不会退出该模式，其可使用的内存也不变。
+- 引入版本：-
+
 ### enable_spill_sort_events
 
 - 默认值：false

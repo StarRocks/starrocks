@@ -25,6 +25,7 @@
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/vectorized_fwd.h"
+#include "common/config_exec_flow_fwd.h"
 #include "common/object_pool.h"
 #include "common/statusor.h"
 #include "exec/aggregate/agg_hash_variant.h"
@@ -214,13 +215,22 @@ struct LimitedMemAggState {
     size_t limited_memory_size{};
     bool has_limited(const Aggregator& aggregator) const;
 
-    // Compute the LIMITED_MEM budget as min(memory_usage, cap), floored at 1. Both streaming
-    // pre-agg sinks cap by config::streaming_agg_limited_memory_size. The floor is essential:
-    // set_execute_mode() latches this budget exactly once (enter_low_memory_mode() is a
-    // one-shot latch) and has_limited() tests `limited_memory_size > 0 && ...`, so a 0 budget
-    // would make has_limited() permanently false, silently degrading LIMITED_MEM back to AUTO
-    // with no memory cap and reintroducing the streaming pre-aggregation OOM.
-    static size_t clamp_budget(int64_t memory_usage, int64_t cap);
+    // The smallest LIMITED_MEM budget of an aggregation whose states are all POD, unless the cap is lower or
+    // config::enable_spill_delayed_low_memory_mode is off.
+    static constexpr int64_t kMinBudgetBytes = 2 * 1024 * 1024;
+
+    // Compute the LIMITED_MEM budget: memory_usage, raised to a minimum, then capped. Both
+    // streaming pre-agg sinks cap by config::streaming_agg_limited_memory_size. The minimum is
+    // essential: set_execute_mode() latches this budget exactly once (enter_low_memory_mode() is a
+    // one-shot latch), often before the sink got any input.
+    // - A budget of the few bytes an empty table takes would make has_limited() true for every
+    //   chunk, so even a handful of groups would never be aggregated. With POD states the minimum
+    //   is therefore kMinBudgetBytes. Other states may own memory that memory_usage() misses (e.g.
+    //   the columns of array_agg), which could grow without limit below that budget.
+    // - A 0 budget would make has_limited() permanently false (it tests `limited_memory_size > 0
+    //   && ...`), silently degrading LIMITED_MEM back to AUTO with no memory cap and
+    //   reintroducing the streaming pre-aggregation OOM. So the minimum is never 0.
+    static size_t clamp_budget(int64_t memory_usage, int64_t cap, bool all_pod_states);
 };
 
 using AggregatorPtr = std::shared_ptr<Aggregator>;
@@ -696,11 +706,9 @@ inline bool LimitedMemAggState::has_limited(const Aggregator& aggregator) const 
     return limited_memory_size > 0 && aggregator.memory_usage() >= limited_memory_size;
 }
 
-inline size_t LimitedMemAggState::clamp_budget(int64_t memory_usage, int64_t cap) {
-    if (memory_usage > cap) {
-        return cap;
-    }
-    return memory_usage > 0 ? static_cast<size_t>(memory_usage) : 1;
+inline size_t LimitedMemAggState::clamp_budget(int64_t memory_usage, int64_t cap, bool all_pod_states) {
+    const int64_t min_budget = config::enable_spill_delayed_low_memory_mode && all_pod_states ? kMinBudgetBytes : 1;
+    return std::min(std::max(memory_usage, min_budget), cap);
 }
 
 template <class T>

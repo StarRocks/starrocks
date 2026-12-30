@@ -475,6 +475,8 @@ protected:
     void _adjust_memory_usage(RuntimeState* state, MemTracker* tracker, size_t operator_idx, OperatorPtr& op,
                               const ChunkPtr& chunk);
     void _try_to_release_buffer(RuntimeState* state, size_t operator_idx, OperatorPtr& op);
+    // Switches the operator to low-memory mode once, and records in its profile what triggered the switch.
+    void _enter_low_memory_mode(size_t operator_idx, OperatorPtr& op, const std::string& trigger_counter);
 
     // Update metrics when the driver yields.
     void _update_driver_acct(size_t total_chunks_moved, size_t total_rows_moved, size_t time_spent);

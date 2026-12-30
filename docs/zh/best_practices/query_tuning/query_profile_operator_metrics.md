@@ -199,6 +199,11 @@ Pipeline 执行细节和关系：
 | JoinRuntimeFilterInputRows | Join Runtime Filter 的输入行数。 |
 | JoinRuntimeFilterOutputRows | Join Runtime Filter 的输出行数。 |
 | JoinRuntimeFilterTime | Join Runtime Filter 所花费的时间。 |
+| LowMemoryModeByMemoryUsage | Operator 因查询的内存用量接近落盘阈值而进入低内存模式的次数。仅在启用落盘且进入过该模式时，才会显示此指标和其他 `LowMemoryMode` 指标。 |
+| LowMemoryModeByReservation | Operator 因内存用量超过“内存上限减去为落盘预留的内存（参见 `LowMemoryModeReservedBytes`）”而进入低内存模式的次数。 |
+| LowMemoryModeByReserveFailure | Operator 因无法为下一批输入预留内存而进入低内存模式的次数。 |
+| LowMemoryModeByRevocableLimit | Operator 因可回收内存超过 `spill_revocable_max_bytes` 而进入低内存模式的次数。 |
+| LowMemoryModeReservedBytes | Operator 进入低内存模式时，该 BE 或 CN 上所有查询为落盘预留的内存总量，不含当前查询中尚未处理过数据的 Operator。 |
 
 ### Scan Operator
 
@@ -368,6 +373,7 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | `HashTableSize` | 哈希表的大小。 |
 | `HashTableMemoryUsage` | 哈希表的内存大小。 |
 | `HashTableHandOffCount` | 在 `force_preaggregation` 模式下，哈希表超过 128 MB 且聚合效果差、不再扩容而把部分聚合结果发往下游的次数。 |
+| `LimitedMemoryBudget` | 预聚合 Operator 进入低内存模式后，每个 Operator 的哈希表可使用的内存。超过后，哈希表中的结果会发往下游，并重新构建哈希表。 |
 | `InputRowCount` | 输入行数。 |
 | `AutoGrowChunkCount` | 在自动模式下，因预计哈希表能容纳全部分组而继续聚合以扩大哈希表的 Chunk 数。参见 BE 配置项 `streaming_agg_auto_grow_max_bytes`。 |
 | `PassThroughRowCount` | 在自动模式下，低聚合导致降级为流模式后以流模式处理的数据行数。 |
