@@ -24,12 +24,8 @@
 #include <thread>
 #include <vector>
 
-<<<<<<< HEAD
-=======
-#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
->>>>>>> 46b4899 ([BugFix] Complete the fetch sink when its last fetch fails to start (#88472))
 #define private public
 #include "exec/pipeline/fetch_processor.h"
 #undef private
@@ -260,11 +256,11 @@ TEST(FetchProcessorTest, failed_fetch_completes_sink) {
     auto nodes_info = create_nodes_info(reserve_unused_local_port());
     auto state = create_runtime_state(1);
     // no fetch task can be created for an unknown type
-    RowPositionDescriptor row_pos_desc(static_cast<RowPositionDescriptor::Type>(100), 1, 1, {2}, {2});
+    RowPositionDescriptor row_pos_desc(static_cast<RowPositionDescriptor::Type>(100), 1, {2}, {2});
     phmap::flat_hash_map<TupleId, RowPositionDescriptor*> row_pos_descs;
     row_pos_descs.emplace(0, &row_pos_desc);
     phmap::flat_hash_map<SlotId, SlotDescriptor*> slot_descs;
-    auto processor = std::make_shared<FetchProcessor>(100, row_pos_descs, slot_descs, nodes_info);
+    auto processor = std::make_shared<FetchProcessor>(100, row_pos_descs, slot_descs, nodes_info, nullptr);
     auto profile = std::make_shared<RuntimeProfile>("fetch_processor_test");
     processor->_build_row_id_chunk_timer = ADD_TIMER(profile, "BuildRowIdChunkTime");
     processor->_gen_fetch_tasks_timer = ADD_TIMER(profile, "GenFetchTasksTime");

@@ -19,11 +19,7 @@
 #include <mutex>
 #include <vector>
 
-<<<<<<< HEAD
 #include "agent/master_info.h"
-=======
-#include "base/utility/defer_op.h"
->>>>>>> 46b4899 ([BugFix] Complete the fetch sink when its last fetch fails to start (#88472))
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
