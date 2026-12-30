@@ -288,6 +288,10 @@ public class OlapTableSink extends DataSink {
         if (writesToCloudNativeTable() && adaptiveLoadSpillMerge != null) {
             tSink.setAdaptive_load_spill_merge(adaptiveLoadSpillMerge);
         }
+        if (writesToCloudNativeTable() && dstTable.getKeysType() == KeysType.PRIMARY_KEYS) {
+            // Stays unset for an external table: the nodes of its cluster do not report their versions to this FE.
+            tSink.setCommon_node_version(getSystemInfoService(dstTable).getCommonVersionOfAliveNodes());
+        }
         tSink.setEnable_lake_per_partition_coordinator_txn_log(
                 Config.lake_enable_per_partition_coordinator_txn_log);
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
