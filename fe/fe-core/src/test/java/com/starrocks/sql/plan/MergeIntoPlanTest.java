@@ -18,13 +18,9 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
-import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.UUIDUtil;
-import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.iceberg.IcebergMetadata;
-import com.starrocks.connector.iceberg.IcebergRemoteFileInfo;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.planner.DataPartition;
 import com.starrocks.planner.DescriptorTable;
@@ -45,7 +41,6 @@ import com.starrocks.planner.SlotId;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.MergeIntoPlanner;
 import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -58,18 +53,6 @@ import com.starrocks.thrift.TPlan;
 import com.starrocks.thrift.TPlanNode;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
-import mockit.Mock;
-import mockit.MockUp;
-import org.apache.iceberg.BaseFileScanTask;
-import org.apache.iceberg.DataFile;
-import org.apache.iceberg.DataFiles;
-import org.apache.iceberg.DeleteFile;
-import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.PartitionSpecParser;
-import org.apache.iceberg.Schema;
-import org.apache.iceberg.SchemaParser;
-import org.apache.iceberg.expressions.Expressions;
-import org.apache.iceberg.expressions.ResidualEvaluator;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -1412,203 +1395,31 @@ public class MergeIntoPlanTest extends PlanTestBase {
         return null;
     }
 
-<<<<<<< HEAD
-=======
-    // A partitioned V3 MERGE shuffles a matched row by its file's key and an inserted row
-    // (NULL _file) by the current spec id and the partition value of its new `date`, which the planner finds by
-    // name: `date` is output 4 but schema column 2. An inserted row takes salt 0, or rand() with
-    // enable_iceberg_merge_insert_spread. An unpartitioned MERGE shuffles by _file, plus a random number for the
-    // inserted rows. Without NOT MATCHED, the file side keys alone and the source rows no clause matches (NULL _file,
-    // dropped by the sink) still spread. The sink output is
-    // [_file, _pos, data..., row lineage, file shuffle..., op_code], and the duplicate check stays in the join's
-    // fragment, below the new shuffle. An encrypted table is refused.
+    // A partition of the target stays on one sink driver of a node, so the sink runs with one driver per core (0), as
+    // for an INSERT. An unpartitioned target keeps the DOP of the fragment.
     @Test
-    public void testIcebergV3MergeShufflesByDataFile() throws Exception {
-        // a two-row source: a one-row source plans a nest-loop join gathered to one instance, with no shuffle at all
-        String sql = "MERGE INTO iceberg0.partitioned_db.t1 AS t " +
+    public void testIcebergMergeSinkDop() throws Exception {
+        String sql = "MERGE INTO iceberg0.partitioned_db.t1_v2 AS t " +
                 "USING (SELECT 1 AS id, 'a' AS data, '2024-01-01' AS date " +
                 "UNION ALL SELECT 2 AS id, 'b' AS data, '2024-01-02' AS date) AS s " +
                 "ON t.id = s.id " +
                 "WHEN MATCHED THEN UPDATE SET data = s.data " +
                 "WHEN NOT MATCHED THEN INSERT (id, data, date) VALUES (s.id, s.data, s.date)";
-        ExecPlan execPlan = planUnderV3RowDelta(sql, 4);
-
-        // spec id, partition value of date, old partition key, salt
-        assertEquals(List.of("iceberg_file_shuffle", "iceberg_file_shuffle", "$file_old_partition_key",
-                "iceberg_file_shuffle"), sinkShuffleColumnNames(execPlan));
-        List<Expr> shuffle = sinkShuffleExprs(execPlan);
-        assertTrue(shuffle.get(0).getType().isInt());
-        assertTrue(shuffle.get(1).getType().isStringType());
-        assertTrue(shuffle.get(3).getType().isBigint());
-        // the optimizer shares `_file IS NULL` as a common expression, so the CASE shows its slot
-        String explain = execPlan.getExplainString(TExplainLevel.NORMAL);
-        assertTrue(explain.contains("THEN 0 ELSE pmod(CAST(murmur_hash3_32("), explain);
-        assertFalse(explain.contains("rand()"), explain);
-
-        List<Expr> outputs = execPlan.getOutputExprs();
-        assertEquals(12, outputs.size());
-        assertTrue(outputs.get(11).getType().isTinyint(), "op_code must stay the last sink column");
-        assertEquals(List.of(IcebergTable.FILE_PATH, IcebergTable.ROW_POSITION, "id", "data", "date",
-                IcebergTable.ROW_ID, IcebergTable.LAST_UPDATED_SEQUENCE_NUMBER,
-                "$file_shuffle_0", "$file_shuffle_1", "$file_shuffle_2", "$file_shuffle_3", "op_code"),
-                sinkColumnNames(execPlan));
-        // the file shuffle columns right before op_code are the hash columns, so the BE hashes the same values
-        for (int i = 0; i < shuffle.size(); i++) {
-            assertEquals(((SlotRef) shuffle.get(i)).getSlotId(), ((SlotRef) outputs.get(7 + i)).getSlotId());
-        }
-        // and the sink tells the BE how many there are
-        assertEquals(4, execPlan.getFragments().get(0).sinkToThrift().getIceberg_table_sink()
-                .getRow_delta_file_shuffle_column_count());
-        // every row writes a NULL sequence number, which inherits the sequence number of this commit
-        SlotId sequenceNumber = ((SlotRef) outputs.get(6)).getSlotId();
-        assertTrue(findNodes(execPlan, ProjectNode.class).stream()
-                .map(project -> project.getSlotMap().get(sequenceNumber))
-                .anyMatch(expr -> expr instanceof NullLiteral));
-
-        EnforceUniqueRowLocatorNode enforceNode = findNode(execPlan, EnforceUniqueRowLocatorNode.class);
-        assertNotNull(enforceNode);
-        assertNotEquals(execPlan.getFragments().get(0), enforceNode.getFragment());
-
-        String spread = "THEN rand() ELSE 0.0 END";
-        SessionVariable sessionVariable = connectContext.getSessionVariable();
-        sessionVariable.setEnableIcebergMergeInsertSpread(true);
+        int previousPipelineDop = connectContext.getSessionVariable().getPipelineDop();
+        connectContext.getSessionVariable().setPipelineDop(3);
         try {
-            execPlan = planUnderV3RowDelta(sql, 1);
-            assertTrue(sinkShuffleExprs(execPlan).get(3).getType().isDouble());
-            explain = execPlan.getExplainString(TExplainLevel.NORMAL);
-            assertTrue(explain.contains(spread), explain);
+            assertEquals(0, tableSinkDop(getMergeExecPlan(sql)));
+            assertEquals(3, tableSinkDop(getMergeExecPlan(
+                    sql.replace("partitioned_db.t1_v2", "unpartitioned_db.t0_v2"))));
         } finally {
-            sessionVariable.setEnableIcebergMergeInsertSpread(false);
+            connectContext.getSessionVariable().setPipelineDop(previousPipelineDop);
         }
-
-        String matchedOnly = sql.substring(0, sql.indexOf(" WHEN NOT MATCHED"));
-        execPlan = planUnderV3RowDelta(matchedOnly, 1);
-        assertEquals(List.of("$file_spec_id", "$file_partition_value_0", "$file_old_partition_key",
-                "iceberg_file_shuffle"), sinkShuffleColumnNames(execPlan));
-        explain = execPlan.getExplainString(TExplainLevel.NORMAL);
-        assertTrue(explain.contains(spread), explain);
-        assertTrue(explain.contains("INNER JOIN (BROADCAST)"), explain);
-
-        for (String unpartitioned : List.of(sql, matchedOnly)) {
-            execPlan = planUnderV3RowDelta(unpartitioned.replace("partitioned_db.t1", "unpartitioned_db.t0"), 1);
-            assertEquals(List.of(IcebergTable.FILE_PATH, "iceberg_file_shuffle"), sinkShuffleColumnNames(execPlan));
-            assertTrue(sinkShuffleExprs(execPlan).get(1).getType().isDouble());
-            // plus _file and the random column again, as file shuffle columns
-            assertEquals(10, execPlan.getOutputExprs().size());
-        }
-
-        // the row delta writes its files unencrypted, so an encrypted table fails before any is written, as for DELETE
-        DeletePlanTest.mockEncryptedIcebergTables();
-        for (String merge : List.of(sql, matchedOnly)) {
-            SemanticException e = assertThrows(SemanticException.class, () -> planUnderV3RowDelta(merge, 1), merge);
-            assertTrue(e.getMessage().contains("MERGE INTO on encrypted Iceberg table"), e.getMessage());
-        }
-    }
-
-    // enable_iceberg_merge_insert_spread sends the inserted rows of a partition to all sink drivers, each of which
-    // writes a file for the partition. So the sink then keeps the DOP of the fragment instead of one driver per core.
-    @Test
-    public void testIcebergV3MergeSinkDop() throws Exception {
-        String sql = "MERGE INTO iceberg0.partitioned_db.t1 AS t " +
-                "USING (SELECT 1 AS id, 'a' AS data, '2024-01-01' AS date " +
-                "UNION ALL SELECT 2 AS id, 'b' AS data, '2024-01-02' AS date) AS s " +
-                "ON t.id = s.id " +
-                "WHEN MATCHED THEN UPDATE SET data = s.data " +
-                "WHEN NOT MATCHED THEN INSERT (id, data, date) VALUES (s.id, s.data, s.date)";
-        String matchedOnly = sql.substring(0, sql.indexOf(" WHEN NOT MATCHED"));
-        SessionVariable sessionVariable = connectContext.getSessionVariable();
-        int previousPipelineDop = sessionVariable.getPipelineDop();
-        try {
-            sessionVariable.setPipelineDop(3);
-            assertEquals(0, tableSinkDop(planUnderV3RowDelta(sql, 1)));
-            // a salt of _file bounds the files of a partition by itself
-            assertEquals(0, tableSinkDop(planUnderV3RowDelta(sql, 4)));
-
-            sessionVariable.setEnableIcebergMergeInsertSpread(true);
-            assertEquals(3, tableSinkDop(planUnderV3RowDelta(sql, 1)));
-            // only the rows that the sink drops are spread
-            assertEquals(0, tableSinkDop(planUnderV3RowDelta(matchedOnly, 1)));
-        } finally {
-            sessionVariable.setEnableIcebergMergeInsertSpread(false);
-            sessionVariable.setPipelineDop(previousPipelineDop);
-        }
-    }
-
-    // A matched row of a data file of an older partition spec shuffles by the file's old partition, or by its path, so
-    // every sink driver may write files of every current partition: the sink keeps the DOP of the fragment.
-    @Test
-    public void testIcebergV3MergeOlderSpecFileSinkDop() throws Exception {
-        String sql = "MERGE INTO iceberg0.partitioned_db.t1 AS t " +
-                "USING (SELECT 1 AS id, 'a' AS data UNION ALL SELECT 2 AS id, 'b' AS data) AS s " +
-                "ON t.id = s.id WHEN MATCHED THEN UPDATE SET data = s.data";
-        SessionVariable sessionVariable = connectContext.getSessionVariable();
-        int previousPipelineDop = sessionVariable.getPipelineDop();
-        try {
-            sessionVariable.setPipelineDop(3);
-            mockScannedFiles(0);
-            assertEquals(0, tableSinkDop(planUnderV3RowDelta(sql, 1)));
-            mockScannedFiles(0, 1);
-            assertEquals(3, tableSinkDop(planUnderV3RowDelta(sql, 1)));
-        } finally {
-            sessionVariable.setPipelineDop(previousPipelineDop);
-        }
-    }
-
-    // The scans of Iceberg tables find a data file of each partition spec; the mocked tables have spec 0.
-    static void mockScannedFiles(int... specIds) {
-        List<RemoteFileInfo> files = new ArrayList<>();
-        for (int specId : specIds) {
-            PartitionSpec spec = PartitionSpec.builderFor(new Schema()).withSpecId(specId).build();
-            DataFile file = DataFiles.builder(spec).withPath("/data/" + specId + ".parquet").withFileSizeInBytes(10)
-                    .withRecordCount(1).build();
-            files.add(new IcebergRemoteFileInfo(new BaseFileScanTask(file, new DeleteFile[0],
-                    SchemaParser.toJson(spec.schema()), PartitionSpecParser.toJson(spec),
-                    ResidualEvaluator.unpartitioned(Expressions.alwaysTrue()))));
-        }
-        new MockUp<MetadataMgr>() {
-            @Mock
-            public List<RemoteFileInfo> getRemoteFiles(Table table, GetRemoteFilesParams params) {
-                return files;
-            }
-        };
     }
 
     private static int tableSinkDop(ExecPlan execPlan) {
         return DeletePlanTest.createFragmentInstance(execPlan.getTopFragment()).getTableSinkDop();
     }
 
-    private static ExecPlan planUnderV3RowDelta(String sql, int saltBuckets) throws Exception {
-        SessionVariable sessionVariable = connectContext.getSessionVariable();
-        sessionVariable.setIcebergRowDeltaSaltBuckets(saltBuckets);
-        try {
-            return getMergeExecPlan(sql);
-        } finally {
-            sessionVariable.setIcebergRowDeltaSaltBuckets(1);
-        }
-    }
-
-    // The columns the sink fragment's input is hash-partitioned by.
-    static List<Expr> sinkShuffleExprs(ExecPlan execPlan) {
-        DataPartition partition = execPlan.getFragments().get(0).getDataPartition();
-        assertSame(TPartitionType.HASH_PARTITIONED, partition.getType());
-        return partition.getPartitionExprs();
-    }
-
-    static List<String> sinkShuffleColumnNames(ExecPlan execPlan) {
-        return sinkShuffleExprs(execPlan).stream()
-                .map(expr -> ExprToSql.toSql(expr).replaceFirst("^\\d+: ", "")).toList();
-    }
-
-    // The column names of the row-delta sink's tuple, by which the BE maps each column to an Iceberg field id.
-    static List<String> sinkColumnNames(ExecPlan execPlan) {
-        String explain = execPlan.getFragments().get(0).getSink().getExplainString("", TExplainLevel.NORMAL);
-        Matcher tupleId = Pattern.compile("TUPLE ID: (\\d+)").matcher(explain);
-        assertTrue(tupleId.find(), explain);
-        return execPlan.getDescTbl().getTupleDesc(new TupleId(Integer.parseInt(tupleId.group(1)))).getSlots()
-                .stream().map(slot -> slot.getColumn().getName()).toList();
-    }
-
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
     // Seed the BFS from EVERY fragment's plan root, not just the sink fragment.
     // After insertEnforceUniqueRowLocatorNode calls joinFragment.setPlanRoot(enforce),
     // the new root sits ABOVE the join, but the receiving ExchangeNode in the parent

@@ -98,18 +98,6 @@ public class UpdatePlanner {
         PhysicalPropertySet requiredProperty;
 
         if (targetTable instanceof IcebergTable icebergTable) {
-<<<<<<< HEAD
-=======
-            if (IcebergPlannerUtils.hasFileShuffleKey(icebergTable, colNames)) {
-                IcebergPlannerUtils.FileShufflePlan fileShuffle = IcebergPlannerUtils.prepareFileShuffle(icebergTable,
-                        optExprBuilder.getRoot(), outputColumns, colNames, IcebergPlannerUtils.NullFileRows.NONE,
-                        columnRefFactory, session.getSessionVariable());
-                return createUpdatePlan(updateStmt, session, fileShuffle.root(), columnRefFactory,
-                        fileShuffle.sinkColumns(), fileShuffle.sinkColumnNames(), fileShuffle.fileShuffleColumnCount(),
-                        fileShuffle.partitionSpread(), fileShuffle.requiredColumns(), targetTable,
-                        fileShuffle.requiredProperty());
-            }
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
             requiredProperty = IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns);
         } else if (targetTable instanceof PaimonTable paimonTable) {
             PaimonUtils.validateWriteTarget(paimonTable);
@@ -122,11 +110,7 @@ public class UpdatePlanner {
         }
 
         return createUpdatePlan(updateStmt, session, optExprBuilder.getRoot(), columnRefFactory,
-<<<<<<< HEAD
                 outputColumns, colNames, targetTable, requiredProperty);
-=======
-                outputColumns, colNames, 0, false, new ColumnRefSet(outputColumns), targetTable, requiredProperty);
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
     }
 
     /**
@@ -135,13 +119,7 @@ public class UpdatePlanner {
     private ExecPlan createUpdatePlan(UpdateStmt updateStmt, ConnectContext session,
                                       OptExpression logicalRoot, ColumnRefFactory columnRefFactory,
                                       List<ColumnRefOperator> outputColumns, List<String> colNames,
-<<<<<<< HEAD
                                       Table targetTable, PhysicalPropertySet requiredProperty) {
-=======
-                                      int fileShuffleColumnCount, boolean partitionSpread,
-                                      ColumnRefSet requiredColumns, Table targetTable,
-                                      PhysicalPropertySet requiredProperty) {
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
         boolean isEnablePipeline = session.getSessionVariable().isEnablePipelineEngine();
         boolean canUsePipeline = isEnablePipeline && DataSink.canTableSinkUsePipeline(targetTable);
         if (targetTable instanceof PaimonTable && !canUsePipeline) {
@@ -174,12 +152,7 @@ public class UpdatePlanner {
 
             // Setup sink and configure pipeline based on table type
             if (targetTable instanceof IcebergTable icebergTable) {
-<<<<<<< HEAD
                 setupIcebergRowDeltaSink(execPlan, colNames, icebergTable, updateStmt.getTargetBranch(), session);
-=======
-                setupIcebergRowDeltaSink(execPlan, colNames, fileShuffleColumnCount, partitionSpread, icebergTable,
-                        updateStmt.getTargetBranch(), session);
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
                 IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, canUsePipeline);
             } else if (targetTable instanceof PaimonTable paimonTable) {
                 PaimonPlannerUtils.setupPaimonDmlSink(execPlan, paimonTable, TPaimonDmlType.UPDATE, session);
@@ -309,14 +282,8 @@ public class UpdatePlanner {
                 PlanFragment::setHasOlapTableSink, true);
     }
 
-<<<<<<< HEAD
     private void setupIcebergRowDeltaSink(ExecPlan execPlan, List<String> colNames,
                                           IcebergTable icebergTable, String targetBranch, ConnectContext session) {
-=======
-    private void setupIcebergRowDeltaSink(ExecPlan execPlan, List<String> colNames, int fileShuffleColumnCount,
-                                          boolean partitionSpread, IcebergTable icebergTable, String targetBranch,
-                                          ConnectContext session) {
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
         DescriptorTable descriptorTable = execPlan.getDescTbl();
         TupleDescriptor rowDeltaTuple = descriptorTable.createTupleDescriptor();
 
@@ -337,11 +304,6 @@ public class UpdatePlanner {
                 icebergTable, rowDeltaTuple, session.getSessionVariable(), TIcebergWriteMode.ROW_DELTA_UPDATE);
         dataSink.init();
         dataSink.setTargetBranch(targetBranch);
-<<<<<<< HEAD
-=======
-        dataSink.setFileShuffleColumnCount(fileShuffleColumnCount);
-        dataSink.setPartitionSpread(partitionSpread);
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
 
         IcebergMetadata.IcebergSinkExtra icebergSinkExtra = new IcebergMetadata.IcebergSinkExtra();
         // The BE partitions the output by the spec of the table descriptor built now.
@@ -352,18 +314,6 @@ public class UpdatePlanner {
             icebergSinkExtra.setConflictDetectionFilter(filterExpr);
         }
         icebergSinkExtra.setBaseSnapshotId(IcebergPlannerUtils.extractBaseSnapshotId(execPlan, icebergTable));
-<<<<<<< HEAD
-=======
-        // V3: hand the target scan's previous deletes to the sink, as DELETE does
-        if (icebergTable.getFormatVersion() >= 3) {
-            IcebergScanNode target = IcebergPlannerUtils.findScanNodeFor(execPlan, icebergTable);
-            if (target != null) {
-                dataSink.setPreviousDeleteFiles(
-                        IcebergDeletionVectorSupport.previousDeletesOf(target, icebergSinkExtra));
-                dataSink.setPartitionSpread(partitionSpread || IcebergPlannerUtils.scansOlderSpecFiles(target));
-            }
-        }
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
         dataSink.setSinkExtraInfo(icebergSinkExtra);
 
         execPlan.getFragments().get(0).setSink(dataSink);

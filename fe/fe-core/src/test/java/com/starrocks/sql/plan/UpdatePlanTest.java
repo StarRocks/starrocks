@@ -62,15 +62,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 
-<<<<<<< HEAD
-=======
 import static com.starrocks.sql.plan.DeletePlanTest.createFragmentInstance;
-import static com.starrocks.sql.plan.MergeIntoPlanTest.findNodes;
-import static com.starrocks.sql.plan.MergeIntoPlanTest.mockScannedFiles;
-import static com.starrocks.sql.plan.MergeIntoPlanTest.sinkColumnNames;
-import static com.starrocks.sql.plan.MergeIntoPlanTest.sinkShuffleColumnNames;
-import static com.starrocks.sql.plan.MergeIntoPlanTest.sinkShuffleExprs;
->>>>>>> 243113a5b85 ([Enhancement][RB-3337] Write partitioned Iceberg UPDATE and MERGE INTO with the sink DOP of an INSERT (#75889))
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -848,8 +840,6 @@ public class UpdatePlanTest extends PlanTestBase {
             // the Deployer refuses a negative DOP
             assertEquals(0, rowDeltaSinkDop(partitioned, -1));
             assertEquals(3, rowDeltaSinkDop(unpartitioned, -1));
-            // a V3 table shuffles by the file's partition values, so a partition stays on one driver too
-            assertEquals(0, rowDeltaSinkDop("UPDATE iceberg0.partitioned_db.t1 SET data = 'x' WHERE id = 1", 0));
 
             // the DOP of the fragment, whatever that is
             connectContext.getSessionVariable().setEnableAdaptiveSinkDop(false);
@@ -859,25 +849,6 @@ public class UpdatePlanTest extends PlanTestBase {
             connectContext.getSessionVariable().setPipelineDop(previousPipelineDop);
             connectContext.getSessionVariable().setEnableAdaptiveSinkDop(true);
             connectContext.getSessionVariable().setParallelExecInstanceNum(1);
-        }
-    }
-
-    // The rows of a data file of an older partition spec shuffle by its old partition, or by its path if that spec was
-    // unpartitioned, so every sink driver may write files of every current partition: the sink keeps the DOP of the
-    // fragment.
-    @Test
-    public void testIcebergV3OlderSpecFileSinkDop() throws Exception {
-        int previousPipelineDop = connectContext.getSessionVariable().getPipelineDop();
-        String sql = "UPDATE iceberg0.partitioned_db.t1 SET data = 'x' WHERE id = 1";
-        try {
-            connectContext.getSessionVariable().setPipelineDop(3);
-            mockScannedFiles(0);
-            assertEquals(0, rowDeltaSinkDop(sql, 0));
-            mockScannedFiles(0, 1);
-            assertEquals(3, rowDeltaSinkDop(sql, 0));
-            assertEquals(7, rowDeltaSinkDop(sql, 7));
-        } finally {
-            connectContext.getSessionVariable().setPipelineDop(previousPipelineDop);
         }
     }
 
