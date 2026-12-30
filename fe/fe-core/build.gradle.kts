@@ -283,7 +283,7 @@ dependencies {
         exclude(group = "org.apache.tomcat", module = "tomcat-annotations-api")
     }
     implementation("org.apache.velocity:velocity-engine-core")
-    testImplementation("org.assertj:assertj-core:3.24.2")
+    testImplementation("org.assertj:assertj-core")
     testImplementation("org.awaitility:awaitility:4.2.0")
     implementation("org.jboss.byteman:byteman")
     implementation("org.jboss.xnio:xnio-nio")

@@ -99,6 +99,7 @@ under the License.
         <lz4-java.version>1.11.4</lz4-java.version>
         <async-profiler.version>4.0</async-profiler.version>
         <maven.surefire.plugin.version>3.2.5</maven.surefire.plugin.version>
+        <assertj.version>3.27.7</assertj.version>
         <bouncycastle.version>1.86</bouncycastle.version>
         <thrift.version>0.24.0</thrift.version>
         <httpclient5.version>5.6.4</httpclient5.version>
@@ -447,6 +448,13 @@ under the License.
                 <groupId>com.unboundid</groupId>
                 <artifactId>unboundid-ldapsdk</artifactId>
                 <version>${unboundid.ldapsdk.version}</version>
+                <scope>test</scope>
+            </dependency>
+            <!-- https://mvnrepository.com/artifact/org.assertj/assertj-core -->
+            <dependency>
+                <groupId>org.assertj</groupId>
+                <artifactId>assertj-core</artifactId>
+                <version>${assertj.version}</version>
                 <scope>test</scope>
             </dependency>
             <dependency>
@@ -1873,6 +1881,8 @@ under the License.
                                         <exclude>org.eclipse.jetty:jetty-http:*:jar:runtime</exclude>
                                         <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
+                                        <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
+                                        <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
