@@ -1209,7 +1209,7 @@ StatusOr<ColumnPtr> geo_buffer(FunctionContext* context, const Columns& columns)
             reinterpret_cast<const NativeGeoBufferState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
     std::unique_ptr<PreparedGeoBuffer> batch_constant;
     const bool constant = input.is_constant() && columns[1]->is_constant();
-    const size_t rows = constant && size != 0 ? 1 : size;
+    const size_t rows = constant ? 1 : size;
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row) || distances.is_null(row)) {
             result.append_null();
@@ -1235,7 +1235,7 @@ StatusOr<ColumnPtr> geo_buffer(FunctionContext* context, const Columns& columns)
         RETURN_IF_ERROR(WkbCodec::to_wkb(geometry, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN));
         result.append(Slice(wkb));
     }
-    return std::move(result).release(constant && size != 0);
+    return std::move(result).release(constant);
 }
 
 struct NativeGeoTopologySimplifyState {
@@ -1261,7 +1261,7 @@ StatusOr<ColumnPtr> geo_simplify(FunctionContext* context, const Columns& column
             context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
     std::unique_ptr<PreparedGeoTopologySimplify> batch_constant;
     const bool constant = input.is_constant() && columns[1]->is_constant();
-    const size_t rows = constant && size != 0 ? 1 : size;
+    const size_t rows = constant ? 1 : size;
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row) || tolerances.is_null(row)) {
             result.append_null();
@@ -1287,7 +1287,7 @@ StatusOr<ColumnPtr> geo_simplify(FunctionContext* context, const Columns& column
         ASSIGN_OR_RETURN(auto wkb, model->simplify(tolerance));
         result.append(Slice(wkb));
     }
-    return std::move(result).release(constant && size != 0);
+    return std::move(result).release(constant);
 }
 
 bool is_valid_canonical_geography_point(Slice wkb) {
