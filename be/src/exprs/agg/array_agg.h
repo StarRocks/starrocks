@@ -693,6 +693,52 @@ public:
         }
     }
 
+    // A skipped row gets empty arrays.
+    bool convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                              const Filter& skipped, MutableColumnPtr& dst) const override {
+        std::vector<uint32_t> kept;
+        kept.reserve(chunk_size);
+        for (size_t i = 0; i < chunk_size; ++i) {
+            if (!skipped[i]) {
+                kept.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        const auto num_kept = static_cast<uint32_t>(kept.size());
+
+        auto* struct_column = down_cast<StructColumn*>(ColumnHelper::get_data_column(dst.get()));
+        if (dst->is_nullable()) {
+            auto& nulls = down_cast<NullableColumn*>(dst.get())->null_column_data();
+            nulls.resize(nulls.size() + chunk_size, 0);
+        }
+        for (auto j = 0; j < struct_column->fields_size(); ++j) {
+            auto* field_column = struct_column->field_column_raw_ptr(j);
+            auto* array_col = down_cast<ArrayColumn*>(ColumnHelper::get_data_column(field_column));
+            if (field_column->is_nullable()) {
+                auto& nulls = down_cast<NullableColumn*>(field_column)->null_column_data();
+                nulls.resize(nulls.size() + chunk_size, 0);
+            }
+            auto* element_column = array_col->elements_column_raw_ptr();
+            const Column* col = src[j].get();
+            if (col->only_null()) {
+                element_column->append_nulls(num_kept);
+            } else if (col->is_constant()) {
+                element_column->append_value_multiple_times(*down_cast<const ConstColumn*>(col)->data_column(), 0,
+                                                            num_kept);
+            } else {
+                element_column->append_selective(*col, kept.data(), 0, num_kept);
+            }
+            auto& offsets = array_col->offsets_column_raw_ptr()->get_data();
+            const size_t base = offsets.size();
+            offsets.resize(base + chunk_size);
+            auto offset = offsets[base - 1];
+            for (size_t i = 0; i < chunk_size; ++i) {
+                offset += !skipped[i];
+                offsets[base + i] = offset;
+            }
+        }
+        return true;
+    }
+
     void reset(FunctionContext* ctx, const Columns& args, AggDataPtr __restrict state) const override {
         this->data(state).reset(ctx);
     }

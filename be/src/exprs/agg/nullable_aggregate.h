@@ -137,6 +137,11 @@ public:
     // only nullable aggregate can support nullable immediate input.
     bool support_nullable_immediate_input() const override { return true; }
 
+    // A nested state that never turns NULL (approx_top_k, the array_agg window states) is handed the NULL rows too.
+    bool skips_rows_with_null_first_argument() const override {
+        return IgnoreNull && !IsNeverNullFunctionState<NestedState>;
+    }
+
     // Delegate to the wrapped function: it is the nested aggregate (e.g. bitmap_union_count) that declares
     // whether it ever emits a NULL, not this generic nullable wrapper.
     bool is_result_non_nullable() const override { return nested_function->is_result_non_nullable(); }

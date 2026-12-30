@@ -342,6 +342,18 @@ public:
     // value it sees). The aggregator then feeds such a function only the rows that created a new group.
     virtual bool is_first_value_only() const { return false; }
 
+    // Whether every update interface skips a row whose first argument is NULL, so that a caller can drop rows by
+    // making that argument NULL in them (the _if combinator does). Also, convert_to_serialize_format() then turns
+    // such a row into a NULL intermediate, which adds nothing on merge.
+    virtual bool skips_rows_with_null_first_argument() const { return false; }
+
+    // Like convert_to_serialize_format(), but a row with skipped[i] set becomes the intermediate state of an empty
+    // group. Returns false, having appended nothing, if the function doesn't implement it.
+    virtual bool convert_to_serialize_format_skipping(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                                      const Filter& skipped, MutableColumnPtr& dst) const {
+        return false;
+    }
+
     // Contains a loop with calls to "merge" function.
     // You can collect arguments into array "states"
     // and do a single call to "merge_batch" for devirtualization and inlining.
