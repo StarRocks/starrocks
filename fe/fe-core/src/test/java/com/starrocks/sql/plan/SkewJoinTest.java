@@ -326,7 +326,11 @@ public class SkewJoinTest extends PlanTestBase {
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(0.0);
             connectContext.getSessionVariable().setSkewJoinMaxOtherSideOverlapRowCount(Long.MAX_VALUE);
             ((MockHistogramStatisticStorage) connectContext.getGlobalStateMgr()
+<<<<<<< HEAD
                     .getStatisticStorage()).addHistogramStatistis("c_nationkey", Type.INT, 100);
+=======
+                    .getStatisticStorage()).addHistogramStatistis("c_nationkey", IntegerType.INT, 100);
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
 
             String sql = "select * from test.customer join test.part on P_SIZE = C_NATIONKEY and p_partkey = c_custkey";
             String sqlPlan = getFragmentPlan(sql);
@@ -342,6 +346,10 @@ public class SkewJoinTest extends PlanTestBase {
         final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
         final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
         final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
+<<<<<<< HEAD
+=======
+        final boolean oldEnableRewrite = connectContext.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1();
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
         try {
             final var emptyStatisticsStorage = new EmptyStatisticStorage() {
                 @Override
@@ -379,6 +387,10 @@ public class SkewJoinTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(oldEnableStats);
+<<<<<<< HEAD
+=======
+            connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(oldEnableRewrite);
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
             connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
         }
     }
@@ -388,6 +400,7 @@ public class SkewJoinTest extends PlanTestBase {
         final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
         final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
         final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
+<<<<<<< HEAD
         try {
             final var emptyStatisticsStorage = new EmptyStatisticStorage() {
                 @Override
@@ -434,6 +447,9 @@ public class SkewJoinTest extends PlanTestBase {
         final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
         final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
         final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
+=======
+        final boolean oldEnableRewrite = connectContext.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1();
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
         try {
             final var emptyStatisticsStorage = new EmptyStatisticStorage() {
                 @Override
@@ -475,6 +491,10 @@ public class SkewJoinTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(oldEnableStats);
+<<<<<<< HEAD
+=======
+            connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(oldEnableRewrite);
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
             connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
         }
     }
@@ -485,6 +505,10 @@ public class SkewJoinTest extends PlanTestBase {
         final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
         final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
         final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
+<<<<<<< HEAD
+=======
+        final boolean oldEnableRewrite = connectContext.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1();
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
         final long oldMaxOverlap = connectContext.getSessionVariable().getSkewJoinMaxOtherSideOverlapRowCount();
         try {
             final long totalRows = 10_000;
@@ -508,6 +532,10 @@ public class SkewJoinTest extends PlanTestBase {
             connectContext.getGlobalStateMgr().setStatisticStorage(statisticsStorage);
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(0.1);
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(true);
+<<<<<<< HEAD
+=======
+            connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(true);
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
             // Overlapping rows on other side = 4000 + 3000 = 7000, set guard threshold below that.
             connectContext.getSessionVariable().setSkewJoinMaxOtherSideOverlapRowCount(5000);
 
@@ -521,6 +549,7 @@ public class SkewJoinTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(oldEnableStats);
+<<<<<<< HEAD
             connectContext.getSessionVariable().setSkewJoinMaxOtherSideOverlapRowCount(oldMaxOverlap);
             connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
         }
@@ -582,6 +611,9 @@ public class SkewJoinTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(oldEnableStats);
+=======
+            connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(oldEnableRewrite);
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
             connectContext.getSessionVariable().setSkewJoinMaxOtherSideOverlapRowCount(oldMaxOverlap);
             connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
         }
@@ -593,6 +625,10 @@ public class SkewJoinTest extends PlanTestBase {
         final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
         final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
         final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
+<<<<<<< HEAD
+=======
+        final boolean oldEnableRewrite = connectContext.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1();
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
         final long oldMaxOverlap = connectContext.getSessionVariable().getSkewJoinMaxOtherSideOverlapRowCount();
         try {
             final long totalRows = 10_000;
@@ -621,6 +657,10 @@ public class SkewJoinTest extends PlanTestBase {
             connectContext.getGlobalStateMgr().setStatisticStorage(statisticsStorage);
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(0.1);
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(true);
+<<<<<<< HEAD
+=======
+            connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(true);
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
 
             // WHEN
             String sql = "select * from t0 join t1 on t0.v1 = t1.v4";
@@ -632,6 +672,10 @@ public class SkewJoinTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(oldEnableStats);
+<<<<<<< HEAD
+=======
+            connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(oldEnableRewrite);
+>>>>>>> e5c84ce ([Enhancement] Add guard to avoid row explosion in skew join rewrite (#72918))
             connectContext.getSessionVariable().setSkewJoinMaxOtherSideOverlapRowCount(oldMaxOverlap);
             connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
         }
