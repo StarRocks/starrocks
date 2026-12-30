@@ -98,6 +98,18 @@ public class UpdatePlanner {
         PhysicalPropertySet requiredProperty;
 
         if (targetTable instanceof IcebergTable icebergTable) {
+<<<<<<< HEAD
+=======
+            if (IcebergPlannerUtils.hasFileShuffleKey(icebergTable, colNames)) {
+                IcebergPlannerUtils.FileShufflePlan fileShuffle = IcebergPlannerUtils.prepareFileShuffle(icebergTable,
+                        optExprBuilder.getRoot(), outputColumns, colNames, IcebergPlannerUtils.NullFileRows.NONE,
+                        columnRefFactory, query, session);
+                return createUpdatePlan(updateStmt, session, fileShuffle.root(), columnRefFactory,
+                        fileShuffle.sinkColumns(), fileShuffle.sinkColumnNames(), fileShuffle.fileShuffleColumnCount(),
+                        fileShuffle.partitionSpread(), fileShuffle.requiredColumns(), targetTable,
+                        fileShuffle.requiredProperty());
+            }
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
             requiredProperty = IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns);
         } else if (targetTable instanceof PaimonTable paimonTable) {
             PaimonUtils.validateWriteTarget(paimonTable);
@@ -152,8 +164,15 @@ public class UpdatePlanner {
 
             // Setup sink and configure pipeline based on table type
             if (targetTable instanceof IcebergTable icebergTable) {
+<<<<<<< HEAD
                 setupIcebergRowDeltaSink(execPlan, colNames, icebergTable, updateStmt.getTargetBranch(), session);
                 IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, canUsePipeline);
+=======
+                setupIcebergRowDeltaSink(execPlan, colNames, fileShuffleColumnCount, partitionSpread, icebergTable,
+                        updateStmt.getTargetBranch(), session);
+                IcebergPlannerUtils.configureRowDeltaSinkPipeline(execPlan, session, canUsePipeline, icebergTable,
+                        fileShuffleColumnCount, partitionSpread);
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
             } else if (targetTable instanceof PaimonTable paimonTable) {
                 PaimonPlannerUtils.setupPaimonDmlSink(execPlan, paimonTable, TPaimonDmlType.UPDATE, session);
                 PaimonPlannerUtils.configurePaimonSinkPipeline(execPlan, session, canUsePipeline);

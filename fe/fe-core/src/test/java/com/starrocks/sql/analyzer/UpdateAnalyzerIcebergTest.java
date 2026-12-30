@@ -460,7 +460,8 @@ public class UpdateAnalyzerIcebergTest {
     @Test
     public void testIcebergUpdatePartitionedTableColumnOutputNames() {
         // For a partitioned V2 table, the column output list must still follow the
-        // same contract: [_file, _pos, id, data, date].
+        // same contract: [_file, _pos, id, data, date]. After it comes the file shuffle key, which the planner
+        // drops again.
         String sql = "UPDATE iceberg0.partitioned_db.t1_v2 SET data = 'new' WHERE id = 1";
         UpdateStmt updateStmt = (UpdateStmt) SqlParser.parse(
                 sql, connectContext.getSessionVariable().getSqlMode()).get(0);
@@ -468,11 +469,8 @@ public class UpdateAnalyzerIcebergTest {
         UpdateAnalyzer.analyze(updateStmt, connectContext);
 
         List<String> colNames = updateStmt.getQueryStatement().getQueryRelation().getColumnOutputNames();
-        assertNotNull(colNames);
-        assertEquals(5, colNames.size());
-        assertEquals(IcebergTable.FILE_PATH, colNames.get(0));
-        assertEquals(IcebergTable.ROW_POSITION, colNames.get(1));
-        assertFalse(colNames.contains("op_code"));
+        assertEquals(List.of(IcebergTable.FILE_PATH, IcebergTable.ROW_POSITION, "id", "data", "date",
+                "$file_spec_id", "$file_partition_value_0", "$file_old_partition_key"), colNames);
     }
 
     @Test

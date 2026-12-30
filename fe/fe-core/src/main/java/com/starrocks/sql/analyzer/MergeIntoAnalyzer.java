@@ -232,8 +232,32 @@ public class MergeIntoAnalyzer {
             selectList.addItem(new SelectListItem(dataExpr, col.getName()));
         }
 
+<<<<<<< HEAD
         // op_code CASE expression — kept OUT of the SELECT list. The analyzer's output
         // is data-only [_file, _pos, data_cols...]; the planner injects op_code as a
+=======
+        // V3 row lineage follows the data columns into the data file: an updated row keeps its _row_id, and a NULL
+        // _last_updated_sequence_number makes it inherit the sequence number of this commit. A NOT MATCHED row reads
+        // _row_id as NULL from the outer-joined target, so the commit assigns it a new one.
+        if (v3RowDelta) {
+            selectList.addItem(new SelectListItem(
+                    new SlotRef(targetSlotTableName, IcebergTable.ROW_ID), IcebergTable.ROW_ID));
+            selectList.addItem(new SelectListItem(NullLiteral.create(IntegerType.BIGINT),
+                    IcebergTable.LAST_UPDATED_SEQUENCE_NUMBER));
+        }
+
+        // The planner shuffles on the file shuffle key and drops it before the sink. A NOT MATCHED row reads it as
+        // NULL from the outer-joined target.
+        List<Column> fileShuffleKeyColumns =
+                IcebergFileShuffleKey.buildRowDeltaKeyColumns(icebergTable, session.getSessionVariable());
+        for (Column keyColumn : fileShuffleKeyColumns) {
+            selectList.addItem(new SelectListItem(
+                    new SlotRef(targetSlotTableName, keyColumn.getName()), keyColumn.getName()));
+        }
+
+        // op_code CASE expression — kept OUT of the SELECT list. The analyzer's output
+        // is [_file, _pos, data_cols..., file shuffle key]; the planner injects op_code as a
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
         // sink-private physical projection so the routing protocol does not ride on
         // the user-facing SELECT output (mirrors UPDATE PR #73203 routing-decoupling).
         Expr opCodeExpr = buildOpCodeCaseExpr(stmt, targetSlotTableName);
@@ -290,7 +314,11 @@ public class MergeIntoAnalyzer {
                 opCodeExpr, new AnalyzeState(), joinRelation.getScope(), session);
 
         // Cast data columns to target schema types (same as UpdateAnalyzer)
+<<<<<<< HEAD
         // Layout: [_file, _pos, data_cols...] — op_code is sink-private, added by planner.
+=======
+        // Layout: [_file, _pos, data_cols..., file shuffle key] — op_code is sink-private, added by planner.
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
         List<Expr> outputExprs = queryStatement.getQueryRelation().getOutputExpression();
         int dataColumnStart = 2;
         List<Expr> castOutputExprs = Lists.newArrayList(outputExprs);
