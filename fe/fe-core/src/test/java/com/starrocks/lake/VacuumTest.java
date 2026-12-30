@@ -1431,11 +1431,11 @@ public class VacuumTest {
         try (MockedStatic<BrpcProxy> mockBrpcProxyStatic = mockStatic(BrpcProxy.class)) {
             mockBrpcProxyStatic.when(() -> BrpcProxy.getLakeService(anyString(), anyInt())).thenReturn(localLakeService);
             FullVacuumDaemon daemon = new FullVacuumDaemon();
-            daemon.testVacuumPartitionImpl(db, olapTable, partition);
+            Deencapsulation.invoke(daemon, "vacuumPartitionImpl", db, olapTable, partition);
             setReshardJobState(older, TabletReshardJob.JobState.FINISHED, pastExpiryMs);
-            daemon.testVacuumPartitionImpl(db, olapTable, partition);
+            Deencapsulation.invoke(daemon, "vacuumPartitionImpl", db, olapTable, partition);
             setReshardJobState(newer, TabletReshardJob.JobState.FINISHED, pastExpiryMs);
-            daemon.testVacuumPartitionImpl(db, olapTable, partition);
+            Deencapsulation.invoke(daemon, "vacuumPartitionImpl", db, olapTable, partition);
             Assertions.assertEquals(List.of(29L, 49L, 100L), maxCheckVersions);
         } finally {
             partition.setLastFullVacuumTime(0L);
