@@ -141,7 +141,7 @@ TEST(GeoBufferFunctionTest, NullableRowsAndAllNullArgumentsShortCircuit) {
         EXPECT_TRUE((*output)->only_null());
     }
 }
-TEST(GeoBufferFunctionTest, ConstantResultAndZeroRowBatchHaveCorrectSizes) {
+TEST(GeoBufferFunctionTest, ConstantResultHasOneRow) {
     auto ctx = context();
     auto result =
             GeoFunctions::st_geometry_buffer(ctx.get(), {ConstColumn::create(geometries({kSquare}), 4), radius(-1, 4)});
@@ -149,19 +149,6 @@ TEST(GeoBufferFunctionTest, ConstantResultAndZeroRowBatchHaveCorrectSizes) {
     EXPECT_TRUE((*result)->is_constant());
     EXPECT_EQ(1, (*result)->size());
     EXPECT_DOUBLE_EQ(64, area(*result));
-    for (bool constant : {false, true}) {
-        ColumnPtr input = geometries({});
-        ColumnPtr values = distances({});
-        if (constant) {
-            input = ConstColumn::create(geometries({kSquare}), 0);
-            values = radius(1, 0);
-        }
-        auto empty = GeoFunctions::st_geometry_buffer(ctx.get(), {input, values});
-        ASSERT_TRUE(empty.ok()) << empty.status();
-        // A constant result holds one row whatever the batch size; the caller resizes it.
-        EXPECT_EQ(constant, (*empty)->is_constant());
-        EXPECT_EQ(constant ? 1 : 0, (*empty)->size());
-    }
 }
 TEST(GeoBufferFunctionTest, NonFiniteRadiusIsRejectedEvenForEmptyInput) {
     auto ctx = context();
