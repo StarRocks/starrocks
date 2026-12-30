@@ -14,8 +14,11 @@
 
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <memory>
 
+#include "common/config_exec_flow_fwd.h"
 #include "compute_env/spill/global_spill_manager.h"
 #include "compute_env/spill/log_block_manager.h"
 #include "gen_cpp/Types_types.h"
@@ -37,8 +40,21 @@ public:
 
     void inc_reserve_bytes(size_t bytes) { _global_spill_manager->inc_reserve_bytes(bytes); }
     void dec_reserve_bytes(size_t bytes) { _global_spill_manager->dec_reserve_bytes(bytes); }
+    // The part of the reserved bytes that belongs to operators that have not processed any data yet.
+    void inc_idle_reserve_bytes(size_t bytes) { _idle_reserved_bytes += bytes; }
+    void dec_idle_reserve_bytes(size_t bytes) { _idle_reserved_bytes -= bytes; }
+
+    // The bytes reserved by all queries of this process, without the idle operators of this query. All operators are
+    // prepared at once but run one after another, so a query with many operators would otherwise see many times the
+    // memory limit reserved and be in low-memory mode from the start even when it runs alone.
     size_t spill_expected_reserved_bytes() const {
-        return _global_spill_manager == nullptr ? 0 : _global_spill_manager->spill_expected_reserved_bytes();
+        if (_global_spill_manager == nullptr) {
+            return 0;
+        }
+        // The switch is checked only here and not where the idle bytes are counted, so it can change at any time.
+        const size_t idle_bytes = config::enable_spill_delayed_low_memory_mode ? _idle_reserved_bytes.load() : 0;
+        const size_t reserved_bytes = _global_spill_manager->spill_expected_reserved_bytes();
+        return reserved_bytes - std::min(reserved_bytes, idle_bytes);
     }
 
     BlockManager* block_manager() const { return _block_manager.get(); }
@@ -51,5 +67,6 @@ private:
     std::unique_ptr<DirManager> _remote_dir_manager;
     GlobalSpillManager* _global_spill_manager = nullptr;
     DirManager* _spill_dir_mgr = nullptr;
+    std::atomic_size_t _idle_reserved_bytes = 0;
 };
 } // namespace starrocks::spill

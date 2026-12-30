@@ -21,6 +21,41 @@
 
 namespace starrocks::pipeline {
 
+<<<<<<< HEAD
+=======
+size_t LocalExchangeSourceOperator::_target_chunk_size() const {
+    return (_factory != nullptr && _factory->runtime_state() != nullptr) ? _factory->runtime_state()->chunk_size()
+                                                                         : DEFAULT_CHUNK_SIZE;
+}
+
+bool LocalExchangeSourceOperator::_is_memory_pressure_high() const {
+    if (_factory != nullptr) {
+        return down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->is_memory_pressure_high();
+    }
+    return _memory_manager->is_half_full() || _memory_manager->is_full();
+}
+
+bool LocalExchangeSourceOperatorFactory::is_memory_pressure_high() const {
+    if (_memory_manager->is_half_full() || _memory_manager->is_full()) {
+        return true;
+    }
+    if (const RuntimeState* state = runtime_state(); state != nullptr) {
+        const auto& query_tracker = state->query_mem_tracker_ptr();
+        if (query_tracker != nullptr && query_tracker->limit_exceeded_by_ratio(50)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void LocalExchangeSourceOperator::_notify_chunk_buffered() {
+    if (_first_chunk_buffered_callback != nullptr) {
+        _first_chunk_buffered_callback();
+        _first_chunk_buffered_callback = nullptr;
+    }
+}
+
+>>>>>>> e395fe0 ([Enhancement] Avoid entering low-memory mode too early when spill is enabled (#89001))
 // Used for PassthroughExchanger.
 // The input chunk is most likely full, so we don't merge it to avoid copying chunk data.
 void LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk) {
@@ -29,6 +64,7 @@ void LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk) {
     if (_is_finished) {
         return;
     }
+    _notify_chunk_buffered();
     auto memory_entry =
             std::make_shared<ChunkBufferMemoryEntry>(_memory_manager.get(), chunk->memory_usage(), chunk->num_rows());
     _full_chunk_queue.push(PassthroughChunk{std::move(chunk), std::move(memory_entry)});
@@ -49,6 +85,7 @@ Status LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk, const std::shared_
     if (_is_finished) {
         return Status::OK();
     }
+    _notify_chunk_buffered();
 
     _partition_chunk_queue.emplace(std::move(chunk), indexes, from, size, std::move(memory_entry));
     _partition_rows_num += size;
@@ -64,6 +101,7 @@ Status LocalExchangeSourceOperator::add_chunk(const std::vector<std::optional<st
     if (_is_finished) {
         return Status::OK();
     }
+    _notify_chunk_buffered();
 
     // unpack chunk's const column, since Chunk#append_selective cannot be const column
     chunk->unpack_and_duplicate_const_columns();

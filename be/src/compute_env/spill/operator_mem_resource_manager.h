@@ -14,6 +14,10 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
+#include <memory>
+
 #include "compute_env/spill/query_spill_manager.h"
 
 namespace starrocks {
@@ -31,6 +35,18 @@ class OperatorMemoryResourceManager {
 public:
     ~OperatorMemoryResourceManager() noexcept { close(); }
 
+    // The reservation of an operator until it has data. Shared with running_callback(), so it is thread-safe and
+    // touches the QuerySpillManager only while there is something to release.
+    class IdleReservation {
+    public:
+        IdleReservation(QuerySpillManager* query_spill_manager, size_t bytes);
+        void release();
+
+    private:
+        QuerySpillManager* const _query_spill_manager;
+        std::atomic_size_t _bytes;
+    };
+
     class ResGuard {
     public:
         explicit ResGuard(OperatorMemoryResourceManager& manager) : _manager(manager) {}
@@ -40,14 +56,24 @@ public:
 
         void inc_reserve_bytes(size_t bytes);
         void inc_spillable_operators();
+        void mark_running();
+        const std::shared_ptr<IdleReservation>& idle_reservation() const { return _idle_reservation; }
 
     private:
         size_t _reserved_bytes = 0;
+        std::shared_ptr<IdleReservation> _idle_reservation;
         size_t _spill_operators = 0;
         OperatorMemoryResourceManager& _manager;
     };
 
     void prepare(QuerySpillManager* query_spill_manager, bool spillable, bool releaseable, size_t reserved_bytes);
+
+    // Called when the operator starts to process data, more than once is fine.
+    void mark_running() { _res_guard.mark_running(); }
+
+    // Does the same as mark_running(), but may be called by any thread and after close(). For an operator whose data is
+    // buffered by the drivers of another pipeline.
+    std::function<void()> running_callback() const;
 
     void close();
 
