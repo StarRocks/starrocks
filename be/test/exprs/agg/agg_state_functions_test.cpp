@@ -2222,6 +2222,14 @@ static void check_agg_state_if_paths(const std::string& name, const TypeDescript
     EXPECT_EQ(expected, aggregate([&](AggDataPtr state) {
                   if_func.update_batch_selectively(ctx, num_rows, 0, columns.data(), same_state(state), selection);
               }));
+    // Pre-aggregation into a hash table, then the merge of the serialized state.
+    EXPECT_EQ(expected, aggregate([&](AggDataPtr state) {
+                  auto partial = ManagedAggrState::create(ctx, func);
+                  if_func.update_batch_single_state(ctx, num_rows, columns.data(), partial->state());
+                  MutableColumnPtr serialized = ColumnHelper::create_column(inter_type, true);
+                  if_func.serialize_to_column(ctx, partial->state(), serialized.get());
+                  if_func.merge_batch_single_state(ctx, state, serialized.get(), 0, 1);
+              }));
     // Streaming pre-aggregation, then the merge of its intermediate states.
     EXPECT_EQ(expected, aggregate([&](AggDataPtr state) {
                   MutableColumnPtr serialized = ColumnHelper::create_column(inter_type, true);
@@ -2300,6 +2308,22 @@ TEST_F(AggStateFunctionsTest, test_agg_state_if_null_skipping_aggregate) {
                              "0");
     check_agg_state_if_paths("bool_or", TYPE_BOOLEAN_DESC, {TYPE_BOOLEAN_DESC}, TYPE_BOOLEAN_DESC, {flags},
                              build_predicate({1, 1, 1, 1, 1, 1}, {}), "1");
+}
+
+// array_agg_distinct keeps NULL rows, and its merge takes a NULL intermediate as a NULL value: a group no row reaches
+// must give an empty array, however it is aggregated, and not one with a NULL.
+TEST_F(AggStateFunctionsTest, test_agg_state_if_null_value_aggregate) {
+    const std::vector<TypeDescriptor> args{TYPE_BIGINT_DESC};
+    const TypeDescriptor array_type = TypeDescriptor::create_array_type(TYPE_BIGINT_DESC);
+    ColumnPtr values = ColumnTestHelper::build_nullable_column<int64_t>({5, 5, 0, 7}, {0, 0, 1, 0});
+    check_agg_state_if_paths("array_agg_distinct", array_type, args, array_type, {values},
+                             build_predicate({1, 1, 0, 0}, {}), "[5]");
+    check_agg_state_if_paths("array_agg_distinct", array_type, args, array_type, {values},
+                             build_predicate({0, 0, 1, 0}, {}), "[NULL]");
+    check_agg_state_if_paths("array_agg_distinct", array_type, args, array_type, {values},
+                             build_predicate({0, 0, 0, 0}, {}), "[]");
+    check_agg_state_if_paths("array_agg_distinct", array_type, args, array_type, {values},
+                             ColumnHelper::create_const_null_column(values->size()), "[]");
 }
 
 // max_by ranks a row whose value is NULL, and array_agg keeps NULL elements: AggStateIf must skip the rejected rows

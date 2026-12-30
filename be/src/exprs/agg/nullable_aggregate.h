@@ -24,8 +24,10 @@
 #endif
 
 #include <utility>
+#include <vector>
 
 #include "base/simd/simd.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/nullable_column.h"
@@ -115,6 +117,11 @@ template <typename NestedAggregateFunctionPtr, typename State, bool IsWindowFunc
 class NullableAggregateFunctionBase : public AggregateFunctionStateHelper<State> {
     using NestedState = typename State::NestedState;
     static constexpr bool is_result_always_nullable = !std::is_same_v<AggNullPred, AggNonNullPred<NestedState>>;
+    // A function that keeps NULL rows merges a NULL intermediate as a NULL value. So the state of a group that no
+    // row reached (only the _if combinator makes one) is serialized and finalized as the empty nested state it
+    // holds, not as NULL, which would add a NULL value on merge.
+    static constexpr bool empty_group_as_nested_state =
+            !IgnoreNull && !IsWindowFunc && !IsNeverNullFunctionState<NestedState>;
 
 public:
     bool is_exception_safe() const override { return nested_function->is_exception_safe(); }
@@ -143,9 +150,31 @@ public:
         return IgnoreNull && !IsNeverNullFunctionState<NestedState>;
     }
 
-    // Such a wrapper turns a row whose first argument is NULL into a NULL intermediate without serializing it.
+    // A wrapper that skips NULL rows turns a row whose first argument is NULL into a NULL intermediate without
+    // serializing it. One that keeps them gives a skipped row the intermediate of an empty group.
     void convert_to_serialize_format_selectively(FunctionContext* ctx, const Columns& src, size_t chunk_size,
                                                  NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
+        if constexpr (empty_group_as_nested_state) {
+            const Filter& skipped_rows = skipped->get_data();
+            if (SIMD::count_nonzero(skipped_rows) == 0) {
+                this->convert_to_serialize_format(ctx, src, chunk_size, dst);
+                return;
+            }
+            // Serialize every row, then pick each row's own intermediate or the empty one (appended after them).
+            MutableColumnPtr row_states = dst->clone_empty();
+            this->convert_to_serialize_format(ctx, src, chunk_size, row_states);
+            DCHECK_EQ(chunk_size, row_states->size());
+            alignas(State) uint8_t empty_state[sizeof(State)];
+            this->create(ctx, empty_state);
+            DeferOp destroy_empty_state([&]() { this->destroy(ctx, empty_state); });
+            this->serialize_to_column(ctx, empty_state, row_states.get());
+            std::vector<uint32_t> indexes(chunk_size);
+            for (size_t i = 0; i < chunk_size; ++i) {
+                indexes[i] = skipped_rows[i] ? static_cast<uint32_t>(chunk_size) : static_cast<uint32_t>(i);
+            }
+            dst->append_selective(*row_states, indexes.data(), 0, static_cast<uint32_t>(chunk_size));
+            return;
+        }
         if (!skips_rows_with_null_first_argument() || !dst->is_nullable()) {
             AggregateFunction::convert_to_serialize_format_selectively(ctx, src, chunk_size, std::move(skipped), dst);
             return;
@@ -195,7 +224,7 @@ public:
 
         DCHECK(to->is_nullable());
         auto* nullable_column = down_cast<NullableColumn*>(to);
-        if (LIKELY(!this->data(state).is_null)) {
+        if (LIKELY(!this->data(state).is_null) || empty_group_as_nested_state) {
             nested_function->serialize_to_column(ctx, this->data(state).nested_state(),
                                                  nullable_column->data_column_raw_ptr());
             nullable_column->null_column_data().push_back(0);
@@ -205,7 +234,8 @@ public:
     }
 
     void finalize_to_column(FunctionContext* ctx, ConstAggDataPtr __restrict state, Column* to) const override {
-        if (LIKELY(!this->data(state).is_null && !null_pred(this->data(state).nested_state_with_type()))) {
+        if (LIKELY((!this->data(state).is_null || empty_group_as_nested_state) &&
+                   !null_pred(this->data(state).nested_state_with_type()))) {
             if (to->is_nullable()) {
                 auto* nullable_column = down_cast<NullableColumn*>(to);
                 nested_function->finalize_to_column(ctx, this->data(state).nested_state(),

@@ -57,11 +57,11 @@ group by id
 order by id;
 -- result:
 100.00000000	0	None	None	None	["A"]	["A"]	["A"]	1	0	None
-None	1	150.00	150.00	None	[]	[null]	[null]	1	0	None
+None	1	150.00	150.00	None	[]	[]	[]	1	0	None
 200.00000000	0	None	200.00	None	["A"]	["A"]	["A"]	1	0	None
-None	1	250.00	250.00	None	[]	[null]	[null]	1	0	None
-None	1	None	300.00	300.00	[]	[null]	[null]	1	1	None
-None	1	None	500.00	None	[]	[null]	[null]	1	1	500.00
+None	1	250.00	250.00	None	[]	[]	[]	1	0	None
+None	1	None	300.00	300.00	[]	[]	[]	1	1	None
+None	1	None	500.00	None	[]	[]	[]	1	1	500.00
 -- !result
 set sql_dialect='Trino';
 -- result:
@@ -82,11 +82,11 @@ group by id
 order by id;
 -- result:
 100.00000000	0	None	None	None	["A"]	["A"]	1	0	None
-None	1	150.00	150.00	None	[]	[null]	1	0	None
+None	1	150.00	150.00	None	[]	[]	1	0	None
 200.00000000	0	None	200.00	None	["A"]	["A"]	1	0	None
-None	1	250.00	250.00	None	[]	[null]	1	0	None
-None	1	None	300.00	300.00	[]	[null]	1	1	None
-None	1	None	500.00	None	[]	[null]	1	1	500.00
+None	1	250.00	250.00	None	[]	[]	1	0	None
+None	1	None	300.00	300.00	[]	[]	1	1	None
+None	1	None	500.00	None	[]	[]	1	1	500.00
 -- !result
 set sql_dialect='StarRocks';
 -- result:
@@ -108,11 +108,11 @@ group by id
 order by id;
 -- result:
 100.00000000	0	None	None	None	["A"]	["A"]	["A"]	1	0	None
-None	1	150.00	150.00	None	[]	[null]	[null]	1	0	None
+None	1	150.00	150.00	None	[]	[]	[]	1	0	None
 200.00000000	0	None	200.00	None	["A"]	["A"]	["A"]	1	0	None
-None	1	250.00	250.00	None	[]	[null]	[null]	1	0	None
-None	1	None	300.00	300.00	[]	[null]	[null]	1	1	None
-None	1	None	500.00	None	[]	[null]	[null]	1	1	500.00
+None	1	250.00	250.00	None	[]	[]	[]	1	0	None
+None	1	None	300.00	300.00	[]	[]	[]	1	1	None
+None	1	None	500.00	None	[]	[]	[]	1	1	500.00
 -- !result
 drop table sales;
 -- result:
@@ -402,7 +402,7 @@ FROM (SELECT * FROM sales ORDER BY id) AS sorted_sales
 GROUP BY MONTH(sale_date)
 ORDER BY sale_month;
 -- result:
-1	["Shoes","Watch"]	[null]	[]	["Electronics"]
+1	["Shoes","Watch"]	[]	[]	["Electronics"]
 2	["Hat","Phone Case","Sneakers"]	["East","North","South","West"]	[]	[null,"Clothing","Clothing","Clothing","Clothing","Electronics","Electronics","Electronics","Electronics","Electronics"]
 -- !result
 SELECT
@@ -429,10 +429,10 @@ FROM (SELECT * FROM sales ORDER BY id) AS sorted_sales
 GROUP BY region
 ORDER BY region;
 -- result:
-East	["Jacket","Jeans","Monitor"]	[null]	["Jeans"]	["Jacket:33.33","Jeans:5.33","Monitor:42.86","Phone Case:0.40"]
-North	["Bag","Laptop","Shoes","iPhone"]	[null]	["Bag","Shoes"]	["Bag:5.00","Laptop:533.33","Shirt:1.20","Shoes:10.83","iPhone:100.00"]
-South	["Dress","Hat","MacBook","Scarf","Watch"]	[null]	[]	["Dress:20.00","Hat:0.75","MacBook:260.00","Scarf:1.14","Watch:15.00"]
-West	[null,"Headphones","Sneakers","iPad"]	[null]	[null]	[null,"Headphones:6.67","Sneakers:4.09","iPad:75.00"]
+East	["Jacket","Jeans","Monitor"]	[]	["Jeans"]	["Jacket:33.33","Jeans:5.33","Monitor:42.86","Phone Case:0.40"]
+North	["Bag","Laptop","Shoes","iPhone"]	[]	["Bag","Shoes"]	["Bag:5.00","Laptop:533.33","Shirt:1.20","Shoes:10.83","iPhone:100.00"]
+South	["Dress","Hat","MacBook","Scarf","Watch"]	[]	[]	["Dress:20.00","Hat:0.75","MacBook:260.00","Scarf:1.14","Watch:15.00"]
+West	[null,"Headphones","Sneakers","iPad"]	[]	[null]	[null,"Headphones:6.67","Sneakers:4.09","iPad:75.00"]
 -- !result
 SELECT
     -- Always false condition (should return empty arrays)
