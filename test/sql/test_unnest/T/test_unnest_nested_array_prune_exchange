@@ -1,0 +1,32 @@
+-- name: test_unnest_nested_array_prune_exchange
+-- UNNEST of an array nested in a struct, whose output crosses an exchange (several buckets + ORDER BY LIMIT).
+-- The scan reads the array elements in full, so an UNNEST output declared with fewer fields makes the
+-- receiver decode the wrong columns: wrong values, or a BE crash.
+create database db_${uuid0};
+use db_${uuid0};
+
+create table t1_${uuid0} (
+  id int,
+  s struct<k int, items array<struct<a int, b int>>>
+) duplicate key(id) distributed by hash(id) buckets 4 properties ("replication_num" = "1");
+insert into t1_${uuid0} values (1, row(10, [row(111, 222)])), (2, row(20, [row(333, 444)]));
+
+set enable_prune_complex_types_in_unnest = true;
+select e.b, s.k from t1_${uuid0} cross join unnest(s.items) as u(e) order by id limit 1;
+select e.b from t1_${uuid0} cross join unnest(s.items) as u(e) order by id limit 1;
+select e.col2, s.k from t1_${uuid0} cross join unnest(array_map(x -> row(x.a, x.b), s.items)) as u(e) order by id limit 1;
+select e.b from t1_${uuid0} cross join unnest(array_distinct(s.items)) as u(e) order by id limit 1;
+
+create table t2_${uuid0} (
+  id bigint,
+  s struct<k bigint, items array<struct<id bigint, unused varchar(20), vals array<struct<x float, y float>>>>>
+) duplicate key(id) distributed by hash(id) buckets 4 properties ("replication_num" = "1");
+insert into t2_${uuid0}
+select g, named_struct('k', g * 10, 'items', array_map(i -> named_struct('id', i, 'unused', concat('u', i),
+  'vals', array_map(j -> named_struct('x', cast(i as float), 'y', cast(j as float)), array_generate(1, 3))), array_generate(1, 100)))
+from table(generate_series(1, 2000)) g(g);
+select id, s.k, e.vals from t2_${uuid0} cross join unnest(s.items) as u(e) where e.id = 7 order by id desc limit 1;
+
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
