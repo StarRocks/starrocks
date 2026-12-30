@@ -182,7 +182,9 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                     try {
                         executor.execute(collection);
                     } catch (RejectedExecutionException e) {
-                        // dict_collect_reject_policy = queue: the queue stayed full.
+                        // dict_collect_reject_policy = queue: the queue stayed full. Unlike the ignore policy, the
+                        // pool does not log it.
+                        LOG.warn("{} was not run: {}", collection, e.getMessage());
                         collection.onRejected(e);
                     }
                     if (future.isCancelled()) {
@@ -603,7 +605,7 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
 
     private static void logFailedLookup(long tableId, ColumnId columnName, Exception e) {
         if (e instanceof CancellationException) {
-            // A collection the pool did not run; the pool already logged it.
+            // A collection the pool did not run, already logged when it was dropped or rejected.
             LOG.debug("dict collection for {}: {} was not run", tableId, columnName, e);
         } else {
             LOG.warn(String.format("get dict cache for %d: %s failed", tableId, columnName), e);
@@ -614,7 +616,7 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
      * A dict collection on the collect pool. One the pool does not run fails its future, so Caffeine drops the entry
      * and a later lookup collects again. Otherwise the future never completes: until a load or a DROP removes the
      * entry, the column has no dict on this FE and getGlobalDictSync waits forever. It completes as cancelled: the
-     * pool already logged the rejection, and Caffeine logs any other failure with its stack trace.
+     * rejection is already logged once, and Caffeine logs any other failure with its stack trace.
      */
     private static final class DictCollection implements ThreadPoolManager.Rejectable {
         private final ColumnIdentifier column;
