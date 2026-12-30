@@ -228,6 +228,15 @@ This topic introduces the following types of BE configurations:
 - Description: Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted into the hash set, instead of outputting the whole hash set after all input has arrived. It applies only when the aggregation has no LIMIT or HAVING predicate and does not use spill, query cache, or per-bucket processing. A running query keeps the value it read when it started. When it takes effect, the query profile of the aggregation shows `OutputNewKeys: true`.
 - Introduced in: -
 
+### streaming_agg_auto_grow_max_bytes
+
+- Default: 67108864
+- Type: Long
+- Unit: Bytes
+- Is mutable: Yes
+- Description: In the `auto` mode of streaming pre-aggregation, the hash table keeps growing while the estimated size of a table with all the groups is below this value. The limit applies to each pipeline driver. It is an estimate checked for every chunk, not a hard limit on the memory of the hash table. It applies only to aggregate functions with fixed-size states, for example, SUM on numbers. Values larger than `67108864` (64 MB) have the same effect as `67108864`. `0` disables this growth.
+- Introduced in: -
+
 ### enable_bitmap_index_memory_page_cache
 
 - Default: true 

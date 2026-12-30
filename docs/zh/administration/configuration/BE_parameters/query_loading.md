@@ -225,6 +225,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：DISTINCT 聚合的最终阶段是否在 key 首次插入哈希集合时就立即输出该 key，而不是等全部输入到达后再输出整个哈希集合。仅在聚合没有 LIMIT 和 HAVING 谓词、且不使用 Spill、Query Cache 和按 bucket 处理时生效。正在运行的查询使用其启动时读取到的值。生效时，该聚合的 Query Profile 中会显示 `OutputNewKeys: true`。
 - 引入版本：-
 
+### streaming_agg_auto_grow_max_bytes
+
+- 默认值：67108864
+- 类型：Long
+- 单位：Bytes
+- 是否动态：是
+- 描述：在流式预聚合的 `auto` 模式下，只要容纳全部分组的哈希表的预估大小低于该值，哈希表就会继续增长。该限制针对每个 Pipeline Driver。该值用于逐 Chunk 检查预估大小，并非哈希表内存的硬上限。仅对状态大小固定的聚合函数（例如数值类型的 SUM）生效。设置为大于 `67108864`（64 MB）的值时，效果与 `67108864` 相同。`0` 表示关闭该增长。
+- 引入版本：-
+
 ### enable_bitmap_index_memory_page_cache
 
 - 默认值：true
