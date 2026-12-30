@@ -53,7 +53,7 @@ class PreparedQuery {
         }
 
         private SessionVariable applyTo(SessionVariable session) {
-            SessionVariable settings = session.clone();
+            SessionVariable settings = (SessionVariable) session.clone();
             settings.setSqlMode(sqlMode);
             settings.setSqlDialect(sqlDialect);
             settings.setEnableDialectDowngrade(dialectDowngrade);
