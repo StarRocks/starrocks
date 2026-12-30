@@ -208,6 +208,9 @@ TEST_F(BitmapValueTest, construct_from_vector) {
 
     BitmapValue bitmap_4(v4);
     check_bitmap(BitmapDataType::BITMAP, bitmap_4, 0, 64);
+
+    BitmapValue duplicates(std::vector<uint64_t>{6, 6});
+    check_bitmap(BitmapDataType::SINGLE, duplicates, 6, 7);
 }
 
 TEST_F(BitmapValueTest, add) {
@@ -409,6 +412,10 @@ TEST_F(BitmapValueTest, test_remove) {
     BitmapValue bitmap_5(_medium_bitmap);
     bitmap_5.remove(0);
     check_bitmap(BitmapDataType::SET, bitmap_5, 1, 14);
+
+    BitmapValue bitmap_6(std::vector<uint64_t>{6, 7});
+    bitmap_6.remove(6);
+    check_bitmap(BitmapDataType::SINGLE, bitmap_6, 7, 8);
 }
 
 TEST_F(BitmapValueTest, bitmap_sub) {
@@ -489,6 +496,38 @@ TEST_F(BitmapValueTest, bitmap_sub) {
     check_bitmap(BitmapDataType::SET, bitmap_19, 14, 16);
 }
 
+TEST_F(BitmapValueTest, bitmap_sub_single_shrinks_bitmap) {
+    for (uint64_t remaining : {7ULL, (1ULL << 32) + 7}) {
+        BitmapValue original(std::vector<uint64_t>{6, remaining});
+        check_bitmap(BitmapDataType::BITMAP, original, 6, 7, remaining, remaining + 1);
+        BitmapValue result(original);
+        result -= BitmapValue(6);
+
+        ASSERT_EQ(BitmapDataType::SINGLE, result.type());
+        ASSERT_EQ(1, result.cardinality());
+        ASSERT_TRUE(result.contains(remaining));
+        ASSERT_EQ(remaining <= UINT32_MAX ? 5 : 9, result.mem_usage());
+        check_bitmap(BitmapDataType::BITMAP, original, 6, 7, remaining, remaining + 1);
+
+        std::vector<char> buf(result.get_size_in_bytes());
+        result.write(buf.data());
+        BitmapValue restored;
+        ASSERT_TRUE(restored.valid_and_deserialize(buf.data(), buf.size()));
+        check_bitmap(BitmapDataType::SINGLE, restored, remaining, remaining + 1);
+    }
+}
+
+TEST_F(BitmapValueTest, bitmap_self_difference_and_xor) {
+    BitmapValue diff(_large_bitmap);
+    diff -= diff;
+    check_bitmap(BitmapDataType::EMPTY, diff, 0, 0);
+
+    BitmapValue result(_large_bitmap);
+    result ^= result;
+    check_bitmap(BitmapDataType::EMPTY, result, 0, 0);
+    check_bitmap(BitmapDataType::BITMAP, _large_bitmap, 0, 64);
+}
+
 TEST_F(BitmapValueTest, bitmap_xor) {
     BitmapValue bitmap_1(_large_bitmap);
     bitmap_1 ^= _empty_bitmap;
@@ -526,6 +565,11 @@ TEST_F(BitmapValueTest, bitmap_xor) {
     bitmap_9 ^= bitmap_10;
     check_bitmap(BitmapDataType::SET, bitmap_9, 0, 15);
 
+    auto full_set = gen_bitmap(0, 32);
+    ASSERT_EQ(BitmapDataType::SET, full_set.type());
+    full_set ^= BitmapValue(32);
+    check_bitmap(BitmapDataType::BITMAP, full_set, 0, 33);
+
     BitmapValue bitmap_11(_large_bitmap);
     bitmap_11 ^= _empty_bitmap;
     check_bitmap(BitmapDataType::BITMAP, bitmap_11, 0, 64);
@@ -539,10 +583,11 @@ TEST_F(BitmapValueTest, bitmap_xor) {
     check_bitmap(BitmapDataType::BITMAP, bitmap_13, 0, 65);
 
     // BITMAP ^= SET
-    auto bitmap_14 = gen_bitmap(20, 80);
+    auto bitmap_14 = gen_bitmap(50, 80);
+    ASSERT_EQ(BitmapDataType::SET, bitmap_14.type());
     BitmapValue bitmap_15(_large_bitmap);
     bitmap_15 ^= bitmap_14;
-    check_bitmap(BitmapDataType::BITMAP, bitmap_15, 0, 20, 64, 80);
+    check_bitmap(BitmapDataType::BITMAP, bitmap_15, 0, 50, 64, 80);
     check_bitmap(BitmapDataType::BITMAP, _large_bitmap, 0, 64);
 
     auto bitmap_16 = gen_bitmap(60, 80);
@@ -572,6 +617,48 @@ TEST_F(BitmapValueTest, bitmap_xor) {
     auto bitmap_21 = gen_bitmap(10, 20);
     bitmap_21 ^= _medium_bitmap;
     check_bitmap(BitmapDataType::SET, bitmap_21, 0, 10, 14, 20);
+}
+
+TEST_F(BitmapValueTest, bitmap_xor_promotes_large_set) {
+    const auto full_set = gen_bitmap(0, 32);
+    ASSERT_EQ(BitmapDataType::SET, full_set.type());
+
+    BitmapValue single(32);
+    single ^= full_set;
+    check_bitmap(BitmapDataType::BITMAP, single, 0, 33);
+
+    auto disjoint = gen_bitmap(32, 64);
+    ASSERT_EQ(BitmapDataType::SET, disjoint.type());
+    disjoint ^= full_set;
+    check_bitmap(BitmapDataType::BITMAP, disjoint, 0, 64);
+
+    auto overlapping = gen_bitmap(16, 48);
+    overlapping ^= full_set;
+    check_bitmap(BitmapDataType::SET, overlapping, 0, 16, 32, 48);
+    check_bitmap(BitmapDataType::SET, full_set, 0, 32);
+}
+
+TEST_F(BitmapValueTest, bitmap_xor_shrinks_shared_bitmap) {
+    const BitmapValue single(6);
+    const BitmapValue pair(std::vector<uint64_t>{6, 7});
+    const BitmapValue triple(std::vector<uint64_t>{6, 7, 8});
+    const auto set = gen_bitmap(6, 8);
+    ASSERT_EQ(BitmapDataType::SET, set.type());
+
+    auto xor_copy = [](BitmapValue lhs, const BitmapValue& rhs) {
+        lhs ^= rhs;
+        return lhs;
+    };
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(pair, single), 7, 8);
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(single, pair), 7, 8);
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(triple, pair), 8, 9);
+    check_bitmap(BitmapDataType::EMPTY, xor_copy(pair, pair), 0, 0);
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(triple, set), 8, 9);
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(set, triple), 8, 9);
+    check_bitmap(BitmapDataType::EMPTY, xor_copy(pair, set), 0, 0);
+    check_bitmap(BitmapDataType::EMPTY, xor_copy(set, pair), 0, 0);
+    check_bitmap(BitmapDataType::BITMAP, pair, 6, 8);
+    check_bitmap(BitmapDataType::BITMAP, triple, 6, 9);
 }
 
 TEST_F(BitmapValueTest, bitmap_contains) {

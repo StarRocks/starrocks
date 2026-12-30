@@ -1959,7 +1959,7 @@ StatusOr<TabletSchemaPtr> TabletManager::get_tablet_schema_by_id(int64_t tablet_
     // else: Cache miss, read the schema file
     auto schema_file_path = join_path(tablet_root_location(tablet_id), schema_filename(schema_id));
     auto schema_or = _schema_group.Do(std::string(global_cache_key.view()),
-                                      [&]() { return load_and_parse_schema_file(schema_file_path); });
+                                      [&]() { return load_and_parse_schema_file(schema_file_path, schema_id); });
     //                                ^^^^^^^^^^^^^^^^ Do not use "schema_file_path" as the key for singleflight, as
     // our path is a virtual path rather than a real path (when the same file is accessed by different tablets, the
     // "schema_file_path" here is different), so using "schema_file_path" cannot achieve optimal effect.
@@ -2128,10 +2128,18 @@ Status TabletManager::create_schema_file(int64_t tablet_id, const TabletSchemaPB
     return Status::OK();
 }
 
-StatusOr<TabletSchemaPtr> TabletManager::load_and_parse_schema_file(const std::string& path) {
+StatusOr<TabletSchemaPtr> TabletManager::load_and_parse_schema_file(const std::string& path, int64_t schema_id) {
     TabletSchemaPB schema_pb;
     ProtobufFile file(path);
     RETURN_IF_ERROR(file.load(&schema_pb));
+    // The file has no length or checksum, and a protobuf truncated at a field boundary still parses. `id` is
+    // serialized last, so any truncation that parses has lost it. The file is named after `id`, so an intact file
+    // always matches, whichever version wrote it.
+    if (!schema_pb.has_id() || schema_pb.id() != schema_id) {
+        return Status::Corruption(fmt::format(
+                "schema file {} is truncated or corrupted: expected schema id {}, real {}, columns {}", path, schema_id,
+                schema_pb.has_id() ? std::to_string(schema_pb.id()) : "missing", schema_pb.column_size()));
+    }
     auto [schema, inserted] = GlobalTabletSchemaMap::Instance()->emplace(schema_pb);
     if (UNLIKELY(schema == nullptr)) {
         return Status::InternalError("failed to emplace the schema hash map");

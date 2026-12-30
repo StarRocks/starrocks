@@ -39,6 +39,7 @@
 #include "common/flexible_partial_update.h"
 #include "common/logging.h"
 #include "common/runtime_profile.h"
+#include "common/util/debug_util.h"
 #ifdef USE_STAROS
 #include "compute_env/staros/staros_worker.h"
 #include "compute_env/staros/staros_worker_runtime.h"
@@ -649,6 +650,76 @@ TEST_F(LakeTabletsChannelTest, test_adaptive_load_spill_merge) {
         ASSERT_EQ(TStatusCode::OK, response.status().status_code());
         ASSERT_EQ(4, response.tablet_vec_size());
         EXPECT_EQ(std::set<size_t>{adaptive ? 128UL << 20 : 1UL << 30}, target_bytes);
+    }
+}
+
+// With a sort key that differs from the primary key, the spill leaves outdated rows of a key in a segment for the
+// publish to delete, which an older node does not do. So the writers spill only when the version that FE says all alive
+// nodes run is the one of this node. Otherwise every flush writes a segment of its own.
+TEST_F(LakeTabletsChannelTest, test_separate_sort_key_spill_needs_common_node_version) {
+    // Every write fills a memtable, so the two writes below are two flushes.
+    lake::ConfigResetGuard<int64_t> write_buffer_guard(&config::write_buffer_size, 1);
+    for (int64_t tablet_id : {10086, 10087, 10088, 10089}) {
+        auto metadata = new_tablet_metadata(tablet_id);
+        auto* schema = metadata->mutable_schema();
+        schema->set_keys_type(PRIMARY_KEYS);
+        // A table with a single INT key takes the spill with this encoding only.
+        schema->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+        schema->mutable_column(1)->set_aggregation("REPLACE");
+        schema->add_sort_key_idxes(1);
+        metadata->set_enable_persistent_index(true);
+        metadata->set_persistent_index_type(PersistentIndexTypePB::CLOUD_NATIVE);
+        ASSERT_OK(_tablet_manager->put_tablet_metadata(*metadata));
+    }
+
+    constexpr int kNumKeys = 10;
+    const std::vector<std::pair<std::string, bool>> cases = {
+            {"", false}, {"another-version", false}, {get_short_version(), true}};
+    for (const auto& [common_node_version, spills] : cases) {
+        SCOPED_TRACE("common_node_version: '" + common_node_version + "'");
+        const int64_t txn_id = next_id();
+        auto open_request = _open_request;
+        open_request.set_num_senders(1);
+        open_request.set_txn_id(txn_id);
+        if (!common_node_version.empty()) {
+            open_request.mutable_lake_tablet_params()->set_common_node_version(common_node_version);
+        }
+        TabletsChannelKey key{UniqueId::gen_uid().to_proto(), 0, kIndexId};
+        auto tablets_channel = new_lake_tablets_channel(_load_channel.get(), _tablet_manager.get(), key,
+                                                        _load_channel->mem_tracker(), _root_profile.get());
+        ASSERT_OK(tablets_channel->open(open_request, &_open_response, _schema_param, false));
+
+        // The same keys twice.
+        for (int i = 0; i < 2; i++) {
+            auto c0 = Int32Column::create();
+            auto c1 = Int32Column::create();
+            PTabletWriterAddChunkRequest request;
+            for (int k = 0; k < kNumKeys; k++) {
+                c0->append(k);
+                c1->append(k + i * kNumKeys);
+                request.add_tablet_ids(10086);
+                request.add_partition_ids(10);
+            }
+            Chunk chunk({std::move(c0), std::move(c1)}, Chunk::SlotHashMap{{0, 0}, {1, 1}});
+            request.set_index_id(kIndexId);
+            request.set_sender_id(0);
+            request.set_eos(i == 1);
+            request.set_packet_seq(i);
+            request.set_timeout_ms(60000);
+            ASSIGN_OR_ABORT(auto chunk_pb, serde::ProtobufChunkSerde::serialize(chunk));
+            request.mutable_chunk()->Swap(&chunk_pb);
+            PTabletWriterAddBatchResult response;
+            bool close_channel = false;
+            tablets_channel->add_chunk(&chunk, request, &response, &close_channel);
+            ASSERT_EQ(TStatusCode::OK, response.status().status_code()) << response.status().DebugString();
+        }
+
+        ASSIGN_OR_ABORT(auto txn_log, _tablet_manager->get_txn_log(10086, txn_id));
+        const auto& op_write = txn_log->op_write();
+        EXPECT_EQ(2 * kNumKeys, op_write.rowset().num_rows());
+        EXPECT_EQ(spills ? 1 : 2, op_write.rowset().segment_metas_size());
+        EXPECT_EQ(spills ? 1 : 0, op_write.ssts_size());
+        EXPECT_EQ(spills ? 1 : 0, op_write.seg_delvecs_size());
     }
 }
 

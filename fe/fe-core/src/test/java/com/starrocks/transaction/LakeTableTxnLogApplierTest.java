@@ -14,6 +14,8 @@
 
 package com.starrocks.transaction;
 
+import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.starrocks.alter.reshard.ReshardingPhysicalPartition;
 import com.starrocks.alter.reshard.SplitTabletJob;
@@ -35,6 +37,9 @@ import com.starrocks.lake.compaction.PartitionStatistics;
 import com.starrocks.lake.compaction.Quantiles;
 import com.starrocks.proto.TabletStatPB;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.optimizer.base.ColumnIdentifier;
+import com.starrocks.sql.optimizer.statistics.CacheDictManager;
+import com.starrocks.sql.optimizer.statistics.ColumnDict;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.thrift.TStorageMedium;
 import mockit.Invocation;
@@ -45,10 +50,14 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
@@ -98,9 +107,50 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
                 boolean hasIdentity = identities != null && !identities.isEmpty();
                 Mockito.verify(manager).updateGlobalDict(table, a, 100L, 200L, hasIdentity ? 0L : null);
                 Mockito.verify(manager).updateGlobalDict(table, b, 101L, 200L, hasIdentity ? -7L : null);
+                Mockito.verify(manager).removeGlobalDictsNotValidatedBy(table, List.of(a, b));
                 Mockito.verifyNoMoreInteractions(manager);
             }
         }
+    }
+
+    // On a shared-data table the version time is set at publish, so loads become visible in version order, but a
+    // load that was not checked against the dict still must not let a later checked one revalidate it.
+    @Test
+    public void testALoadNotCheckedAgainstTheDictDropsIt() {
+        LakeTable table = buildLakeTable();
+        ColumnId column = table.getFullSchema().get(0).getColumnId();
+        CacheDictManager manager = new CacheDictManager();
+        AsyncLoadingCache<ColumnIdentifier, Optional<ColumnDict>> cache =
+                Deencapsulation.getField(manager, "dictStatistics");
+        ColumnIdentifier columnIdentifier = new ColumnIdentifier(tableId, column);
+        try (MockedStatic<IDictManager> mocked = Mockito.mockStatic(IDictManager.class)) {
+            mocked.when(IDictManager::getInstance).thenReturn(manager);
+            cache.put(columnIdentifier, CompletableFuture.completedFuture(Optional.of(new ColumnDict(
+                    ImmutableMap.of(ByteBuffer.wrap("a".getBytes(StandardCharsets.UTF_8)), 1), 100L))));
+
+            // Checked against the dict: kept, at the load's version.
+            publishLoad(table, newTransactionState(), 2, 200L, List.of(column));
+            Assertions.assertEquals(200L, cache.synchronous().getIfPresent(columnIdentifier).get().getVersion());
+
+            // Compaction adds no values: kept.
+            publishLoad(table, newCompactionTransactionState(), 3, 300L, List.of());
+            Assertions.assertTrue(cache.asMap().containsKey(columnIdentifier));
+
+            // Not checked against it: dropped.
+            publishLoad(table, newTransactionState(), 4, 400L, List.of());
+            Assertions.assertFalse(cache.asMap().containsKey(columnIdentifier));
+        }
+    }
+
+    private void publishLoad(LakeTable table, TransactionState state, long version, long versionTime,
+                             List<ColumnId> validColumns) {
+        state.setTransactionStatus(TransactionStatus.VISIBLE);
+        List<Long> collectedVersions = validColumns.stream().map(c -> 100L).toList();
+        PartitionCommitInfo partitionCommitInfo = new PartitionCommitInfo(physicalPartitionId, version, versionTime,
+                List.of(), validColumns, collectedVersions);
+        TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+        tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+        new LakeTableTxnLogApplier(table).applyVisibleLog(state, tableCommitInfo, /*unused*/null);
     }
 
     @Test

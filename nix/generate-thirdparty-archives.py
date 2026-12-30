@@ -55,10 +55,9 @@ ARCHIVE_EXCLUDES = {
     "GCS_CONNECTOR",
     "JDK",
     "JINDOSDK",
-    # paimon-cpp's bundled deps are downloaded by its own cmake at build
-    # time, which cannot work inside the sandboxed (no-network) Nix build.
+    # Prebuilt binary payloads; excluded from the source-based Nix build.
+    "LANCE",
     "PAIMON_CPP",
-    "PAIMON_LUMINA",
     "PPROF",
     "STARCACHE",
     "TENANN",
@@ -74,6 +73,7 @@ PACKAGE_EXCLUDES = {
     "gcs_connector",
     "google_cloud_cpp",
     "jdk",
+    "lance",
     "nlohmann_json",
     "paimon_cpp",
     "pprof",

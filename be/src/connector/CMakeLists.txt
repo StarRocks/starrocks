@@ -134,12 +134,24 @@ if ("${WITH_PAIMON_CPP}" STREQUAL "ON" AND NOT "${MAKE_TEST}" STREQUAL "ON" AND 
             hive/paimon/paimon_blob_converter.cpp
     )
     set_target_properties(starrocks_paimon PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # The glibc wrappers in starrocks_be have hidden visibility, so this shared library needs its own copy.
+    if (WITH_GLIBC_COMPAT)
+        target_sources(starrocks_paimon PRIVATE ${SRC_DIR}/common/glibc_compat.c)
+        set_source_files_properties(${SRC_DIR}/common/glibc_compat.c
+                PROPERTIES LANGUAGE C COMPILE_OPTIONS "-std=gnu11")
+    endif()
     # WRAP_LINKER_FLAGS keeps __cxa_throw/__floattidf wrapping consistent with
     # the executable; the __wrap_* definitions resolve from it at dlopen.
     # fmt is linked in directly: libfmt.a is built with hidden visibility, so
     # the executable's copy is absent from its .dynsym and cannot satisfy the
     # shim at dlopen time. fmt is stateless, so a second copy is harmless.
     target_link_libraries(starrocks_paimon PRIVATE ${WRAP_LINKER_FLAGS} ${DEP_SANITIZE_LIBS} paimon fmt)
+    # Link libstdc++ statically (matching starrocks_be) so the GCC 14 build
+    # toolchain does not stamp GLIBCXX_3.4.30+/CXXABI_1.3.15 references onto
+    # libstarrocks_paimon.so that older distro libstdc++.so.6 (e.g. Rocky 9)
+    # cannot satisfy at dlopen() time. Keep libgcc_s.so.1 dynamic so stack
+    # unwinding across libpaimon*.so shares one unwinder.
+    target_link_options(starrocks_paimon PRIVATE -static-libstdc++)
     # The paimon plugin libraries register themselves through load-time
     # constructors and export nothing the shim references, so an as-needed
     # link silently drops their DT_NEEDED entries and paimon ends up with no

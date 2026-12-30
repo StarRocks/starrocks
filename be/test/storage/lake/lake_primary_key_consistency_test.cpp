@@ -476,6 +476,7 @@ public:
                                                    .set_mem_tracker(_mem_tracker.get())
                                                    .set_schema_id(_tablet_schema->id())
                                                    .set_slot_descriptors(&_slot_pointers)
+                                                   .set_allow_separate_sort_key_spill(_allow_spill)
                                                    .set_profile(&_dummy_runtime_profile)
                                                    .build());
         RETURN_IF_ERROR(delta_writer->open());
@@ -554,6 +555,7 @@ public:
                                                    .set_mem_tracker(_mem_tracker.get())
                                                    .set_schema_id(_tablet_schema->id())
                                                    .set_slot_descriptors(&_slot_pointers)
+                                                   .set_allow_separate_sort_key_spill(_allow_spill)
                                                    .set_profile(&_dummy_runtime_profile)
                                                    .build());
         RETURN_IF_ERROR(delta_writer->open());
@@ -647,6 +649,7 @@ public:
                                                    .set_mem_tracker(_mem_tracker.get())
                                                    .set_schema_id(_tablet_schema->id())
                                                    .set_slot_descriptors(&_slot_pointers)
+                                                   .set_allow_separate_sort_key_spill(_allow_spill)
                                                    .set_merge_condition(merge_condition)
                                                    .set_profile(&_dummy_runtime_profile)
                                                    .build());
@@ -682,6 +685,7 @@ public:
                                                        .set_mem_tracker(_mem_tracker.get())
                                                        .set_schema_id(_tablet_schema->id())
                                                        .set_slot_descriptors(&_slot_pointers)
+                                                       .set_allow_separate_sort_key_spill(_allow_spill)
                                                        .set_profile(&_dummy_runtime_profile)
                                                        .build());
             RETURN_IF_ERROR(delta_writer->open());
@@ -721,6 +725,7 @@ public:
                                                    .set_mem_tracker(_mem_tracker.get())
                                                    .set_schema_id(_tablet_schema->id())
                                                    .set_slot_descriptors(&_slot_pointers)
+                                                   .set_allow_separate_sort_key_spill(_allow_spill)
                                                    .set_profile(&_dummy_runtime_profile)
                                                    .build());
         RETURN_IF_ERROR(delta_writer->open());
@@ -870,6 +875,7 @@ protected:
     std::shared_ptr<TabletSchema> _tablet_schema;
     std::shared_ptr<Schema> _schema;
     int64_t _partition_id = next_id();
+    const bool _allow_spill = GetParam().allow_separate_sort_key_spill;
     std::vector<SlotDescriptor> _slots;
     std::vector<SlotDescriptor*> _slot_pointers;
     std::vector<SlotDescriptor> _partial_slots;
@@ -925,6 +931,10 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(PrimaryKeyParam{.persistent_index_type = PersistentIndexTypePB::CLOUD_NATIVE},
                           // ORDER BY != PK: separate sort key (c1, c2) exercises the
                           // load-spill + unsort-SST-writer + op-aware merge path.
+                          PrimaryKeyParam{.persistent_index_type = PersistentIndexTypePB::CLOUD_NATIVE,
+                                          .separate_sort_key = true,
+                                          .allow_separate_sort_key_spill = true},
+                          // ORDER BY != PK, with a segment per flush, as while the nodes run different versions.
                           PrimaryKeyParam{.persistent_index_type = PersistentIndexTypePB::CLOUD_NATIVE,
                                           .separate_sort_key = true}));
 

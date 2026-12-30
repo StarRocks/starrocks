@@ -293,6 +293,13 @@ struct TOlapTableSink {
     // merge task is then cut at 1/tasks of the bytes the tablet has spilled, no less than min_bytes and no
     // more than the CN's load_spill_max_merge_bytes, which is where it is cut without this field.
     303: optional TAdaptiveLoadSpillMerge adaptive_load_spill_merge
+
+    // Shared-data primary key tables only: the version that all alive BEs and CNs have reported in their
+    // heartbeats. Not set when they run different versions, as in a rolling upgrade, or when the version of
+    // one of them is unknown. A CN writes what an older CN cannot publish only when this is its own version.
+    // It is a version instead of a flag because FE learns only from the next heartbeat that a node has been
+    // restarted on another version.
+    306: optional string common_node_version
 }
 
 struct TSchemaTableSink {
@@ -349,7 +356,8 @@ struct TIcebergTableSink {
     17: optional i32 parquet_compression_level
     // Explicit data-page version for Parquet data files. Unset uses the BE default (v1).
     18: optional string parquet_data_page_version
-    // Field 19 is reserved for parquet_page_row_limit.
+    // Explicit max rows per Parquet data page. Unset uses the Arrow writer default (20000).
+    19: optional i32 parquet_page_row_limit
     // Per-column Parquet compression for data files. Unset when no Iceberg
     // write.parquet.compression-codec.column.* / compression-level.column.* properties are set.
     20: optional map<string, Types.TCompressionType> parquet_column_compression_codec

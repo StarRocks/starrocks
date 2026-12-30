@@ -34,6 +34,18 @@ public interface Journal {
     // Get the newest journal id 
     long getMaxJournalId();
 
+    // Get the newest journal id that is committed on this node. getMaxJournalId() may count a journal that is still being
+    // written and can be aborted.
+    default long getLastCommittedJournalId() throws JournalException {
+        return getMaxJournalId();
+    }
+
+    // Whether this node, which is not the leader, has received every journal that it knew the leader had committed when this
+    // was called for the first time.
+    default boolean hasReceivedLeaderJournals() {
+        return true;
+    }
+
     // Return (oldest journal id, newest journal id).
     default Pair<Long, Long> getJournalIdRange() {
         List<Long> databaseNames = getDatabaseNames();

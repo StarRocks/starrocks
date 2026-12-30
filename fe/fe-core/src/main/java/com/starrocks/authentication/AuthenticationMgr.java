@@ -25,6 +25,7 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.PrintableMap;
+import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.persist.AlterUserInfo;
 import com.starrocks.persist.CreateUserInfo;
 import com.starrocks.persist.EditLog;
@@ -42,9 +43,11 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.CreateUserStmt;
 import com.starrocks.sql.ast.DropUserStmt;
+import com.starrocks.sql.ast.UserAuthOption;
 import com.starrocks.sql.ast.UserRef;
 import com.starrocks.sql.ast.group.CreateGroupProviderStmt;
 import com.starrocks.sql.ast.group.DropGroupProviderStmt;
+import com.starrocks.sql.parser.NodePosition;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -415,6 +418,41 @@ public class AuthenticationMgr {
                             userProperty.update(finalUpdateInfo);
                         }
                     });
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    /**
+     * Whether the built-in root user uses native authentication and has no password.
+     */
+    public boolean isRootPasswordUnset() {
+        readLock();
+        try {
+            UserAuthenticationInfo info = userToAuthenticationInfo.get(UserIdentity.ROOT);
+            return info != null && AuthPlugin.Server.MYSQL_NATIVE_PASSWORD.name().equalsIgnoreCase(info.getAuthPlugin())
+                    && (info.getPassword() == null || info.getPassword().length == 0);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    /**
+     * Sets the native password of the built-in root user, given as a hash, unless root got a password in the meantime.
+     *
+     * @return whether the password was set
+     */
+    public boolean initRootPassword(String passwordHash) {
+        UserAuthenticationInfo info = new UserAuthenticationInfo(UserRef.ROOT,
+                new UserAuthOption(null, passwordHash, false, NodePosition.ZERO));
+        writeLock();
+        try {
+            if (!isRootPasswordUnset()) {
+                return false;
+            }
+            GlobalStateMgr.getCurrentState().getEditLog().logAlterUser(new AlterUserInfo(UserIdentity.ROOT, info),
+                    wal -> userToAuthenticationInfo.put(UserIdentity.ROOT, info));
+            return true;
         } finally {
             writeUnlock();
         }

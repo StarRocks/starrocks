@@ -932,6 +932,99 @@ TEST_F(AggregateTest, test_decimal_multi_distinct_sum) {
     }
 }
 
+// merge() of multi_distinct_* receives two formats: the raw bytes of one value (convert_to_serialize_format, used by
+// streaming pre-aggregation and the _state functions) and a serialized hash set (serialize_to_column). It has to tell
+// them apart for every key width, including DECIMAL256, whose raw value is longer than the smallest hash set.
+template <LogicalType LT, LogicalType SumLT>
+static void check_multi_distinct_merge_formats(FunctionContext* ctx, const char* sum_name,
+                                               const std::function<MutableColumnPtr()>& create_column,
+                                               const std::vector<RunTimeCppType<LT>>& values) {
+    using ColumnType = RunTimeColumnType<LT>;
+    using SumType = RunTimeCppType<SumLT>;
+
+    auto make_column = [&](const std::vector<RunTimeCppType<LT>>& input) {
+        auto column = create_column();
+        for (const auto& value : input) {
+            down_cast<ColumnType*>(column.get())->append(value);
+        }
+        return ColumnPtr(std::move(column));
+    };
+
+    const AggregateFunction* count = get_aggregate_function("multi_distinct_count", LT, TYPE_BIGINT, false);
+    const AggregateFunction* sum = get_aggregate_function(sum_name, LT, SumLT, false);
+    ASSERT_NE(nullptr, count);
+    ASSERT_NE(nullptr, sum);
+
+    auto check = [&](const Column* serde, int64_t expected_count, const SumType& expected_sum) {
+        auto count_state = ManagedAggrState::create(ctx, count);
+        auto sum_state = ManagedAggrState::create(ctx, sum);
+        for (size_t i = 0; i < serde->size(); ++i) {
+            count->merge(ctx, serde, count_state->state(), i);
+            sum->merge(ctx, serde, sum_state->state(), i);
+        }
+        auto count_result = Int64Column::create();
+        count->finalize_to_column(ctx, count_state->state(), count_result.get());
+        ASSERT_EQ(expected_count, count_result->get_data()[0]);
+
+        MutableColumnPtr sum_result;
+        if constexpr (lt_is_decimal<SumLT>) {
+            sum_result = RunTimeColumnType<SumLT>::create(decimal_precision_limit<SumType>, 0);
+        } else {
+            sum_result = RunTimeColumnType<SumLT>::create();
+        }
+        sum->finalize_to_column(ctx, sum_state->state(), sum_result.get());
+        ASSERT_TRUE(expected_sum == down_cast<RunTimeColumnType<SumLT>*>(sum_result.get())->get_data()[0]);
+    };
+
+    // one raw value
+    for (size_t i = 0; i < values.size(); ++i) {
+        SCOPED_TRACE("raw value #" + std::to_string(i));
+        MutableColumnPtr serde = BinaryColumn::create();
+        count->convert_to_serialize_format(ctx, {make_column({values[i]})}, 1, serde);
+        ASSERT_NO_FATAL_FAILURE(check(serde.get(), 1, SumType(values[i])));
+    }
+
+    // an empty hash set, a one-element hash set, the hash set of all values, then every raw value again
+    SCOPED_TRACE("hash sets and raw values");
+    MutableColumnPtr serde = BinaryColumn::create();
+    for (const auto& input : {std::vector<RunTimeCppType<LT>>{}, {values[0]}, values}) {
+        auto state = ManagedAggrState::create(ctx, count);
+        auto column = make_column(input);
+        const Column* raw_column = column.get();
+        for (size_t i = 0; i < input.size(); ++i) {
+            count->update(ctx, &raw_column, state->state(), i);
+        }
+        count->serialize_to_column(ctx, state->state(), serde.get());
+    }
+    MutableColumnPtr raw = BinaryColumn::create();
+    count->convert_to_serialize_format(ctx, {make_column(values)}, values.size(), raw);
+    serde->append(*raw, 0, raw->size());
+
+    SumType expected_sum{};
+    for (const auto& value : values) {
+        expected_sum += value;
+    }
+    ASSERT_NO_FATAL_FAILURE(check(serde.get(), values.size(), expected_sum));
+}
+
+TEST_F(AggregateTest, test_multi_distinct_merge_decimal256_raw_value) {
+    // The low 64 bits of a raw value must never be read as an element count: they are zero for the first two values,
+    // small for the next two, and huge for the others.
+    const std::vector<int256_t> values = {int256_t(1) << 64,  int256_t(0),          int256_t(1),
+                                          int256_t(5),        int256_t(-3),         int256_t(20000000000002L),
+                                          int256_t(1) << 200, -(int256_t(1) << 200)};
+    check_multi_distinct_merge_formats<TYPE_DECIMAL256, TYPE_DECIMAL256>(
+            ctx, "decimal_multi_distinct_sum", [] { return Decimal256Column::create(76, 0); }, values);
+}
+
+TEST_F(AggregateTest, test_multi_distinct_merge_narrow_raw_value) {
+    check_multi_distinct_merge_formats<TYPE_INT, TYPE_BIGINT>(ctx, "multi_distinct_sum",
+                                                              [] { return Int32Column::create(); }, {0, 1, 5, -3});
+    check_multi_distinct_merge_formats<TYPE_LARGEINT, TYPE_LARGEINT>(
+            ctx, "multi_distinct_sum", [] { return Int128Column::create(); },
+            {int128_t(1) << 64, int128_t(0), int128_t(5), int128_t(-3)});
+}
+
 TEST_F(AggregateTest, test_window_funnel) {
     std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_DATETIME_DESC, TYPE_INT_DESC,
                                              TypeDescriptor::from_logical_type(TYPE_ARRAY)};
@@ -1437,6 +1530,64 @@ TEST_F(AggregateTest, test_percentile_cont_date_merge_empty_partial) {
         // sorted: 01-01 .. 01-06; rate 0.4 -> u = 2.0, rate 0.9 -> u = 4.5
         ASSERT_EQ(rate == 0.4 ? DateValue::create(2020, 1, 3) : DateValue::create(2020, 1, 5), result->get_data()[0]);
     }
+}
+
+// Merges every row as a partial of its own, which is what streaming pre-aggregation sends when it passes rows through.
+template <LogicalType LT>
+static void check_percentile_cont_merged_rows(const std::vector<RunTimeCppType<LT>>& rows, double rate,
+                                              const RunTimeCppType<LT>& expected) {
+    SCOPED_TRACE("rows = " + std::to_string(rows.size()) + ", rate = " + std::to_string(rate));
+    const TypeDescriptor type = TypeDescriptor::from_logical_type(LT);
+    std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context({type, TYPE_DOUBLE_DESC}, type));
+    const AggregateFunction* func = get_aggregate_function("percentile_cont", LT, LT, false);
+    ASSERT_NE(nullptr, func);
+
+    auto data_column = RunTimeColumnType<LT>::create();
+    for (const auto& row : rows) {
+        data_column->append(row);
+    }
+    Columns src = {std::move(data_column), ColumnHelper::create_const_column<TYPE_DOUBLE>(rate, rows.size())};
+    MutableColumnPtr serde_column = BinaryColumn::create();
+    func->convert_to_serialize_format(local_ctx.get(), src, rows.size(), serde_column);
+
+    auto state = ManagedAggrState::create(local_ctx.get(), func);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        func->merge(local_ctx.get(), serde_column.get(), state->state(), i);
+    }
+    auto result = RunTimeColumnType<LT>::create();
+    func->finalize_to_column(local_ctx.get(), state->state(), result.get());
+    ASSERT_EQ(1, result->size());
+    EXPECT_EQ(expected, result->get_data()[0]);
+}
+
+TEST_F(AggregateTest, test_percentile_cont_merge_single_row) {
+    const auto date = DateValue::create(2024, 2, 29);
+    const auto datetime = TimestampValue::create(2024, 2, 29, 12, 34, 56, 123456);
+    for (double rate : {0.0, 0.5, 1.0}) {
+        check_percentile_cont_merged_rows<TYPE_DOUBLE>({5.5}, rate, 5.5);
+        check_percentile_cont_merged_rows<TYPE_DATE>({date}, rate, date);
+        check_percentile_cont_merged_rows<TYPE_DATETIME>({datetime}, rate, datetime);
+    }
+}
+
+TEST_F(AggregateTest, test_percentile_cont_merge_two_and_three_rows) {
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({3, 1}, 0, 1);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({3, 1}, 0.75, 2.5);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({3, 1}, 1, 3);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({4, 1, 2}, 0, 1);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({4, 1, 2}, 0.75, 3);
+    check_percentile_cont_merged_rows<TYPE_DOUBLE>({4, 1, 2}, 1, 4);
+
+    const std::vector<DateValue> dates = {DateValue::create(2024, 1, 11), DateValue::create(2024, 1, 1)};
+    check_percentile_cont_merged_rows<TYPE_DATE>(dates, 0, dates[1]);
+    check_percentile_cont_merged_rows<TYPE_DATE>(dates, 0.5, DateValue::create(2024, 1, 6));
+    check_percentile_cont_merged_rows<TYPE_DATE>(dates, 1, dates[0]);
+
+    const std::vector<TimestampValue> datetimes = {TimestampValue::create(2024, 1, 1, 0, 0, 10),
+                                                   TimestampValue::create(2024, 1, 1, 0, 0, 0)};
+    check_percentile_cont_merged_rows<TYPE_DATETIME>(datetimes, 0, datetimes[1]);
+    check_percentile_cont_merged_rows<TYPE_DATETIME>(datetimes, 0.5, TimestampValue::create(2024, 1, 1, 0, 0, 5));
+    check_percentile_cont_merged_rows<TYPE_DATETIME>(datetimes, 1, datetimes[0]);
 }
 
 TEST_F(AggregateTest, test_percentile_disc) {

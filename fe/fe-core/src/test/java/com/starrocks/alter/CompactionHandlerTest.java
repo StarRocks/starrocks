@@ -216,10 +216,12 @@ public class CompactionHandlerTest {
                 compactTable("range_agg", "(k1 int, v1 int sum)", "AGGREGATE KEY(k1) ORDER BY(k1)", "", true));
     }
 
+    /** UNSHARE completes tablet by tablet, so it does not need the partition-wide compaction of file bundling. */
     @Test
-    public void testRangeTableWithoutFileBundlingKeepsManualCompact() throws Exception {
-        Assertions.assertEquals(PartitionStatistics.CompactionPriority.MANUAL_COMPACT,
-                compactTable("range_dup_unbundled", "(k1 int, v1 int)", "ORDER BY(k1)",
-                        ", 'file_bundling' = 'false'", true));
+    public void testRangeTablesWithoutFileBundlingRouteToUnshare() throws Exception {
+        for (String clauses : List.of("ORDER BY(k1)", RANGE_PK_CLAUSES)) {
+            Assertions.assertEquals(PartitionStatistics.CompactionPriority.UNSHARE,
+                    compactTable("range_unbundled", "(k1 int, v1 int)", clauses, ", 'file_bundling' = 'false'", true));
+        }
     }
 }

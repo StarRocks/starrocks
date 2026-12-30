@@ -139,7 +139,8 @@ public:
                              GlobalDictByNameMaps* global_dicts, bool is_multi_statements_txn, bool multi_node_write,
                              std::shared_ptr<const TabletSchema> tablet_schema, bool force_build_vector_index_inline,
                              std::shared_ptr<FlatJsonConfig> flat_json_config, bool enable_tablet_write_log,
-                             std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge)
+                             std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge,
+                             bool allow_separate_sort_key_spill)
             : _tablet_manager(tablet_manager),
               _tablet_id(tablet_id),
               _txn_id(txn_id),
@@ -166,7 +167,8 @@ public:
               _force_build_vector_index_inline(force_build_vector_index_inline),
               _flat_json_config(std::move(flat_json_config)),
               _enable_tablet_write_log(enable_tablet_write_log),
-              _adaptive_load_spill_merge(adaptive_load_spill_merge) {}
+              _adaptive_load_spill_merge(adaptive_load_spill_merge),
+              _allow_separate_sort_key_spill(allow_separate_sort_key_spill) {}
 
     ~DeltaWriterImpl() = default;
 
@@ -423,6 +425,8 @@ private:
     // be_tablet_write_log even when config::enable_tablet_write_log is off.
     bool _enable_tablet_write_log = false;
     std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
+    // See DeltaWriterBuilder::set_allow_separate_sort_key_spill.
+    bool _allow_separate_sort_key_spill = false;
 
     // Record the time when DeltaWriter is opened
     int64_t _begin_time_ms = 0;
@@ -490,15 +494,18 @@ const DictColumnsValidMap* DeltaWriterImpl::global_dict_columns_valid_info() con
 //    WHY: Condition merge requires reading old values during ingestion, which conflicts with spilling
 // 2. Partial updates are involved
 //    WHY: Partial updates need to merge with existing data, requiring all columns in memory
-// 3. Separate sort keys are used AND eager PK-index build is NOT supported for this schema
+// 3. Separate sort keys are used AND eager PK-index build is NOT supported for this schema, or the
+//    caller does not allow the spill
 //    Note: separate-sort-key tables normally DO spill -- the spill orders the merge output by the
 //    sort key (primary keys are not adjacent), so duplicate primary keys are resolved by the unsort
-//    SST writer, which runs under eager build. Spilling is disabled only for the narrow case where
-//    eager build is unavailable (V1 single non-VARCHAR/CHAR key, or metadata not yet cached), because
-//    there is then no unsort SST writer to resolve dups and lazy publish rebuild would tie-break by
-//    sort-key order instead of flush order. In that case the load falls back to the non-spill memtable
-//    path, which is correct: for PK tables the memtable sorts by primary key and removes duplicates
-//    first, then re-sorts by the sort key (see MemTable::_sort).
+//    SST writer, which runs under eager build. Spilling is disabled in two cases:
+//    - Eager build is unavailable (V1 single non-VARCHAR/CHAR key): there is then no unsort SST writer
+//      to resolve dups and lazy publish rebuild would tie-break by sort-key order instead of flush order.
+//    - A node too old to delete the rows that the unsort SST writer reports as duplicates may publish the
+//      load, see DeltaWriterBuilder::set_allow_separate_sort_key_spill.
+//    In both cases the load falls back to the non-spill memtable path, which is correct: for PK tables
+//    the memtable sorts by primary key and removes duplicates first, then re-sorts by the sort key (see
+//    MemTable::_sort).
 //
 // For non-PK tables: Always allow spilling if globally enabled (no special constraints)
 bool DeltaWriterImpl::should_enable_load_spill() const {
@@ -506,7 +513,8 @@ bool DeltaWriterImpl::should_enable_load_spill() const {
            (_tablet_schema->keys_type() != KeysType::PRIMARY_KEYS ||
             ((config::ignore_merge_condition_inside_same_transaction || _merge_condition.empty()) &&
              !is_partial_update() &&
-             (!_tablet_schema->has_separate_sort_key() || pk_index_eager_build_supported(*_tablet_schema))));
+             (!_tablet_schema->has_separate_sort_key() ||
+              (_allow_separate_sort_key_spill && pk_index_eager_build_supported(*_tablet_schema)))));
 }
 
 Status DeltaWriterImpl::build_schema_and_writer() {
@@ -1436,70 +1444,20 @@ StatusOr<TxnLogPtr> DeltaWriterImpl::finish_with_txnlog(DeltaWriterFinishMode mo
     return txn_log;
 }
 
+// Give every row a new id, also a row whose key exists: publish replaces it with the id of the old row. Which keys
+// exist is only known at publish. The index of this CN can miss a delete published on another CN, or one published
+// after this write, and a row left with the id 0 for a key that is then gone has no id to take: publish drops it.
 Status DeltaWriterImpl::fill_auto_increment_id(Chunk& chunk) {
-    ASSIGN_OR_RETURN(auto tablet, _tablet_manager->get_tablet(_tablet_id));
-    // 1. get pk column from chunk
-    vector<uint32_t> pk_columns;
-    pk_columns.reserve(_write_schema->num_key_columns());
-    for (size_t i = 0; i < _write_schema->num_key_columns(); i++) {
-        pk_columns.push_back((uint32_t)i);
-    }
-    Schema pkey_schema = ChunkHelper::convert_schema(_write_schema, pk_columns);
-    MutableColumnPtr pk_column;
-    ASSIGN_OR_RETURN(auto pk_encoding_type, _tablet_schema->primary_key_encoding_type_or_error());
-    if (!PrimaryKeyEncoder::create_column(pkey_schema, &pk_column, pk_encoding_type).ok()) {
-        CHECK(false) << "create column for primary key encoder failed";
-    }
-    auto col = pk_column->clone();
-
-    PrimaryKeyEncoder::encode(pkey_schema, chunk, 0, chunk.num_rows(), col.get(), pk_encoding_type);
-    MutableColumns upserts;
-    upserts.resize(1);
-    upserts[0] = std::move(col);
-
-    std::vector<uint64_t> rss_rowid_map(upserts[0]->size(), (uint64_t)((uint32_t)-1) << 32);
-    std::vector<std::vector<uint64_t>*> rss_rowids;
-    rss_rowids.resize(1);
-    rss_rowids[0] = &rss_rowid_map;
-
-    // 2. probe index
-    auto metadata = _tablet_manager->get_latest_cached_tablet_metadata(_tablet_id);
-    Status st;
-    if (metadata != nullptr) {
-        st = tablet.primary_key_mgr()->get_rowids_from_pkindex(tablet.id(), metadata->version(), upserts, &rss_rowids,
-                                                               true);
-    }
-
-    Filter filter;
-    uint32_t gen_num = 0;
-    // There are two cases we should allocate full id for this chunk for simplicity:
-    // 1. We can not get the tablet meta from cache.
-    // 2. fail in seeking index
-    if (metadata != nullptr && st.ok()) {
-        for (unsigned long v : rss_rowid_map) {
-            uint32_t rssid = v >> 32;
-            if (rssid == (uint32_t)-1) {
-                filter.emplace_back(1);
-                ++gen_num;
-            } else {
-                filter.emplace_back(0);
-            }
-        }
-    } else {
-        gen_num = rss_rowid_map.size();
-        filter.resize(gen_num, 1);
-    }
-
-    // 3. fill the non-existing rows
-    std::vector<int64_t> ids(gen_num);
-    RETURN_IF_ERROR(StorageEngine::instance()->get_next_increment_id_interval(_table_id, gen_num, ids));
+    const size_t num_rows = chunk.num_rows();
+    std::vector<int64_t> ids(num_rows);
+    RETURN_IF_ERROR(StorageEngine::instance()->get_next_increment_id_interval(_table_id, num_rows, ids));
 
     for (int i = 0; i < _write_schema->num_columns(); i++) {
         const TabletColumn& tablet_column = _write_schema->column(i);
         if (tablet_column.is_auto_increment()) {
             auto* column = chunk.get_column_raw_ptr_by_index(i);
             auto* int64_column = down_cast<Int64Column*>(column);
-            RETURN_IF_ERROR(int64_column->fill_range(ids, filter));
+            RETURN_IF_ERROR(int64_column->fill_range(ids, Filter(num_rows, 1)));
             break;
         }
     }
@@ -1774,7 +1732,8 @@ StatusOr<DeltaWriterBuilder::DeltaWriterPtr> DeltaWriterBuilder::build() {
             _db_id, _table_id, _immutable_tablet_size, _mem_tracker, _max_buffer_size, _schema_id, _partial_update_mode,
             _flexible_partial_update, _column_to_expr_value, _load_id, _profile, _bundle_writable_file_context,
             _global_dicts, _is_multi_statements_txn, _multi_node_write, _tablet_schema,
-            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log, _adaptive_load_spill_merge);
+            _force_build_vector_index_inline, _flat_json_config, _enable_tablet_write_log, _adaptive_load_spill_merge,
+            _allow_separate_sort_key_spill);
     return std::make_unique<DeltaWriter>(impl);
 }
 

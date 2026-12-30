@@ -33,17 +33,22 @@ from starrocks.engine.interfaces import ReflectedMVState, ReflectedTableKeyInfo,
 class ReflectionTableDefaults(ReflectionDefaults):
     """StarRocks table reflection default values management."""
 
-    # StarRocks default properties that are automatically set
-    # Note: These values should match StarRocks documentation defaults
-    # Different defaults for different run modes
+    # Properties StarRocks fills in when a table does not set them. Different defaults for
+    # different run modes.
+    #
+    # Autogenerate never resets one of these when the model omits it: many depend on the
+    # StarRocks version or FE config (default_replication_num, default_automatic_bucket_size,
+    # ...), so a hardcoded value cannot tell a user-set value from one StarRocks filled in.
+    # The values here are only used when the model sets a property the database does not
+    # report, as the database's effective value and as the downgrade target.
     _DEFAULT_PROPERTIES = {
         'compression': 'LZ4',
         'fast_schema_evolution': 'true',
         'replicated_storage': 'true',
         'storage_format': 'DEFAULT',
         # FE default_automatic_bucket_size: 4294967296 before 4.0, 1073741824 from 4.0 (#63168).
-        # Version- and config-dependent, and a table keeps its value across upgrades, so it is
-        # also in _SKIP_IMPLICIT_RESET_PROPERTIES.
+        # Only reported for RANDOM-distributed tables, and there only when positive (0 is
+        # omitted); see _UNREPORTED_PROPERTY_REASONS.
         'bucket_size': '4294967296',
         'storage_medium': 'HDD',
 
@@ -51,9 +56,17 @@ class ReflectionTableDefaults(ReflectionDefaults):
         'enable_persistent_index': 'true',
         # tables_config only records this when explicitly set to false; absent means true.
         # Must be 'true' here: ALTER SET true clears the override (→ absent) → decodes back
-        # to 'true', converging. Also in _SKIP_IMPLICIT_RESET_PROPERTIES so an unmanaged
-        # DB value never triggers a spurious reset.
+        # to 'true', converging.
         'enable_statistic_collect_on_first_load': 'true',
+
+        # Only reported when they differ from these values (OlapTable.getProperties).
+        'write_quorum': 'MAJORITY',
+        'compaction_strategy': 'DEFAULT',  # 4.0+
+        'enable_load_profile': 'false',
+        'enable_statistic_auto_collect': 'true',  # 4.0.17+ and 4.1.7+
+        'mutable_bucket_num': '0',
+        'primary_index_cache_expire_sec': '0',  # PRIMARY KEY tables only; see _UNREPORTED_PROPERTY_REASONS
+        'storage_type': 'column',
         # 'bloom_filter_columns': None,
         # 'colocate_with': None,
     }
@@ -65,14 +78,31 @@ class ReflectionTableDefaults(ReflectionDefaults):
         'replication_num': '1',  # Different for shared-data
     }, **_DEFAULT_PROPERTIES}
 
-    # Properties never implicitly reset when absent from metadata. Needed for properties
-    # whose DB representation is asymmetric (e.g. only stored when false), or whose default
-    # depends on the StarRocks version or FE config, so a missing metadata entry should leave
-    # the DB value alone rather than reset it to the default.
-    _SKIP_IMPLICIT_RESET_PROPERTIES: frozenset = frozenset({
-        'enable_statistic_collect_on_first_load',
-        'bucket_size',
+    # Properties StarRocks may not report even when the CREATE set them, mapped to why. When the
+    # metadata sets one to a non-default value and the database does not report it, the table
+    # cannot hold it, so autogenerate warns instead of generating an ALTER that would fail or
+    # repeat on every run.
+    _UNREPORTED_PROPERTY_REASONS: dict = {
+        'storage_format': 'StarRocks never reports it',
+        'bucket_size': 'StarRocks only reports it for RANDOM-distributed tables',
+        'enable_persistent_index': 'StarRocks only reports it for PRIMARY KEY tables',
+        'primary_index_cache_expire_sec': 'StarRocks only reports it for PRIMARY KEY tables',
+    }
+
+    # Enum-valued properties StarRocks accepts in any case but reports in its own case.
+    _CASE_INSENSITIVE_PROPERTIES: frozenset = frozenset({
+        'compaction_strategy',
+        'compression',
+        'persistent_index_type',
+        'storage_format',
+        'storage_medium',
+        'storage_type',
+        'write_quorum',
     })
+
+    # Values StarRocks stores under another name, keyed by property and then by the lowercase
+    # value given, mapped to the lowercase value StarRocks reports instead.
+    _VALUES_STORED_AS: dict = {}
 
     # Default table options
     # engine -> key -> comment -> partition -> distribution -> order by -> properties
@@ -139,11 +169,23 @@ class ReflectionTableDefaults(ReflectionDefaults):
             return cls._DEFAULT_PROPERTIES_SHARED_NOTHING
 
     @classmethod
-    def skip_implicit_reset_properties(cls) -> set:
-        """Property names (lowercase) that must never be implicitly reset to their default
-        when absent from the metadata. See ``_SKIP_IMPLICIT_RESET_PROPERTIES``.
+    def unreported_property_reason(cls, key: str) -> Optional[str]:
+        """Why StarRocks may not report property ``key`` (lowercase), or None if it always
+        reports it once set. See ``_UNREPORTED_PROPERTY_REASONS``.
         """
-        return cls._SKIP_IMPLICIT_RESET_PROPERTIES
+        return cls._UNREPORTED_PROPERTY_REASONS.get(key)
+
+    @classmethod
+    def normalize_property_value(cls, key: str, value: Optional[str]) -> Optional[str]:
+        """Normalize a property value for comparison: booleans and the enums in
+        ``_CASE_INSENSITIVE_PROPERTIES`` compare case-insensitively, and a value in
+        ``_VALUES_STORED_AS`` compares as the value StarRocks stores it as.
+        """
+        if value is None:
+            return None
+        if key in cls._CASE_INSENSITIVE_PROPERTIES or value.lower() in ('true', 'false'):
+            value = value.lower()
+        return cls._VALUES_STORED_AS.get(key, {}).get(value, value)
 
 
 class ReflectionViewDefaults(ReflectionTableDefaults):
@@ -189,6 +231,9 @@ class ReflectionMVDefaults(ReflectionViewDefaults):
     """Central place for materialized view reflection default values and normalization."""
 
     _DEFAULT_PROPERTIES = {
+        # The DDL leaves it out unless it was set; StarRocks then uses CHECKED
+        # (QueryRewriteConsistencyMode.defaultForExternalTable).
+        "force_external_table_query_rewrite": "CHECKED",
         "mv_rewrite_staleness_second": "0",
         "storage_medium": "HDD",
     }
@@ -201,6 +246,21 @@ class ReflectionMVDefaults(ReflectionViewDefaults):
         'replication_num': '1',  # Different for shared-data
     }, **_DEFAULT_PROPERTIES}
 
+    # StarRocks accepts these in any case; it reports query_rewrite_consistency and
+    # force_external_table_query_rewrite uppercased, the others as written.
+    _CASE_INSENSITIVE_PROPERTIES: frozenset = ReflectionViewDefaults._CASE_INSENSITIVE_PROPERTIES | {
+        'force_external_table_query_rewrite',
+        'partition_refresh_strategy',
+        'query_rewrite_consistency',
+        'refresh_mode',
+    }
+
+    # The CREATE MATERIALIZED VIEW docs give force_external_table_query_rewrite as true or false,
+    # which StarRocks stores as CHECKED or DISABLE (TableProperty.analyzeExternalTableQueryRewrite).
+    _VALUES_STORED_AS: dict = {
+        'force_external_table_query_rewrite': {'true': 'checked', 'false': 'disable'},
+    }
+
     # Properties that information_schema.tables_config omits for materialized views, and which
     # must therefore be read from the PROPERTIES clause of the CREATE MATERIALIZED VIEW ddl.
     # Without this, such a property looks absent on the reflected side while being present in
@@ -212,6 +272,9 @@ class ReflectionMVDefaults(ReflectionViewDefaults):
     # merging them in would warn about an unmanaged database value on every autogenerate.
     _DDL_ONLY_PROPERTY_KEYS: frozenset = frozenset({
         'colocate_with',
+        'force_external_table_query_rewrite',
+        'query_rewrite_consistency',
+        'refresh_mode',
     })
 
     @classmethod

@@ -1,0 +1,211 @@
+-- name: test_string_null_text_default
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+    k INT NOT NULL,
+    v INT
+) PRIMARY KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 10), (2, 20);
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN (s_text VARCHAR(10) NULL DEFAULT 'NULL', n_text VARCHAR(10) NOT NULL DEFAULT 'NULL', j_text JSON NULL DEFAULT 'NULL', s_null VARCHAR(10) NULL DEFAULT NULL);
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+SELECT k, v, s_text, s_text IS NULL, s_text = 'NULL', n_text, j_text, j_text IS NULL, s_null, s_null IS NULL FROM t ORDER BY k;
+-- result:
+1	10	NULL	0	1	NULL	"NULL"	0	None	1
+2	20	NULL	0	1	NULL	"NULL"	0	None	1
+-- !result
+SELECT count(*) FROM t WHERE s_text = 'NULL';
+-- result:
+2
+-- !result
+SELECT count(*) FROM t WHERE s_text IS NULL;
+-- result:
+0
+-- !result
+SELECT count(*) FROM t WHERE s_null IS NULL;
+-- result:
+2
+-- !result
+SET partial_update_mode = 'row';
+-- result:
+-- !result
+INSERT INTO t (k, v) VALUES (3, 30);
+-- result:
+-- !result
+INSERT INTO t (k, v) VALUES (1, 11);
+-- result:
+-- !result
+SET partial_update_mode = 'column';
+-- result:
+-- !result
+INSERT INTO t (k, v) VALUES (4, 40);
+-- result:
+-- !result
+SET partial_update_mode = 'auto';
+-- result:
+-- !result
+SET enable_insert_partial_update = false;
+-- result:
+-- !result
+INSERT INTO t (k, v) VALUES (5, 50);
+-- result:
+-- !result
+SET enable_insert_partial_update = true;
+-- result:
+-- !result
+SELECT k, v, s_text, s_text IS NULL, n_text, j_text, s_null FROM t ORDER BY k;
+-- result:
+1	11	NULL	0	NULL	"NULL"	None
+2	20	NULL	0	NULL	"NULL"	None
+3	30	NULL	0	NULL	"NULL"	None
+4	40	NULL	0	NULL	"NULL"	None
+5	50	NULL	0	NULL	"NULL"	None
+-- !result
+SELECT count(*) FROM t WHERE s_text = 'NULL' AND n_text = 'NULL' AND s_null IS NULL;
+-- result:
+5
+-- !result
+CREATE TABLE tj (
+    k INT NOT NULL,
+    v INT
+) PRIMARY KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO tj VALUES (1, 10);
+-- result:
+-- !result
+ALTER TABLE tj ADD COLUMN j JSON NULL DEFAULT '{"a": "NULL", "b": 7}';
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+INSERT INTO tj VALUES (2, 20, '{"a": "NULL", "b": 7}');
+-- result:
+-- !result
+SELECT k, get_json_string(j, '$.a'), get_json_string(j, '$.a') IS NULL FROM tj ORDER BY k;
+-- result:
+1	NULL	0
+2	NULL	0
+-- !result
+SELECT k, get_json_int(j, '$.a'), get_json_int(j, '$.b') FROM tj ORDER BY k;
+-- result:
+1	None	7
+2	None	7
+-- !result
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_string_null_text_default_compaction @cloud
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+    k INT NOT NULL,
+    v INT
+) PRIMARY KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 10);
+-- result:
+-- !result
+INSERT INTO t VALUES (2, 20);
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN (s_text VARCHAR(10) NULL DEFAULT 'NULL', n_text VARCHAR(10) NOT NULL DEFAULT 'NULL', s_null VARCHAR(10) NULL DEFAULT NULL);
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+INSERT INTO t VALUES (3, 30, 'x', 'z', 'y');
+-- result:
+-- !result
+SELECT k, v, s_text, s_text IS NULL, n_text, s_null FROM t ORDER BY k;
+-- result:
+1	10	NULL	0	NULL	None
+2	20	NULL	0	NULL	None
+3	30	x	0	z	y
+-- !result
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_string_null_text_default_key_column @cloud
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+    k1 INT NOT NULL,
+    k2 VARCHAR(20) NOT NULL,
+    v INT
+) UNIQUE KEY(k1, k2)
+DISTRIBUTED BY HASH(k1) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20);
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN k3 VARCHAR(10) KEY NULL DEFAULT 'NULL' AFTER k2;
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+SELECT k1, k2, k3, k3 IS NULL, v FROM t ORDER BY k1;
+-- result:
+1	a	None	1	10
+2	b	None	1	20
+-- !result
+INSERT INTO t VALUES (1, 'a', NULL, 11);
+-- result:
+-- !result
+SELECT k1, k2, k3, k3 IS NULL, v FROM t ORDER BY k1, v;
+-- result:
+1	a	None	1	11
+2	b	None	1	20
+-- !result
+ALTER TABLE t ADD COLUMN k4 VARCHAR(10) KEY NOT NULL DEFAULT 'NULL' AFTER k3;
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+SELECT k1, k2, k3, k4, k4 = 'NULL', v FROM t ORDER BY k1, v;
+-- result:
+1	a	None	NULL	1	11
+2	b	None	NULL	1	20
+-- !result
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP

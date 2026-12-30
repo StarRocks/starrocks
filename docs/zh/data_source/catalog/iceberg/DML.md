@@ -144,6 +144,10 @@ PARTITION (par_col1=<value> [, par_col2=<value>...])
 
 对于 Parquet 数据文件，StarRocks 特有的表属性 `write.parquet.encoding.column.<col>` 用于指定该列在不使用字典时的值编码。可选值为 `PLAIN`、`DELTA_BINARY_PACKED`、`DELTA_LENGTH_BYTE_ARRAY`、`DELTA_BYTE_ARRAY` 和 `BYTE_STREAM_SPLIT`（不区分大小写）。设置该属性会禁用该列的字典编码，因为 Arrow 仅在字典关闭时才会应用所选编码。无效的编码名称，或与该列 Parquet 物理类型不兼容的编码，会导致写入失败。未设置时，StarRocks 保持字典编码并以 PLAIN 作为回退。此属性不用于配置位置删除文件。其他引擎会忽略该属性。`items.element` 等嵌套 Iceberg 名称会映射为 Parquet 叶子路径 `items.list.element`。
 
+### Parquet 数据页行数限制
+
+对于 Parquet 数据文件，Iceberg 表属性 `write.parquet.page-row-limit` 接受正整数。数据页会在达到该行数或 `write.parquet.page-size-bytes` 时关闭，以先到者为准。无效值会导致写入失败。未设置时，StarRocks 使用写入器默认值 20,000 行。此属性不用于配置位置删除文件。
+
 ## DELETE
 
 您可以使用 DELETE 语句根据指定条件从 Iceberg 表中删除数据。此功能在 StarRocks v4.1 及更高版本中受支持。`WITH` 子句、`USING` 子句和 `FOR VERSION AS OF` 自 v4.2 起支持。必须指定 WHERE 子句，且不支持 PARTITION 子句。

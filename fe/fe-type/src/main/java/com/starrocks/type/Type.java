@@ -35,6 +35,8 @@
 package com.starrocks.type;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 
 /**
  * Abstract class describing an Impala data type (scalar/complex type).
@@ -74,6 +76,40 @@ public abstract class Type implements Cloneable {
     // Maximum nesting depth of a type. This limit may be changed after running more
     // performance tests.
     public static int MAX_NESTING_DEPTH = 15;
+
+    // Types that can be a distribution, key or sort key column. This is an allowlist, so a new type is unsupported
+    // until it is added here. The BE encodes these columns with an order-preserving KeyCoder and can crash without
+    // one, so a type added here must also have a key coder in the BE (key_coder.cpp).
+    private static final ImmutableSet<PrimitiveType> KEY_COLUMN_TYPES = Sets.immutableEnumSet(
+            PrimitiveType.BOOLEAN,
+            PrimitiveType.TINYINT,
+            PrimitiveType.SMALLINT,
+            PrimitiveType.INT,
+            PrimitiveType.BIGINT,
+            PrimitiveType.LARGEINT,
+            PrimitiveType.DECIMALV2,
+            PrimitiveType.DECIMAL32,
+            PrimitiveType.DECIMAL64,
+            PrimitiveType.DECIMAL128,
+            PrimitiveType.DECIMAL256,
+            PrimitiveType.DATE,
+            PrimitiveType.DATETIME,
+            PrimitiveType.CHAR,
+            PrimitiveType.VARCHAR,
+            PrimitiveType.VARBINARY);
+
+    // Types that can have a bloom filter index. This is an allowlist, so a new type is unsupported until it is
+    // added here. A type added here must also be in APPLY_FOR_BLOOMFILTER_TYPE of the BE (olap_type_infra.h).
+    private static final ImmutableSet<PrimitiveType> BLOOM_FILTER_TYPES = Sets.immutableEnumSet(
+            PrimitiveType.SMALLINT,
+            PrimitiveType.INT,
+            PrimitiveType.BIGINT,
+            PrimitiveType.LARGEINT,
+            PrimitiveType.DECIMALV2,
+            PrimitiveType.DATE,
+            PrimitiveType.DATETIME,
+            PrimitiveType.CHAR,
+            PrimitiveType.VARCHAR);
 
     /**
      * The output of this is stored directly in the hive metastore as the column type.
@@ -345,13 +381,7 @@ public abstract class Type implements Cloneable {
 
     public boolean canDistributedBy() {
         // TODO(mofei) support distributed by for JSON
-        // Allow VARBINARY as distribution key.
-        // A distribution / key / sort-key column is encoded on the BE via an order-preserving
-        // KeyCoder, so its type must have a registered key coder. TIME has none (it is a compute-only
-        // double, not a storable/encodable column type) and would crash the BE short-key encoder, so
-        // exclude it here alongside the other non-encodable types.
-        return !isComplexType() && !isFloatingPointType() && !isOnlyMetricType() && !isJsonType()
-                && !isFunctionType() && !isVariantType() && !isFileType() && !isTime() && !isGeoType();
+        return KEY_COLUMN_TYPES.contains(getPrimitiveType());
     }
 
     public boolean canBeWindowFunctionArgumentTypes() {
@@ -367,8 +397,7 @@ public abstract class Type implements Cloneable {
     }
 
     public boolean supportBloomFilter() {
-        return isScalarType() && !isFloatingPointType() && !isTinyint() && !isBoolean() && !isDecimalV3() &&
-                !isJsonType() && !isOnlyMetricType() && !isFunctionType() && !isBinaryType() && !isGeoType();
+        return BLOOM_FILTER_TYPES.contains(getPrimitiveType());
     }
 
     public boolean supportZoneMap() {

@@ -248,7 +248,7 @@ public class CompactionMgrTest {
             Assertions.assertTrue(compactionManager.choosePartitionsToCompact(new HashSet<>()).isEmpty());
 
             // Once the request is dropped back to DEFAULT, the next trigger is a new request and runs at once.
-            compactionManager.resetPriority(partition);
+            compactionManager.resetPriority(partition, PartitionStatistics.CompactionPriority.UNSHARE);
             compactionManager.triggerUnshareCompaction(partition);
             Assertions.assertEquals(1, compactionManager.choosePartitionsToCompact(new HashSet<>()).size());
         } finally {
@@ -283,7 +283,7 @@ public class CompactionMgrTest {
             compactionManager.triggerUnshareCompaction(partition);
             compactionManager.triggerUnshareCompaction(partition);
             // Once the request has run (or been dropped) its priority is reset, so the next trigger is a new request.
-            compactionManager.resetPriority(partition);
+            compactionManager.resetPriority(partition, PartitionStatistics.CompactionPriority.UNSHARE);
             compactionManager.triggerUnshareCompaction(partition);
         } finally {
             Configurator.setLevel(CompactionMgr.class.getName(), oldLevel);
@@ -438,7 +438,7 @@ public class CompactionMgrTest {
 
     /**
      * A priority-carrying request that is abandoned before it starts must not leave the marker behind.
-     * The scheduler's own reset only covers partitions that reached runningCompactions, and ScoreSelector
+     * The scheduler's own reset only covers partitions whose compaction started, and ScoreSelector
      * admits any non-DEFAULT priority regardless of score or cooldown -- so a marker left on a partition
      * that never starts gets it reselected and refused every cycle, and its ordinary compaction never
      * resumes.
@@ -453,14 +453,14 @@ public class CompactionMgrTest {
         Assertions.assertEquals(PartitionStatistics.CompactionPriority.UNSHARE,
                 compactionMgr.getStatistics(partition).getPriority());
 
-        compactionMgr.resetPriority(partition);
+        compactionMgr.resetPriority(partition, PartitionStatistics.CompactionPriority.UNSHARE);
         Assertions.assertEquals(PartitionStatistics.CompactionPriority.DEFAULT,
                 compactionMgr.getStatistics(partition).getPriority(),
                 "an abandoned UNSHARE request must not keep the partition at a non-default priority");
 
         // Unknown partitions are a no-op rather than an error: the scheduler may drop a request for a
         // partition the manager has already forgotten.
-        compactionMgr.resetPriority(new PartitionIdentifier(9, 9, 9));
+        compactionMgr.resetPriority(new PartitionIdentifier(9, 9, 9), PartitionStatistics.CompactionPriority.UNSHARE);
     }
 
     @Test

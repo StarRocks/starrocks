@@ -41,6 +41,7 @@ public class VariableVarConverters {
         CONVERTERS.put(SessionVariable.INSERT_MAX_FILTER_RATIO, new InsertMaxFilterRatioConverter());
         CONVERTERS.put(SessionVariable.CUSTOM_SESSION_NAME, new CustomSessionNameConverter());
         CONVERTERS.put(SessionVariable.PAIMON_READER_MODE, new PaimonReaderModeConverter());
+        CONVERTERS.put(SessionVariable.THRIFT_PLAN_PROTOCOL, new ThriftPlanProtocolConverter());
     }
 
     public static String convert(String varName, String value) throws DdlException {
@@ -81,6 +82,19 @@ public class VariableVarConverters {
             } catch (IllegalArgumentException e) {
                 throw new DdlException("paimon_reader_mode only supports AUTO, JNI, or NATIVE");
             }
+        }
+    }
+
+    // Check and normalize var `thrift_plan_protocol`. BE matches the lower-case name exactly and parses any other
+    // name as binary, so the stored name must be one that BE recognizes.
+    public static class ThriftPlanProtocolConverter implements VariableVarConverterI {
+        @Override
+        public String convert(String value) throws DdlException {
+            String protocol = value.toLowerCase(Locale.ROOT);
+            if (protocol.equals("binary") || protocol.equals("compact") || protocol.equals("json")) {
+                return protocol;
+            }
+            throw new DdlException("thrift_plan_protocol only supports binary, compact, or json");
         }
     }
 

@@ -619,4 +619,227 @@ TEST_F(MemLimitedChunkQueueTest, test_concurrent_load_flush) {
     }
 }
 
+// Regression test: an async load or flush IOError must unblock can_pop() and can_push()
+// so the pipeline calls pop()/push() and surfaces the error instead of hanging forever.
+TEST_F(MemLimitedChunkQueueTest, test_io_error_unblocks_can_pop_and_can_push) {
+    MemLimitedChunkQueue::Options options;
+    options.block_size = 1024 * 32;
+    options.memory_limit = 1024 * 32;
+    // Allow 2 chunks before flush, then hit producer backpressure on the 3rd chunk (96KB)
+    // so can_push() is genuinely false before the async IOError is injected.
+    options.max_unconsumed_bytes = 1024 * 96;
+    options.block_manager = dummy_block_mgr.get();
+    MemLimitedChunkQueue queue(&dummy_runtime_state, 1, options);
+    DeferOp drain([&]() {
+        while (queue.has_pending_io_tasks()) {
+            bthread_usleep(1000);
+        }
+    });
+    ASSERT_OK(queue.init_metrics(&dummy_runtime_profile));
+    queue.open_consumer(0);
+    queue.open_producer();
+
+    AutoIncChunkBuilder builder;
+    ASSERT_TRUE(queue.can_push());
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_TRUE(queue.can_push());
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_FALSE(queue.can_push());
+    wait_flush_task_done(queue);
+    ASSERT_FALSE(queue._head->in_mem);
+
+    // Push a 3rd chunk to hit max_unconsumed_bytes backpressure -> can_push() must be false.
+    ASSERT_TRUE(queue.can_push());
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_FALSE(queue.can_push());
+
+    // Simulate an async IO failure recorded by the load/flush worker thread.
+    queue._update_io_task_status(Status::IOError("simulated spill load failure"));
+
+    // Both consumer (head block not in_mem) and backpressured producer must wake immediately.
+    ASSERT_TRUE(queue.can_pop(0));
+    auto pop_res = queue.pop(0);
+    ASSERT_TRUE(pop_res.status().is_io_error()) << pop_res.status();
+    EXPECT_NE(pop_res.status().message().find("simulated spill load failure"), std::string::npos);
+
+    ASSERT_TRUE(queue.can_push());
+    auto push_st = queue.push(builder.get_next());
+    ASSERT_TRUE(push_st.is_io_error()) << push_st;
+}
+
+namespace {
+class ZeroByteInputStream final : public io::InputStream {
+public:
+    StatusOr<int64_t> read(void* data, int64_t count) override { return 0; }
+    Status skip(int64_t count) override { return Status::OK(); }
+};
+
+class TruncatedReadBlockReader final : public spill::BlockReader {
+public:
+    TruncatedReadBlockReader(const spill::Block* block, const spill::BlockReaderOptions& options)
+            : spill::BlockReader(block, options) {}
+    std::string debug_string() override { return _block->debug_string(); }
+    const spill::Block* block() const override { return _block; }
+};
+
+class TruncatedReadSpillBlock final : public spill::Block {
+public:
+    explicit TruncatedReadSpillBlock(size_t logical_size) { _size = logical_size; }
+    Status append(const std::vector<Slice>& data) override { return Status::OK(); }
+    Status flush() override { return Status::OK(); }
+    StatusOr<std::unique_ptr<io::InputStreamWrapper>> get_readable() const override {
+        return std::make_unique<io::InputStreamWrapper>(std::make_unique<ZeroByteInputStream>());
+    }
+    std::shared_ptr<spill::BlockReader> get_reader(const spill::BlockReaderOptions& options) override {
+        return std::make_shared<TruncatedReadBlockReader>(this, options);
+    }
+    std::string debug_string() const override { return "TruncatedReadSpillBlock"; }
+    bool try_acquire_sizes(size_t size) override { return true; }
+};
+} // namespace
+
+// Regression test: when reading a non-empty spilled block hits an unexpected 0-byte EOF,
+// _load() and _update_io_task_status() must convert EndOfFile into IOError so downstream
+// MultiCastLocalExchangeSourceOperator never mistakes it for normal EOS and drops data.
+TEST_F(MemLimitedChunkQueueTest, test_unexpected_eof_on_load_surfaces_as_io_error) {
+    MemLimitedChunkQueue::Options options;
+    options.block_size = 1024 * 32;
+    options.memory_limit = 1024 * 32;
+    options.max_unconsumed_bytes = INT64_MAX;
+    options.block_manager = dummy_block_mgr.get();
+    MemLimitedChunkQueue queue(&dummy_runtime_state, 1, options);
+    DeferOp drain([&]() {
+        while (queue.has_pending_io_tasks()) {
+            bthread_usleep(1000);
+        }
+    });
+    ASSERT_OK(queue.init_metrics(&dummy_runtime_profile));
+    queue.open_consumer(0);
+    queue.open_producer();
+
+    AutoIncChunkBuilder builder;
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_FALSE(queue.can_push());
+    wait_flush_task_done(queue);
+    ASSERT_FALSE(queue._head->in_mem);
+
+    // Replace the flushed spill block with a non-empty block whose underlying reader returns 0 bytes
+    // (causing BlockReader::read_fully() to return Status::EndOfFile).
+    queue._head->block = std::make_shared<TruncatedReadSpillBlock>(16);
+
+    // 1. Direct _load() must convert unexpected EOF into IOError.
+    auto load_st = queue._load(queue._head);
+    ASSERT_TRUE(load_st.is_io_error()) << load_st;
+
+    // 2. End-to-end async load triggered via can_pop(0) must surface IOError, never EndOfFile.
+    ASSERT_FALSE(queue.can_pop(0));
+    while (!queue.can_pop(0)) {
+        bthread_usleep(1000);
+    }
+    auto pop_res = queue.pop(0);
+    ASSERT_FALSE(pop_res.status().is_end_of_file()) << "unexpected EOF must not be mistaken for normal EOS";
+    ASSERT_TRUE(pop_res.status().is_io_error()) << pop_res.status();
+
+    // 3. _update_io_task_status() must ignore OK/subsequent errors and defensively normalize raw EOF to IOError.
+    MemLimitedChunkQueue raw_eof_queue(&dummy_runtime_state, 1, options);
+    raw_eof_queue._update_io_task_status(Status::OK());
+    ASSERT_OK(raw_eof_queue._get_io_task_status());
+    raw_eof_queue._update_io_task_status(Status::EndOfFile("raw eof"));
+    ASSERT_TRUE(raw_eof_queue._get_io_task_status().is_io_error()) << raw_eof_queue._get_io_task_status();
+    raw_eof_queue._update_io_task_status(Status::InternalError("second error should be ignored"));
+    ASSERT_TRUE(raw_eof_queue._get_io_task_status().is_io_error());
+}
+
+// Regression test: when a block is force-flushed between can_pop() and pop(), pop() returns
+// nullptr and must clear consumer_index from reader_mask so the bit is not leaked.
+TEST_F(MemLimitedChunkQueueTest, test_force_flushed_pop_clears_pending_reader) {
+    MemLimitedChunkQueue::Options options;
+    options.block_size = 1024 * 32;
+    options.memory_limit = 1024 * 32;
+    options.max_unconsumed_bytes = INT64_MAX;
+    options.block_manager = dummy_block_mgr.get();
+    MemLimitedChunkQueue queue(&dummy_runtime_state, 2, options);
+    DeferOp drain([&]() {
+        while (queue.has_pending_io_tasks()) {
+            bthread_usleep(1000);
+        }
+    });
+    ASSERT_OK(queue.init_metrics(&dummy_runtime_profile));
+    queue.open_consumer(0);
+    queue.open_consumer(1);
+    queue.open_producer();
+
+    AutoIncChunkBuilder builder;
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_OK(queue.push(builder.get_next()));
+    auto* block0 = queue._head;
+
+    // Fast consumer 0 drains both chunks so unconsumed_bytes == 0 and producer can force-flush block 0.
+    ASSERT_TRUE(queue.can_pop(0));
+    ASSERT_OK(queue.pop(0));
+    ASSERT_TRUE(queue.can_pop(0));
+    ASSERT_OK(queue.pop(0));
+
+    // Slow consumer 1 marks itself as pending reader on block 0 before block 0 is force-flushed.
+    ASSERT_TRUE(queue.can_pop(1));
+    ASSERT_TRUE(block0->has_pending_reader());
+
+    ASSERT_FALSE(queue.can_push());
+    wait_flush_task_done(queue);
+    ASSERT_FALSE(block0->in_mem);
+
+    auto pop_res = queue.pop(1);
+    ASSERT_OK(pop_res.status());
+    ASSERT_EQ(nullptr, pop_res.value());
+    EXPECT_FALSE(block0->has_pending_reader());
+}
+
+// Regression test: closing a consumer after can_pop() marked it as a pending reader on a
+// loaded block must clear its reader_mask bit so subsequent evictions never get stuck.
+TEST_F(MemLimitedChunkQueueTest, test_close_consumer_clears_pending_reader_for_eviction) {
+    MemLimitedChunkQueue::Options options;
+    options.block_size = 1024 * 32;
+    options.memory_limit = 1024 * 32;
+    options.max_unconsumed_bytes = INT64_MAX;
+    options.block_manager = dummy_block_mgr.get();
+    MemLimitedChunkQueue queue(&dummy_runtime_state, 2, options);
+    DeferOp drain([&]() {
+        while (queue.has_pending_io_tasks()) {
+            bthread_usleep(1000);
+        }
+    });
+    ASSERT_OK(queue.init_metrics(&dummy_runtime_profile));
+    queue.open_consumer(0);
+    queue.open_consumer(1);
+    queue.open_producer();
+
+    AutoIncChunkBuilder builder;
+    ASSERT_OK(queue.push(builder.get_next()));
+    ASSERT_OK(queue.push(builder.get_next()));
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_FALSE(queue.can_push());
+        wait_flush_task_done(queue);
+        ASSERT_OK(queue.push(builder.get_next()));
+    }
+
+    // Load block 0 into _loaded_blocks via consumer 1, then close consumer 1 without popping.
+    while (!queue.can_pop(1)) {
+        bthread_usleep(1000);
+    }
+    ASSERT_TRUE(queue._head->in_mem);
+    ASSERT_TRUE(queue._head->has_pending_reader());
+
+    queue.close_consumer(1);
+    EXPECT_FALSE(queue._head->has_pending_reader());
+
+    // Consumer 0 must be able to read through all remaining flushed blocks without eviction failure.
+    for (int i = 0; i < 6; ++i) {
+        while (!queue.can_pop(0)) {
+            bthread_usleep(1000);
+        }
+        ASSERT_OK(queue.pop(0));
+    }
+}
+
 } // namespace starrocks::pipeline

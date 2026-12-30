@@ -794,6 +794,18 @@ public class Config extends ConfigBase {
     public static int meta_delay_toleration_second = 300;    // 5 min
 
     /**
+     * Whether a follower or an observer that has just started waits until it has replayed everything that the leader had
+     * committed when it joined, before it opens its service ports. If it is false, the ports are opened as soon as the
+     * metadata is within *meta_delay_toleration_second*, and the answers of this FE can miss data, without an error, until
+     * it has caught up.
+     * <p>
+     * It is meant for an FE that does not open its ports although the leader is running. The HTTP and MySQL ports are
+     * closed while the FE waits, so it can only be set in fe.conf, for the next start.
+     */
+    @ConfField
+    public static boolean enable_wait_for_leader_journal_on_startup = true;
+
+    /**
      * Interval, in milliseconds, at which a non-leader FE re-evaluates whether its metadata is still
      * fresh enough to serve reads (see *meta_delay_toleration_second*). Values outside [10, 5000] are
      * clamped, because a check that runs less often than every few seconds defeats its own purpose and
@@ -2639,6 +2651,21 @@ public class Config extends ConfigBase {
      */
     @ConfField
     public static boolean enable_auth_check = true;
+
+    @ConfField(comment = "How FE sets the password of the built-in root user while root has none. " +
+            "empty: it does not. generate: it generates a random password and writes it to " +
+            "<meta_dir>/initial_root_password on the FE that is the leader. hash: it uses the hash given by " +
+            "initial_root_password_hash_file or initial_root_password_hash. " +
+            "FE never replaces a password that is set. Set the same mode on all FEs.")
+    public static String initial_root_password_mode = "empty";
+
+    @ConfField(comment = "Path of the file that holds the initial password hash of root, in the format that " +
+            "PASSWORD() returns. Used when initial_root_password_mode is hash.")
+    public static String initial_root_password_hash_file = "";
+
+    @ConfField(sensitive = true, comment = "The initial password hash of root, in the format that PASSWORD() " +
+            "returns. Used when initial_root_password_mode is hash and initial_root_password_hash_file is not set.")
+    public static String initial_root_password_hash = "";
 
     /**
      * If set to false, auth check for StarRocks external table will be disabled. The check

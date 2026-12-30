@@ -17,6 +17,7 @@ package com.starrocks.journal.bdbje;
 
 import com.sleepycat.bind.tuple.TupleBinding;
 import com.sleepycat.je.Database;
+import com.sleepycat.je.DatabaseConfig;
 import com.sleepycat.je.DatabaseEntry;
 import com.sleepycat.je.DatabaseNotFoundException;
 import com.sleepycat.je.Environment;
@@ -24,6 +25,7 @@ import com.sleepycat.je.LockMode;
 import com.sleepycat.je.OperationStatus;
 import com.sleepycat.je.Transaction;
 import com.sleepycat.je.TransactionConfig;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.io.DataOutputBuffer;
@@ -45,6 +47,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
@@ -913,6 +916,65 @@ public class BDBJEJournalTest {
         Assertions.assertEquals(2, journal.getFinalizedJournalId());
         Assertions.assertEquals(4, journal.getMaxJournalId());
         journal.close();
+    }
+
+    @Test
+    @Timeout(60)
+    public void testGetLastCommittedJournalId() throws Exception {
+        DataOutputBuffer buffer = new DataOutputBuffer();
+        Text.writeString(buffer, "petals on a wet black bough");
+
+        int savedLockTimeout = Config.bdbje_lock_timeout_second;
+        Config.bdbje_lock_timeout_second = 0; // no limit, so this test only ends if no lock is waited for
+        String selfNodeHostPort = "127.0.0.1:" + UtFrameUtils.findValidPort();
+        BDBEnvironment environment = new BDBEnvironment(
+                tempDir, "testGetLastCommittedJournalId", selfNodeHostPort, selfNodeHostPort, true);
+        BDBJEJournal journal = new BDBJEJournal(environment);
+        try {
+            BDBEnvironmentTest.setupOrSkip(environment, true);
+            Assertions.assertEquals(-1L, journal.getLastCommittedJournalId());
+
+            journal.open();
+            journal.batchWriteBegin();
+            journal.batchWriteAppend(1, buffer);
+            journal.batchWriteAppend(2, buffer);
+            journal.batchWriteCommit();
+            Assertions.assertEquals(2L, journal.getLastCommittedJournalId());
+
+            // the last database is still empty
+            journal.rollJournal(3);
+            Assertions.assertEquals(2L, journal.getLastCommittedJournalId());
+
+            // Journals of an open transaction do not count, and are not waited for: a follower that has lost its leader
+            // keeps them locked until there is another leader.
+            journal.batchWriteBegin();
+            journal.batchWriteAppend(3, buffer);
+            journal.batchWriteAppend(4, buffer);
+            Assertions.assertEquals(2L, journal.getLastCommittedJournalId());
+            journal.batchWriteCommit();
+            Assertions.assertEquals(4L, journal.getLastCommittedJournalId());
+
+            journal.batchWriteBegin();
+            journal.batchWriteAppend(5, buffer);
+            Assertions.assertEquals(4L, journal.getLastCommittedJournalId());
+            journal.batchWriteAbort();
+            Assertions.assertEquals(4L, journal.getLastCommittedJournalId());
+
+            // the same for a database that is being created
+            Transaction creation = environment.getReplicatedEnvironment().beginTransaction(null, null);
+            Database created = environment.getReplicatedEnvironment().openDatabase(
+                    creation, "5", new DatabaseConfig().setAllowCreate(true).setTransactional(true));
+            try {
+                Assertions.assertEquals(4L, journal.getLastCommittedJournalId());
+            } finally {
+                creation.abort();
+                created.close();
+            }
+        } finally {
+            journal.close();
+            environment.close();
+            Config.bdbje_lock_timeout_second = savedLockTimeout;
+        }
     }
 
     @Test

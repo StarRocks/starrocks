@@ -392,6 +392,8 @@ public class StmtExecutor {
     private Optional<Boolean> isForwardToLeaderOpt = Optional.empty();
     private HttpResultSender httpResultSender;
     private PrepareStmtContext prepareStmtContext = null;
+    // null when the session still has the settings the statement was parsed with
+    private PreparedQuery.ParserSettings parserSettings = null;
     private boolean isInternalStmt = false;
     // Stores the last generated exec plan, used to dump the plan to fe.plan.log on query failure.
     private ExecPlan lastExecPlan = null;
@@ -661,6 +663,11 @@ public class StmtExecutor {
         return parsedStmt;
     }
 
+    // A packet is parsed as a whole, so a SET in it may have changed the settings before this statement runs.
+    void setParserSettings(PreparedQuery.ParserSettings parserSettings) {
+        this.parserSettings = parserSettings;
+    }
+
     public String getPreparedStmtId() {
         // For EXECUTE, either `parsedStmt` is an `ExecuteStmt`, or `prepareStmtContext` has already been set.
         // Initially, `parsedStmt` is an `ExecuteStmt`. After it matches the corresponding `PrepareStmt`, `parsedStmt` is replaced
@@ -902,7 +909,8 @@ public class StmtExecutor {
                                 executeStmt.getStmtName());
                     }
                     PrepareStmt prepareStmt = prepareStmtContext.getStmt();
-                    parsedStmt = prepareStmt.assignValues(executeStmt.getParamsExpr());
+                    parsedStmt = prepareStmtContext.getStmtToExecute(context)
+                            .assignValues(executeStmt.getParamsExpr());
                     parsedStmt.setOrigStmt(originStmt);
 
                     if (prepareStmt.getInnerStmt().isExistQueryScopeHint()) {
@@ -1056,6 +1064,11 @@ public class StmtExecutor {
 
         RecursiveCTEExecutor cteExecutor = null;
         try {
+            if (parsedStmt instanceof PrepareStmt prepareStmt) {
+                // before the hints of the statement change the session
+                prepareStmtContext = new PrepareStmtContext(prepareStmt, context, null,
+                        parserSettings != null ? parserSettings : PreparedQuery.ParserSettings.of(sessionVariableBackup));
+            }
             context.getState().setIsQuery(context.isQueryStmt(parsedStmt));
             if (parsedStmt.isExistQueryScopeHint()) {
                 processQueryScopeHint();
@@ -1941,9 +1954,14 @@ public class StmtExecutor {
         return subStmtExecutors;
     }
 
-    // Because this is called by other thread
-    public void cancel(String cancelledMessage) {
+    // Publish cancellation without waiting on the coordinator's deployment lock. The caller must
+    // still call cancel() to stop dispatched work once it has released the task scheduler lock.
+    public void markCancelled() {
         cancelled = true;
+    }
+
+    public void cancel(String cancelledMessage) {
+        markCancelled();
         if (parsedStmt instanceof DeleteStmt && ((DeleteStmt) parsedStmt).shouldHandledByDeleteHandler()) {
             DeleteStmt deleteStmt = (DeleteStmt) parsedStmt;
             long jobId = deleteStmt.getJobId();
@@ -3395,7 +3413,8 @@ public class StmtExecutor {
         boolean isBinaryRowFormat = context.getCommand() == MysqlCommand.COM_STMT_PREPARE;
         // register prepareStmt
         LOG.debug("add prepared statement {}, isBinaryProtocol {}", prepareStmt.getName(), isBinaryRowFormat);
-        context.putPreparedStmt(prepareStmt.getName(), new PrepareStmtContext(prepareStmt, context, execPlan));
+        prepareStmtContext.setExecPlan(execPlan);
+        context.putPreparedStmt(prepareStmt.getName(), prepareStmtContext);
         if (isBinaryRowFormat) {
             sendStmtPrepareOK(prepareStmt);
         }
@@ -4271,13 +4290,14 @@ public class StmtExecutor {
                 } else {
                     attachment = new InsertTxnCommitAttachment(loadedRows);
                 }
-                VisibleStateWaiter visibleWaiter = transactionMgr.retryCommitOnRateLimitExceeded(
-                        database,
-                        transactionId,
-                        TabletCommitInfo.fromThrift(coord.getCommitInfos()),
-                        TabletFailInfo.fromThrift(coord.getFailInfos()),
-                        attachment,
-                        jobDeadLineMs - System.currentTimeMillis());
+                List<TabletCommitInfo> commitInfos = TabletCommitInfo.fromThrift(coord.getCommitInfos());
+                List<TabletFailInfo> failInfos = TabletFailInfo.fromThrift(coord.getFailInfos());
+                long remainingMs = jobDeadLineMs - System.currentTimeMillis();
+                VisibleStateWaiter visibleWaiter = context.isOptimizeRewrite()
+                        ? transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs, this::isCancelled)
+                        : transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs);
 
                 // A shadow rewrite runs on the alter scheduler thread that runs every other alter job of its kind,
                 // and its job checks a committed rewrite again on later ticks. Waiting until the INSERT deadline

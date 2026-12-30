@@ -1094,6 +1094,39 @@ This topic introduces the following types of FE configurations:
 - Description: Whether a security-integration user may present a JWT as the password of a MySQL login (the `mysql_clear_password` plugin). When set to `true` and such a password has the shape of a JWT, StarRocks first offers it as a token to the JWT and OAuth 2.0 security integrations on `authentication_chain`, and only if none accepts it tries it as a password against the LDAP security integrations. This lets a MySQL client without the `authentication_openid_connect_client` plugin log in through a JWT security integration that shares `authentication_chain` with an LDAP one. When set to `false`, such a password goes straight to the LDAP security integrations. This item applies to the MySQL protocol only: HTTP and Arrow Flight carry a token as `Bearer`, and their `Basic` passwords are never read as tokens. A password that merely looks like a token costs one refused token verification before the password path; the login is counted in the authentication metrics by its final outcome only.
 - Introduced in: v4.2.1
 
+:::product oss enterprise anywhere
+### `initial_root_password_mode`
+
+- Default: empty
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: How the FE sets the password of the `root` user while `root` uses native authentication and has no password. The leader FE applies it before it accepts connections, and never replaces an existing password. Set the same value on all FEs. For the procedure, see [Set the initial password of root](../../user_privs/authentication/native_authentication.md#set-the-initial-password-of-root). Valid values:
+  - `empty`: The FE sets no password.
+  - `generate`: The FE generates a random password and writes it to the file `initial_root_password` in `meta_dir`.
+  - `hash`: The FE uses the password hash specified by `initial_root_password_hash_file` or `initial_root_password_hash`.
+- Introduced in: -
+
+### `initial_root_password_hash_file`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: The path of the file that holds the hash of the initial `root` password, in the format returned by the `password()` function. It takes effect only when `initial_root_password_mode` is `hash`. Set either this item or `initial_root_password_hash`, not both.
+- Introduced in: -
+
+### `initial_root_password_hash`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: The hash of the initial `root` password, in the format returned by the `password()` function. It takes effect only when `initial_root_password_mode` is `hash`. Set either this item or `initial_root_password_hash_file`, not both. `ADMIN SHOW FRONTEND CONFIG` masks the value.
+- Introduced in: -
+
+:::
+
 ### `http_web_page_display_hardware`
 
 - Default: true
@@ -1208,7 +1241,7 @@ This topic introduces the following types of FE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Enables the FE memory tracker subsystem. When `memory_tracker_enable` is set to `true`, `MemoryUsageTracker` periodically scans registered metadata modules, updates the in-memory `MemoryUsageTracker.MEMORY_USAGE` map, logs totals, and causes `MetricRepo` to expose memory usage and object-count gauges in metrics output. Use `memory_tracker_interval_seconds` to control the sampling interval. Enabling this feature helps monitoring and debugging memory consumption but introduces CPU and I/O overhead and additional metric cardinality.
+- Description: Enables periodic sampling of object counts in FE modules and logging of these counts and JVM memory usage. When enabled, the FE can export `starrocks_fe_object_count` and any cached memory estimates as `starrocks_fe_memory_usage`.
 - Introduced in: v3.2.4
 
 ### `memory_tracker_interval_seconds`
@@ -1217,7 +1250,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: Interval in seconds for the FE `MemoryUsageTracker` daemon to poll and record memory usage of the FE process and registered `MemoryTrackable` modules. When `memory_tracker_enable` is set to `true`, the tracker runs on this cadence, updates `MEMORY_USAGE`, and logs aggregated JVM and tracked-module usage.
+- Description: Interval in seconds at which the FE memory tracker samples object counts and logs JVM memory usage when `memory_tracker_enable` is `true`. This setting does not control when the FE estimates memory usage for each module.
 - Introduced in: v3.2.4
 
 ### `mysql_nio_backlog_num`
@@ -1875,6 +1908,15 @@ This topic introduces the following types of FE configurations:
 - Description: When enabled, the FE will perform local evaluation for the system table `task_runs` in `TaskRunsSystemTable.supportFeEvaluation`. FE-side evaluation is only allowed for conjunctive equality predicates comparing a column to a constant and is limited to the columns `QUERY_ID` and `TASK_NAME`. Enabling this improves performance for targeted lookups by avoiding broader scans or additional remote processing; disabling it forces the planner to skip FE evaluation for `task_runs`, which may reduce predicate pruning and affect query latency for those filters.
 - Introduced in: v3.3.13, v3.4.3, v3.5.0
 
+### `enable_wait_for_leader_journal_on_startup`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Whether a follower or observer FE that has just started waits until it has replayed all metadata changes that the leader FE had committed when this FE connected to it, before it opens its service ports. In a shared-data cluster, this includes the metadata of StarMgr. The wait ensures that queries on this FE do not miss data that was already visible before the restart. If the leader FE is lost before this FE has received these changes, this FE waits until a new leader FE is elected. Set this item to `false` only if the FE does not open its service ports although the leader FE is running. For example, on Kubernetes, an FE that was down for a long time may need more time to replay these changes than the startup probe allows, and is then terminated repeatedly. In this case, first increase `startupProbeFailureSeconds` in the StarRocksCluster resource, and set this item to `false` only if that is not enough. If this item is set to `false`, the FE opens its service ports as soon as its metadata is within the delay allowed by `meta_delay_toleration_second`. Until it has replayed these changes, queries on it can miss data without returning an error. The HTTP and MySQL ports are closed during the wait. Therefore, you must set this item in **fe.conf** and restart the FE.
+- Introduced in: v26.3.3, v26.4
+
 ### `heartbeat_mgr_blocking_queue_size`
 
 - Default: 1024
@@ -2004,7 +2046,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: The maximum duration by which the metadata on the follower and observer FEs can lag behind that on the leader FE. Unit: seconds. If this duration is exceeded, the non-leader FEs stops providing services.
+- Description: The maximum duration by which the metadata on the follower and observer FEs can lag behind that on the leader FE. Unit: seconds. If this duration is exceeded, the non-leader FEs stops providing services. A follower or observer FE that has just started can keep its service ports closed even within this duration. For more information, see `enable_wait_for_leader_journal_on_startup`.
 - Introduced in: -
 
 ### `meta_freshness_check_interval_ms`

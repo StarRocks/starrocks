@@ -98,4 +98,13 @@ public class SplitTopNAggregateNullGroupTest extends PlanTestBase {
         assertTrue(splitPlan("stn_not_null").contains("equal join conjunct"),
                 "the split must still happen for the non-nullable table");
     }
+
+    @Test
+    public void testNonDeterministicPredicateIsNotSplit() throws Exception {
+        String sql = "select c0, count(c1) c, sum(c2) from stn_nullable where %s group by c0 order by c desc limit 10";
+        assertTrue(getFragmentPlan(String.format(sql, "c1 > 5")).contains("equal join conjunct"));
+        // the two scans would sample different rows
+        String plan = getFragmentPlan(String.format(sql, "rand() < 0.5"));
+        assertFalse(plan.contains("equal join conjunct"), plan);
+    }
 }

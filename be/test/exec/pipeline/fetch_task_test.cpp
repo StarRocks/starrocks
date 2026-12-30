@@ -26,6 +26,8 @@
 #include <vector>
 
 #include "base/utility/defer_op.h"
+#include "column/chunk.h"
+#include "column/fixed_length_column.h"
 #define private public
 #include "exec/pipeline/fetch_processor.h"
 #undef private
@@ -214,6 +216,34 @@ TEST(FetchTaskTest, submit_remote_rpc_failure_handles_expired_unit) {
     ASSERT_TRUE(wait_task_done(task, 5000));
 
     EXPECT_TRUE(task->is_done());
+}
+
+// The sink driver finishes the sink once and then waits for it to complete. A fetch that fails to start must not leave
+// the sink pending: the query could never end.
+TEST(FetchProcessorTest, failed_fetch_completes_sink) {
+    auto nodes_info = create_nodes_info(reserve_unused_local_port());
+    auto state = create_runtime_state(1);
+    // no fetch task can be created for an unknown type
+    RowPositionDescriptor row_pos_desc(static_cast<RowPositionDescriptor::Type>(100), 1, 1, {2}, {2});
+    phmap::flat_hash_map<TupleId, RowPositionDescriptor*> row_pos_descs;
+    row_pos_descs.emplace(0, &row_pos_desc);
+    phmap::flat_hash_map<SlotId, SlotDescriptor*> slot_descs;
+    auto processor = std::make_shared<FetchProcessor>(100, row_pos_descs, slot_descs, nodes_info);
+    auto profile = std::make_shared<RuntimeProfile>("fetch_processor_test");
+    processor->_build_row_id_chunk_timer = ADD_TIMER(profile, "BuildRowIdChunkTime");
+    processor->_gen_fetch_tasks_timer = ADD_TIMER(profile, "GenFetchTasksTime");
+
+    auto chunk = std::make_shared<Chunk>();
+    auto source_ids = Int32Column::create();
+    source_ids->append(kSourceNodeId);
+    auto row_ids = Int64Column::create();
+    row_ids->append(0);
+    chunk->append_column(std::move(source_ids), 1);
+    chunk->append_column(std::move(row_ids), 2);
+    ASSERT_TRUE(processor->push_chunk(state.get(), chunk).ok());
+
+    ASSERT_FALSE(processor->set_sink_finishing(state.get()).ok());
+    ASSERT_TRUE(processor->is_sink_complete());
 }
 
 } // namespace starrocks::pipeline

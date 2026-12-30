@@ -1,0 +1,40 @@
+-- name: test_load_hll_deserialize
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int, h hll hll_union) aggregate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'column_separator: ,' -H 'columns: k,tmp,h=hll_deserialize(unhex(tmp))' -X PUT --data-binary "$(printf '1,0101675D86AC33FA8CD6\n1,01010B3C52B765A11A2F\n2,00')" ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status'
+-- result:
+0
+Success
+-- !result
+sync;
+-- result:
+-- !result
+select k, hll_cardinality(h) from t order by k;
+-- result:
+1	2
+2	0
+-- !result
+select k, hex(hll_serialize(h)) from t order by k;
+-- result:
+1	01020B3C52B765A11A2F675D86AC33FA8CD6
+2	00
+-- !result
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'column_separator: ,' -H 'columns: k,tmp,h=hll_cardinality(tmp)' -X PUT --data-binary "$(printf '3,00')" ${url}/api/db_${uuid0}/t/_stream_load | jq -r '[.Status, (.Message | contains("hll_hash, hll_empty, or hll_deserialize"))] | @tsv'
+-- result:
+0
+Fail	true
+-- !result
+select count(*) from t;
+-- result:
+2
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result

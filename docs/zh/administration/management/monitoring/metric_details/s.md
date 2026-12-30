@@ -498,9 +498,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## `starrocks_fe_memory_usage`
 
-- 单位：字节或计数
-- 类型：瞬时
-- 描述：表示特定仓库下各种模块的内存统计信息。对于存算一体集群，此项仅监控默认仓库。
+- 单位：字节
+- 类型：瞬时值（Gauge）
+- 标签：`module`、`className`
+- 描述：FE 最近一次估算的内存占用量，按模块和类分别统计。查询 `sys.fe_memory_usage` 或在 FE 本机访问 `/api/memory_usage` 时，FE 按需估算内存占用，也可能复用缓存结果。
+  - 首次估算前，FE 不导出该指标。抓取 `/metrics` 不会触发新的内存估算。
+  - 该指标与 [`starrocks_fe_object_count`](./i-p.md#object_count) 的采样时间可能不同。对象数量变化时，内存估算值可能保持不变。
 
 ## `starrocks_fe_meta_log_count`
 
