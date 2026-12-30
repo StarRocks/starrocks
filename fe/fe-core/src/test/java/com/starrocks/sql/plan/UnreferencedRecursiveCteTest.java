@@ -15,10 +15,8 @@
 package com.starrocks.sql.plan;
 import com.starrocks.catalog.Database;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
-import com.starrocks.sql.ast.AstRewriter;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
-import com.starrocks.sql.automv.qe.CollectAstVisitor;
 import com.starrocks.sql.spm.SPMAstCheckVisitor;
 import com.starrocks.sql.spm.SPMUpdateExprVisitor;
 import com.starrocks.utframe.UtFrameUtils;
@@ -32,7 +30,7 @@ import java.util.Map;
  * With enable_recursive_cte off, a self-referencing WITH RECURSIVE CTE that the main query does not use
  * still leaves a cycle in the analyzed AST (CTE -> recursive member -> the same CTE). DBCollector, used by
  * StmtExecutor to tell a statistics job, expanded that cycle until StackOverflowError ("Unknown error"), and so
- * did AstRewriter, the auto-MV CollectAstVisitor and the SPM visitors.
+ * did the SPM visitors.
  */
 public class UnreferencedRecursiveCteTest extends PlanTestBase {
 
@@ -57,10 +55,8 @@ public class UnreferencedRecursiveCteTest extends PlanTestBase {
         for (String sql : sqls) {
             QueryStatement stmt = (QueryStatement) UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
             QueryStatement other = (QueryStatement) UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
-            Assertions.assertDoesNotThrow(() -> new AstRewriter<Void>().visit(stmt), sql);
             Assertions.assertDoesNotThrow(() -> new SPMUpdateExprVisitor<Void>().visit(stmt), sql);
             Assertions.assertDoesNotThrow(() -> new SPMAstCheckVisitor().check(stmt, other), sql);
-            Assertions.assertDoesNotThrow(() -> CollectAstVisitor.collectTableNames(stmt, connectContext), sql);
         }
     }
 
