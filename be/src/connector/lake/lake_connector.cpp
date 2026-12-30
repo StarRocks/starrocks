@@ -2340,19 +2340,15 @@ StatusOr<int64_t> LakeDataSourceProvider::_compute_splitted_scan_rows() const {
 StatusOr<bool> LakeDataSourceProvider::_could_split_tablet_physically(
         const std::vector<TScanRangeParams>& scan_ranges) const {
     // Keys type needn't merge or aggregate.
-    int64_t version = std::stoll(scan_ranges[0].scan_range.internal_scan_range.version);
-    KeysType keys_type;
-#ifdef BE_TEST
-    ASSIGN_OR_RETURN(
-            auto first_tablet_schema,
-            _tablet_manager->get_tablet_schema(scan_ranges[0].scan_range.internal_scan_range.tablet_id, &version));
-    keys_type = first_tablet_schema->keys_type();
-#else
-    ASSIGN_OR_RETURN(
-            auto first_tablet_schema,
-            _tablet_manager->get_tablet_schema(scan_ranges[0].scan_range.internal_scan_range.tablet_id, &version));
-    keys_type = first_tablet_schema->keys_type();
-#endif
+    const auto& scan_range = scan_ranges[0].scan_range.internal_scan_range;
+    int64_t version = std::stoll(scan_range.version);
+    // Take the keys type from the metadata that _could_tablet_internal_parallel() has just loaded, so that the query
+    // does not depend on the standalone SCHEMA file.
+    auto metadata_or = _tablet_manager->get_tablet_metadata(scan_range.tablet_id, version);
+    if (!metadata_or.ok()) {
+        return as_lake_meta_version_status(scan_range, version, metadata_or.status());
+    }
+    const KeysType keys_type = metadata_or.value()->schema().keys_type();
 
     const auto skip_aggr = _t_lake_scan_node.is_preaggregation;
     bool is_keys_type_matched = keys_type == PRIMARY_KEYS || keys_type == DUP_KEYS ||

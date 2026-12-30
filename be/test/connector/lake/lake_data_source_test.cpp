@@ -721,6 +721,26 @@ TEST_F(LakeGroupedDataSourceTest, rejects_non_pipeline_and_incremental_history) 
     EXPECT_EQ(nullptr, profile.get_child(connector::DataSource::PROFILE_NAME)->get_counter("RangeClipTasks"));
 }
 
+// The split check takes the keys type from tablet metadata, not from get_tablet_schema(), which may read the standalone
+// SCHEMA file. A schema that disagrees with the metadata is planted where get_tablet_schema() looks first.
+TEST_F(LakeDataSourceTest, physical_split_takes_keys_type_from_tablet_metadata) {
+    create_rowsets_for_testing(_tablet_metadata.get(), 2);
+    ASSERT_EQ(DUP_KEYS, _tablet_metadata->schema().keys_type());
+    TabletSchemaPB agg_schema_pb = _tablet_metadata->schema();
+    agg_schema_pb.set_keys_type(AGG_KEYS);
+    _tablet_mgr->metacache()->cache_tablet_schema(TabletManager::tablet_schema_cache_key(_tablet_metadata->id()),
+                                                  TabletSchema::create(agg_schema_pb), 0);
+    ASSIGN_OR_ABORT(auto planted, _tablet_mgr->get_tablet_schema(_tablet_metadata->id()));
+    ASSERT_EQ(AGG_KEYS, planted->keys_type());
+
+    auto plan_node = create_lake_plan_node();
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+    ASSIGN_OR_ABORT(auto could_split,
+                    provider._could_split_tablet_physically(create_scan_ranges({_tablet_metadata.get()})));
+    EXPECT_TRUE(could_split);
+}
+
 TEST_F(LakeDataSourceTest, test_convert_scan_range_to_morsel_queue) {
     create_rowsets_for_testing(_tablet_metadata.get(), 2);
 
