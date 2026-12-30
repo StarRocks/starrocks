@@ -53,12 +53,7 @@ subprojects {
         set("dlf-metastore-client.version", "0.2.14")
         set("dnsjava.version", "3.6.3")
         set("fastutil.version", "8.5.15")
-<<<<<<< HEAD
-        set("gcs.connector.version", "hadoop3-2.2.26")
-=======
-        set("fluss.version", "1.0.0")
         set("gcs.connector.version", "3.0.25")
->>>>>>> f59c769 ([BugFix][CVE] Upgrade gcs-connector to 3.0.25 for CVE-2026-102554 and CVE-2025-55163 (#88648))
         set("grpc.version", "1.76.0")
         set("hadoop.version", "3.4.3")
         set("hbase.version", "2.6.2")
