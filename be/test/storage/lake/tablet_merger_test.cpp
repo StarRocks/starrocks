@@ -382,38 +382,31 @@ protected:
         }
         return nullptr;
     }
-<<<<<<< HEAD
-=======
 
-    // Tablets covering [0, 50) and [50, 100), each with a published position delete whose mask page masks one row.
-    struct PositionDeleteSources {
+    // Tablets covering [0, 50) and [50, 100), each with delete vector files.
+    struct DelvecSources {
         std::vector<TabletMetadataPtr> sources;
         std::vector<std::pair<int32_t, int32_t>> expected_rows;
         std::vector<int32_t> deleted_keys;
     };
 
-    // Each tablet loads keys lower..lower + 9 into segment 1: key k at row k - lower, value 10k. A position delete reads
-    // the rows of keys lower + 1, lower + 3 and lower + 5. Key lower + 3 is then upserted with value 100k, and the
-    // delete is published as version 4. It deletes the rows of lower + 1 and lower + 5. Its mask page masks the stale
-    // row of lower + 3. The index of each tablet then holds the delete's tombstone sstable, whose metadata points at
-    // the mask page.
-    PositionDeleteSources publish_position_delete_sources() {
-        PositionDeleteSources result;
+    // Each tablet loads keys lower..lower + 9 at version 2 with value 10k, upserts key lower + 3 with value 100k at
+    // version 3, and deletes keys lower + 1 and lower + 5 at version 4. The upsert and the delete each write a delete
+    // vector of the first load's segment.
+    DelvecSources publish_delvec_sources() {
+        DelvecSources result;
         for (int32_t lower : {0, 50}) {
             const int64_t tablet_id = next_id();
             put_two_column_pk_tablet(tablet_id, lower, lower + 50);
             std::vector<int32_t> keys(10);
             std::iota(keys.begin(), keys.end(), lower);
-            ASSIGN_OR_ABORT(auto loaded, publish_txns(tablet_id, 1, {write_two_column_load(tablet_id, keys, 10)}));
-            const int64_t position_delete_txn_id = next_id();
-            CHECK_OK(write_position_delete(_tablet_manager.get(), position_delete_txn_id, loaded,
-                                           {{1, {{lower + 1, 1}, {lower + 3, 3}, {lower + 5, 5}}}})
-                             .status());
+            CHECK_OK(publish_txns(tablet_id, 1, {write_two_column_load(tablet_id, keys, 10)}).status());
             CHECK_OK(publish_txns(tablet_id, 2, {write_two_column_load(tablet_id, {lower + 3}, 100)}).status());
-            ASSIGN_OR_ABORT(auto published, publish_txns(tablet_id, 3, {position_delete_txn_id}));
-            const auto& sstables = published->sstable_meta().sstables();
-            EXPECT_TRUE(std::any_of(sstables.begin(), sstables.end(),
-                                    [](const auto& sst) { return sst.tombstone_mask().size() > 0; }));
+            ASSIGN_OR_ABORT(
+                    auto published,
+                    publish_txns(tablet_id, 3,
+                                 {write_two_column_load(tablet_id, {lower + 1, lower + 5}, 10, TOpType::DELETE)}));
+            EXPECT_FALSE(published->delvec_meta().version_to_file().empty());
             result.sources.push_back(published);
             for (int32_t key : keys) {
                 if (key == lower + 1 || key == lower + 5) {
@@ -424,83 +417,6 @@ protected:
             }
         }
         return result;
-    }
-
-    // Checks that the row mask of each position delete's del file in |metadata| points at a mask page of |version|
-    // holding mask id 1, the row of the upserted key. Returns the pages.
-    std::vector<DelvecPagePB> expect_mask_pages(const TabletMetadataPtr& metadata, int64_t version) {
-        std::vector<DelvecPagePB> pages;
-        for (const auto& rowset : metadata->rowsets()) {
-            if (!rowset.position_delete()) continue;
-            for (const auto& del : rowset.del_files()) {
-                EXPECT_EQ(rowset.id(), del.origin_rowset_id());
-                const auto& page = del.row_mask().mask_page();
-                EXPECT_EQ(version, page.version());
-                DelVector mask_delvec;
-                EXPECT_OK(lake::get_del_vec(_tablet_manager.get(), *metadata, page, false, LakeIOOptions{},
-                                            &mask_delvec));
-                EXPECT_EQ(1, mask_delvec.cardinality());
-                EXPECT_TRUE(mask_delvec.roaring() != nullptr && mask_delvec.roaring()->contains(1));
-                pages.push_back(page);
-            }
-        }
-        EXPECT_EQ(2, pages.size());
-        return pages;
-    }
-
-    // Runs |publish| with primary key recovery on. The first load of the primary key index reports a duplicate key, so
-    // the publish recovers the tablet.
-    StatusOr<TabletMetadataPtr> publish_with_recovery(const std::function<StatusOr<TabletMetadataPtr>()>& publish) {
-        lake::ConfigResetGuard<bool> recover_guard(&config::enable_primary_key_recover, true);
-        int index_loads = 0;
-        SyncPoint::GetInstance()->SetCallBack("lake_index_load.1", [&](void* arg) {
-            if (++index_loads == 1) {
-                *static_cast<Status*>(arg) = Status::AlreadyExist("forced primary key recovery");
-            }
-        });
-        SyncPoint::GetInstance()->EnableProcessing();
-        DeferOp clear_sync_point([] {
-            SyncPoint::GetInstance()->ClearCallBack("lake_index_load.1");
-            SyncPoint::GetInstance()->DisableProcessing();
-        });
-        auto published = publish();
-        EXPECT_GE(index_loads, 1);
-        return published;
-    }
-
-    // Checks |merged|, the merge at version 5 of two tablets set up as publish_position_delete_sources() does, step by
-    // step:
-    //   1. the row masks point at mask pages of version 5, and a cold load of the index finds the expected rows;
-    //   2. a write upserts key 1, which the position delete deleted, and deletes key 53, which the upsert kept. Its
-    //      publish is forced into primary key recovery, which reads each mask page through the row masks and writes it
-    //      again into the delete vector file of version 6;
-    //   3. a compaction, then another cold load, keep the rows.
-    void expect_position_deletes_kept_after_merge(const TabletMetadataPtr& merged, PositionDeleteSources sources) {
-        auto& expected_rows = sources.expected_rows;
-        auto& deleted_keys = sources.deleted_keys;
-        const int64_t merged_tablet = merged->id();
-        expect_mask_pages(merged, 5);
-        _primary_key_manager->unload_and_remove_primary_index(merged_tablet);
-        expect_lifecycle_oracle(merged, expected_rows, deleted_keys);
-
-        _primary_key_manager->unload_and_remove_primary_index(merged_tablet);
-        ASSIGN_OR_ABORT(auto after_dml, publish_with_recovery([&] {
-                            return publish_followup_upsert_delete(merged_tablet, 5, /*upsert_key=*/1,
-                                                                  /*upsert_value=*/1001, /*delete_key=*/53);
-                        }));
-        expect_mask_pages(after_dml, 6);
-        expected_rows.emplace_back(1, 1001);
-        std::erase_if(expected_rows, [](const auto& row) { return row.first == 53; });
-        std::sort(expected_rows.begin(), expected_rows.end());
-        std::erase(deleted_keys, 1);
-        deleted_keys.push_back(53);
-        expect_lifecycle_oracle(after_dml, expected_rows, deleted_keys);
-
-        ASSIGN_OR_ABORT(auto compacted, compact_tablet(merged_tablet, after_dml->version(), /*force_base=*/true));
-        expect_lifecycle_oracle(compacted, expected_rows, deleted_keys);
-        _primary_key_manager->unload_and_remove_primary_index(merged_tablet);
-        ASSIGN_OR_ABORT(auto reopened, _tablet_manager->get_tablet_metadata(merged_tablet, compacted->version()));
-        expect_lifecycle_oracle(reopened, expected_rows, deleted_keys);
     }
 
     // The delete vector files |sources| list, by name, with the version each was created at.
@@ -554,7 +470,6 @@ protected:
             state = response.vacuum_state();
         }
     }
->>>>>>> bb89534604f ([BugFix][RB-3006] Reclaim the delete vector files of the source tablets after a tablet merge (#75050))
 };
 
 TEST_F(LakeTabletMergerTest, test_tablet_merging_interval_projection_repeated_four_cycle_lifecycle) {
@@ -10535,7 +10450,7 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_hands_source_delvec_files_to_va
                           Case{false, false, true}, Case{true, false, true}}) {
         SCOPED_TRACE(fmt::format("file_bundling={} rebuild_index={} retain_base_version={}", c.file_bundling,
                                  c.rebuild_index, c.retain_base_version));
-        auto sources = publish_position_delete_sources();
+        auto sources = publish_delvec_sources();
         const auto files = delvec_files_of(sources.sources);
         const int64_t merged_tablet = next_id();
         prepare_tablet_dirs(merged_tablet);
@@ -10546,7 +10461,6 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_hands_source_delvec_files_to_va
         std::unordered_map<int64_t, TabletMetadataPtr> published;
         ASSERT_OK(publish_resharding_merge(sources.sources, merged_tablet, /*base_version=*/4, /*new_version=*/5,
                                            next_id(), published, /*before_merge=*/{},
-                                           /*publish_property=*/std::nullopt,
                                            /*skip_write_tablet_metadata=*/c.file_bundling));
         EXPECT_EQ(rebuild_before + (c.rebuild_index ? 1 : 0), merge_index_rebuild_total());
         const auto merged = published.at(merged_tablet);
@@ -10596,8 +10510,9 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_hands_source_delvec_files_to_va
             }
         }
         _tablet_manager->prune_metacache();
+        _primary_key_manager->unload_and_remove_primary_index(merged_tablet);
         ASSIGN_OR_ABORT(auto reopened, _tablet_manager->get_tablet_metadata(merged_tablet, 5));
-        expect_position_deletes_kept_after_merge(reopened, std::move(sources));
+        expect_lifecycle_oracle(reopened, sources.expected_rows, sources.deleted_keys);
     }
 }
 
@@ -10606,7 +10521,7 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_hands_source_delvec_files_to_va
 TEST_F(LakeTabletMergerTest, test_tablet_merging_keeps_a_source_delvec_file_a_sibling_reads) {
     for (bool sibling_alive : {true, false}) {
         SCOPED_TRACE(sibling_alive);
-        auto sources = publish_position_delete_sources();
+        auto sources = publish_delvec_sources();
         for (auto& source : sources.sources) {
             auto shared = std::make_shared<TabletMetadataPB>(*source);
             for (auto& [version, file] : *shared->mutable_delvec_meta()->mutable_version_to_file()) {
