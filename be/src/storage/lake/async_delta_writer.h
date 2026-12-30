@@ -235,6 +235,39 @@ public:
         return *this;
     }
 
+<<<<<<< HEAD
+=======
+    // See DeltaWriterBuilder::set_multi_node_write.
+    AsyncDeltaWriterBuilder& set_multi_node_write(bool multi_node_write) {
+        _multi_node_write = multi_node_write;
+        return *this;
+    }
+
+    // See DeltaWriterBuilder::set_flat_json_config.
+    AsyncDeltaWriterBuilder& set_flat_json_config(std::shared_ptr<FlatJsonConfig> flat_json_config) {
+        _flat_json_config = std::move(flat_json_config);
+        return *this;
+    }
+
+    // See DeltaWriterBuilder::set_enable_tablet_write_log.
+    AsyncDeltaWriterBuilder& set_enable_tablet_write_log(bool enable_tablet_write_log) {
+        _enable_tablet_write_log = enable_tablet_write_log;
+        return *this;
+    }
+
+    AsyncDeltaWriterBuilder& set_adaptive_load_spill_merge(
+            std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge) {
+        _adaptive_load_spill_merge = adaptive_load_spill_merge;
+        return *this;
+    }
+
+    // See DeltaWriterBuilder::set_allow_separate_sort_key_spill.
+    AsyncDeltaWriterBuilder& set_allow_separate_sort_key_spill(bool allow_separate_sort_key_spill) {
+        _allow_separate_sort_key_spill = allow_separate_sort_key_spill;
+        return *this;
+    }
+
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
     StatusOr<AsyncDeltaWriterPtr> build();
 
 private:
@@ -257,6 +290,14 @@ private:
     BundleWritableFileContext* _bundle_writable_file_context{nullptr};
     GlobalDictByNameMaps* _global_dicts = nullptr;
     bool _is_multi_statements_txn = false;
+<<<<<<< HEAD
+=======
+    bool _multi_node_write = false;
+    std::shared_ptr<FlatJsonConfig> _flat_json_config;
+    bool _enable_tablet_write_log = false;
+    std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
+    bool _allow_separate_sort_key_spill = false;
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
 };
 
 } // namespace starrocks::lake

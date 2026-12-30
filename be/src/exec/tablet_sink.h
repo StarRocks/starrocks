@@ -232,6 +232,19 @@ private:
     bool _write_txn_log = false;
     bool _enable_data_file_bundling = false;
     bool _is_multi_statements_txn = false;
+<<<<<<< HEAD:be/src/exec/tablet_sink.h
+=======
+    // The destination table's flat_json.* properties (TOlapTableSink.flat_json_config), forwarded to
+    // every lake tablet writer this sink opens. Unset when the table has none.
+    bool _has_flat_json_config = false;
+    FlatJsonConfigPB _flat_json_config;
+    // The destination table's enable_tablet_write_log property (TOlapTableSink.enable_tablet_write_log),
+    // forwarded to every lake tablet writer this sink opens.
+    bool _enable_tablet_write_log = false;
+    std::optional<TAdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
+    // See TOlapTableSink.common_node_version. Empty when not set.
+    std::string _common_node_version;
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762)):be/src/data_sink/tablet/olap_table_sink.h
     bool _enable_lake_per_partition_coordinator_txn_log = false;
 
     TKeysType::type _keys_type;

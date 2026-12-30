@@ -25,6 +25,18 @@
 #include "column/fixed_length_column.h"
 #include "column/schema.h"
 #include "common/logging.h"
+<<<<<<< HEAD:be/test/runtime/lake_tablets_channel_test.cpp
+=======
+#include "common/runtime_profile.h"
+#include "common/util/debug_util.h"
+#ifdef USE_STAROS
+#include "compute_env/staros/staros_worker.h"
+#include "compute_env/staros/staros_worker_runtime.h"
+#endif
+#include "data_workflows/load/tablet_writer/load_channel.h"
+#include "data_workflows/load/tablet_writer/load_channel_mgr.h"
+#include "fs/fs_factory.h"
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762)):be/test/data_workflows/load/tablet_writer/lake_tablets_channel_test.cpp
 #include "fs/fs_util.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "runtime/load_channel.h"
@@ -577,6 +589,136 @@ TEST_F(LakeTabletsChannelTest, test_write_bundling_file) {
     }
 }
 
+<<<<<<< HEAD:be/test/runtime/lake_tablets_channel_test.cpp
+=======
+TEST_F(LakeTabletsChannelTest, test_adaptive_load_spill_merge) {
+    lake::ConfigResetGuard<int64_t> max_merge_guard(&config::load_spill_max_merge_bytes, 1L << 30);
+    // Every write fills a memtable, so the load spills instead of writing its only memtable directly.
+    lake::ConfigResetGuard<int64_t> write_buffer_guard(&config::write_buffer_size, 1);
+
+    std::mutex mutex;
+    std::set<size_t> target_bytes;
+    SyncPoint::GetInstance()->SetCallBack("LoadSpillPipelineMergeIterator::target_bytes", [&](void* arg) {
+        std::lock_guard<std::mutex> l(mutex);
+        target_bytes.insert(*static_cast<size_t*>(arg));
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("LoadSpillPipelineMergeIterator::target_bytes");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    constexpr int kChunkSize = 128;
+    constexpr int kChunkSizePerTablet = kChunkSize / 4;
+    for (bool adaptive : {false, true}) {
+        auto open_request = _open_request;
+        open_request.set_num_senders(1);
+        if (adaptive) {
+            auto* adaptive_merge = open_request.mutable_lake_tablet_params()->mutable_adaptive_load_spill_merge();
+            adaptive_merge->set_min_bytes(128L << 20);
+            adaptive_merge->set_tasks(8);
+        }
+        TabletsChannelKey key{UniqueId::gen_uid().to_proto(), 0, kIndexId};
+        auto tablets_channel = new_lake_tablets_channel(_load_channel.get(), _tablet_manager.get(), key,
+                                                        _load_channel->mem_tracker(), _root_profile.get());
+        ASSERT_OK(tablets_channel->open(open_request, &_open_response, _schema_param, false));
+
+        auto chunk = generate_data(kChunkSize);
+        PTabletWriterAddChunkRequest request;
+        PTabletWriterAddBatchResult response;
+        request.set_index_id(kIndexId);
+        request.set_sender_id(0);
+        request.set_eos(true);
+        request.set_packet_seq(0);
+        request.set_timeout_ms(60000);
+        for (int i = 0; i < kChunkSize; i++) {
+            int64_t tablet_id = 10086 + (i / kChunkSizePerTablet);
+            request.add_tablet_ids(tablet_id);
+            request.add_partition_ids(tablet_id < 10088 ? 10 : 11);
+        }
+        ASSIGN_OR_ABORT(auto chunk_pb, serde::ProtobufChunkSerde::serialize(chunk));
+        request.mutable_chunk()->Swap(&chunk_pb);
+
+        bool close_channel;
+        target_bytes.clear();
+        tablets_channel->add_chunk(&chunk, request, &response, &close_channel);
+        ASSERT_EQ(TStatusCode::OK, response.status().status_code());
+        ASSERT_EQ(4, response.tablet_vec_size());
+        EXPECT_EQ(std::set<size_t>{adaptive ? 128UL << 20 : 1UL << 30}, target_bytes);
+    }
+}
+
+// With a sort key that differs from the primary key, the spill leaves outdated rows of a key in a segment for the
+// publish to delete, which an older node does not do. So the writers spill only when the version that FE says all alive
+// nodes run is the one of this node. Otherwise every flush writes a segment of its own.
+TEST_F(LakeTabletsChannelTest, test_separate_sort_key_spill_needs_common_node_version) {
+    // Every write fills a memtable, so the two writes below are two flushes.
+    lake::ConfigResetGuard<int64_t> write_buffer_guard(&config::write_buffer_size, 1);
+    for (int64_t tablet_id : {10086, 10087, 10088, 10089}) {
+        auto metadata = new_tablet_metadata(tablet_id);
+        auto* schema = metadata->mutable_schema();
+        schema->set_keys_type(PRIMARY_KEYS);
+        // A table with a single INT key takes the spill with this encoding only.
+        schema->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+        schema->mutable_column(1)->set_aggregation("REPLACE");
+        schema->add_sort_key_idxes(1);
+        metadata->set_enable_persistent_index(true);
+        metadata->set_persistent_index_type(PersistentIndexTypePB::CLOUD_NATIVE);
+        ASSERT_OK(_tablet_manager->put_tablet_metadata(*metadata));
+    }
+
+    constexpr int kNumKeys = 10;
+    const std::vector<std::pair<std::string, bool>> cases = {
+            {"", false}, {"another-version", false}, {get_short_version(), true}};
+    for (const auto& [common_node_version, spills] : cases) {
+        SCOPED_TRACE("common_node_version: '" + common_node_version + "'");
+        const int64_t txn_id = next_id();
+        auto open_request = _open_request;
+        open_request.set_num_senders(1);
+        open_request.set_txn_id(txn_id);
+        if (!common_node_version.empty()) {
+            open_request.mutable_lake_tablet_params()->set_common_node_version(common_node_version);
+        }
+        TabletsChannelKey key{UniqueId::gen_uid().to_proto(), 0, kIndexId};
+        auto tablets_channel = new_lake_tablets_channel(_load_channel.get(), _tablet_manager.get(), key,
+                                                        _load_channel->mem_tracker(), _root_profile.get());
+        ASSERT_OK(tablets_channel->open(open_request, &_open_response, _schema_param, false));
+
+        // The same keys twice.
+        for (int i = 0; i < 2; i++) {
+            auto c0 = Int32Column::create();
+            auto c1 = Int32Column::create();
+            PTabletWriterAddChunkRequest request;
+            for (int k = 0; k < kNumKeys; k++) {
+                c0->append(k);
+                c1->append(k + i * kNumKeys);
+                request.add_tablet_ids(10086);
+                request.add_partition_ids(10);
+            }
+            Chunk chunk({std::move(c0), std::move(c1)}, Chunk::SlotHashMap{{0, 0}, {1, 1}});
+            request.set_index_id(kIndexId);
+            request.set_sender_id(0);
+            request.set_eos(i == 1);
+            request.set_packet_seq(i);
+            request.set_timeout_ms(60000);
+            ASSIGN_OR_ABORT(auto chunk_pb, serde::ProtobufChunkSerde::serialize(chunk));
+            request.mutable_chunk()->Swap(&chunk_pb);
+            PTabletWriterAddBatchResult response;
+            bool close_channel = false;
+            tablets_channel->add_chunk(&chunk, request, &response, &close_channel);
+            ASSERT_EQ(TStatusCode::OK, response.status().status_code()) << response.status().DebugString();
+        }
+
+        ASSIGN_OR_ABORT(auto txn_log, _tablet_manager->get_txn_log(10086, txn_id));
+        const auto& op_write = txn_log->op_write();
+        EXPECT_EQ(2 * kNumKeys, op_write.rowset().num_rows());
+        EXPECT_EQ(spills ? 1 : 2, op_write.rowset().segment_metas_size());
+        EXPECT_EQ(spills ? 1 : 0, op_write.ssts_size());
+        EXPECT_EQ(spills ? 1 : 0, op_write.seg_delvecs_size());
+    }
+}
+
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762)):be/test/data_workflows/load/tablet_writer/lake_tablets_channel_test.cpp
 TEST_F(LakeTabletsChannelTest, test_write_concurrently) {
     ASSERT_OK(_tablets_channel->open(_open_request, &_open_response, _schema_param, false));
 

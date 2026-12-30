@@ -296,6 +296,18 @@ Status SortedSchemaChange::process(RowsetPtr rowset, RowsetMetadata* new_rowset_
                                           .set_mem_tracker(CurrentThread::mem_tracker())
                                           .set_schema_id(_new_tablet_schema->id())
                                           .set_tablet_schema(_new_tablet_schema)
+<<<<<<< HEAD
+=======
+                                          // _new_tablet is the ALTER's shadow tablet and this writer only ever
+                                          // converts the table's EXISTING data. Force inline .vi build so an
+                                          // async-mode table's existing rows are fully indexed within the ALTER
+                                          // (same invariant as DirectSchemaChange); new writes still go async.
+                                          .set_force_build_vector_index_inline(true)
+                                          .set_flat_json_config(base_flat_json_config())
+                                          // The reader returns each primary key once, so the spill leaves no
+                                          // outdated row in a segment that a publish would have to delete.
+                                          .set_allow_separate_sort_key_spill(true)
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
                                           .build());
     RETURN_IF_ERROR(writer->open());
     DeferOp defer([&]() { writer->close(); });

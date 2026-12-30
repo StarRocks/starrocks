@@ -184,6 +184,14 @@ struct PrimaryKeyParam {
     PersistentIndexTypePB persistent_index_type = PersistentIndexTypePB::LOCAL;
     PartialUpdateMode partial_update_mode = PartialUpdateMode::ROW_MODE;
     bool enable_transparent_data_encryption = false;
+<<<<<<< HEAD
+=======
+    // When true, the tablet's sort key differs from the primary key (ORDER BY != PK).
+    bool separate_sort_key = false;
+    // With a separate sort key: true exercises the load-spill + unsort-SST-writer path, false the segment per flush
+    // that loads write while the nodes run different versions.
+    bool allow_separate_sort_key_spill = false;
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
 };
 
 template <typename T>

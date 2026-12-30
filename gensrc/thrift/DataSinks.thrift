@@ -247,6 +247,44 @@ struct TOlapTableSink {
     // legacy "sender_id == 0 collects all" rule. FE only sets this to true once
     // it knows every target CN supports the mode (rolling-upgrade interlock).
     35: optional bool enable_lake_per_partition_coordinator_txn_log
+<<<<<<< HEAD
+=======
+    // Shared-data only: when true, a tablet's `TTabletLocation.node_ids` is a SHARD set rather than
+    // a replica set -- the sender round-robins rows across those nodes so one tablet is written by
+    // several CNs in parallel, instead of sending the same rows to every node in the list. FE sets
+    // it only when the session variable `lake_multi_node_tablet_write_mode` selects it AND the transaction uses
+    // combined txn logs (each writing CN produces a PARTIAL txn log for the tablet; the sender
+    // aggregates them into one before writing the combined log).
+    36: optional bool enable_multi_node_write
+    // Shared-data only: the destination table's flat_json.* properties, set when the table has any.
+    // The CN writer takes them from here instead of from its tablet metadata cache, which is empty
+    // for a tablet's first write under light_weight_tablet_creation.
+    37: optional Descriptors.TFlatJsonConfig flat_json_config
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // Flexible partial update (shared-data primary key tables only): different rows of one load may
+    // update different column subsets. The plan carries a hidden "__cset__" SMALLINT slot (the per-row
+    // column-set id) immediately before the "__op" slot, so "__op" stays the last column.
+    300: optional bool flexible_partial_update
+
+    // Shared-data only: the destination table's enable_tablet_write_log property. The CN writers
+    // record their writes in be_tablet_write_log even when the CN's enable_tablet_write_log config
+    // is off.
+    302: optional bool enable_tablet_write_log
+
+    // Shared-data only: set when the session variable enable_adaptive_load_spill_merge is on. A load spill
+    // merge task is then cut at 1/tasks of the bytes the tablet has spilled, no less than min_bytes and no
+    // more than the CN's load_spill_max_merge_bytes, which is where it is cut without this field.
+    303: optional TAdaptiveLoadSpillMerge adaptive_load_spill_merge
+
+    // Shared-data primary key tables only: the version that all alive BEs and CNs have reported in their
+    // heartbeats. Not set when they run different versions, as in a rolling upgrade, or when the version of
+    // one of them is unknown. A CN writes what an older CN cannot publish only when this is its own version.
+    // It is a version instead of a flag because FE learns only from the next heartbeat that a node has been
+    // restarted on another version.
+    306: optional string common_node_version
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
 }
 
 struct TSchemaTableSink {

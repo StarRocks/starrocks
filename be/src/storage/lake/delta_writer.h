@@ -318,6 +318,56 @@ public:
         return *this;
     }
 
+<<<<<<< HEAD
+=======
+    // See TOlapTableSink.enable_multi_node_write. Marks this writer as holding only part of the tablet's
+    // rows for the transaction, which keeps its (partial) txn log out of the metacache.
+    DeltaWriterBuilder& set_multi_node_write(bool multi_node_write) {
+        _multi_node_write = multi_node_write;
+        return *this;
+    }
+
+    // Force the internal TabletWriter to build the vector index inline, overriding async
+    // index_build_mode. Used by lake schema-change conversions (SortedSchemaChange) so the
+    // shadow tablet's existing data is fully indexed within the ALTER, matching DirectSchemaChange.
+    DeltaWriterBuilder& set_force_build_vector_index_inline(bool force_build_vector_index_inline) {
+        _force_build_vector_index_inline = force_build_vector_index_inline;
+        return *this;
+    }
+
+    // The destination table's flat_json.* properties carried by the load request. Decides the shape
+    // of the JSON columns this writer produces. Without it (a table that sets none, or a request from
+    // a sender that predates the field) the writer consults the tablet metadata cache and, on a miss,
+    // follows the be.conf globals.
+    DeltaWriterBuilder& set_flat_json_config(std::shared_ptr<FlatJsonConfig> flat_json_config) {
+        _flat_json_config = std::move(flat_json_config);
+        return *this;
+    }
+
+    // The destination table's enable_tablet_write_log property carried by the load request. When set,
+    // the writer records its write in be_tablet_write_log whatever config::enable_tablet_write_log says.
+    DeltaWriterBuilder& set_enable_tablet_write_log(bool enable_tablet_write_log) {
+        _enable_tablet_write_log = enable_tablet_write_log;
+        return *this;
+    }
+
+    DeltaWriterBuilder& set_adaptive_load_spill_merge(std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge) {
+        _adaptive_load_spill_merge = adaptive_load_spill_merge;
+        return *this;
+    }
+
+    // Whether the writer of a primary key table with a separate sort key may spill. The spill merges the rows by the
+    // sort key, which leaves the outdated rows of a key in the segment, and TxnLogPB.OpWrite.seg_delvecs tells the
+    // publish to delete them. A CN that predates the field publishes such a load wrong: it loses the key, keeps an
+    // outdated row, or keeps several rows. Set it only when every node that may publish the load supports the field,
+    // or when no key is written twice. Without it every flush writes a segment of its own that holds a key once, and
+    // the publish resolves a repeated key by the order of the segments, as all versions do.
+    DeltaWriterBuilder& set_allow_separate_sort_key_spill(bool allow_separate_sort_key_spill) {
+        _allow_separate_sort_key_spill = allow_separate_sort_key_spill;
+        return *this;
+    }
+
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -342,6 +392,14 @@ private:
     GlobalDictByNameMaps* _global_dicts = nullptr;
     bool _is_multi_statements_txn = false;
     std::shared_ptr<const TabletSchema> _tablet_schema;
+<<<<<<< HEAD
+=======
+    bool _force_build_vector_index_inline = false;
+    std::shared_ptr<FlatJsonConfig> _flat_json_config;
+    bool _enable_tablet_write_log = false;
+    std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
+    bool _allow_separate_sort_key_spill = false;
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762))
 };
 
 } // namespace starrocks::lake

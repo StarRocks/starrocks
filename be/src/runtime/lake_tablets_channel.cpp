@@ -26,7 +26,16 @@
 #include "common/closure_guard.h"
 #include "common/compiler_util.h"
 #include "common/statusor.h"
+<<<<<<< HEAD:be/src/runtime/lake_tablets_channel.cpp
 #include "exec/tablet_info.h"
+=======
+#include "common/system/backend_options.h"
+#include "common/util/debug_util.h"
+#include "common/util/stack_trace_mutex.h"
+#include "common/util/table_metrics.h"
+#include "data_workflows/load/tablet_writer/load_channel.h"
+#include "data_workflows/load/tablet_writer/tablets_channel.h"
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762)):be/src/data_workflows/load/tablet_writer/lake_tablets_channel.cpp
 #include "fs/bundle_file.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "gutil/macros.h"
@@ -960,6 +969,46 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
     std::vector<int64_t> tablet_ids;
     tablet_ids.reserve(params.tablets_size());
     bool multi_stmt = _is_multi_statements_txn(params);
+<<<<<<< HEAD:be/src/runtime/lake_tablets_channel.cpp
+=======
+    bool multi_node_write = _is_multi_node_write(params);
+    // The table's flat_json.* properties travel with the load (see TOlapTableSink.flat_json_config), so
+    // the writer does not depend on this node's tablet metadata cache, which holds nothing for a tablet
+    // that has never published (light_weight_tablet_creation). Absent when the table sets none.
+    std::shared_ptr<FlatJsonConfig> flat_json_config;
+    if (params.has_lake_tablet_params() && params.lake_tablet_params().has_flat_json_config()) {
+        flat_json_config = std::make_shared<FlatJsonConfig>();
+        flat_json_config->update(params.lake_tablet_params().flat_json_config());
+    }
+    bool enable_tablet_write_log =
+            params.has_lake_tablet_params() && params.lake_tablet_params().enable_tablet_write_log();
+    std::optional<lake::AdaptiveLoadSpillMerge> adaptive_load_spill_merge;
+    if (params.has_lake_tablet_params() && params.lake_tablet_params().has_adaptive_load_spill_merge()) {
+        const auto& adaptive_merge = params.lake_tablet_params().adaptive_load_spill_merge();
+        adaptive_load_spill_merge =
+                lake::AdaptiveLoadSpillMerge{.min_bytes = adaptive_merge.min_bytes(), .tasks = adaptive_merge.tasks()};
+    }
+    // Any alive node may publish the load, so the writers may only rely on what an older node does not support when all
+    // of them run the version of this one. Without the field (a rolling upgrade, or a sender or FE that predates it)
+    // the version is empty and never matches.
+    const bool all_nodes_run_this_version =
+            params.has_lake_tablet_params() && params.lake_tablet_params().common_node_version() == get_short_version();
+    if (multi_node_write) {
+        // Under multi-node write several CNs write the same tablet in one transaction, so each of them
+        // produces a PARTIAL txn log. Two FE-side preconditions make that safe, and both are cheap to
+        // re-check here: without combined txn logs (write_txn_log true means THIS node writes its own
+        // file) every writer would target the same `{tablet}_{txn}.log` path and silently clobber the
+        // others, and without file bundling the folded rowset could mix segments that carry a bundle
+        // offset with segments that do not, which publish rejects. Fail the load rather than write
+        // data that cannot be published -- or, worse, that publishes short.
+        if (params.lake_tablet_params().write_txn_log()) {
+            return Status::NotSupported("multi-node write requires combined txn log");
+        }
+        if (!params.lake_tablet_params().enable_data_file_bundling()) {
+            return Status::NotSupported("multi-node write requires file bundling");
+        }
+    }
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762)):be/src/data_workflows/load/tablet_writer/lake_tablets_channel.cpp
     for (const PTabletWithPartition& tablet : params.tablets()) {
         BundleWritableFileContext* bundle_writable_file_context = nullptr;
         // Enable bundle write for both single-statement and multi-statement transactions.
@@ -997,6 +1046,14 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
                                               .set_bundle_writable_file_context(bundle_writable_file_context)
                                               .set_global_dicts(&_global_dicts)
                                               .set_is_multi_statements_txn(multi_stmt)
+<<<<<<< HEAD:be/src/runtime/lake_tablets_channel.cpp
+=======
+                                              .set_multi_node_write(multi_node_write)
+                                              .set_flat_json_config(flat_json_config)
+                                              .set_enable_tablet_write_log(enable_tablet_write_log)
+                                              .set_adaptive_load_spill_merge(adaptive_load_spill_merge)
+                                              .set_allow_separate_sort_key_spill(all_nodes_run_this_version)
+>>>>>>> 845d6fd ([BugFix] Fix lost and duplicate keys of PK tables with a separate sort key during a rolling upgrade (#88762)):be/src/data_workflows/load/tablet_writer/lake_tablets_channel.cpp
                                               .build());
         mutable_delta_writers()->emplace(tablet.tablet_id(), std::move(writer));
         tablet_ids.emplace_back(tablet.tablet_id());
