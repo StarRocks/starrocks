@@ -194,12 +194,7 @@ public class PruneSubfieldsForComplexType implements TreeRewriteRule {
         // will reject the result rather than letting it reach the BE.
         private static boolean isPruneBoundary(PhysicalScanOperator scanOperator, ColumnRefOperator ref,
                                                Column column) {
-<<<<<<< HEAD
-            if (!ref.getType().isComplexType() ||
-                    !OperatorType.PHYSICAL_OLAP_SCAN.equals(scanOperator.getOpType())) {
-=======
             if (!ref.getType().isComplexType() || !isPrunedByAccessPath(scanOperator)) {
->>>>>>> e7da44c3dd0 ([BugFix][RB-3139] Fix wrong results and BE crash when UNNEST output type differs from its input array (#75946))
                 return true;
             }
             for (ColumnAccessPath path : scanOperator.getColumnAccessPaths()) {
@@ -221,8 +216,7 @@ public class PruneSubfieldsForComplexType implements TreeRewriteRule {
 
         // True if BE prunes the scan's complex columns by ColumnAccessPath and ignores the declared type.
         private static boolean isPrunedByAccessPath(PhysicalScanOperator scanOperator) {
-            OperatorType scanType = scanOperator.getOpType();
-            return scanType == OperatorType.PHYSICAL_OLAP_SCAN || scanType == OperatorType.PHYSICAL_CHANGES_SCAN;
+            return scanOperator.getOpType() == OperatorType.PHYSICAL_OLAP_SCAN;
         }
     }
 
