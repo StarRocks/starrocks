@@ -206,10 +206,8 @@ TEST(GeoTopologySimplifyFunctionTest, ConstantAndZeroRowBatchesHaveCorrectSizes)
                                  Columns{ConstColumn::create(geometries({kSquare}), 0), radius(1, 0)}}) {
         auto result = GeoFunctions::st_geometry_simplify_preserve_topology(ctx.get(), input);
         ASSERT_TRUE(result.ok());
-        // A constant result holds one row whatever the batch size; the caller resizes it.
-        const bool constant = input[0]->is_constant();
-        EXPECT_EQ(constant, (*result)->is_constant());
-        EXPECT_EQ(constant ? 1 : 0, (*result)->size());
+        EXPECT_EQ(input[0]->is_constant(), (*result)->is_constant());
+        EXPECT_EQ(0, (*result)->size());
     }
 }
 TEST(GeoTopologySimplifyFunctionTest, PlanConstantInputReusesPreparationAcrossBatchesAndConcurrentWorkers) {

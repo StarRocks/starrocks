@@ -1209,7 +1209,7 @@ StatusOr<ColumnPtr> geo_buffer(FunctionContext* context, const Columns& columns)
             reinterpret_cast<const NativeGeoBufferState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
     std::unique_ptr<PreparedGeoBuffer> batch_constant;
     const bool constant = input.is_constant() && columns[1]->is_constant();
-    const size_t rows = constant ? 1 : size;
+    const size_t rows = constant && size != 0 ? 1 : size;
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row) || distances.is_null(row)) {
             result.append_null();
@@ -1261,7 +1261,7 @@ StatusOr<ColumnPtr> geo_simplify(FunctionContext* context, const Columns& column
             context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
     std::unique_ptr<PreparedGeoTopologySimplify> batch_constant;
     const bool constant = input.is_constant() && columns[1]->is_constant();
-    const size_t rows = constant ? 1 : size;
+    const size_t rows = constant && size != 0 ? 1 : size;
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row) || tolerances.is_null(row)) {
             result.append_null();

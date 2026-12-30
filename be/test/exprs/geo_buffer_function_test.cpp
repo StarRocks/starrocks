@@ -158,9 +158,8 @@ TEST(GeoBufferFunctionTest, ConstantResultAndZeroRowBatchHaveCorrectSizes) {
         }
         auto empty = GeoFunctions::st_geometry_buffer(ctx.get(), {input, values});
         ASSERT_TRUE(empty.ok()) << empty.status();
-        // A constant result holds one row whatever the batch size; the caller resizes it.
         EXPECT_EQ(constant, (*empty)->is_constant());
-        EXPECT_EQ(constant ? 1 : 0, (*empty)->size());
+        EXPECT_EQ(0, (*empty)->size());
     }
 }
 TEST(GeoBufferFunctionTest, NonFiniteRadiusIsRejectedEvenForEmptyInput) {
