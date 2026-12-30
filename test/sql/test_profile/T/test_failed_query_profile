@@ -19,3 +19,8 @@ select get_query_profile('${qid}') like '%Query State: Error%';
 CLEANUP {
     drop database if exists db_${uuid0} force;
 } END CLEANUP
+
+-- name: test_disconnected_client_profile_state
+-- A query whose client went away did not finish either: first while the FE sends the result, then while the BE runs it.
+shell: env mysql_cmd="${mysql_cmd}" bash ${root_path}/sql/test_profile/T/test_disconnected_client_profile.sh sending sending_${uuid0}
+shell: env mysql_cmd="${mysql_cmd}" bash ${root_path}/sql/test_profile/T/test_disconnected_client_profile.sh running running_${uuid0}
