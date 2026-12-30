@@ -459,7 +459,7 @@ public class ExpressionAnalyzer {
 
         /** Analyzes the body of a lambda function in the scope of its arguments. */
         protected void analyzeLambdaBody(Expr body, Scope lambdaScope) {
-            ExpressionAnalyzer.analyzeExpression(body, this.analyzeState, lambdaScope, this.session, sourceTables);
+            ExpressionAnalyzer.analyzeExpression(body, this.analyzeState, lambdaScope, this.session);
         }
 
         @Override
@@ -749,11 +749,7 @@ public class ExpressionAnalyzer {
 
             // construct a new scope to analyze the lambda function
             Scope lambdaScope = new Scope(args, scope);
-<<<<<<< HEAD
-            ExpressionAnalyzer.analyzeExpression(node.getChild(0), this.analyzeState, lambdaScope, this.session);
-=======
             analyzeLambdaBody(node.getChild(0), lambdaScope);
->>>>>>> d5eaaf93b5d... [BugFix][RB-2724] Fold expressions whose lambda body reads an analyzed slot (#75720)
             AIFunctionUsageAnalyzer.verifyNoAIFunctions(
                     node.getChild(0), AIFunctionUsageAnalyzer.PlacementContext.LAMBDA_FUNCTION_BODY);
             node.setType(FunctionType.FUNCTION);
