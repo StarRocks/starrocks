@@ -22,6 +22,9 @@
 
 #include <chrono>
 #include <limits>
+#include <map>
+#include <memory>
+#include <set>
 #include <vector>
 
 #include "base/concurrency/countdown_latch.h"
@@ -32,14 +35,23 @@
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/bthread_timer.h"
 #include "common/object_pool.h"
+#include "exec/hash_joiner.h"
+#include "exec/pipeline/hashjoin/hash_join_build_operator.h"
+#include "exec/pipeline/hashjoin/hash_join_probe_operator.h"
+#include "exec/pipeline/hashjoin/hash_joiner_factory.h"
+#include "exec/pipeline/query_context.h"
 #include "exec/pipeline/runtime_filter_types.h"
 #include "exec/runtime_filter_compat/runtime_filter_merger.h"
 #include "exec/runtime_filter_compat/runtime_filter_port.h"
 #include "exec/runtime_filter_compat/runtime_filter_rpc.h"
 #include "exec/runtime_filter_compat/runtime_filter_serde.h"
+#include "exec_primitive/pipeline/runtime_filter_hub.h"
 #include "exec_primitive/runtime_filter/runtime_filter_descriptor.h"
 #include "exec_primitive/runtime_filter/runtime_filter_probe.h"
+#include "exec_primitive/runtime_filter/runtime_filter_registry.h"
 #include "gen_cpp/internal_service.pb.h"
+#include "runtime/descriptor_helper.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_filter.h"
 #include "runtime/runtime_filter_cache.h"
 #include "runtime/runtime_filter_factory.h"
@@ -363,6 +375,175 @@ TEST_F(RuntimeFilterPublishTest, always_true_keeps_descriptors) {
         ASSERT_EQ(desc, descs.front());
         ASSERT_EQ(nullptr, desc->runtime_filter());
     }
+}
+
+// A probe finds the partition of a row by the position of the build driver, so a multi-partitioned filter that misses
+// the partition of a driver, whose probe was finished early, must not be used.
+TEST_F(RuntimeFilterPublishTest, multi_partitioned_filter_without_a_partition_is_dropped) {
+    for (bool missing : {false, true}) {
+        TRuntimeFilterDescription tdesc = make_build_desc(TRuntimeFilterBuildJoinMode::PARTITIONED);
+        tdesc.layout.__set_pipeline_level_multi_partitioned(true);
+        auto* desc = _pool.add(new RuntimeFilterBuildDescriptor());
+        ASSERT_OK(desc->init(&_pool, tdesc, _state.get()));
+
+        constexpr int kNumBuilders = 3;
+        pipeline::PartialRuntimeFilterMerger merger(&_pool, 100, 1 << 20,
+                                                    TFunctionVersion::RUNTIME_FILTER_SERIALIZE_VERSION_3, true);
+        for (int i = 0; i < kNumBuilders; ++i) {
+            merger.incr_builder();
+        }
+        for (int i = 0; i < kNumBuilders; ++i) {
+            pipeline::OpTRuntimeBloomFilterBuildParams params;
+            if (!missing || i != 1) {
+                auto rf = std::make_shared<ComposedRuntimeBloomFilter<TYPE_INT>>();
+                rf->membership_filter().init(1);
+                rf->insert(i);
+                params.emplace_back(pipeline::RuntimeMembershipFilterBuildParam(true, false, false, {}, std::move(rf),
+                                                                                TYPE_INT_DESC));
+            }
+            auto merged = merger.add_partial_filters(i, params.size(), {}, std::move(params), {desc});
+            ASSERT_OK(merged.status());
+            ASSERT_EQ(i == kNumBuilders - 1, merged.value());
+        }
+
+        if (missing) {
+            ASSERT_EQ(nullptr, desc->runtime_filter());
+        } else {
+            ASSERT_NE(nullptr, desc->runtime_filter());
+            ASSERT_EQ(kNumBuilders, desc->runtime_filter()->num_hash_partitions());
+        }
+    }
+}
+
+// A build operator of a broadcast join, whose hash table is probed by several probe drivers.
+class BroadcastBuildRuntimeFilterTest : public RuntimeFilterPublishTest {
+protected:
+    static constexpr int kPlanNodeId = 1;
+    static constexpr int kNumProbers = 2;
+    static constexpr SlotId kProbeSlot = 0;
+    static constexpr SlotId kBuildSlot = 1;
+
+    void SetUp() override {
+        RuntimeFilterPublishTest::SetUp();
+        _state->init_instance_mem_tracker();
+        _query_ctx = std::make_unique<pipeline::QueryContext>();
+        _query_ctx->init_mem_tracker(-1, &_root_tracker);
+        _state->set_query_ctx(_query_ctx.get(), &_query_ctx->query_runtime_state(), _query_ctx->object_pool());
+        _port = std::make_unique<RuntimeFilterPort>(_state.get());
+        _state->_runtime_filter_port = _port.get();
+        _state->_runtime_filter_registry = &_registry;
+        _hub.add_holder(kPlanNodeId);
+
+        TDescriptorTableBuilder desc_tbl_builder;
+        for (int i = 0; i < 2; ++i) {
+            TTupleDescriptorBuilder tuple;
+            tuple.add_slot(TSlotDescriptorBuilder()
+                                   .type(TYPE_INT)
+                                   .column_name("c" + std::to_string(i))
+                                   .column_pos(0)
+                                   .nullable(false)
+                                   .build());
+            tuple.build(&desc_tbl_builder);
+        }
+        DescriptorTbl* desc_tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(_state.get(), &_pool, desc_tbl_builder.desc_tbl(), &desc_tbl, 4096));
+        RecordDescriptor probe_desc(*desc_tbl, std::vector<TTupleId>{0});
+        RecordDescriptor build_desc(*desc_tbl, std::vector<TTupleId>{1});
+
+        std::vector<TExpr> build_keys{ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(kBuildSlot, false)};
+        std::vector<TExpr> probe_keys{ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(kProbeSlot, false)};
+        std::vector<ExprContext*> build_ctxs;
+        std::vector<ExprContext*> probe_ctxs;
+        ASSERT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, _state.get(), &build_keys, &build_ctxs));
+        ASSERT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, _state.get(), &probe_keys, &probe_ctxs));
+
+        // this instance is one of the instances that send the global filter.
+        TRuntimeFilterDescription tdesc = make_build_desc(TRuntimeFilterBuildJoinMode::BROADCAST);
+        tdesc.__set_broadcast_grf_senders({_state->fragment_instance_id()});
+        tdesc.__set_broadcast_grf_destinations({TRuntimeFilterDestination()});
+        _desc = _pool.add(new RuntimeFilterBuildDescriptor());
+        ASSERT_OK(_desc->init(&_pool, tdesc, _state.get()));
+
+        _node.__set_join_op(TJoinOp::INNER_JOIN);
+        _node.__set_distribution_mode(TJoinDistributionMode::BROADCAST);
+        _param = std::make_unique<HashJoinerParam>(
+                &_pool, _node, std::vector<bool>{false}, build_ctxs, probe_ctxs, std::vector<ExprContext*>{},
+                std::vector<ExprContext*>{}, build_desc, probe_desc, TPlanNodeType::EXCHANGE_NODE,
+                TPlanNodeType::OLAP_SCAN_NODE, true, std::list<RuntimeFilterBuildDescriptor*>{_desc},
+                std::set<SlotId>{}, std::set<SlotId>{}, 1, TJoinDistributionMode::BROADCAST, false, false, false,
+                std::map<SlotId, ExprContext*>{}, TExprOpcode::INVALID_OPCODE, nullptr, nullptr);
+        auto joiner_factory = std::make_shared<pipeline::HashJoinerFactory>(*_param);
+        _build_factory = std::make_unique<pipeline::HashJoinBuildOperatorFactory>(
+                0, kPlanNodeId, joiner_factory,
+                std::make_unique<pipeline::PartialRuntimeFilterMerger>(
+                        &_pool, 1024, 1 << 20, TFunctionVersion::RUNTIME_FILTER_SERIALIZE_VERSION_3, false),
+                TJoinDistributionMode::BROADCAST, nullptr);
+        _build_factory->_runtime_filter_hub = &_hub;
+        _probe_factory = std::make_unique<pipeline::HashJoinProbeOperatorFactory>(1, kPlanNodeId, joiner_factory);
+
+        _build = _build_factory->create(1, 0);
+        ASSERT_OK(_build->prepare(_state.get()));
+        for (int i = 0; i < kNumProbers; ++i) {
+            _probes.emplace_back(_probe_factory->create(kNumProbers, i));
+            ASSERT_OK(_probes.back()->prepare(_state.get()));
+        }
+    }
+
+    void TearDown() override {
+        for (auto& probe : _probes) {
+            probe->close(_state.get());
+        }
+        if (_build != nullptr) {
+            _build->close(_state.get());
+        }
+    }
+
+    void push_build_rows(const std::vector<int32_t>& keys) {
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(ColumnTestHelper::build_column<int32_t>(keys), kBuildSlot);
+        ASSERT_OK(_build->push_chunk(_state.get(), chunk));
+    }
+
+    // Declared first, since the operators and the state refer to them.
+    MemTracker _root_tracker;
+    std::unique_ptr<pipeline::QueryContext> _query_ctx;
+    std::unique_ptr<RuntimeFilterPort> _port;
+    RuntimeFilterRegistry _registry;
+    pipeline::RuntimeFilterHub _hub;
+    THashJoinNode _node;
+    std::unique_ptr<HashJoinerParam> _param;
+    RuntimeFilterBuildDescriptor* _desc = nullptr;
+    std::unique_ptr<pipeline::HashJoinBuildOperatorFactory> _build_factory;
+    std::unique_ptr<pipeline::HashJoinProbeOperatorFactory> _probe_factory;
+    pipeline::OperatorPtr _build;
+    std::vector<pipeline::OperatorPtr> _probes;
+};
+
+TEST_F(BroadcastBuildRuntimeFilterTest, complete_build_sends_filter) {
+    push_build_rows({1, 2, 3});
+    ASSERT_FALSE(_build->is_finished());
+    ASSERT_OK(_build->set_finishing(_state.get()));
+
+    ASSERT_NE(nullptr, _desc->runtime_filter());
+    ASSERT_EQ(3, _desc->runtime_filter()->get_membership_filter()->size());
+    ASSERT_EQ(1, _sender.broadcasts.size());
+}
+
+// The probe drivers are finished early, e.g. by an empty join above, and so is the build operator, before it has got
+// all its input. The other instances may still need the rows it has not got, so it must not send a filter without them.
+TEST_F(BroadcastBuildRuntimeFilterTest, build_finished_by_probers_sends_nothing) {
+    push_build_rows({1, 2, 3});
+    ASSERT_OK(_probes[0]->set_finished(_state.get()));
+    ASSERT_FALSE(_build->is_finished());
+    ASSERT_OK(_probes[1]->set_finished(_state.get()));
+    ASSERT_TRUE(_build->is_finished());
+    ASSERT_OK(_build->set_finishing(_state.get()));
+
+    ASSERT_EQ(nullptr, _desc->runtime_filter());
+    ASSERT_TRUE(_sender.broadcasts.empty());
+    ASSERT_TRUE(_sender.parts.empty());
+    // the local probes that wait for the filters are still released.
+    ASSERT_TRUE(_hub.gather_holders({kPlanNodeId}, 0)[0]->is_ready());
 }
 
 namespace {
