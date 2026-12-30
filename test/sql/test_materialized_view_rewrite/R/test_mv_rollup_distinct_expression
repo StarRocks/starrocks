@@ -1,33 +1,33 @@
 -- name: test_mv_rollup_distinct_expression
-create table t (k int not null, g int, s varchar(20) not null, v int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+create table t_${uuid0} (k int not null, g int, s varchar(20) not null, v int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
 -- result:
 -- !result
-insert into t select generate_series, generate_series % 3, ['a', 'b', '', 'ab', 'c'][generate_series % 5 + 1], generate_series from table(generate_series(1, 100));
+insert into t_${uuid0} select generate_series, generate_series % 3, ['a', 'b', '', 'ab', 'c'][generate_series % 5 + 1], generate_series from table(generate_series(1, 100));
 -- result:
 -- !result
-create materialized view mv_t distributed by random refresh deferred manual properties("replication_num" = "1") as select g, s, sum(v) sv from t group by g, s;
+create materialized view mv_t_${uuid0} distributed by random refresh deferred manual properties("replication_num" = "1") as select g, s, sum(v) sv from t_${uuid0} group by g, s;
 -- result:
 -- !result
-refresh materialized view mv_t with sync mode;
-select count(distinct split_part(s, 'a', 1)) from t;
--- result:
-3
--- !result
-select /*+SET_VAR(new_planner_agg_stage=3)*/ count(distinct split_part(s, 'a', 1)) from t;
+refresh materialized view mv_t_${uuid0} with sync mode;
+select count(distinct split_part(s, 'a', 1)) from t_${uuid0};
 -- result:
 3
 -- !result
-select /*+SET_VAR(new_planner_agg_stage=4)*/ count(distinct split_part(s, 'a', 1)), sum(v) from t;
+select /*+SET_VAR(new_planner_agg_stage=3)*/ count(distinct split_part(s, 'a', 1)) from t_${uuid0};
+-- result:
+3
+-- !result
+select /*+SET_VAR(new_planner_agg_stage=4)*/ count(distinct split_part(s, 'a', 1)), sum(v) from t_${uuid0};
 -- result:
 3	5050
 -- !result
-select /*+SET_VAR(new_planner_agg_stage=3)*/ g, count(distinct split_part(s, 'a', 1)), sum(v) from t group by g order by g;
+select /*+SET_VAR(new_planner_agg_stage=3)*/ g, count(distinct split_part(s, 'a', 1)), sum(v) from t_${uuid0} group by g order by g;
 -- result:
 0	3	1683
 1	3	1717
 2	3	1650
 -- !result
-select /*+SET_VAR(enable_materialized_view_rewrite=false)*/ g, count(distinct split_part(s, 'a', 1)), sum(v) from t group by g order by g;
+select /*+SET_VAR(enable_materialized_view_rewrite=false)*/ g, count(distinct split_part(s, 'a', 1)), sum(v) from t_${uuid0} group by g order by g;
 -- result:
 0	3	1683
 1	3	1717
