@@ -167,12 +167,20 @@ final class ReshardJournalReplay {
                         Assertions.assertEquals(((TabletReshardJob) record.data()).stateStartedTimeMs,
                                 followerPartition.getVisibleVersionTime());
                         Assertions.assertEquals(newBaseIndexId, followerPartition.getLatestBaseIndex().getId());
+                        Assertions.assertEquals(commitVersion,
+                                tabletReshardJobMgr.getVacuumHoldVersion(table.getId(), partitionId, Long.MAX_VALUE));
                     } else if (isTxnRecord(record, TransactionStatus.VISIBLE)) {
                         Assertions.assertEquals(commitVersion + 1, followerPartition.getVisibleVersion());
                     }
                 }
                 Assertions.assertEquals(commitVersion + 1, followerPartition.getVisibleVersion());
                 Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, followerTable.getState());
+                // Finished just now: held until the grace timestamp passes the finish time.
+                long nowSec = System.currentTimeMillis() / 1000;
+                Assertions.assertEquals(commitVersion,
+                        tabletReshardJobMgr.getVacuumHoldVersion(table.getId(), partitionId, nowSec - 60));
+                Assertions.assertEquals(Long.MAX_VALUE,
+                        tabletReshardJobMgr.getVacuumHoldVersion(table.getId(), partitionId, nowSec + 60));
             });
         } finally {
             // The replay registered the job's records in the shared manager; the leader's job never was.
