@@ -76,6 +76,7 @@ import com.starrocks.sql.ast.expression.GroupingFunctionCallExpr;
 import com.starrocks.sql.ast.expression.InPredicate;
 import com.starrocks.sql.ast.expression.InformationFunction;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.IntervalLiteral;
 import com.starrocks.sql.ast.expression.IsNullPredicate;
 import com.starrocks.sql.ast.expression.LambdaArgument;
 import com.starrocks.sql.ast.expression.LambdaFunctionExpr;
@@ -984,6 +985,15 @@ public class ExpressionAnalyzer {
         }
 
         @Override
+        public Void visitIntervalLiteral(IntervalLiteral node, Scope scope) {
+            // An INTERVAL has no value of its own: the parser folds it into a date/time arithmetic expression
+            // (d + INTERVAL 1 DAY, date_add(d, INTERVAL 1 DAY), ...), and a RANGE window frame checks its offset
+            // separately. One that is left over here is used as a value, which no type can represent.
+            throw new SemanticException(String.format("%s can only be used to add to or subtract from " +
+                    "a DATE or DATETIME value", ExprToSql.toSql(node)), node.getPos());
+        }
+
+        @Override
         public Void visitIsNullPredicate(IsNullPredicate node, Scope scope) {
             predicateBaseAndCheck(node);
             return null;
@@ -1732,16 +1742,6 @@ public class ExpressionAnalyzer {
         public Void visitAnalyticExpr(AnalyticExpr node, Scope context) {
             visit(node.getFnCall(), context);
             node.setType(node.getFnCall().getType());
-            if (node.getWindow() != null) {
-                if (node.getWindow().getLeftBoundary() != null &&
-                        node.getWindow().getLeftBoundary().getExpr() != null) {
-                    visit(node.getWindow().getLeftBoundary().getExpr(), context);
-                }
-                if (node.getWindow().getRightBoundary() != null &&
-                        node.getWindow().getRightBoundary().getExpr() != null) {
-                    visit(node.getWindow().getRightBoundary().getExpr(), context);
-                }
-            }
             node.getPartitionExprs().forEach(e -> visit(e, context));
             node.getOrderByElements().stream().map(OrderByElement::getExpr).forEach(e -> visit(e, context));
             if (node.getSkewColumn() != null) {
