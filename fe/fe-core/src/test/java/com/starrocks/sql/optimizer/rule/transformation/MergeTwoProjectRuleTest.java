@@ -15,10 +15,14 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Maps;
+<<<<<<< HEAD
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.catalog.PrimitiveType;
 import com.starrocks.catalog.ScalarType;
 import com.starrocks.catalog.Type;
+=======
+import com.starrocks.sql.ast.expression.BinaryType;
+>>>>>>> 358f069 ([BugFix] Fold constants after MergeTwoProjectRule (#76867))
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
@@ -30,6 +34,12 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+<<<<<<< HEAD
+=======
+import com.starrocks.type.BooleanType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
+>>>>>>> 358f069 ([BugFix] Fold constants after MergeTwoProjectRule (#76867))
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -152,6 +162,7 @@ public class MergeTwoProjectRuleTest {
 
     @Test
     public void testFoldConstantComparisonIntroducedByMerge() {
+<<<<<<< HEAD
         ColumnRefOperator source = new ColumnRefOperator(1, Type.INT, "source", true);
         ColumnRefOperator joinedValue = new ColumnRefOperator(2, Type.VARCHAR, "joined_value", true);
         ColumnRefOperator value = new ColumnRefOperator(3, Type.INT, "value", true);
@@ -159,6 +170,15 @@ public class MergeTwoProjectRuleTest {
 
         Map<ColumnRefOperator, ScalarOperator> bottomMap = Maps.newHashMap();
         bottomMap.put(joinedValue, ConstantOperator.createNull(Type.VARCHAR));
+=======
+        ColumnRefOperator source = new ColumnRefOperator(1, IntegerType.INT, "source", true);
+        ColumnRefOperator joinedValue = new ColumnRefOperator(2, VarcharType.VARCHAR, "joined_value", true);
+        ColumnRefOperator value = new ColumnRefOperator(3, IntegerType.INT, "value", true);
+        ColumnRefOperator output = new ColumnRefOperator(4, BooleanType.BOOLEAN, "output", true);
+
+        Map<ColumnRefOperator, ScalarOperator> bottomMap = Maps.newHashMap();
+        bottomMap.put(joinedValue, ConstantOperator.createNull(VarcharType.VARCHAR));
+>>>>>>> 358f069 ([BugFix] Fold constants after MergeTwoProjectRule (#76867))
         bottomMap.put(value, source);
 
         BinaryPredicateOperator joinedValuePredicate = new BinaryPredicateOperator(
@@ -180,7 +200,11 @@ public class MergeTwoProjectRuleTest {
                 assertInstanceOf(CompoundPredicateOperator.class, mergedProject.getColumnRefMap().get(output));
         ConstantOperator foldedComparison =
                 assertInstanceOf(ConstantOperator.class, mergedExpression.getChild(0));
+<<<<<<< HEAD
         assertEquals(Type.BOOLEAN, foldedComparison.getType());
+=======
+        assertEquals(BooleanType.BOOLEAN, foldedComparison.getType());
+>>>>>>> 358f069 ([BugFix] Fold constants after MergeTwoProjectRule (#76867))
         assertTrue(foldedComparison.isNull());
         BinaryPredicateOperator rewrittenValuePredicate =
                 assertInstanceOf(BinaryPredicateOperator.class, mergedExpression.getChild(1));
@@ -189,10 +213,17 @@ public class MergeTwoProjectRuleTest {
 
     @Test
     public void testNormalizeConstantComparisonIntroducedByMerge() {
+<<<<<<< HEAD
         ColumnRefOperator source = new ColumnRefOperator(1, Type.INT, "source", true);
         ColumnRefOperator constantValue = new ColumnRefOperator(2, Type.INT, "constant_value", true);
         ColumnRefOperator inputValue = new ColumnRefOperator(3, Type.INT, "input_value", true);
         ColumnRefOperator output = new ColumnRefOperator(4, Type.BOOLEAN, "output", true);
+=======
+        ColumnRefOperator source = new ColumnRefOperator(1, IntegerType.INT, "source", true);
+        ColumnRefOperator constantValue = new ColumnRefOperator(2, IntegerType.INT, "constant_value", true);
+        ColumnRefOperator inputValue = new ColumnRefOperator(3, IntegerType.INT, "input_value", true);
+        ColumnRefOperator output = new ColumnRefOperator(4, BooleanType.BOOLEAN, "output", true);
+>>>>>>> 358f069 ([BugFix] Fold constants after MergeTwoProjectRule (#76867))
 
         LogicalProjectOperator bottomProject = new LogicalProjectOperator(Map.of(
                 constantValue, ConstantOperator.createInt(1),
@@ -214,9 +245,15 @@ public class MergeTwoProjectRuleTest {
 
     @Test
     public void testSkipConstantFoldWithoutConstantReplacement() {
+<<<<<<< HEAD
         ColumnRefOperator source = new ColumnRefOperator(1, Type.INT, "source", true);
         ColumnRefOperator value = new ColumnRefOperator(2, Type.INT, "value", true);
         ColumnRefOperator output = new ColumnRefOperator(3, Type.BOOLEAN, "output", true);
+=======
+        ColumnRefOperator source = new ColumnRefOperator(1, IntegerType.INT, "source", true);
+        ColumnRefOperator value = new ColumnRefOperator(2, IntegerType.INT, "value", true);
+        ColumnRefOperator output = new ColumnRefOperator(3, BooleanType.BOOLEAN, "output", true);
+>>>>>>> 358f069 ([BugFix] Fold constants after MergeTwoProjectRule (#76867))
 
         LogicalProjectOperator bottomProject = new LogicalProjectOperator(Map.of(value, source));
         BinaryPredicateOperator constantPredicate = new BinaryPredicateOperator(
