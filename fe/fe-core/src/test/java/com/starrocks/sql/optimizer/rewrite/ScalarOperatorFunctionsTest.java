@@ -221,6 +221,20 @@ public class ScalarOperatorFunctionsTest {
     public void quartersAdd() {
         assertEquals("2015-06-23T09:23:55",
                 ScalarOperatorFunctions.quartersAdd(O_DT_20150323_092355, O_INT_1).getDatetime().toString());
+
+        // the day is cut to the end of the resulting month only, not to that of a month on the way
+        ConstantOperator leapDay = ConstantOperator.createDatetime(LocalDateTime.of(2024, 2, 29, 1, 2, 3));
+        String[][] cases = {{"5", "2025-05-29T01:02:03"}, {"-5", "2022-11-29T01:02:03"}, {"4", "2025-02-28T01:02:03"},
+                {"3", "2024-11-29T01:02:03"}, {"0", "2024-02-29T01:02:03"}, {"16", "2028-02-29T01:02:03"}};
+        for (String[] c : cases) {
+            int quarters = Integer.parseInt(c[0]);
+            assertEquals(c[1], ScalarOperatorFunctions.quartersAdd(leapDay, ConstantOperator.createInt(quarters))
+                    .getDatetime().toString());
+            assertEquals(c[1], ScalarOperatorFunctions.quartersSub(leapDay, ConstantOperator.createInt(-quarters))
+                    .getDatetime().toString());
+        }
+        assertTrue(ScalarOperatorFunctions.quartersAdd(leapDay, ConstantOperator.createInt(Integer.MAX_VALUE)).isNull());
+        assertTrue(ScalarOperatorFunctions.quartersSub(leapDay, ConstantOperator.createInt(Integer.MIN_VALUE)).isNull());
     }
 
     @Test
