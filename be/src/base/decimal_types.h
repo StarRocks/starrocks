@@ -60,10 +60,10 @@ struct EXP10<T, 0> {
 };
 
 inline constexpr int32_t exp10_int32(int n) {
-    constexpr int32_t values[] = {EXP10<int32_t, 0>::value, EXP10<int32_t, 1>::value, EXP10<int32_t, 2>::value,
-                                  EXP10<int32_t, 3>::value, EXP10<int32_t, 4>::value, EXP10<int32_t, 5>::value,
-                                  EXP10<int32_t, 6>::value, EXP10<int32_t, 7>::value, EXP10<int32_t, 8>::value,
-                                  EXP10<int32_t, 9>::value};
+    static constexpr int32_t values[] = {EXP10<int32_t, 0>::value, EXP10<int32_t, 1>::value, EXP10<int32_t, 2>::value,
+                                         EXP10<int32_t, 3>::value, EXP10<int32_t, 4>::value, EXP10<int32_t, 5>::value,
+                                         EXP10<int32_t, 6>::value, EXP10<int32_t, 7>::value, EXP10<int32_t, 8>::value,
+                                         EXP10<int32_t, 9>::value};
     constexpr int max_n = decimal_precision_limit<int32_t>;
     if (n < 0) {
         return values[0];
@@ -75,7 +75,7 @@ inline constexpr int32_t exp10_int32(int n) {
 }
 
 inline constexpr int64_t exp10_int64(int n) {
-    constexpr int64_t values[] = {
+    static constexpr int64_t values[] = {
             EXP10<int64_t, 0>::value,  EXP10<int64_t, 1>::value,  EXP10<int64_t, 2>::value,  EXP10<int64_t, 3>::value,
             EXP10<int64_t, 4>::value,  EXP10<int64_t, 5>::value,  EXP10<int64_t, 6>::value,  EXP10<int64_t, 7>::value,
             EXP10<int64_t, 8>::value,  EXP10<int64_t, 9>::value,  EXP10<int64_t, 10>::value, EXP10<int64_t, 11>::value,
@@ -93,7 +93,7 @@ inline constexpr int64_t exp10_int64(int n) {
 }
 
 inline constexpr int128_t exp10_int128(int n) {
-    constexpr int128_t values[] = {
+    static constexpr int128_t values[] = {
             EXP10<int128_t, 0>::value,  EXP10<int128_t, 1>::value,  EXP10<int128_t, 2>::value,
             EXP10<int128_t, 3>::value,  EXP10<int128_t, 4>::value,  EXP10<int128_t, 5>::value,
             EXP10<int128_t, 6>::value,  EXP10<int128_t, 7>::value,  EXP10<int128_t, 8>::value,
@@ -119,7 +119,7 @@ inline constexpr int128_t exp10_int128(int n) {
 }
 
 inline constexpr int256_t exp10_int256(int n) {
-    constexpr int256_t values[] = {
+    static constexpr int256_t values[] = {
             EXP10<int256_t, 0>::value,  EXP10<int256_t, 1>::value,  EXP10<int256_t, 2>::value,
             EXP10<int256_t, 3>::value,  EXP10<int256_t, 4>::value,  EXP10<int256_t, 5>::value,
             EXP10<int256_t, 6>::value,  EXP10<int256_t, 7>::value,  EXP10<int256_t, 8>::value,
