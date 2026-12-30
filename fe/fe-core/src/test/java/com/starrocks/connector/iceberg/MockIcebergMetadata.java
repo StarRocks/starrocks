@@ -96,11 +96,8 @@ public class MockIcebergMetadata implements ConnectorMetadata {
     // extended column's flat identity cannot round trip.
     public static final String MOCKED_UNPARTITIONED_VARIANT_DOTTED_TABLE_NAME = "variant_dotted_t0";
     public static final String MOCKED_UNPARTITIONED_TABLE_NUMERIC = "t_numeric";
-<<<<<<< HEAD
     public static final String MOCKED_UNPARTITIONED_COMPLEX_TABLE_NAME = "t_complex";
-=======
     public static final String MOCKED_UNPARTITIONED_DECIMAL_TABLE_NAME = "t_decimal";
->>>>>>> 0ded5e65ae3... [BugFix][RB-3273] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#75799)
     public static final String MOCKED_UNKNOWN_TYPE_TABLE_NAME = "t_unknown_types";
     public static final String MOCKED_PARTITIONED_TABLE_NAME1 = "t1";
     public static final String MOCKED_PARTITIONED_V2_TABLE_NAME = "t1_v2";
