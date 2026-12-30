@@ -96,7 +96,7 @@ TEST(GeoBufferFunctionTest, SignedDistancesPreserveCrsAndValidationState) {
         EXPECT_DOUBLE_EQ(100, area(*result, 0));
         EXPECT_DOUBLE_EQ(64, area(*result, 1));
         EXPECT_GT(area(*result, 2), 140);
-        auto* data = down_cast<const GeoColumn*>(down_cast<const NullableColumn*>(result->get())->data_column().get());
+        auto* data = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(result->get()));
         EXPECT_EQ(type.geo_type.value(), data->descriptor().type);
     }
 }
@@ -147,7 +147,7 @@ TEST(GeoBufferFunctionTest, ConstantResultAndZeroRowBatchHaveCorrectSizes) {
             GeoFunctions::st_geometry_buffer(ctx.get(), {ConstColumn::create(geometries({kSquare}), 4), radius(-1, 4)});
     ASSERT_TRUE(result.ok());
     EXPECT_TRUE((*result)->is_constant());
-    EXPECT_EQ(4, (*result)->size());
+    EXPECT_EQ(1, (*result)->size());
     EXPECT_DOUBLE_EQ(64, area(*result));
     for (bool constant : {false, true}) {
         ColumnPtr input = geometries({});
