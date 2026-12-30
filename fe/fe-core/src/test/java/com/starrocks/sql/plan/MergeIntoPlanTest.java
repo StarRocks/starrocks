@@ -54,6 +54,7 @@ import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -69,6 +70,8 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.function.Consumer;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -475,8 +478,9 @@ public class MergeIntoPlanTest extends PlanTestBase {
                     "Explain plan should contain ENFORCE UNIQUE:\n" + explainString);
             HashJoinNode joinNode = findNode(execPlan, HashJoinNode.class);
             assertNotNull(joinNode, "Plan must contain the merge HashJoinNode:\n" + explainString);
-            assertEquals(JoinNode.DistributionMode.PARTITIONED, joinNode.getDistrMode(),
-                    "Merge join must be a shuffle join");
+            // Both source rows reach every driver that scans the target, so a target row meets them together.
+            assertEquals(JoinNode.DistributionMode.BROADCAST, joinNode.getDistrMode(),
+                    "Merge join must broadcast the source");
         } finally {
             connectContext.getSessionVariable().setPipelineDop(previousPipelineDop);
             connectContext.getSessionVariable().setPipelineSinkDop(previousPipelineSinkDop);
@@ -513,13 +517,13 @@ public class MergeIntoPlanTest extends PlanTestBase {
         execPlan.getOutputExprs().add(new SlotRef(posSlot));
 
         Method method = MergeIntoPlanner.class.getDeclaredMethod(
-                "findMergeTargetContext", ExecPlan.class, IcebergTable.class);
+                "findMergeTargetContext", ExecPlan.class, IcebergTable.class, boolean.class);
         method.setAccessible(true);
         IcebergTable targetTable = new IcebergTable(1, "srTableName", "iceberg0", "resource_name",
                 "unpartitioned_db", "t0_v2", "", Collections.emptyList(), null, new HashMap<>());
 
         InvocationTargetException exception = assertThrows(InvocationTargetException.class,
-                () -> method.invoke(null, execPlan, targetTable));
+                () -> method.invoke(null, execPlan, targetTable, false));
         assertTrue(exception.getCause() instanceof IllegalStateException,
                 "Row-locator slots without target scan must fail loud: " + exception.getCause());
         assertTrue(exception.getCause().getMessage().contains("target scan"),
@@ -788,6 +792,274 @@ public class MergeIntoPlanTest extends PlanTestBase {
     }
 
     @Test
+    public void testMatchedOnlyMergeBroadcastsSmallSource() throws Exception {
+        // Without WHEN NOT MATCHED the MERGE join only has to keep the matched rows, so a small source can be
+        // broadcast, unless broadcast joins are disabled. The target is then probed where it is scanned, and every
+        // match of a target row comes from the one driver that probes it.
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        long previousLimit = sessionVariable.getBroadcastRowCountLimit();
+        try {
+            for (String target : List.of("iceberg0.unpartitioned_db.t0_v2", "iceberg0.partitioned_db.t1_v2")) {
+                for (long limit : new long[] {previousLimit, 0}) {
+                    sessionVariable.setBroadcastRowCountLimit(limit);
+                    ExecPlan execPlan = getMergeExecPlan("MERGE INTO " + target + " AS t " +
+                            "USING (" +
+                            "  SELECT 1 AS id, 'a' AS data UNION ALL SELECT 2 AS id, 'b' AS data" +
+                            ") AS s " +
+                            "ON t.id = s.id " +
+                            "WHEN MATCHED THEN UPDATE SET data = s.data");
+                    String explainString = execPlan.getExplainString(TExplainLevel.NORMAL);
+                    List<JoinNode> joins = findJoinsAboveTargetScan(execPlan, explainString);
+                    assertEquals(1, joins.size(), explainString);
+                    assertGuardedMergeJoin(execPlan, joins.get(0), explainString);
+                    assertEquals(limit == 0 ? JoinNode.DistributionMode.PARTITIONED : JoinNode.DistributionMode.BROADCAST,
+                            joins.get(0).getDistrMode(), "broadcast_row_limit " + limit + ":\n" + explainString);
+                }
+            }
+        } finally {
+            sessionVariable.setBroadcastRowCountLimit(previousLimit);
+        }
+    }
+
+    @Test
+    public void testMatchedOnlyMergeNeverBroadcastsTarget() throws Exception {
+        // A broadcast target would let two source rows match the same target row on different drivers. A large
+        // source must therefore shuffle, also when the target is small enough to be broadcast, and the target
+        // should still be the build side, however many tables the source joins, with and without join reorder.
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        boolean previousDisableJoinReorder = sessionVariable.isDisableJoinReorder();
+        try {
+            withTableRowCounts(Map.of("t0", 1000000000L, "t1", 1000000000L, "t2", 1000000000L), () -> {
+                List<List<String>> tables = List.of(List.of("t0", "v1"), List.of("t1", "v4"), List.of("t2", "v7"));
+                for (boolean enableJoinReorder : new boolean[] {false, true}) {
+                    sessionVariable.enableJoinReorder(enableJoinReorder);
+                    StringBuilder from = new StringBuilder("test.t0 x0");
+                    for (int n = 1; n <= 8; n++) {
+                        ExecPlan execPlan = getMergeExecPlan("MERGE INTO iceberg0.unpartitioned_db.t0_v2 AS t " +
+                                "USING (SELECT x0.v1 AS id, CAST(x0.v2 AS VARCHAR) AS data FROM " + from + ") AS s " +
+                                "ON t.id = s.id " +
+                                "WHEN MATCHED THEN UPDATE SET data = s.data");
+                        String explainString = n + " source tables, join reorder " + enableJoinReorder + ":\n"
+                                + execPlan.getExplainString(TExplainLevel.NORMAL);
+                        List<JoinNode> joins = findJoinsAboveTargetScan(execPlan, explainString);
+                        assertEquals(1, joins.size(), explainString);
+                        assertGuardedMergeJoin(execPlan, joins.get(0), explainString);
+                        assertEquals(JoinNode.DistributionMode.PARTITIONED, joins.get(0).getDistrMode(), explainString);
+                        assertNotNull(findNodeUnder(joins.get(0).getChild(1), IcebergScanNode.class),
+                                "The small target should be the build side:\n" + explainString);
+                        List<String> table = tables.get(n % tables.size());
+                        from.append(" JOIN test.").append(table.get(0)).append(" x").append(n)
+                                .append(" ON x0.v1 = x").append(n).append(".").append(table.get(1));
+                    }
+                }
+            });
+        } finally {
+            sessionVariable.enableJoinReorder(!previousDisableJoinReorder);
+        }
+    }
+
+    @Test
+    public void testMatchedOnlyMergePlansWhereverTheOuterJoinDoes() throws Exception {
+        // The inner join of a MERGE without WHEN NOT MATCHED must not reject a source or an ON condition that the
+        // outer join accepts, and its duplicate-match check must guard the join of target and source. A subquery in ON
+        // can add a join between that join and the target scan, some of them inner or cross joins.
+        List<String> sources = List.of(
+                "(SELECT v1 AS id, CAST(v2 AS VARCHAR) AS data FROM test.t0)",
+                "(SELECT v1 AS id, CAST(v2 AS VARCHAR) AS data FROM test.t0 WHERE v1 = 5)",
+                "(SELECT max(v1) AS id, CAST(max(v2) AS VARCHAR) AS data FROM test.t0)",
+                "(SELECT 1 AS id, 'a' AS data)",
+                "(SELECT 1 AS id, 'a' AS data UNION ALL SELECT 1 AS id, 'b' AS data)",
+                "(SELECT 1 AS id, 'a' AS data WHERE 1 = 0)");
+        List<String> conditions = List.of(
+                "t.id = s.id",
+                "t.id = s.id AND t.id = 5",
+                "t.id = s.id AND s.id = 5",
+                "t.id = s.id AND t.data > s.data",
+                "t.id <=> s.id",
+                "t.id = s.id OR t.data = s.data",
+                "t.id = s.id AND 1 = 0",
+                "t.id = s.id AND t.data IN (SELECT CAST(v5 AS VARCHAR) FROM test.t1)",
+                "t.id = s.id AND t.id > (SELECT max(v4) FROM test.t1)",
+                "t.id = s.id AND s.id > (SELECT max(v4) FROM test.t1)",
+                "t.id = s.id AND t.id > (SELECT max(v5) FROM test.t1 WHERE v4 = t.id)",
+                "t.id = s.id AND EXISTS (SELECT 1 FROM test.t1 WHERE v4 = t.id)");
+        for (String source : sources) {
+            for (String condition : conditions) {
+                assertPlansLikeOuterJoin(source, condition, "default settings");
+            }
+        }
+    }
+
+    @Test
+    public void testMatchedOnlyMergeWithSubqueriesInClausesChecksMergeJoin() throws Exception {
+        // The subqueries are planned as joins above the MERGE join, some of them inner or cross joins. The
+        // duplicate-match check must still guard the MERGE join, the last join above the target scan, also when
+        // the source is a single constant row, which would let the optimizer drop an ordinary inner join.
+        List<String> sources = List.of(
+                "(SELECT v1 AS id, CAST(v2 AS VARCHAR) AS data FROM test.t0)",
+                "(SELECT 1 AS id, 'a' AS data UNION ALL SELECT 2 AS id, 'b' AS data)",
+                "(SELECT 1 AS id, 'a' AS data)");
+        List<String> clauses = List.of(
+                "WHEN MATCHED THEN DELETE",
+                "WHEN MATCHED AND s.data IN (SELECT CAST(v5 AS VARCHAR) FROM test.t1) THEN UPDATE SET data = s.data",
+                "WHEN MATCHED THEN UPDATE SET data = (SELECT CAST(max(v5) AS VARCHAR) FROM test.t1)",
+                "WHEN MATCHED AND EXISTS (SELECT 1 FROM test.t1 WHERE v4 = s.id) THEN UPDATE SET data = s.data");
+        for (String source : sources) {
+            for (String clause : clauses) {
+                ExecPlan execPlan = getMergeExecPlan("MERGE INTO iceberg0.unpartitioned_db.t0_v2 AS t " +
+                        "USING " + source + " AS s ON t.id = s.id " + clause);
+                String explainString = source + " " + clause + ":\n" + execPlan.getExplainString(TExplainLevel.NORMAL);
+                List<JoinNode> joins = findJoinsAboveTargetScan(execPlan, explainString);
+                JoinNode mergeJoin = joins.get(joins.size() - 1);
+                assertEquals(clause.contains("SELECT"), joins.size() > 1, explainString);
+                if (mergeJoin instanceof NestLoopJoinNode) {
+                    assertEquals(sources.get(2), source, explainString);
+                    assertFalse(mergeJoin.getCanLocalShuffle(), explainString);
+                    assertEquals(findNode(execPlan, EnforceUniqueRowLocatorNode.class).getFragment(),
+                            mergeJoin.getFragment(), explainString);
+                } else {
+                    assertGuardedMergeJoin(execPlan, mergeJoin, explainString);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testMatchedOnlyMergePlansUnderOtherSettings() throws Exception {
+        // Rules that are off by default rewrite inner joins in ways the duplicate-match check does not survive, such
+        // as a union of one join for each side of an OR, or no join at all. They must treat the MERGE join of a
+        // MERGE without WHEN NOT MATCHED like the outer join of one with it.
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        Map<String, Consumer<Boolean>> settings = new LinkedHashMap<>();
+        settings.put("enable_rewrite_or_to_union_all_join", sessionVariable::setEnabledRewriteOrToUnionAllJoin);
+        settings.put("enable_cross_join=false", on -> sessionVariable.setEnableCrossJoin(!on));
+        settings.put("cbo_derive_range_join_predicate", sessionVariable::setCboDeriveRangeJoinPredicate);
+        settings.put("disable_join_reorder", on -> sessionVariable.enableJoinReorder(!on));
+        settings.put("enable_rbo_table_prune", sessionVariable::setEnableRboTablePrune);
+        settings.put("enable_cbo_table_prune", sessionVariable::setEnableCboTablePrune);
+        settings.put("enable_ukfk_opt", sessionVariable::setEnableUKFKOpt);
+        assertFalse(sessionVariable.isEnabledRewriteOrToUnionAllJoin() || !sessionVariable.isEnableCrossJoin()
+                || sessionVariable.enableCboDeriveRangeJoinPredicate() || sessionVariable.isDisableJoinReorder()
+                || sessionVariable.isEnableRboTablePrune() || sessionVariable.isEnableCboTablePrune()
+                || sessionVariable.isEnableUKFKOpt(), "The test turns these settings off again");
+        List<String> sources = List.of("iceberg0.partitioned_db.t1_v2", "(SELECT 1 AS id, 'a' AS data, 'b' AS date)");
+        List<String> conditions = List.of(
+                "t.id = s.id",
+                "t.id = s.id OR t.data = s.data",
+                "t.id = s.id AND s.data >= t.data AND s.data < t.date");
+        List<Executable> tests = new ArrayList<>();
+        settings.forEach((name, setting) -> {
+            for (String source : sources) {
+                for (String condition : conditions) {
+                    tests.add(() -> {
+                        setting.accept(true);
+                        try {
+                            assertPlansLikeOuterJoin(source, condition, name);
+                        } finally {
+                            setting.accept(false);
+                        }
+                    });
+                }
+            }
+        });
+        assertAll(tests);
+    }
+
+    @Test
+    public void testMatchedOnlyMergeKeepsOuterJoinForWindowFunctions() throws Exception {
+        // A window function in a clause also counts the source rows without a match, which an inner join drops. One in
+        // the source is computed below the MERGE join.
+        String merge = "MERGE INTO iceberg0.unpartitioned_db.t0_v2 AS t " +
+                "USING (SELECT id, data, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM (" +
+                "  SELECT 1 AS id, 'a' AS data UNION ALL SELECT 2 AS id, 'b' AS data) x) AS s " +
+                "ON t.id = s.id ";
+        Map<String, Boolean> clauses = Map.of(
+                "WHEN MATCHED THEN UPDATE SET data = CAST(COUNT(*) OVER () AS VARCHAR)", true,
+                "WHEN MATCHED AND ROW_NUMBER() OVER (ORDER BY s.id) = 1 THEN DELETE", true,
+                "WHEN MATCHED AND s.rn = 1 THEN UPDATE SET data = s.data", false);
+        for (Map.Entry<String, Boolean> clause : clauses.entrySet()) {
+            ExecPlan execPlan = getMergeExecPlan(merge + clause.getKey());
+            String explainString = clause.getKey() + "\n" + execPlan.getExplainString(TExplainLevel.NORMAL);
+            List<JoinNode> joins = findJoinsAboveTargetScan(execPlan, explainString);
+            assertEquals(1, joins.size(), explainString);
+            assertEquals(clause.getValue(), joins.get(0).getJoinOp().isOuterJoin(), explainString);
+        }
+    }
+
+    @Test
+    public void testMatchedOnlyMergeKeepsOuterJoinsOfSource() throws Exception {
+        // Only the MERGE join may drop the rows without a match, not a join of the source with the same hint.
+        ExecPlan execPlan = getMergeExecPlan("MERGE INTO iceberg0.unpartitioned_db.t0_v2 AS t " +
+                "USING (SELECT a.id AS id, b.data AS data FROM iceberg0.partitioned_db.t1_v2 a " +
+                "  LEFT JOIN [shuffle_commutative] iceberg0.unpartitioned_db.t0_v2 b ON a.id = b.id) AS s " +
+                "ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET data = s.data");
+        String explainString = execPlan.getExplainString(TExplainLevel.NORMAL);
+        List<JoinNode> joins = findJoinsAboveTargetScan(execPlan, explainString);
+        assertEquals(1, joins.size(), explainString);
+        assertGuardedMergeJoin(execPlan, joins.get(0), explainString);
+        List<JoinNode> sourceJoins = new ArrayList<>();
+        joins.get(0).getChildren().forEach(child -> sourceJoins.addAll(findNodesUnder(child, JoinNode.class)));
+        assertEquals(1, sourceJoins.size(), explainString);
+        assertTrue(sourceJoins.get(0).getJoinOp().isOuterJoin(), explainString);
+    }
+
+    // A MERGE without WHEN NOT MATCHED fails to plan only where one with it does, and its duplicate-match check guards
+    // the join of target and source.
+    private static void assertPlansLikeOuterJoin(String source, String condition, String setting) throws Exception {
+        String merge = "MERGE INTO iceberg0.unpartitioned_db.t0_v2 AS t USING " + source + " AS s ON " + condition +
+                " WHEN MATCHED THEN UPDATE SET data = s.data";
+        String description = setting + ": " + merge;
+        try {
+            getMergeExecPlan(merge + " WHEN NOT MATCHED THEN INSERT (id, data) VALUES (s.id, s.data)");
+        } catch (SemanticException e) {
+            assertTrue(e.getMessage().contains("equality predicate"), description + ": " + e.getMessage());
+            assertThrows(SemanticException.class, () -> getMergeExecPlan(merge), description);
+            return;
+        }
+        ExecPlan execPlan = assertDoesNotThrow(() -> getMergeExecPlan(merge), description);
+        String explainString = description + "\n" + execPlan.getExplainString(TExplainLevel.NORMAL);
+        if (findNode(execPlan, JoinNode.class) == null) {
+            // The optimizer proved that no row matches.
+            assertNull(findNode(execPlan, EnforceUniqueRowLocatorNode.class), explainString);
+            return;
+        }
+        JoinNode mergeJoin = findJoinsAboveTargetScan(execPlan, explainString).get(0);
+        assertFalse(mergeJoin.getCanLocalShuffle(),
+                "The planner must bind the duplicate check to the MERGE join:\n" + explainString);
+        if (mergeJoin instanceof HashJoinNode) {
+            assertGuardedMergeJoin(execPlan, mergeJoin, explainString);
+        }
+    }
+
+    // Runs the test with these row counts of tables in database test, and restores the previous ones.
+    private static void withTableRowCounts(Map<String, Long> rowCounts, Executable test) throws Exception {
+        Map<Partition, Long> previousRowCounts = new HashMap<>();
+        for (Map.Entry<String, Long> entry : rowCounts.entrySet()) {
+            OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getDb("test").getTable(entry.getKey());
+            for (Partition partition : table.getAllPartitions()) {
+                previousRowCounts.put(partition, partition.getDefaultPhysicalPartition().getLatestBaseIndex().getRowCount());
+            }
+            setTableStatistics(table, entry.getValue());
+        }
+        // Keep the data-less test partitions instead of pruning them, so the row counts apply.
+        boolean previousRunningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try {
+            test.execute();
+        } catch (Exception | Error e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new IllegalStateException(e);
+        } finally {
+            FeConstants.runningUnitTest = previousRunningUnitTest;
+            previousRowCounts.forEach((partition, rowCount) ->
+                    partition.getDefaultPhysicalPartition().getLatestBaseIndex().setRowCount(rowCount));
+        }
+    }
+
+    @Test
     public void testMergeWithTargetScanInSubqueryChecksMergeJoin() throws Exception {
         // The WHEN subquery scans the MERGE target table itself, so the join planned above the
         // MERGE join has a scan of the target table on the side it does not preserve. Only the
@@ -931,18 +1203,24 @@ public class MergeIntoPlanTest extends PlanTestBase {
         // Target row-locator slots that reach the sink from the target scan without passing the
         // target side of a MERGE join, here through an INNER JOIN, through the side a LEFT JOIN
         // preserves, or through no join at all, must fail loud: the duplicate-match check could
-        // not be bound to a join.
+        // not be bound to a join. An INNER JOIN is only the MERGE join without WHEN NOT MATCHED.
         for (JoinOperator joinOp : Arrays.asList(JoinOperator.INNER_JOIN, JoinOperator.LEFT_OUTER_JOIN, null)) {
-            IllegalStateException exception = invokeLocatorOnTargetScanWithoutMergeJoin(joinOp);
-            assertTrue(exception.getMessage().contains("without a MERGE join"),
-                    "Error should report the missing MERGE join: " + exception.getMessage());
+            for (boolean matchedOnly : new boolean[] {false, true}) {
+                if (matchedOnly && joinOp == JoinOperator.INNER_JOIN) {
+                    continue;
+                }
+                IllegalStateException exception = invokeLocatorOnTargetScanWithoutMergeJoin(joinOp, matchedOnly);
+                assertTrue(exception.getMessage().contains("without a MERGE join"),
+                        "Error should report the missing MERGE join: " + exception.getMessage());
+            }
         }
     }
 
     // Plans a MERGE, then re-roots its sink fragment so that the target scan reaches the sink
     // through child 0 of a synthetic joinOp join, or directly when joinOp is null, and returns
     // the error findMergeTargetContext must throw.
-    private static IllegalStateException invokeLocatorOnTargetScanWithoutMergeJoin(JoinOperator joinOp)
+    private static IllegalStateException invokeLocatorOnTargetScanWithoutMergeJoin(JoinOperator joinOp,
+                                                                                   boolean matchedOnly)
             throws Exception {
         ExecPlan execPlan = getMergeExecPlan("MERGE INTO iceberg0.unpartitioned_db.t0_v2 AS t " +
                 "USING (SELECT 1 AS id, 'a' AS data, '2024-01-01' AS date) AS s " +
@@ -965,10 +1243,10 @@ public class MergeIntoPlanTest extends PlanTestBase {
         execPlan.getFragments().get(0).setPlanRoot(root);
 
         Method method = MergeIntoPlanner.class.getDeclaredMethod(
-                "findMergeTargetContext", ExecPlan.class, IcebergTable.class);
+                "findMergeTargetContext", ExecPlan.class, IcebergTable.class, boolean.class);
         method.setAccessible(true);
         InvocationTargetException exception = assertThrows(InvocationTargetException.class,
-                () -> method.invoke(null, execPlan, targetScan.getIcebergTable()));
+                () -> method.invoke(null, execPlan, targetScan.getIcebergTable(), matchedOnly));
         assertTrue(exception.getCause() instanceof IllegalStateException,
                 "Row-locator slots without a MERGE join must fail loud: " + exception.getCause());
         return (IllegalStateException) exception.getCause();
@@ -1008,13 +1286,13 @@ public class MergeIntoPlanTest extends PlanTestBase {
         execPlan.getOutputExprs().add(new SlotRef(posSlot));
 
         Method method = MergeIntoPlanner.class.getDeclaredMethod(
-                "findMergeTargetContext", ExecPlan.class, IcebergTable.class);
+                "findMergeTargetContext", ExecPlan.class, IcebergTable.class, boolean.class);
         method.setAccessible(true);
         IcebergTable targetTable = new IcebergTable(1, "srTableName", "iceberg0", "resource_name",
                 "unpartitioned_db", "t0_v2", "", Collections.emptyList(), null, new HashMap<>());
 
         InvocationTargetException exception = assertThrows(InvocationTargetException.class,
-                () -> method.invoke(null, execPlan, targetTable));
+                () -> method.invoke(null, execPlan, targetTable, false));
         assertTrue(exception.getCause() instanceof IllegalStateException,
                 "Row-locator slots on an unbound join must fail loud: " + exception.getCause());
         return (IllegalStateException) exception.getCause();
@@ -1068,18 +1346,21 @@ public class MergeIntoPlanTest extends PlanTestBase {
     }
 
     // The duplicate-match check guards mergeJoin: a shuffle join with the MERGE target scan on the
-    // side it does not preserve, in the fragment of the check, with post-join passthrough off.
+    // side it does not preserve, or an inner join with the target as child 0 that may also broadcast
+    // the source, in the fragment of the check, with post-join passthrough off.
     private static void assertGuardedMergeJoin(ExecPlan execPlan, JoinNode mergeJoin, String explainString) {
         assertTrue(mergeJoin instanceof HashJoinNode, "The MERGE join must be a hash join:\n" + explainString);
-        assertEquals(JoinNode.DistributionMode.PARTITIONED, ((HashJoinNode) mergeJoin).getDistrMode(),
-                "The MERGE join must be a shuffle join:\n" + explainString);
         JoinOperator joinOp = mergeJoin.getJoinOp();
-        assertTrue(joinOp == JoinOperator.LEFT_OUTER_JOIN || joinOp == JoinOperator.RIGHT_OUTER_JOIN,
-                "The MERGE join must be an outer join, got " + joinOp + ":\n" + explainString);
-        int targetChild = joinOp == JoinOperator.RIGHT_OUTER_JOIN ? 0 : 1;
+        assertTrue(joinOp == JoinOperator.LEFT_OUTER_JOIN || joinOp == JoinOperator.RIGHT_OUTER_JOIN
+                || joinOp == JoinOperator.INNER_JOIN, "Unexpected MERGE join " + joinOp + ":\n" + explainString);
+        int targetChild = joinOp == JoinOperator.LEFT_OUTER_JOIN ? 1 : 0;
         assertTrue(findNodesUnder(mergeJoin.getChild(targetChild), IcebergScanNode.class)
-                        .contains(findRowLocatorScan(execPlan)),
-                "The MERGE target scan must be on the side the MERGE join does not preserve:\n" + explainString);
+                .contains(findRowLocatorScan(execPlan)), "The MERGE target scan is on the wrong side:\n" + explainString);
+        // A broadcast join replicates child 1, the source of an inner join.
+        if (joinOp != JoinOperator.INNER_JOIN || mergeJoin.getDistrMode() != JoinNode.DistributionMode.BROADCAST) {
+            assertEquals(JoinNode.DistributionMode.PARTITIONED, mergeJoin.getDistrMode(),
+                    "The MERGE join must not broadcast the target:\n" + explainString);
+        }
         assertFalse(mergeJoin.getCanLocalShuffle(),
                 "The planner must bind the duplicate check to the MERGE join:\n" + explainString);
         assertEquals(findNode(execPlan, EnforceUniqueRowLocatorNode.class).getFragment(), mergeJoin.getFragment(),
@@ -1113,6 +1394,131 @@ public class MergeIntoPlanTest extends PlanTestBase {
         return null;
     }
 
+<<<<<<< HEAD
+=======
+    // A partitioned V3 MERGE shuffles a matched row by its file's key and an inserted row
+    // (NULL _file) by the current spec id and the partition value of its new `date`, which the planner finds by
+    // name: `date` is output 4 but schema column 2. An inserted row takes salt 0, or rand() with
+    // enable_iceberg_merge_insert_spread. An unpartitioned MERGE shuffles by _file, plus a random number for the
+    // inserted rows. Without NOT MATCHED, the file side keys alone and the source rows no clause matches (NULL _file,
+    // dropped by the sink) still spread. The sink output is
+    // [_file, _pos, data..., row lineage, file shuffle..., op_code], and the duplicate check stays in the join's
+    // fragment, below the new shuffle. An encrypted table is refused.
+    @Test
+    public void testIcebergV3MergeShufflesByDataFile() throws Exception {
+        // a two-row source: a one-row source plans a nest-loop join gathered to one instance, with no shuffle at all
+        String sql = "MERGE INTO iceberg0.partitioned_db.t1 AS t " +
+                "USING (SELECT 1 AS id, 'a' AS data, '2024-01-01' AS date " +
+                "UNION ALL SELECT 2 AS id, 'b' AS data, '2024-01-02' AS date) AS s " +
+                "ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET data = s.data " +
+                "WHEN NOT MATCHED THEN INSERT (id, data, date) VALUES (s.id, s.data, s.date)";
+        ExecPlan execPlan = planUnderV3RowDelta(sql, 4);
+
+        // spec id, partition value of date, old partition key, salt
+        assertEquals(List.of("iceberg_file_shuffle", "iceberg_file_shuffle", "$file_old_partition_key",
+                "iceberg_file_shuffle"), sinkShuffleColumnNames(execPlan));
+        List<Expr> shuffle = sinkShuffleExprs(execPlan);
+        assertTrue(shuffle.get(0).getType().isInt());
+        assertTrue(shuffle.get(1).getType().isStringType());
+        assertTrue(shuffle.get(3).getType().isBigint());
+        // the optimizer shares `_file IS NULL` as a common expression, so the CASE shows its slot
+        String explain = execPlan.getExplainString(TExplainLevel.NORMAL);
+        assertTrue(explain.contains("THEN 0 ELSE pmod(CAST(murmur_hash3_32("), explain);
+        assertFalse(explain.contains("rand()"), explain);
+
+        List<Expr> outputs = execPlan.getOutputExprs();
+        assertEquals(12, outputs.size());
+        assertTrue(outputs.get(11).getType().isTinyint(), "op_code must stay the last sink column");
+        assertEquals(List.of(IcebergTable.FILE_PATH, IcebergTable.ROW_POSITION, "id", "data", "date",
+                IcebergTable.ROW_ID, IcebergTable.LAST_UPDATED_SEQUENCE_NUMBER,
+                "$file_shuffle_0", "$file_shuffle_1", "$file_shuffle_2", "$file_shuffle_3", "op_code"),
+                sinkColumnNames(execPlan));
+        // the file shuffle columns right before op_code are the hash columns, so the BE hashes the same values
+        for (int i = 0; i < shuffle.size(); i++) {
+            assertEquals(((SlotRef) shuffle.get(i)).getSlotId(), ((SlotRef) outputs.get(7 + i)).getSlotId());
+        }
+        // and the sink tells the BE how many there are
+        assertEquals(4, execPlan.getFragments().get(0).sinkToThrift().getIceberg_table_sink()
+                .getRow_delta_file_shuffle_column_count());
+        // every row writes a NULL sequence number, which inherits the sequence number of this commit
+        SlotId sequenceNumber = ((SlotRef) outputs.get(6)).getSlotId();
+        assertTrue(findNodes(execPlan, ProjectNode.class).stream()
+                .map(project -> project.getSlotMap().get(sequenceNumber))
+                .anyMatch(expr -> expr instanceof NullLiteral));
+
+        EnforceUniqueRowLocatorNode enforceNode = findNode(execPlan, EnforceUniqueRowLocatorNode.class);
+        assertNotNull(enforceNode);
+        assertNotEquals(execPlan.getFragments().get(0), enforceNode.getFragment());
+
+        String spread = "THEN rand() ELSE 0.0 END";
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        sessionVariable.setEnableIcebergMergeInsertSpread(true);
+        try {
+            execPlan = planUnderV3RowDelta(sql, 1);
+            assertTrue(sinkShuffleExprs(execPlan).get(3).getType().isDouble());
+            explain = execPlan.getExplainString(TExplainLevel.NORMAL);
+            assertTrue(explain.contains(spread), explain);
+        } finally {
+            sessionVariable.setEnableIcebergMergeInsertSpread(false);
+        }
+
+        String matchedOnly = sql.substring(0, sql.indexOf(" WHEN NOT MATCHED"));
+        execPlan = planUnderV3RowDelta(matchedOnly, 1);
+        assertEquals(List.of("$file_spec_id", "$file_partition_value_0", "$file_old_partition_key",
+                "iceberg_file_shuffle"), sinkShuffleColumnNames(execPlan));
+        explain = execPlan.getExplainString(TExplainLevel.NORMAL);
+        assertTrue(explain.contains(spread), explain);
+        assertTrue(explain.contains("INNER JOIN (BROADCAST)"), explain);
+
+        for (String unpartitioned : List.of(sql, matchedOnly)) {
+            execPlan = planUnderV3RowDelta(unpartitioned.replace("partitioned_db.t1", "unpartitioned_db.t0"), 1);
+            assertEquals(List.of(IcebergTable.FILE_PATH, "iceberg_file_shuffle"), sinkShuffleColumnNames(execPlan));
+            assertTrue(sinkShuffleExprs(execPlan).get(1).getType().isDouble());
+            // plus _file and the random column again, as file shuffle columns
+            assertEquals(10, execPlan.getOutputExprs().size());
+        }
+
+        // the row delta writes its files unencrypted, so an encrypted table fails before any is written, as for DELETE
+        DeletePlanTest.mockEncryptedIcebergTables();
+        for (String merge : List.of(sql, matchedOnly)) {
+            SemanticException e = assertThrows(SemanticException.class, () -> planUnderV3RowDelta(merge, 1), merge);
+            assertTrue(e.getMessage().contains("MERGE INTO on encrypted Iceberg table"), e.getMessage());
+        }
+    }
+
+    private static ExecPlan planUnderV3RowDelta(String sql, int saltBuckets) throws Exception {
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        sessionVariable.setIcebergRowDeltaSaltBuckets(saltBuckets);
+        try {
+            return getMergeExecPlan(sql);
+        } finally {
+            sessionVariable.setIcebergRowDeltaSaltBuckets(1);
+        }
+    }
+
+    // The columns the sink fragment's input is hash-partitioned by.
+    static List<Expr> sinkShuffleExprs(ExecPlan execPlan) {
+        DataPartition partition = execPlan.getFragments().get(0).getDataPartition();
+        assertSame(TPartitionType.HASH_PARTITIONED, partition.getType());
+        return partition.getPartitionExprs();
+    }
+
+    static List<String> sinkShuffleColumnNames(ExecPlan execPlan) {
+        return sinkShuffleExprs(execPlan).stream()
+                .map(expr -> ExprToSql.toSql(expr).replaceFirst("^\\d+: ", "")).toList();
+    }
+
+    // The column names of the row-delta sink's tuple, by which the BE maps each column to an Iceberg field id.
+    static List<String> sinkColumnNames(ExecPlan execPlan) {
+        String explain = execPlan.getFragments().get(0).getSink().getExplainString("", TExplainLevel.NORMAL);
+        Matcher tupleId = Pattern.compile("TUPLE ID: (\\d+)").matcher(explain);
+        assertTrue(tupleId.find(), explain);
+        return execPlan.getDescTbl().getTupleDesc(new TupleId(Integer.parseInt(tupleId.group(1)))).getSlots()
+                .stream().map(slot -> slot.getColumn().getName()).toList();
+    }
+
+>>>>>>> 3339104130e ([Enhancement][RB-3372] Let a MERGE INTO that only updates matched rows broadcast its source (#76095))
     // Seed the BFS from EVERY fragment's plan root, not just the sink fragment.
     // After insertEnforceUniqueRowLocatorNode calls joinFragment.setPlanRoot(enforce),
     // the new root sits ABOVE the join, but the receiving ExchangeNode in the parent
