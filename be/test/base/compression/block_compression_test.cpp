@@ -718,6 +718,49 @@ TEST_F(BlockCompressionTest, test_multi_thread_get_ctx) {
     }
 }
 
+TEST_F(BlockCompressionTest, test_compression_context_pool_thread_churn) {
+    struct TestCtx {
+        int value = 0;
+    };
+    struct Creator {
+        StatusOr<TestCtx*> operator()() const noexcept { return new TestCtx(); }
+    };
+    struct Deleter {
+        void operator()(TestCtx* ctx) const noexcept { delete ctx; }
+    };
+    struct Resetter {
+        Status operator()(TestCtx* ctx) const noexcept {
+            ctx->value++;
+            return Status::OK();
+        }
+    };
+    using TestPool = compression::CompressionContextPool<TestCtx, Creator, Deleter, Resetter>;
+    // Static lifetime matches register_compression_context_pool_metric expectations.
+    static TestPool pool("ut_compression_context_pool_churn");
+
+    constexpr int kWaves = 20;
+    constexpr int kThreadsPerWave = 16;
+    for (int wave = 0; wave < kWaves; ++wave) {
+        std::vector<std::thread> workers;
+        workers.reserve(kThreadsPerWave);
+        for (int t = 0; t < kThreadsPerWave; ++t) {
+            workers.emplace_back([&]() {
+                for (int i = 0; i < 200; ++i) {
+                    auto ref = pool.get();
+                    ASSERT_TRUE(ref.ok());
+                    ASSERT_NE(nullptr, ref.value().get());
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+    }
+    // Context creation must stay bounded by peak concurrency rather than total threads spawned.
+    EXPECT_LE(pool.created_count(), static_cast<size_t>(kThreadsPerWave));
+    EXPECT_GT(pool.created_count(), 0u);
+}
+
 //#define LZ4_BENCHMARK
 //#define LZ4F_BENCHMARK
 //#define ZSTD_BENCHMARK
