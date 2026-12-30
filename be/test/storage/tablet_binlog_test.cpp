@@ -14,14 +14,7 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
-=======
-#include "base/testutil/sync_point.h"
-#include "base/utility/defer_op.h"
-#include "column/chunk_factory.h"
-#include "common/config_storage_fwd.h"
-#include "gutil/walltime.h"
->>>>>>> f937e32 ([BugFix] Fail the publish when building the binlog of a rowset fails (#88977))
+#include "common/config.h"
 #include "storage/binlog_test_base.h"
 #include "storage/chunk_helper.h"
 #include "storage/rowset/rowset_factory.h"
@@ -31,6 +24,8 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
+#include "testutil/sync_point.h"
+#include "util/defer_op.h"
 
 namespace starrocks {
 
