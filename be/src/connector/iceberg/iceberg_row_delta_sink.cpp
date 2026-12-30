@@ -78,16 +78,25 @@ void IcebergRowDeltaSink::rollback() {
 // structurally identical to what the pipeline would produce for a standalone
 // DELETE or INSERT operation — same slot_ids, same column order, same types.
 static ChunkPtr filter_chunk_by_rows(const ChunkPtr& chunk, const std::vector<uint32_t>& row_indices) {
-    ChunkPtr filtered = chunk->clone_empty();
+    ChunkPtr filtered = chunk->clone_empty(row_indices.size());
     filtered->append_selective(*chunk, row_indices.data(), 0, row_indices.size());
     return filtered;
 }
 
 Status IcebergRowDeltaSink::add(const ChunkPtr& chunk) {
-    int num_rows = chunk->num_rows();
-    if (num_rows == 0) {
+    if (chunk->num_rows() == 0) {
         return Status::OK();
     }
+    if (_split_deletes) {
+        // both sub-sinks need one partition per chunk, so split once, before routing
+        return split_by_partition(chunk,
+                                  [this](const ChunkPtr& partition_chunk) { return route_rows(partition_chunk); });
+    }
+    return route_rows(chunk);
+}
+
+Status IcebergRowDeltaSink::route_rows(const ChunkPtr& chunk) {
+    int num_rows = chunk->num_rows();
 
     // The sub-sinks do not count loaded rows, so each statement row is counted once here.
     // An update row writes both a delete row and a data row but counts as one affected row.
@@ -146,6 +155,84 @@ Status IcebergRowDeltaSink::add(const ChunkPtr& chunk) {
     return Status::OK();
 }
 
+<<<<<<< HEAD
+=======
+void IcebergRowDeltaSink::set_data_partitioning(std::vector<std::unique_ptr<ColumnEvaluator>> partition_evaluators,
+                                                std::vector<std::string> transform_exprs, bool split_deletes) {
+    DCHECK_EQ(partition_evaluators.size(), transform_exprs.size());
+    _data_partition_evaluators = std::move(partition_evaluators);
+    _data_transform_exprs = std::move(transform_exprs);
+    _split_deletes = split_deletes;
+}
+
+Status IcebergRowDeltaSink::add_data(const ChunkPtr& chunk) {
+    // with _split_deletes, add() has split the chunk already
+    if (_data_partition_evaluators.empty() || _split_deletes) {
+        return _data_sink->add(chunk);
+    }
+    return split_by_partition(chunk,
+                              [this](const ChunkPtr& partition_chunk) { return _data_sink->add(partition_chunk); });
+}
+
+Status IcebergRowDeltaSink::split_by_partition(const ChunkPtr& chunk,
+                                               const std::function<Status(const ChunkPtr&)>& add_partition) {
+    Columns partition_columns;
+    partition_columns.reserve(_data_partition_evaluators.size());
+    for (auto& evaluator : _data_partition_evaluators) {
+        ASSIGN_OR_RETURN(auto column, evaluator->evaluate(chunk.get()));
+        partition_columns.push_back(std::move(column));
+    }
+    const size_t num_rows = chunk->num_rows();
+
+    auto same_partition = [&partition_columns](size_t lhs, size_t rhs) {
+        for (const auto& column : partition_columns) {
+            // a constant column has only its row 0 to compare
+            if (!column->is_constant() && column->equals(lhs, *column, rhs) != Column::EQUALS_TRUE) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Fast path: all rows in row 0's partition. A chunk with extra data, which would override the data sub-sink's
+    // partition, takes the copying path, which drops it.
+    bool single_partition = !chunk->has_extra_data();
+    for (size_t i = 1; single_partition && i < num_rows; ++i) {
+        single_partition = same_partition(i, 0);
+    }
+    if (single_partition) {
+        return add_partition(chunk);
+    }
+
+    // group as the data sub-sink names a partition, as KeyPartitionExchanger does: transform-aware, NULL apart from the
+    // string "null"
+    std::map<std::vector<std::optional<std::string>>, std::vector<uint32_t>> rows_by_partition;
+    std::vector<uint32_t>* partition_rows = nullptr;
+    for (size_t i = 0; i < num_rows; ++i) {
+        // the rows of a data file mostly come in runs: format the partition values once per run
+        if (partition_rows != nullptr && same_partition(i, i - 1)) {
+            partition_rows->push_back(static_cast<uint32_t>(i));
+            continue;
+        }
+        std::vector<std::optional<std::string>> partition_key;
+        partition_key.reserve(partition_columns.size());
+        for (size_t j = 0; j < partition_columns.size(); ++j) {
+            int8_t is_null = 0;
+            ASSIGN_OR_RETURN(auto value, IcebergUtils::iceberg_column_value(_data_partition_evaluators[j]->type(),
+                                                                            partition_columns[j], i,
+                                                                            _data_transform_exprs[j], is_null));
+            partition_key.emplace_back(is_null ? std::nullopt : std::make_optional(std::move(value)));
+        }
+        partition_rows = &rows_by_partition[std::move(partition_key)];
+        partition_rows->push_back(static_cast<uint32_t>(i));
+    }
+    for (const auto& [partition_key, rows] : rows_by_partition) {
+        RETURN_IF_ERROR(add_partition(filter_chunk_by_rows(chunk, rows)));
+    }
+    return Status::OK();
+}
+
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 Status IcebergRowDeltaSink::finish() {
     RETURN_IF_ERROR(_delete_sink->finish());
     RETURN_IF_ERROR(_data_sink->finish());
@@ -180,6 +267,15 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergRowDeltaSinkProvider::create_sin
 
     auto sink = std::make_unique<IcebergRowDeltaSink>(std::move(delete_sink), std::move(data_sink),
                                                       ctx->op_code_slot_id, runtime_state);
+<<<<<<< HEAD
+=======
+    // Rows shuffled by partition come with one partition per chunk
+    if (ctx->shuffled_by_file && !ctx->data_sink_ctx->partition_evaluators.empty()) {
+        sink->set_data_partitioning(ColumnEvaluator::clone(ctx->data_sink_ctx->partition_evaluators),
+                                    ctx->data_sink_ctx->transform_exprs,
+                                    /*split_deletes=*/ctx->dv_delete_sink_ctx == nullptr);
+    }
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
     return sink;
 }
 

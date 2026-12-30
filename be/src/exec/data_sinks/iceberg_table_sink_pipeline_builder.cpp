@@ -233,6 +233,12 @@ Status IcebergTableSinkPipelineBuilder::decompose_to_pipeline(pipeline::OpFactor
 
     std::unique_ptr<connector::ConnectorSinkProvider> sink_provider;
     std::vector<TExpr> partition_expr;
+<<<<<<< HEAD
+=======
+    // Row delta: the FE's file shuffle columns (file key and salt), which key the local exchange. Always set for
+    // Iceberg V3; set for V2 only when the FE spreads a partition over several drivers.
+    std::vector<TExpr> file_shuffle_exprs;
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
     std::vector<std::string> transform_exprs = iceberg_table_desc->get_transform_exprs();
 
     if (thrift_sink.type == TDataSinkType::ICEBERG_ROW_DELTA_SINK) {
@@ -250,7 +256,63 @@ Status IcebergTableSinkPipelineBuilder::decompose_to_pipeline(pipeline::OpFactor
                                                                        std::move(sink_provider), fragment_ctx);
     size_t sink_dop = context->data_sink_dop();
 
+<<<<<<< HEAD
     if (iceberg_table_desc->is_unpartitioned_table() || t_iceberg_sink.is_static_partition_sink) {
+=======
+    if (!file_shuffle_exprs.empty()) {
+        // All rows of a data file must reach one driver: V3 allows one deletion vector per file, and V2 would write
+        // more position-delete files. Shuffle by the FE's file shuffle columns: a partition key would split a file
+        // across evolved partitions, a passthrough any file.
+        std::vector<ExprContext*> file_shuffle_ctxs;
+        RETURN_IF_ERROR(ExprFactory::create_expr_trees(runtime_state->obj_pool(), file_shuffle_exprs,
+                                                       &file_shuffle_ctxs, runtime_state));
+        for (int i = 0; i < file_shuffle_ctxs.size(); i++) {
+            if (file_shuffle_ctxs[i] == nullptr || file_shuffle_ctxs[i]->root() == nullptr) {
+                return Status::InternalError(
+                        fmt::format("Row delta file shuffle expression at index {} is nullptr", i));
+            }
+        }
+        pipeline::OpFactories ops;
+        if (t_iceberg_sink.format_version >= 3) {
+            // the rows a MERGE inserts into a partition go with the others of the partition, which keeps one new file
+            ops = ::starrocks::pipeline::builder::interpolate_local_forced_shuffle_exchange(
+                    context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
+                    file_shuffle_ctxs, TPartitionType::HASH_PARTITIONED, /*bucket_properties=*/{}, sink_dop);
+        } else {
+            // the first output column of a row delta is _file
+            ExprContext* file_ctx = nullptr;
+            RETURN_IF_ERROR(ExprFactory::create_expr_tree(runtime_state->obj_pool(), _sink.get_output_expr()[0],
+                                                          &file_ctx, runtime_state));
+            ops = ::starrocks::pipeline::builder::interpolate_local_row_delta_file_shuffle_exchange(
+                    context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
+                    file_ctx, file_shuffle_ctxs, sink_dop);
+        }
+        ops.emplace_back(std::move(op));
+        context->add_pipeline(ops);
+    } else if (is_dv_delete) {
+        // DV keys its local exchange by _file (output_exprs[0]) so a data file is never split
+        // across sink drivers (single DV per file), matching the FE _file global shuffle. This
+        // holds for both partitioned and unpartitioned tables.
+        const auto& output_exprs = _sink.get_output_expr();
+        if (output_exprs.empty()) {
+            return Status::InternalError("DV delete sink expects at least the _file output expression");
+        }
+        std::vector<TExpr> file_key_exprs = {output_exprs[0]};
+        std::vector<ExprContext*> file_key_ctxs;
+        RETURN_IF_ERROR(ExprFactory::create_expr_trees(runtime_state->obj_pool(), file_key_exprs, &file_key_ctxs,
+                                                       runtime_state));
+        for (int i = 0; i < file_key_ctxs.size(); i++) {
+            if (file_key_ctxs[i] == nullptr || file_key_ctxs[i]->root() == nullptr) {
+                return Status::InternalError(fmt::format("DV _file exchange expression at index {} is nullptr", i));
+            }
+        }
+        auto ops = ::starrocks::pipeline::builder::interpolate_local_key_partition_exchange(
+                context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
+                file_key_ctxs, sink_dop, /*transform_exprs=*/{});
+        ops.emplace_back(std::move(op));
+        context->add_pipeline(ops);
+    } else if (iceberg_table_desc->is_unpartitioned_table() || t_iceberg_sink.is_static_partition_sink) {
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
         // A V2 delete sink writes one delete file per data file it gets rows of. SCALE feeds the writers in turn, so an
         // UPDATE, DELETE or MERGE would get up to one delete file per data file and writer.
         const auto pass_through_type = thrift_sink.type == TDataSinkType::ICEBERG_TABLE_SINK
@@ -591,9 +653,16 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     }
 
     // Determine column layout indices:
+<<<<<<< HEAD
     //   ROW_DELTA_UPDATE: [_file, _pos, data_col1, ..., data_colN]
     //   ROW_DELTA_MIXED:  [_file, _pos, data_col1, ..., data_colN, op_code]
     // No partition prefix — partition columns are part of data_cols (full table schema).
+=======
+    //   ROW_DELTA_UPDATE: [_file, _pos, data_col1, ..., data_colN, shuffle_col1, ..., shuffle_colM]
+    //   ROW_DELTA_MIXED:  [_file, _pos, data_col1, ..., data_colN, shuffle_col1, ..., shuffle_colM, op_code]
+    // No partition prefix — partition columns are part of data_cols (full table schema). The file shuffle columns
+    // (M = row_delta_file_shuffle_column_count) are not written.
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
     const size_t total_slots = slots.size();
     const int32_t data_column_start = 2; // after _file and _pos
     if (!t_iceberg_sink.__isset.write_mode) {
@@ -605,6 +674,23 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
                 fmt::format("Invalid Iceberg row delta write_mode: {}", static_cast<int>(write_mode)));
     }
     const bool has_routing_column = write_mode == TIcebergWriteMode::ROW_DELTA_MIXED;
+<<<<<<< HEAD
+=======
+    // V3 needs a file's rows on one driver, so the FE always sends file shuffle columns. V2 may do without: then the
+    // partition-keyed exchange gives the sink one partition per chunk.
+    const bool write_dv = t_iceberg_sink.__isset.format_version && t_iceberg_sink.format_version >= 3;
+    const int32_t num_file_shuffle_columns = t_iceberg_sink.__isset.row_delta_file_shuffle_column_count
+                                                     ? t_iceberg_sink.row_delta_file_shuffle_column_count
+                                                     : 0;
+    if (num_file_shuffle_columns < 0 || (write_dv && num_file_shuffle_columns == 0)) {
+        return Status::InternalError(
+                fmt::format("Invalid Iceberg row delta file shuffle column count {}, deletion vectors: {}",
+                            num_file_shuffle_columns, write_dv));
+    }
+    const int32_t data_column_end =
+            (has_routing_column ? static_cast<int32_t>(total_slots) - 1 : static_cast<int32_t>(total_slots)) -
+            num_file_shuffle_columns;
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 
     const int32_t data_column_end =
             has_routing_column ? static_cast<int32_t>(total_slots) - 1 : static_cast<int32_t>(total_slots);
@@ -812,6 +898,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     row_delta_ctx->delete_sink_ctx = delete_sink_ctx;
     row_delta_ctx->data_sink_ctx = data_sink_ctx;
     row_delta_ctx->op_code_slot_id = op_code_slot_id;
+    row_delta_ctx->shuffled_by_file = num_file_shuffle_columns > 0;
 
     connector::IcebergConnector iceberg_connector;
     ASSIGN_OR_RETURN(auto provider, iceberg_connector.create_sink_provider(

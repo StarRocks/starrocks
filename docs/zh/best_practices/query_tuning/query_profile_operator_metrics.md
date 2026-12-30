@@ -510,6 +510,8 @@ AI 计数器显式使用 Profile 饱和求和策略，累计值达到有符号 6
 | `LocalExchangePeakBufferChunkSize` | 缓冲区中的 chunk 大小峰值。 |
 | `LocalExchangePeakBufferChunkRowNum` | 缓冲区中每个 chunk 的行数峰值。 |
 | `LocalExchangePeakBufferChunkBytes` | 缓冲区中每个 chunk 的数据大小峰值。 |
+| `FileShuffleAssignedKeys` | 该算子分配给 Sink 线程的数据文件（或文件分段）的数量。仅适用于将一个分区分散到多个 Sink 线程写入的 Iceberg V2 UPDATE 和 MERGE INTO 语句。 |
+| `FileShuffleUnassignedRows` | 因已分配的数据文件或分段过多，改为按哈希值分发到 Sink 线程的更新或删除行数。 |
 
 ### OlapTableSink Operator
 

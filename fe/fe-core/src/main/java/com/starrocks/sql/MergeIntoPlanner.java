@@ -140,6 +140,23 @@ public class MergeIntoPlanner {
         // of one target row. (The 3-arg overload matches partition columns by the
         // saved output names — MERGE wraps data columns in CASE exprs, so
         // ColumnRefOperator names degrade to "case".)
+<<<<<<< HEAD
+=======
+        // An Iceberg V3 target, or a V2 one with salt buckets, instead shuffles by data file.
+        if (IcebergPlannerUtils.hasFileShuffleKey(icebergTable, colNames)) {
+            // The LEFT JOIN emits a source row no clause matches with NULL _file; without NOT MATCHED it is a no-op
+            IcebergPlannerUtils.NullFileRows nullFileRows =
+                    mergeIntoStmt.getWhenClauses().stream().anyMatch(clause -> !clause.isMatched())
+                            ? IcebergPlannerUtils.NullFileRows.INSERT : IcebergPlannerUtils.NullFileRows.NO_OP;
+            IcebergPlannerUtils.FileShufflePlan fileShuffle = IcebergPlannerUtils.prepareFileShuffle(icebergTable,
+                    logicalPlan.getRootBuilder().getRoot(), outputColumns, colNames, nullFileRows, columnRefFactory,
+                    query, session);
+            return createMergePlan(mergeIntoStmt, session, fileShuffle.root(), columnRefFactory,
+                    fileShuffle.sinkColumns(), fileShuffle.sinkColumnNames(), fileShuffle.fileShuffleColumnCount(),
+                    fileShuffle.partitionSpread(), fileShuffle.requiredColumns(), icebergTable,
+                    fileShuffle.requiredProperty());
+        }
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
         PhysicalPropertySet requiredProperty =
                 IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns, colNames);
 
@@ -182,8 +199,15 @@ public class MergeIntoPlanner {
 
             // Setup Iceberg sink and configure pipeline. plan() already rejected
             // non-pipeline sessions, so the sink always runs on the pipeline engine.
+<<<<<<< HEAD
             setupIcebergMergeSink(execPlan, mergeIntoStmt, colNames, icebergTable, session);
             IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, true);
+=======
+            setupIcebergMergeSink(execPlan, mergeIntoStmt, colNames, fileShuffleColumnCount, partitionSpread,
+                    icebergTable, session);
+            IcebergPlannerUtils.configureRowDeltaSinkPipeline(execPlan, session, true, icebergTable,
+                    fileShuffleColumnCount, partitionSpread);
+>>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 
             return execPlan;
         } finally {

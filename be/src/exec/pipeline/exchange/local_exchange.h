@@ -150,6 +150,9 @@ public:
     virtual void incr_sinker() { _sink_number++; }
     int32_t decr_sinker() { return _sink_number--; }
 
+    // Adds what the exchanger counted for a sink, which has finished, to the metrics of the sink.
+    virtual void update_metrics(int32_t sink_driver_sequence, RuntimeProfile* metrics) {}
+
     int32_t source_dop() const { return _source->get_sources().size(); }
 
     size_t get_memory_usage() const { return _memory_manager->get_memory_usage(); }

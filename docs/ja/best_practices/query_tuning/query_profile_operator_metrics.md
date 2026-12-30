@@ -507,6 +507,8 @@ AI カウンターは Profile の飽和加算を明示的に使用し、合計�
 | `LocalExchangePeakBufferChunkSize` | バッファ内のチャンクのピークサイズ。 |
 | `LocalExchangePeakBufferChunkRowNum` | バッファ内のチャンクあたりの行のピーク数。 |
 | `LocalExchangePeakBufferChunkBytes` | バッファ内のチャンクあたりのデータのピークサイズ。 |
+| `FileShuffleAssignedKeys` | このオペレーターが Sink ドライバーに割り当てたデータファイル（またはそのセグメント）の数。1 つのパーティションを複数の Sink ドライバーに分散して書き込む Iceberg V2 の UPDATE および MERGE INTO ステートメントにのみ適用されます。 |
+| `FileShuffleUnassignedRows` | 割り当て済みのデータファイルまたはセグメントが多すぎるため、代わりにハッシュ値で Sink ドライバーに振り分けられた更新行または削除行の数。 |
 
 ### OlapTableSink Operator
 

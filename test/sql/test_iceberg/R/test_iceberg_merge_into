@@ -333,6 +333,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_merge_into/${uuid0} >/
 0
 
 -- !result
+
 -- name: test_iceberg_merge_into_partitioned
 function: create_catalog("iceberg_merge_part_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 -- result:
@@ -463,3 +464,215 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_merge_into_partitioned
 0
 
 -- !result
+
+-- name: test_iceberg_v2_row_delta_shuffle_by_file
+function: create_catalog("iceberg_v2_file_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
+-- result:
+None
+-- !result
+create database iceberg_v2_file_${uuid0}.db_${uuid0} properties (
+    "location" = "${storage_root}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/db_${uuid0}"
+);
+-- result:
+-- !result
+use iceberg_v2_file_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+create table t (id int, v string, p string) partition by (p) properties ("format-version" = "2");
+-- result:
+-- !result
+insert into t select g, 's', if(g % 3 = 0, null, if(g % 3 = 1, 'a', 'b')) from table(generate_series(1, 300)) x(g);
+-- result:
+-- !result
+insert into t select g, 's', if(g % 3 = 0, null, if(g % 3 = 1, 'a', 'b')) from table(generate_series(301, 600)) x(g);
+-- result:
+-- !result
+insert into t select g, 's', if(g % 3 = 0, null, if(g % 3 = 1, 'a', 'b')) from table(generate_series(601, 900)) x(g);
+-- result:
+-- !result
+insert into t select g, 's', if(g % 3 = 0, null, if(g % 3 = 1, 'a', 'b')) from table(generate_series(901, 1200)) x(g);
+-- result:
+-- !result
+select count(*) from t$files;
+-- result:
+12
+-- !result
+set iceberg_row_delta_salt_buckets = 64;
+-- result:
+-- !result
+set iceberg_row_delta_segment_rows = 10;
+-- result:
+-- !result
+set pipeline_sink_dop = 4;
+-- result:
+-- !result
+update t set v = 'u' where id % 2 = 0;
+-- result:
+-- !result
+set pipeline_sink_dop = 0;
+-- result:
+-- !result
+select count(*) > 12 from t$files where content = 1;
+-- result:
+1
+-- !result
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+-- result:
+None	s	200	120000
+None	u	200	120600
+a	s	200	119600
+a	u	200	120200
+b	s	200	120400
+b	u	200	119800
+-- !result
+merge into t using (select g as id from table(generate_series(1001, 1400)) x(g)) s on t.id = s.id
+when matched and s.id % 5 = 0 then delete
+when matched then update set v = 'm'
+when not matched then insert values (s.id, 'i', if(s.id % 4 = 0, null, if(s.id % 4 = 1, 'a', 'c')));
+-- result:
+-- !result
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+-- result:
+None	i	50	65100
+None	m	53	58332
+None	s	167	83667
+None	u	166	83166
+a	i	50	64950
+a	m	53	58268
+a	s	167	83333
+a	u	167	83834
+b	m	54	59400
+b	s	166	83000
+b	u	167	83500
+c	i	100	130050
+-- !result
+set enable_iceberg_merge_insert_spread = true;
+-- result:
+-- !result
+merge into t using (select g as id from table(generate_series(1301, 1500)) x(g)) s on t.id = s.id
+when matched then update set v = 'm2'
+when not matched then insert values (s.id, 'i2', 'a');
+-- result:
+-- !result
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+-- result:
+None	i	25	31300
+None	m	53	58332
+None	m2	25	33800
+None	s	167	83667
+None	u	166	83166
+a	i	25	31225
+a	i2	100	145050
+a	m	53	58268
+a	m2	25	33725
+a	s	167	83333
+a	u	167	83834
+b	m	54	59400
+b	s	166	83000
+b	u	167	83500
+c	i	50	62525
+c	m2	50	67525
+-- !result
+set enable_iceberg_merge_insert_spread = false;
+-- result:
+-- !result
+merge into t using (select g as id from table(generate_series(1491, 1600)) x(g)) s on t.id = s.id
+when matched then update set v = 'm3';
+-- result:
+-- !result
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+-- result:
+None	i	25	31300
+None	m	53	58332
+None	m2	25	33800
+None	s	167	83667
+None	u	166	83166
+a	i	25	31225
+a	i2	90	130095
+a	m	53	58268
+a	m2	25	33725
+a	m3	10	14955
+a	s	167	83333
+a	u	167	83834
+b	m	54	59400
+b	s	166	83000
+b	u	167	83500
+c	i	50	62525
+c	m2	50	67525
+-- !result
+set iceberg_row_delta_salt_buckets = 0;
+-- result:
+-- !result
+update t set v = 'z' where p in (select distinct p from t where p > 'b') and id % 2 = 0;
+-- result:
+-- !result
+merge into t using (select g as id from table(generate_series(1391, 1500)) x(g)) s on t.id = s.id and t.p = 'c'
+when matched then update set v = 'z2'
+when not matched then insert values (s.id, 'i3', 'c');
+-- result:
+-- !result
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+-- result:
+None	i	25	31300
+None	m	53	58332
+None	m2	25	33800
+None	s	167	83667
+None	u	166	83166
+a	i	25	31225
+a	i2	90	130095
+a	m	53	58268
+a	m2	25	33725
+a	m3	10	14955
+a	s	167	83333
+a	u	167	83834
+b	m	54	59400
+b	s	166	83000
+b	u	167	83500
+c	i	25	31275
+c	i3	105	152028
+c	m2	22	29590
+c	z	48	62208
+c	z2	5	6977
+-- !result
+set iceberg_row_delta_salt_buckets = 64;
+-- result:
+-- !result
+alter table t add partition column bucket(id, 3);
+-- result:
+-- !result
+update t set v = 'e' where id <= 600;
+-- result:
+-- !result
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+-- result:
+None	e	200	60300
+None	i	25	31300
+None	m	53	58332
+None	m2	25	33800
+None	s	67	53667
+None	u	66	52866
+a	e	200	59900
+a	i	25	31225
+a	i2	90	130095
+a	m	53	58268
+a	m2	25	33725
+a	m3	10	14955
+a	s	67	53533
+a	u	67	53734
+b	e	200	60100
+b	m	54	59400
+b	s	66	52800
+b	u	67	53600
+c	i	25	31275
+c	i3	105	152028
+c	m2	22	29590
+c	z	48	62208
+c	z2	5	6977
+-- !result
+CLEANUP {
+drop table if exists iceberg_v2_file_${uuid0}.db_${uuid0}.t force;
+drop database if exists iceberg_v2_file_${uuid0}.db_${uuid0} force;
+set catalog default_catalog;
+drop catalog if exists iceberg_v2_file_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/ > /dev/null
+} END CLEANUP

@@ -526,6 +526,8 @@ A token counter of zero with its corresponding usage count of zero means **unrep
 | `LocalExchangePeakBufferChunkSize` | Peak size of chunks in the buffer. |
 | `LocalExchangePeakBufferChunkRowNum` | Peak number of rows per chunk in the buffer. |
 | `LocalExchangePeakBufferChunkBytes` | Peak size of data per chunk in the buffer. |
+| `FileShuffleAssignedKeys` | Number of data files, or segments of them, that the operator assigned to a sink driver. Only for Iceberg V2 UPDATE and MERGE INTO statements that spread a partition over several sink drivers. |
+| `FileShuffleUnassignedRows` | Number of updated or deleted rows that were hashed to a sink driver instead, because too many data files or segments were assigned already. |
 
 ### OlapTableSink Operator
 

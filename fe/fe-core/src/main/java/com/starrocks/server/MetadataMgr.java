@@ -753,7 +753,7 @@ public class MetadataMgr {
                 variantPathRefs.add(colRef);
                 continue;
             }
-            if (!MetadataScanStatsSources.canHaveAnalyzedStatistics(colRef)) {
+            if (!MetadataScanStatsSources.canHaveAnalyzedStatistics(table, colRef)) {
                 statistics.addColumnStatistic(colRef, ColumnStatistic.unknown());
                 continue;
             }
