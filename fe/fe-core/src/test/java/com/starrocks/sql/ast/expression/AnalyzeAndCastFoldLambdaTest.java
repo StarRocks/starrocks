@@ -14,10 +14,13 @@
 
 package com.starrocks.sql.ast.expression;
 
+import com.starrocks.planner.SlotDescriptor;
+import com.starrocks.planner.SlotId;
 import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -38,11 +41,15 @@ public class AnalyzeAndCastFoldLambdaTest {
         UtFrameUtils.createDefaultCtx().setThreadLocalInfo();
     }
 
+    private static SlotRef analyzedSlot(int slotId, String columnName, Type type, boolean nullable) {
+        return new SlotRef(new SlotDescriptor(new SlotId(slotId), columnName, type, nullable));
+    }
+
     private static Expr bound(String sql, int arraySlotId, int capturedSlotId) {
         Expr expr = SqlParser.parseSqlToExpr(sql, SqlModeHelper.MODE_DEFAULT);
         ExprSubstitutionMap smap = new ExprSubstitutionMap();
-        smap.put(new SlotRef(null, "a"), SlotRef.createAnalyzed(arraySlotId, "a", new ArrayType(IntegerType.INT), true));
-        smap.put(new SlotRef(null, "k"), SlotRef.createAnalyzed(capturedSlotId, "k", IntegerType.INT, true));
+        smap.put(new SlotRef(null, "a"), analyzedSlot(arraySlotId, "a", new ArrayType(IntegerType.INT), true));
+        smap.put(new SlotRef(null, "k"), analyzedSlot(capturedSlotId, "k", IntegerType.INT, true));
         return ExprSubstitutionVisitor.rewrite(expr, smap);
     }
 

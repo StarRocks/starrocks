@@ -25,6 +25,7 @@ import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.Util;
@@ -487,7 +488,8 @@ public class CreateRoutineLoadStmt extends DdlStmt {
                 throw new IOException("stmt is neither CreateRoutineLoadStmt nor AlterRoutineLoadStmt");
             }
         } catch (Exception e) {
-            LOG.error("error happens when parsing create/alter routine load stmt: " + origStmt.originStmt, e);
+            LOG.error("error happens when parsing create/alter routine load stmt: " +
+                    LogUtil.redactSqlForLog(origStmt.originStmt, null), LogUtil.desensitize(e));
             return null;
         }
     }

@@ -723,13 +723,7 @@ public class ExpressionAnalyzer {
 
             // construct a new scope to analyze the lambda function
             Scope lambdaScope = new Scope(args, scope);
-<<<<<<< HEAD
-            ExpressionAnalyzer.analyzeExpression(node.getChild(0), this.analyzeState, lambdaScope, this.session);
-=======
             analyzeLambdaBody(node.getChild(0), lambdaScope);
-            AIFunctionUsageAnalyzer.verifyNoAIFunctions(
-                    node.getChild(0), AIFunctionUsageAnalyzer.PlacementContext.LAMBDA_FUNCTION_BODY);
->>>>>>> d8b53ee ([BugFix] Fold expressions whose lambda body reads an analyzed slot (#88759))
             node.setType(FunctionType.FUNCTION);
             scope.clearLambdaInputs();
             return null;

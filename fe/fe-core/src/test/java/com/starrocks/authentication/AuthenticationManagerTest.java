@@ -17,6 +17,7 @@ package com.starrocks.authentication;
 import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.mysql.MysqlPassword;
 import com.starrocks.persist.AlterUserInfo;
@@ -811,5 +812,61 @@ public class AuthenticationManagerTest {
         finalManager.loadV2(srMetaBlockReader);
         Assertions.assertTrue(finalManager.doesUserExist(UserIdentity.ROOT));
         Assertions.assertEquals(555, finalManager.getMaxConn("root"));
+    }
+
+    private static AuthenticationMgr createUsers(String... sqls) throws Exception {
+        AuthenticationMgr manager = new AuthenticationMgr();
+        for (String sql : sqls) {
+            manager.createUser((CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx));
+        }
+        return manager;
+    }
+
+    private static void checkUnderscoreIsLiteral(AuthenticationMgr manager) {
+        // '_' sorts before lower-case letters, so a wildcard match would pick 'test__ta_user' for both.
+        for (String name : List.of("testdata_user", "test__ta_user")) {
+            Assertions.assertEquals(new UserIdentity(name, "%"),
+                    manager.getBestMatchedUserIdentity(name, "10.1.1.1").getKey());
+        }
+        Assertions.assertNull(manager.getBestMatchedUserIdentity("testxxta_user", "10.1.1.1"));
+        Assertions.assertNull(manager.getBestMatchedUserIdentity("testdataxuser", "10.1.1.1"));
+        Assertions.assertNull(manager.getBestMatchedUserIdentity("TESTDATA_USER", "10.1.1.1"));
+        Assertions.assertNull(manager.getBestMatchedUserIdentity(null, "10.1.1.1"));
+    }
+
+    @Test
+    public void testUnderscoreInUserNameIsNotWildcard() throws Exception {
+        AuthenticationMgr manager = createUsers(
+                "create user 'testdata_user'@'%' identified by 'StrongPassword@123'",
+                "create user 'test__ta_user'@'%' identified by 'StrongPassword@234'");
+        checkUnderscoreIsLiteral(manager);
+
+        // the matching state is rebuilt when users are loaded from an image
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        manager.saveV2(image.getImageWriter());
+        AuthenticationMgr loaded = new AuthenticationMgr();
+        loaded.loadV2(image.getMetaBlockReader());
+        checkUnderscoreIsLiteral(loaded);
+    }
+
+    @Test
+    public void testUnderscoreInLdapUserNameIsNotWildcard() throws Exception {
+        boolean saved = Config.authentication_ldap_case_insensitive;
+        try {
+            Config.authentication_ldap_case_insensitive = true;
+            AuthenticationMgr manager = createUsers(
+                    "create user 'ldapdata_user'@'%' identified with authentication_ldap_simple",
+                    "create user 'ldap__ta_user'@'%' identified with authentication_ldap_simple");
+            // Two different names are not an ambiguous spelling of one directory account.
+            Assertions.assertEquals("ldapdata_user",
+                    manager.getBestMatchedUserIdentityForLogin("LdapData_User", "10.1.1.1").getKey().getUser());
+            Assertions.assertEquals("ldap__ta_user",
+                    manager.getBestMatchedUserIdentityForLogin("LDAP__ta_user", "10.1.1.1").getKey().getUser());
+            Assertions.assertNull(manager.getBestMatchedUserIdentityForLogin("ldapxxta_user", "10.1.1.1"));
+            Assertions.assertNull(manager.getBestMatchedUserIdentityForLogin(null, "10.1.1.1"));
+            Assertions.assertTrue(manager.getLdapUsersCollidingByCase("ldapxxta_user").isEmpty());
+        } finally {
+            Config.authentication_ldap_case_insensitive = saved;
+        }
     }
 }
