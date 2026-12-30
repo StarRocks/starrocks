@@ -1115,6 +1115,72 @@ TEST_F(LakeDataSourceTest, could_split_kept_once_any_driver_splits) {
     EXPECT_TRUE(provider.could_split());
 }
 
+// A scan sorted by keys per tablet keeps its tablets whole under the prepared physical split scan even when one of
+// them is skewed: splitting would read the segments of the tablet independently and lose the tablet-wide key order
+// that a sorted aggregation relies on. Whichever driver holds the skewed tablet, could_split() stays false.
+TEST_F(LakeDataSourceTest, sorted_scan_keeps_skewed_tablet_whole) {
+    auto saved_min_rows = config::tablet_internal_parallel_min_splitted_scan_rows;
+    auto saved_bytes = config::tablet_internal_parallel_max_splitted_scan_bytes;
+    config::tablet_internal_parallel_min_splitted_scan_rows = 1;
+    // 8 rows of 4 bytes per split, so TabletReader::open splits a tablet of 12 (8 * 1.5) rows or more.
+    config::tablet_internal_parallel_max_splitted_scan_bytes = 32;
+    DeferOp restore([&]() {
+        config::tablet_internal_parallel_min_splitted_scan_rows = saved_min_rows;
+        config::tablet_internal_parallel_max_splitted_scan_bytes = saved_bytes;
+    });
+
+    auto runtime_state = create_runtime_state_for_test(); // skew_split_ratio accessor defaults to 1.5
+    auto make_provider = [&](bool sorted_by_keys_per_tablet) {
+        auto plan_node = create_lake_plan_node();
+        plan_node.lake_scan_node.__set_sorted_by_keys_per_tablet(sorted_by_keys_per_tablet);
+        auto provider = std::make_unique<connector::LakeDataSourceProvider>(plan_node);
+        provider->set_lake_tablet_manager(_tablet_mgr);
+        provider->set_estimated_scan_row_bytes(sizeof(int32_t));
+        provider->_runtime_state = runtime_state.get();
+        provider->_enable_lake_prepared_physical_split_scan = true;
+        return provider;
+    };
+
+    // Two drivers at pipeline_dop 2: one holds a skewed tablet (500 rows next to 10, ideal share 255, and
+    // 500 > 255 * 1.5), the other two small ones.
+    auto skewed_big = create_tablet_with_rows(500);
+    auto skewed_small = create_tablet_with_rows(10);
+    auto small_a = create_tablet_with_rows(10);
+    auto small_b = create_tablet_with_rows(10);
+    auto skewed_ranges = create_scan_ranges({skewed_big.get(), skewed_small.get()});
+    auto small_ranges = create_scan_ranges({small_a.get(), small_b.get()});
+    const int pipeline_dop = 2;
+    const size_t num_total_scan_ranges = 4;
+
+    // Without key order to keep, the skewed tablet is split.
+    {
+        auto provider = make_provider(false);
+        int64_t scan_parallelism = 0;
+        int64_t splitted_scan_rows = 0;
+        ASSIGN_OR_ABORT(auto could,
+                        provider->_could_tablet_internal_parallel(skewed_ranges, pipeline_dop, num_total_scan_ranges,
+                                                                  TTabletInternalParallelMode::type::AUTO,
+                                                                  &scan_parallelism, &splitted_scan_rows));
+        EXPECT_TRUE(could);
+    }
+
+    // Sorted by keys per tablet: kept whole with the skewed driver first or last.
+    for (bool skewed_first : {true, false}) {
+        SCOPED_TRACE(skewed_first);
+        auto provider = make_provider(true);
+        auto convert = [&](const std::vector<TScanRangeParams>& ranges) {
+            return provider->convert_scan_range_to_morsel_queue_builder(
+                    ranges, 0, pipeline_dop, /*enable_tablet_internal_parallel=*/true,
+                    TTabletInternalParallelMode::type::AUTO, num_total_scan_ranges);
+        };
+        ASSIGN_OR_ABORT(auto first, convert(skewed_first ? skewed_ranges : small_ranges));
+        ASSIGN_OR_ABORT(auto second, convert(skewed_first ? small_ranges : skewed_ranges));
+        EXPECT_FALSE(first->has_more_from_split());
+        EXPECT_FALSE(second->has_more_from_split());
+        EXPECT_FALSE(provider->could_split());
+    }
+}
+
 TEST_F(LakeDataSourceTest, get_tablet_schema) {
     SyncPoint::GetInstance()->EnableProcessing();
     DeferOp defer([&]() {

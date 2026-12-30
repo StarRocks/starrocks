@@ -2351,7 +2351,9 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     //  (1) every driver gets several tablets (kMinTabletsPerDriverToSkipSplit; one for a scan sorted by keys per
     //      tablet, which runs one io task per driver, see ConnectorScanNode::io_tasks_per_scan_operator);
     //  (2) every driver gets at least one tablet, and none is big enough for TabletReader::open to split.
-    // Under the prepared physical split scan a tablet far above its per-driver share is split even then.
+    // Under the prepared physical split scan a tablet far above its per-driver share is split even then, except in
+    // a scan sorted by keys per tablet: splitting reads a tablet's segments independently and loses the tablet-wide
+    // key order that a sorted aggregation relies on.
     // Case (1) needs no tablet metadata, so without prepared split it is decided before the row counts are read.
     const bool force_split = tablet_internal_parallel_mode == TTabletInternalParallelMode::type::FORCE_SPLIT;
     constexpr size_t kMinTabletsPerDriverToSkipSplit = 4;
@@ -2395,7 +2397,7 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     const int64_t ideal_share_rows = num_table_rows / effective_dop;
     const bool has_tablet_to_split = max_tablet_rows >= *splitted_scan_rows * config::lake_tablet_rows_splitted_ratio;
     const bool has_skewed_big_tablet =
-            _enable_lake_prepared_physical_split_scan && has_tablet_to_split &&
+            _enable_lake_prepared_physical_split_scan && !sorted_by_keys_per_tablet() && has_tablet_to_split &&
             max_tablet_rows > ideal_share_rows * _runtime_state->lake_tablet_internal_parallel_skew_split_ratio();
 
     // Cases (1) and (2) above.
