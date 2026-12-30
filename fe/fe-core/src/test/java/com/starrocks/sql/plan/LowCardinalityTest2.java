@@ -2969,6 +2969,7 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  \n" +
                 "  9:Project\n" +
                 "  |  output columns:\n" +
+<<<<<<< HEAD
                 "  |  36 <-> DictDefine(37: c_user, [upper(<place-holder>)])\n" +
                 "  |  cardinality: 1", plan);
     }
@@ -3129,6 +3130,10 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  \n" +
                 "  3:SELECT\n" +
                 "  |  predicates: DictDecode(16: c_user, [<place-holder> = 'str'])\n" +
+=======
+                "  |  36 <-> DictDefine([37: c_user, INT, true], [upper[(<place-holder>); args: VARCHAR; result: " +
+                "VARCHAR; args nullable: true; result nullable: true]])\n" +
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
                 "  |  cardinality: 1", plan);
     }
 }

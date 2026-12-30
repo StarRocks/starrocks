@@ -38,6 +38,10 @@ import com.starrocks.sql.optimizer.base.Ordering;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
+<<<<<<< HEAD
+=======
+import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDecodeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDistributionOperator;
@@ -667,6 +671,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
     public OptExpression visitPhysicalCTEConsume(OptExpression optExpression, ColumnRefSet fragmentUseDictExprs) {
         PhysicalCTEConsumeOperator consume = optExpression.getOp().cast();
         DecodeInfo info = context.operatorDecodeInfo.get(consume);
+<<<<<<< HEAD
         // Only rewrite the CTE output map to dict refs for columns that still arrive at this
         // consume in dict form. A column that was decoded inside the CTE producer (e.g. by
         // lead() with a non-null default) must keep its string ref here; otherwise the consume
@@ -681,17 +686,30 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                 .collect(Collectors.toMap(p -> p.first, p -> p.second));
         ColumnRefSet supportColumns = new ColumnRefSet(consume.getCteOutputColumnRefMap().entrySet().stream()
                 .filter(k -> info.inputStringColumns.contains(k.getValue().cast())).map(Map.Entry::getKey).toList());
+=======
+        Map<ColumnRefOperator, ColumnRefOperator> newMap = consume.getCteOutputColumnRefMap().entrySet().stream().map(
+                        (e) -> new Pair<>(
+                                context.stringRefToDictRefMap.getOrDefault(e.getKey(), e.getKey()),
+                                context.stringRefToDictRefMap.getOrDefault(e.getValue(), e.getValue())))
+                .collect(Collectors.toMap(p -> p.first, p -> p.second));
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
         PhysicalCTEConsumeOperator newOp = new PhysicalCTEConsumeOperator(
                 consume.getCteId(),
                 newMap,
                 consume.getLimit(),
+<<<<<<< HEAD
                 rewritePredicate(consume.getPredicate(), supportColumns),
                 rewriteProjection(consume.getProjection(), supportColumns),
+=======
+                rewritePredicate(consume.getPredicate(), info.outputStringColumns),
+                rewriteProjection(consume.getProjection(), info.outputStringColumns),
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
                 computeDictExpr(fragmentUseDictExprs)
         );
         return rewriteOptExpression(optExpression, newOp, info.outputStringColumns);
     }
 
+<<<<<<< HEAD
     // Recursively collect a dict expr and every intermediate dict expr it references.
     private void collectDictExprChain(int dictId, Map<Integer, ScalarOperator> out) {
         if (out.containsKey(dictId)) {
@@ -726,6 +744,8 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         }
     }
 
+=======
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
     @NotNull
     private Map<Integer, ScalarOperator> computeDictExpr(ColumnRefSet fragmentUseDictExprs) {
         ColumnRefSet useDictExprs = fragmentUseDictExprs.clone();
