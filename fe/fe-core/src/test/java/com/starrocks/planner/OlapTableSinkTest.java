@@ -1818,9 +1818,9 @@ public class OlapTableSinkTest {
         }
 
         @Override
-        public ComputeNode getComputeNodeAssignedToTablet(ComputeResource resource, long tabletId) {
+        public Long getAliveComputeNodeId(ComputeResource resource, long tabletId) {
             fallbacks.add(tabletId);
-            return super.getComputeNodeAssignedToTablet(resource, tabletId);
+            return super.getAliveComputeNodeId(resource, tabletId);
         }
     }
 
@@ -1854,7 +1854,7 @@ public class OlapTableSinkTest {
         warehouse.setAllComputeNodeIds(List.of(10001L, 10002L, 10003L));
         warehouse.setAliveComputeNodes(nodes);
         warehouse.setComputeNodeIdsAssignToTablet(Set.of(10001L));
-        warehouse.setComputeNodesAssignedToTablet(Set.of(nodes.get(1)));
+        warehouse.setComputeNodeId(nodes.get(1).getId());
 
         Column key = new Column("k", IntegerType.BIGINT);
         PartitionInfo partitions = new ListPartitionInfo(PartitionType.LIST, List.of(key));
@@ -2011,7 +2011,7 @@ public class OlapTableSinkTest {
 
         warehouseManager.setAllComputeNodeIds(Lists.newArrayList(node1.getId(), node2.getId()));
         warehouseManager.setAliveComputeNodes(Lists.newArrayList(node2));
-        warehouseManager.setComputeNodesAssignedToTablet(Sets.newHashSet(node1));
+        warehouseManager.setComputeNodeIdsAssignToTablet(Sets.newHashSet(node1.getId()));
 
         sysInfoService.addComputeNode(node1);
         sysInfoService.addComputeNode(node2);
@@ -2110,7 +2110,7 @@ public class OlapTableSinkTest {
         ImmutableMap<Long, ComputeNode> aliveNodes = aliveNodesBuilder.build();
         warehouseManager.setAllComputeNodeIds(Lists.newArrayList(allNodes.keySet()));
         warehouseManager.setAliveComputeNodes(Lists.newArrayList(aliveNodes.values()));
-        warehouseManager.setComputeNodesAssignedToTablet(Sets.newHashSet(owner));
+        warehouseManager.setComputeNodeIdsAssignToTablet(Sets.newHashSet(owner.getId()));
 
         long dbId = 1L;
         long tableId = 2L;
@@ -2227,7 +2227,7 @@ public class OlapTableSinkTest {
         ComputeNode owner = nodes.get(0);
         warehouseManager.setAllComputeNodeIds(nodes.stream().map(ComputeNode::getId).collect(Collectors.toList()));
         warehouseManager.setAliveComputeNodes(nodes);
-        warehouseManager.setComputeNodesAssignedToTablet(Sets.newHashSet(owner));
+        warehouseManager.setComputeNodeIdsAssignToTablet(Sets.newHashSet(owner.getId()));
 
         long dbId = 1L;
         long tableId = 2L;
