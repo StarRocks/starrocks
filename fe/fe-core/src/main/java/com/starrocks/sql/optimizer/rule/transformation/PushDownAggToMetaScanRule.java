@@ -22,6 +22,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.common.Pair;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -100,6 +101,11 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
         }
 
         LogicalMetaScanOperator metaScan = (LogicalMetaScanOperator) input.inputAt(0).inputAt(0).getOp();
+        // A meta scan reads per-tablet meta values, not rows, so it cannot evaluate a predicate on the table
+        // columns. Fail instead of pushing down aggregates whose meta values would ignore the predicate.
+        if (metaScan.getPredicate() != null) {
+            throw new SemanticException("[_META_] scan does not support filter predicates");
+        }
         return metaScan.getAggColumnIdToColumns().isEmpty();
     }
 
@@ -171,6 +177,12 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
                 // this variable is introduced to solve compatibility issues,
                 // see more details in the description of https://github.com/StarRocks/starrocks/pull/17619
                 copiedColumn.setType(IntegerType.BIGINT);
+            } else if (aggCall.getFnName().equals(FunctionSet.DICT_MERGE)) {
+                // The slot built from this column is sent to the backend with the column's type, and the
+                // meta reader produces a dict_merge column as ARRAY<VARCHAR>, not as the table column's
+                // VARCHAR. A one-phase aggregate sends that column through an exchange, and a receiver that
+                // decodes it with the VARCHAR layout fails or crashes.
+                copiedColumn.setType(columnType);
             }
             copiedColumn.setIsAllowNull(true);
             newScanColumnRefs.put(metaColumn, copiedColumn);
@@ -206,8 +218,17 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
                 .setAggColumnIdToColumns(aggColumnIdToColumns)
                 .build();
 
-        LogicalAggregationOperator newAggOperator = new LogicalAggregationOperator(
-                agg.getType(), agg.getGroupingKeys(), newAggCalls);
+        // keep the HAVING predicate, limit and projection of the aggregation, they still refer to its outputs
+        LogicalAggregationOperator newAggOperator = LogicalAggregationOperator.builder()
+                .setType(agg.getType())
+                .setSplit(!agg.getType().isGlobal())
+                .setGroupingKeys(agg.getGroupingKeys())
+                .setPartitionByColumns(agg.getGroupingKeys())
+                .setAggregations(newAggCalls)
+                .setPredicate(agg.getPredicate())
+                .setLimit(agg.getLimit())
+                .setProjection(agg.getProjection())
+                .build();
         // all used columns from aggCalls are from newMetaScan, we can remove the old project directly.
         return Lists.newArrayList(OptExpression.create(newAggOperator, OptExpression.create(newMetaScan)));
     }

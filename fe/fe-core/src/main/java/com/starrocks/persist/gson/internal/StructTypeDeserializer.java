@@ -33,7 +33,7 @@ public class StructTypeDeserializer implements JsonDeserializer<StructType> {
                                   JsonDeserializationContext jsonDeserializationContext)
             throws JsonParseException {
         JsonObject dumpJsonObject = jsonElement.getAsJsonObject();
-        boolean isNamed = false;
+        boolean isNamed = StructType.DEFAULT_IS_NAMED;
         if (dumpJsonObject.get("named") != null) {
             isNamed = dumpJsonObject.get("named").getAsBoolean();
         }

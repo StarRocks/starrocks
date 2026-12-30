@@ -1,0 +1,13 @@
+-- name: test_late_materialize_query_row_locator
+-- A query that reads a hidden row locator column (_tablet_id_) next to an IN subquery and a LIMIT was late
+-- materialized with two projection outputs for the same column and rejected with "Operator ... has reused column".
+-- A virtual column such as _rowset_id_ was deferred to the fetch, which cannot read it ("invalid field name").
+CREATE DATABASE test_late_materialize_query_row_locator_${uuid0};
+USE test_late_materialize_query_row_locator_${uuid0};
+CREATE TABLE t1 (id INT NOT NULL, k INT NULL, v DECIMAL(18,6) NULL, ts DATETIME NULL, s VARCHAR(100) NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1, 1, 1.5, '2024-01-01 00:00:00', 'a'), (2, 2, 2.5, '2024-01-02 00:00:00', 'b'), (3, 1, 3.5, '2024-01-03 00:00:00', 'c'), (4, 2, 4.5, '2024-01-04 00:00:00', 'd');
+SELECT _tablet_id_ IS NOT NULL AS t, id, v, ts, s, v IN (SELECT v FROM t1 tr2) AS x FROM t1 ORDER BY id LIMIT 10;
+SELECT id, _tablet_id_ IS NOT NULL AS t, ts, s, sum(v IN (SELECT v FROM t1 tr2)) AS c FROM t1 GROUP BY id, _tablet_id_, ts, s ORDER BY id LIMIT 10;
+SELECT count(*), count(DISTINCT s) FROM (SELECT _tablet_id_, id, v, ts, s, v IN (SELECT v FROM t1 tr2) AS x FROM t1 LIMIT 10) u;
+SELECT count(*), count(DISTINCT s) FROM (SELECT _rowset_id_, _segment_id_, id, v, ts, k, s, v IN (SELECT v FROM t1 tr2) AS x FROM t1 LIMIT 10) u;
+DROP DATABASE test_late_materialize_query_row_locator_${uuid0} FORCE;

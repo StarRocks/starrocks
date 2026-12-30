@@ -1,0 +1,46 @@
+-- name: test_update_where_keeps_concurrent_writes @cloud
+-- An UPDATE with a WHERE clause wrote whole rows, taking every column it did not set from its read snapshot:
+-- what the shell client committed to the other columns after that snapshot was reverted when the UPDATE
+-- committed. Tagged @cloud because UPDATE in an explicit transaction is supported on shared-data only.
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE t (g BIGINT NOT NULL, s INT NOT NULL, a BIGINT, b BIGINT, wid INT) PRIMARY KEY(g, s) DISTRIBUTED BY HASH(g, s) BUCKETS 4 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1001, 0, 0, 0, 0), (1001, 1, 0, 0, 0), (1001, 2, 0, 0, 0), (1001, 3, 0, 0, 0);
+set enable_sql_transaction = true;
+begin;
+UPDATE t SET a = 200001, wid = 2 WHERE g = 1001;
+shell: ${mysql_cmd} -e "INSERT INTO db_${uuid0}.t VALUES (1001, 0, 100001, 100001, 1), (1001, 1, 100001, 100001, 1), (1001, 2, 100001, 100001, 1), (1001, 3, 100001, 100001, 1)" && echo done
+commit;
+SELECT s, a, b, wid FROM t WHERE g = 1001 ORDER BY s;
+begin;
+UPDATE t SET a = 300001 WHERE g = 1001;
+shell: ${mysql_cmd} -e "UPDATE db_${uuid0}.t SET b = 300002 WHERE g = 1001" && echo done
+commit;
+SELECT s, a, b, wid FROM t WHERE g = 1001 ORDER BY s;
+-- An INSERT after the UPDATE in the same transaction is applied after it: its row replaces the updated row of
+-- the same key, and a new key is added.
+begin;
+UPDATE t SET a = 400001 WHERE g = 1001;
+INSERT INTO t VALUES (1001, 3, 7, 7, 7), (1001, 4, 8, 8, 8);
+commit;
+SELECT s, a, b, wid FROM t WHERE g = 1001 ORDER BY s;
+-- Of the columns the UPDATE does not set, it writes the ones that must go with the set column a, with the values it
+-- read: the sort key column o, and b, which the generated column g reads with a. The other columns keep what the
+-- shell client committed.
+CREATE TABLE t2 (k BIGINT NOT NULL, o INT NOT NULL, a BIGINT, b BIGINT, c BIGINT, g BIGINT AS (a + b)) PRIMARY KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 4 ORDER BY (o) PROPERTIES ("replication_num" = "1");
+INSERT INTO t2 (k, o, a, b, c) VALUES (1, 10, 0, 0, 0), (2, 20, 0, 0, 0);
+begin;
+UPDATE t2 SET a = 5 WHERE k <= 2;
+shell: ${mysql_cmd} -e "UPDATE db_${uuid0}.t2 SET c = 9 WHERE k <= 2" && echo done
+commit;
+SELECT k, o, a, b, c, g FROM t2 ORDER BY k;
+-- A generated column that reads no column the UPDATE writes is filled from the row at publish, like the column it
+-- reads.
+CREATE TABLE t3 (k BIGINT NOT NULL, a BIGINT, b BIGINT, g BIGINT AS (b + 1)) PRIMARY KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 4 PROPERTIES ("replication_num" = "1");
+INSERT INTO t3 (k, a, b) VALUES (1, 0, 0), (2, 0, 0);
+begin;
+UPDATE t3 SET a = 5 WHERE k <= 2;
+shell: ${mysql_cmd} -e "UPDATE db_${uuid0}.t3 SET b = 7 WHERE k <= 2" && echo done
+commit;
+SELECT k, a, b, g FROM t3 ORDER BY k;
+drop database db_${uuid0};

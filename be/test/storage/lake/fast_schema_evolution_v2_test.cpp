@@ -24,11 +24,13 @@
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
 #include "base/testutil/sync_point.h"
+#include "exec/exec_env.h"
 #include "gen_cpp/FrontendService_types.h"
-#include "runtime/exec_env.h"
 #include "storage/lake/tablet.h"
 #include "storage/lake/tablet_metadata.h"
 #include "storage/lake/txn_log_applier.h"
+#include "storage/storage_env.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks::lake {
 
@@ -52,7 +54,7 @@ public:
     void SetUp() override {
         _sp = std::make_unique<ScopedSyncPoint>();
         ASSERT_NE(ExecEnv::GetInstance(), nullptr);
-        ASSERT_NE(ExecEnv::GetInstance()->lake_tablet_manager(), nullptr);
+        ASSERT_NE(StorageEnv::GetInstance()->lake_tablet_manager(), nullptr);
     }
 
     void TearDown() override { _sp.reset(); }
@@ -82,7 +84,7 @@ protected:
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.column_type.__set_type(TPrimitiveType::INT);
+        c0.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c0.__set_col_unique_id(1);
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
@@ -90,7 +92,7 @@ protected:
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.column_type.__set_type(TPrimitiveType::INT);
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c1.__set_col_unique_id(2);
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
@@ -99,7 +101,7 @@ protected:
         for (int i = 2; i < num_columns; i++) {
             TColumn c;
             c.__set_column_name("c" + std::to_string(i));
-            c.column_type.__set_type(TPrimitiveType::INT);
+            c.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             c.__set_col_unique_id(i + 1);
             c.__set_is_key(false);
             c.__set_is_allow_null(false);
@@ -125,7 +127,7 @@ protected:
     }
 
     static std::unique_ptr<TxnLogApplier> new_applier(int64_t tablet_id, const MutableTabletMetadataPtr& meta) {
-        Tablet tablet(ExecEnv::GetInstance()->lake_tablet_manager(), tablet_id);
+        Tablet tablet(StorageEnv::GetInstance()->lake_tablet_manager(), tablet_id);
         return new_txn_log_applier(tablet, meta, /*new_version=*/2, /*rebuild_pindex=*/false,
                                    /*skip_write_tablet_metadata=*/true);
     }

@@ -126,8 +126,12 @@ Schema::Schema(const Schema& schema)
     _sort_key_idxes = schema.sort_key_idxes();
     _sort_descs = schema.sort_descs();
     if (schema._name_to_index_append_buffer == nullptr) {
-        // share the name_to_index with schema&, later append fields will be added to _name_to_index_append_buffer
-        schema._share_name_to_index = true;
+        // share the name_to_index with schema&, later append fields will be added to _name_to_index_append_buffer.
+        // Write the source's flag only when it changes: a schema that is already shared may be copied by several
+        // threads at once (e.g. the shared schema of a SeekTuple), and they must only read it.
+        if (!schema._share_name_to_index) {
+            schema._share_name_to_index = true;
+        }
         _share_name_to_index = true;
         _name_to_index = schema._name_to_index;
     } else {
@@ -150,8 +154,11 @@ Schema& Schema::operator=(const Schema& other) {
     this->_sort_key_idxes = other.sort_key_idxes();
     this->_sort_descs = other.sort_descs();
     if (other._name_to_index_append_buffer == nullptr) {
-        // share the name_to_index with schema&, later append fields will be added to _name_to_index_append_buffer
-        other._share_name_to_index = true;
+        // share the name_to_index with schema&, later append fields will be added to _name_to_index_append_buffer.
+        // As in the copy constructor, write the source's flag only when it changes.
+        if (!other._share_name_to_index) {
+            other._share_name_to_index = true;
+        }
         this->_share_name_to_index = true;
         _name_to_index = other._name_to_index;
     } else {
@@ -301,26 +308,6 @@ size_t Schema::get_field_index_by_name(std::string_view name) const {
         }
     }
     return p->second;
-}
-
-void Schema::convert_to(Schema* new_schema, const std::vector<LogicalType>& new_types) const {
-    size_t num_fields = _fields.size();
-    new_schema->_fields.resize(num_fields);
-    for (size_t i = 0; i < num_fields; ++i) {
-        auto cid = _fields[i]->id();
-        auto new_type = new_types[cid];
-        if (_fields[i]->type()->type() == new_type) {
-            new_schema->_fields[i] = _fields[i]->copy();
-        } else {
-            new_schema->_fields[i] = _fields[i]->convert_to(new_type);
-        }
-    }
-    new_schema->_num_keys = _num_keys;
-    if (!_share_name_to_index) {
-        new_schema->_name_to_index = _name_to_index;
-    } else {
-        new_schema->_build_index_map(new_schema->_fields);
-    }
 }
 
 } // namespace starrocks

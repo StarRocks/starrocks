@@ -14,12 +14,17 @@
 
 package com.starrocks.alter.reshard.presplit;
 
+import com.google.common.collect.Range;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.MaterializedIndex;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
+import com.starrocks.catalog.PartitionKey;
+import com.starrocks.catalog.PartitionType;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.Tuple;
 import com.starrocks.catalog.Variant;
@@ -32,7 +37,13 @@ import com.starrocks.metric.MetricRepo;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.ast.AddPartitionClause;
+import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.PartitionDesc;
+import com.starrocks.sql.ast.PartitionKeyDesc;
+import com.starrocks.sql.ast.PartitionRef;
+import com.starrocks.sql.ast.PartitionValue;
+import com.starrocks.sql.ast.SingleRangePartitionDesc;
+import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
@@ -47,6 +58,8 @@ import org.mockito.Mockito;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -84,6 +97,7 @@ public class PartitionSampleGrouperTest {
     private static final long TABLE_ID = 200L;
     private static final long BASE_INDEX_META_ID = 300L;
     private static final long TOTAL_FILE_BYTES = 1_000_000L;
+    private static final Column RANGE_COLUMN = new Column("k", IntegerType.INT);
 
     private int savedCap;
     private boolean savedMetricHasInit;
@@ -180,7 +194,7 @@ public class PartitionSampleGrouperTest {
                 rowWithPartitionCells(Variant.of(IntegerType.INT, "1"))));
 
         try (MockedConstruction<Locker> ignored = Mockito.mockConstruction(Locker.class)) {
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
             assertTrue(out.isEmpty());
         }
 
@@ -214,7 +228,7 @@ public class PartitionSampleGrouperTest {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-28", "p20260528");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(3, out.size());
             assertEquals(5, out.get(0).samples().size());
@@ -222,6 +236,129 @@ public class PartitionSampleGrouperTest {
             assertEquals(2, out.get(2).samples().size());
             assertEquals("p20260526", out.get(0).partitionName());
             assertEquals(List.of("2026-05-26"), out.get(0).partitionValues());
+        }
+    }
+
+    @Test
+    public void dynamicOverwriteUsesTemporaryTransactionScopedPartitionNames() {
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        SampleSet samples = sampleSetOf(List.of(tuple(Variant.of(DateType.DATE, "2026-05-26"))));
+
+        AddPartitionClause clause = new AddPartitionClause(null, null, null, true);
+        PartitionDesc desc = mock(PartitionDesc.class);
+        when(desc.getPartitionName()).thenReturn("txn42_p20260526");
+        clause.setResolvedPartitionDescList(List.of(desc));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            analyzerUtils.when(() -> AnalyzerUtils.getAddPartitionClauseFromPartitionValues(
+                            eq(table), eq(List.of(List.of("2026-05-26"))), eq(true), eq("txn42")))
+                    .thenReturn(clause);
+
+            List<PartitionSamples> out = PartitionSampleGrouper.groupTemporary(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of(), 42L);
+
+            assertEquals(1, out.size());
+            assertEquals("txn42_p20260526", out.get(0).partitionName());
+            assertFalse(out.get(0).existsInCatalog());
+            assertTrue(out.get(0).analyzedClause().isTempPartition());
+            analyzerUtils.verify(() -> AnalyzerUtils.getAddPartitionClauseFromPartitionValues(
+                    eq(table), eq(List.of(List.of("2026-05-26"))), eq(true), eq("txn42")), times(1));
+        }
+    }
+
+    @Test
+    public void staticOverwriteMapsLogicalPartitionToExistingTemporaryPartition() {
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        installPartitionWithTablets(
+                table, "p20260526_job101", 9001L, List.of(8001L), 0L, true);
+        SampleSet samples = sampleSetOf(List.of(tuple(Variant.of(DateType.DATE, "2026-05-26"))));
+        PreSplitPartitionScope scope = PreSplitPartitionScope.staticOverwrite(
+                List.of("p20260526"), List.of("p20260526_job101"));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.groupSpecified(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of(), scope);
+
+            assertEquals(1, out.size());
+            assertEquals("p20260526_job101", out.get(0).partitionName());
+            assertTrue(out.get(0).existsInCatalog());
+            assertNull(out.get(0).analyzedClause(), "an explicit target must never be auto-created");
+        }
+    }
+
+    @Test
+    public void explicitScopeSurvivesTheGlobalPartitionCap() {
+        // The cap ranks groups by sampled row count. If it runs before the scope filter, a target
+        // named by the INSERT but lightly sampled is evicted by heavier out-of-scope partitions,
+        // and the scope filter then discards everything the cap kept -- the explicitly targeted
+        // load silently gets no pre-split. Scope must be applied first.
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        installPartitionWithTablets(table, "p20260526_job101", 9001L, List.of(8001L), 0L, true);
+
+        // One in-scope row against a cap's worth of heavier out-of-scope partitions.
+        List<Tuple> tuples = new ArrayList<>();
+        tuples.add(tuple(Variant.of(DateType.DATE, "2026-05-26")));
+        for (int day = 1; day <= 3; day++) {
+            for (int repeat = 0; repeat < 5; repeat++) {
+                tuples.add(tuple(Variant.of(DateType.DATE, String.format("2026-06-%02d", day))));
+            }
+        }
+        SampleSet samples = sampleSetOf(tuples);
+        PreSplitPartitionScope scope = PreSplitPartitionScope.staticOverwrite(
+                List.of("p20260526"), List.of("p20260526_job101"));
+
+        int savedCap = Config.tablet_pre_split_max_partitions_per_load;
+        Config.tablet_pre_split_max_partitions_per_load = 2;
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+            for (int day = 1; day <= 3; day++) {
+                stubAnalyzerToReturnClauseFor(analyzerUtils, table,
+                        String.format("2026-06-%02d", day), String.format("p202606%02d", day));
+            }
+
+            List<PartitionSamples> out = PartitionSampleGrouper.groupSpecified(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of(), scope);
+
+            assertEquals(1, out.size(), "the named target must survive a cap it would lose on row count");
+            assertEquals("p20260526_job101", out.get(0).partitionName());
+        } finally {
+            Config.tablet_pre_split_max_partitions_per_load = savedCap;
+        }
+    }
+
+    @Test
+    public void explicitScopeDropsSampleForPartitionOutsideTargetList() {
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        SampleSet samples = sampleSetOf(List.of(tuple(Variant.of(DateType.DATE, "2026-05-26"))));
+        PreSplitPartitionScope scope = PreSplitPartitionScope.staticOverwrite(
+                List.of("p20260527"), List.of("p20260527_job101"));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.groupSpecified(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of(), scope);
+
+            assertTrue(out.isEmpty());
+            Mockito.verify(table, Mockito.never()).getPartition("p20260526_job101", true);
         }
     }
 
@@ -241,7 +378,7 @@ public class PartitionSampleGrouperTest {
                 MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(1, out.size());
             assertEquals(10, out.get(0).samples().size());
@@ -272,7 +409,7 @@ public class PartitionSampleGrouperTest {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
 
-            PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             analyzerUtils.verify(() -> AnalyzerUtils.getAddPartitionClauseFromPartitionValues(
                     eq(table), eq(List.of(List.of("2026-05-26"))), eq(false), any()), times(1));
@@ -294,7 +431,7 @@ public class PartitionSampleGrouperTest {
                 MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(1, out.size());
             AddPartitionClause clause = out.get(0).analyzedClause();
@@ -321,7 +458,7 @@ public class PartitionSampleGrouperTest {
                 MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(1, out.size());
             PartitionSamples ps = out.get(0);
@@ -346,7 +483,7 @@ public class PartitionSampleGrouperTest {
                 MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(1, out.size());
             PartitionSamples ps = out.get(0);
@@ -370,7 +507,7 @@ public class PartitionSampleGrouperTest {
                 MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertTrue(out.isEmpty(), "non-empty existing partition must be dropped");
         }
@@ -394,7 +531,7 @@ public class PartitionSampleGrouperTest {
                 MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertTrue(out.isEmpty(), "multi-tablet existing partition must be dropped");
             assertEquals(ineligibleBaseline + 1L,
@@ -424,7 +561,7 @@ public class PartitionSampleGrouperTest {
                 MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertTrue(out.isEmpty(), "stale catalog must drop the group");
             assertEquals(baseline + 1L, eligibilitySkipCount(SkipReason.STALE_CATALOG_STATE));
@@ -452,7 +589,7 @@ public class PartitionSampleGrouperTest {
                 MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertTrue(out.isEmpty(), "stale catalog must drop the group");
             assertEquals(baseline + 1L, eligibilitySkipCount(SkipReason.STALE_CATALOG_STATE));
@@ -488,7 +625,7 @@ public class PartitionSampleGrouperTest {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-28", "p20260528");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(3, out.size());
             assertEquals(5, out.get(0).samples().size());
@@ -520,7 +657,7 @@ public class PartitionSampleGrouperTest {
             // 2026-05-27 -> succeeds
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(1, out.size());
             assertEquals("p20260527", out.get(0).partitionName());
@@ -535,7 +672,7 @@ public class PartitionSampleGrouperTest {
         SampleSet samples = sampleSetOf(Collections.emptyList());
 
         try (MockedConstruction<Locker> ignored = Mockito.mockConstruction(Locker.class)) {
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
             assertTrue(out.isEmpty());
         }
     }
@@ -548,7 +685,7 @@ public class PartitionSampleGrouperTest {
         Tuple sortOnly = tuple(Variant.of(IntegerType.INT, "1"));
         SampleSet samples = new SampleSet(List.of(sortOnly), Estimates.ZERO);
 
-        List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+        List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
         assertTrue(out.isEmpty());
     }
 
@@ -581,7 +718,7 @@ public class PartitionSampleGrouperTest {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-28", "p20260528");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(2, out.size());
             assertEquals(5, out.get(0).samples().size());
@@ -613,7 +750,7 @@ public class PartitionSampleGrouperTest {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(2, out.size());
             assertEquals(baseline,
@@ -658,7 +795,7 @@ public class PartitionSampleGrouperTest {
                         })) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
         }
 
         assertEquals(1, lockCalls.get(), "exactly one intensive READ lock must be acquired");
@@ -693,7 +830,7 @@ public class PartitionSampleGrouperTest {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26 01:00:00", "p20260526");
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26 23:00:00", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(1, out.size(), "two raw values resolving to one partition must merge into one entry");
             assertEquals("p20260526", out.get(0).partitionName());
@@ -759,7 +896,7 @@ public class PartitionSampleGrouperTest {
                         return clause;
                     });
 
-            PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
         }
 
         assertEquals(2, analyzeCalls.get(), "analyze must run for both distinct raw values");
@@ -805,7 +942,7 @@ public class PartitionSampleGrouperTest {
                 stubAnalyzerToReturnClauseFor(analyzerUtils, table, date, "p" + date.replace("-", ""));
             }
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertEquals(2, out.size(), "cap=2 must keep exactly the two heaviest groups");
             assertTrue(getPartitionCalls.get() <= 2,
@@ -838,7 +975,7 @@ public class PartitionSampleGrouperTest {
                 MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
             stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
 
-            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES);
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
 
             assertTrue(out.isEmpty(), "non-empty existing partition must be dropped");
             assertEquals(ineligibleBaseline + 1L,
@@ -847,6 +984,467 @@ public class PartitionSampleGrouperTest {
             assertEquals(emptyBaseline, eligibilitySkipCount(SkipReason.GROUPER_EMPTY),
                     "an ineligible-but-present group must NOT bump GROUPER_EMPTY");
         }
+    }
+
+    @Test
+    public void carriesSecondaryIndexTuplesIntoGroupedRows() {
+        // A sample carrying a secondary (rollup) index tuple must pass the id-tagged
+        // IndexTuple through into every grouped SampleRow. Verified against the
+        // pre-create branch (no partition installed) so the conditional carry is
+        // isolated from the catalog re-resolve.
+        long rollupMetaId = 4001L;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+
+        List<Tuple> sortTuples = List.of(tuple(Variant.of(IntegerType.INT, "7")));
+        List<Tuple> partitionTuples = List.of(tuple(Variant.of(DateType.DATE, "2026-05-26")));
+        List<List<IndexTuple>> secondaryTuples = List.of(List.of(
+                new IndexTuple(rollupMetaId, List.of(Variant.of(IntegerType.INT, "70")))));
+        SampleSet samples = new SampleSet(sortTuples, partitionTuples,
+                List.of(rollupMetaId), secondaryTuples, Estimates.ZERO);
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of(rollupMetaId));
+
+            assertEquals(1, out.size());
+            List<IndexTuple> carried = out.get(0).samples().get(0).secondaryIndexTuples();
+            assertEquals(1, carried.size(), "the rollup IndexTuple must be carried into the grouped row");
+            assertEquals(rollupMetaId, carried.get(0).indexMetaId());
+        }
+    }
+
+    @Test
+    public void dropsPartitionWhenResolvedSecondaryIdSetDiffersFromSampled() {
+        // The sampler projected a rollup (id 4001) but the existing partition resolves
+        // to base only -> the resolved secondary id set ({}) differs from the sampled
+        // set ({4001}) -> drop as PARTITION_NOT_ELIGIBLE_POST_CREATE.
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        installPartitionWithTablets(table, "p20260526", 9001L, List.of(8001L), /*rowCount*/ 0L);
+
+        MetricRepo.hasInit = true;
+        long baseline = eligibilitySkipCount(SkipReason.PARTITION_NOT_ELIGIBLE_POST_CREATE);
+
+        SampleSet samples = sampleSetOf(List.of(tuple(Variant.of(DateType.DATE, "2026-05-26"))));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of(4001L));
+
+            assertTrue(out.isEmpty(),
+                    "a resolved secondary id set differing from the sampled set must drop the partition");
+            assertEquals(baseline + 1L, eligibilitySkipCount(SkipReason.PARTITION_NOT_ELIGIBLE_POST_CREATE));
+        }
+    }
+
+    @Test
+    public void exactPartitionBytesSizeAndRankEachPartition() {
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        // Sample shares 5/3/2 rows, but the files say 100/900/300 bytes.
+        SampleSet samples = sampleSetWithBreakdown(List.of("2026-05-26", "2026-05-27", "2026-05-28"),
+                List.of(5, 3, 2), List.of(100L, 900L, 300L));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-28", "p20260528");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1300L, Set.of());
+
+            assertEquals(List.of("p20260527", "p20260528", "p20260526"),
+                    out.stream().map(PartitionSamples::partitionName).toList());
+            assertEquals(List.of(900L, 300L, 100L), out.stream().map(PartitionSamples::estimatedBytes).toList());
+        }
+    }
+
+    @Test
+    public void theCapKeepsTheHeaviestPartitionsByExactBytes() {
+        Config.tablet_pre_split_max_partitions_per_load = 2;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        SampleSet samples = sampleSetWithBreakdown(List.of("2026-05-26", "2026-05-27", "2026-05-28"),
+                List.of(5, 3, 2), List.of(100L, 900L, 300L));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-28", "p20260528");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1300L, Set.of());
+
+            assertEquals(List.of("p20260527", "p20260528"), out.stream().map(PartitionSamples::partitionName).toList());
+        }
+    }
+
+    @Test
+    public void exactBytesSumEveryPathValueMergedIntoOnePartition() {
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        SampleSet samples = sampleSetWithBreakdown(List.of("2026-05-26", "2026-05-27"),
+                List.of(1, 1), List.of(100L, 250L));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            // Both days land in one monthly partition.
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p202605");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p202605");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1000L, Set.of());
+
+            assertEquals(1, out.size());
+            assertEquals(350L, out.get(0).estimatedBytes());
+        }
+    }
+
+    @Test
+    public void aPathValueTheFileCapLeftUnsampledStillSizesItsPartition() {
+        // The file cap kept only the 2026-05-26 files, so no sampled row carries 2026-05-27, whose 2 GiB the
+        // estimate still counts. Both days fall in p202605's range, which needs all 5 GiB to clear the 4 GiB
+        // floor. 2026-06-01 falls outside it and creates no group. Only the sampled day is analyzed.
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        long savedMinSplitSize = Config.tablet_reshard_min_split_size;
+        long savedTargetSize = Config.tablet_pre_split_target_size;
+        Config.tablet_reshard_min_split_size = 2L << 30;
+        Config.tablet_pre_split_target_size = 2L << 30;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        SampleSet samples = sampleSetWithBreakdown(List.of("2026-05-26", "2026-05-27", "2026-06-01"),
+                List.of(4, 0, 0), List.of(3L << 30, 2L << 30, 1L << 30));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnRangeClauseFor(analyzerUtils, table, "2026-05-26", "p202605", "2026-05-01", "2026-06-01");
+            stubAnalyzerToReturnRangeClauseFor(analyzerUtils, table, "2026-05-27", "p202605", "2026-05-01", "2026-06-01");
+            stubAnalyzerToReturnRangeClauseFor(analyzerUtils, table, "2026-06-01", "p202606", "2026-06-01", "2026-07-01");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 6L << 30, Set.of());
+
+            assertEquals(List.of("p202605"), out.stream().map(PartitionSamples::partitionName).toList());
+            assertEquals(5L << 30, out.get(0).estimatedBytes());
+            assertFalse(TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, out.get(0).estimatedBytes(), "p202605"));
+            assertEquals(1, alterCtor.constructed().size(), "only the sampled day's group is analyzed");
+        } finally {
+            Config.tablet_reshard_min_split_size = savedMinSplitSize;
+            Config.tablet_pre_split_target_size = savedTargetSize;
+        }
+    }
+
+    @Test
+    public void aSampledValueWithoutExactBytesSizesEveryPartitionFromItsSampleShare() {
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        Column dateCol = new Column("d", DateType.DATE);
+        OlapTable table = stubTable(List.of(dateCol));
+        List<Tuple> partitionTuples = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            partitionTuples.add(tuple(Variant.of(DateType.DATE, "2026-05-26")));
+        }
+        partitionTuples.add(tuple(Variant.of(DateType.DATE, "2026-05-27")));
+        List<Tuple> sortTuples = new ArrayList<>();
+        for (int i = 0; i < partitionTuples.size(); i++) {
+            sortTuples.add(tuple(Variant.of(IntegerType.INT, String.valueOf(i))));
+        }
+        // Only 2026-05-26 has an exact size.
+        SampleSet samples = new SampleSet(sortTuples, partitionTuples, new Estimates(1000L, 0L, List.of(
+                new Estimates.PartitionSourceBytes(List.of(Variant.of(DateType.DATE, "2026-05-26")), 10L))));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-26", "p20260526");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "2026-05-27", "p20260527");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1000L, Set.of());
+
+            assertEquals(List.of(750L, 250L), out.stream().map(PartitionSamples::estimatedBytes).toList());
+        }
+    }
+
+    @Test
+    public void aListValueNoSampledRowCarriesAddsToNoOtherValuesPartition() {
+        // Under automatic list partitioning "a-b" and "ab" share the provisional name pab, yet each value is its
+        // own partition. Only the sampled a-b's 3 GiB sizes pab, which stays below the 4 GiB floor.
+        Config.tablet_pre_split_max_partitions_per_load = 0;
+        long savedMinSplitSize = Config.tablet_reshard_min_split_size;
+        long savedTargetSize = Config.tablet_pre_split_target_size;
+        Config.tablet_reshard_min_split_size = 2L << 30;
+        Config.tablet_pre_split_target_size = 2L << 30;
+        OlapTable table = stubTable(List.of(new Column("s", StringType.DEFAULT_STRING)));
+        when(table.getPartitionInfo().getType()).thenReturn(PartitionType.LIST);
+        Variant sampled = Variant.of(StringType.DEFAULT_STRING, "a-b");
+        SampleSet samples = new SampleSet(List.of(intTuple(0), intTuple(1)), List.of(tuple(sampled), tuple(sampled)),
+                new Estimates(5L << 30, 0L, List.of(
+                        new Estimates.PartitionSourceBytes(List.of(sampled), 3L << 30),
+                        new Estimates.PartitionSourceBytes(
+                                List.of(Variant.of(StringType.DEFAULT_STRING, "ab")), 2L << 30))));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class, (mockObj, ctx) -> { });
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "a-b", "pab");
+            stubAnalyzerToReturnClauseFor(analyzerUtils, table, "ab", "pab");
+
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 5L << 30, Set.of());
+
+            assertEquals(List.of("pab"), out.stream().map(PartitionSamples::partitionName).toList());
+            assertEquals(3L << 30, out.get(0).estimatedBytes());
+            assertTrue(TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, out.get(0).estimatedBytes(), "pab"));
+        } finally {
+            Config.tablet_reshard_min_split_size = savedMinSplitSize;
+            Config.tablet_pre_split_target_size = savedTargetSize;
+        }
+    }
+
+    // ---------- manually range-partitioned target ----------
+
+    @Test
+    public void manualRangeSizesAPartitionWithTheValuesNoSampledRowCarries() throws Exception {
+        // Rows reach only p0 [0, 100). The breakdown's 50 also lands in p0 and adds to it; 150 lands in p1, which
+        // no sampled row reaches, and 250 in no range: neither creates a group or counts as an unmatched value.
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 0L, false);
+        installRangePartition(table, partitions, "p1", 12L, 100, 200, 0L, false);
+        MetricRepo.hasInit = true;
+        long noMatchBaseline = eligibilitySkipCount(SkipReason.NO_MATCHING_PARTITION);
+        SampleSet samples = new SampleSet(List.of(intTuple(0), intTuple(1)), List.of(intTuple(5), intTuple(5)),
+                new Estimates(1000L, 0L, List.of(
+                        new Estimates.PartitionSourceBytes(List.of(Variant.of(IntegerType.INT, "5")), 100L),
+                        new Estimates.PartitionSourceBytes(List.of(Variant.of(IntegerType.INT, "50")), 200L),
+                        new Estimates.PartitionSourceBytes(List.of(Variant.of(IntegerType.INT, "150")), 300L),
+                        new Estimates.PartitionSourceBytes(List.of(Variant.of(IntegerType.INT, "250")), 400L))));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class);
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            List<PartitionSamples> out = PartitionSampleGrouper.group(samples, table, null, DB_ID, 1000L, Set.of());
+
+            assertEquals(List.of("p0"), out.stream().map(PartitionSamples::partitionName).toList());
+            assertEquals(300L, out.get(0).estimatedBytes());
+            assertEquals(noMatchBaseline, eligibilitySkipCount(SkipReason.NO_MATCHING_PARTITION));
+        }
+    }
+
+    @Test
+    public void manualRangeMapsSamplesOntoContainingExistingPartitions() throws Exception {
+        // Samples land in the existing partition whose declared range contains them; a value outside
+        // every range is dropped, never turned into an AddPartitionClause.
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 0L, false);
+        installRangePartition(table, partitions, "p1", 12L, 100, 200, 0L, false);
+
+        MetricRepo.hasInit = true;
+        long noMatchBaseline = eligibilitySkipCount(SkipReason.NO_MATCHING_PARTITION);
+        SampleSet samples = sampleSetOf(List.of(
+                intTuple(5), intTuple(150), intTuple(199), intTuple(100), intTuple(250)));
+
+        try (MockedStatic<AnalyzerUtils> analyzerUtils = Mockito.mockStatic(AnalyzerUtils.class);
+                MockedConstruction<AlterTableClauseAnalyzer> alterCtor =
+                        Mockito.mockConstruction(AlterTableClauseAnalyzer.class);
+                MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            List<PartitionSamples> out = PartitionSampleGrouper.group(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
+
+            assertEquals(2, out.size());
+            assertEquals("p1", out.get(0).partitionName(), "heaviest first: 150, 199 and 100 fall in p1");
+            assertEquals(3, out.get(0).samples().size());
+            assertEquals("p0", out.get(1).partitionName());
+            assertEquals(1, out.get(1).samples().size());
+            for (PartitionSamples entry : out) {
+                assertTrue(entry.existsInCatalog(), "a manual target's groups must all be existing partitions");
+                assertNull(entry.analyzedClause());
+            }
+            assertEquals(noMatchBaseline + 1L, eligibilitySkipCount(SkipReason.NO_MATCHING_PARTITION),
+                    "250 lies outside every declared range");
+            analyzerUtils.verifyNoInteractions();
+            assertTrue(alterCtor.constructed().isEmpty(), "no AddPartitionClause is analyzed for a manual target");
+        }
+    }
+
+    @Test
+    public void manualRangeDropsNonEmptyPartitionAndKeepsFreshOne() throws Exception {
+        // The repeated-load shape: p0 already holds rows and is ineligible, p1 was just added.
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 42L, false);
+        installRangePartition(table, partitions, "p1", 12L, 100, 200, 0L, false);
+
+        MetricRepo.hasInit = true;
+        long ineligibleBaseline = eligibilitySkipCount(SkipReason.PARTITION_NOT_ELIGIBLE_POST_CREATE);
+        SampleSet samples = sampleSetOf(List.of(intTuple(5), intTuple(6), intTuple(150)));
+
+        try (MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            List<PartitionSamples> out = PartitionSampleGrouper.group(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
+
+            assertEquals(1, out.size());
+            assertEquals("p1", out.get(0).partitionName());
+            assertEquals(ineligibleBaseline + 1L,
+                    eligibilitySkipCount(SkipReason.PARTITION_NOT_ELIGIBLE_POST_CREATE));
+        }
+    }
+
+    @Test
+    public void manualRangeDropsPartitionWhoseRowCountHasNotCaughtUp() throws Exception {
+        // Right after a load the index row count still reads 0; the visible version is what shows the
+        // partition already holds rows. Neither the pre-check nor the grouper may treat it as empty.
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 0L, false);
+        when(partitions.get(0).getDefaultPhysicalPartition().getVisibleVersion())
+                .thenReturn(PhysicalPartition.PARTITION_INIT_VERSION + 1);
+
+        try (MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            assertFalse(PartitionSampleGrouper.hasEmptySingleTabletPartition(
+                    DB_ID, table, PreSplitPartitionScope.unrestricted()));
+            assertTrue(PartitionSampleGrouper.group(
+                    sampleSetOf(List.of(intTuple(5))), table, null, DB_ID, TOTAL_FILE_BYTES, Set.of()).isEmpty());
+        }
+    }
+
+    @Test
+    public void manualRangeNeverCreatesAPartitionThatVanished() throws Exception {
+        // A partition dropped between the range snapshot and the locked pass must be skipped, not
+        // handed to the coordinator as a partition to create.
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 0L, false);
+        when(table.getPartition("p0")).thenReturn(null);
+
+        try (MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            List<PartitionSamples> out = PartitionSampleGrouper.group(
+                    sampleSetOf(List.of(intTuple(5))), table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
+
+            assertTrue(out.isEmpty());
+        }
+    }
+
+    @Test
+    public void manualRangeHonorsPartitionCap() throws Exception {
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 0L, false);
+        installRangePartition(table, partitions, "p1", 12L, 100, 200, 0L, false);
+        installRangePartition(table, partitions, "p2", 13L, 200, 300, 0L, false);
+        Config.tablet_pre_split_max_partitions_per_load = 2;
+
+        SampleSet samples = sampleSetOf(List.of(
+                intTuple(1), intTuple(101), intTuple(102), intTuple(201), intTuple(202), intTuple(203)));
+
+        try (MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            List<PartitionSamples> out = PartitionSampleGrouper.group(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of());
+
+            assertEquals(List.of("p2", "p1"), out.stream().map(PartitionSamples::partitionName).toList());
+        }
+    }
+
+    @Test
+    public void manualRangeRestrictsToNamedPartitions() throws Exception {
+        // INSERT INTO t PARTITION (p1): a sample that falls in p0 must not split p0.
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 0L, false);
+        installRangePartition(table, partitions, "p1", 12L, 100, 200, 0L, false);
+
+        SampleSet samples = sampleSetOf(List.of(intTuple(5), intTuple(6), intTuple(150)));
+
+        try (MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            List<PartitionSamples> out = PartitionSampleGrouper.groupSpecified(
+                    samples, table, null, DB_ID, TOTAL_FILE_BYTES, Set.of(), scopeOf(false, "p1"));
+
+            assertEquals(List.of("p1"), out.stream().map(PartitionSamples::partitionName).toList());
+        }
+    }
+
+    @Test
+    public void manualRangeResolvesNamedTemporaryPartitions() throws Exception {
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 5L, false);
+        installRangePartition(table, partitions, "tp0", 21L, 0, 100, 0L, true);
+
+        try (MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            List<PartitionSamples> out = PartitionSampleGrouper.groupSpecified(
+                    sampleSetOf(List.of(intTuple(5))), table, null, DB_ID, TOTAL_FILE_BYTES, Set.of(),
+                    scopeOf(true, "tp0"));
+
+            assertEquals(1, out.size());
+            assertEquals("tp0", out.get(0).partitionName());
+            assertTrue(out.get(0).existsInCatalog());
+        }
+    }
+
+    @Test
+    public void hasEmptySingleTabletPartitionLooksOnlyAtReachablePartitions() throws Exception {
+        List<Partition> partitions = new ArrayList<>();
+        OlapTable table = stubManualRangeTable(partitions);
+        installRangePartition(table, partitions, "p0", 11L, 0, 100, 42L, false);
+
+        try (MockedConstruction<Locker> lockerCtor = Mockito.mockConstruction(Locker.class)) {
+            assertFalse(PartitionSampleGrouper.hasEmptySingleTabletPartition(
+                    DB_ID, table, PreSplitPartitionScope.unrestricted()));
+
+            installRangePartition(table, partitions, "p1", 12L, 100, 200, 0L, false);
+            assertTrue(PartitionSampleGrouper.hasEmptySingleTabletPartition(
+                    DB_ID, table, PreSplitPartitionScope.unrestricted()));
+            assertFalse(PartitionSampleGrouper.hasEmptySingleTabletPartition(
+                    DB_ID, table, scopeOf(false, "p0")), "the empty p1 is outside the named scope");
+            assertFalse(PartitionSampleGrouper.hasEmptySingleTabletPartition(
+                    DB_ID, table, scopeOf(false, "no_such_partition")));
+        }
+    }
+
+    @Test
+    public void onlyPlainRangePartitioningCountsAsManualRange() {
+        OlapTable table = mock(OlapTable.class);
+        when(table.getPartitionInfo()).thenReturn(new RangePartitionInfo(List.of(RANGE_COLUMN)));
+        assertTrue(PartitionSampleGrouper.isManualRangePartitioned(table));
+
+        PartitionInfo list = mock(PartitionInfo.class);
+        when(list.getType()).thenReturn(PartitionType.LIST);
+        when(table.getPartitionInfo()).thenReturn(list);
+        assertFalse(PartitionSampleGrouper.isManualRangePartitioned(table));
+
+        PartitionInfo expressionRange = mock(PartitionInfo.class);
+        when(expressionRange.getType()).thenReturn(PartitionType.EXPR_RANGE_V2);
+        when(table.getPartitionInfo()).thenReturn(expressionRange);
+        assertFalse(PartitionSampleGrouper.isManualRangePartitioned(table));
+    }
+
+    private static PreSplitPartitionScope scopeOf(boolean temporary, String... partitionNames) {
+        InsertStmt insertStmt = mock(InsertStmt.class);
+        when(insertStmt.isSpecifyPartitionNames()).thenReturn(true);
+        when(insertStmt.getTargetPartitionNames()).thenReturn(new PartitionRef(
+                List.of(partitionNames), temporary, NodePosition.ZERO));
+        return PreSplitPartitionScope.fromInsert(insertStmt);
     }
 
     // ---------- helpers ----------
@@ -869,6 +1467,13 @@ public class PartitionSampleGrouperTest {
         PartitionInfo info = mock(PartitionInfo.class);
         when(info.getPartitionColumns(any())).thenReturn(partitionColumns);
         when(table.getPartitionInfo()).thenReturn(info);
+        // Base index meta so MetaUtils.getRangeDistributionColumns resolves a scalar sort key
+        // when the grouper re-resolves the partition's visible-index targets under its READ lock.
+        MaterializedIndexMeta baseMeta = mock(MaterializedIndexMeta.class);
+        when(baseMeta.getIndexMetaId()).thenReturn(BASE_INDEX_META_ID);
+        when(baseMeta.getSchema()).thenReturn(List.of(new Column("k", IntegerType.BIGINT)));
+        when(baseMeta.getSortKeyIdxes()).thenReturn(List.of(0));
+        when(table.getIndexMetaByMetaId(BASE_INDEX_META_ID)).thenReturn(baseMeta);
         return table;
     }
 
@@ -893,6 +1498,21 @@ public class PartitionSampleGrouperTest {
                 });
     }
 
+    /** As {@link #stubAnalyzerToReturnClauseFor}, with a clause that declares the range {@code [lower, upper)}. */
+    private static void stubAnalyzerToReturnRangeClauseFor(MockedStatic<AnalyzerUtils> analyzerUtils, OlapTable table,
+                                                           String formattedValue, String partitionName,
+                                                           String lower, String upper) {
+        analyzerUtils.when(() -> AnalyzerUtils.getAddPartitionClauseFromPartitionValues(
+                        eq(table), eq(List.of(List.of(formattedValue))), anyBoolean(), any()))
+                .thenAnswer(inv -> {
+                    AddPartitionClause clause = new AddPartitionClause(null, null, null, false);
+                    clause.setResolvedPartitionDescList(List.of(new SingleRangePartitionDesc(false, partitionName,
+                            new PartitionKeyDesc(List.of(new PartitionValue(lower)), List.of(new PartitionValue(upper))),
+                            Map.of())));
+                    return clause;
+                });
+    }
+
     /**
      * Install an existing partition on {@code table} that reports the given
      * physical partition id, tablet ids, and row count for the table's base
@@ -901,6 +1521,13 @@ public class PartitionSampleGrouperTest {
     private static void installPartitionWithTablets(OlapTable table, String partitionName,
                                                     long physicalPartitionId,
                                                     List<Long> tabletIds, long rowCount) {
+        installPartitionWithTablets(table, partitionName, physicalPartitionId, tabletIds, rowCount, false);
+    }
+
+    private static Partition installPartitionWithTablets(OlapTable table, String partitionName,
+                                                         long physicalPartitionId,
+                                                         List<Long> tabletIds, long rowCount,
+                                                         boolean temporary) {
         Partition partition = mock(Partition.class);
         PhysicalPartition physicalPartition = mock(PhysicalPartition.class);
         when(physicalPartition.getId()).thenReturn(physicalPartitionId);
@@ -913,9 +1540,51 @@ public class PartitionSampleGrouperTest {
         }
         when(baseIndex.getTablets()).thenReturn(tablets);
         when(baseIndex.getRowCount()).thenReturn(rowCount);
+        when(baseIndex.getMetaId()).thenReturn(BASE_INDEX_META_ID);
         when(physicalPartition.getIndex(BASE_INDEX_META_ID)).thenReturn(baseIndex);
+        when(physicalPartition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.VISIBLE))
+                .thenReturn(List.of(baseIndex));
         when(partition.getDefaultPhysicalPartition()).thenReturn(physicalPartition);
-        when(table.getPartition(partitionName)).thenReturn(partition);
+        when(table.getPartition(partitionName, temporary)).thenReturn(partition);
+        if (!temporary) {
+            when(table.getPartition(partitionName)).thenReturn(partition);
+        }
+        return partition;
+    }
+
+    /**
+     * Stub a manually range-partitioned {@link OlapTable} over one INT column {@code k}: a real
+     * {@link RangePartitionInfo} (so range containment is the production code's own) and a mocked
+     * catalog that {@link #installRangePartition} fills in.
+     */
+    private static OlapTable stubManualRangeTable(List<Partition> partitions) {
+        OlapTable table = stubTable(List.of(RANGE_COLUMN));
+        when(table.getIdToColumn()).thenReturn(Map.of(RANGE_COLUMN.getColumnId(), RANGE_COLUMN));
+        when(table.getPartitionInfo()).thenReturn(new RangePartitionInfo(List.of(RANGE_COLUMN)));
+        when(table.getPartitions()).thenAnswer(invocation -> new ArrayList<>(partitions));
+        return table;
+    }
+
+    /** Install partition {@code [lower, upper)} of a {@link #stubManualRangeTable} table. */
+    private static void installRangePartition(OlapTable table, List<Partition> partitions, String partitionName,
+                                              long partitionId, int lower, int upper, long rowCount,
+                                              boolean temporary) throws Exception {
+        Partition partition = installPartitionWithTablets(table, partitionName, partitionId + 1000L,
+                List.of(partitionId + 2000L), rowCount, temporary);
+        when(partition.getId()).thenReturn(partitionId);
+        when(partition.getName()).thenReturn(partitionName);
+        ((RangePartitionInfo) table.getPartitionInfo()).setRange(partitionId, temporary, Range.closedOpen(
+                PartitionKey.createPartitionKey(List.of(new PartitionValue(String.valueOf(lower))),
+                        List.of(RANGE_COLUMN)),
+                PartitionKey.createPartitionKey(List.of(new PartitionValue(String.valueOf(upper))),
+                        List.of(RANGE_COLUMN))));
+        if (!temporary) {
+            partitions.add(partition);
+        }
+    }
+
+    private static Tuple intTuple(int value) {
+        return tuple(Variant.of(IntegerType.INT, String.valueOf(value)));
     }
 
     private static Tuple tuple(Variant... values) {
@@ -945,5 +1614,25 @@ public class PartitionSampleGrouperTest {
      */
     private static SampleSet buildSampleSet(List<Tuple> partitionTuples) {
         return sampleSetOf(partitionTuples);
+    }
+
+    /** {@code rowCounts.get(i)} rows of date {@code dates.get(i)}, whose files hold {@code bytes.get(i)}. */
+    private static SampleSet sampleSetWithBreakdown(List<String> dates, List<Integer> rowCounts, List<Long> bytes) {
+        List<Tuple> partitionTuples = new ArrayList<>();
+        List<Estimates.PartitionSourceBytes> breakdown = new ArrayList<>();
+        long totalBytes = 0L;
+        for (int i = 0; i < dates.size(); i++) {
+            for (int row = 0; row < rowCounts.get(i); row++) {
+                partitionTuples.add(tuple(Variant.of(DateType.DATE, dates.get(i))));
+            }
+            breakdown.add(new Estimates.PartitionSourceBytes(List.of(Variant.of(DateType.DATE, dates.get(i))),
+                    bytes.get(i)));
+            totalBytes += bytes.get(i);
+        }
+        List<Tuple> sortTuples = new ArrayList<>();
+        for (int i = 0; i < partitionTuples.size(); i++) {
+            sortTuples.add(tuple(Variant.of(IntegerType.INT, String.valueOf(i))));
+        }
+        return new SampleSet(sortTuples, partitionTuples, new Estimates(totalBytes, 0L, breakdown));
     }
 }

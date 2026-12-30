@@ -36,11 +36,19 @@ public class FlatJsonConfig implements Writable {
     @SerializedName("flatJsonColumnMax")
     private int flatJsonColumnMax;
 
+    @SerializedName("configVersion")
+    private long configVersion;
+
+    // flat_json.zero.null.slots, off unless the table turns it on
+    @SerializedName("zeroNullSlots")
+    private boolean zeroNullSlots = false;
+
     public FlatJsonConfig(boolean enabled, double nullFactor, double sparsityFactor, int columnMax) {
         this.flatJsonEnable = enabled;
         this.flatJsonNullFactor = nullFactor;
         this.flatJsonSparsityFactor = sparsityFactor;
         this.flatJsonColumnMax = columnMax;
+        this.configVersion = 0;
     }
 
     public FlatJsonConfig(FlatJsonConfig config) {
@@ -48,6 +56,8 @@ public class FlatJsonConfig implements Writable {
         this.flatJsonNullFactor = config.getFlatJsonNullFactor();
         this.flatJsonSparsityFactor = config.getFlatJsonSparsityFactor();
         this.flatJsonColumnMax = config.getFlatJsonColumnMax();
+        this.configVersion = config.getVersion();
+        this.zeroNullSlots = config.getZeroNullSlots();
     }
 
     public FlatJsonConfig() {
@@ -56,6 +66,10 @@ public class FlatJsonConfig implements Writable {
     }
 
     public void buildFromProperties(Map<String, String> properties) {
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION)) {
+            configVersion = Long.parseLong(properties.get(
+                    PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION));
+        }
         if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE)) {
             flatJsonEnable = Boolean.parseBoolean(properties.get(
                     PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE));
@@ -71,6 +85,10 @@ public class FlatJsonConfig implements Writable {
         if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
             flatJsonColumnMax = Integer.parseInt(properties.get(
                     PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX));
+        }
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS)) {
+            zeroNullSlots = Boolean.parseBoolean(properties.get(
+                    PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS));
         }
     }
 
@@ -106,8 +124,29 @@ public class FlatJsonConfig implements Writable {
         this.flatJsonColumnMax = flatJsonColumnMax;
     }
 
+    public boolean getZeroNullSlots() {
+        return zeroNullSlots;
+    }
+
+    public void setZeroNullSlots(boolean zeroNullSlots) {
+        this.zeroNullSlots = zeroNullSlots;
+    }
+
+    public long getVersion() {
+        return configVersion;
+    }
+
+    public void setVersion(long version) {
+        this.configVersion = version;
+    }
+
+    public void incVersion() {
+        this.configVersion++;
+    }
+
     public Map<String, String> toProperties() {
         Map<String, String> properties = new HashMap<>();
+        properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION, String.valueOf(configVersion));
         properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE, String.valueOf(flatJsonEnable));
 
         // Only include other flat JSON properties if flat JSON is enabled
@@ -116,16 +155,19 @@ public class FlatJsonConfig implements Writable {
             properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR,
                     String.valueOf(flatJsonSparsityFactor));
             properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX, String.valueOf(flatJsonColumnMax));
+            properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, String.valueOf(zeroNullSlots));
         }
         return properties;
     }
 
     public TFlatJsonConfig toTFlatJsonConfig() {
         TFlatJsonConfig tFlatJsonConfig = new TFlatJsonConfig();
+        tFlatJsonConfig.setVersion(configVersion);
         tFlatJsonConfig.setFlat_json_enable(flatJsonEnable);
         tFlatJsonConfig.setFlat_json_null_factor(flatJsonNullFactor);
         tFlatJsonConfig.setFlat_json_sparsity_factor(flatJsonSparsityFactor);
         tFlatJsonConfig.setFlat_json_column_max(flatJsonColumnMax);
+        tFlatJsonConfig.setZero_null_slots(zeroNullSlots);
         return tFlatJsonConfig;
     }
 
@@ -137,7 +179,8 @@ public class FlatJsonConfig implements Writable {
         return String.format("{ flat_json_enable : %b,\n " +
                 "flat_json_null_factor : %f,\n " +
                 "flat_json_sparsity_factor : %f,\n" +
-                "flat_json_column_max : %d }", flatJsonEnable, flatJsonNullFactor, flatJsonSparsityFactor,
-                flatJsonColumnMax);
+                "flat_json_column_max : %d,\n" +
+                "flat_json_zero_null_slots : %b }", flatJsonEnable, flatJsonNullFactor, flatJsonSparsityFactor,
+                flatJsonColumnMax, zeroNullSlots);
     }
 }

@@ -12,20 +12,16 @@ insert into t1 values(1, 2, 3);
 -- result:
 -- !result
 insert into files (
-    "path" = "oss://${oss_bucket}/test_broker_load/test_parquet/${uuid0}/",
+    "path" = "${storage_root}/test_broker_load/test_parquet/${uuid0}/",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 ) select k1, k2 from t1;
 -- result:
 -- !result
 LOAD LABEL label0_${uuid0} (
-    DATA INFILE("oss://${oss_bucket}/test_broker_load/test_parquet/${uuid0}/*") INTO TABLE t1 FORMAT AS "parquet" (k1, k2, k3)
+    DATA INFILE("${storage_root}/test_broker_load/test_parquet/${uuid0}/*") INTO TABLE t1 FORMAT AS "parquet" (k1, k2, k3)
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -37,7 +33,7 @@ select error_msg from information_schema.loads where label="label0_${uuid0}";
 -- result:
 [REGEX]type:LOAD_RUN_FAIL; msg:Column: k3 is not found in file:.*
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_broker_load/test_parquet/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_broker_load/test_parquet/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

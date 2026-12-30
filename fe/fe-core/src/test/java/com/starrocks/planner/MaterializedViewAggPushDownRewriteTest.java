@@ -1226,12 +1226,16 @@ public class MaterializedViewAggPushDownRewriteTest extends MaterializedViewTest
         String plan = getQueryPlan(query, TExplainLevel.NORMAL);
         System.out.println(plan);
         PlanTestBase.assertNotContains(plan, ": count AS BIGINT)");
-        PlanTestBase.assertContains(plan, "mv1",
-                "  2:AGGREGATE (update serialize)\n" +
-                        "  |  STREAMING\n" +
-                        "  |  output: sum(40: sum(l.LO_REVENUE + 1)), max(41: max(l.LO_REVENUE + 1)), " +
-                        "bitmap_union(43: bitmap_agg(l.LO_REVENUE + 1))\n" +
-                        "  |  group by: 57: cast, 39: LO_ORDERDATE");
+        PlanTestBase.assertContains(plan, "mv1");
+        // The order of the pushed-down agg functions follows HashMap iteration order, which differs between
+        // JDK 17 and JDK 19+ (HashMap.putAll pre-sizing changed), so check each function separately.
+        String pushDownAgg = plan.substring(plan.indexOf("  2:AGGREGATE (update serialize)"), plan.indexOf("  1:Project"));
+        PlanTestBase.assertContains(pushDownAgg,
+                "  |  STREAMING\n",
+                "sum(40: sum(l.LO_REVENUE + 1))",
+                "max(41: max(l.LO_REVENUE + 1))",
+                "bitmap_union(43: bitmap_agg(l.LO_REVENUE + 1))",
+                "  |  group by: 57: cast, 39: LO_ORDERDATE");
         starRocksAssert.dropMaterializedView("mv1");
     }
 
@@ -1372,5 +1376,63 @@ public class MaterializedViewAggPushDownRewriteTest extends MaterializedViewTest
                 "GROUP BY 1";
         String plan = getFragmentPlan(sql);
         PlanTestBase.assertContains(plan, "mv_hourly_events");
+    }
+
+    @Test
+    public void testAggPushDown_AvgDistinctIsNotSplitIntoSumAndCount() {
+        // RB-1191: the push-down rewrite splits avg into a non-distinct sum / count pair, so answering
+        // avg(DISTINCT x) from an MV that stores sum(x) and count(x) returned avg(x).
+        String mv = "CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as " +
+                "select LO_ORDERDATE, sum(LO_REVENUE) as s, count(LO_REVENUE) as c\n" +
+                "from lineorder l group by LO_ORDERDATE";
+        starRocksAssert.withMaterializedView(mv, () -> {
+            sql("select avg(LO_REVENUE) from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey")
+                    .contains("mv0");
+            sql("select avg(distinct LO_REVENUE) from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey")
+                    .notContain("mv0");
+            sql("select d.d_year, avg(distinct LO_REVENUE) from lineorder l join dates d " +
+                    "on l.LO_ORDERDATE = d.d_datekey group by d.d_year")
+                    .notContain("mv0");
+        });
+    }
+
+    @Test
+    public void testAggPushDown_CountRollupWithoutGroupByKeepsZero() {
+        // Count rolled up as sum over the MV is NULL when the join matches nothing; without grouping keys
+        // the query still returns one row, so the rolled-up count must be wrapped in coalesce(..., 0).
+        String mv = "CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as " +
+                "select LO_ORDERDATE, count(LO_REVENUE) as cnt, sum(LO_REVENUE) as s, " +
+                "array_agg_distinct(LO_REVENUE) as dst\n" +
+                "from lineorder l group by LO_ORDERDATE";
+        starRocksAssert.withMaterializedView(mv, () -> {
+            sql("select count(LO_REVENUE) from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey")
+                    .contains("mv0")
+                    .contains("coalesce(");
+            // count(distinct) rolls up as array_length(array_unique_agg(...)), which is NULL over no rows too
+            sql("select count(distinct LO_REVENUE) from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey")
+                    .contains("mv0")
+                    .contains("coalesce(CAST(array_length(");
+            // avg is NULL over no rows anyway, so its count half keeps no coalesce
+            sql("select avg(LO_REVENUE) from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey")
+                    .contains("mv0")
+                    .notContain("coalesce(");
+            // with grouping keys an empty join yields no group, so no coalesce is needed
+            sql("select d.d_year, count(LO_REVENUE), count(distinct LO_REVENUE) from lineorder l " +
+                    "join dates d on l.LO_ORDERDATE = d.d_datekey group by d.d_year")
+                    .contains("mv0")
+                    .notContain("coalesce(");
+            // plain rollup over the MV without agg push down
+            sql("select count(distinct LO_REVENUE) from lineorder where LO_ORDERDATE = 19930101")
+                    .contains("mv0")
+                    .contains("coalesce(CAST(array_length(");
+            // array_length returns INT, so a count(distinct) read as BIGINT must be cast, with or without rollup
+            sql("select LO_ORDERDATE, count(distinct LO_REVENUE) + 1 from lineorder group by LO_ORDERDATE")
+                    .contains("mv0")
+                    .contains("CAST(array_length(");
+            sql("select d.d_year, count(distinct LO_REVENUE) + 1 from lineorder l " +
+                    "join dates d on l.LO_ORDERDATE = d.d_datekey group by d.d_year")
+                    .contains("mv0")
+                    .contains("CAST(array_length(");
+        });
     }
 }

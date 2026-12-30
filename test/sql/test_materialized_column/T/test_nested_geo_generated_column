@@ -1,0 +1,23 @@
+-- name: test_nested_geo_generated_column
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+
+CREATE TABLE geo_create_${uuid0} (
+    id INT NOT NULL,
+    wkt VARCHAR(80),
+    v VARCHAR(128) AS (ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num" = "1");
+INSERT INTO geo_create_${uuid0} (id, wkt) VALUES (1, 'POINT (1 2)'), (2, 'POINT (123 45)'), (3, NULL);
+SELECT id, v FROM geo_create_${uuid0} ORDER BY id;
+
+CREATE TABLE geo_alter_${uuid0} (
+    id INT NOT NULL,
+    wkt VARCHAR(80)
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num" = "1");
+INSERT INTO geo_alter_${uuid0} (id, wkt) VALUES (1, 'POINT (1 2)'), (2, 'POINT (123 45)'), (3, NULL);
+ALTER TABLE geo_alter_${uuid0}
+ADD COLUMN v VARCHAR(128) AS (ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]));
+function: wait_alter_table_finish()
+SELECT id, v FROM geo_alter_${uuid0} ORDER BY id;
+
+DROP DATABASE db_${uuid0} FORCE;

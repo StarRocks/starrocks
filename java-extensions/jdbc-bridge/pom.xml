@@ -12,6 +12,7 @@
     <artifactId>jdbc-bridge</artifactId>
 
     <properties>
+        <dependency.output.dirname>lib</dependency.output.dirname>
         <java-extensions.home>${basedir}/../</java-extensions.home>
     </properties>
 
@@ -50,6 +51,11 @@
     <build>
         <finalName>starrocks-jdbc-bridge</finalName>
         <plugins>
+            <!-- empties the copy-dependencies output dir before it is filled, see java-extensions/pom.xml -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+            </plugin>
             <!-- copy all dependency libs to target lib dir -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -63,7 +69,7 @@
                             <goal>copy-dependencies</goal>
                         </goals>
                         <configuration>
-                            <outputDirectory>${project.build.directory}/lib</outputDirectory>
+                            <outputDirectory>${project.build.directory}/${dependency.output.dirname}</outputDirectory>
                             <overWriteReleases>false</overWriteReleases>
                             <overWriteSnapshots>false</overWriteSnapshots>
                             <overWriteIfNewer>true</overWriteIfNewer>

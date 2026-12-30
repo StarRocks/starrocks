@@ -14,115 +14,52 @@
 
 #include "exec/pipeline/scan/connector_scan_operator.h"
 
+#include <fmt/format.h>
+
+#include "base/time/time.h"
 #include "common/config_scan_io_fwd.h"
 #include "compute_env/global_dict/parser.h"
-#include "connector/lake_connector.h"
 #include "exec/catalog_scan_metrics.h"
 #include "exec/connector_scan_node.h"
-#include "exec/pipeline/primitives/driver_state.h"
+#include "exec/exec_env.h"
 #include "exec/pipeline/query_context.h"
 #include "exec/pipeline/scan/balanced_chunk_buffer.h"
+#include "exec/pipeline/scan/connector_scan_io_tasks_mem_limiter.h"
 #include "exec/pipeline/scan/morsel_queue_factory.h"
-#include "exec/pipeline/scan/scan_morsel.h"
+#include "exec_primitive/pipeline/primitives/driver_state.h"
+#include "exec_primitive/pipeline/scan/scan_morsel.h"
 #include "exprs/expr_executor.h"
 #include "gutil/casts.h"
 #include "gutil/walltime.h"
 #include "runtime/descriptors.h"
-#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "storage/query/split_scan_morsel.h"
 
 namespace starrocks::pipeline {
 
+namespace {
+
+bool can_generate_split_tasks(ScanMorsel* morsel, MorselQueue* morsel_queue) {
+    if (morsel == nullptr || morsel_queue == nullptr || !morsel_queue->has_more_from_split()) {
+        return false;
+    }
+    ScanSplitContext* split_context = morsel->get_split_context();
+    if (split_context == nullptr) {
+        return true;
+    }
+    auto* lake_split_context = dynamic_cast<const LakeSplitContext*>(split_context);
+    return lake_split_context != nullptr && lake_split_context->is_prepared_physical_split() &&
+           lake_split_context->rowid_range_source == LakeSplitContext::RowidRangeSource::INITIAL_COARSE;
+}
+
+} // namespace
+
+// Weight of one chunk in ConnectorChunkSource::_recent_chunk_mem_bytes: each chunk moves the value
+// by 1/8 of its distance from it. Chunk-level observations are far denser than the chunk-source-level
+// ones the node limiter averages, so this reacts faster than the window used there.
+constexpr int64_t kRecentChunkMemBytesWeight = 8;
+
 // ==================== ConnectorScanOperatorFactory ====================
-class ConnectorScanOperatorIOTasksMemLimiter {
-private:
-    mutable std::mutex lock;
-
-    const int64_t dop = 0;
-    const bool shared_scan = false;
-    // query scan mem limit means limit for all scan nodes.
-    // scan mem limit means limit for this scan node.
-    int64_t query_scan_mem_limit = std::numeric_limits<int64_t>::max();
-    std::atomic<int64_t> scan_mem_limit = 0;
-    std::atomic<int64_t> running_chunk_source_count = 0;
-    int64_t data_source_mem_bytes = 0;
-    std::atomic<int64_t> chunk_source_mem_bytes = 0;
-    int64_t chunk_source_mem_bytes_update_count = 0;
-    int64_t arb_chunk_source_mem_bytes = 0;
-    mutable int64_t debug_output_timestamp = 0;
-    std::atomic<int64_t> open_scan_operator_count = 0;
-
-public:
-    ConnectorScanOperatorIOTasksMemLimiter(int64_t dop, bool shared_scan) : dop(dop), shared_scan(shared_scan) {}
-
-    int available_chunk_source_count(int32_t plan_node_id, int driver_sequence) const {
-        int64_t scan_mem_limit_value = scan_mem_limit.load(std::memory_order_relaxed);
-        int64_t running_chunk_source_count_value = running_chunk_source_count.load(std::memory_order_relaxed);
-        int64_t chunk_source_mem_bytes_value = get_chunk_source_mem_bytes();
-
-        int64_t max_count = std::max<int64_t>(1, scan_mem_limit_value / chunk_source_mem_bytes_value);
-        int64_t avail_count = max_count;
-        int64_t per_count = avail_count / dop;
-        if (shared_scan) {
-            if (driver_sequence < (avail_count - per_count * dop)) {
-                per_count += 1;
-            }
-        } else {
-            per_count += 1;
-        }
-
-        [[maybe_unused]] auto build_debug_string = [&]() {
-            std::stringstream ss;
-            ss << "available_chunk_source_count. max_count=" << max_count << "(" << scan_mem_limit_value << "/"
-               << chunk_source_mem_bytes_value << "), query_scan_mem_limit = " << query_scan_mem_limit
-               << ", running_chunk_source_count = " << running_chunk_source_count_value << ", dop = " << dop
-               << ", avail_count = " << avail_count << ", op_id = " << plan_node_id << "/" << driver_sequence
-               << ", per_count = " << per_count;
-            return ss.str();
-        };
-
-        if (VLOG_OPERATOR_IS_ON) {
-            int64_t now = GetCurrentTimeMicros();
-            // output every 1 second.
-            if (now - debug_output_timestamp > 1000000) {
-                VLOG_OPERATOR << build_debug_string();
-                debug_output_timestamp = now;
-            }
-        }
-        return per_count;
-    }
-
-    int64_t update_running_chunk_source_count(int delta) {
-        return running_chunk_source_count.fetch_add(delta, std::memory_order_seq_cst);
-    }
-
-    void update_chunk_source_mem_bytes(int64_t value) {
-        if (value == 0) return;
-        value = std::min(value, query_scan_mem_limit);
-
-        std::lock_guard<std::mutex> L(lock);
-        int64_t total = get_chunk_source_mem_bytes() * chunk_source_mem_bytes_update_count + value;
-        chunk_source_mem_bytes_update_count += 1;
-        chunk_source_mem_bytes.store(total / chunk_source_mem_bytes_update_count, std::memory_order_relaxed);
-    }
-
-    void set_query_scan_mem_limit(int64_t value) { query_scan_mem_limit = value; }
-    void update_scan_mem_limit(int64_t value) { scan_mem_limit.store(value, std::memory_order_relaxed); }
-    void update_arb_chunk_source_mem_bytes(int64_t value) {
-        value = std::min(value, query_scan_mem_limit);
-        arb_chunk_source_mem_bytes = value;
-    }
-    int64_t get_arb_chunk_source_mem_bytes() const { return arb_chunk_source_mem_bytes; }
-
-    void set_data_source_mem_bytes(int64_t value) { data_source_mem_bytes = value; }
-    int64_t get_data_source_mem_bytes() const { return data_source_mem_bytes; }
-    int64_t get_chunk_source_mem_bytes() const { return chunk_source_mem_bytes.load(std::memory_order_relaxed); }
-
-    int64_t update_open_scan_operator_count(int delta) {
-        return open_scan_operator_count.fetch_add(delta, std::memory_order_seq_cst);
-    }
-};
-
 ConnectorScanOperatorFactory::ConnectorScanOperatorFactory(int32_t id, ScanNode* scan_node, RuntimeState* state,
                                                            size_t dop, ChunkBufferLimiterPtr buffer_limiter)
         : ScanOperatorFactory(id, scan_node),
@@ -162,7 +99,9 @@ const std::vector<TBucketProperty>& ConnectorScanOperatorFactory::get_bucket_pro
 }
 
 void ConnectorScanOperatorFactory::set_chunk_source_mem_bytes(int64_t value) {
-    _io_tasks_mem_limiter->update_chunk_source_mem_bytes(value);
+    _io_tasks_mem_limiter->update_chunk_source_mem_bytes(value, false);
+    _io_tasks_mem_limiter->update_chunk_mem_bytes(
+            std::max<int64_t>(0, value - _io_tasks_mem_limiter->get_data_source_mem_bytes()));
     _io_tasks_mem_limiter->update_arb_chunk_source_mem_bytes(value);
 }
 
@@ -242,7 +181,8 @@ struct ConnectorScanOperatorAdaptiveProcessor {
 
 ConnectorScanOperator::ConnectorScanOperator(OperatorFactory* factory, int32_t id, int32_t driver_sequence, int32_t dop,
                                              ScanNode* scan_node)
-        : ScanOperator(factory, id, driver_sequence, dop, scan_node) {}
+        : ScanOperator(factory, id, driver_sequence, dop, scan_node),
+          _reusable_chunk_sources(_io_tasks_per_scan_operator) {}
 
 int64_t ConnectorScanOperator::_adjust_scan_mem_limit(int64_t old_value, int64_t new_value) {
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
@@ -277,11 +217,36 @@ Status ConnectorScanOperator::do_prepare(RuntimeState* state) {
     bool shared_scan = _scan_node->is_shared_scan_enabled();
     _unique_metrics->add_info_string("SharedScan", shared_scan ? "True" : "False");
     _unique_metrics->add_info_string("AdaptiveIOTasks", _enable_adaptive_io_tasks ? "True" : "False");
+    {
+        auto* provider = down_cast<ConnectorScanNode*>(_scan_node)->data_source_provider();
+        _prepared_split_reuse_enabled = provider->enable_prepared_split_chunk_source_reuse();
+    }
+    const std::string chunk_source_reuse_name = "ChunkSourceReuse";
+    ADD_COUNTER(_unique_metrics, chunk_source_reuse_name, TUnit::NONE);
+    _chunk_source_reuse_candidate_counter =
+            ADD_CHILD_COUNTER(_unique_metrics, "Candidates", TUnit::UNIT, chunk_source_reuse_name);
+    _chunk_source_reuse_hit_counter = ADD_CHILD_COUNTER(_unique_metrics, "Hits", TUnit::UNIT, chunk_source_reuse_name);
+    _chunk_source_reuse_miss_counter =
+            ADD_CHILD_COUNTER(_unique_metrics, "Misses", TUnit::UNIT, chunk_source_reuse_name);
+    _chunk_source_reuse_stale_close_counter =
+            ADD_CHILD_COUNTER(_unique_metrics, "StaleCloses", TUnit::UNIT, chunk_source_reuse_name);
+    _chunk_source_reuse_failure_counter =
+            ADD_CHILD_COUNTER(_unique_metrics, "Failures", TUnit::UNIT, chunk_source_reuse_name);
     _adaptive_processor = state->obj_pool()->add(new ConnectorScanOperatorAdaptiveProcessor());
     _adaptive_processor->op_start_time = GetCurrentTimeMicros();
     if (options.__isset.connector_io_tasks_slow_io_latency_ms) {
         _adaptive_processor->slow_io_latency_ms = options.connector_io_tasks_slow_io_latency_ms;
     }
+
+    const std::string admission_name = "ScanMemAdmission";
+    ADD_COUNTER(_unique_metrics, admission_name, TUnit::NONE);
+    _mem_wait_counter = ADD_CHILD_COUNTER(_unique_metrics, "MemWaitCount", TUnit::UNIT, admission_name);
+    _mem_wait_timer = ADD_CHILD_TIMER(_unique_metrics, "MemWaitTime", admission_name);
+    _mem_over_commit_counter = ADD_CHILD_COUNTER(_unique_metrics, "MemOverCommitCount", TUnit::UNIT, admission_name);
+    _peak_source_mem_counter = _unique_metrics->AddHighWaterMarkCounter(
+            "PeakReservedBytesPerSource", TUnit::BYTES,
+            RuntimeProfile::Counter::create_strategy(TUnit::BYTES, TCounterMergeType::SKIP_FIRST_MERGE),
+            admission_name);
 
     // As the first running scan operator, it will update the scan mem limit
     {
@@ -296,9 +261,27 @@ Status ConnectorScanOperator::do_prepare(RuntimeState* state) {
     return Status::OK();
 }
 
+void ConnectorScanOperator::wake_mem_waiters() {
+    down_cast<ConnectorScanOperatorFactory*>(_factory)->_io_tasks_mem_limiter->wake_waiters();
+}
+
 void ConnectorScanOperator::do_close(RuntimeState* state) {
-    // As the last closing scan operator, it will update the scan mem limit.
+    for (auto& reusable_chunk_source : _reusable_chunk_sources) {
+        if (reusable_chunk_source != nullptr) {
+            reusable_chunk_source->close(state);
+            reusable_chunk_source = nullptr;
+        }
+    }
+    // ScanOperator::close() closed the chunk sources, which may have reported the last split source.
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
+    if (factory->split_sources_finished_event()) {
+        _source_factory()->observes().notify_source_observers();
+    }
+
+    // The chunk sources closed by ScanOperator::close() gave their memory back.
+    wake_mem_waiters();
+
+    // As the last closing scan operator, it will update the scan mem limit.
     ConnectorScanOperatorIOTasksMemLimiter* L = factory->_io_tasks_mem_limiter;
     int64_t c = L->update_open_scan_operator_count(-1);
     if (c == 1) {
@@ -311,8 +294,95 @@ ChunkSourcePtr ConnectorScanOperator::create_chunk_source(MorselPtr morsel, int3
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
 
     return std::make_shared<ConnectorChunkSource>(this, _chunk_source_profiles[chunk_source_index].get(),
-                                                  std::move(morsel), scan_node, factory->get_chunk_buffer(),
-                                                  _enable_adaptive_io_tasks);
+                                                  std::move(morsel), scan_node, factory->get_chunk_buffer());
+}
+
+bool ConnectorScanOperator::_can_reuse_chunk_source_for(Morsel& morsel) const {
+    if (!_prepared_split_reuse_enabled) {
+        return false;
+    }
+    if (connector_type() != connector::ConnectorType::LAKE || morsel.from_version() != 0) {
+        return false;
+    }
+    const auto* split_context = dynamic_cast<const LakeSplitContext*>(morsel.get_split_context());
+    return split_context != nullptr && split_context->is_prepared_physical_split() &&
+           split_context->rowid_range_source == LakeSplitContext::RowidRangeSource::REFINED;
+}
+
+void ConnectorScanOperator::_record_reusable_chunk_source_event(ReusableChunkSourceEvent event) {
+    switch (event) {
+    case ReusableChunkSourceEvent::CANDIDATE:
+        COUNTER_UPDATE(_chunk_source_reuse_candidate_counter, 1);
+        break;
+    case ReusableChunkSourceEvent::HIT:
+        COUNTER_UPDATE(_chunk_source_reuse_hit_counter, 1);
+        break;
+    case ReusableChunkSourceEvent::MISS:
+        COUNTER_UPDATE(_chunk_source_reuse_miss_counter, 1);
+        break;
+    case ReusableChunkSourceEvent::STALE_CLOSE:
+        COUNTER_UPDATE(_chunk_source_reuse_stale_close_counter, 1);
+        break;
+    case ReusableChunkSourceEvent::FAILURE:
+        COUNTER_UPDATE(_chunk_source_reuse_failure_counter, 1);
+        break;
+    }
+}
+
+bool ConnectorScanOperator::_is_empty_slot_for_new_morsel(int chunk_source_index) const {
+    if (!_prepared_split_reuse_enabled) {
+        return false;
+    }
+    if (connector_type() != connector::ConnectorType::LAKE) {
+        return false;
+    }
+    std::shared_lock guard(_task_mutex);
+    return _chunk_sources[chunk_source_index] == nullptr && _reusable_chunk_sources[chunk_source_index] == nullptr;
+}
+
+ScanOperator::ReusableChunkSourceLookup ConnectorScanOperator::_take_reusable_chunk_source(RuntimeState* /*state*/,
+                                                                                           int chunk_source_index,
+                                                                                           Morsel& morsel) {
+    ReusableChunkSourceLookup result;
+    const size_t slot_count = _reusable_chunk_sources.size();
+    for (size_t offset = 0; offset < slot_count; ++offset) {
+        const size_t probe_idx = (static_cast<size_t>(chunk_source_index) + offset) % slot_count;
+        auto& candidate = _reusable_chunk_sources[probe_idx];
+        if (candidate == nullptr) {
+            continue;
+        }
+        if (candidate->can_reuse_with(morsel)) {
+            if (probe_idx != static_cast<size_t>(chunk_source_index)) {
+                auto& stale = _reusable_chunk_sources[chunk_source_index];
+                if (stale != nullptr) {
+                    result.stale_chunk_source = std::move(stale);
+                }
+            }
+            result.reusable_chunk_source = std::move(candidate);
+            return result;
+        }
+        if (probe_idx == static_cast<size_t>(chunk_source_index)) {
+            result.stale_chunk_source = std::move(candidate);
+        }
+    }
+    return result;
+}
+
+void ConnectorScanOperator::_stash_reusable_chunk_source(RuntimeState* state, int chunk_source_index,
+                                                         ChunkSourcePtr chunk_source) {
+    if (chunk_source == nullptr) {
+        return;
+    }
+    if (connector_type() != connector::ConnectorType::LAKE) {
+        chunk_source->close(state);
+        return;
+    }
+
+    auto& slot = _reusable_chunk_sources[chunk_source_index];
+    if (slot != nullptr) {
+        slot->close(state);
+    }
+    slot = std::move(chunk_source);
 }
 
 void ConnectorScanOperator::attach_chunk_source(int32_t source_index) {
@@ -328,10 +398,23 @@ void ConnectorScanOperator::detach_chunk_source(int32_t source_index) {
 bool ConnectorScanOperator::has_shared_chunk_source() const {
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
     auto& active_inputs = factory->get_active_inputs();
-    return !active_inputs.empty();
+    auto* morsel_factory = factory->morsel_queue_factory();
+    if (_scan_node->is_shared_scan_enabled() || morsel_factory == nullptr || morsel_factory->is_shared() ||
+        morsel_factory->enable_random_append_split_morsel()) {
+        return !active_inputs.empty();
+    }
+
+    // With independent work and output, only our sources can still produce for this operator.
+    // Keep every slot registered until close, including paused readers and pending split publication.
+    for (int32_t slot = 0; slot < _io_tasks_per_scan_operator; ++slot) {
+        if (active_inputs.contains(std::make_pair(_driver_sequence, slot))) {
+            return true;
+        }
+    }
+    return false;
 }
 
-connector::ConnectorType ConnectorScanOperator::connector_type() {
+connector::ConnectorType ConnectorScanOperator::connector_type() const {
     auto* scan_node = down_cast<ConnectorScanNode*>(_scan_node);
     return scan_node->connector_type();
 }
@@ -550,8 +633,59 @@ std::string ConnectorScanOperator::get_name() const {
 }
 
 bool ConnectorScanOperator::need_notify_all() {
+    // Edge-triggered fan-out wakeups only (see OlapScanOperator::need_notify_all). The
+    // per-chunk producer->consumer wakeup is handled by a targeted notify in ChunkSource.
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
-    return factory->active_inputs_empty_event() || has_full_events();
+    // Consume both events: one notify to every driver serves both.
+    const bool active_inputs_empty = factory->active_inputs_empty_event();
+    const bool split_sources_finished = factory->split_sources_finished_event();
+    return active_inputs_empty || split_sources_finished || has_full_events();
+}
+
+// With random-append split morsels, a driver whose morsel queue is empty is not finished until every split
+// source morsel of the scan is reported as finished, which a chunk source does at EOF or when it is closed.
+// A finishing operator (e.g. a shared LIMIT is reached) reads none of its split sources anymore, but it closes an
+// idle chunk source only when the driver is finalized, and never picks up the morsels left in its queue. Driver 0
+// is finalized only after the other drivers send EOS, so the split sources must be finished here, or the drivers
+// wait for each other. The defer wakes the other drivers after the last report (see
+// mark_split_source_morsel_finished()).
+// For the same reason the idle chunk sources give their scan memory back here, whatever the morsel queue is: the other
+// drivers may wait for it.
+Status ConnectorScanOperator::set_finishing(RuntimeState* state) {
+    auto notify = scan_defer_notify(this);
+    RETURN_IF_ERROR(ScanOperator::set_finishing(state));
+    if (state == nullptr) return Status::OK();
+
+    {
+        // As in close(): a running IO task closes its chunk source when it ends, because this operator is finished.
+        std::lock_guard guard(_task_mutex);
+        for (size_t i = 0; i < _chunk_sources.size(); ++i) {
+            if (!_is_io_task_running[i]) {
+                _close_chunk_source_unlocked(state, i);
+            }
+        }
+    }
+    wake_mem_waiters();
+
+    auto* morsel_queue_factory = _source_factory()->morsel_queue_factory();
+    if (_morsel_queue == nullptr || morsel_queue_factory == nullptr ||
+        !morsel_queue_factory->enable_random_append_split_morsel()) {
+        return Status::OK();
+    }
+
+    // Decide for every morsel before reporting any of them: has_more_from_split() turns false after the last one.
+    // The queue is closed, so a split morsel published later goes to another driver (see append_morsels()).
+    int64_t num_unread_split_sources = 0;
+    for (const auto& morsel : morsel_queue_factory->close_queue(_driver_sequence)) {
+        num_unread_split_sources +=
+                can_generate_split_tasks(down_cast<ScanMorsel*>(morsel.get()), _morsel_queue) ? 1 : 0;
+    }
+    for (int64_t i = 0; i < num_unread_split_sources; ++i) {
+        Status status = mark_split_source_morsel_finished();
+        LOG_IF(WARNING, !status.ok()) << "mark split source morsel finished failed, fragment_instance_id="
+                                      << print_id(state->fragment_instance_id()) << ", error=" << status.to_string();
+    }
+    return Status::OK();
 }
 
 Status ConnectorScanOperator::append_morsels(std::vector<MorselPtr>&& morsels) {
@@ -569,14 +703,27 @@ Status ConnectorScanOperator::append_morsels(std::vector<MorselPtr>&& morsels) {
     }
 
     auto* morsel_queue_factory = _source_factory()->morsel_queue_factory();
+    std::vector<bool> is_split_source(morsels.size(), false);
+    if (morsel_queue_factory != nullptr && morsel_queue_factory->enable_random_append_split_morsel()) {
+        int64_t split_source_count = 0;
+        for (size_t i = 0; i < morsels.size(); ++i) {
+            is_split_source[i] = can_generate_split_tasks(down_cast<ScanMorsel*>(morsels[i].get()), _morsel_queue);
+            split_source_count += is_split_source[i] ? 1 : 0;
+        }
+        morsel_queue_factory->add_split_source_morsels(split_source_count);
+    }
     if (morsel_queue_factory != nullptr && morsel_queue_factory->size() > 1 &&
         morsel_queue_factory->enable_random_append_split_morsel()) {
         auto notify = defer_notify([&]() { return true; });
-        for (auto& morsel : morsels) {
-            Morsels one;
-            one.emplace_back(std::move(morsel));
-            ASSIGN_OR_RETURN(int driver_seq, morsel_queue_factory->next_driver_seq());
-            RETURN_IF_ERROR(morsel_queue_factory->append_morsels(driver_seq, std::move(one)));
+        // A morsel is handed back when every driver has finished: nobody reads a split source among them, so it is
+        // reported here, after all the morsels are counted above.
+        int64_t num_unread_split_sources = 0;
+        for (size_t i = 0; i < morsels.size(); ++i) {
+            ASSIGN_OR_RETURN(MorselPtr unread, morsel_queue_factory->append_split_morsel(std::move(morsels[i])));
+            num_unread_split_sources += unread != nullptr && is_split_source[i] ? 1 : 0;
+        }
+        for (int64_t i = 0; i < num_unread_split_sources; ++i) {
+            RETURN_IF_ERROR(mark_split_source_morsel_finished());
         }
         return Status::OK();
     }
@@ -587,7 +734,16 @@ Status ConnectorScanOperator::append_morsels(std::vector<MorselPtr>&& morsels) {
 
 Status ConnectorScanOperator::mark_split_source_morsel_finished() {
     auto* factory = down_cast<ConnectorScanOperatorFactory*>(_factory);
-    return factory->mark_split_source_morsel_finished();
+    const bool had_more_from_split = _morsel_queue->has_more_from_split();
+    RETURN_IF_ERROR(factory->mark_split_source_morsel_finished());
+    // The last report clears has_more_from_split of every queue, which finishes the scan of a sibling driver that
+    // only waited for it, and nothing else wakes a sibling that is parked in the event scheduler. A report may run
+    // under _task_mutex, so it only records the event; the operator wakes the other drivers after releasing its
+    // locks (see need_notify_all()).
+    if (had_more_from_split && !_morsel_queue->has_more_from_split() && !_destroying) {
+        factory->set_split_sources_finished_event();
+    }
+    return Status::OK();
 }
 
 int64_t ConnectorScanOperator::get_scan_table_id() const {
@@ -613,24 +769,26 @@ int64_t ConnectorScanOperator::get_scan_table_id() const {
 
 // ==================== ConnectorChunkSource ====================
 ConnectorChunkSource::ConnectorChunkSource(ScanOperator* op, RuntimeProfile* runtime_profile, MorselPtr&& morsel,
-                                           ConnectorScanNode* scan_node, BalancedChunkBuffer& chunk_buffer,
-                                           bool enable_adaptive_io_tasks)
+                                           ConnectorScanNode* scan_node, BalancedChunkBuffer& chunk_buffer)
         : ChunkSource(op, runtime_profile, std::move(morsel), chunk_buffer),
           _scan_node(scan_node),
           _limit(scan_node->limit()),
           _runtime_in_filters(op->runtime_in_filters()),
-          _runtime_bloom_filters(op->get_factory()->get_runtime_bloom_filters()),
-          _enable_adaptive_io_tasks(enable_adaptive_io_tasks) {
+          _runtime_bloom_filters(op->get_factory()->get_runtime_bloom_filters()) {
     _conjunct_ctxs = scan_node->conjunct_ctxs();
-    _conjunct_ctxs.insert(_conjunct_ctxs.end(), _runtime_in_filters.begin(), _runtime_in_filters.end());
+    for (auto* filter : _runtime_in_filters) {
+        // Filters on heavy-expression slots run in ChunkSource once those slots are materialized.
+        if (!scan_node->uses_heavy_expr_slot(filter)) {
+            _conjunct_ctxs.push_back(filter);
+        }
+    }
     auto* scan_morsel = (ScanMorsel*)_morsel.get();
     TScanRange* scan_range = scan_morsel->get_scan_range();
     ScanSplitContext* split_context = scan_morsel->get_split_context();
     // A split source morsel means this morsel can potentially produce split tasks.
-    // `split_context == nullptr` identifies root morsels, and `has_more_from_split()`
-    // indicates split mode is enabled for this scan node.
-    _is_split_source_morsel =
-            (split_context == nullptr) && (op->morsel_queue() != nullptr) && op->morsel_queue()->has_more_from_split();
+    // Root morsels produce first-level split tasks; Lake prepared initial coarse
+    // morsels can produce refined child tasks.
+    _is_split_source_morsel = can_generate_split_tasks(scan_morsel, op->morsel_queue());
 
     _data_source = scan_node->data_source_provider()->create_data_source(*scan_range);
     _data_source->set_driver_sequence(op->get_driver_sequence());
@@ -642,6 +800,25 @@ ConnectorChunkSource::ConnectorChunkSource(ScanOperator* op, RuntimeProfile* run
     _data_source->set_read_limit(_limit);
     _data_source->set_runtime_profile(runtime_profile);
     _data_source->update_has_any_predicate();
+    if (_data_source->can_wait_for_input()) {
+        _input_waiting = std::make_shared<std::atomic<bool>>(false);
+    }
+    _mem_waiting = std::make_shared<std::atomic<bool>>(false);
+}
+
+// The input is empty for now and something else fills it, such as the pipe of a Kafka scan range: instead of the
+// operator running IO tasks that keep finding it empty, the source waits until it becomes readable, which wakes the
+// operator.
+void ConnectorChunkSource::_wait_for_input() {
+    if (_input_waiting == nullptr) {
+        return;
+    }
+    // set first, since the callback may run before wait_for_input() returns
+    _input_waiting->store(true, std::memory_order_release);
+    if (!_data_source->wait_for_input(_scan_op->input_ready_callback(_input_waiting))) {
+        // readable already, so the next IO task reads it at once
+        _input_waiting->store(false, std::memory_order_release);
+    }
 }
 
 ConnectorChunkSource::~ConnectorChunkSource() {
@@ -655,6 +832,102 @@ Status ConnectorChunkSource::prepare(RuntimeState* state) {
     _runtime_state = state;
     RETURN_IF_ERROR(_data_source->parse_runtime_filters(state));
     return Status::OK();
+}
+
+bool ConnectorChunkSource::has_reusable_state() const {
+    return _status.is_end_of_file() && !_is_split_source_morsel && _morsel != nullptr && _data_source != nullptr &&
+           _data_source->has_reusable_state();
+}
+
+bool ConnectorChunkSource::can_reuse_with(Morsel& morsel) const {
+    return _data_source != nullptr && _data_source->can_reuse_with(morsel);
+}
+
+Status ConnectorChunkSource::reuse(RuntimeState* state, MorselPtr&& morsel) {
+    if (morsel == nullptr || _data_source == nullptr) {
+        return Status::NotSupported("connector chunk source reuse is not supported");
+    }
+
+    _reset_reuse_state(state, std::move(morsel));
+    return _data_source->reuse(state, _morsel.get());
+}
+
+void ConnectorChunkSource::_reset_reuse_state(RuntimeState* state, MorselPtr&& morsel) {
+    _morsel = std::move(morsel);
+    _runtime_state = state;
+    _opened = false;
+    _closed = false;
+    _is_split_source_morsel = false;
+    _split_source_morsel_reported = false;
+    _generated_split_tasks = false;
+    _reader_mem_bytes = 0;
+    _chunk_rows_read = 0;
+    _recent_chunk_mem_bytes = 0;
+    _mem_alloc_failed_count = 0;
+    _cpu_time_spent_ns = 0;
+    _scan_rows_num = 0;
+    _scan_bytes = 0;
+    _scan_audit_counters = ScanAuditCounters{};
+    _reported_scan_audit_counters = ScanAuditCounters{};
+    _io_time_spent_ns = 0;
+    _status = Status::OK();
+    _reach_limit.store(false);
+    _ck_acc.reset_state();
+    unpin_chunk_token();
+}
+
+void ConnectorChunkSource::_release_mem(RuntimeState* state) {
+    if (!_admitted) {
+        return;
+    }
+    _admitted = false;
+    state->query_runtime_state()->connector_scan_mem_tracker()->release(_request_mem_tracker_bytes);
+    _request_mem_tracker_bytes = 0;
+    _get_io_tasks_mem_limiter()->remove_running_chunk_source();
+}
+
+// The reservation was made before anything was known about the data. Once the reader knows what it is going to read,
+// the reservation follows it: after open (Parquet) or after the first read, which starts the first stripe (ORC). A
+// later row group or stripe may need more, so it follows every new peak. It is not checked against the limits again:
+// the file is open already. Returns whether memory was given back.
+bool ConnectorChunkSource::_resize_mem_to_estimate(RuntimeState* state) {
+    // A split source only read the footer so far, what it reports is not what a split task is going to use.
+    if (!_admitted || _is_split_source_morsel || !_data_source->can_estimate_mem_usage()) {
+        return false;
+    }
+    const int64_t data_source_mem_bytes = _data_source->estimated_mem_usage();
+    if (data_source_mem_bytes <= _reader_mem_bytes) {
+        return false;
+    }
+    _reader_mem_bytes = data_source_mem_bytes;
+    ConnectorScanOperatorIOTasksMemLimiter* limiter = _get_io_tasks_mem_limiter();
+    const int64_t mem_bytes = data_source_mem_bytes + limiter->get_chunk_mem_bytes();
+    limiter->update_chunk_source_mem_bytes(mem_bytes, true);
+
+    MemTracker* mem_tracker = state->query_runtime_state()->connector_scan_mem_tracker();
+    const bool give_back = mem_bytes < _request_mem_tracker_bytes;
+    if (!give_back) {
+        mem_tracker->consume(mem_bytes - _request_mem_tracker_bytes);
+    } else {
+        mem_tracker->release(_request_mem_tracker_bytes - mem_bytes);
+    }
+    _request_mem_tracker_bytes = mem_bytes;
+    down_cast<ConnectorScanOperator*>(_scan_op)->update_peak_source_mem(mem_bytes);
+    return give_back;
+}
+
+void ConnectorChunkSource::release_for_reuse(RuntimeState* state) {
+    // Flush this pass's scan rows/bytes to catalog metrics before parking (mirrors close(), which the
+    // parked source skips); must precede _data_source->release_for_reuse() which zeros the read counters.
+    _update_catalog_metrics();
+    _release_mem(state);
+
+    _data_source->release_for_reuse(state);
+    _scan_audit_counters = _data_source->scan_audit_counters();
+    _opened = false;
+    _closed = true;
+    _status = Status::EndOfFile("");
+    unpin_chunk_token();
 }
 
 const std::string ConnectorChunkSource::get_custom_coredump_msg() const {
@@ -677,6 +950,45 @@ Status ConnectorChunkSource::_report_split_source_morsel_finished_once() {
     return Status::OK();
 }
 
+Status ConnectorChunkSource::_publish_generated_split_tasks(RuntimeState* state) {
+    std::vector<ScanSplitContextPtr> split_tasks;
+    _data_source->get_split_tasks(&split_tasks);
+    if (split_tasks.empty()) {
+        return Status::OK();
+    }
+    _generated_split_tasks = true;
+
+    auto* scan_op = down_cast<ConnectorScanOperator*>(_scan_op);
+    auto* current_morsel = down_cast<ScanMorsel*>(_morsel.get());
+    VLOG_OPERATOR << "get_split_tasks. query_id = " << print_id(state->query_id())
+                  << ", op_id = " << _scan_op->get_plan_node_id() << "/" << _scan_op->get_driver_sequence()
+                  << ", split_tasks = " << split_tasks.size();
+
+    std::vector<MorselPtr> split_morsels;
+    if (current_morsel->is_last_split()) {
+        split_tasks.back()->set_last_split(true);
+    }
+
+    for (auto& t : split_tasks) {
+        std::unique_ptr<ScanMorsel> m =
+                std::make_unique<ScanMorsel>(current_morsel->get_plan_node_id(), *current_morsel->get_scan_range());
+        m->set_split_context(std::move(t));
+        split_morsels.emplace_back(std::move(m));
+    }
+
+    return scan_op->append_morsels(std::move(split_morsels));
+}
+
+bool ConnectorChunkSource::_should_publish_generated_split_tasks_after_open() const {
+    auto* current_morsel = down_cast<ScanMorsel*>(_morsel.get());
+    if (current_morsel == nullptr) {
+        return false;
+    }
+    const auto* split_context = dynamic_cast<const LakeSplitContext*>(current_morsel->get_split_context());
+    return split_context != nullptr && split_context->is_prepared_physical_split() &&
+           split_context->rowid_range_source == LakeSplitContext::RowidRangeSource::INITIAL_COARSE;
+}
+
 void ConnectorChunkSource::close(RuntimeState* state) {
     if (_closed) return;
 
@@ -689,15 +1001,12 @@ void ConnectorChunkSource::close(RuntimeState* state) {
                                          << print_id(state->fragment_instance_id())
                                          << ", error=" << report_status.to_string();
 
-    if (_enable_adaptive_io_tasks) {
-        MemTracker* mem_tracker = state->query_runtime_state()->connector_scan_mem_tracker();
-        mem_tracker->release(_request_mem_tracker_bytes);
-
+    if (_admitted) {
         ConnectorScanOperatorIOTasksMemLimiter* limiter = _get_io_tasks_mem_limiter();
-        limiter->update_running_chunk_source_count(-1);
-        uint64_t chunk_num = std::min<uint64_t>(state->chunk_size(), _chunk_rows_read);
+        const int64_t request_mem_bytes = _request_mem_tracker_bytes;
+        _release_mem(state);
 
-        bool need_update = true;
+        bool need_update = _opened;
         int64_t data_source_mem_bytes = _data_source->estimated_mem_usage();
         // 1. if this data source can estimate memory usage but estimated mem usage == 0
         // it means in this chunk source, estimated memory usage is not available, then we don't update
@@ -712,17 +1021,22 @@ void ConnectorChunkSource::close(RuntimeState* state) {
             if (data_source_mem_bytes == 0) {
                 data_source_mem_bytes = limiter->get_data_source_mem_bytes();
             }
-            chunk_source_mem_bytes = data_source_mem_bytes + avg_row_mem_bytes() * chunk_num;
-            limiter->update_chunk_source_mem_bytes(chunk_source_mem_bytes);
+            chunk_source_mem_bytes = data_source_mem_bytes + _recent_chunk_mem_bytes;
+            if (_recent_chunk_mem_bytes > 0) {
+                limiter->update_chunk_mem_bytes(_recent_chunk_mem_bytes);
+            }
+            // Without a measurement it is one more guess, which is averaged with the previous ones.
+            limiter->update_chunk_source_mem_bytes(chunk_source_mem_bytes,
+                                                   _data_source->can_estimate_mem_usage() && !_generated_split_tasks);
         }
 
         [[maybe_unused]] auto build_debug_string = [&]() {
             std::stringstream ss;
             ss << "try_mem_tracker. query_id = " << print_id(state->query_id())
                << ", op_id = " << _scan_op->get_plan_node_id() << "/" << _scan_op->get_driver_sequence()
-               << ", release. this = " << (void*)this << ", request mem bytes = " << _request_mem_tracker_bytes
+               << ", release. this = " << (void*)this << ", request mem bytes = " << request_mem_bytes
                << ", chunk source mem bytes = " << chunk_source_mem_bytes
-               << ", chunk mem bytes = " << avg_row_mem_bytes() << " * " << chunk_num
+               << ", recent chunk mem bytes = " << _recent_chunk_mem_bytes
                << ", data source mem usage = " << data_source_mem_bytes;
             return ss.str();
         };
@@ -736,6 +1050,66 @@ void ConnectorChunkSource::close(RuntimeState* state) {
     }
     _closed = true;
     _data_source->close(state);
+    _scan_audit_counters = _data_source->scan_audit_counters();
+}
+
+bool ConnectorChunkSource::_try_admit(RuntimeState* state) {
+    auto* scan_op = down_cast<ConnectorScanOperator*>(_scan_op);
+    ConnectorScanOperatorIOTasksMemLimiter* limiter = _get_io_tasks_mem_limiter();
+    MemTracker* scan_tracker = state->query_runtime_state()->connector_scan_mem_tracker();
+    const auto& options = state->query_options();
+    const double scan_ratio = options.__isset.connector_scan_use_query_mem_ratio
+                                      ? options.connector_scan_use_query_mem_ratio
+                                      : config::connector_scan_use_query_mem_ratio;
+
+    [[maybe_unused]] auto debug_string = [&](const char* action, int64_t bytes) {
+        return fmt::format("try_mem_tracker. query_id = {}, op_id = {}/{}, {}. this = {}, value = {}, running = {}",
+                           print_id(state->query_id()), _scan_op->get_plan_node_id(), _scan_op->get_driver_sequence(),
+                           action, (void*)this, bytes, limiter->get_running_chunk_source_count());
+    };
+
+    // Without a measurement the reservation is never more than a guess, which must not be held against the memory that
+    // is really used or against the other queries. It only has to fit the limits of the scan trackers.
+    const bool guess_only = !_data_source->can_estimate_mem_usage() && scan_ratio > 0;
+    auto try_reserve = [&](int64_t bytes) {
+        return guess_only ? scan_tracker->try_consume(bytes) == nullptr
+                          : try_reserve_scan_mem(scan_tracker, state->query_mem_tracker_ptr().get(), scan_ratio, bytes);
+    };
+
+    while (true) {
+        const int64_t epoch = limiter->get_wakeup_epoch();
+        const int64_t bytes = _data_source->can_estimate_mem_usage() ? limiter->get_chunk_source_mem_bytes()
+                                                                     : limiter->get_prior_chunk_source_mem_bytes();
+        bool over_commit = false;
+        if (try_reserve(bytes)) {
+            limiter->add_running_chunk_source();
+        } else if (limiter->add_running_chunk_source_if_none()) {
+            // The only running chunk source of this scan node has to run, or the data flow is stuck.
+            scan_tracker->consume(bytes);
+            over_commit = true;
+        } else {
+            // set first, since the callback may run before add_waiter() returns
+            _mem_waiting->store(true, std::memory_order_release);
+            if (!limiter->add_waiter(_scan_op->input_ready_callback(_mem_waiting), epoch)) {
+                // memory was given back since, or the last running chunk source has gone and this one is the first
+                _mem_waiting->store(false, std::memory_order_release);
+                continue;
+            }
+            if (_mem_wait_start_ns == 0) {
+                _mem_wait_start_ns = MonotonicNanos();
+            }
+            VLOG_OPERATOR << debug_string("wait", bytes);
+            return false;
+        }
+
+        _request_mem_tracker_bytes = bytes;
+        _admitted = true;
+        const int64_t wait_ns = _mem_wait_start_ns == 0 ? 0 : MonotonicNanos() - _mem_wait_start_ns;
+        _mem_wait_start_ns = 0;
+        scan_op->record_mem_admission(_mem_alloc_failed_count, wait_ns, over_commit);
+        VLOG_OPERATOR << debug_string(over_commit ? "over commit" : "consume", bytes);
+        return true;
+    }
 }
 
 Status ConnectorChunkSource::_open_data_source(RuntimeState* state, bool* mem_alloc_failed) {
@@ -743,52 +1117,22 @@ Status ConnectorChunkSource::_open_data_source(RuntimeState* state, bool* mem_al
         return Status::OK();
     }
 
-    ConnectorScanOperator* scan_op = down_cast<ConnectorScanOperator*>(_scan_op);
-    if (scan_op->enable_adaptive_io_tasks()) {
-        ConnectorScanOperatorIOTasksMemLimiter* limiter = _get_io_tasks_mem_limiter();
-        MemTracker* mem_tracker = state->query_runtime_state()->connector_scan_mem_tracker();
-
-        [[maybe_unused]] auto build_debug_string = [&](const std::string& action) {
-            std::stringstream ss;
-            ss << "try_mem_tracker. query_id = " << print_id(state->query_id())
-               << ", op_id = " << _scan_op->get_plan_node_id() << "/" << _scan_op->get_driver_sequence() << ", "
-               << action << ". this = " << (void*)this << ", value = " << _request_mem_tracker_bytes
-               << ", running = " << limiter->update_running_chunk_source_count(0);
-            return ss.str();
-        };
-
-        int retry = 3;
-        while (retry > 0) {
-            retry--;
-            *mem_alloc_failed = false;
-            _request_mem_tracker_bytes = limiter->get_chunk_source_mem_bytes();
-            if (mem_tracker->try_consume(_request_mem_tracker_bytes) == nullptr) {
-                break;
-            }
-            *mem_alloc_failed = true;
-            sched_yield();
-        }
-
-        if (*mem_alloc_failed) {
-            // if this is the only running chunk source of this scan node
-            // we have to let it run to avoid deadlock of data flow.
-            // and in this case, memory is over-committed.
-            int64_t running = limiter->update_running_chunk_source_count(1);
-            if (running == 0) {
-                *mem_alloc_failed = false;
-                mem_tracker->consume(_request_mem_tracker_bytes);
-            } else {
-                limiter->update_running_chunk_source_count(-1);
-                VLOG_OPERATOR << build_debug_string("alloc failed");
-                _request_mem_tracker_bytes = 0;
-                return Status::OK();
-            }
-        } else {
-            limiter->update_running_chunk_source_count(1);
-        }
-        VLOG_OPERATOR << build_debug_string("consume");
+    // A data source that cannot measure its memory (e.g. an internal table) is only admitted for the adaptive IO tasks.
+    const bool need_admission = _data_source->can_estimate_mem_usage() ||
+                                down_cast<ConnectorScanOperator*>(_scan_op)->enable_adaptive_io_tasks();
+    if (need_admission && !_admitted && !_try_admit(state)) {
+        *mem_alloc_failed = true;
+        return Status::OK();
     }
     RETURN_IF_ERROR(_data_source->open(state));
+    _resize_mem_to_estimate(state);
+    down_cast<ConnectorScanOperator*>(_scan_op)->update_peak_source_mem(_request_mem_tracker_bytes);
+    // This runs in an IO task, which holds no lock.
+    _get_io_tasks_mem_limiter()->mark_one_waiter();
+    _get_io_tasks_mem_limiter()->wake_waiters();
+    if (_should_publish_generated_split_tasks_after_open()) {
+        RETURN_IF_ERROR(_publish_generated_split_tasks(state));
+    }
     if (!_data_source->has_any_predicate() && _limit != -1 && _limit < state->chunk_size()) {
         _ck_acc.set_max_size(_limit);
     } else {
@@ -822,7 +1166,8 @@ Status ConnectorChunkSource::_read_chunk(RuntimeState* state, ChunkPtr* chunk) {
             RETURN_IF_ERROR(_open_data_source(state, &mem_alloc_failed));
             if (mem_alloc_failed) {
                 _mem_alloc_failed_count += 1;
-                return Status::EAgain("");
+                // Ends the IO task, the source is scheduled again after _mem_waiting is cleared.
+                return Status::TimedOut("wait for scan memory");
             }
             if (state->is_cancelled()) {
                 return Status::Cancelled("canceled state");
@@ -838,6 +1183,11 @@ Status ConnectorChunkSource::_read_chunk(RuntimeState* state, ChunkPtr* chunk) {
                 ChunkPtr tmp;
                 _status = _data_source->get_next(state, &tmp);
                 if (_status.ok()) {
+                    if (_resize_mem_to_estimate(state)) {
+                        // This runs in an IO task, which holds no lock.
+                        _get_io_tasks_mem_limiter()->mark_one_waiter();
+                        _get_io_tasks_mem_limiter()->wake_waiters();
+                    }
                     if (tmp->num_rows() == 0) continue;
                     _ck_acc.push(tmp);
                     if (_ck_acc.has_output()) break;
@@ -845,6 +1195,7 @@ Status ConnectorChunkSource::_read_chunk(RuntimeState* state, ChunkPtr* chunk) {
                     if (_status.is_time_out()) {
                         Status t = _status;
                         _status = Status::OK();
+                        _wait_for_input();
                         return t;
                     } else {
                         return _status;
@@ -858,6 +1209,7 @@ Status ConnectorChunkSource::_read_chunk(RuntimeState* state, ChunkPtr* chunk) {
             DCHECK(_status.ok() || _status.is_end_of_file());
             _scan_rows_num = _data_source->raw_rows_read();
             _scan_bytes = _data_source->num_bytes_read();
+            _scan_audit_counters = _data_source->scan_audit_counters();
             _cpu_time_spent_ns = _data_source->cpu_time_spent();
             _io_time_spent_ns = _data_source->io_time_spent();
             delta_io_time_ns = _io_time_spent_ns - prev_io_time_ns;
@@ -870,36 +1222,20 @@ Status ConnectorChunkSource::_read_chunk(RuntimeState* state, ChunkPtr* chunk) {
             P.cs_total_io_time += delta_io_time_ns;
             P.cs_total_scan_bytes += delta_scan_bytes;
             _chunk_rows_read += (*chunk)->num_rows();
-            _chunk_mem_bytes += (*chunk)->memory_usage();
+            const int64_t chunk_mem_bytes = (*chunk)->memory_usage();
+            // Seed on the first chunk, otherwise it would take several chunks to climb off zero and
+            // the estimate would understate a chunk source that only produces a couple of chunks.
+            if (_recent_chunk_mem_bytes == 0) {
+                _recent_chunk_mem_bytes = chunk_mem_bytes;
+            } else {
+                _recent_chunk_mem_bytes += (chunk_mem_bytes - _recent_chunk_mem_bytes) / kRecentChunkMemBytesWeight;
+            }
             _chunk_buffer.update_limiter(chunk->get());
             return Status::OK();
         }
         _ck_acc.reset();
 
-        // before returning eof, we can check if this chunk source generates splits.
-        std::vector<ScanSplitContextPtr> split_tasks;
-        _data_source->get_split_tasks(&split_tasks);
-        auto* current_morsel = down_cast<ScanMorsel*>(_morsel.get());
-        if (split_tasks.size() != 0) {
-            VLOG_OPERATOR << "get_split_tasks. query_id = " << print_id(state->query_id())
-                          << ", op_id = " << _scan_op->get_plan_node_id() << "/" << _scan_op->get_driver_sequence()
-                          << ", split_tasks = " << split_tasks.size();
-
-            std::vector<MorselPtr> split_morsels;
-
-            if (current_morsel->is_last_split()) {
-                split_tasks.back()->set_last_split(true);
-            }
-
-            for (auto& t : split_tasks) {
-                std::unique_ptr<ScanMorsel> m = std::make_unique<ScanMorsel>(current_morsel->get_plan_node_id(),
-                                                                             *current_morsel->get_scan_range());
-                m->set_split_context(std::move(t));
-                split_morsels.emplace_back(std::move(m));
-            }
-
-            RETURN_IF_ERROR(scan_op->append_morsels(std::move(split_morsels)));
-        }
+        RETURN_IF_ERROR(_publish_generated_split_tasks(state));
         return Status::EndOfFile("");
     }();
 
@@ -907,11 +1243,6 @@ Status ConnectorChunkSource::_read_chunk(RuntimeState* state, ChunkPtr* chunk) {
         RETURN_IF_ERROR(_report_split_source_morsel_finished_once());
     }
     return ret;
-}
-
-uint64_t ConnectorChunkSource::avg_row_mem_bytes() const {
-    if (_chunk_rows_read == 0) return 0;
-    return _chunk_mem_bytes / _chunk_rows_read;
 }
 
 void ConnectorChunkSource::_update_catalog_metrics() {

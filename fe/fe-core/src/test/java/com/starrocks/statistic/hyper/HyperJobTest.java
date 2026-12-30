@@ -35,6 +35,7 @@ import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.statistic.AnalyzeStatus;
 import com.starrocks.statistic.HyperStatisticsCollectJob;
 import com.starrocks.statistic.NativeAnalyzeStatus;
+import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.statistic.base.CollectionTypeColumnStats;
@@ -46,6 +47,7 @@ import com.starrocks.statistic.base.SubFieldColumnStats;
 import com.starrocks.statistic.base.TabletSampler;
 import com.starrocks.statistic.sample.SampleInfo;
 import com.starrocks.statistic.sample.TabletStats;
+import com.starrocks.thrift.TStatisticData;
 import com.starrocks.type.AnyStructType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.DateType;
@@ -62,6 +64,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 public class HyperJobTest extends DistributedEnvPlanTestBase {
@@ -303,6 +306,59 @@ public class HyperJobTest extends DistributedEnvPlanTestBase {
                 " cast((COUNT(*) - COUNT(`c2`)) * 0 / COUNT(*) as BIGINT), " +
                 "IFNULL(MAX(LEFT(`c2`, 200)), ''), IFNULL(MIN(LEFT(`c2`, 200)), ''), cast(-1.0 as BIGINT) " +
                 "FROM base_cte_table ");
+    }
+
+    @Test
+    public void testSampleJobsForKeyModels() throws Exception {
+        new MockUp<SampleInfo>() {
+            @Mock
+            public List<TabletStats> getMediumHighWeightTablets() {
+                return List.of(new TabletStats(1, pid, 5000000));
+            }
+        };
+
+        StarRocksAssert starRocksAssert = new StarRocksAssert(connectContext);
+        for (String keyModel : List.of("duplicate", "primary", "unique", "aggregate")) {
+            String name = "t_sample_" + keyModel;
+            boolean aggregate = keyModel.equals("aggregate");
+            boolean sampleValues = keyModel.equals("unique") || aggregate;
+            starRocksAssert.withTable("CREATE TABLE " + name + " (k INT NOT NULL, v_int BIGINT" +
+                    (aggregate ? " SUM" : "") + ", v_time DATETIME" + (aggregate ? " MAX" : "") +
+                    ", v_str VARCHAR(32)" + (aggregate ? " REPLACE" : "") + ") " + keyModel +
+                    " KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
+            OlapTable modelTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", name);
+            Partition partition = modelTable.getPartition(name);
+            partition.getDefaultPhysicalPartition().getLatestBaseIndex().setRowCount(10000);
+            List<Long> partitionIds = List.of(partition.getId());
+            PartitionSampler modelSampler = PartitionSampler.create(modelTable, partitionIds, Maps.newHashMap(), null);
+            List<String> columns = List.of("k", "v_int", "v_time", "v_str");
+            List<Type> types = columns.stream().map(c -> modelTable.getColumn(c).getType()).collect(Collectors.toList());
+
+            for (boolean manual : List.of(false, true)) {
+                List<HyperQueryJob> jobs = HyperQueryJob.createSampleQueryJobs(1L, connectContext, db, modelTable,
+                        columns, types, partitionIds, 1, modelSampler, manual);
+                Assertions.assertEquals(2, jobs.size());
+                Assertions.assertInstanceOf(MetaQueryJob.class, jobs.get(0));
+                Assertions.assertInstanceOf(SampleQueryJob.class, jobs.get(1));
+                Assertions.assertEquals(sampleValues ? List.of("k") : List.of("k", "v_int", "v_time"),
+                        jobs.get(0).columnStats.stream().map(ColumnStats::getColumnNameStr).collect(Collectors.toList()),
+                        keyModel);
+                Assertions.assertEquals(sampleValues ? List.of("v_int", "v_time", "v_str") : List.of("v_str"),
+                        jobs.get(1).columnStats.stream().map(ColumnStats::getColumnNameStr).collect(Collectors.toList()),
+                        keyModel);
+                if (sampleValues) {
+                    String sql = String.join(" ", jobs.get(1).buildQuerySQL());
+                    assertContains(sql, "IFNULL(MAX(`v_int`), '')", "IFNULL(MIN(`v_int`), '')",
+                            "IFNULL(MAX(`v_time`), '')", "IFNULL(MIN(`v_time`), '')");
+                    Assertions.assertFalse(sql.contains("[_META_]"));
+                }
+            }
+
+            List<HyperQueryJob> fullJobs = HyperQueryJob.createFullQueryJobs(1L, connectContext, db, modelTable,
+                    columns, types, partitionIds, 1, false);
+            Assertions.assertEquals(1, fullJobs.size());
+            Assertions.assertInstanceOf(FullQueryJob.class, fullJobs.get(0));
+        }
     }
 
     @Test
@@ -701,6 +757,11 @@ public class HyperJobTest extends DistributedEnvPlanTestBase {
 
             @Override
             public String getColumnNameStr() {
+                return getColumnName();
+            }
+
+            @Override
+            public String getColumnName() {
                 return "c_foreign";
             }
 
@@ -762,6 +823,110 @@ public class HyperJobTest extends DistributedEnvPlanTestBase {
 
         Assertions.assertFalse(HyperQueryJob.isWideStringColumn(foreign, 500),
                 "non-BaseColumnStats input must never be classified as wide");
+    }
+
+    @Test
+    public void testFailedQueryCountsWhenItsPartitionsRemain() throws Exception {
+        mockStatisticQuery(() -> { }, new AtomicInteger());
+
+        Exception ex = Assertions.assertThrows(Exception.class, () -> newFullJob((OlapTable) table, List.of(pid))
+                .collect(StatisticUtils.buildConnectContext(), newAnalyzeStatus((OlapTable) table)));
+
+        Assertions.assertTrue(ex.getMessage().contains("too many failed tasks"), ex.getMessage());
+    }
+
+    @Test
+    public void testFailedQueryCountsWhenOnlySomePartitionsAreReplaced() throws Exception {
+        OlapTable twoPartitions = createTwoPartitionTable("t_one_replaced");
+        List<Long> ids = twoPartitions.getPartitions().stream().map(Partition::getId).collect(Collectors.toList());
+        mockStatisticQuery(() -> starRocksAssert.ddl("TRUNCATE TABLE t_one_replaced PARTITION(p1)"), new AtomicInteger());
+
+        HyperStatisticsCollectJob job = newFullJob(twoPartitions, ids);
+        Exception ex = Assertions.assertThrows(Exception.class,
+                () -> job.collect(StatisticUtils.buildConnectContext(), newAnalyzeStatus(twoPartitions)));
+
+        Assertions.assertEquals(1, ids.stream().filter(id -> twoPartitions.getPartition(id) != null).count());
+        Assertions.assertTrue(ex.getMessage().contains("too many failed tasks"), ex.getMessage());
+    }
+
+    @Test
+    public void testCollectStopsWhenItsPartitionsAreReplaced() throws Exception {
+        OlapTable twoPartitions = createTwoPartitionTable("t_all_replaced");
+        long replacedId = twoPartitions.getPartition("p1").getId();
+        AtomicInteger queriesAfterReplace = new AtomicInteger();
+        mockStatisticQuery(() -> starRocksAssert.ddl("TRUNCATE TABLE t_all_replaced PARTITION(p1)"), queriesAfterReplace);
+
+        HyperStatisticsCollectJob job = newFullJob(twoPartitions, List.of(replacedId));
+        Exception ex = Assertions.assertThrows(Exception.class,
+                () -> job.collect(StatisticUtils.buildConnectContext(), newAnalyzeStatus(twoPartitions)));
+
+        Assertions.assertEquals("the table or its partitions were replaced or dropped before the collection finished",
+                ex.getMessage());
+        Assertions.assertEquals(0, queriesAfterReplace.get());
+    }
+
+    @Test
+    public void testCollectStopsWhenTableIsDropped() throws Exception {
+        OlapTable twoPartitions = createTwoPartitionTable("t_dropped");
+        List<Long> ids = twoPartitions.getPartitions().stream().map(Partition::getId).collect(Collectors.toList());
+        AtomicInteger queriesAfterDrop = new AtomicInteger();
+        mockStatisticQuery(() -> starRocksAssert.dropTable("t_dropped"), queriesAfterDrop);
+
+        HyperStatisticsCollectJob job = newFullJob(twoPartitions, ids);
+        Exception ex = Assertions.assertThrows(Exception.class,
+                () -> job.collect(StatisticUtils.buildConnectContext(), newAnalyzeStatus(twoPartitions)));
+
+        Assertions.assertEquals("the table or its partitions were replaced or dropped before the collection finished",
+                ex.getMessage());
+        Assertions.assertEquals(0, queriesAfterDrop.get());
+    }
+
+    private interface MetadataChange {
+        void run() throws Exception;
+    }
+
+    private static OlapTable createTwoPartitionTable(String name) throws Exception {
+        starRocksAssert.withTable("create table " + name + "(k1 date, s1 varchar(20), s2 varchar(20), s3 varchar(20)) " +
+                "duplicate key(k1) partition by range(k1) (" +
+                "partition p1 values less than ('2024-01-01'), partition p2 values less than ('2024-01-02')) " +
+                "distributed by hash(k1) buckets 1 properties('replication_num'='1');");
+        OlapTable created = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", name);
+        for (Partition partition : created.getPartitions()) {
+            partition.getDefaultPhysicalPartition().setVisibleVersion(2, System.currentTimeMillis());
+            partition.getDefaultPhysicalPartition().getLatestBaseIndex().setRowCount(10000);
+        }
+        return created;
+    }
+
+    private static void mockStatisticQuery(MetadataChange change, AtomicInteger queriesAfterChange) {
+        AtomicInteger queries = new AtomicInteger();
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public List<TStatisticData> executeStatisticDQL(ConnectContext context, String sql) {
+                if (queries.getAndIncrement() == 0) {
+                    try {
+                        change.run();
+                    } catch (Exception e) {
+                        throw new IllegalStateException(e);
+                    }
+                } else {
+                    queriesAfterChange.incrementAndGet();
+                }
+                throw new RuntimeException("Invalid tablet id");
+            }
+        };
+    }
+
+    private static HyperStatisticsCollectJob newFullJob(OlapTable target, List<Long> partitionIds) {
+        List<String> names = target.getColumns().stream().map(Column::getName).collect(Collectors.toList());
+        List<Type> types = target.getColumns().stream().map(Column::getType).collect(Collectors.toList());
+        return new HyperStatisticsCollectJob(db, target, partitionIds, names, types, StatsConstants.AnalyzeType.FULL,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), false);
+    }
+
+    private static AnalyzeStatus newAnalyzeStatus(OlapTable target) {
+        return new NativeAnalyzeStatus(GlobalStateMgr.getCurrentState().getNextId(), db.getId(), target.getId(), null,
+                StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), LocalDateTime.now());
     }
 
     @AfterAll

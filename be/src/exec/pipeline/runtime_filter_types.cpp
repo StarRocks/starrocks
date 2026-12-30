@@ -14,11 +14,14 @@
 
 #include "exec/pipeline/runtime_filter_types.h"
 
+#include <memory>
+
 #include "common/config_scan_io_fwd.h"
 #include "exprs/predicate.h"
 #include "hashjoin/hash_joiner_fwd.h"
 #include "runtime/runtime_filter_builder.h"
 #include "runtime/runtime_filter_factory.h"
+#include "types/logical_type_infra.h"
 
 namespace starrocks::pipeline {
 
@@ -35,6 +38,38 @@ StatusOr<bool> PartialRuntimeFilterMerger::add_partial_filters(
     _partial_bloom_filter_build_params[idx] = std::move(partial_bloom_filter_build_params);
 
     return _try_do_merge(std::move(bloom_filter_descriptors));
+}
+
+bool PartialRuntimeFilterMerger::skips_local_filter_over_limit(bool enable_join_runtime_bitset_filter, int func_version,
+                                                               bool is_skew_join,
+                                                               const RuntimeFilterBuildDescriptor* desc,
+                                                               const Columns& columns, size_t row_count,
+                                                               size_t local_rf_limit, size_t global_rf_limit) {
+    if (desc->has_remote_targets() || row_count <= local_rf_limit) {
+        return false;
+    }
+    return !can_build_local_bitset_filter(enable_join_runtime_bitset_filter, func_version, is_skew_join, desc, columns,
+                                          row_count, global_rf_limit);
+}
+
+bool PartialRuntimeFilterMerger::can_build_local_bitset_filter(bool enable_join_runtime_bitset_filter, int func_version,
+                                                               bool is_skew_join,
+                                                               const RuntimeFilterBuildDescriptor* desc,
+                                                               const Columns& columns, size_t row_count,
+                                                               size_t global_rf_limit) {
+    if (!enable_join_runtime_bitset_filter ||
+        func_version < TFunctionVersion::type::RUNTIME_FILTER_SERIALIZE_VERSION_3 || row_count > global_rf_limit) {
+        return false;
+    }
+    if (desc->join_mode() != TRuntimeFilterBuildJoinMode::BROADCAST || is_skew_join) {
+        return false;
+    }
+    if (desc->layout().pipeline_level_multi_partitioned() || desc->num_colocate_partition() > 0) {
+        return false;
+    }
+    std::unique_ptr<RuntimeFilter> rf(RuntimeFilterFactory::try_create_bitset_filter(
+            nullptr, desc->build_expr_type(), columns, kHashJoinKeyColumnOffset, row_count));
+    return rf != nullptr;
 }
 
 Status PartialRuntimeFilterMerger::merge_local_in_filters() {
@@ -145,22 +180,26 @@ Status PartialRuntimeFilterMerger::merge_singleton_local_bloom_filters() {
 
         // skip if it does not have consumer.
         if (!desc->has_consumer()) continue;
-        // skip if ht.size() > limit, and it's only for local.
-        if (!desc->has_remote_targets() && row_count > _local_rf_limit) continue;
+        const bool exceeds_share = desc->exceeds_instance_share(row_count, _global_rf_limit);
 
         const LogicalType build_type = desc->build_expr_type();
         RuntimeFilter* rf = nullptr;
         if (maybe_use_bitset_filter && _partial_bloom_filter_build_params[0][i].has_value()) {
             const auto& param = _partial_bloom_filter_build_params[0][i].value();
-            rf = RuntimeFilterFactory::create_join_filter(_pool, build_type, desc->join_mode(), param.columns,
-                                                          kHashJoinKeyColumnOffset, row_count);
-        } else {
+            rf = RuntimeFilterFactory::try_create_bitset_filter(_pool, build_type, param.columns,
+                                                                kHashJoinKeyColumnOffset, row_count);
+        }
+        if (rf == nullptr) {
+            // skip if ht.size() > limit, and it's only for local.
+            // The limit bounds the bloom filter only: a bitset filter is never larger than a bloom filter of the
+            // same row count, so it is built regardless of the limit.
+            if (!desc->has_remote_targets() && (row_count > _local_rf_limit || exceeds_share)) continue;
             rf = RuntimeFilterFactory::create_bloom_filter(_pool, build_type, desc->join_mode());
         }
         if (rf == nullptr) continue;
 
         // set BF paramaters
-        if (desc->has_remote_targets() && row_count > _global_rf_limit) {
+        if (desc->has_remote_targets() && (row_count > _global_rf_limit || exceeds_share)) {
             if (!is_version_v3) {
                 rf->get_membership_filter()->clear_bf();
             } else {
@@ -218,13 +257,14 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
         desc->set_is_pipeline(true);
         // skip if it does not have consumer.
         if (!desc->has_consumer()) continue;
+        const bool exceeds_share = desc->exceeds_instance_share(row_count, _global_rf_limit);
         // skip if ht.size() > limit, and it's only for local.
-        if (!desc->has_remote_targets() && row_count > _local_rf_limit) continue;
+        if (!desc->has_remote_targets() && (row_count > _local_rf_limit || exceeds_share)) continue;
         LogicalType build_type = desc->build_expr_type();
         auto rf = RuntimeFilterFactory::create_bloom_filter(_pool, build_type, desc->join_mode());
         if (rf == nullptr) continue;
         // set BF paramaters
-        if (desc->has_remote_targets() && row_count > _global_rf_limit) {
+        if (desc->has_remote_targets() && (row_count > _global_rf_limit || exceeds_share)) {
             if (!is_version_v3) {
                 rf->get_membership_filter()->clear_bf();
             } else {
@@ -240,20 +280,20 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
 
     const auto& num_bloom_filters = _bloom_filter_descriptors.size();
 
-    // remove empty params that generated in two cases:
+    // empty params are generated in two cases:
     // 1. the corresponding HashJoinProbeOperator is finished in short-circuit style because HashJoinBuildOperator
     // above this operator has constructed an empty hash table.
     // 2. the HashJoinBuildOperator is finished in advance because the fragment instance is canceled
-    _partial_bloom_filter_build_params.erase(
-            std::remove_if(_partial_bloom_filter_build_params.begin(), _partial_bloom_filter_build_params.end(),
-                           [](auto& opt_params) { return opt_params.empty(); }),
-            _partial_bloom_filter_build_params.end());
-
-    // there is no non-empty params, set all runtime filter to nullptr
-    if (_partial_bloom_filter_build_params.empty()) {
+    // A probe finds the partition of a row by the position of its build driver, so the filter can not leave out the
+    // partition of a driver: that would shift the partitions after it. Set all runtime filters to nullptr instead.
+    const bool misses_partition = std::ranges::any_of(_partial_bloom_filter_build_params,
+                                                      [](auto& opt_params) { return opt_params.empty(); });
+    if (misses_partition) {
         for (auto& desc : _bloom_filter_descriptors) {
             desc->set_runtime_filter(nullptr);
         }
+        // The partial bloom filters are as large as the build, and would live as long as this merger.
+        _partial_bloom_filter_build_params.clear();
         return Status::OK();
     }
 
@@ -261,9 +301,20 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
     DCHECK(std::all_of(_partial_bloom_filter_build_params.begin(), _partial_bloom_filter_build_params.end(),
                        [&num_bloom_filters](auto& opt_params) { return opt_params.size() == num_bloom_filters; }));
 
+    // The partial bloom filters of a filter that was given up are as large as the build, and would live as long as this
+    // merger.
+    auto free_partial_filters = [this](size_t i) {
+        for (auto& opt_params : _partial_bloom_filter_build_params) {
+            if (opt_params[i].has_value() && opt_params[i]->runtime_filter != nullptr) {
+                opt_params[i]->runtime_filter->get_membership_filter()->clear_bf();
+            }
+        }
+    };
+
     for (auto i = 0; i < num_bloom_filters; ++i) {
         auto& desc = _bloom_filter_descriptors[i];
         if (desc->runtime_filter() == nullptr) {
+            free_partial_filters(i);
             continue;
         }
         auto can_merge =
@@ -281,7 +332,24 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
             if (param.is_empty) {
                 continue;
             }
-            rf->concat(param.runtime_filter.get());
+            auto* partial_rf = param.runtime_filter.get();
+            // concat requires both sides to have the same type: when the instance filter was degraded to min/max
+            // only above, degrade the partial bloom filters the same way.
+            if (rf->type() == RuntimeFilterSerializeType::EMPTY_FILTER &&
+                partial_rf->type() != RuntimeFilterSerializeType::EMPTY_FILTER) {
+                partial_rf = RuntimeFilterFactory::to_empty_filter(_pool, partial_rf);
+            }
+            rf->concat(partial_rf);
+        }
+        if (rf->type() == RuntimeFilterSerializeType::EMPTY_FILTER) {
+            free_partial_filters(i);
+        }
+        // a min/max-only filter checks NULL by its min/max filter, which concat does not merge the NULL flag into.
+        if (rf->type() == RuntimeFilterSerializeType::EMPTY_FILTER && rf->get_membership_filter()->has_null()) {
+            type_dispatch_filter(rf->get_membership_filter()->logical_type(), false, [&]<LogicalType LT>() {
+                down_cast<ComposedRuntimeEmptyFilter<LT>*>(rf)->insert_null();
+                return true;
+            });
         }
     }
     return Status::OK();
@@ -291,7 +359,10 @@ StatusOr<bool> PartialRuntimeFilterMerger::_try_do_merge(RuntimeMembershipFilter
     if (1 == _num_active_builders--) {
         if (_always_true) {
             _partial_in_filters.clear();
-            _bloom_filter_descriptors.clear();
+            _bloom_filter_descriptors = std::move(bloom_filter_descriptors);
+            for (auto* desc : _bloom_filter_descriptors) {
+                desc->set_runtime_filter(nullptr);
+            }
             return true;
         }
         _bloom_filter_descriptors = std::move(bloom_filter_descriptors);

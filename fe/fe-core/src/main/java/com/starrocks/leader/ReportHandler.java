@@ -51,6 +51,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DiskInfo;
+import com.starrocks.catalog.FlatJsonConfig;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.LocalTablet.TabletHealthStatus;
 import com.starrocks.catalog.MaterializedIndex;
@@ -388,7 +389,7 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
     }
 
     private void putToQueue(ReportTask reportTask) throws Exception {
-        if (isStopped()) {
+        if (isStopRequested()) {
             // Demotion is in progress: reject so the caller can translate this into a NOT_MASTER
             // response (see LeaderImpl#report). Silently dropping would ACK the request as OK and
             // the BE would never retry against the new leader, losing the report update.
@@ -559,6 +560,9 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
 
         // 11. send set table binlog config to be
         handleSetTabletBinlogConfig(backendId, backendTablets);
+
+        // 11.5. flat_json_config reconciliation — re-push when BE-reported version is behind.
+        handleSetTabletFlatJsonConfig(backendId, backendTablets);
 
         // 12. send primary index cache expire sec to be
         handleSetPrimaryIndexCacheExpireSec(backendId, backendTablets);
@@ -746,13 +750,18 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
                                      *    partitionCommitInfos does not contain these partitions.
                                      * 4. So we will not able to get partitionCommitInfo here.
                                      *
-                                     * Just print a log to observe
+                                     * Or a load double-wrote into the temp partition of an online optimize
+                                     * and committed before the job fixed the version its rewrite copies,
+                                     * which then left the temp partition out of the transaction. Either
+                                     * way the visible transaction will never publish the partition, and
+                                     * a temp partition outlives it: clear what the BE committed for it.
                                      */
                                     LOG.info(
-                                            "failed to find partition commit info. table: {}, " +
+                                            "failed to find partition commit info, clear it. table: {}, " +
                                                     "partition: {}, tablet: {}, txn_id: {}",
                                             tabletMeta.getTableId(), physicalPartitionId, tabletId,
                                             transactionState.getTransactionId());
+                                    transactionsToClear.put(transactionId, physicalPartitionId);
                                 } else {
                                     TPartitionVersionInfo versionInfo =
                                             new TPartitionVersionInfo(physicalPartitionId,
@@ -1383,6 +1392,7 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
                                     MaterializedIndexMeta indexMeta = olapTable.getIndexMetaByMetaId(index.getMetaId());
                                     Set<ColumnId> bfColumns = olapTable.getBfColumnIds();
                                     double bfFpp = olapTable.getBfFpp();
+                                    Set<ColumnId> zstdCompressionColumns = olapTable.getZstdCompressionColumnIds();
                                     TTabletSchema tabletSchema = SchemaInfo.newBuilder()
                                             .setId(indexMeta.getSchemaId())
                                             .setKeysType(indexMeta.getKeysType())
@@ -1393,6 +1403,8 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
                                             .addColumns(indexMeta.getSchema())
                                             .setBloomFilterColumnNames(bfColumns)
                                             .setBloomFilterFpp(bfFpp)
+                                            .setZstdCompressionColumns(zstdCompressionColumns,
+                                                    olapTable.getZstdCompressionPageSizes())
                                             .setIndexes(index.getMetaId() == olapTable.getBaseIndexMetaId() ?
                                                         olapTable.getCopiedIndexes() :
                                                         OlapTable.getIndexesBySchema(
@@ -1407,6 +1419,7 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
                                             .setTableId(tableId)
                                             .setPartitionId(partitionId)
                                             .setIndexId(indexId)
+                                            .setTabletId(tabletId)
                                             .setVersion(partition.getVisibleVersion())
                                             .setStorageMedium(TStorageMedium.HDD)
                                             .setEnablePersistentIndex(olapTable.enablePersistentIndex())
@@ -1757,11 +1770,15 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
             for (long txnId : map.keySet()) {
                 long commitTime = transactionsToCommitTime.get(txnId);
                 Optional<Long> gtid = map.values().stream().flatMap(m -> m.values().stream()).map(info -> info.gtid).findFirst();
+                // A version overwrite has to be published as one again.
+                TransactionState txnState =
+                        GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(dbId, txnId);
                 PublishVersionTask task =
                         new PublishVersionTask(backendId, txnId, gtid.orElse((long) 0), dbId, commitTime,
                                 map.get(txnId).values().stream().collect(Collectors.toList()), null, null,
                                 createPublishVersionTaskTime, null,
-                                Config.enable_sync_publish, TransactionType.TXN_NORMAL);
+                                Config.enable_sync_publish, TransactionType.TXN_NORMAL,
+                                txnState != null && txnState.isVersionOverwrite());
                 batchTask.addTask(task);
                 // add to AgentTaskQueue for handling finish report.
                 AgentTaskQueue.addTask(task);
@@ -1877,6 +1894,10 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
 
     public static void testHandleSetTabletBinlogConfig(long backendId, Map<Long, TTablet> backendTablets) {
         handleSetTabletBinlogConfig(backendId, backendTablets);
+    }
+
+    public static void testHandleSetTabletFlatJsonConfig(long backendId, Map<Long, TTablet> backendTablets) {
+        handleSetTabletFlatJsonConfig(backendId, backendTablets);
     }
 
     private static void handleSetTabletEnablePersistentIndex(long backendId, Map<Long, TTablet> backendTablets) {
@@ -2105,7 +2126,8 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
                     for (Column column : indexMeta.getSchema()) {
                         TColumn tColumn = column.toThrift();
                         tColumn.setColumn_name(column.getColumnId().getId());
-                        column.setIndexFlag(tColumn, olapTable.getIndexes(), olapTable.getBfColumnIds());
+                        column.setIndexFlag(tColumn, olapTable.getIndexes(), olapTable.getBfColumnIds(),
+                                olapTable.getZstdCompressionColumnIds(), olapTable.getZstdCompressionPageSizes());
                         columnsDesc.add(tColumn);
                     }
                     if (indexMeta.getSortKeyUniqueIds() != null) {
@@ -2203,6 +2225,72 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
             AgentBatchTask batchTask = new AgentBatchTask();
             TabletMetadataUpdateAgentTask task = TabletMetadataUpdateAgentTaskFactory.createBinlogConfigUpdateTask(
                     backendId, tabletToBinlogConfig);
+            batchTask.addTask(task);
+            AgentTaskExecutor.submit(batchTask);
+        }
+    }
+
+    private static void handleSetTabletFlatJsonConfig(long backendId, Map<Long, TTablet> backendTablets) {
+        List<Pair<Long, FlatJsonConfig>> tabletToFlatJsonConfig = Lists.newArrayList();
+
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        for (TTablet backendTablet : backendTablets.values()) {
+            for (TTabletInfo tabletInfo : backendTablet.tablet_infos) {
+                long tabletId = tabletInfo.getTablet_id();
+                // A missing version means the tablet has no flat_json config at all (the BE only
+                // reports the field when a config exists). Map it below any real version — real
+                // versions start at 0 for CREATE-time configs — so such tablets get reconciled
+                // even when the FE-side config was never bumped by an ALTER.
+                long beFlatJsonConfigVersion =
+                        tabletInfo.isSetFlat_json_config_version() ? tabletInfo.flat_json_config_version : -1;
+                TabletMeta tabletMeta = invertedIndex.getTabletMeta(tabletId);
+                long dbId = tabletMeta != null ? tabletMeta.getDbId() : TabletInvertedIndex.NOT_EXIST_VALUE;
+                long tableId = tabletMeta != null ? tabletMeta.getTableId() : TabletInvertedIndex.NOT_EXIST_VALUE;
+
+                Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
+                if (db == null) {
+                    continue;
+                }
+
+                OlapTable olapTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                        .getTable(db.getId(), tableId);
+                if (olapTable == null) {
+                    continue;
+                }
+                // Skip non-flat_json tables before locking so the report hot path avoids a per-tablet
+                // lock for them (cf. handleSetTabletBinlogConfig); the version compare stays under the lock.
+                if (!olapTable.containsFlatJsonConfig()) {
+                    continue;
+                }
+                Locker locker = new Locker();
+                locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(olapTable.getId()), LockType.READ);
+                try {
+                    FlatJsonConfig flatJsonConfig = olapTable.getFlatJsonConfig();
+                    if (flatJsonConfig == null) {
+                        // flat_json could have been removed between the lock-free check and the lock.
+                        continue;
+                    }
+                    long feFlatJsonConfigVersion = flatJsonConfig.getVersion();
+                    if (beFlatJsonConfigVersion < feFlatJsonConfigVersion) {
+                        tabletToFlatJsonConfig.add(new Pair<>(tabletId, flatJsonConfig));
+                    } else if (beFlatJsonConfigVersion > feFlatJsonConfigVersion) {
+                        LOG.warn("table {} flat_json_config version of tabletId: {}, BeId: {}, is {} " +
+                                        "greater than version of FE, which is {}",
+                                olapTable.getName(), tabletId, backendId,
+                                beFlatJsonConfigVersion, feFlatJsonConfigVersion);
+                    }
+                } finally {
+                    locker.unLockTablesWithIntensiveDbLock(db.getId(),
+                            Lists.newArrayList(olapTable.getId()), LockType.READ);
+                }
+            }
+        }
+
+        LOG.debug("find [{}] tablets need set flat_json_config", tabletToFlatJsonConfig.size());
+        if (!tabletToFlatJsonConfig.isEmpty()) {
+            AgentBatchTask batchTask = new AgentBatchTask();
+            TabletMetadataUpdateAgentTask task = TabletMetadataUpdateAgentTaskFactory
+                    .createFlatJsonConfigUpdateTask(backendId, tabletToFlatJsonConfig);
             batchTask.addTask(task);
             AgentTaskExecutor.submit(batchTask);
         }
@@ -2408,9 +2496,9 @@ public class ReportHandler extends LeaderDaemon implements MemoryTrackable {
             }
             TABLET_TO_DROP_TIME.clear();
         }
-        // Stop the nested resource-report consumer as part of this handler's own shutdown,
-        // so both loops drain synchronously during leader demotion.
-        resourceReportDaemon.stopGracefully(Math.max(1000L, Config.leader_demotion_drain_timeout_sec * 1000L));
+        // Stop the nested resource-report consumer as part of this handler's own shutdown. Fire-and-
+        // forget: its worker self-cleans in onStopped() and deregisters; the re-activation gate covers it.
+        resourceReportDaemon.stopBestEffort();
     }
 
     /**

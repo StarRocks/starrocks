@@ -34,15 +34,19 @@
 
 package com.starrocks.planner;
 
-import com.starrocks.catalog.HiveTable;
-import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.MysqlTable;
-import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
-import com.starrocks.catalog.TableFunctionTable;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.thrift.TTypeDesc;
+import com.starrocks.type.TypeSerializer;
+
+import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * A DataSink describes the destination of a plan fragment's output rows.
@@ -77,6 +81,13 @@ public abstract class DataSink {
         return fragment_;
     }
 
+    // The declared type of each column of the table with a DECIMAL in it, for the BE to check the values against
+    protected static Map<String, TTypeDesc> getDecimalColumnTypes(Table table) {
+        return table.getFullSchema().stream()
+                .filter(column -> CastOperator.containsDecimalV3(column.getType()))
+                .collect(Collectors.toMap(Column::getName, column -> TypeSerializer.toThrift(column.getType())));
+    }
+
     public abstract PlanNodeId getExchNodeId();
 
     public abstract DataPartition getOutputPartition();
@@ -90,21 +101,7 @@ public abstract class DataSink {
     }
 
     public static boolean canTableSinkUsePipeline(Table table) {
-        if (table instanceof OlapTable) {
-            return true;
-        } else if (table instanceof MysqlTable) {
-            return true;
-        } else if (table instanceof IcebergTable) {
-            return true;
-        } else if (table instanceof HiveTable) {
-            return true;
-        } else if (table instanceof TableFunctionTable) {
-            return true;
-        } else if (table.isBlackHoleTable()) {
-            return true;
-        }
-
-        return false;
+        return table.getWriteTraits().contains(TableWriteTrait.PIPELINE_SINK);
     }
 
     public boolean canUsePipeLine() {

@@ -27,6 +27,7 @@
 #include "runtime/mem_tracker.h"
 #include "storage/chunk_helper.h"
 #include "storage/compaction.h"
+#include "storage/compaction_test_guard.h"
 #include "storage/manual_compaction.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset_factory.h"
@@ -35,6 +36,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -43,6 +45,12 @@ namespace starrocks {
 // which construct the Compaction objects directly, this drives the full path through
 // TabletManager::find_best_tablet_to_compaction so the engine-owned MemTracker creation is covered.
 class StorageEngineCompactionTest : public testing::Test {
+    CompactionTestGuard<config::min_cumulative_compaction_num_singleton_deltas,
+                        config::max_cumulative_compaction_num_singleton_deltas, config::max_compaction_concurrency,
+                        config::enable_event_based_compaction_framework, config::storage_root_path,
+                        config::enable_size_tiered_compaction_strategy>
+            _config_guard;
+
 public:
     ~StorageEngineCompactionTest() override {
         if (_engine != nullptr) {
@@ -65,13 +73,13 @@ public:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        v1.column_type.type = TPrimitiveType::INT;
+        v1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(v1);
 
         Status st = StorageEngine::instance()->create_tablet(request);
@@ -125,7 +133,6 @@ public:
 
         _compaction_mem_tracker = std::make_unique<MemTracker>(-1);
 
-        _default_storage_root_path = config::storage_root_path;
         config::storage_root_path = std::filesystem::current_path().string() + "/storage_engine_compaction_test";
         fs::remove_all(config::storage_root_path);
         ASSERT_TRUE(fs::create_directories(config::storage_root_path).ok());
@@ -151,7 +158,6 @@ public:
         if (fs::path_exist(config::storage_root_path)) {
             ASSERT_TRUE(fs::remove_all(config::storage_root_path).ok());
         }
-        config::storage_root_path = _default_storage_root_path;
     }
 
 protected:
@@ -167,7 +173,6 @@ protected:
 
     StorageEngine* _engine = nullptr;
     std::unique_ptr<MemTracker> _compaction_mem_tracker;
-    std::string _default_storage_root_path;
 };
 
 TEST_F(StorageEngineCompactionTest, test_perform_cumulative_compaction) {

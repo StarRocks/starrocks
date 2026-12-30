@@ -1,0 +1,51 @@
+-- name: test_window_key_outer_column_in_subquery
+CREATE TABLE t (
+  k INT NOT NULL,
+  g INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE u (
+  k INT NOT NULL,
+  h INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 1);
+-- result:
+-- !result
+INSERT INTO u VALUES (1, 5), (2, 6);
+-- result:
+-- !result
+SELECT k FROM t WHERE k IN (SELECT row_number() OVER (ORDER BY t.g) FROM u);
+-- result:
+E: (1064, 'Only support use correlated columns in the where clause of subqueries')
+-- !result
+SELECT k, k IN (SELECT row_number() OVER (ORDER BY t.g) FROM u) FROM t;
+-- result:
+E: (1064, 'Only support use correlated columns in the where clause of subqueries')
+-- !result
+SELECT k, (SELECT max(h) OVER (PARTITION BY t.g) FROM u ORDER BY h LIMIT 1) FROM t ORDER BY k;
+-- result:
+E: (1064, 'Only support use correlated columns in the where clause of subqueries')
+-- !result
+SELECT k, k IN (SELECT row_number() OVER (PARTITION BY t.g ORDER BY u.h) FROM u) FROM t ORDER BY k;
+-- result:
+E: (1064, 'Only support use correlated columns in the where clause of subqueries')
+-- !result
+SELECT k FROM t WHERE (k, g) IN (SELECT DISTINCT row_number() OVER (ORDER BY g), 1);
+-- result:
+E: (1064, 'Only support use correlated columns in the where clause of subqueries')
+-- !result
+SELECT k, k IN (SELECT row_number() OVER (ORDER BY u.h) FROM u) FROM t ORDER BY k;
+-- result:
+1	1
+2	1
+3	0
+-- !result
+DROP TABLE t;
+-- result:
+-- !result
+DROP TABLE u;
+-- result:
+-- !result

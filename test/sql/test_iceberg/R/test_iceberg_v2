@@ -1,6 +1,7 @@
 -- name: test_iceberg_v2
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true","aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}");
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 -- result:
+None
 -- !result
 set enable_connector_incremental_scan_ranges=true;
 -- result:
@@ -157,11 +158,11 @@ function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid
 -- result:
 None
 -- !result
-function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_orc_partitioned_table', '[15: k1, INT, true] | [16: k2, VARCHAR(1073741824), true] | [17: k3, VARCHAR(1073741824), true]')
+function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_orc_partitioned_table', '[17: k1, INT, true] | [18: k2, VARCHAR(1073741824), true] | [19: k3, VARCHAR(1073741824), true]')
 -- result:
 None
 -- !result
-function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_orc_partitioned_table', '[6: k1, INT, true] | [7: k2, VARCHAR(1073741824), true] | [8: k3, VARCHAR(1073741824), true]')
+function: assert_explain_verbose_contains('select * from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_orc_partitioned_table', '[7: k1, INT, true] | [8: k2, VARCHAR(1073741824), true] | [9: k3, VARCHAR(1073741824), true]')
 -- result:
 None
 -- !result

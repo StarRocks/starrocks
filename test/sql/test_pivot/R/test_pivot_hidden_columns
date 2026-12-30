@@ -1,0 +1,105 @@
+-- name: test_pivot_hidden_columns
+create table t_pivot (k int, g varchar(10), c varchar(10), v int) duplicate key(k) distributed by hash(k) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_pivot values (1, 'x', 'a', 10), (1, 'x', 'a', 100), (1, 'x', 'b', 7), (2, 'x', 'a', 20), (3, 'x', 'b', 5), (4, 'y', 'a', 1), (4, 'y', NULL, 3);
+-- result:
+-- !result
+select * from t_pivot pivot (sum(v) for c in ('a', 'b')) order by k;
+-- result:
+1	x	110	7
+2	x	20	None
+3	x	None	5
+4	y	1	None
+-- !result
+select * from t_pivot pivot (sum(v) as s, count(*) as n for c in ('a' as ca, 'b' as cb)) order by k;
+-- result:
+1	x	110	2	7	1
+2	x	20	1	None	0
+3	x	None	0	5	1
+4	y	1	1	None	0
+-- !result
+select k, g, sum(case when c = 'a' then v end) a, sum(case when c = 'b' then v end) b from t_pivot group by k, g order by k;
+-- result:
+1	x	110	7
+2	x	20	None
+3	x	None	5
+4	y	1	None
+-- !result
+create materialized view mv_pivot_g as select g, sum(v), count(v) from t_pivot group by g;
+-- result:
+-- !result
+function: wait_materialized_view_finish()
+-- result:
+None
+-- !result
+create materialized view mv_pivot_c as select c, max(v), min(v) from t_pivot group by c;
+-- result:
+-- !result
+function: wait_materialized_view_finish()
+-- result:
+None
+-- !result
+select * from t_pivot pivot (sum(v) for c in ('a', 'b')) order by k;
+-- result:
+1	x	110	7
+2	x	20	None
+3	x	None	5
+4	y	1	None
+-- !result
+select * from t_pivot pivot (max(v) for g in ('x', 'y')) order by k, c;
+-- result:
+1	a	100	None
+1	b	7	None
+2	a	20	None
+3	b	5	None
+4	None	None	3
+4	a	None	1
+-- !result
+select g, ca, cb from t_pivot pivot (sum(v) for c in ('a' as ca, 'b' as cb)) order by g, k;
+-- result:
+x	110	7
+x	20	None
+x	None	5
+y	1	None
+-- !result
+select count(*) from (select * from t_pivot pivot (sum(v) for c in ('a', 'b'))) t;
+-- result:
+4
+-- !result
+select * from (select g, c, v from t_pivot) s pivot (sum(v) for c in ('a', 'b')) order by g;
+-- result:
+x	130	12
+y	1	None
+-- !result
+drop materialized view mv_pivot_g;
+-- result:
+-- !result
+drop materialized view mv_pivot_c;
+-- result:
+-- !result
+create table t_pivot_ep (k int, dt date, c varchar(10), v int) duplicate key(k) partition by (k, date_trunc('month', dt)) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_pivot_ep values (1, '2024-01-05', 'a', 10), (1, '2024-02-07', 'a', 100), (1, '2024-01-09', 'b', 7), (2, '2024-03-01', 'a', 1);
+-- result:
+-- !result
+select * from t_pivot_ep pivot (sum(v) for dt in ('2024-01-05' as d1, '2024-02-07' as d2, '2024-01-09' as d3)) order by k, c;
+-- result:
+1	a	10	100	None
+1	b	None	None	7
+2	a	None	None	None
+-- !result
+select * from t_pivot_ep pivot (max(dt) for c in ('a', 'b')) order by k, v;
+-- result:
+1	7	None	2024-01-09
+1	10	2024-01-05	None
+1	100	2024-02-07	None
+2	1	2024-03-01	None
+-- !result
+select k, c, sum(case when dt = '2024-01-05' then v end) d1, sum(case when dt = '2024-02-07' then v end) d2, sum(case when dt = '2024-01-09' then v end) d3 from t_pivot_ep group by k, c order by k, c;
+-- result:
+1	a	10	100	None
+1	b	None	None	7
+2	a	None	None	None
+-- !result

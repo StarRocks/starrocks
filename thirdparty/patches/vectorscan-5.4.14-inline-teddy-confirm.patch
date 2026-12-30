@@ -1,0 +1,60 @@
+diff -u -r a/src/fdr/teddy.cpp b/src/fdr/teddy.cpp
+--- a/src/fdr/teddy.cpp
++++ b/src/fdr/teddy.cpp
+@@ -456,7 +456,7 @@
+ 
+ #ifdef ARCH_64_BIT
+ 
+-hwlm_error_t confirm_teddy_64_256(m256 var, u8 bucket, u8 offset,
++static really_inline hwlm_error_t confirm_teddy_64_256(m256 var, u8 bucket, u8 offset,
+                                   CautionReason reason, const u8 *ptr,
+                                   const struct FDR_Runtime_Args *a,
+                                   const u32* confBase, hwlm_group_t *control,
+@@ -480,7 +480,7 @@
+ 
+ #else
+ 
+-hwlm_error_t confirm_teddy_32_256(m256 var, u8 bucket, u8 offset,
++static really_inline hwlm_error_t confirm_teddy_32_256(m256 var, u8 bucket, u8 offset,
+                                   CautionReason reason, const u8 *ptr,
+                                   const struct FDR_Runtime_Args *a,
+                                   const u32* confBase, hwlm_group_t *control,
+diff -u -r a/src/fdr/teddy_fat.cpp b/src/fdr/teddy_fat.cpp
+--- a/src/fdr/teddy_fat.cpp
++++ b/src/fdr/teddy_fat.cpp
+@@ -108,7 +108,7 @@
+ };
+ 
+ #ifdef ARCH_64_BIT
+-hwlm_error_t confirm_fat_teddy_64_512(m512 var, u8 bucket, u8 offset,
++static really_inline hwlm_error_t confirm_fat_teddy_64_512(m512 var, u8 bucket, u8 offset,
+                                   CautionReason reason, const u8 *ptr,
+                                   const struct FDR_Runtime_Args *a,
+                                   const u32* confBase, hwlm_group_t *control,
+@@ -142,7 +142,7 @@
+ #define confirm_fat_teddy_512_f confirm_fat_teddy_64_512
+ #else // 32-64
+ 
+-hwlm_error_t confirm_fat_teddy_32_512(m512 var, u8 bucket, u8 offset,
++static really_inline hwlm_error_t confirm_fat_teddy_32_512(m512 var, u8 bucket, u8 offset,
+                                   CautionReason reason, const u8 *ptr,
+                                   const struct FDR_Runtime_Args *a,
+                                   const u32* confBase, hwlm_group_t *control,
+@@ -322,7 +322,7 @@
+ 
+ #ifdef ARCH_64_BIT
+ extern "C" {
+-hwlm_error_t confirm_fat_teddy_64_256(m256 var, u8 bucket, u8 offset,
++static really_inline hwlm_error_t confirm_fat_teddy_64_256(m256 var, u8 bucket, u8 offset,
+                                       CautionReason reason, const u8 *ptr,
+                                       const struct FDR_Runtime_Args *a,
+                                       const u32* confBase, hwlm_group_t *control,
+@@ -348,7 +348,7 @@
+ 
+ #else
+ extern "C" {
+-hwlm_error_t confirm_fat_teddy_32_256(m256 var, u8 bucket, u8 offset,
++static really_inline hwlm_error_t confirm_fat_teddy_32_256(m256 var, u8 bucket, u8 offset,
+                                       CautionReason reason, const u8 *ptr,
+                                       const struct FDR_Runtime_Args *a,
+                                       const u32* confBase, hwlm_group_t *control,

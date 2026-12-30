@@ -17,6 +17,7 @@ package com.starrocks.scheduler;
 
 import com.google.common.collect.ImmutableMap;
 import com.starrocks.common.Config;
+import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.QueryableReentrantLock;
@@ -36,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
@@ -50,6 +52,44 @@ public class TaskRunManager implements MemoryTrackable {
 
     // Use to execute actual TaskRun
     private final TaskRunExecutor taskRunExecutor = new TaskRunExecutor();
+
+    // Offloads blocking cancellation notifications (coordinator deployment lock / RPCs) and deferred
+    // archival from callers such as the single-threaded ALTER scheduler. Rebuilt on re-election like
+    // TaskRunExecutor.taskRunPool.
+    private volatile ExecutorService cancelExecutor = createCancelExecutor();
+
+    public TaskRunExecutor getTaskRunExecutor() {
+        return taskRunExecutor;
+    }
+
+    private static ExecutorService createCancelExecutor() {
+        return ThreadPoolManager.newDaemonCacheThreadPool(
+                Math.max(4, Config.max_task_runs_threads_num), "starrocks-taskrun-cancel-pool", true);
+    }
+
+    ExecutorService getCancelExecutor() {
+        return cancelExecutor;
+    }
+
+    void rebuildCancelExecutorIfShutdown() {
+        ExecutorService pool = cancelExecutor;
+        if (pool.isShutdown()) {
+            cancelExecutor = createCancelExecutor();
+        }
+    }
+
+    void shutdownCancelExecutorNow() {
+        cancelExecutor.shutdownNow();
+    }
+
+    boolean awaitCancelExecutorTermination(long timeoutMs) throws InterruptedException {
+        return cancelExecutor.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    boolean isCancelExecutorStoppedButNotTerminated() {
+        ExecutorService pool = cancelExecutor;
+        return pool.isShutdown() && !pool.isTerminated();
+    }
 
     private final QueryableReentrantLock taskRunLock = new QueryableReentrantLock(true);
 
@@ -105,23 +145,74 @@ public class TaskRunManager implements MemoryTrackable {
         try {
             // mark killed
             taskRun.kill();
-
-            // set the future to be done to avoid the task run hanging
-            CompletableFuture<Constants.TaskRunState> future = taskRun.getFuture();
-            if (future != null && !future.completeExceptionally(new RuntimeException("TaskRun killed"))) {
-                LOG.warn("failed to complete future for task run: {}", taskRun);
-            }
-            // kill the task run
-            ConnectContext runCtx = taskRun.getRunCtx();
-            if (runCtx != null) {
-                runCtx.kill(false, "kill TaskRun");
-                return true;
-            }
-            return false;
+            return notifyCancellation(taskRun, "kill TaskRun");
         } finally {
             // if it's force, remove it from running TaskRun map no matter it's killed or not
             if (force) {
                 archiveForceKilledTaskRun(taskRun, errorMessage);
+            }
+        }
+    }
+
+    private boolean notifyCancellation(TaskRun taskRun, String reason) {
+        CompletableFuture<Constants.TaskRunState> future = taskRun.getFuture();
+        if (future != null && !future.completeExceptionally(new RuntimeException("TaskRun killed"))) {
+            LOG.warn("failed to complete future for task run: {}", taskRun);
+        }
+        ConnectContext runCtx = taskRun.getRunCtx();
+        if (runCtx != null) {
+            runCtx.kill(false, reason);
+            return true;
+        }
+        return false;
+    }
+
+    // The caller has already marked these exact runs under taskRunLock. Never look them up by id
+    // for notification: a completed run may have been replaced while the lock was released.
+    CompletableFuture<Void> finishCancellationAsync(List<TaskRun> runs, String reason) {
+        if (runs.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        ExecutorService executor = cancelExecutor;
+        CompletableFuture<?>[] notifyFutures = new CompletableFuture<?>[runs.size()];
+        for (int i = 0; i < runs.size(); i++) {
+            TaskRun run = runs.get(i);
+            notifyFutures[i] = CompletableFuture.runAsync(() -> {
+                try {
+                    notifyCancellation(run, reason);
+                } catch (RuntimeException e) {
+                    LOG.warn("failed to notify task run {} of cancellation: {}", run.getTaskId(), reason, e);
+                }
+            }, executor);
+        }
+        return CompletableFuture.allOf(notifyFutures)
+                .thenRunAsync(() -> archiveAfterCancellation(runs, reason), executor);
+    }
+
+    private void archiveAfterCancellation(List<TaskRun> runs, String reason) {
+        int index = 0;
+        while (index < runs.size()) {
+            // Notification is already complete. If the scheduler is busy it can archive the finished
+            // worker on its next dispatch instead of blocking cancellation indefinitely.
+            if (!tryTaskRunLock()) {
+                LOG.warn("Deferring task run archival after cancellation: {}", reason);
+                return;
+            }
+            try {
+                long deadlineNanos = System.nanoTime()
+                        + TimeUnit.MILLISECONDS.toNanos(TaskManager.DEFAULT_PENDING_CANCEL_LOCK_BUDGET_MS);
+                int archived = 0;
+                while (index < runs.size()) {
+                    // Rechecks instance identity and preserves runs already archived by the scheduler.
+                    archiveForceKilledTaskRun(runs.get(index++), reason);
+                    archived++;
+                    if (archived >= TaskManager.DEFAULT_PENDING_CANCEL_MAX_BATCH_SIZE
+                            || System.nanoTime() >= deadlineNanos) {
+                        break;
+                    }
+                }
+            } finally {
+                taskRunUnlock();
             }
         }
     }
@@ -256,7 +347,7 @@ public class TaskRunManager implements MemoryTrackable {
             ExecuteOption executeOption = taskRun.getExecuteOption();
             if (taskRuns != null && executeOption.isMergeRedundant()) {
                 for (TaskRun oldTaskRun : taskRuns) {
-                    if (oldTaskRun == null) {
+                    if (oldTaskRun == null || oldTaskRun.isKilled()) {
                         continue;
                     }
                     // If old task run is a sync-mode task, skip to merge it to avoid sync-mode task

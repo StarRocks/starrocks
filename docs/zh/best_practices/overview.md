@@ -3,6 +3,7 @@ sidebar_position: 1
 sidebar_label: '概述'
 keywords: ['nei cun', 'S3 API', 'reduce cost', 'efficiency', 'efficient', 'performance']
 description: "StarRocks best practices for efficient table design covering partitioning, clustering, and bucketing to improve query performance and reduce costs."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 最佳实践
@@ -11,11 +12,12 @@ description: "StarRocks best practices for efficient table design covering parti
 
 ## 常规表设计
 
-三个指南涵盖：
+四个指南涵盖：
 
 - [分区](./partitioning.md)
 - [聚簇](./table_clustering.md)
 - [分桶](./bucketing.md)
+- [v4.1 存算分离建表最佳实践](./table_design_v41.md)
 
 了解以下内容：
 

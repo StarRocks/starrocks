@@ -38,6 +38,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SessionVariableConstants;
+import com.starrocks.qe.VariableVarConverters;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectList;
@@ -146,6 +147,19 @@ public class SetStmtAnalyzer {
             }
         }
 
+        if (variable.equalsIgnoreCase(SessionVariable.BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR)) {
+            String value = resolvedExpression.getStringValue();
+            double multiplier;
+            try {
+                multiplier = Double.parseDouble(value);
+            } catch (NumberFormatException e) {
+                throw new SemanticException(String.format("%s must be a finite number in [1.0, %s], got %s",
+                        SessionVariable.BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR,
+                        SessionVariable.MAX_BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR, value));
+            }
+            SessionVariable.checkBroadcastMemExceededPenaltyFactor(multiplier);
+        }
+
         // Check variable chunk_size value if valid
         if (variable.equalsIgnoreCase(SessionVariable.CHUNK_SIZE)) {
             checkRangeLongVariable(resolvedExpression, SessionVariable.CHUNK_SIZE, 1L, 65535L);
@@ -160,6 +174,14 @@ public class SetStmtAnalyzer {
             checkRangeLongVariable(resolvedExpression, SessionVariable.QUERY_MEM_LIMIT, 0L, null);
         }
 
+        if (variable.equalsIgnoreCase(SessionVariable.BROADCAST_MEM_THRESHOLD)) {
+            checkRangeLongVariable(resolvedExpression, SessionVariable.BROADCAST_MEM_THRESHOLD, 0L, null);
+        }
+
+        if (variable.equalsIgnoreCase(SessionVariable.AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT)) {
+            checkRangeLongVariable(resolvedExpression, SessionVariable.AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT, 0L, null);
+        }
+
         try {
             // Check variable time_zone value is valid
             if (variable.equalsIgnoreCase(SessionVariable.TIME_ZONE)) {
@@ -172,6 +194,11 @@ public class SetStmtAnalyzer {
                         Long.toString(ParseUtil.analyzeDataVolume(resolvedExpression.getStringValue())));
                 checkRangeLongVariable(resolvedExpression, SessionVariable.EXEC_MEM_LIMIT,
                         SessionVariable.MIN_EXEC_MEM_LIMIT, null);
+            }
+
+            if (variable.equalsIgnoreCase(SessionVariable.THRIFT_PLAN_PROTOCOL)) {
+                resolvedExpression = new StringLiteral(VariableVarConverters.convert(
+                        SessionVariable.THRIFT_PLAN_PROTOCOL, resolvedExpression.getStringValue()));
             }
         } catch (StarRocksException e) {
             throw new SemanticException(e.getMessage());
@@ -199,7 +226,7 @@ public class SetStmtAnalyzer {
             String rgName = resolvedExpression.getStringValue();
             if (!StringUtils.isEmpty(rgName)) {
                 TWorkGroup wg =
-                        GlobalStateMgr.getCurrentState().getResourceGroupMgr().chooseResourceGroupByName(rgName);
+                        GlobalStateMgr.getCurrentState().getResourceGroupMgr().chooseResourceGroupByName(null, rgName);
                 if (wg == null) {
                     throw new SemanticException("resource group not exists: " + rgName);
                 }
@@ -209,7 +236,7 @@ public class SetStmtAnalyzer {
             long rgID = resolvedExpression.getLongValue();
             if (rgID > 0) {
                 TWorkGroup wg =
-                        GlobalStateMgr.getCurrentState().getResourceGroupMgr().chooseResourceGroupByID(rgID);
+                        GlobalStateMgr.getCurrentState().getResourceGroupMgr().chooseResourceGroupByID(null, rgID);
                 if (wg == null) {
                     throw new SemanticException("resource group not exists: " + rgID);
                 }
@@ -378,6 +405,14 @@ public class SetStmtAnalyzer {
         // check connector sink shuffle mode
         if (variable.equalsIgnoreCase(SessionVariable.CONNECTOR_SINK_SHUFFLE_MODE)) {
             ConnectorSinkShuffleMode.fromName(resolvedExpression.getStringValue());
+        }
+
+        if (variable.equalsIgnoreCase(SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES)) {
+            checkRangeLongVariable(resolvedExpression, SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_MIN_BYTES, 1L, null);
+        }
+
+        if (variable.equalsIgnoreCase(SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_TASKS)) {
+            checkRangeIntVariable(resolvedExpression, SessionVariable.ADAPTIVE_LOAD_SPILL_MERGE_TASKS, 1, null);
         }
 
         if (variable.equalsIgnoreCase(SessionVariable.CONNECTOR_SINK_SHUFFLE_PARTITION_THRESHOLD)) {

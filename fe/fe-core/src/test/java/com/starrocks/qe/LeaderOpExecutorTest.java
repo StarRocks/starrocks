@@ -25,11 +25,13 @@ import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.FrontendServiceImpl;
 import com.starrocks.sql.ast.OriginStatement;
+import com.starrocks.sql.ast.SetStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.thrift.FrontendService;
 import com.starrocks.thrift.TMasterOpRequest;
 import com.starrocks.thrift.TMasterOpResult;
 import com.starrocks.thrift.TNetworkAddress;
+import com.starrocks.transaction.ExplicitTxnStatementValidator;
 import com.starrocks.utframe.MockGenericPool;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
@@ -37,6 +39,8 @@ import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 public class LeaderOpExecutorTest {
     private static ConnectContext connectContext;
@@ -118,6 +122,86 @@ public class LeaderOpExecutorTest {
                 return client;
             }
         };
+    }
+
+    // A session on a follower turns enable_sql_transaction off inside an explicit transaction and then ends it. The
+    // leader still ends the transaction and clears its id. The follower must clear its copy too, or the session keeps
+    // rejecting every statement that an explicit transaction does not allow, such as TRUNCATE.
+    @Test
+    public void testFollowerEndsTransactionAfterSqlTransactionDisabled() throws Exception {
+        mockFrontendService(new MockFrontendServiceClient());
+        for (String endStmt : List.of("commit", "rollback")) {
+            ConnectContext session = newFollowerSession();
+            forwardFromFollower(session, "begin");
+            long txnId = session.getTxnId();
+            Assertions.assertNotEquals(0, txnId);
+
+            setSessionVariableOnFollower(session, "set enable_sql_transaction = false");
+            forwardFromFollower(session, endStmt);
+
+            Assertions.assertEquals(0, session.getTxnId(), endStmt);
+            Assertions.assertNull(GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getExplicitTxnState(txnId));
+            // The check that the follower runs before each statement of an explicit transaction.
+            StatementBase truncate = UtFrameUtils.parseStmtWithNewParser("truncate table t2", session);
+            Assertions.assertDoesNotThrow(() -> ExplicitTxnStatementValidator.validate(truncate, session));
+        }
+    }
+
+    // With enable_sql_transaction off, BEGIN on a follower starts no transaction: the leader runs it as a no-op and
+    // returns the id it was sent.
+    @Test
+    public void testFollowerBeginWithSqlTransactionDisabledStartsNoTransaction() throws Exception {
+        mockFrontendService(new MockFrontendServiceClient());
+        ConnectContext session = newFollowerSession();
+        setSessionVariableOnFollower(session, "set enable_sql_transaction = false");
+        forwardFromFollower(session, "begin");
+        Assertions.assertEquals(0, session.getTxnId());
+        forwardFromFollower(session, "commit");
+        Assertions.assertEquals(0, session.getTxnId());
+    }
+
+    // A session that has enable_sql_transaction off without having set it, from the global default when it connected,
+    // does not send the variable, so the leader may start a transaction for its BEGIN. The session stays out of it and
+    // runs BEGIN as a no-op, as it does on the leader.
+    @Test
+    public void testFollowerBeginStaysOutOfTransactionTheLeaderStarted() throws Exception {
+        mockFrontendService(new MockFrontendServiceClient());
+        ConnectContext session = newFollowerSession();
+        session.getSessionVariable().setEnableSqlTransaction(false);
+        long leaderTxnId = forwardFromFollower(session, "begin").getTxn_id();
+        try {
+            Assertions.assertNotEquals(0, leaderTxnId);
+            Assertions.assertEquals(0, session.getTxnId());
+        } finally {
+            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().clearExplicitTxnState(leaderTxnId);
+        }
+    }
+
+    private static ConnectContext newFollowerSession() {
+        ConnectContext session = UtFrameUtils.createDefaultCtx();
+        session.setDatabase("d1");
+        return session;
+    }
+
+    // A session variable is set on the follower itself and sent to the leader with every forwarded statement.
+    private static void setSessionVariableOnFollower(ConnectContext session, String sql) throws Exception {
+        new SetExecutor(session, (SetStmt) UtFrameUtils.parseStmtWithNewParser(sql, session)).execute();
+    }
+
+    // Run a statement the way a follower does: forward it to the leader and apply the result to the session.
+    private static TMasterOpResult forwardFromFollower(ConnectContext session, String sql) throws Exception {
+        session.setThreadLocalInfo();
+        session.setQueryId(UUIDUtil.genUUID());
+        session.getState().reset();
+        StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sql, session);
+        LeaderOpExecutor executor =
+                new LeaderOpExecutor(stmt, stmt.getOrigStmt(), session, RedirectStatus.FORWARD_WITH_SYNC, false, null);
+        executor.execute();
+        // The leader in this process removes the thread-local context when the forwarded statement returns.
+        session.setThreadLocalInfo();
+        Assertions.assertEquals(QueryState.MysqlStateType.OK, session.getState().getStateType(),
+                sql + ": " + session.getState().getErrorMessage());
+        return executor.getResult();
     }
 
     @Test

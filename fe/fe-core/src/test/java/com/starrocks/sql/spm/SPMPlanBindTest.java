@@ -15,19 +15,44 @@
 package com.starrocks.sql.spm;
 
 import com.google.common.base.Preconditions;
+import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.analyzer.ShowStmtAnalyzer;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.ast.spm.CreateBaselinePlanStmt;
 import com.starrocks.sql.ast.spm.ShowBaselinePlanStmt;
 import com.starrocks.sql.common.UnsupportedException;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.OptimizerFactory;
+import com.starrocks.sql.optimizer.OptimizerOptions;
+import com.starrocks.sql.optimizer.SPMOptimizer;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.base.ColumnRefSet;
+import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
+import com.starrocks.sql.optimizer.transformer.LogicalPlan;
+import com.starrocks.sql.optimizer.transformer.RelationTransformer;
+import com.starrocks.sql.optimizer.transformer.TransformerContext;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.PlanTestBase;
+import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.statistic.StatsConstants;
+import com.starrocks.utframe.AIProviderTestUtil;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.List;
 
 public class SPMPlanBindTest extends PlanTestBase {
@@ -56,6 +81,74 @@ public class SPMPlanBindTest extends PlanTestBase {
         Preconditions.checkState(statements.size() == 1);
         Preconditions.checkState(statements.get(0) instanceof CreateBaselinePlanStmt);
         return (CreateBaselinePlanStmt) statements.get(0);
+    }
+
+    @Test
+    public void testSPMComparisonArgumentTypes() {
+        String geography = "ST_GeogFromText('POINT (1 2)')";
+        String geometry = "ST_GeomFromText('POINT (1 2)', 'EPSG:3857')";
+        for (String function : List.of(SPMFunctions.CONST_RANGE_FUNC, SPMFunctions.CONST_ENUM_FUNC)) {
+            String sql = "select v1 from t0 where " + function + "(1, %s, %s) is null";
+            String error = "spm function " + function + " does not support type ";
+            CreateBaselinePlanStmt geogStmt = createBaselinePlanStmt(sql.formatted(geography, geography));
+            CreateBaselinePlanStmt geomStmt = createBaselinePlanStmt(sql.formatted(geometry, geometry));
+            Assertions.assertEquals(error + "GEOGRAPHY", Assertions.assertThrows(SemanticException.class,
+                    () -> new SPMPlanBuilder(connectContext, geogStmt).execute()).getDetailMsg());
+            Assertions.assertEquals(error + "GEOMETRY('EPSG:3857')", Assertions.assertThrows(SemanticException.class,
+                    () -> new SPMPlanBuilder(connectContext, geomStmt).execute()).getDetailMsg());
+
+            for (String value : List.of("PARSE_JSON('1')", "TO_BITMAP(1)", "HLL_HASH('a')")) {
+                CreateBaselinePlanStmt stmt = createBaselinePlanStmt(sql.formatted(value, value));
+                Assertions.assertNotNull(new SPMPlanBuilder(connectContext, stmt).execute());
+            }
+
+            CreateBaselinePlanStmt intStmt = createBaselinePlanStmt(
+                    "select v1 from t0 where v1 = " + function + "(1, cast(1 as int), cast(3 as int))");
+            SPMPlanBuilder builder = new SPMPlanBuilder(connectContext, intStmt);
+            builder.execute();
+            assertContains(builder.getPlanStmtSQL(), function + "(");
+        }
+    }
+
+    @Test
+    public void testAIFunctionIsNotSupported() {
+        String oldEndpoint = AIProviderTestUtil.chatProperty("endpoint");
+        String oldModel = AIProviderTestUtil.chatProperty("model");
+        String oldProvider = AIProviderTestUtil.chatProperty("protocol");
+        try {
+            AIProviderTestUtil.setChatProperty("endpoint", "https://models.example.test/v1/chat/completions");
+            AIProviderTestUtil.setChatProperty("model", "default-model");
+            AIProviderTestUtil.setChatProperty("protocol", "openai");
+
+            CreateBaselinePlanStmt aiPlan = createBaselinePlanStmt(
+                    "select generated from "
+                            + "(select ai_complete(cast(v2 as varchar)) generated from t0) t");
+            CreateBaselinePlanStmt aiBind = createBaselinePlanStmt(
+                    "select ai_complete(cast(v2 as varchar)) from t0",
+                    "select cast(v2 as varchar) from t0");
+            CreateBaselinePlanStmt setOperationOrderByAI = createBaselinePlanStmt(
+                    "select 'a' x union all select 'b' x order by ai_complete(x)");
+            CreateBaselinePlanStmt valuesNestedAI = createBaselinePlanStmt(
+                    "select x from (values (concat(ai_complete('p'), '!'))) v(x)");
+            Assertions.assertAll(
+                    () -> assertAIFunctionNotSupported("derived plan", aiPlan),
+                    () -> assertAIFunctionNotSupported("bind SQL", aiBind),
+                    () -> assertAIFunctionNotSupported("set-operation ORDER BY", setOperationOrderByAI),
+                    () -> assertAIFunctionNotSupported("nested VALUES", valuesNestedAI));
+        } finally {
+            AIProviderTestUtil.setChatProperty("endpoint", oldEndpoint);
+            AIProviderTestUtil.setChatProperty("model", oldModel);
+            AIProviderTestUtil.setChatProperty("protocol", oldProvider);
+        }
+    }
+
+    private void assertAIFunctionNotSupported(String caseName, CreateBaselinePlanStmt statement) {
+        UnsupportedException exception = Assertions.assertThrows(
+                UnsupportedException.class,
+                () -> new SPMPlanBuilder(connectContext, statement).execute(),
+                caseName);
+        Assertions.assertEquals(
+                "SQL plan management does not support AI functions", exception.getMessage(), caseName);
     }
 
     @Test
@@ -290,6 +383,51 @@ public class SPMPlanBindTest extends PlanTestBase {
         SPMPlanBuilder generator = new SPMPlanBuilder(connectContext, stmt);
         generator.analyze();
         Assertions.assertThrows(SemanticException.class, generator::parameterizedStmt);
+    }
+
+    @Test
+    public void testSPMOptimizationRetainsPendingDistinct() throws Exception {
+        try {
+            connectContext.getSessionVariable().setNewPlanerAggStage(1);
+            for (String aggregate : List.of("group_concat(distinct 'a')",
+                    "array_agg(distinct cast(1 as decimal(18,2)))")) {
+                QueryStatement statement = (QueryStatement) UtFrameUtils.parseStmtWithNewParser(
+                        "select " + aggregate + " from t0", connectContext);
+                ColumnRefFactory factory = new ColumnRefFactory();
+                LogicalPlan logical = new RelationTransformer(new TransformerContext(factory, connectContext, null))
+                        .transformWithSelectLimit(statement.getQueryRelation());
+                OptimizerContext context = OptimizerFactory.initContext(connectContext, factory);
+                context.setOptimizerOptions(new OptimizerOptions(OptimizerOptions.OptimizerStrategy.BASELINE_PLAN));
+                var optimizer = OptimizerFactory.create(context);
+                Assertions.assertInstanceOf(SPMOptimizer.class, optimizer);
+                OptExpression physical = optimizer.optimize(logical.getRoot(), new PhysicalPropertySet(),
+                        new ColumnRefSet(logical.getOutputColumn()));
+                List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
+                Utils.extractOperator(physical, aggregates, op -> op instanceof PhysicalHashAggregateOperator);
+                Assertions.assertFalse(aggregates.isEmpty());
+                Assertions.assertTrue(aggregates.stream().flatMap(agg -> agg.getAggregations().values().stream())
+                        .anyMatch(call -> call.isDistinct()));
+            }
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
+    }
+
+    @Test
+    public void testDistinctStateFunctionsSurviveBaselineReparse() throws Exception {
+        try {
+            connectContext.getSessionVariable().setNewPlanerAggStage(2);
+            for (String function : List.of("count", "sum")) {
+                SPMPlanBuilder builder = new SPMPlanBuilder(connectContext,
+                        createBaselinePlanStmt("select " + function + "(distinct v1) from t0"));
+                builder.execute();
+                String savedSql = builder.getPlanStmtSQL();
+                assertContains(savedSql.toLowerCase(), "multi_distinct_" + function + "(");
+                assertContains(getFragmentPlan(savedSql), "multi_distinct_" + function + "(");
+            }
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
     }
 
     @Test
@@ -596,6 +734,55 @@ public class SPMPlanBindTest extends PlanTestBase {
         ShowBaselinePlanStmt s = (ShowBaselinePlanStmt) statements.get(0);
         ShowStmtAnalyzer.analyze(s, connectContext);
         return s;
+    }
+
+    @Test
+    public void testStringEnumPlanSqlRoundTrip() {
+        var stmt = createBaselinePlanStmt(
+                "SELECT t1a FROM test_all_type WHERE t1a = _spm_const_enum(1, 'O''Brien', '')");
+        BaselinePlan baseline = SPMStmtExecutor.execute(connectContext, stmt);
+        try {
+            var saved = executeShowBaselinePlan("SHOW BASELINE WHERE id = " + baseline.getId());
+            Assertions.assertEquals(1, saved.size());
+            var query = Assertions.assertInstanceOf(QueryStatement.class,
+                    SqlParser.parse(saved.get(0).getPlanSql(), connectContext.getSessionVariable()).get(0));
+            var select = Assertions.assertInstanceOf(SelectRelation.class, query.getQueryRelation());
+            var call = Assertions.assertInstanceOf(FunctionCallExpr.class, select.getWhereClause().getChild(1));
+            Assertions.assertEquals(SPMFunctions.CONST_ENUM_FUNC, call.getFnName().toString());
+            Assertions.assertEquals("O'Brien", Assertions.assertInstanceOf(StringLiteral.class, call.getChild(1)).getValue());
+            Assertions.assertEquals("", Assertions.assertInstanceOf(StringLiteral.class, call.getChild(2)).getValue());
+        } finally {
+            connectContext.getSqlPlanStorage().dropBaselinePlan(List.of(baseline.getId()));
+        }
+    }
+
+    @Test
+    public void testGlobalShowBaselineWithQuotedSql() {
+        var stmt = createShowBaselinePlan("SHOW BASELINE WHERE planSQL = 'SELECT ''x'''");
+        String sql = new SQLPlanGlobalStorage().generateQuerySql(stmt.getWhere()).orElseThrow();
+        Assertions.assertTrue(sql.endsWith("WHERE plan_sql = 'SELECT ''x'''"), sql);
+    }
+
+    @Test
+    public void testGlobalShowBaselineWithNumericId() {
+        var stmt = createShowBaselinePlan("SHOW BASELINE WHERE id = 42");
+        String sql = new SQLPlanGlobalStorage().generateQuerySql(stmt.getWhere()).orElseThrow();
+        Assertions.assertEquals("SELECT * FROM spm_baselines  WHERE id = 42", sql);
+    }
+
+    @Test
+    public void testQueryGlobalBaselineWithQuotedSourceAndDigest() {
+        var storage = new SQLPlanGlobalStorage();
+        var executor = Mockito.mock(SimpleExecutor.class);
+        Deencapsulation.setField(storage, "executor", executor);
+        try (var statistics = Mockito.mockStatic(StatisticUtils.class)) {
+            statistics.when(() -> StatisticUtils.checkStatisticTables(List.of(StatsConstants.SPM_BASELINE_TABLE_NAME)))
+                    .thenReturn(true);
+            storage.queryBaselinePlan(List.of("SELECT 1", "SELECT 'x'"), "owner's baseline");
+        }
+
+        Mockito.verify(executor).executeDQL("SELECT * FROM spm_baselines WHERE source = 'owner''s baseline'"
+                + " and bind_sql_digest IN ('SELECT 1','SELECT ''x''')");
     }
 
     @Test

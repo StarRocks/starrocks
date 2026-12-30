@@ -5,32 +5,27 @@ create database db_${uuid0};
 use db_${uuid0};
 -- result:
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/parquet_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ./sql/test_files/parquet_format/json.parquet oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/json.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 911. OK num: 1(upload 1 files).
 -- !result
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet");
 -- result:
 1	["a", "b"]
 2	["c", "d"]
 -- !result
 create table t1 as select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet");
 -- result:
 -- !result
@@ -43,10 +38,8 @@ create table t2 (id bigint, array_col array<varchar(100)>);
 -- result:
 -- !result
 insert into t2 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    ${storage_props},
     "format" = "parquet");
 -- result:
 -- !result
@@ -55,7 +48,7 @@ select * from t2;
 1	["a","b"]
 2	["c","d"]
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
 -- result:
 0
 

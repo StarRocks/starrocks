@@ -15,6 +15,7 @@
 #pragma once
 
 #include <functional>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -39,6 +40,8 @@ private:
     ConfigUpdateRegistry() = default;
 
     std::shared_mutex _mutex;
+    // Serializes update_config(), callback and rollback included.
+    std::mutex _update_mutex;
     bool _ready = false;
     std::unordered_map<std::string, Callback> _callbacks;
 };

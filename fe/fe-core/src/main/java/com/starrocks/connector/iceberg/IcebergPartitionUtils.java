@@ -23,6 +23,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -363,12 +364,12 @@ public class IcebergPartitionUtils {
                 }
             }
             String fn = FeConstants.ICEBERG_TRANSFORM_EXPRESSION_PREFIX + "truncate";
-            return String.format("%s(%s, %d) = '%s'", fn, partitionCol, width, partitionValue);
+            return String.format("%s(%s, %d) = '%s'", fn, partitionCol, width, SqlUtils.escapeSqlString(partitionValue));
         }
 
         Range<String> range = toPartitionRange(table, partitionColumn, partitionValue, partitionField, true);
         if (range.lowerEndpoint().equals(range.upperEndpoint())) {
-            return String.format("%s = '%s'", partitionCol, range.lowerEndpoint());
+            return String.format("%s = '%s'", partitionCol, SqlUtils.escapeSqlString(range.lowerEndpoint()));
         } else {
             String lowerEndpoint = range.lowerEndpoint();
             String upperEndpoint = range.upperEndpoint();

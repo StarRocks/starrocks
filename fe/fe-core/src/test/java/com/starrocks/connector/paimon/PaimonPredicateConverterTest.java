@@ -17,6 +17,7 @@ package com.starrocks.connector.paimon;
 import com.google.common.collect.Lists;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -24,13 +25,18 @@ import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.StringType;
 import com.starrocks.type.VarcharType;
 import org.apache.paimon.data.BinaryString;
-import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.Decimal;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.predicate.And;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Equal;
@@ -44,19 +50,23 @@ import org.apache.paimon.predicate.LessThan;
 import org.apache.paimon.predicate.NotEqual;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.StartsWith;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.FloatType;
 import org.apache.paimon.types.IntType;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.SmallIntType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.TinyIntType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -204,25 +214,28 @@ public class PaimonPredicateConverterTest {
         Assertions.assertTrue(compoundPredicate.function() instanceof Or);
         Assertions.assertEquals(2, compoundPredicate.children().size());
 
-        Assertions.assertTrue(compoundPredicate.children().get(0) instanceof CompoundPredicate);
-        CompoundPredicate child1 = (CompoundPredicate) compoundPredicate.children().get(0);
+        // Paimon 2.0 builds OR chains as a balanced binary tree split at the midpoint
+        // (PredicateBuilder.buildBinaryTree), so three literals become Or(11, Or(22, 333)).
+        Assertions.assertTrue(compoundPredicate.children().get(0) instanceof LeafPredicate);
+        LeafPredicate child1 = (LeafPredicate) compoundPredicate.children().get(0);
+        Assertions.assertTrue(child1.function() instanceof Equal);
+        Assertions.assertEquals(1, child1.literals().size());
+        Assertions.assertEquals(11, child1.literals().get(0));
 
-        Assertions.assertEquals(2, child1.children().size());
-        LeafPredicate child11 = (LeafPredicate) child1.children().get(0);
-        Assertions.assertTrue(child11.function() instanceof  Equal);
-        Assertions.assertEquals(1, child11.literals().size());
-        Assertions.assertEquals(11, child11.literals().get(0));
+        Assertions.assertTrue(compoundPredicate.children().get(1) instanceof CompoundPredicate);
+        CompoundPredicate child2 = (CompoundPredicate) compoundPredicate.children().get(1);
+        Assertions.assertTrue(child2.function() instanceof Or);
+        Assertions.assertEquals(2, child2.children().size());
 
-        LeafPredicate child12 = (LeafPredicate) child1.children().get(1);
-        Assertions.assertTrue(child12.function() instanceof  Equal);
-        Assertions.assertEquals(1, child12.literals().size());
-        Assertions.assertEquals(22, child12.literals().get(0));
+        LeafPredicate child21 = (LeafPredicate) child2.children().get(0);
+        Assertions.assertTrue(child21.function() instanceof Equal);
+        Assertions.assertEquals(1, child21.literals().size());
+        Assertions.assertEquals(22, child21.literals().get(0));
 
-        Assertions.assertTrue(compoundPredicate.children().get(1) instanceof LeafPredicate);
-        LeafPredicate child2 = (LeafPredicate) compoundPredicate.children().get(1);
-        Assertions.assertTrue(child2.function() instanceof Equal);
-        Assertions.assertEquals(1, child2.literals().size());
-        Assertions.assertEquals(333, child2.literals().get(0));
+        LeafPredicate child22 = (LeafPredicate) child2.children().get(1);
+        Assertions.assertTrue(child22.function() instanceof Equal);
+        Assertions.assertEquals(1, child22.literals().size());
+        Assertions.assertEquals(333, child22.literals().get(0));
     }
 
     @Test
@@ -306,105 +319,44 @@ public class PaimonPredicateConverterTest {
     }
 
     @Test
-    public void testPaimonCastPredicate() {
-        // double to int
-        ConstantOperator doubleValue = ConstantOperator.createDouble(11.11);
-        CastOperator cast0 = new CastOperator(IntegerType.INT, F0);
-        Predicate result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast0, doubleValue));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate0 = (LeafPredicate) result;
-        Assertions.assertEquals(11, leafPredicate0.literals().get(0));
-        // string to date
-        ConstantOperator string = ConstantOperator.createVarchar("2025-01-01");
-        CastOperator cast1 = new CastOperator(com.starrocks.type.DateType.DATE, F1);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast1, string));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate1 = (LeafPredicate) result;
-        Assertions.assertEquals(BinaryString.fromString("2025-01-01"), leafPredicate1.literals().get(0));
-        // float to double
-        ConstantOperator floatValue = ConstantOperator.createFloat(11.11);
-        CastOperator cast2 = new CastOperator(com.starrocks.type.FloatType.DOUBLE, F2);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast2, floatValue));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate2 = (LeafPredicate) result;
-        Assertions.assertEquals(11.11, leafPredicate2.literals().get(0));
-        // date to string
-        ConstantOperator date = ConstantOperator.createDate(
-                LocalDate.parse("2025-01-01").atTime(0, 0, 0, 0));
-        CastOperator cast3 = new CastOperator(StringType.STRING, F3);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast3, date));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate3 = (LeafPredicate) result;
-        Assertions.assertEquals(20089, leafPredicate3.literals().get(0));
-        // bool to string
-        ConstantOperator bool = ConstantOperator.createBoolean(true);
-        CastOperator cast4 = new CastOperator(IntegerType.INT, F1);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast4, bool));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate4 = (LeafPredicate) result;
-        Assertions.assertEquals(BinaryString.fromString("1"), leafPredicate4.literals().get(0));
-        // bool to int
-        ConstantOperator bool2 = ConstantOperator.createBoolean(false);
-        CastOperator cast5 = new CastOperator(IntegerType.INT, F0);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast5, bool2));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate5 = (LeafPredicate) result;
-        Assertions.assertEquals(0, leafPredicate5.literals().get(0));
-        // datetime to string
-        ConstantOperator ts = ConstantOperator.createDatetime(
-                LocalDate.parse("2025-01-01").atTime(0, 0, 0, 0));
-        CastOperator cast6 = new CastOperator(VarcharType.VARCHAR, F1);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast6, ts));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate6 = (LeafPredicate) result;
-        Assertions.assertEquals(BinaryString.fromString("2025-01-01 00:00:00"), leafPredicate6.literals().get(0));
-        // tinyInt to bool
-        ConstantOperator stringBool = ConstantOperator.createTinyInt((byte) 0);
-        CastOperator cast7 = new CastOperator(com.starrocks.type.BooleanType.BOOLEAN, F4);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast7, stringBool));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate7 = (LeafPredicate) result;
-        Assertions.assertEquals(false, leafPredicate7.literals().get(0));
-        // string to datetime
-        ConstantOperator stringTime = ConstantOperator.createVarchar("2025-01-01 00:00:00");
-        CastOperator cast8 = new CastOperator(com.starrocks.type.DateType.DATETIME, F5);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast8, stringTime));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate8 = (LeafPredicate) result;
-        Assertions.assertEquals(1735689600000L, ((Timestamp) (leafPredicate8.literals().get(0))).getMillisecond());
-        // smallInt to string
-        ConstantOperator si = ConstantOperator.createSmallInt((short) 200);
-        CastOperator cast9 = new CastOperator(VarcharType.VARCHAR, F1);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast9, si));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate9 = (LeafPredicate) result;
-        Assertions.assertEquals(BinaryString.fromString("200"), leafPredicate9.literals().get(0));
-        // int to long
-        ConstantOperator i = ConstantOperator.createInt(200);
-        CastOperator cast10 = new CastOperator(IntegerType.BIGINT, F6);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast10, i));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate10 = (LeafPredicate) result;
-        Assertions.assertEquals(200L, leafPredicate10.literals().get(0));
-        // int to smallint
-        ConstantOperator is = ConstantOperator.createInt(200);
-        CastOperator cast11 = new CastOperator(IntegerType.BIGINT, F8);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast11, is));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate11 = (LeafPredicate) result;
-        Assertions.assertEquals((short) 200, leafPredicate11.literals().get(0));
-        // int to tinyint
-        ConstantOperator it = ConstantOperator.createInt(10);
-        CastOperator cast12 = new CastOperator(IntegerType.BIGINT, F9);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast12, it));
-        Assertions.assertTrue(result instanceof LeafPredicate);
-        LeafPredicate leafPredicate12 = (LeafPredicate) result;
-        Assertions.assertEquals((byte) 10, leafPredicate12.literals().get(0));
-        // can not cast to decimal
-        ConstantOperator d = ConstantOperator.createDouble(14.11);
-        CastOperator cast99 = new CastOperator(com.starrocks.type.DecimalType.DEFAULT_DECIMAL128, F7);
-        result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast99, d));
-        Assertions.assertNull(result);
+    public void testCastOnColumnIsNotPushedDown() {
+        // a cast on the column can change the comparison (rounding, narrowing, string formats), so the
+        // predicate stays with StarRocks, same as the BE converter which only accepts bare slots
+        Object[][] cases = {
+                {IntegerType.INT, F0, ConstantOperator.createDouble(11.11)},
+                {com.starrocks.type.DateType.DATE, F1, ConstantOperator.createVarchar("2025-01-01")},
+                {com.starrocks.type.FloatType.DOUBLE, F2, ConstantOperator.createFloat(11.11)},
+                {StringType.STRING, F3, ConstantOperator.createDate(LocalDate.parse("2025-01-01").atTime(0, 0))},
+                {IntegerType.INT, F1, ConstantOperator.createBoolean(true)},
+                {IntegerType.INT, F0, ConstantOperator.createBoolean(false)},
+                {VarcharType.VARCHAR, F1, ConstantOperator.createDatetime(LocalDate.parse("2025-01-01").atTime(0, 0))},
+                {com.starrocks.type.BooleanType.BOOLEAN, F4, ConstantOperator.createTinyInt((byte) 0)},
+                {com.starrocks.type.DateType.DATETIME, F5, ConstantOperator.createVarchar("2025-01-01 00:00:00")},
+                {IntegerType.BIGINT, F6, ConstantOperator.createInt(200)},
+                {IntegerType.BIGINT, F8, ConstantOperator.createInt(200)},
+                {IntegerType.BIGINT, F9, ConstantOperator.createInt(10)},
+                {com.starrocks.type.DecimalType.DEFAULT_DECIMAL128, F7, ConstantOperator.createDouble(14.11)},
+        };
+        for (Object[] c : cases) {
+            CastOperator cast = new CastOperator((com.starrocks.type.Type) c[0], (ColumnRefOperator) c[1]);
+            Predicate result = CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, cast, (ConstantOperator) c[2]));
+            Assertions.assertNull(result, "cast to " + c[0] + " on " + ((ColumnRefOperator) c[1]).getName());
+        }
+        Assertions.assertNull(CONVERTER.convert(new IsNullPredicateOperator(false, new CastOperator(IntegerType.BIGINT, F0))));
+        Assertions.assertNull(CONVERTER.convert(new InPredicateOperator(false, new CastOperator(IntegerType.BIGINT, F0),
+                ConstantOperator.createInt(1), ConstantOperator.createInt(2))));
+
+        // CAST(d AS DECIMAL(15,1)) = 1.2 on DECIMAL(15,2): stored 1.16 matches the SQL predicate after
+        // rounding but not a pushed-down d = 1.20, so it must not be pushed; the bare column still is
+        RowType rowType = new RowType(List.of(new DataField(0, "d", new DecimalType(15, 2))));
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+        ColumnRefOperator d = new ColumnRefOperator(0,
+                new com.starrocks.type.DecimalType(PrimitiveType.DECIMAL64, 15, 2), "d", true, false);
+        ConstantOperator lit = ConstantOperator.createDecimal(new BigDecimal("1.2"),
+                new com.starrocks.type.DecimalType(PrimitiveType.DECIMAL64, 15, 1));
+        CastOperator rounding = new CastOperator(new com.starrocks.type.DecimalType(PrimitiveType.DECIMAL64, 15, 1), d);
+        Assertions.assertNull(converter.convert(new BinaryPredicateOperator(BinaryType.EQ, rounding, lit)));
+        assertDecimalLeaf(converter.convert(new BinaryPredicateOperator(BinaryType.EQ, d, lit)), Equal.class, "1.20", 15, 2);
     }
 
     @Test
@@ -454,5 +406,203 @@ public class PaimonPredicateConverterTest {
         ScalarOperator op52 = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, op22.clone());
         Predicate convert2 = CONVERTER.convert(op52);
         Assertions.assertTrue(convert2 == null);
+    }
+
+    private static Predicate convertDecimalPredicate(PrimitiveType srType, int precision, int scale,
+                                                     BinaryType op, ConstantOperator literal) {
+        RowType rowType = new RowType(List.of(new DataField(0, "d", new DecimalType(precision, scale))));
+        ColumnRefOperator col = new ColumnRefOperator(0,
+                new com.starrocks.type.DecimalType(srType, precision, scale), "d", true, false);
+        return new PaimonPredicateConverter(rowType).convert(new BinaryPredicateOperator(op, col, literal));
+    }
+
+    private static void assertDecimalLeaf(Predicate result, Class<?> function, String expected, int precision,
+                                          int scale) {
+        Assertions.assertNotNull(result, "decimal predicate must be pushed down");
+        Assertions.assertTrue(result instanceof LeafPredicate);
+        LeafPredicate leaf = (LeafPredicate) result;
+        Assertions.assertTrue(function.isInstance(leaf.function()));
+        Decimal literal = (Decimal) leaf.literals().get(0);
+        Assertions.assertEquals(precision, literal.precision());
+        Assertions.assertEquals(scale, literal.scale());
+        Assertions.assertEquals(new BigDecimal(expected), literal.toBigDecimal());
+    }
+
+    @Test
+    public void testDecimalColumnPredicateUsesColumnPrecisionAndScale() {
+        Predicate d64 = convertDecimalPredicate(PrimitiveType.DECIMAL64, 15, 2, BinaryType.LT,
+                ConstantOperator.createDecimal(new BigDecimal("5.00"),
+                        new com.starrocks.type.DecimalType(PrimitiveType.DECIMAL64, 15, 2)));
+        assertDecimalLeaf(d64, LessThan.class, "5.00", 15, 2);
+
+        Predicate d32 = convertDecimalPredicate(PrimitiveType.DECIMAL32, 9, 2, BinaryType.EQ,
+                ConstantOperator.createDecimal(new BigDecimal("123.45"),
+                        new com.starrocks.type.DecimalType(PrimitiveType.DECIMAL32, 9, 2)));
+        assertDecimalLeaf(d32, Equal.class, "123.45", 9, 2);
+
+        Predicate d128 = convertDecimalPredicate(PrimitiveType.DECIMAL128, 38, 9, BinaryType.GE,
+                ConstantOperator.createDecimal(new BigDecimal("12345678901234567890.123456789"),
+                        com.starrocks.type.DecimalType.DEFAULT_DECIMAL128));
+        assertDecimalLeaf(d128, GreaterOrEqual.class, "12345678901234567890.123456789", 38, 9);
+    }
+
+    @Test
+    public void testDecimalColumnWithIntegerLiteral() {
+        Predicate result = convertDecimalPredicate(PrimitiveType.DECIMAL64, 15, 2, BinaryType.LT,
+                ConstantOperator.createInt(5));
+        assertDecimalLeaf(result, LessThan.class, "5.00", 15, 2);
+    }
+
+    @Test
+    public void testDecimalLiteralSurvivesPredicateSerialization() throws Exception {
+        // the JNI reader gets the predicate through this serialization; a wrong scale used to become 5e14 here
+        Predicate pushed = convertDecimalPredicate(PrimitiveType.DECIMAL64, 15, 2, BinaryType.GT,
+                ConstantOperator.createDecimal(new BigDecimal("0.05"),
+                        new com.starrocks.type.DecimalType(PrimitiveType.DECIMAL64, 15, 2)));
+        assertDecimalLeaf(pushed, GreaterThan.class, "0.05", 15, 2);
+        Predicate roundTrip = InstantiationUtil.deserializeObject(InstantiationUtil.serializeObject(pushed),
+                getClass().getClassLoader());
+        assertDecimalLeaf(roundTrip, GreaterThan.class, "0.05", 15, 2);
+        InternalRow minValues = GenericRow.of(Decimal.fromBigDecimal(new BigDecimal("0.00"), 15, 2));
+        InternalRow maxValues = GenericRow.of(Decimal.fromBigDecimal(new BigDecimal("0.10"), 15, 2));
+        Assertions.assertTrue(roundTrip.test(100, minValues, maxValues, new GenericArray(new Long[] {0L})));
+
+        Predicate trailingZeros = convertDecimalPredicate(PrimitiveType.DECIMAL64, 15, 2, BinaryType.LT,
+                ConstantOperator.createDecimal(new BigDecimal("5.000"),
+                        new com.starrocks.type.DecimalType(PrimitiveType.DECIMAL64, 15, 3)));
+        assertDecimalLeaf(trailingZeros, LessThan.class, "5.00", 15, 2);
+    }
+
+    @Test
+    public void testDecimalLiteralExceedingColumnPrecisionIsNotPushedDown() {
+        // 21 digits do not fit DECIMAL(15,2); Decimal.fromBigDecimal returns null instead of truncating
+        Predicate result = convertDecimalPredicate(PrimitiveType.DECIMAL64, 15, 2, BinaryType.GT,
+                ConstantOperator.createDecimal(new BigDecimal("100000000000000000000"),
+                        com.starrocks.type.DecimalType.DEFAULT_DECIMAL128));
+        Assertions.assertNull(result);
+        // 13 integer digits is the most DECIMAL(15,2) holds
+        Predicate fits = convertDecimalPredicate(PrimitiveType.DECIMAL64, 15, 2, BinaryType.GT,
+                ConstantOperator.createDecimal(new BigDecimal("9999999999999.99"),
+                        new com.starrocks.type.DecimalType(PrimitiveType.DECIMAL64, 15, 2)));
+        assertDecimalLeaf(fits, GreaterThan.class, "9999999999999.99", 15, 2);
+    }
+
+    @Test
+    public void testDecimalLiteralWiderScaleThanColumnIsNotPushedDown() {
+        Predicate result = convertDecimalPredicate(PrimitiveType.DECIMAL64, 15, 2, BinaryType.LT,
+                ConstantOperator.createDecimal(new BigDecimal("5.005"),
+                        new com.starrocks.type.DecimalType(PrimitiveType.DECIMAL64, 15, 3)));
+        Assertions.assertNull(result);
+    }
+
+    @Test
+    public void testLikePrefixPushdownRejectsWildcardsAndEscapes() {
+        // 'a_c%' also matches abc1 and axc2, so pushing startsWith("a_c") prunes the data files whose
+        // statistics only hold those two and the rows in them go missing
+        Assertions.assertNull(CONVERTER.convert(new LikePredicateOperator(
+                        LikePredicateOperator.LikeType.LIKE, F1, ConstantOperator.createVarchar("a_c%"))),
+                "A single-character wildcard has no prefix form");
+
+        // '\' escapes the character behind it, so the prefix as written is not what the pattern matches
+        Assertions.assertNull(CONVERTER.convert(new LikePredicateOperator(
+                        LikePredicateOperator.LikeType.LIKE, F1, ConstantOperator.createVarchar("a\\_c%"))),
+                "An escaped underscore is a literal underscore, not the two characters as written");
+        Assertions.assertNull(CONVERTER.convert(new LikePredicateOperator(
+                        LikePredicateOperator.LikeType.LIKE, F1, ConstantOperator.createVarchar("abc\\%"))),
+                "An escaped trailing percent sign is a literal, not a wildcard");
+    }
+
+    @Test
+    public void testReversedComparisonsAndLiteralCasts() {
+        PredicateBuilder builder = new PredicateBuilder(new RowType(DATA_FIELDS));
+        // Reversed comparisons commute cleanly to column-on-left.
+        Assertions.assertEquals(builder.greaterThan(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.LT, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.greaterOrEqual(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.LE, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.lessThan(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.GT, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.lessOrEqual(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.GE, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.equal(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.notEqual(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.NE, ConstantOperator.createInt(5), F0)));
+
+        // Unresolved CAST on a literal must not be stripped: CAST(CAST(2 AS BOOLEAN) AS INT) is 1, not 2.
+        CastOperator nestedCast = new CastOperator(IntegerType.INT,
+                new CastOperator(com.starrocks.type.BooleanType.BOOLEAN, ConstantOperator.createInt(2)));
+        ScalarOperator castEq = new BinaryPredicateOperator(BinaryType.EQ, F0, nestedCast);
+        Assertions.assertNull(CONVERTER.convert(castEq));
+
+        // Nested AND/OR with an unsupported child: keep safe over-approximation for AND, drop whole OR.
+        ScalarOperator eq1 = new BinaryPredicateOperator(BinaryType.EQ, F0, ConstantOperator.createInt(1));
+        ScalarOperator eq2 = new BinaryPredicateOperator(BinaryType.EQ, F0, ConstantOperator.createInt(2));
+        ScalarOperator andInsideOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, eq1, castEq), eq2);
+        Assertions.assertEquals(PredicateBuilder.or(builder.equal(0, 1), builder.equal(0, 2)),
+                CONVERTER.convert(andInsideOr));
+        ScalarOperator orWithUnsupported = new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR, eq1, castEq);
+        Assertions.assertNull(CONVERTER.convert(orWithUnsupported));
+    }
+
+    @Test
+    public void testNullLiteralsRemainResidual() {
+        for (ColumnRefOperator column : List.of(F0, F1, F2, F3, F4, F5, F6, F7, F8, F9)) {
+            ConstantOperator nullValue = ConstantOperator.createNull(column.getType());
+            Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, column, nullValue)));
+            Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, nullValue, column)));
+            Assertions.assertNull(CONVERTER.convert(new InPredicateOperator(false, column, nullValue)));
+            Assertions.assertNull(CONVERTER.convert(new InPredicateOperator(true, column, nullValue)));
+        }
+        Assertions.assertNull(CONVERTER.convert(new CallOperator(
+                "starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(F1, ConstantOperator.createNull(VarcharType.VARCHAR)))));
+        Assertions.assertTrue(CONVERTER.convert(new IsNullPredicateOperator(false, F0)) instanceof LeafPredicate);
+    }
+
+    @Test
+    public void testStartsWithAndNegation() {
+        PredicateBuilder builder = new PredicateBuilder(new RowType(DATA_FIELDS));
+        // Direct starts_with accepts literal prefixes including '_' and '\' without LIKE wildcard semantics.
+        Predicate startsWith = CONVERTER.convert(new CallOperator(
+                "starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(F1, ConstantOperator.createVarchar("a_c\\"))));
+        Assertions.assertEquals(builder.startsWith(1, BinaryString.fromString("a_c\\")), startsWith);
+
+        var prefix = ConstantOperator.createVarchar("us");
+        var call = new CallOperator("starts_with", com.starrocks.type.BooleanType.BOOLEAN, List.of(F1, prefix));
+        Assertions.assertNull(CONVERTER.convert(new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, call)));
+        Assertions.assertNull(CONVERTER.convert(new CallOperator("starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(F0, prefix))));
+        Assertions.assertNull(CONVERTER.convert(new CallOperator("starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(F1, ConstantOperator.createInt(1)))));
+        var charConverter = new PaimonPredicateConverter(new RowType(List.of(new DataField(1, "f1", DataTypes.CHAR(5)))));
+        Assertions.assertNull(charConverter.convert(call));
+        var supported = new BinaryPredicateOperator(BinaryType.EQ, F0, ConstantOperator.createInt(1));
+        var residual = new BinaryPredicateOperator(BinaryType.EQ, F0, new CastOperator(IntegerType.INT, prefix));
+        for (var type : List.of(CompoundPredicateOperator.CompoundType.AND, CompoundPredicateOperator.CompoundType.OR)) {
+            var partial = new CompoundPredicateOperator(type, supported, residual);
+            Assertions.assertNull(CONVERTER.convert(
+                    new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, partial)));
+        }
+    }
+
+    @Test
+    public void testUnknownColumnsAndIncompatibleLiteralsAreResidual() {
+        var missing = new ColumnRefOperator(23, VarcharType.VARCHAR, "missing", true);
+        var prefix = ConstantOperator.createVarchar("us%");
+        Assertions.assertNull(CONVERTER.convert(new IsNullPredicateOperator(false, missing)));
+        Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, prefix, missing)));
+        Assertions.assertNull(CONVERTER.convert(new InPredicateOperator(false, missing, prefix)));
+        Assertions.assertNull(CONVERTER.convert(new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, missing, prefix)));
+        Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, F0, prefix)));
+        Assertions.assertNull(CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, prefix, F1)));
+        Assertions.assertNull(CONVERTER.convert(new LargeInPredicateOperator("1,2", List.of(1, 2), 2, false,
+                IntegerType.INT, List.of(F0))));
+        var ltz = new PaimonPredicateConverter(new RowType(List.of(new DataField(5, "f5", new LocalZonedTimestampType(3)))));
+        Assertions.assertNull(ltz.convert(new BinaryPredicateOperator(BinaryType.EQ, F5,
+                ConstantOperator.createDatetime(LocalDate.of(2026, 1, 1).atStartOfDay()))));
     }
 }

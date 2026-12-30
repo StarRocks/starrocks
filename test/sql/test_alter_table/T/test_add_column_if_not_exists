@@ -1,0 +1,66 @@
+-- name: test_add_column_if_not_exists
+CREATE DATABASE test_add_column_if_not_exists_${uuid0};
+
+USE test_add_column_if_not_exists_${uuid0};
+
+CREATE TABLE t (
+    k INT NOT NULL,
+    existing INT DEFAULT "5"
+) DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+
+INSERT INTO t(k) VALUES (1);
+
+ALTER TABLE t ADD COLUMN IF NOT EXISTS Existing BIGINT DEFAULT "99" FIRST;
+
+ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT DEFAULT "7" AFTER k;
+
+function: wait_alter_table_finish()
+
+ALTER TABLE t ADD COLUMN IF NOT EXISTS A BIGINT DEFAULT "99" FIRST;
+
+ALTER TABLE t ADD COLUMN IF NOT EXISTS (
+    existing INT DEFAULT "99", b INT DEFAULT "8", c INT DEFAULT "9", B BIGINT DEFAULT "88"
+);
+
+function: wait_alter_table_finish()
+
+ALTER TABLE t
+    ADD COLUMN IF NOT EXISTS d INT DEFAULT "10" AFTER b,
+    ADD COLUMN IF NOT EXISTS D BIGINT DEFAULT "11" FIRST,
+    ADD COLUMN IF NOT EXISTS existing BIGINT DEFAULT "12" AFTER k;
+
+function: wait_alter_table_finish()
+
+ALTER TABLE t ADD COLUMN IF NOT EXISTS (
+    existing INT DEFAULT "99", b INT DEFAULT "8", c INT DEFAULT "9", B BIGINT DEFAULT "88"
+);
+
+ALTER TABLE t
+    ADD COLUMN IF NOT EXISTS d INT DEFAULT "10" AFTER b,
+    ADD COLUMN IF NOT EXISTS D BIGINT DEFAULT "11" FIRST,
+    ADD COLUMN IF NOT EXISTS existing BIGINT DEFAULT "12" AFTER k;
+
+INSERT INTO t(k) VALUES (2);
+
+SELECT COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION
+FROM information_schema.columns
+WHERE TABLE_SCHEMA = 'test_add_column_if_not_exists_${uuid0}' AND TABLE_NAME = 't'
+ORDER BY ORDINAL_POSITION;
+
+SELECT k, existing, a, b, c, d FROM t ORDER BY k;
+
+ALTER TABLE t ADD COLUMN existing INT;
+
+ALTER TABLE t ADD COLUMN IF NOT EXISTS existing INT DEFAULT "invalid";
+
+ALTER TABLE t ADD COLUMN IF NOT EXISTS existing INT AFTER missing_column;
+
+ALTER TABLE t ADD COLUMN IF NOT EXISTS existing INT PROPERTIES ("bloom_filter_columns" = "k");
+
+ALTER TABLE t ADD COLUMN IF NOT EXISTS existing INT PROPERTIES ("bloom_filter_columns" = "k");
+
+SELECT k, existing, a, b, c, d FROM t ORDER BY k;
+
+DROP DATABASE test_add_column_if_not_exists_${uuid0};

@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "StarRocks テーブル設計の原則: カラムナストレージ、ソートキー、データ編成、およびクエリパフォーマンス最適化。"
 sidebar_position: 10
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # テーブル概要
@@ -149,6 +150,8 @@ StarRocks は組み込みのインデックスを提供しており、プレフ�
 - [CREATE TABLE AS SELECT](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_AS_SELECT.md)
 - [CREATE TABLE LIKE](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_LIKE.md)
 - [DROP TABLE](../sql-reference/sql-statements/table_bucket_part_index/DROP_TABLE.md)
+
+`CREATE TEMPORARY TABLE` と一時 CTAS は、`DUPLICATE KEY` テーブルで[実験的なネイティブ GEO 値列](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#実験的なネイティブ-geo-列)をサポートします。
 
 :::note
 

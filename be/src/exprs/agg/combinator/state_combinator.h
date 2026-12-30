@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <fmt/format.h>
+
 #include <memory>
 #include <string>
 #include <utility>
@@ -24,9 +26,10 @@
 #include "column/column_viewer.h"
 #include "common/status.h"
 #include "exprs/agg/aggregate.h"
+#include "exprs/agg/aggregate_factory.h"
 #include "exprs/agg/aggregate_state_allocator.h"
 #include "exprs/function_context.h"
-#include "runtime/agg_state_desc.h"
+#include "types/agg_state_desc.h"
 
 namespace starrocks {
 
@@ -39,14 +42,20 @@ public:
             : _agg_state_desc(std::move(agg_state_desc)),
               _intermediate_type(std::move(intermediate_type)),
               _arg_nullables(std::move(arg_nullables)) {
-        _function = AggStateDesc::get_agg_state_func(&_agg_state_desc);
+        _function = get_aggregate_function(_agg_state_desc);
         VLOG_ROW << "StateCombinator constructor:" << _agg_state_desc.debug_string();
     }
 
     virtual ~StateCombinator() = default;
 
     // prepare the state combinator
-    virtual Status prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) { return Status::OK(); }
+    virtual Status prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
+        if (_function == nullptr) {
+            return Status::InternalError(fmt::format("State combinator fails to get the nested agg func: {}",
+                                                     _agg_state_desc.debug_string()));
+        }
+        return Status::OK();
+    }
 
     // close the state combinator
     virtual Status close(FunctionContext* context, FunctionContext::FunctionStateScope scope) { return Status::OK(); }

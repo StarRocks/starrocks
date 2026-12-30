@@ -55,6 +55,7 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Replica.ReplicaState;
 import com.starrocks.catalog.SchemaInfo;
+import com.starrocks.catalog.SyncMvDefinitionRecord;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletInvertedIndex;
@@ -74,8 +75,11 @@ import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.SelectAnalyzer;
+import com.starrocks.sql.analyzer.SyncMvResolution;
 import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.OriginStatement;
@@ -85,7 +89,6 @@ import com.starrocks.sql.ast.expression.ExprSubstitutionMap;
 import com.starrocks.sql.ast.expression.ExprSubstitutionVisitor;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.optimizer.rule.mv.MVUtils;
 import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AgentTask;
@@ -94,7 +97,6 @@ import com.starrocks.task.AgentTaskQueue;
 import com.starrocks.task.AlterReplicaTask;
 import com.starrocks.task.CreateReplicaTask;
 import com.starrocks.thrift.TColumn;
-import com.starrocks.thrift.TDescriptorTable;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TStorageType;
@@ -120,6 +122,7 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 /**
  * Version 2 of RollupJob.
@@ -169,13 +172,16 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
     protected long watershedTxnId = -1;
     @SerializedName(value = "viewDefineSql")
     private String viewDefineSql;
+    @SerializedName(value = "syncMvRecord")
+    private SyncMvDefinitionRecord syncMvRecord;
     @SerializedName(value = "isColocateMVIndex")
     protected boolean isColocateMVIndex = false;
 
     private Expr whereClause;
 
     // save all create rollup tasks
-    private AgentBatchTask rollupBatchTask = new AgentBatchTask();
+    // Package-private so same-package tests can verify the leader-handoff reset without reflection.
+    AgentBatchTask rollupBatchTask = new AgentBatchTask();
 
     // runtime variable for synchronization between cancel and runPendingJob
     private MarkedCountDownLatch<Long, Long> createReplicaLatch = null;
@@ -185,6 +191,23 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
     // for deserialization
     public RollupJobV2() {
         super(JobType.ROLLUP);
+    }
+
+    @Override
+    protected void resetTransientState() {
+        // WAITING_TXN -> RUNNING is deliberately not journaled; map it back so the re-elected
+        // leader re-enters runWaitingTxnJob and re-sends every AlterReplicaTask.
+        if (jobState == JobState.RUNNING) {
+            jobState = JobState.WAITING_TXN;
+        }
+        // runWaitingTxnJob APPENDS to the batch - see SchemaChangeJobV2 for the double-add hazard.
+        rollupBatchTask = new AgentBatchTask();
+        createReplicaLatch = null;
+        waitingCreatingReplica.set(false);
+        isCancelling.set(false);
+        if (jobState == JobState.PENDING) {
+            watershedTxnId = -1;
+        }
     }
 
     public RollupJobV2(long jobId, long dbId, long tableId, String tableName, long timeoutMs,
@@ -247,6 +270,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         this.origStmt = job.origStmt;
         this.watershedTxnId = job.watershedTxnId;
         this.viewDefineSql = job.viewDefineSql;
+        this.syncMvRecord = job.syncMvRecord;
         this.isColocateMVIndex = job.isColocateMVIndex;
     }
 
@@ -264,6 +288,14 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
 
     public String getRollupIndexName() {
         return rollupIndexName;
+    }
+
+    public SyncMvDefinitionRecord getSyncMvRecord() {
+        return syncMvRecord;
+    }
+
+    public void setSyncMvRecord(SyncMvDefinitionRecord syncMvRecord) {
+        this.syncMvRecord = syncMvRecord;
     }
 
     @VisibleForTesting
@@ -345,6 +377,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
                         .setStorageType(TStorageType.COLUMN)
                         .setBloomFilterColumnNames(tbl.getBfColumnIds())
                         .setBloomFilterFpp(tbl.getBfFpp())
+                        .setZstdCompressionColumns(tbl.getZstdCompressionColumnIds(), tbl.getZstdCompressionPageSizes())
                         .setIndexes(OlapTable.getIndexesBySchema(tbl.getCopiedIndexes(), rollupSchema))
                         .setSortKeyIndexes(null) // Rollup tablets does not have sort key
                         .setSortKeyUniqueIds(null)
@@ -437,6 +470,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
                     GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionIDGenerator().getNextTransactionId();
             final OlapTable finalTbl = tbl;
             persistStateChange(this, JobState.WAITING_TXN, () -> addRollupIndexToCatalog(finalTbl));
+            checkRollupIndexUsable(tbl.getIndexMetaByMetaId(rollupIndexMetaId), rollupIndexName);
         }
 
         span.setAttribute("watershedTxnId", this.watershedTxnId);
@@ -462,9 +496,39 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         Preconditions.checkNotNull(indexMeta);
         indexMeta.setDbId(dbId);
         indexMeta.setViewDefineSql(viewDefineSql);
+        indexMeta.setSyncMvRecord(syncMvRecord);
         indexMeta.setColocateMVIndex(isColocateMVIndex);
         indexMeta.setWhereClause(whereClause);
-        tbl.rebuildFullSchema();
+        tbl.resolveSyncMvDefinition(rollupIndexMetaId);
+    }
+
+    // A synchronous MV whose registered definition is not usable cannot be built; a plain rollup always can.
+    static void checkRollupIndexUsable(MaterializedIndexMeta indexMeta, String rollupIndexName)
+            throws AlterCancelException {
+        if (!indexMeta.isSyncMvUsable()) {
+            throw new AlterCancelException(String.format("Synchronous materialized view %s cannot be built: %s",
+                    rollupIndexName, indexMeta.getSyncMvReason()));
+        }
+    }
+
+    // Analyzes copies of the registered index: its expressions stay unbound to the slots of any job.
+    static AlterReplicaTask.RollupJobV2Params analyzeRegisteredRollupIndex(OlapTable tbl,
+                                                                           MaterializedIndexMeta indexMeta,
+                                                                           String dbFullName)
+            throws AlterCancelException {
+        List<Column> columns = new ArrayList<>();
+        for (Column column : indexMeta.getSchema()) {
+            if (column.getDefineExpr() == null) {
+                columns.add(column);
+            } else {
+                Column copy = new Column(column);
+                copy.setDefineExpr(ExprUtils.rewriteStructFieldSlotRefs(column.getDefineExpr().clone()));
+                columns.add(copy);
+            }
+        }
+        Expr where = indexMeta.getWhereClause() == null ? null
+                : ExprUtils.rewriteStructFieldSlotRefs(indexMeta.getWhereClause().clone());
+        return analyzeAndCreateRollupJobV2Params(tbl, columns, where, dbFullName, indexMeta.getSyncMvRecord());
     }
 
     public static Expr analyzeExpr(SelectAnalyzer.RewriteAliasVisitor visitor,
@@ -494,7 +558,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         }
         Expr newExpr = ExprSubstitutionVisitor.rewrite(defineExpr, smap);
         newExpr = newExpr.accept(visitor, null);
-        newExpr = ExprUtils.analyzeAndCastFold(newExpr);
+        newExpr = ExprUtils.analyzeAndCastFold(newExpr, SyncMvResolution::checkAllowedFunctions);
         Type newType = newExpr.getType();
         if (!type.isFullyCompatible(newType)) {
             newExpr = new CastExpr(type, newExpr);
@@ -502,11 +566,22 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         return newExpr;
     }
 
-    // DB lock should be hold already
+    // DB lock should be hold already. The expressions are analyzed and folded as ROOT in the fixed context of
+    // the definition, with the sql_mode it was recorded under, whatever session or daemon runs the job.
     public static AlterReplicaTask.RollupJobV2Params analyzeAndCreateRollupJobV2Params(OlapTable tbl,
                                                                                        List<Column> rollupSchema,
                                                                                        Expr whereClause,
-                                                                                       String dbFullName)
+                                                                                       String dbFullName,
+                                                                                       @Nullable SyncMvDefinitionRecord record)
+            throws AlterCancelException {
+        long sqlMode = record == null ? SqlModeHelper.MODE_DEFAULT : record.getSqlMode();
+        try (var guard = CreateSyncMVStmtAnalyzer.buildDefinitionContext(sqlMode, dbFullName, null).bindScope()) {
+            return createRollupJobV2Params(tbl, rollupSchema, whereClause, dbFullName);
+        }
+    }
+
+    private static AlterReplicaTask.RollupJobV2Params createRollupJobV2Params(OlapTable tbl, List<Column> rollupSchema,
+                                                                              Expr whereClause, String dbFullName)
             throws AlterCancelException {
         DescriptorTable descTable = new DescriptorTable();
         TupleDescriptor tupleDesc = descTable.createTupleDescriptor();
@@ -561,7 +636,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         // sourceScope must be set null tableName for its Field in RelationFields
         // because we hope slotRef can not be resolved in sourceScope but can be
         // resolved in outputScope to force to replace the node using outputExprs.
-        SelectAnalyzer.RewriteAliasVisitor visitor = MVUtils.buildRewriteAliasVisitor(ConnectContext.buildInner(),
+        SelectAnalyzer.RewriteAliasVisitor visitor = MVUtils.buildRewriteAliasVisitor(ConnectContext.get(),
                 tbl, tableName, outputExprs);
         for (Column column : rollupColumns) {
             if (column.getDefineExpr() == null) {
@@ -642,13 +717,14 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         // initially, rollup index id and rollup index meta id are the same
         long rollupIndexId = rollupIndexMetaId;
         Map<Long, List<TColumn>> indexToThriftColumns = new HashMap<>();
-        Optional<TDescriptorTable> tDescTable = Optional.empty();
         try (AutoCloseableLock ignore =
                 new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()), LockType.READ)) {
             Preconditions.checkState(tbl.getState() == OlapTableState.ROLLUP);
+            MaterializedIndexMeta indexMeta = tbl.getIndexMetaByMetaId(rollupIndexMetaId);
+            checkRollupIndexUsable(indexMeta, rollupIndexName);
             // only needs to analyze once
             AlterReplicaTask.RollupJobV2Params rollupJobV2Params =
-                    analyzeAndCreateRollupJobV2Params(tbl, rollupSchema, whereClause, db.getFullName());
+                    analyzeRegisteredRollupIndex(tbl, indexMeta, db.getFullName());
             for (Map.Entry<Long, MaterializedIndex> entry : this.physicalPartitionIdToRollupIndex.entrySet()) {
                 long partitionId = entry.getKey();
                 PhysicalPartition partition = tbl.getPhysicalPartition(partitionId);
@@ -668,7 +744,18 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
                     if (baseTColumn == null) {
                         baseTColumn = tbl.getIndexMetaByMetaId(baseIndexMetaId).getSchema()
                                 .stream()
-                                .map(Column::toThrift)
+                                .map(column -> {
+                                    TColumn tColumn = column.toThrift();
+                                    // BE rebuilds the base schema from these and diffs it against the
+                                    // rollup schema above, which does carry the per-column ZSTD fields.
+                                    // A base that reads as "no ZSTD" is a difference that is not there,
+                                    // and an otherwise linkable rollup rewrites all the data instead.
+                                    // Only those fields are filled in: is_bloom_filter_column and
+                                    // has_bitmap_index have the same effect here and predate this feature.
+                                    column.setIndexFlag(tColumn, List.of(), null,
+                                            tbl.getZstdCompressionColumnIds(), tbl.getZstdCompressionPageSizes());
+                                    return tColumn;
+                                })
                                 .collect(Collectors.toList());
                         indexToThriftColumns.put(baseIndexMetaId, baseTColumn);
                     }
@@ -780,6 +867,9 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
     }
 
     private void onFinished(OlapTable tbl) {
+        // Invalidate lock-free plans first: they read the versions their copies recorded and resolve the layout later,
+        // so a plan that finds the new index has to fail validation and be planned again.
+        tbl.lastSchemaUpdateTime.set(System.nanoTime());
         for (Partition partition : tbl.getPartitions()) {
             for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
                 MaterializedIndex rollupIndex = physicalPartition.getLatestIndex(rollupIndexMetaId);
@@ -793,7 +883,6 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
             }
         }
         tbl.rebuildFullSchema();
-        tbl.lastSchemaUpdateTime.set(System.nanoTime());
     }
 
     @Override
@@ -803,8 +892,11 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
             // If waitingCreatingReplica == false, we will assume that
             // cancel thread will get the object lock very quickly.
             if (waitingCreatingReplica.get()) {
-                Preconditions.checkState(createReplicaLatch != null);
-                createReplicaLatch.countDownToZero(new Status(TStatusCode.OK, ""));
+                // No latch means the wait has ended since, and the job was reset or pruned.
+                MarkedCountDownLatch<Long, Long> latch = createReplicaLatch;
+                if (latch != null) {
+                    latch.countDownToZero(new Status(TStatusCode.OK, ""));
+                }
             }
             synchronized (this) {
                 return cancelInternal(errMsg);
@@ -1011,9 +1103,10 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         info.add(watershedTxnId);
         info.add(jobState.name());
         info.add(errMsg);
-        // progress
-        if (jobState == JobState.RUNNING && rollupBatchTask.getTaskNum() > 0) {
-            info.add(rollupBatchTask.getFinishedTaskNum() + "/" + rollupBatchTask.getTaskNum());
+        // progress. Read once: this runs without the job lock, and pruning the done job replaces the batch.
+        AgentBatchTask batchTask = rollupBatchTask;
+        if (jobState == JobState.RUNNING && batchTask.getTaskNum() > 0) {
+            info.add(batchTask.getFinishedTaskNum() + "/" + batchTask.getTaskNum());
         } else {
             info.add(FeConstants.NULL_STRING);
         }
@@ -1042,15 +1135,16 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         return physicalPartitionIdToRollupIndex;
     }
 
-    private void setColumnsDefineExpr(Map<String, Expr> columnNameToDefineExpr) {
-        for (Map.Entry<String, Expr> entry : columnNameToDefineExpr.entrySet()) {
-            for (Column column : rollupSchema) {
-                if (column.getName().equalsIgnoreCase(entry.getKey())) {
-                    column.setDefineExpr(entry.getValue());
-                    break;
-                }
-            }
-        }
+    /**
+     * Drops the per-tablet data of a done job, which stays in memory only for SHOW ALTER. getInfo reads none of it.
+     */
+    @Override
+    public void pruneMeta() {
+        physicalPartitionIdToRollupIndex = Maps.newHashMap();
+        physicalPartitionIdToBaseRollupTabletIdMap = Maps.newHashMap();
+        rollupBatchTask = new AgentBatchTask();
+        // A cancel in PENDING or a replica creation timeout leaves a mark for every replica not created.
+        createReplicaLatch = null;
     }
 
     @Override
@@ -1058,21 +1152,6 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         if (this.rollupBatchTask == null) {
             this.rollupBatchTask = new AgentBatchTask();
         }
-
-        // analyze define stmt
-        if (origStmt == null) {
-            return;
-        }
-
-        if (jobState != JobState.PENDING) {
-            return;
-        }
-
-        Map<String, Expr> columnNameToDefineExpr = MetaUtils.parseColumnNameToDefineExpr(origStmt);
-        if (columnNameToDefineExpr.containsKey(CreateSyncMVStmt.WHERE_PREDICATE_COLUMN_NAME)) {
-            whereClause = columnNameToDefineExpr.get(CreateSyncMVStmt.WHERE_PREDICATE_COLUMN_NAME);
-        }
-        setColumnsDefineExpr(columnNameToDefineExpr);
     }
 
     @Override

@@ -1,0 +1,41 @@
+-- name: test_decimal128_multiply
+-- DECIMAL128 multiply with each operand shape (column * constant, constant * column, column * column),
+-- nullable operands and overflow, in the default overflow mode and under ERROR_IF_OVERFLOW.
+create database test_decimal128_multiply_${uuid0};
+use test_decimal128_multiply_${uuid0};
+CREATE TABLE t (
+  k int,
+  d decimal(20,3) NOT NULL,
+  dn decimal(20,3),
+  big decimal(38,0)
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ('replication_num' = '1');
+INSERT INTO t VALUES
+  (1, 1.500, NULL, 10000000000000000000),
+  (2, -2.250, 4.000, -3),
+  (3, 0.000, -1.125, 99999999999999999999999999999999999999),
+  (4, 12345678901234567.891, 0.001, NULL);
+
+select k, d * 2, 2 * d, d * -3 from t order by k;
+select k, d * dn, dn * d, dn * dn from t order by k;
+select k, d * cast(1.5 as decimal(20,3)), cast(-0.001 as decimal(20,3)) * dn from t order by k;
+select k, big * 2, 2 * big, big * dn from t order by k;
+select count(t.a), sum(t.a) from (select d * 2 as a from t) as t;
+
+CREATE TABLE t_many (
+  k int NOT NULL,
+  d decimal(20,3) NOT NULL
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 3
+PROPERTIES ('replication_num' = '1');
+INSERT INTO t_many SELECT g, g * 1.137 FROM table(generate_series(1, 100000)) t(g);
+select count(t.a), sum(t.a), min(t.a), max(t.a) from (select d * 2 as a from t_many) as t;
+select sum(d * d), sum(d * k) from t_many;
+
+set sql_mode = 'ERROR_IF_OVERFLOW';
+select k, d * 2, d * dn from t order by k;
+select k, big * 2 from t where k <> 3 order by k;
+select k, big * 2 from t where k = 3;

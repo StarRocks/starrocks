@@ -19,11 +19,12 @@ import com.google.common.io.BaseEncoding;
 import com.starrocks.sql.ast.AstVisitor;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.ParsingException;
+import com.starrocks.type.Type;
 import com.starrocks.type.VarbinaryType;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Objects;
 import javax.validation.constraints.NotNull;
 
 import static com.starrocks.sql.parser.ErrorMsgProxy.PARSER_ERROR_MSG;
@@ -134,6 +135,12 @@ public class VarBinaryLiteral extends LiteralExpr {
         return BaseEncoding.base16().encode(value);
     }
 
+    // The BE buckets a VARBINARY row by the CRC32 of its raw bytes, so hash the bytes, not their hex text.
+    @Override
+    public ByteBuffer getHashValue(Type type) {
+        return ByteBuffer.wrap(value);
+    }
+
     @Override
     public long getLongValue() {
         return 0;
@@ -154,7 +161,8 @@ public class VarBinaryLiteral extends LiteralExpr {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), value);
+        // equals() compares only the bytes (Expr.equals ignores the type), so hash only the bytes
+        return Arrays.hashCode(value);
     }
 
     @Override

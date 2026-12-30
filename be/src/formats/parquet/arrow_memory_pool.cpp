@@ -25,6 +25,7 @@ static uint8_t* const kZeroSizeArea = reinterpret_cast<uint8_t*>(&zero_size_area
 ArrowMemoryPool::Status ArrowMemoryPool::Allocate(int64_t size, int64_t alignment, uint8_t** out) {
     if (size == 0) {
         *out = kZeroSizeArea;
+        return Status::OK();
     }
     // On Linux (and other systems), posix_memalign() does not modify memptr on failure.
     if (posix_memalign(reinterpret_cast<void**>(out), alignment, size)) {

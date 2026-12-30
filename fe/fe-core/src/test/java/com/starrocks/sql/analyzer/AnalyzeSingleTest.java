@@ -507,6 +507,13 @@ public class AnalyzeSingleTest {
     public void testDual() {
         analyzeSuccess("select 1,2,3 from dual");
         analyzeFail("select * from dual", "No tables used");
+        // Without any FROM clause SELECT * expanded to the hidden column of the dual row
+        analyzeFail("select *", "No tables used");
+        analyzeFail("select *, 1", "No tables used");
+        analyzeFail("select count(*) from (select *) t", "No tables used");
+        analyzeSuccess("select 1, 2");
+        analyzeSuccess("select count(*)");
+        analyzeSuccess("select * from (select 1 a) t");
     }
 
     @Test
@@ -626,11 +633,10 @@ public class AnalyzeSingleTest {
     public void testSetVar() {
         StatementBase statementBase = analyzeSuccess("SELECT /*+ SET_VAR(time_zone='Asia/Shanghai') */ " +
                 "current_timestamp() AS time");
-        SelectRelation selectRelation = (SelectRelation) ((QueryStatement) statementBase).getQueryRelation();
+        ((QueryStatement) statementBase).getQueryRelation();
         Assertions.assertEquals("Asia/Shanghai", statementBase.getAllQueryScopeHints().get(0).getValue().get("time_zone"));
 
         statementBase = analyzeSuccess("select /*+ SET_VAR(broadcast_row_limit=1) */ * from t0");
-        selectRelation = (SelectRelation) ((QueryStatement) statementBase).getQueryRelation();
         Assertions.assertEquals("1", statementBase.getAllQueryScopeHints().get(0).getValue().get("broadcast_row_limit"));
 
         SubmitTaskStmt stmt = (SubmitTaskStmt) analyzeSuccess("submit /*+ SET_VAR(broadcast_row_limit=1) */ task as " +
@@ -845,5 +851,24 @@ public class AnalyzeSingleTest {
         analyzeSuccess("select v1 /*    a*/ from t0");
         analyzeSuccess("select v1 /*abc    '中文\n'*/ from t0");
         analyzeSuccess("select /*+ SET_VAR ('abc' = 'abc')*/ v1  from t0");
+    }
+
+    // PARTITION (column = value) is not resolved when reading a table: it used to read no partition of a partitioned
+    // table and every row of an unpartitioned one, without an error.
+    @Test
+    public void testKeyPartitionFormIsRejectedWhenReadingATable() {
+        String error = "PARTITION (column = value) is not supported when reading table";
+        analyzeFail("select * from tp partition (c1 = 1)", error + " 'tp'");
+        analyzeFail("select count(*) from tp partition (c1 = 15)", error);
+        analyzeFail("select * from tp partition (no_such_col = 1)", error);
+        analyzeFail("select * from tp partition (c1 = 'notanint')", error);
+        analyzeFail("select * from t0 partition (v1 = 1)", error + " 't0'");
+        analyzeFail("select * from t0 join tp partition (c1 = 1) on v1 = c1", error + " 'tp'");
+        analyzeFail("select * from t0 where v1 in (select c1 from tp partition (c1 = 1))", error);
+        analyzeFail("insert into t0 select c1, c2, c3 from tp partition (c1 = 1)", error);
+
+        analyzeSuccess("select * from tp partition (p1)");
+        analyzeSuccess("select * from tp partitions (p1, p2)");
+        analyzeSuccess("select * from tp where c1 = 1");
     }
 }

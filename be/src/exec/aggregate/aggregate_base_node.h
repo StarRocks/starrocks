@@ -28,11 +28,13 @@ public:
     ~AggregateBaseNode() override;
     Status init(const TPlanNode& tnode, RuntimeState* state = nullptr) override;
     void close(RuntimeState* state) override;
-    void push_down_join_runtime_filter(RuntimeState* state, RuntimeFilterProbeCollector* collector) override;
     void push_down_tuple_slot_mappings(RuntimeState* state,
                                        const std::vector<TupleSlotMapping>& parent_mappings) override;
 
 protected:
+    // Ordered spill requires sortable keys; partitionwise spill can also handle keys such as MAP.
+    bool _group_by_keys_support_orderby() const;
+
     const TPlanNode& _tnode;
     // _group_by_expr_ctxs used by the pipeline execution engine to push down rf to children nodes before
     // pipeline decomposition.

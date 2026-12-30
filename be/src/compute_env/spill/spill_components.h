@@ -16,6 +16,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <queue>
 
 #include "base/concurrency/race_detect.h"
@@ -95,8 +96,6 @@ public:
 
     virtual Status acquire_stream(const SpillPartitionInfo* partition, std::shared_ptr<SpillInputStream>* stream) = 0;
 
-    virtual void cancel() = 0;
-
     virtual void get_spill_partitions(std::vector<const SpillPartitionInfo*>* partitions) = 0;
 
     template <class T>
@@ -115,6 +114,9 @@ protected:
     std::atomic_uint64_t _running_flush_tasks{};
 
     FlushAllCallBack _flush_all_callback;
+    // Guards _flush_all_callback. The thread installing it and the thread completing the last
+    // in-flight flush reach it at the same time; see SpillerWriter::_decrease_running_flush_tasks().
+    std::mutex _flush_all_callback_mutex;
 };
 
 class RawSpillerWriter final : public SpillerWriter {
@@ -145,7 +147,10 @@ public:
 
     Status set_flush_all_call_back(FlushAllCallBack callback) override {
         _running_flush_tasks++;
-        _flush_all_callback = std::move(callback);
+        {
+            std::lock_guard<std::mutex> guard(_flush_all_callback_mutex);
+            _flush_all_callback = std::move(callback);
+        }
         return _decrease_running_flush_tasks();
     }
 
@@ -168,8 +173,6 @@ public:
     Status acquire_stream(std::shared_ptr<SpillInputStream>* stream) override;
 
     Status acquire_stream(const SpillPartitionInfo* partition, std::shared_ptr<SpillInputStream>* stream) override;
-
-    void cancel() override {}
 
     void get_spill_partitions(std::vector<const SpillPartitionInfo*>* partitions) override {}
 
@@ -244,7 +247,10 @@ public:
 
     Status set_flush_all_call_back(FlushAllCallBack callback) override {
         _running_flush_tasks++;
-        _flush_all_callback = std::move(callback);
+        {
+            std::lock_guard<std::mutex> guard(_flush_all_callback_mutex);
+            _flush_all_callback = std::move(callback);
+        }
         return _decrease_running_flush_tasks();
     }
 
@@ -262,8 +268,6 @@ public:
     void reset_partition(const std::vector<const SpillPartitionInfo*>& partitions);
 
     void reset_partition(RuntimeState* state, size_t num_partitions);
-
-    void cancel() override {}
 
     void shuffle(std::vector<uint32_t>& dst, const SpillHashColumn* hash_column);
 

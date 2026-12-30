@@ -76,5 +76,14 @@ public:
      */
     template <LogicalType Type>
     DEFINE_VECTORIZED_FN(bitNot);
+
+    /**
+     * Number of bits set to one in the two's complement representation of the argument.
+     * @tparam : TYPE_TINYINT, TYPE_SMALLINT, TYPE_INT, TYPE_BIGINT, TYPE_LARGEINT
+     * @param: [TypeColumn]
+     * @return: IntColumn
+     */
+    template <LogicalType Type>
+    DEFINE_VECTORIZED_FN(bitCount);
 };
 } // namespace starrocks

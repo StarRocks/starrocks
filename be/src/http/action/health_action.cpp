@@ -37,17 +37,24 @@
 #include <sstream>
 #include <string>
 
+#include "common/config_http_fwd.h"
 #include "common/tracer.h"
-#include "http/http_channel.h"
-#include "http/http_headers.h"
-#include "http/http_request.h"
-#include "http/http_status.h"
+#include "platform/http/http_channel.h"
+#include "platform/http/http_headers.h"
+#include "platform/http/http_request.h"
+#include "platform/http/http_status.h"
 
 namespace starrocks {
 
 const static std::string HEADER_JSON = "application/json";
 
 HealthAction::HealthAction(ExecEnv* exec_env) : _exec_env(exec_env) {}
+
+// Has no effect when config::enable_http_auth is off: verify_http_auth() then lets every
+// request through, so /api/health is anonymous whatever allow_anonymous_health_probe says.
+bool HealthAction::need_auth() const {
+    return !config::allow_anonymous_health_probe;
+}
 
 void HealthAction::handle(HttpRequest* req) {
     auto scoped_span = trace::Scope(Tracer::Instance().start_trace("http_handle_health"));

@@ -1,0 +1,54 @@
+-- name: test_url_decode_hex
+select url_decode('%2f%3a%5b'), hex(url_decode('%aF%Af'));
+-- result:
+/:[	AFAF
+-- !result
+create database test_url_decode_${uuid0};
+use test_url_decode_${uuid0};
+create table encoded_urls (id int, encoded varchar(128))
+duplicate key(id) distributed by hash(id) buckets 1
+properties ("replication_num"="1");
+insert into encoded_urls values
+    (1, '%2f'), (2, '%2F'), (3, '%3a'), (4, '%3A'),
+    (5, '%5b'), (6, '%5B'), (7, '%aF'), (8, '%Af'),
+    (9, '%c3%a9'), (10, '%C3%A9'),
+    (11, '%f0%9f%98%80'), (12, '%F0%9F%98%80'),
+    (13, 'report%2c2026.csv'), (14, 'a+b%20c'),
+    (15, ''), (16, 'plain'), (17, NULL), (18, '%00%af');
+[ORDER]select id, concat('0x', hex(url_decode(encoded))),
+    concat('0x', hex(url_extract_parameter(concat('https://example.com/?k=', encoded), 'k')))
+    from encoded_urls order by id;
+-- result:
+1	0x2F	0x2F
+2	0x2F	0x2F
+3	0x3A	0x3A
+4	0x3A	0x3A
+5	0x5B	0x5B
+6	0x5B	0x5B
+7	0xAF	0xAF
+8	0xAF	0xAF
+9	0xC3A9	0xC3A9
+10	0xC3A9	0xC3A9
+11	0xF09F9880	0xF09F9880
+12	0xF09F9880	0xF09F9880
+13	0x7265706F72742C323032362E637376	0x7265706F72742C323032362E637376
+14	0x612B622063	0x612B622063
+15	0x	0x
+16	0x706C61696E	0x706C61696E
+17	None	None
+18	0x00AF	0x00AF
+-- !result
+truncate table encoded_urls;
+insert into encoded_urls values
+    (1, '%gg'), (2, '%2g'), (3, '%g2'), (4, '%2f%gg'), (5, '%'), (6, '%2');
+[ORDER]select id, url_extract_parameter(concat('https://example.com/?k=', encoded), 'k')
+    from encoded_urls order by id;
+-- result:
+1	None
+2	None
+3	None
+4	None
+5	None
+6	None
+-- !result
+drop database test_url_decode_${uuid0};

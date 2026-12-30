@@ -1,0 +1,15 @@
+-- name: test_cast_int_to_boolean_reduce
+-- A cast to BOOLEAN maps every non-zero value to 1, so it must not be removed from a cast chain (RB-1115, RB-1524).
+create table t_cast (id int, i int) duplicate key(id) distributed by hash(id) buckets 2 properties ("replication_num" = "1");
+insert into t_cast values (1, -5), (2, 0), (3, 1), (4, 2), (5, 300), (6, NULL);
+create table t_b (id int not null, v tinyint null) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t_b values (1, 2), (2, 127), (3, -128), (4, 0), (5, 1), (6, NULL);
+select id from t_cast where cast(i as boolean) = 1 order by id;
+select id from t_cast where cast(i as boolean) < 1 order by id;
+select id from t_cast where cast(case when id > 0 then i end as boolean) = 1 order by id;
+select id from t_cast where cast(i as boolean) order by id;
+select id, cast(cast(v as boolean) as int) from t_b order by id;
+select id from t_b where cast(v as boolean) = 1 order by id;
+select id from t_b where cast(v as boolean) <=> true order by id;
+select cast(cast(2 as boolean) as int), cast(cast(-128 as boolean) as int);
+select id, cast(coalesce(v, v) and true as int) from t_b order by id;

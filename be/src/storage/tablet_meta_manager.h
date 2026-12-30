@@ -39,11 +39,11 @@
 #include <string>
 
 #include "common/compiler_util.h"
+#include "common/storage_define.h"
 #include "gen_cpp/persistent_index.pb.h"
 #include "storage/data_dir.h"
 #include "storage/delta_column_group.h"
 #include "storage/kv_store.h"
-#include "storage/olap_define.h"
 #include "storage/tablet_meta.h"
 
 namespace starrocks {
@@ -273,8 +273,6 @@ public:
     static Status remove_table_meta(DataDir* store, TTableId table_id);
 
     static Status remove_table_persistent_index_meta(DataDir* store, TTableId table_id);
-
-    static Status remove_tablet_persistent_index_meta(DataDir* store, TTabletId table_id);
 
     static Status get_committed_rowset_meta_value(DataDir* store, int64_t tablet_id, uint32_t rowset_seg_id,
                                                   std::string* meta_value);

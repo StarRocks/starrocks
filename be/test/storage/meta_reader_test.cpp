@@ -19,16 +19,20 @@
 #include <memory>
 
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/array_column.h"
 #include "column/chunk.h"
+#include "column/column_access_path.h"
+#include "column/column_helper.h"
 #include "column/fixed_length_column.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
-#include "fs/key_cache.h"
+#include "platform/key_cache.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment_writer.h"
 
 namespace starrocks {
@@ -63,6 +67,8 @@ public:
     ~SegmentMetaCollecterTest() { delete_file(_segment_name); }
 
 protected:
+    static const OlapReaderStatistics& stats_of(const SegmentMetaCollecter& collecter) { return collecter._stats; }
+
     std::string _segment_name;
     TabletSchemaCSPtr _tablet_schema;
     SegmentSharedPtr _segment;
@@ -158,7 +164,7 @@ TEST_F(SegmentMetaCollecterTest, test_init_with_dcg_options) {
     EXPECT_OK(collecter2.init(&params, non_pk_options));
 }
 
-TEST_F(SegmentMetaCollecterTest, test_collect_dict_json_column_success) {
+TEST_F(SegmentMetaCollecterTest, test_collect_flat_json_meta_fields) {
     // Create a proper JSON segment with actual data
     TabletSchemaPB json_schema_pb;
     auto json_col = json_schema_pb.add_column();
@@ -207,14 +213,25 @@ TEST_F(SegmentMetaCollecterTest, test_collect_dict_json_column_success) {
     // Open the JSON segment
     FileInfo json_file_info{.path = json_segment_name, .encryption_meta = encryption_pair.encryption_meta};
     ASSIGN_OR_ABORT(auto json_segment, Segment::open(fs, json_file_info, 0, json_tablet_schema));
+    const auto* root_reader = json_segment->column(0);
+    ASSERT_NE(nullptr, root_reader);
+    ASSERT_TRUE(root_reader->is_flat_json());
+    ASSERT_NE(nullptr, root_reader->sub_readers());
 
-    // Test dictionary collection from JSON column
+    uint64_t child_mem_footprint = 0;
+    for (const auto& child : *root_reader->sub_readers()) {
+        child_mem_footprint += child->total_mem_footprint();
+    }
+    ASSERT_GT(child_mem_footprint, 0);
+    ASSERT_EQ(child_mem_footprint, root_reader->total_mem_footprint());
+
+    // Test metadata collection from a Flat JSON column.
     SegmentMetaCollecter json_collecter(json_segment);
     SegmentMetaCollecterParams params;
-    params.fields.emplace_back("dict_merge");
-    params.field_type.emplace_back(LogicalType::TYPE_ARRAY);
-    params.cids.emplace_back(0);
-    params.read_page.emplace_back(true); // Need to read page for JSON
+    params.fields = {META_DICT_MERGE, META_COLUMN_SIZE};
+    params.field_type = {LogicalType::TYPE_ARRAY, LogicalType::TYPE_BIGINT};
+    params.cids = {0, 0};
+    params.read_page = {true, false};
     params.tablet_schema = json_tablet_schema;
     params.low_cardinality_threshold = 1000;
     SegmentMetaCollectOptions options;
@@ -222,13 +239,13 @@ TEST_F(SegmentMetaCollecterTest, test_collect_dict_json_column_success) {
     EXPECT_OK(json_collecter.open());
 
     auto array_col = create_array_column();
-
-    // Test successful dictionary collection for JSON column
-    Status status = json_collecter._collect_dict(0, array_col.get(), LogicalType::TYPE_ARRAY);
-
-    ASSERT_OK(status);
+    auto column_size_col = Int64Column::create();
+    std::vector<Column*> columns{array_col.get(), column_size_col.get()};
+    ASSERT_OK(json_collecter.collect(&columns));
     EXPECT_GT(array_col->size(), 0);
     EXPECT_EQ("[['Beijing','Shanghai'], ['Alice','Bob']]", array_col->debug_string());
+    ASSERT_EQ(1, column_size_col->size());
+    EXPECT_EQ(static_cast<int64_t>(root_reader->total_mem_footprint()), column_size_col->get(0).get_int64());
 }
 
 TEST_F(SegmentMetaCollecterTest, test_collect_multiple_meta_fields) {
@@ -438,6 +455,92 @@ TEST_F(SegmentMetaCollecterTest, test_collect_with_dcg_loader_non_pk) {
     EXPECT_EQ(0, col->get(0).get_int64());
 }
 
+// A metadata scan opens the `.cols` segment again every time it runs. Its footer read has to fill the local
+// data cache, like the other reads of the scan, and count towards the scan's statistics.
+TEST_F(SegmentMetaCollecterTest, test_dcg_segment_open_fills_data_cache) {
+    TabletSchemaPB schema_pb;
+    for (int i = 0; i < 2; i++) {
+        auto col = schema_pb.add_column();
+        col->set_name("c" + std::to_string(i));
+        col->set_type("INT");
+        col->set_is_key(i == 0);
+        col->set_is_nullable(false);
+        col->set_unique_id(i);
+    }
+    auto schema = TabletSchema::create(schema_pb);
+
+    const std::string dir = "./meta_reader_test_dcg_open";
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(dir));
+    (void)fs->delete_dir_recursive(dir);
+    ASSERT_OK(fs->create_dir_recursive(dir));
+    DeferOp defer_op([&] { (void)fs->delete_dir_recursive(dir); });
+    const std::string segment_path = dir + "/seg.dat";
+    const std::string cols_path = dir + "/update.cols";
+    auto write_segment = [&](const std::string& path) {
+        ASSIGN_OR_ABORT(auto wf, fs->new_writable_file(path));
+        SegmentWriter writer(std::move(wf), 0, schema, SegmentWriterOptions());
+        ASSERT_OK(writer.init());
+        auto c0 = Int32Column::create();
+        auto c1 = Int32Column::create();
+        for (int v : {1, 2, 3}) {
+            c0->append(v);
+            c1->append(v * 10);
+        }
+        auto chunk = std::make_shared<Chunk>(Columns{c0, c1}, std::make_shared<Schema>(schema->schema()));
+        ASSERT_OK(writer.append_chunk(*chunk));
+        uint64_t file_size, index_size, footer_pos;
+        ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_pos));
+    };
+    ASSERT_NO_FATAL_FAILURE(write_segment(segment_path));
+    ASSERT_NO_FATAL_FAILURE(write_segment(cols_path));
+    ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{.path = segment_path}, 0, schema));
+
+    // Column uid 1 lives in `update.cols`.
+    auto dcg = std::make_shared<DeltaColumnGroup>();
+    dcg->init(1, {{1}}, {"update.cols"});
+    auto mock_loader = std::make_shared<MockDeltaColumnGroupLoader>();
+    mock_loader->set_dcgs({dcg});
+
+    std::vector<bool> cols_skip_fill;
+    auto* sync = SyncPoint::GetInstance();
+    sync->SetCallBack("Segment::_open:footer_file_options", [&](void* arg) {
+        auto* path_and_opts = static_cast<std::pair<const std::string*, const RandomAccessFileOptions*>*>(arg);
+        if (*path_and_opts->first == cols_path) {
+            cols_skip_fill.push_back(path_and_opts->second->skip_fill_local_cache);
+        }
+    });
+    sync->EnableProcessing();
+    DeferOp cleanup([&] {
+        sync->ClearAllCallBacks();
+        sync->DisableProcessing();
+    });
+
+    SegmentMetaCollecter collecter(segment);
+    SegmentMetaCollecterParams params;
+    params.fields = {META_COUNT_COL};
+    params.field_type = {TYPE_BIGINT};
+    params.cids = {1};
+    params.read_page = {true};
+    params.tablet_schema = schema;
+    SegmentMetaCollectOptions options;
+    options.is_primary_keys = true;
+    options.tablet_id = 12345;
+    options.pk_rowsetid = 1;
+    options.dcg_loader = mock_loader;
+    ASSERT_OK(collecter.init(&params, options));
+    ASSERT_OK(collecter.open());
+
+    ASSERT_EQ(1, cols_skip_fill.size());
+    EXPECT_FALSE(cols_skip_fill[0]);
+    // The base segment was opened before the scan, so the one segment counted is the `.cols` segment.
+    EXPECT_EQ(1, stats_of(collecter).segments_opened);
+
+    auto count_col = Int64Column::create();
+    std::vector<Column*> columns = {count_col.get()};
+    ASSERT_OK(collecter.collect(&columns));
+    EXPECT_EQ(3, count_col->get(0).get_int64());
+}
+
 // Integration test for reading from DCG segments with actual column files
 // Note: This test demonstrates the structure needed for a full DCG integration test
 // To fully implement this, you would need to:
@@ -636,6 +739,160 @@ TEST_F(SegmentMetaCollecterTest, test_collect_added_column_default_values) {
     EXPECT_EQ(7, default_min->get(0).get_int32());
     EXPECT_EQ(3, default_count->get(0).get_int64());
     EXPECT_EQ(0, default_size->get(0).get_int64());
+
+    // String columns declared `DEFAULT 'NULL'`: a nullable key column (cid 1) keeps reading SQL NULL, see
+    // TabletColumn::old_rows_read_default(). A NOT NULL key column (cid 2) and a value column (cid 3) read the
+    // string "NULL". MIN reads the value through the iterator the data scan uses.
+    TabletSchemaPB null_text_schema_pb;
+    segment_schema->to_schema_pb(&null_text_schema_pb);
+    auto add_null_text_column = [&](int32_t uid, bool is_key, bool is_nullable) {
+        auto* col = null_text_schema_pb.add_column();
+        col->set_name(fmt::format("c{}", uid));
+        col->set_type("VARCHAR");
+        col->set_length(10);
+        col->set_is_key(is_key);
+        col->set_is_nullable(is_nullable);
+        col->set_default_value("NULL");
+        col->set_unique_id(uid);
+    };
+    add_null_text_column(23, /*is_key=*/true, /*is_nullable=*/true);
+    add_null_text_column(24, /*is_key=*/true, /*is_nullable=*/false);
+    add_null_text_column(25, /*is_key=*/false, /*is_nullable=*/true);
+    auto null_text_schema = TabletSchema::create(null_text_schema_pb);
+    for (ColumnId cid : {1, 2, 3}) {
+        SCOPED_TRACE(fmt::format("cid={}", cid));
+        SegmentMetaCollecterParams null_text_params;
+        null_text_params.fields = {META_MIN, META_COUNT_COL};
+        null_text_params.field_type = {TYPE_VARCHAR, TYPE_BIGINT};
+        null_text_params.cids = {cid, cid};
+        null_text_params.read_page = {false, true};
+        null_text_params.tablet_schema = null_text_schema;
+        SegmentMetaCollecter null_text_collecter(segment);
+        ASSERT_OK(null_text_collecter.init(&null_text_params, options));
+        ASSERT_OK(null_text_collecter.open());
+
+        auto min = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        auto count = Int64Column::create();
+        std::vector<Column*> null_text_columns = {min.get(), count.get()};
+        ASSERT_OK(null_text_collecter.collect(&null_text_columns));
+        if (cid == 1) {
+            EXPECT_TRUE(min->is_null(0));
+            EXPECT_EQ(0, count->get(0).get_int64());
+        } else {
+            ASSERT_FALSE(min->is_null(0));
+            EXPECT_EQ("NULL", min->get(0).get_slice().to_string());
+            EXPECT_EQ(3, count->get(0).get_int64());
+        }
+    }
+}
+
+TEST_F(SegmentMetaCollecterTest, test_collect_count_missing_json_root_in_normalized_segment) {
+    TabletSchemaPB old_schema_pb;
+    auto* old_k = old_schema_pb.add_column();
+    old_k->set_unique_id(0);
+    old_k->set_name("k");
+    old_k->set_type("INT");
+    old_k->set_is_key(true);
+    old_k->set_is_nullable(false);
+    auto old_tablet_schema = TabletSchema::create(old_schema_pb);
+
+    TabletSchemaPB current_schema_pb = old_schema_pb;
+    auto* payload = current_schema_pb.add_column();
+    payload->set_unique_id(4);
+    payload->set_name("payload");
+    payload->set_type("JSON");
+    payload->set_is_key(false);
+    payload->set_is_nullable(true);
+    auto current_tablet_schema = TabletSchema::create(current_schema_pb);
+
+    ASSIGN_OR_ABORT(auto path, ColumnAccessPath::create(TAccessPathType::ROOT, "payload", 1));
+    ColumnAccessPath::insert_json_path(path.get(), TYPE_INT, "x");
+    TabletSchemaSPtr extended_schema = TabletSchema::copy(*current_tablet_schema);
+    TabletColumn field;
+    field.set_name("payload.x");
+    field.set_unique_id(100);
+    field.set_type(TYPE_INT);
+    field.set_is_nullable(true);
+    field.set_extended_info(std::make_unique<ExtendedColumnInfo>(path.get(), payload->unique_id()));
+    extended_schema->append_column(field);
+
+    for (bool historical : {true, false}) {
+        SCOPED_TRACE(historical);
+        std::string segment_name =
+                historical ? "meta_count_normalized_old_json.dat" : "meta_count_normalized_new_json.dat";
+        DeferOp defer_op([&] { delete_file(segment_name); });
+        ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(segment_name));
+        WritableFileOptions file_options{.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
+        ASSIGN_OR_ABORT(auto wf, fs->new_writable_file(file_options, segment_name));
+
+        SegmentWriterOptions seg_opts;
+        seg_opts.flat_json_config = std::make_shared<FlatJsonConfig>();
+        seg_opts.flat_json_config->set_flat_json_enabled(true);
+        auto write_schema = historical ? old_tablet_schema : current_tablet_schema;
+        SegmentWriter writer(std::move(wf), 0, write_schema, seg_opts);
+        ASSERT_OK(writer.init());
+
+        auto k_col = Int32Column::create();
+        k_col->append(1);
+        k_col->append(2);
+        Columns write_cols{k_col};
+        if (!historical) {
+            auto json_col = JsonColumn::create();
+            for (const char* text : {R"({"x": 200})", R"({"x": 201})"}) {
+                JsonValue v;
+                ASSERT_OK(JsonValue::parse(text, &v));
+                json_col->append(&v);
+            }
+            write_cols.emplace_back(NullableColumn::create(json_col, NullColumn::create(2, 0)));
+        }
+        auto chunk_schema = std::make_shared<Schema>(write_schema->schema());
+        auto chunk = std::make_shared<Chunk>(std::move(write_cols), chunk_schema);
+        ASSERT_OK(writer.append_chunk(*chunk));
+
+        uint64_t file_size = 0, index_size = 0, footer_pos = 0;
+        ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_pos));
+
+        // Open both segments under the normalized current schema (where payload is present in schema
+        // metadata even though the historical segment has no physical reader for it).
+        ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{segment_name}, 0, current_tablet_schema));
+
+        // 1. MetaScan count on extended column payload.x
+        SegmentMetaCollecter collecter(segment);
+        SegmentMetaCollecterParams params;
+        params.fields = {META_COUNT_COL};
+        params.field_type = {TYPE_BIGINT};
+        params.cids = {2};
+        params.read_page = {true};
+        params.tablet_schema = extended_schema;
+        SegmentMetaCollectOptions options;
+        ASSERT_OK(collecter.init(&params, options));
+        ASSERT_OK(collecter.open());
+        auto meta_count_col = Int64Column::create();
+        std::vector<Column*> dsts = {meta_count_col.get()};
+        ASSERT_OK(collecter.collect(&dsts));
+        ASSERT_EQ(1, meta_count_col->size());
+
+        // 2. Normal extended column scan non-null count
+        ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(segment_name));
+        ASSIGN_OR_ABORT(auto iter, segment->new_column_iterator_or_default(field, nullptr));
+        OlapReaderStatistics stats;
+        ColumnIteratorOptions iter_opts;
+        iter_opts.read_file = rf.get();
+        iter_opts.stats = &stats;
+        ASSERT_OK(iter->init(iter_opts));
+        ASSERT_OK(iter->seek_to_first());
+        auto scanned = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), true);
+        size_t n = 2;
+        ASSERT_OK(iter->next_batch(&n, scanned.get()));
+        ASSERT_EQ(2, n);
+        int64_t scan_non_nulls = 0;
+        for (size_t row = 0; row < n; ++row) {
+            if (!scanned->is_null(row)) ++scan_non_nulls;
+        }
+
+        EXPECT_EQ(historical ? 0 : 2, scan_non_nulls);
+        EXPECT_EQ(scan_non_nulls, meta_count_col->get(0).get_int64());
+    }
 }
 
 } // namespace starrocks

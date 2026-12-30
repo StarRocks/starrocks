@@ -137,4 +137,67 @@ public class PruneShuffleColumnRuleTest extends PlanWithCostTestBase {
         assertNotContains(plan, "partition_exprs = (2: v2, 3: v3)");
         assertNotContains(plan, "partition_exprs = (5: v5, 6: v6)");
     }
+
+    private void mockStatistics(double v2Nulls, double v3Nulls, double v5Nulls) {
+        GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
+        OlapTable t0 = (OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t0");
+        OlapTable t1 = (OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t1");
+
+        StatisticStorage ss = GlobalStateMgr.getCurrentState().getStatisticStorage();
+        new Expectations(ss) {
+            {
+                ss.getColumnStatistic(t0, "v1");
+                result = new ColumnStatistic(1, 2, 0, 4, 3);
+
+                ss.getColumnStatistic(t0, "v2");
+                result = new ColumnStatistic(1, 4000000, v2Nulls, 4, 4000000);
+
+                ss.getColumnStatistic(t0, "v3");
+                result = new ColumnStatistic(1, 2000000, v3Nulls, 4, 2000000);
+
+                ss.getColumnStatistic(t1, "v4");
+                result = new ColumnStatistic(1, 2, 0, 4, 3);
+
+                ss.getColumnStatistic(t1, "v5");
+                result = new ColumnStatistic(1, 1000000, v5Nulls, 4, 1000000);
+
+                ss.getColumnStatistic(t1, "v6");
+                result = new ColumnStatistic(1, 500000, 0, 4, 500000);
+            }
+        };
+
+        setTableStatistics(t0, 4000000);
+        setTableStatistics(t1, 1000000);
+    }
+
+    // All nulls of a shuffle column hash to the same instance, so a join key with many nulls must not
+    // become the only shuffle column even though its NDV is the highest.
+    @Test
+    public void testPruneShuffleColumnSkipsColumnWithManyNulls() throws Exception {
+        String sql = "select * from t0 left join[shuffle] t1 on t0.v2 = t1.v5 and t0.v3 = t1.v6";
+
+        // no nulls: prune to the highest cardinality column v2/v5
+        mockStatistics(0, 0, 0);
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "OutPut Partition: HASH_PARTITIONED: 2: v2\n");
+        assertContains(plan, "OutPut Partition: HASH_PARTITIONED: 5: v5\n");
+
+        // v5 has 10% nulls on the right side only: v2/v5 is skipped, prune to v3/v6
+        mockStatistics(0, 0, 0.1);
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "OutPut Partition: HASH_PARTITIONED: 3: v3\n");
+        assertContains(plan, "OutPut Partition: HASH_PARTITIONED: 6: v6\n");
+
+        // v2 has 10% nulls on the left side: v2/v5 is skipped, prune to v3/v6
+        mockStatistics(0.1, 0, 0);
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "OutPut Partition: HASH_PARTITIONED: 3: v3\n");
+        assertContains(plan, "OutPut Partition: HASH_PARTITIONED: 6: v6\n");
+
+        // both keys have many nulls: keep shuffling by both columns
+        mockStatistics(0.1, 0.2, 0);
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "OutPut Partition: HASH_PARTITIONED: 2: v2, 3: v3");
+        assertContains(plan, "OutPut Partition: HASH_PARTITIONED: 5: v5, 6: v6");
+    }
 }

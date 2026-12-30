@@ -44,9 +44,34 @@ CONF_String(ssl_private_key_path, "");
 // These connections are created during the first few access and will be used thereafter
 CONF_Int32(brpc_max_connections_per_server, "1");
 
+// How an exchange sink picks the bRPC stub (connection) that sends each RPC to a peer. "round_robin" sends every
+// RPC of a channel on the stub the channel got when it was created; BrpcStubCache hands stubs out in round-robin
+// order. "least_loaded" sends each RPC on the stub of the peer with the fewest RPCs and bytes in flight, and
+// creates another stub while all of them are busy, up to brpc_max_connections_per_server; it only takes effect
+// when brpc_connection_type is "single" and brpc_max_connections_per_server is greater than 1, and is
+// "round_robin" otherwise. Read when a query's exchange sink is created, so a change applies to queries started
+// afterwards.
+// Known bad case of "least_loaded": a channel is not tied to one stub, and brpc_max_stubs_per_exchange_channel limits
+// how many stubs it uses. When the number of concurrent large queries times that limit reaches
+// brpc_max_connections_per_server, they keep every connection busy, and a small query finds no lightly loaded
+// connection and can be slower than with "round_robin".
+CONF_mString_enum(brpc_stub_selection_policy, "round_robin", "round_robin,least_loaded");
+
+// Under the "least_loaded" policy, the most stubs one exchange channel (a sink's destination fragment instance) sends
+// its RPCs on. A channel uses an idle stub of its own first, takes another one from the peer's pool only while all of
+// its own are busy, and once it holds this many, sends on the least-loaded one of its own. This keeps a large exchange
+// on a few connections of the peer, so that the other connections stay free for small queries. 0 means no limit: every
+// RPC goes to the least-loaded stub of the whole pool, which spreads a large exchange over all connections of the peer.
+// Read when a query's exchange sink is created.
+CONF_mInt32(brpc_max_stubs_per_exchange_channel, "2");
+
 // BRPC stub cache expire configurations
 // The expire time of BRPC stub cache, default 60 minutes.
 CONF_mInt32(brpc_stub_expire_s, "3600"); // 60 minutes
+
+// The interval of the background check that resets BRPC stubs whose connection has failed, default 10 seconds.
+// A value <= 0 disables the check.
+CONF_mInt32(brpc_failed_channel_reset_interval_s, "10");
 
 // Whether to resolve backend hostnames to IP addresses in generated error URLs.
 // - true: StarRocks will attempt to resolve hostnames to IPs.
@@ -65,6 +90,12 @@ CONF_mBool(enable_resolve_hostname_to_ip_in_load_error_url, "false");
 CONF_String(priority_networks, "");
 
 CONF_Bool(net_use_ipv6_when_priority_networks_empty, "false");
+
+// How long BE/CN startup waits for a non-loopback address to appear when the host only has
+// loopback addresses, e.g. the process was started before DHCP assigned an address. Without
+// the wait, the process picks a loopback address and keeps it until it is restarted.
+// Once the wait times out, the address is chosen as before. 0 disables the wait.
+CONF_Int32(net_wait_for_local_ip_timeout_s, "300");
 
 // The port heartbeat service used.
 CONF_Int32(heartbeat_service_port, "9050");
@@ -87,6 +118,15 @@ CONF_Int64(brpc_max_body_size, "2147483648");
 
 // Max unwritten bytes in each socket, if the limit is reached, Socket.Write fails with EOVERCROWDED.
 CONF_Int64(brpc_socket_max_unwritten_bytes, "1073741824");
+
+// Only takes effect when brpc_connection_type is "pooled". Maps to brpc's -max_connection_pool_size.
+// Note this is the capacity of the idle-connection cache of a single remote endpoint, NOT a cap on the
+// number of connections: when no idle connection is available a new one is always created, and on return
+// the connection is closed if the pool already holds this many. A value below the peak concurrency makes
+// the excess connections be created and closed repeatedly, which behaves like short connections and burns
+// ephemeral ports. Set it no lower than the peak number of in-flight RPCs to a single peer.
+// brpc re-reads the flag on every pooled get/return, so updating this config takes effect immediately.
+CONF_mInt32(brpc_max_connection_pool_size, "100");
 
 // If the amount of data to be sent by a single channel of brpc exceeds brpc_socket_max_unwritten_bytes
 // it will cause rpc to report an error. We add configuration to ignore rpc overload.

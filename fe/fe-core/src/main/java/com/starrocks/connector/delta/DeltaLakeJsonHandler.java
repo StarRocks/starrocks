@@ -20,13 +20,15 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.google.common.cache.LoadingCache;
+import com.google.common.cache.Cache;
 import com.google.common.collect.Lists;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.util.concurrent.lock.BlockingCallValidator;
 import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.engine.DefaultJsonHandler;
+import io.delta.kernel.defaults.engine.hadoopio.HadoopFileIO;
 import io.delta.kernel.exceptions.KernelEngineException;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.internal.util.Utils;
@@ -34,8 +36,6 @@ import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.FileStatus;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.FSDataInputStream;
-import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 
 import java.io.BufferedReader;
@@ -60,36 +60,31 @@ public class DeltaLakeJsonHandler extends DefaultJsonHandler {
 
     private final Configuration hadoopConf;
     private final int maxBatchSize;
-    private final LoadingCache<DeltaLakeFileStatus, List<JsonNode>> jsonCache;
+    private final Cache<DeltaLakeFileStatus, List<JsonNode>> jsonCache;
 
-    public DeltaLakeJsonHandler(Configuration hadoopConf, LoadingCache<DeltaLakeFileStatus, List<JsonNode>> jsonCache) {
-        super(hadoopConf);
+    public DeltaLakeJsonHandler(Configuration hadoopConf, Cache<DeltaLakeFileStatus, List<JsonNode>> jsonCache) {
+        super(new HadoopFileIO(hadoopConf));
         this.hadoopConf = hadoopConf;
         this.maxBatchSize = hadoopConf.getInt("delta.kernel.default.json.reader.batch-size", 1024);
         this.jsonCache = jsonCache;
     }
 
     public static List<JsonNode> readJsonFile(String filePath, Configuration hadoopConf) throws IOException {
+        // Both callers below reach storage: the jsonCache loader on a miss, and the last_checkpoint file
+        // which is deliberately never cached. The delta kernel reads its log on its own rather than
+        // through the FE's file-system layer, so this wrapper is the only door there is.
+        BlockingCallValidator.validateNotUnderLock("remote-storage");
         try (Timer ignored = Tracers.watchScope(Tracers.get(), EXTERNAL, "DeltaLakeJsonHandler.readParseJsonFile")) {
             Path readFilePath = new Path(filePath);
-            FileSystem fs = readFilePath.getFileSystem(hadoopConf);
-            FSDataInputStream stream = null;
-            BufferedReader fileReader;
-            try {
-                stream = fs.open(readFilePath);
-                fileReader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
-            } catch (Exception e) {
-                Utils.closeCloseablesSilently(stream); // close it avoid leaking resources
-                throw e;
+            try (BufferedReader fileReader = new BufferedReader(new InputStreamReader(
+                    readFilePath.getFileSystem(hadoopConf).open(readFilePath), StandardCharsets.UTF_8))) {
+                List<JsonNode> jsonNodeList = Lists.newArrayList();
+                String readline;
+                while ((readline = fileReader.readLine()) != null) {
+                    jsonNodeList.add(parseJsonToJsonNode(readline));
+                }
+                return jsonNodeList;
             }
-            List<JsonNode> jsonNodeList = Lists.newArrayList();
-            String readline;
-            while ((readline = fileReader.readLine()) != null) {
-                jsonNodeList.add(parseJsonToJsonNode(readline));
-            }
-
-            Utils.closeCloseables(fileReader);
-            return jsonNodeList;
         }
     }
 
@@ -168,7 +163,8 @@ public class DeltaLakeJsonHandler extends DefaultJsonHandler {
                         // can not read last_checkpoint file from cache
                         currentReadJsonList = readJsonFile(currentFile, hadoopConf);
                     } else {
-                        currentReadJsonList = jsonCache.get(fileStatus);
+                        currentReadJsonList = jsonCache.get(fileStatus,
+                                () -> readJsonFile(fileStatus.getPath(), hadoopConf));
                     }
                     currentReadLine = 0;
                 }

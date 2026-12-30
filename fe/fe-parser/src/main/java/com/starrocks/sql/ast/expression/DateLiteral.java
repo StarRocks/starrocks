@@ -23,6 +23,7 @@ import com.starrocks.type.Type;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.TimeZone;
 
@@ -184,12 +185,32 @@ public class DateLiteral extends LiteralExpr {
         if (expr == MaxLiteral.MAX_VALUE) {
             return -1;
         }
-        if (getDoubleValue() < expr.getDoubleValue()) {
-            return -1;
-        } else if (getDoubleValue() > expr.getDoubleValue()) {
-            return 1;
+
+        // compare with (long + microsecond)
+        if (expr instanceof DateLiteral) {
+            DateLiteral dateExpr = (DateLiteral) expr;
+            if (getLongValue() < expr.getLongValue()) {
+                return -1;
+            } else if (getLongValue() > expr.getLongValue()) {
+                return 1;
+            } else {
+                if (microsecond < dateExpr.microsecond) {
+                    return -1;
+                } else if (microsecond > dateExpr.microsecond) {
+                    return 1;
+                }
+
+                return 0;
+            }
+        } else { 
+            if (getDoubleValue() < expr.getDoubleValue()) {
+                return -1;
+            } else if (getDoubleValue() > expr.getDoubleValue()) {
+                return 1;
+            }
+
+            return 0;
         }
-        return 0;
     }
 
     @Override
@@ -211,11 +232,11 @@ public class DateLiteral extends LiteralExpr {
 
     private String convertToString(PrimitiveType type) {
         if (type == PrimitiveType.DATE) {
-            return String.format("%04d-%02d-%02d", year, month, day);
+            return String.format(Locale.ROOT, "%04d-%02d-%02d", year, month, day);
         } else if (microsecond == 0) {
-            return String.format("%04d-%02d-%02d %02d:%02d:%02d", year, month, day, hour, minute, second);
+            return String.format(Locale.ROOT, "%04d-%02d-%02d %02d:%02d:%02d", year, month, day, hour, minute, second);
         } else {
-            return String.format("%04d-%02d-%02d %02d:%02d:%02d.%06d", year, month, day, hour, minute, second,
+            return String.format(Locale.ROOT, "%04d-%02d-%02d %02d:%02d:%02d.%06d", year, month, day, hour, minute, second,
                     microsecond);
         }
     }

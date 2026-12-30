@@ -23,7 +23,7 @@
 #include "common/global_types.h"
 #include "common/status.h"
 #include "common/statusor.h"
-#include "storage/primitive/range.h"
+#include "storage_primitive/range.h"
 
 namespace starrocks::parquet {
 
@@ -42,7 +42,7 @@ class VariantProjectionHandler;
 // Column state invariant:
 //   provide() / materialize_slot() always calls finalize_lazy_state()
 //   after read_range().  The column returned to the caller is LOGICAL
-//   (e.g. LowCardDictColumn, BinaryColumn), never PHYSICAL (dict codes
+//   (e.g. BinaryColumn), never PHYSICAL (dict codes
 //   or intermediate raw values).  This guarantees expression evaluators
 //   always receive StarRocks-native logical columns.
 //

@@ -47,6 +47,7 @@ import com.google.gson.annotations.SerializedName;
 import com.staros.proto.PlacementPolicy;
 import com.starrocks.catalog.DistributionInfo.DistributionInfoType;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.Pair;
 import com.starrocks.common.Range;
 import com.starrocks.common.ThrowingSupplier;
 import com.starrocks.common.io.Writable;
@@ -58,13 +59,31 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.persist.ColocatePersistInfo;
 import com.starrocks.persist.ColocateRangePersistInfo;
+import com.starrocks.persist.EditLog;
 import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.TablePropertyInfo;
+import com.starrocks.persist.image.ImageFormatException;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.BackendBucketsPB;
+import com.starrocks.persist.proto.ColocateGroupBucketsEntryPB;
+import com.starrocks.persist.proto.ColocateGroupNameEntryPB;
+import com.starrocks.persist.proto.ColocateGroupSchemaEntryPB;
+import com.starrocks.persist.proto.ColocateGroupTablesEntryPB;
+import com.starrocks.persist.proto.ColocateTableGroupEntryPB;
+import com.starrocks.persist.proto.ColocateTableIndexPB;
+import com.starrocks.persist.proto.GroupIdPB;
+import com.starrocks.persist.proto.Int64ListPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.common.MetaUtils;
@@ -127,6 +146,28 @@ public class ColocateTableIndex implements Writable {
         @Override
         public String toString() {
             return dbId + "." + grpId;
+        }
+
+        public GroupIdPB toProto() {
+            GroupIdPB.Builder builder = GroupIdPB.newBuilder();
+            if (dbId != null) {
+                builder.setDbId(dbId);
+            }
+            if (grpId != null) {
+                builder.setGrpId(grpId);
+            }
+            return builder.build();
+        }
+
+        public static GroupId fromProto(GroupIdPB pb) {
+            GroupId value = new GroupId();
+            if (pb.hasDbId()) {
+                value.dbId = pb.getDbId();
+            }
+            if (pb.hasGrpId()) {
+                value.grpId = pb.getGrpId();
+            }
+            return value;
         }
     }
 
@@ -319,9 +360,9 @@ public class ColocateTableIndex implements Writable {
                                         0 /* partitionId: not partition-specific */,
                                         0 /* indexId: not index-specific */,
                                         PlacementPolicy.PACK);
-                        // In-memory only; OP_COLOCATE_RANGE_UPDATE is journaled from OlapTable.onCreate
-                        // after OP_CREATE_TABLE is durably written, so the range record cannot precede the
-                        // table-create record.
+                        // In-memory only; the ranges are journaled by logAddTableToRangeGroup (from
+                        // OlapTable.onCreate) after OP_CREATE_TABLE is durably written, so the range record
+                        // cannot precede the table-create record.
                         colocateRangeMgr.initColocateGroup(groupId.grpId, packShardGroupId);
                     }
                 } else if (distributionInfo instanceof HashDistributionInfo) {
@@ -329,7 +370,7 @@ public class ColocateTableIndex implements Writable {
                     if (!(tbl instanceof ExternalOlapTable)) {
                         // Colocate table should keep the same bucket number across the partitions
                         if (hashDistInfo.getBucketNum() == 0) {
-                            int bucketNum = CatalogUtils.calBucketNumAccordingToBackends(tbl.isLightWeightTabletCreation());
+                            int bucketNum = CatalogUtils.calBucketNumAccordingToBackends(tbl);
                             hashDistInfo.setBucketNum(bucketNum);
                         }
                     }
@@ -537,6 +578,23 @@ public class ColocateTableIndex implements Writable {
                 return false;
             }
             return metaGroups.contains(groupId);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    /**
+     * Returns the table's {@link GroupId} iff the table participates in a colocate group backed by
+     * a StarOS meta group, or {@code null} otherwise. Wraps the
+     * {@code isMetaGroupColocateTable + getGroup} pair under a single read lock so a concurrent
+     * de-colocation between the two lookups cannot fail the second one.
+     */
+    @javax.annotation.Nullable
+    public GroupId getMetaGroupColocateGroupId(long tableId) {
+        readLock();
+        try {
+            GroupId groupId = table2Group.get(tableId);
+            return (groupId != null && metaGroups.contains(groupId)) ? groupId : null;
         } finally {
             readUnlock();
         }
@@ -784,6 +842,44 @@ public class ColocateTableIndex implements Writable {
         }
     }
 
+    /**
+     * Journals that a newly created table joined a range colocate group: the group's ColocateRanges, then
+     * OP_COLOCATE_ADD_TABLE_V2 carrying the same ranges, then OP_COLOCATE_MARK_UNSTABLE_V2 if the GroupId is unstable.
+     *
+     * <p>Runs under the write lock, which {@link #applyRangeSplitResult} also holds while it reads, splices and journals
+     * the ranges and marks the group unstable, so the journal orders these records as the ranges changed in memory: a
+     * split cannot journal its ranges between this read and this write and then be overwritten on replay. The ranges
+     * are journaled on every CREATE, as nothing in memory says whether they are durable yet (a group may exist only on
+     * this leader, e.g. after a CREATE that failed before its OP_CREATE_TABLE record).
+     *
+     * <p>The add-table record carries the ranges because removing another member of the group is journaled outside
+     * this lock (a force drop journals before it removes the member here). When such a record lands between the range
+     * record and the add-table record and removes the group's last GroupId on a follower, replay drops the ranges; the
+     * add-table record restores them with the member. The separate range record stays for an FE that does not know
+     * the field.
+     *
+     * <p>A mark-unstable journaled for this GroupId before its add-table record is dropped on replay, as the GroupId
+     * has no member yet on a follower, so the flag is journaled again after it. Every stable or unstable mark is
+     * journaled under this lock, so none can land between the add-table record and the check.
+     */
+    public void logAddTableToRangeGroup(GroupId groupId, long tableId) {
+        EditLog editLog = GlobalStateMgr.getCurrentState().getEditLog();
+        writeLock();
+        try {
+            List<ColocateRange> ranges = colocateRangeMgr.getColocateRanges(groupId.grpId);
+            if (!ranges.isEmpty()) {
+                editLog.logColocateRangeUpdate(ColocateRangePersistInfo.create(groupId.grpId, ranges));
+            }
+            editLog.logColocateAddTable(ColocatePersistInfo.createForAddTable(groupId, tableId,
+                    getBackendsPerBucketSeq(groupId), ranges));
+            if (unstableGroups.contains(groupId)) {
+                editLog.logColocateMarkUnstable(ColocatePersistInfo.createForMarkUnstable(groupId), null);
+            }
+        } finally {
+            writeUnlock();
+        }
+    }
+
     public void replayAddTableToGroup(ColocatePersistInfo info) {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(info.getGroupId().dbId);
         Preconditions.checkNotNull(db);
@@ -794,6 +890,10 @@ public class ColocateTableIndex implements Writable {
         try {
             if (!group2BackendsPerBucketSeq.containsKey(info.getGroupId())) {
                 group2BackendsPerBucketSeq.put(info.getGroupId(), info.getBackendsPerBucketSeq());
+            }
+            // Before addTableToGroup, which rejects a member of an existing range group whose ranges are missing.
+            if (!info.getColocateRanges().isEmpty()) {
+                colocateRangeMgr.setColocateRanges(info.getGroupId().grpId, info.getColocateRanges());
             }
 
             addTableToGroup(info.getGroupId().dbId, tbl, tbl.getColocateGroup(), info.getGroupId(), true /* isReplay */);
@@ -1092,18 +1192,7 @@ public class ColocateTableIndex implements Writable {
 
     public void loadColocateTableIndexV2(SRMetaBlockReader reader)
             throws IOException, SRMetaBlockException, SRMetaBlockEOFException {
-        ColocateTableIndex data = reader.readJson(ColocateTableIndex.class);
-        this.groupName2Id = data.groupName2Id;
-        this.group2Tables = data.group2Tables;
-        this.table2Group = data.table2Group;
-        this.group2Schema = data.group2Schema;
-        this.group2BackendsPerBucketSeq = data.group2BackendsPerBucketSeq;
-        this.unstableGroups = data.unstableGroups;
-        this.colocateRangeMgr = data.colocateRangeMgr != null ? data.colocateRangeMgr : new ColocateRangeMgr();
-
-        cleanupInvalidDbOrTable(GlobalStateMgr.getCurrentState());
-        constructMetaGroups(GlobalStateMgr.getCurrentState());
-        LOG.info("finished replay colocateTableIndex from image");
+        installLoadedIndex(reader.readJson(ColocateTableIndex.class));
     }
 
     private List<GroupId> getOtherGroupsWithSameOrigNameUnlocked(String origName, long dbId) {
@@ -1406,5 +1495,118 @@ public class ColocateTableIndex implements Writable {
                 metaGroups.add(entry.getValue());
             }
         }
+    }
+
+    private void installLoadedIndex(ColocateTableIndex data) {
+        this.groupName2Id = data.groupName2Id;
+        this.group2Tables = data.group2Tables;
+        this.table2Group = data.table2Group;
+        this.group2Schema = data.group2Schema;
+        this.group2BackendsPerBucketSeq = data.group2BackendsPerBucketSeq;
+        this.unstableGroups = data.unstableGroups;
+        this.colocateRangeMgr = data.colocateRangeMgr != null ? data.colocateRangeMgr : new ColocateRangeMgr();
+
+        cleanupInvalidDbOrTable(GlobalStateMgr.getCurrentState());
+        constructMetaGroups(GlobalStateMgr.getCurrentState());
+        LOG.info("finished replay colocateTableIndex from image");
+    }
+
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.COLOCATE_TABLE_INDEX)) {
+            ColocateTableIndexPB.Builder pb = ColocateTableIndexPB.newBuilder();
+            for (Map.Entry<String, GroupId> entry : ProtoMaps.withoutNullValues(groupName2Id).entrySet()) {
+                pb.addGroupNames(ColocateGroupNameEntryPB.newBuilder().setName(entry.getKey())
+                        .setGroupId(entry.getValue().toProto()));
+            }
+            for (GroupId groupId : group2Tables.keySet()) {
+                if (groupId != null) {
+                    pb.addGroupTables(ColocateGroupTablesEntryPB.newBuilder().setGroupId(groupId.toProto())
+                            .addAllTableIds(group2Tables.get(groupId)));
+                }
+            }
+            for (Map.Entry<Long, GroupId> entry : ProtoMaps.withoutNullValues(table2Group).entrySet()) {
+                pb.addTableGroups(ColocateTableGroupEntryPB.newBuilder().setTableId(entry.getKey())
+                        .setGroupId(entry.getValue().toProto()));
+            }
+            for (Map.Entry<GroupId, ColocateGroupSchema> entry : ProtoMaps.withoutNullValues(group2Schema).entrySet()) {
+                pb.addGroupSchemas(ColocateGroupSchemaEntryPB.newBuilder().setGroupId(entry.getKey().toProto())
+                        .setSchema(entry.getValue().toProto()));
+            }
+            for (Map.Entry<GroupId, List<List<Long>>> entry :
+                    ProtoMaps.withoutNullValues(group2BackendsPerBucketSeq).entrySet()) {
+                BackendBucketsPB.Builder buckets = BackendBucketsPB.newBuilder();
+                for (List<Long> bucket : entry.getValue()) {
+                    buckets.addValues(ProtoLists.int64List(bucket));
+                }
+                pb.addGroupBuckets(ColocateGroupBucketsEntryPB.newBuilder().setGroupId(entry.getKey().toProto())
+                        .setBuckets(buckets));
+            }
+            for (GroupId groupId : unstableGroups) {
+                if (groupId != null) {
+                    pb.addUnstableGroups(groupId.toProto());
+                }
+            }
+            if (colocateRangeMgr != null) {
+                pb.addAllGroupRanges(colocateRangeMgr.toProto());
+            }
+            writer.writeManager(pb.build());
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(Pair.create(SectionId.COLOCATE_TABLE_INDEX, this::loadSection));
+    }
+
+    private void loadSection(SectionReader reader) throws IOException {
+        ColocateTableIndexPB pb = reader.readManager(ColocateTableIndexPB.parser());
+        ColocateTableIndex data = new ColocateTableIndex();
+        try {
+            pb.getGroupNamesList().forEach(data::loadGroupName);
+            pb.getGroupTablesList().forEach(data::loadGroupTables);
+            pb.getTableGroupsList().forEach(data::loadTableGroup);
+            pb.getGroupSchemasList().forEach(data::loadGroupSchema);
+            pb.getGroupBucketsList().forEach(data::loadGroupBuckets);
+            pb.getUnstableGroupsList().forEach(group -> data.unstableGroups.add(readGroupId(group)));
+            pb.getGroupRangesList().forEach(data.colocateRangeMgr::loadGroupRanges);
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid " + reader.id().getName() + " manager", e);
+        }
+        installLoadedIndex(data);
+    }
+
+    private static GroupId readGroupId(GroupIdPB pb) {
+        Preconditions.checkArgument(pb.hasDbId() && pb.hasGrpId(), "incomplete colocate group id");
+        return GroupId.fromProto(pb);
+    }
+
+    private void loadGroupName(ColocateGroupNameEntryPB entry) {
+        Preconditions.checkArgument(entry.hasName() && !entry.getName().isEmpty(), "missing colocate group name");
+        groupName2Id.put(entry.getName(), readGroupId(entry.getGroupId()));
+    }
+
+    private void loadGroupTables(ColocateGroupTablesEntryPB entry) {
+        group2Tables.putAll(readGroupId(entry.getGroupId()), entry.getTableIdsList());
+    }
+
+    private void loadTableGroup(ColocateTableGroupEntryPB entry) {
+        Preconditions.checkArgument(entry.hasTableId(), "missing colocate table id");
+        table2Group.put(entry.getTableId(), readGroupId(entry.getGroupId()));
+    }
+
+    private void loadGroupSchema(ColocateGroupSchemaEntryPB entry) {
+        Preconditions.checkArgument(entry.hasSchema(), "missing colocate schema");
+        GroupId id = readGroupId(entry.getGroupId());
+        ColocateGroupSchema schema = ColocateGroupSchema.fromProto(entry.getSchema());
+        Preconditions.checkArgument(id.equals(schema.getGroupId()), "colocate schema belongs to another group");
+        group2Schema.put(id, schema);
+    }
+
+    private void loadGroupBuckets(ColocateGroupBucketsEntryPB entry) {
+        Preconditions.checkArgument(entry.hasBuckets(), "missing colocate buckets");
+        List<List<Long>> values = new ArrayList<>();
+        for (Int64ListPB bucket : entry.getBuckets().getValuesList()) {
+            values.add(new ArrayList<>(bucket.getValuesList()));
+        }
+        group2BackendsPerBucketSeq.put(readGroupId(entry.getGroupId()), values);
     }
 }

@@ -18,26 +18,18 @@
 #include <string>
 
 #include "column/datum_convert.h"
-#include "storage/convert_helper.h"
 
 namespace starrocks {
 
-void SeekTuple::convert_to(SeekTuple* new_tuple, const std::vector<LogicalType>& new_types) const {
-    _schema.convert_to(&new_tuple->_schema, new_types);
-
-    RowConverter converter;
-    WARN_IF_ERROR(converter.init(_schema, new_tuple->_schema), "Cannot get field converter");
-    converter.convert(&new_tuple->_values, _values);
-}
-
 std::string SeekTuple::debug_string() const {
+    const auto& values = _values();
     std::stringstream ss;
     ss << "(";
-    for (int i = 0; i < _values.size(); ++i) {
+    for (int i = 0; i < values.size(); ++i) {
         if (i != 0) {
             ss << ",";
         }
-        ss << datum_to_string(_schema.field(i)->type().get(), _values[i]);
+        ss << datum_to_string(schema().field(i)->type().get(), values[i]);
     }
     ss << ")";
 

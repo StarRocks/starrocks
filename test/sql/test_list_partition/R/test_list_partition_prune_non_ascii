@@ -1,0 +1,69 @@
+-- name: test_list_partition_prune_non_ascii
+CREATE DATABASE db_list_non_ascii_${uuid0};
+-- result:
+-- !result
+USE db_list_non_ascii_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_auto_${uuid0} (k INT NOT NULL, city VARCHAR(32) NOT NULL) DUPLICATE KEY(k, city) PARTITION BY (city) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_auto_${uuid0} VALUES (1, 'ab'), (2, 'x'), (3, '上海'), (4, '北京');
+-- result:
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE city > 'ab' ORDER BY k;
+-- result:
+2
+3
+4
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE city <= '上海' ORDER BY k;
+-- result:
+1
+2
+3
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE city BETWEEN 'ab' AND '北京' ORDER BY k;
+-- result:
+1
+2
+3
+4
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE city >= '上海' ORDER BY k;
+-- result:
+3
+4
+-- !result
+SELECT k FROM t_auto_${uuid0} WHERE city < 'x' ORDER BY k;
+-- result:
+1
+-- !result
+CREATE TABLE t_manual_${uuid0} (k INT NOT NULL, city VARCHAR(32) NOT NULL) DUPLICATE KEY(k, city) PARTITION BY LIST(city) (PARTITION pa VALUES IN ('ab'), PARTITION px VALUES IN ('x'), PARTITION psh VALUES IN ('上海'), PARTITION pbj VALUES IN ('北京')) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_manual_${uuid0} VALUES (1, 'ab'), (2, 'x'), (3, '上海'), (4, '北京');
+-- result:
+-- !result
+SELECT k FROM t_manual_${uuid0} WHERE city > 'ab' ORDER BY k;
+-- result:
+2
+3
+4
+-- !result
+SELECT k FROM t_manual_${uuid0} WHERE city <= '上海' ORDER BY k;
+-- result:
+1
+2
+3
+-- !result
+SELECT k FROM t_manual_${uuid0} WHERE city BETWEEN 'ab' AND '北京' ORDER BY k;
+-- result:
+1
+2
+3
+4
+-- !result
+DROP DATABASE db_list_non_ascii_${uuid0} FORCE;
+-- result:
+-- !result

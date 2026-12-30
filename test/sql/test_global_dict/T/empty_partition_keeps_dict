@@ -1,0 +1,39 @@
+-- name: test_empty_partition_keeps_dict
+create database db_dict_empty_partition_${uuid0};
+use db_dict_empty_partition_${uuid0};
+
+CREATE TABLE `dict_empty_partition_${uuid0}` (
+  `c0` bigint DEFAULT NULL,
+  `c1` string DEFAULT NULL
+) ENGINE=OLAP
+DUPLICATE KEY(`c0`)
+COMMENT "OLAP"
+PARTITION BY RANGE(`c0`)
+(
+PARTITION p1 VALUES [("0"), ("1024")),
+PARTITION p2 VALUES [("1024"), ("2048")))
+DISTRIBUTED BY HASH(`c0`) BUCKETS 2
+PROPERTIES (
+"replication_num" = "1",
+"compression" = "LZ4"
+);
+
+insert into dict_empty_partition_${uuid0} values (1, 'A'), (2, 'B'), (3, 'A');
+[UC]analyze full table dict_empty_partition_${uuid0};
+function: wait_global_dict_ready('c1', 'dict_empty_partition_${uuid0}')
+
+-- A new partition holds no rows: the dict stays valid, so the very next plan still uses it.
+ALTER TABLE dict_empty_partition_${uuid0} ADD PARTITION p3 VALUES [("2048"), ("4096"));
+function: assert_explain_contains('select distinct c1 from dict_empty_partition_${uuid0}', 'Decode')
+select distinct c1 from dict_empty_partition_${uuid0} order by 1;
+
+-- The first load into it does advance the dict version: its new value must show up.
+insert into dict_empty_partition_${uuid0} values (2048, 'C');
+function: wait_global_dict_ready('c1', 'dict_empty_partition_${uuid0}')
+select distinct c1 from dict_empty_partition_${uuid0} order by 1;
+select c1, count(*) from dict_empty_partition_${uuid0} group by c1 order by 1;
+
+CLEANUP {
+drop table if exists default_catalog.db_dict_empty_partition_${uuid0}.dict_empty_partition_${uuid0} force;
+drop database if exists default_catalog.db_dict_empty_partition_${uuid0} force;
+} END CLEANUP

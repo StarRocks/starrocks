@@ -24,6 +24,10 @@ import com.starrocks.catalog.MaterializedIndex.IndexState;
 import com.starrocks.catalog.Replica.ReplicaState;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.PartitionKeySerializer;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.ExternalOlapTablePB;
+import com.starrocks.persist.proto.ExternalTableInfoPB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.DistributionDesc;
@@ -58,6 +62,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -108,6 +113,66 @@ public class ExternalOlapTable extends OlapTable {
             this.tableType = TableType.OLAP;
         }
 
+        public ExternalTableInfoPB toProto() {
+            ExternalTableInfoPB.Builder builder = ExternalTableInfoPB.newBuilder()
+                    .setPort(port)
+                    .setDbId(dbId)
+                    .setTableId(tableId);
+            if (host != null) {
+                builder.setHost(host);
+            }
+            if (user != null) {
+                builder.setUser(user);
+            }
+            if (password != null) {
+                builder.setPassword(password);
+            }
+            if (dbName != null) {
+                builder.setDbName(dbName);
+            }
+            if (tableName != null) {
+                builder.setTableName(tableName);
+            }
+            if (tableType != null) {
+                builder.setTableType(ProtoEnums.toProto(tableType, TablePB.Kind.class));
+            }
+            return builder.build();
+        }
+
+        public static ExternalTableInfo fromProto(ExternalTableInfoPB pb) {
+            // The same constructor GSON uses.
+            ExternalTableInfo info = new ExternalTableInfo();
+            if (pb.hasHost()) {
+                info.host = pb.getHost();
+            }
+            if (pb.hasPort()) {
+                info.port = pb.getPort();
+            }
+            if (pb.hasUser()) {
+                info.user = pb.getUser();
+            }
+            if (pb.hasPassword()) {
+                info.password = pb.getPassword();
+            }
+            if (pb.hasDbName()) {
+                info.dbName = pb.getDbName();
+            }
+            if (pb.hasTableName()) {
+                info.tableName = pb.getTableName();
+            }
+            if (pb.hasDbId()) {
+                info.dbId = pb.getDbId();
+            }
+            if (pb.hasTableId()) {
+                info.tableId = pb.getTableId();
+            }
+            if (pb.hasTableType()) {
+                info.tableType = ProtoEnums.fromProto(pb.getTableType(), pb.getTableTypeValue(),
+                        TableType.class, info.tableType);
+            }
+            return info;
+        }
+
         public String getHost() {
             return host;
         }
@@ -154,6 +219,20 @@ public class ExternalOlapTable extends OlapTable {
 
         public void setTableType(TableType tableType) {
             this.tableType = tableType;
+        }
+
+        public ExternalTableInfo copy() {
+            ExternalTableInfo info = new ExternalTableInfo();
+            info.host = host;
+            info.port = port;
+            info.user = user;
+            info.password = password;
+            info.dbName = dbName;
+            info.tableName = tableName;
+            info.dbId = dbId;
+            info.tableId = tableId;
+            info.tableType = tableType;
+            return info;
         }
 
         public void parseFromProperties(Map<String, String> properties) throws DdlException {
@@ -225,6 +304,22 @@ public class ExternalOlapTable extends OlapTable {
         externalTableInfo = null;
     }
 
+    @Override
+    protected void fillProtoVariant(TablePB.Builder builder) throws IOException {
+        ExternalOlapTablePB.Builder external = ExternalOlapTablePB.newBuilder().setOlap(toOlapCoreProto());
+        if (externalTableInfo != null) {
+            external.setExternalTableInfo(externalTableInfo.toProto());
+        }
+        builder.setExternalOlap(external);
+    }
+
+    void fillFromVariantProto(ExternalOlapTablePB pb) throws IOException {
+        fillFromOlapCoreProto(pb.getOlap());
+        if (pb.hasExternalTableInfo()) {
+            externalTableInfo = ExternalTableInfo.fromProto(pb.getExternalTableInfo());
+        }
+    }
+
     public ExternalOlapTable(long dbId, long tableId, String tableName, List<Column> baseSchema, KeysType keysType,
                              PartitionInfo partitionInfo, DistributionInfo defaultDistributionInfo,
                              TableIndexes indexes, Map<String, String> properties)
@@ -294,11 +389,31 @@ public class ExternalOlapTable extends OlapTable {
         return externalSystemInfoService;
     }
 
+    /**
+     * The copy is what an INSERT syncs from the remote cluster ({@link MetaUtils#syncOLAPExternalTableMeta}), and
+     * {@link #updateMeta} writes the remote ids into its ExternalTableInfo and its new physical partitions into
+     * physicalPartitionIdToPartitionId. Both are shared with the copy by the shallow copy above, so the copy
+     * gets its own: otherwise every sync rewrote the published table's persisted source ids and grew its
+     * partition map, from concurrent INSERTs and without any lock.
+     */
     @Override
     public void copyOnlyForQuery(OlapTable olapTable) {
         super.copyOnlyForQuery(olapTable);
         ExternalOlapTable externalOlapTable = (ExternalOlapTable) olapTable;
-        externalOlapTable.externalTableInfo = this.externalTableInfo;
+        externalOlapTable.externalTableInfo = this.externalTableInfo.copy();
+        externalOlapTable.physicalPartitionIdToPartitionId = new HashMap<>(this.physicalPartitionIdToPartitionId);
+    }
+
+    /**
+     * Not a lock target, although it lives in an internal database. The data is on another cluster, and the
+     * published table is never written once created: ALTER and TRUNCATE reject it, and no INSERT ever syncs it
+     * -- every INSERT, and the EXPLAIN of one, syncs a private copy before the lock is taken and plans on that
+     * ({@link #copyOnlyForQuery}). So there is nothing for the lock to protect, and no reason for it to keep
+     * the other tables of the statement under the lock for the whole planning phase.
+     */
+    @Override
+    public boolean isMetaLockTarget() {
+        return false;
     }
 
     public void updateMeta(String dbName, TTableMeta meta, List<TBackendMeta> backendMetas)
@@ -333,6 +448,10 @@ public class ExternalOlapTable extends OlapTable {
         tableProperty.buildDynamicProperty();
         tableProperty.buildWriteQuorum();
         tableProperty.buildReplicatedStorage();
+        // A sink into this table forwards the flat_json.* settings and enable_tablet_write_log to the writing CNs
+        // (OlapTableSink).
+        tableProperty.buildFlatJsonConfig();
+        tableProperty.buildEnableTabletWriteLog();
 
         indexes = null;
         if (meta.isSetIndex_infos()) {

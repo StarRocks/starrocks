@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.rewrite.scalar;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Function;
@@ -26,6 +27,7 @@ import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
@@ -47,38 +49,32 @@ import org.apache.commons.lang.text.StrTokenizer;
 
 import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
+import java.util.Map;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
-    private static final ImmutableMap<String, List<String>> TIME_FNS = ImmutableMap.<String, List<String>>builder()
-            .put("years_", ImmutableList.of(FunctionSet.YEARS_ADD, FunctionSet.YEARS_SUB))
-            .put("quarters_", ImmutableList.of(FunctionSet.QUARTERS_ADD, FunctionSet.QUARTERS_SUB))
-            .put("months_", ImmutableList.of(FunctionSet.MONTHS_ADD, FunctionSet.MONTHS_SUB))
-            .put("weeks_", ImmutableList.of(FunctionSet.WEEKS_ADD, FunctionSet.WEEKS_SUB))
-            .put("days_", ImmutableList.of(FunctionSet.DAYS_ADD, FunctionSet.DAYS_SUB))
-            .put("hours_", ImmutableList.of(FunctionSet.HOURS_ADD, FunctionSet.HOURS_SUB))
-            .put("minutes_", ImmutableList.of(FunctionSet.MINUTES_ADD, FunctionSet.MINUTES_SUB))
-            .put("seconds_", ImmutableList.of(FunctionSet.SECONDS_ADD, FunctionSet.SECONDS_SUB))
-            .put("milliseconds_", ImmutableList.of(FunctionSet.MILLISECONDS_ADD, FunctionSet.MILLISECONDS_SUB))
-            .put("microseconds_", ImmutableList.of(FunctionSet.MICROSECONDS_ADD, FunctionSet.MICROSECONDS_SUB))
-            .put("date", ImmutableList.of(FunctionSet.DATE_ADD, FunctionSet.DATE_SUB))
-            .build();
-    private static final List<String> TIME_FN_NAMES = ImmutableList.<String>builder()
-            .add(FunctionSet.YEARS_ADD).add(FunctionSet.YEARS_SUB)
-            .add(FunctionSet.QUARTERS_ADD).add(FunctionSet.QUARTERS_SUB)
-            .add(FunctionSet.MONTHS_ADD).add(FunctionSet.MONTHS_SUB)
-            .add(FunctionSet.WEEKS_ADD).add(FunctionSet.WEEKS_SUB)
-            .add(FunctionSet.DAYS_ADD).add(FunctionSet.DAYS_SUB)
-            .add(FunctionSet.HOURS_ADD).add(FunctionSet.HOURS_SUB)
-            .add(FunctionSet.MINUTES_ADD).add(FunctionSet.MINUTES_SUB)
-            .add(FunctionSet.SECONDS_ADD).add(FunctionSet.SECONDS_SUB)
-            .add(FunctionSet.MILLISECONDS_ADD).add(FunctionSet.MILLISECONDS_SUB)
-            .add(FunctionSet.MICROSECONDS_ADD).add(FunctionSet.MICROSECONDS_SUB)
-            .add(FunctionSet.DATE_ADD).add(FunctionSet.DATE_SUB)
-            .build();
+    // The {add, sub} functions of each time unit. Only calls of the same unit are merged.
+    private static final List<List<String>> TIME_FN_UNITS = ImmutableList.of(
+            ImmutableList.of(FunctionSet.YEARS_ADD, FunctionSet.YEARS_SUB),
+            ImmutableList.of(FunctionSet.QUARTERS_ADD, FunctionSet.QUARTERS_SUB),
+            ImmutableList.of(FunctionSet.MONTHS_ADD, FunctionSet.MONTHS_SUB),
+            ImmutableList.of(FunctionSet.WEEKS_ADD, FunctionSet.WEEKS_SUB),
+            ImmutableList.of(FunctionSet.DAYS_ADD, FunctionSet.DAYS_SUB),
+            ImmutableList.of(FunctionSet.HOURS_ADD, FunctionSet.HOURS_SUB),
+            ImmutableList.of(FunctionSet.MINUTES_ADD, FunctionSet.MINUTES_SUB),
+            ImmutableList.of(FunctionSet.SECONDS_ADD, FunctionSet.SECONDS_SUB),
+            ImmutableList.of(FunctionSet.MILLISECONDS_ADD, FunctionSet.MILLISECONDS_SUB),
+            ImmutableList.of(FunctionSet.MICROSECONDS_ADD, FunctionSet.MICROSECONDS_SUB),
+            ImmutableList.of(FunctionSet.DATE_ADD, FunctionSet.DATE_SUB));
+    // Each time function and the {add, sub} functions of its unit
+    private static final Map<String, List<String>> TIME_FNS = TIME_FN_UNITS.stream()
+            .flatMap(unit -> unit.stream().map(fn -> Map.entry(fn, unit)))
+            .collect(ImmutableMap.toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
+    // years, quarters and months clamp to the month end, so they do not compose
+    private static final Set<String> MONTH_BASED_TIME_FNS = ImmutableSet.of(FunctionSet.YEARS_ADD,
+            FunctionSet.YEARS_SUB, FunctionSet.QUARTERS_ADD, FunctionSet.QUARTERS_SUB, FunctionSet.MONTHS_ADD,
+            FunctionSet.MONTHS_SUB);
 
     private static final EliminateNegationsRewriter ELIMINATE_NEGATIONS_REWRITER = new EliminateNegationsRewriter();
 
@@ -198,7 +194,8 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
         // If the operator has constant WHEN TRUE, the following WHEN/ELSE is meaningless
         // E.g. CASE WHEN random() > 1 THEN 1 WHEN TRUE THEN 2 ELSE 10 END
         // ---> CASE WHEN random() > 1 THEN 1 ELSE 2 END
-        for (int i = 0; i < operator.getWhenClauseSize(); ++i) {
+        // A WHEN TRUE only always matches when the case value is TRUE: CASE FALSE WHEN TRUE ... never takes it
+        for (int i = 0; caseOp.isConstantTrue() && i < operator.getWhenClauseSize(); ++i) {
             if (operator.getWhenClause(i).isConstantTrue()) {
                 for (int j = i; j < operator.getWhenClauseSize(); j++) {
                     removeArgumentsSet.add(2 * j + whenStart);
@@ -396,7 +393,7 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
             return ifNull(call);
         } else if (FunctionSet.ARRAY_MAP.equals(call.getFnName())) {
             return arrayMap(call);
-        } else if (TIME_FN_NAMES.contains(call.getFnName())) {
+        } else if (TIME_FNS.containsKey(call.getFnName())) {
             return simplifiedTimeFns(call);
         } else if (FunctionSet.DATE_TRUNC.equalsIgnoreCase(call.getFnName())) {
             return simplifiedDateTrunc(call);
@@ -441,8 +438,7 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
 
     // reduce `date_sub(date_add(x, 1), 2)` -> `date_sub(x, 1)`
     private ScalarOperator simplifiedTimeFns(CallOperator call) {
-        String fn = TIME_FNS.keySet().stream().filter(s -> call.getFnName().contains(s))
-                .findFirst().orElse("impossible");
+        List<String> unit = TIME_FNS.get(call.getFnName());
         if (!call.getChild(1).isConstantRef() || !IntegerType.INT.equals(call.getChild(1).getType())) {
             return call;
         }
@@ -451,7 +447,9 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
         }
 
         CallOperator child = call.getChild(0).cast();
-        if (!child.getFnName().contains(fn) || !TIME_FN_NAMES.contains(child.getFnName())) {
+        // the amounts add up only if they are of the same unit, as in seconds_add(seconds_add(x, 1), 2) but not in
+        // seconds_add(milliseconds_add(x, 1), 2)
+        if (!unit.equals(TIME_FNS.get(child.getFnName()))) {
             return call;
         }
         if (!child.getChild(1).isConstantRef() || !IntegerType.INT.equals(child.getChild(1).getType())) {
@@ -464,6 +462,11 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
         if (l1.isNull() || l2.isNull()) {
             return ConstantOperator.createNull(call.getType());
         }
+        // years/quarters/months clamp to the month end, so they do not compose:
+        // months_add(months_add('2024-01-31', 1), 1) = '2024-03-29' but months_add('2024-01-31', 2) = '2024-03-31'
+        if (MONTH_BASED_TIME_FNS.contains(call.getFnName())) {
+            return call;
+        }
 
         int i1 = call.getFnName().contains("add") ? l1.getInt() : l1.getInt() * -1;
         int i2 = child.getFnName().contains("add") ? l2.getInt() : l2.getInt() * -1;
@@ -472,8 +475,7 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
         ConstantOperator interval = ConstantOperator.createInt(Math.abs(result));
 
         if (result != 0) {
-            String fnName = result < 0 ? Objects.requireNonNull(TIME_FNS.get(fn)).get(1) :
-                    Objects.requireNonNull(TIME_FNS.get(fn)).get(0);
+            String fnName = result < 0 ? unit.get(1) : unit.get(0);
             Function newFn = ExprUtils.getBuiltinFunction(fnName, call.getFunction().getArgs(),
                     Function.CompareMode.IS_SUPERTYPE_OF);
             return new CallOperator(fnName, call.getType(), Lists.newArrayList(child.getChild(0), interval), newFn);
@@ -587,30 +589,46 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
                 ConstantOperator.createVarchar(mergePath)), child.getFunction());
     }
 
-    private static ScalarOperator lookupChild(ScalarOperator call, Predicate<ScalarOperator> predicate) {
-        if (predicate.test(call)) {
-            return call;
+    // Returns the argument of `call` if it is a direct call of `fnName`, looking through an implicit cast only.
+    // Any other function or explicit cast in between may change the value, so it must not be skipped.
+    private static CallOperator directCallArgument(CallOperator call, String fnName) {
+        ScalarOperator arg = call.getChild(0);
+        if (arg instanceof CastOperator && ((CastOperator) arg).isImplicit()) {
+            arg = arg.getChild(0);
         }
-        for (ScalarOperator child : call.getChildren()) {
-            ScalarOperator res = lookupChild(child, predicate);
-            if (res != null) {
-                return res;
-            }
+        if (arg instanceof CallOperator && ((CallOperator) arg).getFnName().equalsIgnoreCase(fnName)) {
+            return (CallOperator) arg;
         }
         return null;
     }
 
-    // Simplify hour(from_unixtime(ts)) to hour_from_unixtime(ts)
-    // Also simplify hour(to_datetime(ts)) and hour(to_datetime(ts, 0)) to hour_from_unixtime(ts)
+    private static boolean canRewriteToDatetimeInput(ScalarOperator arg) {
+        // Inspect the source of an implicit integer widening, but keep the BIGINT cast in the plan.
+        if (arg instanceof CastOperator && ((CastOperator) arg).isImplicit() &&
+                arg.getType().isBigint() && arg.getChild(0).getType().isIntegerType()) {
+            arg = arg.getChild(0);
+        }
+        if (arg.isColumnRef()) {
+            return true;
+        }
+        // Only accept a computed input if it is the bounded result of the built-in unix_timestamp.
+        if (!(arg instanceof CallOperator)) {
+            return false;
+        }
+        Function fn = ((CallOperator) arg).getFunction();
+        return fn != null && !fn.isUdf() && FunctionSet.UNIX_TIMESTAMP.equalsIgnoreCase(fn.functionName());
+    }
+
+    // Simplify hour(from_unixtime(ts)) and eligible hour(to_datetime(ts[, scale])) calls.
+    // Only a direct argument of hour() qualifies: hour(convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul')) must keep
+    // the convert_tz.
     private static ScalarOperator simplifiedHourFromUnixTime(CallOperator call) {
         if (call.getChildren().size() != 1) {
             return call;
         }
 
         // Case 1: hour(from_unixtime(ts)) -> hour_from_unixtime(ts)
-        ScalarOperator fromUnixTime = lookupChild(call,
-                x -> x instanceof CallOperator &&
-                        ((CallOperator) x).getFnName().equalsIgnoreCase(FunctionSet.FROM_UNIXTIME));
+        CallOperator fromUnixTime = directCallArgument(call, FunctionSet.FROM_UNIXTIME);
         if (fromUnixTime != null) {
             // Keep original behavior: only succeeds when argument list matches hour_from_unixtime signature
             Type[] argTypes = fromUnixTime.getChildren().stream().map(ScalarOperator::getType).toArray(Type[]::new);
@@ -623,21 +641,22 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
             return new CallOperator(FunctionSet.HOUR_FROM_UNIXTIME, call.getType(), fromUnixTime.getChildren(), fn);
         }
 
-        // Case 2: hour(to_datetime(ts)) or hour(to_datetime(ts, 0)) -> hour_from_unixtime(ts)
-        ScalarOperator toDatetime = lookupChild(call,
-                x -> x instanceof CallOperator &&
-                        ((CallOperator) x).getFnName().equalsIgnoreCase(FunctionSet.TO_DATETIME));
+        // Case 2: hour(to_datetime(ts[, scale])) -> hour_from_unixtime(seconds)
+        CallOperator toDatetime = directCallArgument(call, FunctionSet.TO_DATETIME);
         if (toDatetime != null) {
             List<ScalarOperator> args = toDatetime.getChildren();
-            ScalarOperator tsArg;
-            ScalarOperator unixtimeArgForHour;
+            if (args.size() != 1 && args.size() != 2) {
+                return call;
+            }
+            ScalarOperator tsArg = args.get(0);
+            // Arithmetic can exceed the range of hour_from_unixtime, and dividing a negative
+            // subsecond timestamp can truncate it to zero. Check before converting to seconds.
+            if (!canRewriteToDatetimeInput(tsArg)) {
+                return call;
+            }
 
-            if (args.size() == 1) {
-                // Implicit seconds
-                tsArg = args.get(0);
-                unixtimeArgForHour = tsArg;
-            } else if (args.size() == 2) {
-                tsArg = args.get(0);
+            ScalarOperator unixtimeArgForHour = tsArg;
+            if (args.size() == 2) {
                 ScalarOperator scaleOp = args.get(1);
                 if (!(scaleOp instanceof ConstantOperator)) {
                     return call;
@@ -647,9 +666,7 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
                     return call;
                 }
                 int scaleVal = scale.getInt();
-                if (scaleVal == 0) {
-                    unixtimeArgForHour = tsArg;
-                } else if (scaleVal == 3) {
+                if (scaleVal == 3) {
                     // milliseconds -> seconds
                     unixtimeArgForHour = new CallOperator(FunctionSet.DIVIDE, IntegerType.BIGINT,
                             Lists.newArrayList(tsArg, ConstantOperator.createInt(1000)), null);
@@ -657,12 +674,9 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
                     // microseconds -> seconds
                     unixtimeArgForHour = new CallOperator(FunctionSet.DIVIDE, IntegerType.BIGINT,
                             Lists.newArrayList(tsArg, ConstantOperator.createInt(1_000_000)), null);
-                } else {
-                    // Unsupported scale
+                } else if (scaleVal != 0) {
                     return call;
                 }
-            } else {
-                return call;
             }
 
             // Build hour_from_unixtime(...) with the converted unix time argument

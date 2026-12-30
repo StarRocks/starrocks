@@ -42,26 +42,38 @@ include "Descriptors.thrift"
 include "Partitions.thrift"
 include "PlanNodes.thrift"
 
+// NOTE: enum values are assigned explicitly on purpose.
+// Under implicit numbering, inserting a member anywhere but the end silently
+// shifts the value of every member after it, which breaks the wire format
+// between mixed-version processes. Explicit values make such an insertion a
+// no-op for existing members.
+// Rules for this enum:
+//   - append new members with the next free value; never renumber or reuse one;
+//   - values >= 300 are reserved for extension fields and must not be used here.
+// REMOTE_SCAN_RESULT_SINK reserves the value used by the enterprise build.
 enum TDataSinkType {
-    DATA_STREAM_SINK,
-    RESULT_SINK,
-    DATA_SPLIT_SINK,
-    MYSQL_TABLE_SINK,
-    EXPORT_SINK,
-    OLAP_TABLE_SINK,
-    MEMORY_SCRATCH_SINK,
-    MULTI_CAST_DATA_STREAM_SINK,
-    SCHEMA_TABLE_SINK,
-    ICEBERG_TABLE_SINK,
-    HIVE_TABLE_SINK,
-    TABLE_FUNCTION_TABLE_SINK,
-    BLACKHOLE_TABLE_SINK,
-    DICTIONARY_CACHE_SINK,
-    MULTI_OLAP_TABLE_SINK,
-    SPLIT_DATA_STREAM_SINK,
-    NOOP_SINK,
-    ICEBERG_DELETE_SINK,
-    ICEBERG_ROW_DELTA_SINK
+    DATA_STREAM_SINK = 0,
+    RESULT_SINK = 1,
+    DATA_SPLIT_SINK = 2,
+    MYSQL_TABLE_SINK = 3,
+    EXPORT_SINK = 4,
+    OLAP_TABLE_SINK = 5,
+    MEMORY_SCRATCH_SINK = 6,
+    MULTI_CAST_DATA_STREAM_SINK = 7,
+    SCHEMA_TABLE_SINK = 8,
+    ICEBERG_TABLE_SINK = 9,
+    HIVE_TABLE_SINK = 10,
+    TABLE_FUNCTION_TABLE_SINK = 11,
+    BLACKHOLE_TABLE_SINK = 12,
+    DICTIONARY_CACHE_SINK = 13,
+    MULTI_OLAP_TABLE_SINK = 14,
+    SPLIT_DATA_STREAM_SINK = 15,
+    NOOP_SINK = 16,
+    ICEBERG_DELETE_SINK = 17,
+    ICEBERG_ROW_DELTA_SINK = 18,
+    REMOTE_SCAN_RESULT_SINK = 19,
+    PAIMON_TABLE_SINK = 20,
+    DELTA_LAKE_TABLE_SINK = 21
 }
 
 enum TResultSinkType {
@@ -207,6 +219,11 @@ struct TDictionaryCacheSink {
     6: optional i32 key_size
 }
 
+struct TAdaptiveLoadSpillMerge {
+    1: optional i64 min_bytes
+    2: optional i32 tasks
+}
+
 struct TOlapTableSink {
     1: required Types.TUniqueId load_id
     2: required i64 txn_id
@@ -248,6 +265,41 @@ struct TOlapTableSink {
     // legacy "sender_id == 0 collects all" rule. FE only sets this to true once
     // it knows every target CN supports the mode (rolling-upgrade interlock).
     35: optional bool enable_lake_per_partition_coordinator_txn_log
+    // Shared-data only: when true, a tablet's `TTabletLocation.node_ids` is a SHARD set rather than
+    // a replica set -- the sender round-robins rows across those nodes so one tablet is written by
+    // several CNs in parallel, instead of sending the same rows to every node in the list. FE sets
+    // it only when the session variable `lake_multi_node_tablet_write_mode` selects it AND the transaction uses
+    // combined txn logs (each writing CN produces a PARTIAL txn log for the tablet; the sender
+    // aggregates them into one before writing the combined log).
+    36: optional bool enable_multi_node_write
+    // Shared-data only: the destination table's flat_json.* properties, set when the table has any.
+    // The CN writer takes them from here instead of from its tablet metadata cache, which is empty
+    // for a tablet's first write under light_weight_tablet_creation.
+    37: optional Descriptors.TFlatJsonConfig flat_json_config
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // Flexible partial update (shared-data primary key tables only): different rows of one load may
+    // update different column subsets. The plan carries a hidden "__cset__" SMALLINT slot (the per-row
+    // column-set id) immediately before the "__op" slot, so "__op" stays the last column.
+    300: optional bool flexible_partial_update
+
+    // Shared-data only: the destination table's enable_tablet_write_log property. The CN writers
+    // record their writes in be_tablet_write_log even when the CN's enable_tablet_write_log config
+    // is off.
+    302: optional bool enable_tablet_write_log
+
+    // Shared-data only: set when the session variable enable_adaptive_load_spill_merge is on. A load spill
+    // merge task is then cut at 1/tasks of the bytes the tablet has spilled, no less than min_bytes and no
+    // more than the CN's load_spill_max_merge_bytes, which is where it is cut without this field.
+    303: optional TAdaptiveLoadSpillMerge adaptive_load_spill_merge
+
+    // Shared-data primary key tables only: the version that all alive BEs and CNs have reported in their
+    // heartbeats. Not set when they run different versions, as in a rolling upgrade, or when the version of
+    // one of them is unknown. A CN writes what an older CN cannot publish only when this is its own version.
+    // It is a version instead of a flag because FE learns only from the next heartbeat that a node has been
+    // restarted on another version.
+    306: optional string common_node_version
 }
 
 struct TSchemaTableSink {
@@ -263,6 +315,14 @@ enum TIcebergWriteMode {
     // Iceberg row-delta mixed-operation layout:
     //   [_file, _pos, data_col1, ..., data_colN, op_code]
     ROW_DELTA_MIXED
+}
+
+// Extension point for TIcebergTableSink. DO NOT MODIFY: do not add fields
+// here, and do not rename, renumber or remove it. The field numbers inside are
+// allocated separately, so anything added here collides with them, and
+// renaming or removing it breaks whatever fills it in. New TIcebergTableSink
+// fields belong on TIcebergTableSink itself, whose remaining numbers are free.
+struct TIcebergTableSinkExt {
 }
 
 struct TIcebergTableSink {
@@ -285,6 +345,30 @@ struct TIcebergTableSink {
     //   IcebergDeleteSink   (delete only) → delete_compression_type
     //   IcebergRowDeltaSink (both)        → both
     11: optional Types.TCompressionType delete_compression_type
+    12: optional TIcebergTableSinkExt ext
+    // Parquet encryption info for encrypted Iceberg tables
+    13: optional PlanNodes.TParquetEncryptionInfo parquet_encryption_info
+    // Explicit data-file Parquet writer sizes. Unset preserves BE defaults.
+    14: optional i32 parquet_page_size_bytes
+    15: optional i32 parquet_dict_size_bytes
+    16: optional i32 parquet_row_group_size_bytes
+    // Explicit compression level for Parquet data files. Unset uses the codec default.
+    17: optional i32 parquet_compression_level
+    // Explicit data-page version for Parquet data files. Unset uses the BE default (v1).
+    18: optional string parquet_data_page_version
+    // Explicit max rows per Parquet data page. Unset uses the Arrow writer default (20000).
+    19: optional i32 parquet_page_row_limit
+    // Per-column Parquet compression for data files. Unset when no Iceberg
+    // write.parquet.compression-codec.column.* / compression-level.column.* properties are set.
+    20: optional map<string, Types.TCompressionType> parquet_column_compression_codec
+    21: optional map<string, i32> parquet_column_compression_level
+    // Per-column dictionary encoding for Parquet data files. Unset keeps Arrow's default (on).
+    22: optional map<string, bool> parquet_column_dict_encoding_enabled
+    // Per-column non-dictionary value encoding for Parquet data files. Unset keeps PLAIN fallback.
+    23: optional map<string, string> parquet_column_encoding
+    // The declared type of each column with a DECIMAL in it. The BE fails a write of a value with more digits than it
+    // allows. Unset means no check.
+    24: optional map<string, Types.TTypeDesc> decimal_column_types
 }
 
 struct THiveTableSink {
@@ -297,6 +381,29 @@ struct THiveTableSink {
     7: optional CloudConfiguration.TCloudConfiguration cloud_configuration
     8: optional i64 target_max_file_size
     9: optional Descriptors.TTextFileDesc text_file_desc // for textfile format
+    // The declared type of each data column with a DECIMAL in it. The BE fails a write of a value with more digits than
+    // it allows. Unset means no check.
+    10: optional map<string, Types.TTypeDesc> decimal_column_types
+}
+
+// Writes the data files of a Delta Lake INSERT. FE commits them to the Delta log.
+struct TDeltaLakeTableSink {
+    // Table root location. Data files are written under it, in Hive-style partition directories.
+    1: optional string location
+    // Columns stored in the data files, in output expression order. Partition columns are not stored.
+    2: optional list<string> data_column_names
+    // Partition columns, in output expression order after the data columns.
+    3: optional list<string> partition_column_names
+    // Data columns whose min/max/null count are returned for the Delta file statistics.
+    4: optional list<string> stats_column_names
+    5: optional Types.TCompressionType compression_type
+    6: optional i64 target_max_file_size
+    7: optional CloudConfiguration.TCloudConfiguration cloud_configuration
+    // Explicit Parquet writer sizes. Unset keeps the BE defaults.
+    8: optional i32 parquet_page_size_bytes
+    9: optional i32 parquet_dict_size_bytes
+    // Set by the FE and not read by the BE yet; reserved for spilling in the connector sink.
+    10: optional i32 tuple_id
 }
 
 struct TTableFunctionTableSink {
@@ -308,6 +415,57 @@ struct TSplitDataStreamSink {
     1: optional list<TDataStreamSink> sinks;
     2: optional list< list<TPlanFragmentDestination> > destinations;
     3: optional list<Exprs.TExpr> splitExprs;
+}
+
+enum TPaimonOverwriteMode {
+    APPEND = 0,
+    FULL = 1,
+    STATIC = 2,
+    DYNAMIC = 3
+}
+
+enum TPaimonDmlType {
+    INSERT = 0,
+    DELETE = 1,
+    UPDATE = 2
+}
+
+// Frozen write contract. Native schema JSON retains field ids, nested nullability and
+// timestamp precision that cannot be reconstructed from the scan tuple alone.
+struct TPaimonTableSink {
+    1: optional i64 target_table_id
+    2: optional i32 tuple_id
+    3: optional string location
+    4: optional string table_identity
+    5: optional i64 schema_id
+    6: optional string schema_json
+    7: optional list<string> column_names
+    8: optional list<string> partition_columns
+    9: optional list<string> bucket_columns
+    10: optional list<string> primary_key_columns
+    11: optional i32 bucket_count
+    12: optional map<string, string> options
+    13: optional string commit_user
+    // Field 14 is reserved.
+    15: optional string operation_id
+    // Legacy field for compatibility with backends that predate write_mode.
+    16: optional string overwrite_mode
+    17: optional map<string, string> static_partition
+    18: optional CloudConfiguration.TCloudConfiguration cloud_configuration
+    19: optional string time_zone
+    20: optional i32 writer_protocol_version
+    21: optional i32 routing_bucket_slot_id
+    22: optional bool bucket_routed
+    23: optional TPaimonOverwriteMode write_mode
+    24: optional TPaimonDmlType dml_type
+}
+
+// Extension point for TDataSink. DO NOT MODIFY: do not add fields here, and do
+// not rename, renumber or remove it. The field numbers inside are allocated
+// separately, so anything added here collides with them, and renaming or
+// removing it breaks whatever fills it in. New TDataSink fields belong on
+// TDataSink itself, whose remaining numbers are free.
+struct TDataSinkExt {
 }
 
 struct TDataSink {
@@ -327,4 +485,7 @@ struct TDataSink {
   15: optional list<TDataSink> multi_olap_table_sinks
   16: optional i64 sink_id
   17: optional TSplitDataStreamSink split_stream_sink
+  18: optional TDataSinkExt ext
+  19: optional TPaimonTableSink paimon_table_sink
+  20: optional TDeltaLakeTableSink delta_lake_table_sink
 }

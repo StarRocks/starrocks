@@ -151,6 +151,8 @@ TEST(TabletMetaTest, test_create) {
     const TabletSchema& tablet_schema = tablet_meta->tablet_schema();
     ASSERT_EQ(3, tablet_schema.num_columns());
     ASSERT_EQ(KeysType::DUP_KEYS, tablet_schema.keys_type());
+    EXPECT_EQ(CompressionTypePB::LZ4_FRAME, tablet_schema.compression_type());
+    EXPECT_EQ(-1, tablet_schema.compression_level());
 
     const TabletColumn& c0 = tablet_schema.column(0);
     const TabletColumn& c1 = tablet_schema.column(1);
@@ -241,6 +243,42 @@ TEST(TabletMetaTest, test_create) {
     ASSERT_TRUE(binlog_config_ptr->binlog_enable);
     ASSERT_EQ(12323, binlog_config_ptr->binlog_ttl_second);
     ASSERT_EQ(23724, binlog_config_ptr->binlog_max_size);
+
+    request.__set_compression_type(TCompressionType::ZSTD);
+    request.__set_compression_level(5);
+    TabletMetaSharedPtr zstd_meta;
+    st = TabletMeta::create(request, TabletUid(321, 456), 987, 20000, col_ordinal_to_unique_id, &zstd_meta);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(CompressionTypePB::ZSTD, zstd_meta->tablet_schema().compression_type());
+    EXPECT_EQ(5, zstd_meta->tablet_schema().compression_level());
+}
+
+TEST(TabletMetaTest, test_create_propagates_schema_conversion_error) {
+    TScalarType scalar_type;
+    scalar_type.__set_type(TPrimitiveType::FILE);
+    TTypeNode node;
+    node.__set_type(TTypeNodeType::SCALAR);
+    node.__set_scalar_type(scalar_type);
+    TTypeDesc type_desc;
+    type_desc.__set_types({node});
+    TColumn column;
+    column.__set_column_name("file_col");
+    column.__set_col_unique_id(0);
+    column.__set_type_desc(type_desc);
+
+    TTabletSchema schema;
+    schema.__set_keys_type(TKeysType::DUP_KEYS);
+    schema.__set_storage_type(TStorageType::COLUMN);
+    schema.__set_columns({column});
+    TCreateTabletReq request;
+    request.__set_tablet_schema(schema);
+
+    const auto original = TabletMeta::create();
+    auto tablet_meta = original;
+    const auto status = TabletMeta::create(request, TabletUid(321, 456), 987, 1, {}, &tablet_meta);
+    EXPECT_TRUE(status.is_not_supported()) << status;
+    EXPECT_EQ("Native FILE column persistence is not supported", status.message());
+    EXPECT_EQ(original, tablet_meta);
 }
 
 TEST(TabletMetaTest, test_init_from_pb) {
@@ -334,6 +372,34 @@ TEST(TabletMetaTest, sum_rowset_data_disk_size_multiple_rowsets) {
 
     ASSERT_EQ(300u, sum_rowset_data_disk_size(*tablet_meta));
     ASSERT_EQ(333u, tablet_meta->tablet_footprint());
+}
+
+TEST(TabletMetaTest, remove_delete_predicate_frees_removed_predicate) {
+    TabletMetaSharedPtr tablet_meta = TabletMeta::create();
+    for (int64_t version = 2; version <= 4; ++version) {
+        DeletePredicatePB delete_predicate;
+        delete_predicate.add_sub_predicates("k1=" + std::to_string(version));
+        InPredicatePB* in_predicate = delete_predicate.add_in_predicates();
+        in_predicate->set_column_name("k2");
+        in_predicate->add_values("v" + std::to_string(version));
+        tablet_meta->add_delete_predicate(delete_predicate, version);
+    }
+
+    tablet_meta->remove_delete_predicate_by_version(Version(3, 3));
+
+    const DelPredicateArray& delete_predicates = tablet_meta->delete_predicates();
+    ASSERT_EQ(2, delete_predicates.size());
+    ASSERT_EQ(2, delete_predicates.Get(0).version());
+    ASSERT_EQ("k1=2", delete_predicates.Get(0).sub_predicates(0));
+    ASSERT_EQ(4, delete_predicates.Get(1).version());
+    ASSERT_EQ("k1=4", delete_predicates.Get(1).sub_predicates(0));
+    ASSERT_EQ(0, delete_predicates.ClearedCount());
+
+    tablet_meta->remove_delete_predicate_by_version(Version(2, 2));
+    tablet_meta->remove_delete_predicate_by_version(Version(4, 4));
+
+    ASSERT_EQ(0, delete_predicates.size());
+    ASSERT_EQ(0, delete_predicates.ClearedCount());
 }
 
 } // namespace starrocks

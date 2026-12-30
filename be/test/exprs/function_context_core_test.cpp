@@ -26,9 +26,9 @@
 namespace starrocks {
 
 TEST(FunctionContextCoreTest, CreateTestContextArgAccess) {
-    std::vector<FunctionContext::TypeDesc> arg_types = {TypeDescriptor(TYPE_INT), TypeDescriptor(TYPE_VARCHAR)};
+    std::vector<FunctionContext::TypeDesc> arg_types = {TYPE_INT_DESC, TYPE_VARCHAR_DESC};
     auto ctx = std::unique_ptr<FunctionContext>(
-            FunctionContext::create_test_context(std::move(arg_types), TypeDescriptor(TYPE_BIGINT)));
+            FunctionContext::create_test_context(std::move(arg_types), TYPE_BIGINT_DESC));
 
     EXPECT_EQ(2, ctx->get_num_args());
     ASSERT_NE(nullptr, ctx->get_arg_type(0));
@@ -42,21 +42,18 @@ TEST(FunctionContextCoreTest, CreateTestContextArgAccess) {
 
 TEST(FunctionContextCoreTest, FunctionStateScopeSetGet) {
     FunctionContext ctx;
-    int thread_local_state = 11;
     int fragment_local_state = 22;
 
-    ctx.set_function_state(FunctionContext::THREAD_LOCAL, &thread_local_state);
     ctx.set_function_state(FunctionContext::FRAGMENT_LOCAL, &fragment_local_state);
 
-    EXPECT_EQ(&thread_local_state, ctx.get_function_state(FunctionContext::THREAD_LOCAL));
     EXPECT_EQ(&fragment_local_state, ctx.get_function_state(FunctionContext::FRAGMENT_LOCAL));
 }
 
 TEST(FunctionContextCoreTest, CloneKeepsConstantsAndFragmentState) {
     MemPool mem_pool;
-    std::vector<FunctionContext::TypeDesc> arg_types = {TypeDescriptor(TYPE_INT)};
+    std::vector<FunctionContext::TypeDesc> arg_types = {TYPE_INT_DESC};
     auto ctx = std::unique_ptr<FunctionContext>(
-            FunctionContext::create_context(nullptr, &mem_pool, TypeDescriptor(TYPE_INT), arg_types));
+            FunctionContext::create_context(nullptr, &mem_pool, TYPE_INT_DESC, arg_types));
 
     int fragment_local_state = 123;
     ctx->set_function_state(FunctionContext::FRAGMENT_LOCAL, &fragment_local_state);
@@ -65,8 +62,7 @@ TEST(FunctionContextCoreTest, CloneKeepsConstantsAndFragmentState) {
     constant_columns.emplace_back(ColumnHelper::create_const_column<TYPE_INT>(42, 1));
     ctx->set_constant_columns(std::move(constant_columns));
 
-    MemPool clone_pool;
-    auto clone_ctx = std::unique_ptr<FunctionContext>(ctx->clone(&clone_pool));
+    auto clone_ctx = std::unique_ptr<FunctionContext>(ctx->clone());
 
     EXPECT_EQ(&fragment_local_state, clone_ctx->get_function_state(FunctionContext::FRAGMENT_LOCAL));
     EXPECT_TRUE(clone_ctx->is_constant_column(0));

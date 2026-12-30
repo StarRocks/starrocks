@@ -3,6 +3,7 @@ displayed_sidebar: docs
 description: "Overview of StarRocks table design principles: columnar storage, sort keys, data organization, and optimization for query performance."
 sidebar_position: 10
 keywords: ['linshi'] 
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 表概览
@@ -151,6 +152,8 @@ StarRocks 提供内置索引，包括前缀索引、Ordinal 索引和 ZoneMap �
 - [CREATE TABLE AS SELECT](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_AS_SELECT.md)
 - [CREATE TABLE LIKE](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_LIKE.md)
 - [DROP TABLE](../sql-reference/sql-statements/table_bucket_part_index/DROP_TABLE.md)
+
+`CREATE TEMPORARY TABLE` 和临时 CTAS 支持在 `DUPLICATE KEY` 表中创建[实验性原生 GEO 值列](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#实验性原生-geo-列)。
 
 :::note
 

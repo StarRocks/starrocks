@@ -1,13 +1,14 @@
 ---
 displayed_sidebar: docs
 description: "すべてまたは特定の非同期マテリアライズドビューを表示します。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # SHOW MATERIALIZED VIEWS
 
 ## 説明
 
-すべてまたは特定の非同期マテリアライズドビューを表示します。
+すべてまたは特定のマテリアライズドビューを表示します。
 
 バージョン 3.0 以降、このステートメントの名前は SHOW MATERIALIZED VIEW から SHOW MATERIALIZED VIEWS に変更されました。
 
@@ -49,7 +50,8 @@ WHERE NAME { = "mv_name" | LIKE "mv_name_matcher"}
 | database_name              | マテリアライズドビューが存在するデータベースの名前。 |
 | name                       | マテリアライズドビューの名前。                           |
 | refresh_type               | マテリアライズドビューのリフレッシュタイプ。有効な値: `SYNC` (同期マテリアライズドビュー) および `ASYNC` (非同期マテリアライズドビュー。リフレッシュのトリガー方法に関係なく)。 |
-| is_active                  | マテリアライズドビューの状態がアクティブかどうか。 有効な値: `true` と `false`。 |
+| is_active                  | マテリアライズドビューの状態がアクティブかどうか。 有効な値: `true` と `false`。同期マテリアライズドビューは、定義が変更された場合、またはベーステーブルの現在のスキーマでは定義を解析できなくなった場合に `false` になります。詳細は [CREATE MATERIALIZED VIEW](CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability) を参照してください。 |
+| inactive_reason            | マテリアライズドビューが非アクティブである理由。同期マテリアライズドビューの例: `the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`。 |
 | partition_type             | マテリアライズドビューのパーティションタイプ。RANGE と UNPARTITIONED があります。                |
 | task_id                    | マテリアライズドビューのリフレッシュタスクのID。                  |
 | task_name                  | マテリアライズドビューのリフレッシュタスクの名前。                |
@@ -73,7 +75,7 @@ WHERE NAME { = "mv_name" | LIKE "mv_name_matcher"}
 | last_refresh_job_id        | 最新のリフレッシュタスクのジョブ ID。                        |
 | last_refresh_time          | ベーステーブルの更新がマテリアライズドビューに反映されている最新の時間。 |
 | warehouse                  | 非同期マテリアライズドビューがリフレッシュタスクに使用するウェアハウスの名前。ストレージ・コンピュート一体型モードの場合、または同期 (rollup) マテリアライズドビューの場合は空です。 |
-| refresh_mode               | 非同期マテリアライズドビューに設定されたリフレッシュモード。有効な値: `PCT` (パーティション変更追跡。変更されたパーティションのみをリフレッシュ)、`INCREMENTAL` (インクリメンタルビューメンテナンス)、`AUTO`。同期マテリアライズドビューの場合は空です。 |
+| refresh_mode               | 非同期マテリアライズドビューに設定されたリフレッシュモード。有効な値: `PCT` (パーティション変更追跡。変更されたパーティションのみをリフレッシュ)、`INCREMENTAL` (インクリメンタルビューメンテナンス)。同期マテリアライズドビューの場合は空です。 |
 | refresh_trigger            | リフレッシュがトリガーされる方法。有効な値: `NONE` (同期マテリアライズドビュー)、`MANUAL` (REFRESH MATERIALIZED VIEW 経由のみ)、`SCHEDULED` (EVERY 間隔による定期実行)、`ON_BASE_TABLE_CHANGE` (ベーステーブルのロードまたは変更時に自動実行)。 |
 | refresh_policy             | 人間が読めるリフレッシュポリシー。有効な値: `NONE`、`MANUAL`、`ON_BASE_TABLE_CHANGE`、または `START("yyyy-MM-dd HH:mm:ss") EVERY(INTERVAL n unit)` のようなスケジュール (`START` 句は開始時刻が定義されている場合にのみ含まれます)。 |
 | resource_group             | マテリアライズドビューのリフレッシュタスクに使用されるリソースグループ (マテリアライズドビューの `resource_group` プロパティから)。設定されていない場合は `default_mv_wg` がデフォルトです。 |

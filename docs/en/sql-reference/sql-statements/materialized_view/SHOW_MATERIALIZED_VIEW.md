@@ -1,11 +1,12 @@
 ---
 displayed_sidebar: docs
 description: "SHOW MATERIALIZED VIEWS shows all or one specific asynchronous materialized view."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # SHOW MATERIALIZED VIEWS
 
-SHOW MATERIALIZED VIEWS shows all or one specific asynchronous materialized view.
+SHOW MATERIALIZED VIEWS shows all or one specific materialized view.
 
 Since v3.0, the name of this statement is changed from SHOW MATERIALIZED VIEW to SHOW MATERIALIZED VIEWS.
 
@@ -47,8 +48,8 @@ Since v3.3, `SHOW MATERIALIZED VIEWS` command will track the state of all task_r
 | database_name              | The name of the database in which the materialized view resides. |
 | name                       | The name of the materialized view.                           |
 | refresh_type               | The refresh type of the materialized view. Valid values: `SYNC` (synchronous materialized view) and `ASYNC` (asynchronous materialized view, regardless of how the refresh is triggered). |
-| is_active                  | Whether the materialized view state is active. Valid Value: `true` and `false`. |
-| inactive_reason            | The reason why the materialized view is inactive.            |
+| is_active                  | Whether the materialized view state is active. Valid Value: `true` and `false`. A synchronous materialized view is `false` when its definition has changed or can no longer be analyzed against the base table; see [CREATE MATERIALIZED VIEW](CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability). |
+| inactive_reason            | The reason why the materialized view is inactive. Example for a synchronous materialized view: `the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`. |
 | partition_type             | The partition type of the materialized view, including RANGE and UNPARTITIONED.                |
 | task_id                    | ID of the materialized view refresh task.                  |
 | task_name                  | Name of the materialized view refresh task.                |
@@ -72,7 +73,7 @@ Since v3.3, `SHOW MATERIALIZED VIEWS` command will track the state of all task_r
 | last_refresh_job_id        | Job ID of the latest refresh task.                           |
 | last_refresh_time          | Time up to which base table updates are reflected in the materialized view. |
 | warehouse                  | Name of the warehouse that the asynchronous materialized view uses for its refresh tasks. Empty in shared-nothing mode, or for synchronous (rollup) materialized views. |
-| refresh_mode               | Configured refresh mode of the asynchronous materialized view. Valid values: `PCT` (partition change tracking, where only changed partitions are refreshed), `INCREMENTAL` (incremental view maintenance), and `AUTO`. Empty for synchronous materialized views. |
+| refresh_mode               | Configured refresh mode of the asynchronous materialized view. Valid values: `PCT` (partition change tracking, where only changed partitions are refreshed) and `INCREMENTAL` (incremental view maintenance). Empty for synchronous materialized views. |
 | refresh_trigger            | How a refresh is triggered. Valid values: `NONE` (synchronous materialized view), `MANUAL` (only via REFRESH MATERIALIZED VIEW), `SCHEDULED` (periodic, via an EVERY interval), and `ON_BASE_TABLE_CHANGE` (automatically when a base table loads or changes). |
 | refresh_policy             | Human-readable refresh policy. Valid values: `NONE`, `MANUAL`, `ON_BASE_TABLE_CHANGE`, or a schedule such as `START("yyyy-MM-dd HH:mm:ss") EVERY(INTERVAL n unit)` (the `START` clause is present only if a start time was defined). |
 | resource_group             | Resource group used for the materialized view's refresh tasks (from the materialized view's `resource_group` property). Defaults to `default_mv_wg` when not set. |

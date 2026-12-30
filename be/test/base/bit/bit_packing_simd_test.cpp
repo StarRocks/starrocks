@@ -102,7 +102,9 @@ TYPED_TEST(BitPackingSIMDTest, test_bit_packing) {
         starrocks::BitPacking::UnpackValues(bit_width, reinterpret_cast<uint8_t*>(source.data()),
                                             source.size() * sizeof(uint64_t), kNumValues, result[2].data());
 
+        const uint64_t mask = (uint64_t(1) << bit_width) - 1;
         for (auto i = 0; i < kNumValues; i++) {
+            ASSERT_EQ(static_cast<T>(TestFixture::randomInts_u32[i] & mask), result[2][i]);
             ASSERT_EQ(result[0][i], result[1][i]);
             ASSERT_EQ(result[0][i], result[2][i]);
         }

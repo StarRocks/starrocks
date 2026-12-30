@@ -61,6 +61,16 @@ public class InPredicateOperator extends PredicateOperator {
         return isNotIn;
     }
 
+    /**
+     * An IN predicate of the same kind with the given negation and arguments. Rewrites that negate or rebuild an
+     * IN predicate must go through this rather than the constructor: a LargeInPredicateOperator keeps only the
+     * first value of its list among its arguments, so rebuilding it as a plain IN would silently keep that value
+     * alone.
+     */
+    public InPredicateOperator withArguments(boolean isNotIn, List<ScalarOperator> arguments) {
+        return new InPredicateOperator(isNotIn, arguments);
+    }
+
     public boolean allValuesMatch(Predicate<? super ScalarOperator> lambda) {
         return getChildren().stream().skip(1).allMatch(lambda);
     }

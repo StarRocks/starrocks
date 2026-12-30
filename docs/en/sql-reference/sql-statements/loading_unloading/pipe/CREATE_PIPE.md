@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "CREATE PIPE creates a new pipe for defining the INSERT INTO SELECT FROM FILES statement used by the system to load data from a specified source data file to..."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CREATE PIPE
@@ -74,7 +75,22 @@ SELECT * FROM FILES
 >
 > Substitute your credentials for `AAA` and `BBB` in the above command. Any valid `aws.s3.access_key` and `aws.s3.secret_key` can be used, as the object is readable by any AWS authenticated user.
 
-This example uses the IAM user-based authentication method and a Parquet file that has the same schema as the StarRocks table. For more information about the other authentication methods and the CREATE PIPE usage, see [Authenticate to AWS resources](../../../../integrations/authenticate_to_aws_resources.md) and [FILES](../../../sql-functions/table-functions/files.md).
+This example uses the IAM user-based authentication method and a Parquet file that has the same schema as the StarRocks table. For more information about the other authentication methods and the CREATE PIPE usage, see [Authenticate to AWS resources](../../../../integrations/csp_auth/authenticate_to_aws_resources.md) and [FILES](../../../sql-functions/table-functions/files.md).
+
+The SELECT list and WHERE clause can use `GEOGRAPHY` or `GEOMETRY` values inside arrays, maps, or structs. The SELECT list must return values compatible with the destination columns. For example, this pipe reads `id` and `wkt` from Parquet files and loads an integer ID and WKT text into `geo_text(id, txt)`.
+
+```sql
+CREATE PIPE geo_pipe AS
+INSERT INTO geo_text
+SELECT id, ST_AsText([ST_GeomFromText(wkt, 'EPSG:3857')][1])
+FROM FILES(
+    'path' = 's3://example-bucket/geo/*.parquet',
+    'format' = 'parquet',
+    'aws.s3.region' = 'us-east-1',
+    'aws.s3.access_key' = '<access_key>',
+    'aws.s3.secret_key' = '<secret_key>'
+);
+```
 
 ## References
 

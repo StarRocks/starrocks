@@ -1,0 +1,59 @@
+-- name: test_paimon_writer_snapshot
+function: create_catalog("paimon_writer_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
+-- result:
+None
+-- !result
+set paimon_reader_mode = 'native';
+-- result:
+-- !result
+[ORDER]select id, amount from paimon_writer_${uuid0}.paimon_test.writer_refresh_v1 order by id;
+-- result:
+1	100
+2	20
+-- !result
+select count(*) from paimon_writer_${uuid0}.paimon_test.writer_refresh_v1 where amount = 10;
+-- result:
+0
+-- !result
+select count(*), sum(amount) from paimon_writer_${uuid0}.paimon_test.writer_refresh_v1;
+-- result:
+2	120
+-- !result
+set paimon_reader_mode = 'jni';
+-- result:
+-- !result
+[ORDER]select id, amount from paimon_writer_${uuid0}.paimon_test.writer_refresh_v1 order by id;
+-- result:
+1	100
+2	20
+-- !result
+select count(*) from paimon_writer_${uuid0}.paimon_test.writer_refresh_v1 where amount = 10;
+-- result:
+0
+-- !result
+select count(*), sum(amount) from paimon_writer_${uuid0}.paimon_test.writer_refresh_v1;
+-- result:
+2	120
+-- !result
+set paimon_reader_mode = 'auto';
+-- result:
+-- !result
+[ORDER]select id, amount from paimon_writer_${uuid0}.paimon_test.writer_refresh_v1 order by id;
+-- result:
+1	100
+2	20
+-- !result
+select count(*) from paimon_writer_${uuid0}.paimon_test.writer_refresh_v1 where amount = 10;
+-- result:
+0
+-- !result
+select count(*), sum(amount) from paimon_writer_${uuid0}.paimon_test.writer_refresh_v1;
+-- result:
+2	120
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop catalog paimon_writer_${uuid0};
+-- result:
+-- !result

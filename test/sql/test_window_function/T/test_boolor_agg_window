@@ -1,0 +1,12 @@
+-- name: test_boolor_agg_window
+-- boolor_agg(x) OVER (...) failed with "No matching function with signature: boolor_agg(boolean)" because the
+-- syntax sugar boolor_agg -> bool_or was not applied to a call with OVER.
+CREATE DATABASE test_boolor_agg_window_${uuid0};
+USE test_boolor_agg_window_${uuid0};
+CREATE TABLE t_boolor_win (id INT, g INT, v INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
+INSERT INTO t_boolor_win VALUES (1, 1, 0), (2, 1, 5), (3, 2, 0);
+SELECT id, boolor_agg(v > 1) OVER () FROM t_boolor_win ORDER BY id;
+SELECT id, boolor_agg(v > 1) OVER (PARTITION BY g) FROM t_boolor_win ORDER BY id;
+SELECT id, bool_or(v > 1) OVER (PARTITION BY g) FROM t_boolor_win ORDER BY id;
+SELECT g, boolor_agg(v > 1) FROM t_boolor_win GROUP BY g ORDER BY g;
+DROP DATABASE test_boolor_agg_window_${uuid0} FORCE;

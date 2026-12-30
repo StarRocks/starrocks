@@ -1,17 +1,12 @@
 -- name: testIcebergHadoopCatalog
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_hadoop_catalog/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_hadoop_catalog/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `ice_hadoop${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_hadoop_catalog/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("ice_hadoop${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_hadoop_catalog/${uuid0}"})
 -- result:
+None
 -- !result
 create database ice_hadoop${uuid0}.ice_hadoop_db${uuid0};
 -- result:
@@ -90,7 +85,7 @@ drop database ice_hadoop${uuid0}.ice_hadoop_db${uuid0};
 drop catalog ice_hadoop${uuid0};
 -- result:
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_hadoop_catalog/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_hadoop_catalog/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

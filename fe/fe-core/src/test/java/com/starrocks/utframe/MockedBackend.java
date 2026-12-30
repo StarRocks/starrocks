@@ -176,6 +176,10 @@ public class MockedBackend {
     private static final AtomicInteger BASE_PORT = new AtomicInteger(8000);
     private static final long PATH_HASH = 123456;
 
+    // Most-recently-created instance; allows tests to access the active MockLakeService
+    // without needing a direct reference to the MockedBackend.
+    private static volatile MockedBackend lastCreated;
+
     private final int backendId;
     private final String host;
     private final int brpcPort;
@@ -212,6 +216,7 @@ public class MockedBackend {
         pbService = new MockPBackendService();
 
         lakeService = new MockLakeService();
+        lastCreated = this;
 
         ((MockGenericPool<?>) ThriftConnectionPool.beHeartbeatPool).register(this);
         ((MockGenericPool<?>) ThriftConnectionPool.backendPool).register(this);
@@ -228,6 +233,14 @@ public class MockedBackend {
             }
         };
 
+    }
+
+    public MockLakeService getMockLakeService() {
+        return lakeService;
+    }
+
+    public static MockedBackend getLastCreated() {
+        return lastCreated;
     }
 
     public void setBackendService(PBackendService backendService) {
@@ -271,6 +284,12 @@ public class MockedBackend {
         return thriftClient;
     }
 
+    /**
+     * What every mocked backend reports for TBackendInfo.support_lake_index_fast_path. A test sets it to false
+     * to model a node that predates the lake index fast path, and restores it afterwards.
+     */
+    public static volatile boolean reportLakeIndexFastPath = true;
+
     private static class MockHeatBeatClient extends HeartbeatService.Client {
         private final int brpcPort;
         private final int beThriftPort;
@@ -290,6 +309,7 @@ public class MockedBackend {
             TBackendInfo backendInfo = new TBackendInfo(beThriftPort, httpPort);
             backendInfo.setBrpc_port(brpcPort);
             backendInfo.setStarlet_port(starletPort);
+            backendInfo.setSupport_lake_index_fast_path(reportLakeIndexFastPath);
             return new THeartbeatResult(new TStatus(TStatusCode.OK), backendInfo);
         }
 
@@ -302,6 +322,7 @@ public class MockedBackend {
             TBackendInfo backendInfo = new TBackendInfo(beThriftPort, httpPort);
             backendInfo.setBrpc_port(brpcPort);
             backendInfo.setStarlet_port(starletPort);
+            backendInfo.setSupport_lake_index_fast_path(reportLakeIndexFastPath);
             return new THeartbeatResult(new TStatus(TStatusCode.OK), backendInfo);
         }
     }
@@ -619,9 +640,21 @@ public class MockedBackend {
         private final ConcurrentLinkedQueue<PublishLogVersionBatchRequest> publishLogVersionBatchRequests =
                 new ConcurrentLinkedQueue<>();
 
+        private final ConcurrentLinkedQueue<PublishVersionRequest> publishVersionRequests =
+                new ConcurrentLinkedQueue<>();
+
         @Override
         public Future<PublishVersionResponse> publishVersion(PublishVersionRequest request) {
+            publishVersionRequests.add(request);
             return CompletableFuture.completedFuture(null);
+        }
+
+        public ConcurrentLinkedQueue<PublishVersionRequest> getPublishVersionRequests() {
+            return publishVersionRequests;
+        }
+
+        public void clearPublishVersionRequests() {
+            publishVersionRequests.clear();
         }
 
         @Override
@@ -744,5 +777,6 @@ public class MockedBackend {
             response.status = pStatus;
             return CompletableFuture.completedFuture(response);
         }
+
     }
 }

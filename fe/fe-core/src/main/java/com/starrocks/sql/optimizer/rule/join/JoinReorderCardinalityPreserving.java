@@ -178,7 +178,7 @@ public class JoinReorderCardinalityPreserving extends JoinOrder {
             }
             ScalarOperator lhs = binPredicate.getChild(0);
             ScalarOperator rhs = binPredicate.getChild(1);
-            if (!(lhs instanceof ColumnRefOperator) && (rhs instanceof ColumnRefOperator)) {
+            if (!((lhs instanceof ColumnRefOperator) && (rhs instanceof ColumnRefOperator))) {
                 continue;
             }
 
@@ -263,6 +263,9 @@ public class JoinReorderCardinalityPreserving extends JoinOrder {
             }
 
             joinExpr.get().expr.deriveLogicalPropertyItself();
+            // buildJoinExpr may replace a child with a new expression that has no statistics, when it pushes down
+            // an expression used by the join predicate.
+            calculateStatistics(joinExpr.get().expr);
 
             BitSet joinBitSet = new BitSet();
             joinBitSet.or(leftGroup.atoms);

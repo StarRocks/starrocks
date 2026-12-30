@@ -24,15 +24,16 @@
 #include "compute_env/pipeline/driver_scan_operator.h"
 #include "compute_env/pipeline/pipeline_timer_context.h"
 #include "compute_env/workgroup/work_group_fwd.h"
-#include "exec/pipeline/operator.h"
 #include "exec/pipeline/operator_with_dependency.h"
-#include "exec/pipeline/pipeline_fwd.h"
-#include "exec/pipeline/primitives/driver_state.h"
-#include "exec/pipeline/runtime_filter_hub.h"
-#include "exec/pipeline/source_operator.h"
-#include "exec/runtime_filter/runtime_filter_probe.h"
+#include "exec_primitive/pipeline/operator.h"
+#include "exec_primitive/pipeline/pipeline_fwd.h"
+#include "exec_primitive/pipeline/primitives/driver_state.h"
+#include "exec_primitive/pipeline/runtime_filter_hub.h"
+#include "exec_primitive/pipeline/source_operator.h"
+#include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "fmt/printf.h"
 #include "gutil/logging.h"
+#include "runtime/async_precondition.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_state_fwd.h"
 
@@ -242,11 +243,20 @@ public:
         return !all_ready;
     }
 
+    // return false if all the fragment's AsyncPreconditions (e.g. UDF modules being compiled) are ready.
+    bool async_preconditions_block() {
+        if (_all_async_preconditions_ready) {
+            return false;
+        }
+        _all_async_preconditions_ready = _async_preconditions->all_ready();
+        return !_all_async_preconditions_ready;
+    }
+
     // return true if either dependencies_block or local_rf_block return true, which means that the current driver
     // should wait for both hash table and local runtime filters' readiness.
     bool is_precondition_block() {
         if (!_wait_global_rf_ready) {
-            if (dependencies_block() || local_rf_block()) {
+            if (dependencies_block() || local_rf_block() || async_preconditions_block()) {
                 return true;
             }
             _wait_global_rf_ready = true;
@@ -266,7 +276,8 @@ public:
     void set_all_global_rf_timeout() { _all_global_rf_ready_or_timeout = true; }
 
     bool has_precondition() const {
-        return !_local_rf_holders.empty() || !_dependencies.empty() || !_global_rf_descriptors.empty();
+        return !_local_rf_holders.empty() || !_dependencies.empty() || !_global_rf_descriptors.empty() ||
+               _has_async_preconditions;
     }
 
     std::string get_preconditions_block_reasons() {
@@ -274,7 +285,8 @@ public:
             std::string rf_waiting_set;
             return std::string(dependencies_block() ? "(dependencies," : "(") +
                    std::string(global_rf_block(&rf_waiting_set) ? "global runtime filter:" + rf_waiting_set : "") +
-                   std::string(local_rf_block() ? "local runtime filter)" : ")");
+                   std::string(local_rf_block() ? "local runtime filter" : "") +
+                   std::string(async_preconditions_block() ? "async:" + _async_preconditions->waiting_for() : "") + ")";
         } else {
             return "";
         }
@@ -382,8 +394,8 @@ public:
     }
 
     ScheduleToken acquire_schedule_token() {
-        bool val = false;
-        return {this, _schedule_token.compare_exchange_strong(val, true)};
+        bool val = true;
+        return {this, _schedule_token.compare_exchange_strong(val, false)};
     }
 
     DECLARE_RACE_DETECTOR(schedule)
@@ -409,7 +421,9 @@ public:
     // EventScheduler::add_blocked_driver (source/sink with covered_wakeups() != 0).
     void verify_block_reason_covered();
 
-    bool local_prepare_is_done() const { return _local_prepare_is_done; }
+    bool local_prepare_is_done() const { return _local_prepare_is_done.load(std::memory_order_acquire); }
+    // Starts waiting for the fragment's AsyncPreconditions; called when the driver is submitted.
+    void attach_async_preconditions();
 
 protected:
     PipelineDriver();
@@ -446,6 +460,7 @@ protected:
 
     // used in event scheduler
     void _update_global_rf_timer();
+    void _unschedule_global_rf_timer() noexcept;
 
     // Helper function to build readable string with option to use raw operator names
     std::string _build_readable_string(bool use_raw_name) const;
@@ -456,6 +471,10 @@ protected:
     std::vector<std::unique_ptr<spill::OperatorMemoryResourceManager>> _operator_mem_resource_managers;
     Operators _operators;
     DriverDependencies _dependencies;
+    // The fragment's AsyncPreconditions, whether it has any, and whether they are all ready; set in prepare().
+    AsyncPreconditions* _async_preconditions = nullptr;
+    bool _has_async_preconditions = false;
+    bool _all_async_preconditions_ready = true;
     bool _all_dependencies_ready = false;
     bool _precondition_prepared = false;
 

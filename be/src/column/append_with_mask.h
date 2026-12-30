@@ -14,31 +14,39 @@
 
 #pragma once
 
+#include <optional>
+
 #include "column/column_visitor_adapter.h"
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
 
 namespace starrocks {
 
-template <bool PositiveSelect>
-Status append_with_mask(Column* dst, const Column& src, const uint8_t* mask, size_t count);
+template <bool PositiveSelect = true>
+Status append_with_mask(Column* dst, const Column& src, const uint8_t* mask, size_t count,
+                        std::optional<size_t> precomputed_selected = std::nullopt);
 
-extern template Status append_with_mask<true>(Column*, const Column&, const uint8_t*, size_t);
-extern template Status append_with_mask<false>(Column*, const Column&, const uint8_t*, size_t);
+extern template Status append_with_mask<true>(Column*, const Column&, const uint8_t*, size_t, std::optional<size_t>);
+extern template Status append_with_mask<false>(Column*, const Column&, const uint8_t*, size_t, std::optional<size_t>);
 
 template <bool PositiveSelect>
 class AppendWithMaskVisitor : public ColumnVisitorMutableAdapter<AppendWithMaskVisitor<PositiveSelect>> {
     using Base = ColumnVisitorMutableAdapter<AppendWithMaskVisitor<PositiveSelect>>;
 
 public:
-    AppendWithMaskVisitor(const Column& src, const uint8_t* mask, size_t count);
+    AppendWithMaskVisitor(const Column& src, const uint8_t* mask, size_t count,
+                          std::optional<size_t> precomputed_selected = std::nullopt);
 
     Status do_visit(NullableColumn* column);
     Status do_visit(BinaryColumn* column);
-    Status do_visit(LargeBinaryColumn* column);
 
     template <typename T>
-    Status do_visit(FixedLengthColumnBase<T>* column) {
+    Status do_visit(FixedLengthColumn<T>* column) {
+        return append_fixed_length(column);
+    }
+
+    template <typename T>
+    Status do_visit(DecimalV3Column<T>* column) {
         return append_fixed_length(column);
     }
 
@@ -52,16 +60,16 @@ private:
     bool is_selected(uint8_t value) const;
     size_t count_selected() const;
 
+    // Calls `f(begin, end)` for consecutive ranges that cover exactly the selected rows, in order.
+    template <typename F>
+    void for_each_selected_range(F&& f) const;
+
     template <typename T>
     Status append_fixed_length(FixedLengthColumnBase<T>* column);
 
-    template <typename T>
-    Status append_binary_impl(BinaryColumnBase<T>* column);
+    Status append_binary(BinaryColumn* column);
 
-    Status append_binary(BinaryColumn* column) { return append_binary_impl(column); }
-    Status append_binary(LargeBinaryColumn* column) { return append_binary_impl(column); }
-
-    Status apply(Column* dst, const Column* src);
+    Status apply(Column* dst, const Column* src, std::optional<size_t> precomputed_selected = std::nullopt);
 
     template <typename ColumnType>
     void append_fallback(ColumnType* column);
@@ -69,6 +77,7 @@ private:
     const Column& _src;
     const uint8_t* _mask;
     size_t _count;
+    size_t _selected;
 };
 
 } // namespace starrocks

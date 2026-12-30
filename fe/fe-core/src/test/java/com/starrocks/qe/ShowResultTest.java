@@ -19,6 +19,7 @@ package com.starrocks.qe;
 
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
+import com.starrocks.common.FeConstants;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.thrift.TColumnDefinition;
 import com.starrocks.thrift.TColumnType;
@@ -37,6 +38,8 @@ import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
+import org.apache.thrift.TDeserializer;
+import org.apache.thrift.TSerializer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -606,7 +609,8 @@ public class ShowResultTest {
         rows.add(Lists.newArrayList("123.45", "hello", "world"));
         rows.add(Lists.newArrayList("678.90", "test", "data"));
         rows.add(Lists.newArrayList(null, null, null)); // Test null values
-        
+        rows.add(Lists.newArrayList("", "", "")); // Test empty strings
+
         ShowResultSet resultSet = new ShowResultSet(metaData, rows);
         TShowResultSet tResultSet = resultSet.tothrift();
         
@@ -628,7 +632,7 @@ public class ShowResultTest {
         Assertions.assertEquals(255, varcharCol.getColumnType().getLen());
         
         // Verify data conversion
-        Assertions.assertEquals(3, tResultSet.getResultRowsSize());
+        Assertions.assertEquals(4, tResultSet.getResultRowsSize());
         Assertions.assertEquals("123.45", tResultSet.getResultRows().get(0).get(0));
         Assertions.assertEquals("hello", tResultSet.getResultRows().get(0).get(1));
         Assertions.assertEquals("world", tResultSet.getResultRows().get(0).get(2));
@@ -637,10 +641,41 @@ public class ShowResultTest {
         Assertions.assertEquals("test", tResultSet.getResultRows().get(1).get(1));
         Assertions.assertEquals("data", tResultSet.getResultRows().get(1).get(2));
         
-        // Verify null values are converted to empty strings
-        Assertions.assertEquals("", tResultSet.getResultRows().get(2).get(0));
-        Assertions.assertEquals("", tResultSet.getResultRows().get(2).get(1));
-        Assertions.assertEquals("", tResultSet.getResultRows().get(2).get(2));
+        // Verify null values are converted to the NULL marker and listed in nullColumns
+        Assertions.assertEquals(FeConstants.NULL_STRING, tResultSet.getResultRows().get(2).get(0));
+        Assertions.assertEquals(FeConstants.NULL_STRING, tResultSet.getResultRows().get(2).get(1));
+        Assertions.assertEquals(FeConstants.NULL_STRING, tResultSet.getResultRows().get(2).get(2));
+        Assertions.assertEquals(List.of(List.of(), List.of(), List.of(0, 1, 2), List.of()), tResultSet.getNullColumns());
+
+        // Verify empty strings stay empty strings
+        Assertions.assertEquals("", tResultSet.getResultRows().get(3).get(0));
+        Assertions.assertEquals("", tResultSet.getResultRows().get(3).get(1));
+        Assertions.assertEquals("", tResultSet.getResultRows().get(3).get(2));
+    }
+
+    @Test
+    public void testForwardedResultKeepsNull() throws Exception {
+        ShowResultSetMetaData metaData = ShowResultSetMetaData.builder()
+                .addColumn(new Column("varchar_col", VarcharType.VARCHAR))
+                .addColumn(new Column("bigint_col", IntegerType.BIGINT))
+                .build();
+        List<List<String>> rows = Lists.newArrayList();
+        rows.add(Lists.newArrayList(null, null));
+        rows.add(Lists.newArrayList("", "3"));
+        rows.add(Lists.newArrayList(FeConstants.NULL_STRING, null));
+
+        // The leader sends the rows over thrift; the follower rebuilds null cells as null and leaves strings alone
+        TShowResultSet sent = new ShowResultSet(metaData, rows).tothrift();
+        TShowResultSet received = new TShowResultSet();
+        new TDeserializer().deserialize(received, new TSerializer().serialize(sent));
+        Assertions.assertEquals(rows, new ShowResultSet(received).getResultRows());
+
+        // No nullColumns from the leader: the cells stay as they were sent
+        TShowResultSet withoutNulls = new ShowResultSet(metaData, List.of(Lists.newArrayList("a", "1"))).tothrift();
+        Assertions.assertFalse(withoutNulls.isSetNullColumns());
+        received.unsetNullColumns();
+        Assertions.assertEquals(List.of(FeConstants.NULL_STRING, FeConstants.NULL_STRING),
+                new ShowResultSet(received).getResultRows().get(0));
     }
 
     @Test

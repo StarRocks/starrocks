@@ -37,9 +37,11 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.FsBroker;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionName;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.ScalarFunction;
+import com.starrocks.catalog.SqlFunction;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.UserIdentity;
@@ -52,9 +54,12 @@ import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.proc.ReplicasProcNode;
 import com.starrocks.common.util.KafkaUtil;
+import com.starrocks.common.util.ProfileManager;
+import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.hive.IcebergHiveCatalog;
 import com.starrocks.http.rest.RestBaseAction;
+import com.starrocks.load.pipe.PipeManager;
 import com.starrocks.load.pipe.PipeManagerTest;
 import com.starrocks.load.routineload.RoutineLoadMgr;
 import com.starrocks.mysql.MysqlChannel;
@@ -69,6 +74,7 @@ import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.sql.ast.AstTraverser;
@@ -88,6 +94,7 @@ import com.starrocks.sql.ast.SetStmt;
 import com.starrocks.sql.ast.ShowAnalyzeJobStmt;
 import com.starrocks.sql.ast.ShowAnalyzeStatusStmt;
 import com.starrocks.sql.ast.ShowAuthenticationStmt;
+import com.starrocks.sql.ast.ShowProfilelistStmt;
 import com.starrocks.sql.ast.ShowStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.SubqueryRelation;
@@ -95,6 +102,9 @@ import com.starrocks.sql.ast.UserAuthOption;
 import com.starrocks.sql.ast.UserRef;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.ExprUtils;
+import com.starrocks.sql.ast.expression.Subquery;
+import com.starrocks.sql.ast.pipe.PipeName;
 import com.starrocks.sql.ast.warehouse.cngroup.AlterCnGroupStmt;
 import com.starrocks.sql.ast.warehouse.cngroup.CreateCnGroupStmt;
 import com.starrocks.sql.ast.warehouse.cngroup.DropCnGroupStmt;
@@ -113,12 +123,18 @@ import com.starrocks.thrift.TGetGrantsToRolesOrUserItem;
 import com.starrocks.thrift.TGetGrantsToRolesOrUserRequest;
 import com.starrocks.thrift.TGetGrantsToRolesOrUserResponse;
 import com.starrocks.thrift.TGrantsToType;
+import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
+import com.starrocks.type.Type;
+import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.StarRocksTestBase;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.DefaultWarehouse;
+import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Expectations;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
@@ -136,6 +152,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static org.mockito.ArgumentMatchers.eq;
@@ -1260,6 +1277,17 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
         ctxToRoot();
         DDLStmtExecutor.execute(statement, ctx);
         Authorizer.check(statement, ctx);
+    }
+
+    @Test
+    public void testAddColumnIfNotExistsRequiresAlterPrivilege() throws Exception {
+        for (String clause : List.of("k4 int", "new_column int", "(k4 int)", "(k4 int, new_column int)")) {
+            verifyGrantRevoke(
+                    "alter table db1.tbl1 add column if not exists " + clause,
+                    "grant ALTER on db1.tbl1 to test",
+                    "revoke ALTER on db1.tbl1 from test",
+                    "Access denied; you need (at least one of) the ALTER privilege(s) on TABLE tbl1 for this operation");
+        }
     }
 
     @Test
@@ -2461,6 +2489,13 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                 "grant repository on system to test",
                 "revoke repository on system from test",
                 expectError);
+
+        // DROP SNAPSHOT STMT
+        verifyGrantRevoke(
+                "DROP SNAPSHOT snapshot_label ON oss_repo;",
+                "grant repository on system to test",
+                "revoke repository on system from test",
+                expectError);
     }
 
     @Test
@@ -3021,14 +3056,12 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
             // ignore
         }
         String showSql = "show full functions in db1";
-        String expectError = "Access denied for user 'test' to database 'db1'";
         StatementBase statement = UtFrameUtils.parseStmtWithNewParser(showSql, starRocksAssert.getCtx());
         ctxToTestUser();
         Authorizer.check(statement, starRocksAssert.getCtx());
 
         ctxToRoot();
         grantOrRevoke("grant create materialized view on DATABASE db1 to test");
-        expectError = "You need any privilege on any TABLE/VIEW/MV in database";
         ctxToTestUser();
         Authorizer.check(statement, starRocksAssert.getCtx());
         ctxToRoot();
@@ -3183,7 +3216,6 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     @Test
     public void testGrantRevokeBuiltinRole() throws Exception {
         String sql = "create role r1";
-        AuthorizationMgr manager = starRocksAssert.getCtx().getGlobalStateMgr().getAuthorizationMgr();
         StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sql, starRocksAssert.getCtx());
         DDLStmtExecutor.execute(stmt, starRocksAssert.getCtx());
 
@@ -3314,6 +3346,22 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
         sql = "drop role r1, r2";
         stmt = UtFrameUtils.parseStmtWithNewParser(sql, starRocksAssert.getCtx());
         DDLStmtExecutor.execute(stmt, starRocksAssert.getCtx());
+    }
+
+    /**
+     * The parser moves the whole FROM clause of a PIVOT under it: a table read there -- directly, in a subquery, or in
+     * a join -- needs SELECT like any other.
+     */
+    @Test
+    public void testSelectUnderPivot() throws Exception {
+        String pivot = " pivot (sum(k4) for k3 in ('x' as x))";
+        for (String from : new String[] {"db2.tbl1", "(select k1, k3, k4 from db2.tbl1) s",
+                "db2.tbl1 join (select 1 as one) o on true"}) {
+            verifyGrantRevoke("select x from " + from + pivot,
+                    "grant SELECT on TABLE db2.tbl1 to test",
+                    "revoke SELECT on TABLE db2.tbl1 from test",
+                    "Access denied; you need (at least one of) the SELECT privilege(s) on");
+        }
     }
 
     @Test
@@ -3462,6 +3510,143 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     }
 
     @Test
+    public void testWarehouse() throws Exception {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+
+        verifyGrantRevoke(
+                "create warehouse wbb",
+                "grant create warehouse on system to test",
+                "revoke create warehouse on system from test",
+                "Access denied; you need (at least one of) the CREATE WAREHOUSE privilege(s) on SYSTEM for this operation");
+
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getWarehouseAllowNull(String warehouseName) {
+                return new DefaultWarehouse(12343L, "waa");
+            }
+        };
+
+        verifyGrantRevoke(
+                "suspend warehouse waa",
+                "grant alter on warehouse waa to test",
+                "revoke alter on warehouse waa from test",
+                "Access denied; you need (at least one of) the ALTER privilege(s) on WAREHOUSE waa for this operation");
+
+        verifyGrantRevoke(
+                "resume warehouse waa",
+                "grant alter on warehouse waa to test",
+                "revoke alter on warehouse waa from test",
+                "Access denied; you need (at least one of) the ALTER privilege(s) on WAREHOUSE waa for this operation");
+
+        verifyGrantRevoke(
+                "drop warehouse waa",
+                "grant drop on warehouse waa to test",
+                "revoke drop on warehouse waa from test",
+                "Access denied; you need (at least one of) the DROP privilege(s) on WAREHOUSE waa for this operation");
+
+        verifyGrantRevoke(
+                "set warehouse waa",
+                "grant USAGE on warehouse waa to test",
+                "revoke USAGE on warehouse waa from test",
+                "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE waa for this operation");
+        // switching back to the default warehouse needs no privilege
+        ctxToTestUser();
+        Authorizer.check(UtFrameUtils.parseStmtWithNewParser("set warehouse default_warehouse",
+                starRocksAssert.getCtx()), starRocksAssert.getCtx());
+
+        // test all warehouses
+        verifyGrantRevoke(
+                "drop warehouse waa",
+                "grant drop on all warehouses to test",
+                "revoke drop on all warehouses from test",
+                "Access denied; you need (at least one of) the DROP privilege(s) on WAREHOUSE waa for this operation");
+    }
+
+    @Test
+    public void testSetWarehouseVar() throws Exception {
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+
+        Map<String, Long> warehouseIds = Map.of("aaa", 12344L, "bbb", 12345L);
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getWarehouse(Invocation inv, String name) {
+                return warehouseIds.containsKey(name)
+                        ? new DefaultWarehouse(warehouseIds.get(name), name) : inv.proceed(name);
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(Invocation inv, String name) {
+                return warehouseIds.containsKey(name)
+                        ? new DefaultWarehouse(warehouseIds.get(name), name) : inv.proceed(name);
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(Invocation inv, long id) {
+                return warehouseIds.entrySet().stream().filter(e -> e.getValue() == id).findFirst()
+                        .<Warehouse>map(e -> new DefaultWarehouse(e.getValue(), e.getKey())).orElseGet(() -> inv.proceed(id));
+            }
+        };
+
+        boolean enableExperimentalMv = Config.enable_experimental_mv;
+        try {
+            grantRevokeSqlAsRoot("grant SELECT on db1.tbl1 TO test");
+
+            verifyGrantRevoke(
+                    "select /*+ set_var(warehouse='aaa') */ * from db1.tbl1",
+                    "grant USAGE on warehouse aaa to test",
+                    "revoke USAGE on warehouse aaa from test",
+                    "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa for this operation");
+
+            // the warehouse variable inside a SET statement needs the same USAGE as SET WAREHOUSE
+            for (String setSql : List.of("set @@session.warehouse = 'aaa'", "set warehouse = 'aaa', query_timeout = 60")) {
+                verifyGrantRevoke(
+                        setSql,
+                        "grant USAGE on warehouse aaa to test",
+                        "revoke USAGE on warehouse aaa from test",
+                        "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE aaa " +
+                                "for this operation");
+            }
+            // switching back to the default warehouse needs no privilege
+            ctxToTestUser();
+            Authorizer.check(UtFrameUtils.parseStmtWithNewParser("set @@session.warehouse = 'default_warehouse'",
+                    starRocksAssert.getCtx()), starRocksAssert.getCtx());
+
+            // test set_var in "create materialized view" sql
+            Config.enable_experimental_mv = true;
+            grantRevokeSqlAsRoot("grant create materialized view on DATABASE db1 to test");
+
+            String createSql = "create materialized view db1.mv1 " +
+                    "distributed by hash(k2)" +
+                    "refresh async START('9999-12-31') EVERY(INTERVAL 3 SECOND) " +
+                    "PROPERTIES (\n" +
+                    "\"replication_num\" = \"1\"\n" +
+                    ") " +
+                    "as select /*+ set_var(warehouse='bbb') */ k1, db1.tbl1.k2 from db1.tbl1;";
+
+            verifyGrantRevoke(
+                    createSql,
+                    "grant USAGE on warehouse bbb to test",
+                    "revoke USAGE on warehouse bbb from test",
+                    "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE bbb for this operation");
+        } finally {
+            Config.enable_experimental_mv = enableExperimentalMv;
+            grantRevokeSqlAsRoot("revoke create materialized view on DATABASE db1 from test");
+            grantRevokeSqlAsRoot("revoke SELECT on db1.tbl1 from test");
+        }
+
+    }
+
+    @Test
     public void testStorageVolumeStatement() throws Exception {
         String createSql = "create storage volume local type = s3 " +
                 "locations = ('s3://starrocks-cloud-data-zhangjiakou/luzijie/') comment 'comment' properties " +
@@ -3565,8 +3750,6 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                 "as insert into tbl_pipe select * from files('path'='fake://dir/', 'format'='parquet', 'auto_ingest'='false') ";
         String createSql2 = "create pipe p2 " +
                 "as insert into tbl_pipe select * from files('path'='fake://dir/', 'format'='parquet', 'auto_ingest'='false') ";
-        String dropSql = "drop pipe p1";
-        String dropSql2 = "drop pipe p2";
         ConnectContext ctx = starRocksAssert.getCtx();
 
         ctxToTestUser();
@@ -3759,6 +3942,36 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                 "Access denied; you need (at least one of) the ALTER privilege(s) on PIPE db1.p1 " +
                         "for this operation");
 
+        // create or replace pipe: replacing an existing pipe also requires DROP on it
+        {
+            String replaceSql = "create or replace pipe p1 " +
+                    "as insert into tbl_pipe select * from files('path'='fake://dir/', 'format'='parquet', " +
+                    "'auto_ingest'='false') ";
+            String replaceNewSql = "create or replace pipe p_not_exist " +
+                    "as insert into tbl_pipe select * from files('path'='fake://dir/', 'format'='parquet', " +
+                    "'auto_ingest'='false') ";
+            grantRevokeSqlAsRoot(String.format("grant CREATE PIPE on DATABASE %s to test", dbName));
+            verifyGrantRevoke(
+                    replaceSql,
+                    "grant DROP on PIPE db1.p1 to test",
+                    "revoke DROP on PIPE db1.p1 from test",
+                    "Access denied; you need (at least one of) the DROP privilege(s) on PIPE db1.p1 " +
+                            "for this operation");
+            // the denied replace leaves the old pipe in place
+            PipeManager pipeManager = GlobalStateMgr.getCurrentState().getPipeManager();
+            long oldPipeId = pipeManager.mayGetPipe(new PipeName(dbName, "p1")).get().getId();
+            ctxToTestUser();
+            new StmtExecutor(ctx, SqlParser.parseSingleStatement(replaceSql,
+                    ctx.getSessionVariable().getSqlMode())).execute();
+            Assertions.assertTrue(ctx.getState().getErrorMessage().contains(
+                    "the DROP privilege(s) on PIPE db1.p1"), ctx.getState().getErrorMessage());
+            Assertions.assertEquals(oldPipeId, pipeManager.mayGetPipe(new PipeName(dbName, "p1")).get().getId());
+            // no existing pipe to replace, so CREATE PIPE alone is enough
+            ctxToTestUser();
+            Authorizer.check(UtFrameUtils.parseStmtWithNewParser(replaceNewSql, ctx), ctx);
+            grantRevokeSqlAsRoot(String.format("revoke CREATE PIPE on DATABASE %s from test", dbName));
+        }
+
         // drop pipe
         verifyGrantRevoke(
                 "drop pipe p1",
@@ -3787,10 +4000,95 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
     }
 
     @Test
+    public void testPipeWarehouse() throws Exception {
+        PipeManagerTest.mockRepoExecutorDML();
+        // warehouse names are case-sensitive, so DEFAULT_WAREHOUSE is a warehouse of its own
+        Map<String, Long> whIds = Map.of("wh_pipe", 10916L, "DEFAULT_WAREHOUSE", 10917L);
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getWarehouse(Invocation inv, String name) {
+                return whIds.containsKey(name) ? new DefaultWarehouse(whIds.get(name), name) : inv.proceed(name);
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(Invocation inv, String name) {
+                return whIds.containsKey(name) ? new DefaultWarehouse(whIds.get(name), name) : inv.proceed(name);
+            }
+
+            @Mock
+            public Warehouse getWarehouse(Invocation inv, long id) {
+                return mockWarehouse(id).orElseGet(() -> inv.proceed(id));
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(Invocation inv, long id) {
+                return mockWarehouse(id).orElseGet(() -> inv.proceed(id));
+            }
+
+            private Optional<Warehouse> mockWarehouse(long id) {
+                return whIds.entrySet().stream().filter(e -> e.getValue() == id).findFirst()
+                        .map(e -> new DefaultWarehouse(e.getValue(), e.getKey()));
+            }
+        };
+
+        ConnectContext ctx = starRocksAssert.getCtx();
+        starRocksAssert.withTable("create table db1.tbl_pipe_wh (id int, str string) properties('replication_num'='1')");
+        ctx.setDatabase("db1");
+        grantRevokeSqlAsRoot("grant INSERT on db1.tbl_pipe_wh to test");
+        grantRevokeSqlAsRoot("grant CREATE PIPE on DATABASE db1 to test");
+        String asInsert = " as insert into tbl_pipe_wh select * from " +
+                "files('path'='fake://dir/', 'format'='parquet', 'auto_ingest'='false')";
+        String expectError = "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE wh_pipe";
+
+        // 'task.warehouse' sets the same task variable as 'warehouse'
+        for (String key : List.of("warehouse", "task.warehouse", "TASK.WAREHOUSE")) {
+            verifyGrantRevoke("create pipe p_wh properties('" + key + "'='wh_pipe')" + asInsert,
+                    "grant USAGE on WAREHOUSE wh_pipe to test",
+                    "revoke USAGE on WAREHOUSE wh_pipe from test", expectError);
+        }
+        ctxToRoot();
+        StatementBase createOnDefault = UtFrameUtils.parseStmtWithNewParser(
+                "create pipe p_wh properties('warehouse'='default_warehouse')" + asInsert, ctx);
+        ctxToTestUser();
+        Authorizer.check(createOnDefault, ctx);
+        verifyGrantRevoke("create pipe p_wh properties('warehouse'='DEFAULT_WAREHOUSE')" + asInsert,
+                "grant USAGE on WAREHOUSE DEFAULT_WAREHOUSE to test",
+                "revoke USAGE on WAREHOUSE DEFAULT_WAREHOUSE from test",
+                "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE DEFAULT_WAREHOUSE");
+        // the analyzer resolves only 'warehouse', so an unknown 'task.warehouse' must be rejected here
+        ctxToRoot();
+        StatementBase createOnUnknown = UtFrameUtils.parseStmtWithNewParser(
+                "create pipe p_wh properties('task.warehouse'='wh_not_exist')" + asInsert, ctx);
+        ctxToTestUser();
+        Exception unknown = Assertions.assertThrows(Exception.class, () -> Authorizer.check(createOnUnknown, ctx));
+        Assertions.assertTrue(unknown.getMessage().contains("wh_not_exist"), unknown.getMessage());
+
+        ctxToRoot();
+        DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser("create pipe p_wh" + asInsert, ctx), ctx);
+        grantRevokeSqlAsRoot("grant ALTER on PIPE db1.p_wh to test");
+        for (String key : List.of("warehouse", "task.warehouse", "TASK.WAREHOUSE")) {
+            verifyGrantRevoke("alter pipe p_wh set('" + key + "'='wh_pipe')",
+                    "grant USAGE on WAREHOUSE wh_pipe to test",
+                    "revoke USAGE on WAREHOUSE wh_pipe from test", expectError);
+        }
+        ctxToRoot();
+        StatementBase alterToDefault = UtFrameUtils.parseStmtWithNewParser(
+                "alter pipe p_wh set('warehouse'='default_warehouse')", ctx);
+        ctxToTestUser();
+        Authorizer.check(alterToDefault, ctx);
+
+        ctxToRoot();
+        DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser("drop pipe p_wh", ctx), ctx);
+        grantRevokeSqlAsRoot("revoke CREATE PIPE on DATABASE db1 from test");
+        grantRevokeSqlAsRoot("revoke INSERT on db1.tbl_pipe_wh from test");
+        starRocksAssert.dropTable("tbl_pipe_wh");
+        ctx.setDatabase(null);
+    }
+
+    @Test
     public void testPipePEntryObject() throws Exception {
         PipeManagerTest.mockRepoExecutorDML();
 
-        GlobalStateMgr mgr = GlobalStateMgr.getCurrentState();
         ctxToRoot();
         starRocksAssert.getCtx().setDatabase("db1");
         starRocksAssert.withTable("create table db1.tbl_pipe (id int, str string) properties('replication_num'='1') ");
@@ -3959,6 +4257,101 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
         }
 
         Config.access_control = "native";
+    }
+
+    /**
+     * Regression test for the pre-analysis SELECT projection traversal gap: a table referenced only
+     * inside a scalar SELECT-list subquery must still receive the policy-marking visitor's
+     * {@code setNeedRewrittenByPolicy(true)} and the subsequent row-filter / column-mask rewrite, even
+     * though the policy-marking visitor runs on the raw, not-yet-analyzed AST (where
+     * {@code SelectRelation#getOutputExpression()} is null and the subquery is only reachable through the
+     * parser-populated {@code selectList}).
+     */
+    @Test
+    public void testPolicyRewriteProtectedTableInSelectListSubquery() throws Exception {
+        String originalAccessControl = Config.access_control;
+        Config.access_control = "ranger";
+        ConnectContext context = starRocksAssert.getCtx();
+
+        final String testDbName = "db_for_ranger_projection";
+        starRocksAssert.withDatabase(testDbName);
+        try {
+            starRocksAssert.withTable("create table " + testDbName +
+                    ".protected_table(k1 varchar(32), k2 varchar(32)) " +
+                    "DUPLICATE KEY(k1) distributed by hash(k1) buckets 3 properties('replication_num' = '1');");
+            starRocksAssert.withTable("create table " + testDbName +
+                    ".outer_table(k1 varchar(32), k2 varchar(32)) " +
+                    "DUPLICATE KEY(k1) distributed by hash(k1) buckets 3 properties('replication_num' = '1');");
+
+            TableName protectedTableName = new TableName("default_catalog", testDbName, "protected_table");
+
+            Expr rowFilter = SqlParser.parseSqlToExpr(
+                    "exists (select * from " + testDbName + ".outer_table)", SqlModeHelper.MODE_DEFAULT);
+            Map<String, Expr> columnMask = new HashMap<>();
+            columnMask.put("k1", SqlParser.parseSqlToExpr("k1+1", SqlModeHelper.MODE_DEFAULT));
+
+            try (MockedStatic<Authorizer> authorizerMockedStatic =
+                         Mockito.mockStatic(Authorizer.class)) {
+                authorizerMockedStatic
+                        .when(() -> Authorizer.getRowAccessPolicy(Mockito.any(), eq(protectedTableName)))
+                        .thenReturn(rowFilter);
+                authorizerMockedStatic
+                        .when(() -> Authorizer.getColumnMaskingPolicy(
+                                Mockito.any(), eq(protectedTableName), Mockito.any()))
+                        .thenReturn(columnMask);
+                authorizerMockedStatic.when(Authorizer::getInstance)
+                        .thenCallRealMethod();
+                authorizerMockedStatic
+                        .when(() -> Authorizer.check(Mockito.any(), Mockito.any()))
+                        .thenCallRealMethod();
+                authorizerMockedStatic.when(() -> Authorizer.checkTableAction(Mockito.any(),
+                                Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
+                        .thenCallRealMethod();
+                authorizerMockedStatic.when(() -> Authorizer.checkColumnAction(Mockito.any(),
+                                Mockito.any(), Mockito.any(), Mockito.any()))
+                        .thenCallRealMethod();
+
+                String sql = "select (select count(*) from " + testDbName + ".protected_table) from " +
+                        testDbName + ".outer_table";
+
+                // Raw parse only -- do NOT analyze before marking. The policy-marking visitor must run on the
+                // not-yet-analyzed AST, where getOutputExpression() is null and protected_table is only
+                // reachable through the parser-populated selectList of the inner SelectRelation.
+                StatementBase stmt = SqlParser.parse(sql, context.getSessionVariable().getSqlMode()).get(0);
+
+                //Build View SQL without Policy Rewrite
+                new AstTraverser<Void, Void>() {
+                    @Override
+                    public Void visitRelation(Relation relation, Void context) {
+                        relation.setNeedRewrittenByPolicy(true);
+                        return null;
+                    }
+                }.visit(stmt);
+
+                Analyzer.analyze(stmt, context);
+
+                QueryStatement queryStatement = (QueryStatement) stmt;
+                SelectRelation outerSelectRelation = (SelectRelation) queryStatement.getQueryRelation();
+                Expr projectionExpr = outerSelectRelation.getOutputExpression().get(0);
+                Assertions.assertInstanceOf(Subquery.class, projectionExpr,
+                        "the select-list item must still be the scalar subquery over protected_table");
+                QueryStatement innerQueryStatement = ((Subquery) projectionExpr).getQueryStatement();
+                SelectRelation innerSelectRelation = (SelectRelation) innerQueryStatement.getQueryRelation();
+
+                Assertions.assertInstanceOf(SubqueryRelation.class, innerSelectRelation.getRelation(),
+                        "protected_table referenced from the projection subquery must be wrapped into a "
+                                + "SubqueryRelation by the policy rewrite, proving the policy-marking visitor "
+                                + "reached it through the pre-analysis selectList");
+                SubqueryRelation rewrittenRelation = (SubqueryRelation) innerSelectRelation.getRelation();
+                SelectRelation rewriteSelectRelation =
+                        (SelectRelation) rewrittenRelation.getQueryStatement().getQueryRelation();
+                Assertions.assertInstanceOf(ArithmeticExpr.class, rewriteSelectRelation.getOutputExpression().get(0),
+                        "column mask rewrite (k1+1) must be applied to protected_table");
+            }
+        } finally {
+            Config.access_control = originalAccessControl;
+            starRocksAssert.dropDatabase(testDbName);
+        }
     }
 
     @Test
@@ -4163,5 +4556,160 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
         );
         Assertions.assertDoesNotThrow(PrivilegeCheckerTest::ctxToRoot);
         Assertions.assertDoesNotThrow(() -> starRocksAssert.dropDatabase("db_for_alter_test"));
+    }
+
+    private static RuntimeProfile buildQueryProfile(String queryId, String user) {
+        RuntimeProfile profile = new RuntimeProfile("Query");
+        RuntimeProfile summary = new RuntimeProfile("Summary");
+        summary.addInfoString(ProfileManager.QUERY_ID, queryId);
+        summary.addInfoString(ProfileManager.QUERY_TYPE, "Query");
+        summary.addInfoString(ProfileManager.SQL_STATEMENT, "select 1");
+        if (user != null) {
+            summary.addInfoString(ProfileManager.USER, user);
+        }
+        profile.addChild(summary);
+        return profile;
+    }
+
+    private static void assertAnalysisDenied(String sql, String expectError, ConnectContext ctx) {
+        Exception e = Assertions.assertThrows(Exception.class, () -> UtFrameUtils.parseStmtWithNewParser(sql, ctx));
+        Assertions.assertTrue(e.getMessage().contains(expectError), e.getMessage());
+    }
+
+    private static List<String> listProfileQueryIds(String sql) throws Exception {
+        ConnectContext ctx = starRocksAssert.getCtx();
+        ShowProfilelistStmt stmt = (ShowProfilelistStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
+        Authorizer.check(stmt, ctx);
+        List<String> queryIds = Lists.newArrayList();
+        for (List<String> row : ShowExecutor.execute(stmt, ctx).getResultRows()) {
+            queryIds.add(row.get(0));
+        }
+        return queryIds;
+    }
+
+    @Test
+    public void testQueryProfileAccess() throws Exception {
+        String denied = "Access denied; you need (at least one of) the OPERATE privilege(s) on SYSTEM for this operation";
+        String needsConstantId = "get_query_profile() requires a constant query id";
+        ProfileManager profileManager = ProfileManager.getInstance();
+        profileManager.clearProfiles();
+        // Pushed oldest first; SHOW PROFILELIST lists newest first.
+        profileManager.pushProfile(null, buildQueryProfile("q_test", "test"));
+        profileManager.pushProfile(null, buildQueryProfile("q_test2", "test2"));
+        profileManager.pushProfile(null, buildQueryProfile("q_root", "root"));
+        profileManager.pushProfile(null, buildQueryProfile("q_no_user", null));
+        // The check is off by default; the test enables it and restores the default at the end.
+        Config.authorization_enable_query_profile_access_check = true;
+        try {
+            ConnectContext ctx = starRocksAssert.getCtx();
+
+            // Without OPERATE, test sees and analyzes only the profiles of its own queries; a profile that
+            // records no user is not its own either.
+            ctxToTestUser();
+            Assertions.assertEquals(List.of("q_test"), listProfileQueryIds("SHOW PROFILELIST"));
+            Assertions.assertEquals(List.of(), listProfileQueryIds("SHOW PROFILELIST LIMIT 0"));
+            verifySuccess("ANALYZE PROFILE FROM 'q_test'", ctx);
+            verify("ANALYZE PROFILE FROM 'q_test2'", denied, ctx);
+            verify("ANALYZE PROFILE FROM 'q_root'", denied, ctx);
+            verify("ANALYZE PROFILE FROM 'q_no_user'", denied, ctx);
+            // A missing profile is not an authorization matter; execution reports it as not found.
+            verifySuccess("ANALYZE PROFILE FROM 'q_missing'", ctx);
+
+            // get_query_profile() serves the same payload through a BE-side RPC that carries no identity, so it
+            // is checked at analysis time: a constant id cached here against its owner; a non-constant id, or
+            // one not cached here (the RPC would fetch it from another FE unauthorized), needs OPERATE.
+            ctxToTestUser();
+            UtFrameUtils.parseStmtWithNewParser("select get_query_profile('q_test')", ctx);
+            assertAnalysisDenied("select get_query_profile('q_test2')", denied, ctx);
+            assertAnalysisDenied("select get_query_profile('q_missing')", denied, ctx);
+            // A non-constant id names its own obstacle rather than pointing at a privilege the caller may
+            // already hold on the profile it meant to read.
+            assertAnalysisDenied("select get_query_profile(concat('q_', 'test2'))", needsConstantId, ctx);
+
+            // A reader owns profiles under both its login name and its authenticated identity: impersonating
+            // test2 through EXECUTE AS keeps test's own queries visible and adds test2's, whose privileges the
+            // session is exercising.
+            UserIdentity test2 = new UserIdentity("test2", "%");
+            ctx.setCurrentUserIdentity(test2);
+            ctx.setCurrentRoleIds(authorizationManager.getRoleIdsByUser(test2));
+            Assertions.assertEquals(List.of("q_test2", "q_test"), listProfileQueryIds("SHOW PROFILELIST"));
+            ctxToTestUser();
+
+            // A prepared point query containing the builtin must not reuse a cached plan, since a later EXECUTE
+            // could rebind the id without re-analysis; PrepareStmtPlanner keys the exclusion off the resolved
+            // builtin.
+            ctxToRoot();
+            StatementBase withProfile = UtFrameUtils.parseStmtWithNewParser(
+                    "select get_query_profile('q_test') from db1.tbl1 where k1 = 'a'", ctx);
+            Assertions.assertTrue(Authorizer.containsGetQueryProfile(withProfile));
+            StatementBase plain = UtFrameUtils.parseStmtWithNewParser("select k1 from db1.tbl1 where k1 = 'a'", ctx);
+            Assertions.assertFalse(Authorizer.containsGetQueryProfile(plain));
+            // The gate keys off the builtin's metadata, so a SQL-defined function sharing the name is left alone
+            // even though, unlike a jar-backed UDF, it records no location.
+            Function builtin = ExprUtils.getBuiltinFunction(FunctionSet.GET_QUERY_PROFILE,
+                    new Type[] {VarcharType.VARCHAR}, Function.CompareMode.IS_IDENTICAL);
+            Assertions.assertTrue(Authorizer.isGetQueryProfileBuiltin(builtin));
+            SqlFunction sqlNamesake = new SqlFunction(new FunctionName("db1", FunctionSet.GET_QUERY_PROFILE),
+                    new Type[] {IntegerType.INT}, IntegerType.INT, new String[] {"x"}, "x + 1");
+            Assertions.assertFalse(Authorizer.isGetQueryProfileBuiltin(sqlNamesake));
+            ctxToTestUser();
+
+            // With OPERATE, every profile is visible and LIMIT counts the visible rows.
+            grantRevokeSqlAsRoot("grant OPERATE on system to test");
+            Assertions.assertEquals(List.of("q_no_user", "q_root", "q_test2", "q_test"),
+                    listProfileQueryIds("SHOW PROFILELIST"));
+            Assertions.assertEquals(List.of("q_no_user", "q_root"), listProfileQueryIds("SHOW PROFILELIST LIMIT 2"));
+            verifySuccess("ANALYZE PROFILE FROM 'q_test2'", ctx);
+            verifySuccess("ANALYZE PROFILE FROM 'q_no_user'", ctx);
+            UtFrameUtils.parseStmtWithNewParser("select get_query_profile('q_test2')", ctx);
+            UtFrameUtils.parseStmtWithNewParser("select get_query_profile('q_missing')", ctx);
+            UtFrameUtils.parseStmtWithNewParser("select get_query_profile(concat('q_', 'test2'))", ctx);
+
+            // Admin user protection keeps root's profiles to root alone, even from an OPERATE holder.
+            Config.authorization_enable_admin_user_protection = true;
+            try {
+                ctxToTestUser();
+                Assertions.assertEquals(List.of("q_no_user", "q_test2", "q_test"), listProfileQueryIds("SHOW PROFILELIST"));
+                verify("ANALYZE PROFILE FROM 'q_root'", denied, ctx);
+                // A profile not cached here may be root's on another FE, so only root may reach for it.
+                assertAnalysisDenied("select get_query_profile('q_missing')", denied, ctx);
+                ctxToRoot();
+                Assertions.assertEquals(List.of("q_no_user", "q_root", "q_test2", "q_test"),
+                        listProfileQueryIds("SHOW PROFILELIST"));
+                Authorizer.check(UtFrameUtils.parseStmtWithNewParser("ANALYZE PROFILE FROM 'q_root'", ctx), ctx);
+                UtFrameUtils.parseStmtWithNewParser("select get_query_profile('q_missing')", ctx);
+            } finally {
+                Config.authorization_enable_admin_user_protection = false;
+            }
+            // Back to a plain user: LIMIT applies after filtering, so a non-owner does not get an empty page
+            // of hidden rows.
+            grantRevokeSqlAsRoot("revoke OPERATE on system from test");
+            ctxToTestUser();
+            Assertions.assertEquals(List.of("q_test"), listProfileQueryIds("SHOW PROFILELIST LIMIT 1"));
+
+            // With the check off (the default), every profile is open to everyone, as in earlier versions.
+            Config.authorization_enable_query_profile_access_check = false;
+            try {
+                ctxToTestUser();
+                Assertions.assertEquals(List.of("q_no_user", "q_root", "q_test2", "q_test"),
+                        listProfileQueryIds("SHOW PROFILELIST"));
+                verifySuccess("ANALYZE PROFILE FROM 'q_root'", ctx);
+                UtFrameUtils.parseStmtWithNewParser("select get_query_profile(concat('q_', 'root'))", ctx);
+                UtFrameUtils.parseStmtWithNewParser("select get_query_profile('q_missing')", ctx);
+            } finally {
+                Config.authorization_enable_query_profile_access_check = true;
+            }
+        } finally {
+            Config.authorization_enable_query_profile_access_check = false;
+            profileManager.clearProfiles();
+            // Released here rather than inline: a failure anywhere above would otherwise leave `test` holding
+            // SYSTEM OPERATE for the rest of the class.
+            try {
+                grantRevokeSqlAsRoot("revoke OPERATE on system from test");
+            } catch (Exception ignored) {
+                // not granted (an early failure) -- nothing to release
+            }
+            ctxToRoot();
+        }
     }
 }

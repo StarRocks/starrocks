@@ -21,6 +21,7 @@
 
 #include "base/uid_util.h"
 #include "column/column_helper.h"
+#include "column/decimalv3_column.h"
 #include "column/fixed_length_column.h"
 #include "runtime/bucket_aware_partition.h"
 #include "runtime/runtime_filter.h"
@@ -123,6 +124,45 @@ TEST(RuntimeFilterCoreTest, MinMaxRangeAndNullableSemantics) {
     expect_filter_eq(ctx.selection, {0, 1, 1, 1, 0, 1, 1});
 }
 
+template <LogicalType type>
+void expect_full_range_is_not_empty() {
+    ObjectPool pool;
+    EXPECT_FALSE(MinMaxRuntimeFilter<type>::create_with_full_range_without_null(&pool)->is_empty_range()) << type;
+    EXPECT_FALSE(MinMaxRuntimeFilter<type>::create_full_range_with_null(&pool)->is_empty_range()) << type;
+}
+
+TEST(RuntimeFilterCoreTest, FullRangeIsNotEmpty) {
+    expect_full_range_is_not_empty<TYPE_BIGINT>();
+    expect_full_range_is_not_empty<TYPE_DOUBLE>();
+    expect_full_range_is_not_empty<TYPE_VARCHAR>();
+    expect_full_range_is_not_empty<TYPE_DATE>();
+    expect_full_range_is_not_empty<TYPE_DATETIME>();
+    expect_full_range_is_not_empty<TYPE_DECIMALV2>();
+    expect_full_range_is_not_empty<TYPE_DECIMAL128>();
+    expect_full_range_is_not_empty<TYPE_DECIMAL256>();
+}
+
+// A TopN bounds one side of a full range by its worst kept row, the other side must stay open.
+TEST(RuntimeFilterCoreTest, OneSidedRangeOnDecimal256) {
+    auto column = Decimal256Column::create(50, 0);
+    for (int value : {-5, 9, 11}) {
+        column->append(int256_t(value));
+    }
+    ObjectPool pool;
+    RuntimeFilter::RunningContext ctx;
+    ctx.use_merged_selection = false;
+
+    // ORDER BY k ASC keeps k <= 10
+    MinMaxRuntimeFilter<TYPE_DECIMAL256>::create_with_range<false>(&pool, int256_t(10), true)
+            ->evaluate(column.get(), &ctx);
+    expect_filter_eq(ctx.selection, {1, 1, 0});
+
+    // ORDER BY k DESC keeps k >= 10
+    MinMaxRuntimeFilter<TYPE_DECIMAL256>::create_with_range<true>(&pool, int256_t(10), true)
+            ->evaluate(column.get(), &ctx);
+    expect_filter_eq(ctx.selection, {0, 0, 1});
+}
+
 TEST(RuntimeFilterCoreTest, RuntimeBloomFilterEvaluateConstAndNullableColumns) {
     TRuntimeBloomFilter<TYPE_INT> rf;
     rf.init(100);
@@ -215,7 +255,7 @@ TEST(RuntimeFilterCoreTest, ComputePartitionIndexForBucketAwareLayout) {
     std::vector<uint32_t> expected_round_ids;
     BucketAwarePartitionCtx bctx(layout.bucket_properties(), expected_hash_values, expected_round_hashes,
                                  expected_bucket_ids, expected_round_ids);
-    calc_hash_values_and_bucket_ids({col.get()}, bctx);
+    compute_hash_values_and_bucket_ids({col.get()}, bctx);
 
     ASSERT_EQ(ctx.bucket_ids, expected_bucket_ids);
     ASSERT_EQ(ctx.hash_values.size(), expected_bucket_ids.size());

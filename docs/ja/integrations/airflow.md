@@ -1,3 +1,10 @@
+---
+displayed_sidebar: docs
+sidebar_position: 100
+description: "Apache Airflow の DAG、SQLExecuteQueryOperator、MySQLHook を使用して StarRocks のデータワークフローをオーケストレーションおよびスケジュールする方法。"
+products: [oss, anywhere]
+---
+
 # Apache Airflow
 
 は、DAG (Directed Acyclic Graphs) と SQL オペレーターを使用して、StarRocks とのデータワークフローのオーケストレーションとスケジューリングを可能にします。`SQLExecuteQueryOperator` と `MySQLHook` を使用して、実装や複雑な設定なしでデータロードと変換を行うことができます。
@@ -642,7 +649,7 @@ def starrocks_materialized_view_example():
         create_sql = """
         CREATE MATERIALIZED VIEW IF NOT EXISTS quickstart.mv_daily_crash_stats
         DISTRIBUTED BY HASH(`crash_date`)
-        REFRESH ASYNC
+        REFRESH ON_CHANGE
         AS
         SELECT 
             DATE(CRASH_DATE) as crash_date,

@@ -20,9 +20,9 @@
 #include "column/vectorized_fwd.h"
 #include "common/object_pool.h"
 #include "exec/aggregator.h"
-#include "exec/pipeline/operator.h"
 #include "exec/pipeline/spill_process_channel.h"
 #include "exec/sorted_streaming_aggregator.h"
+#include "exec_primitive/pipeline/operator.h"
 #include "exprs/sort_exec_exprs.h"
 #include "runtime/runtime_state_fwd.h"
 
@@ -43,7 +43,7 @@ public:
     void close(RuntimeState* state) override;
 
     Status prepare(RuntimeState* state) override;
-    Status prepare_local_state(RuntimeState* state) override { return Status::OK(); }
+    Status prepare_local_state(RuntimeState* state) override;
     Status push_chunk(RuntimeState* state, const ChunkPtr& chunk) override;
 
     bool spillable() const override { return true; }

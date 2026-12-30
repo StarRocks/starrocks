@@ -1,14 +1,13 @@
 -- name: testParquetBoolDecoder
-shell: ossutil64 mkdir oss://${oss_bucket}/test_parquet_bool_decoder/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_bool_decoder/${uuid0}/ > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/parquet_scanner/bool_decoder.parquet oss://${oss_bucket}/test_parquet_bool_decoder/${uuid0}/bool_decoder.parquet | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/bool_decoder.parquet ${storage_root}/test_parquet_bool_decoder/${uuid0}/bool_decoder.parquet > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 9,522. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE parquet_bool_decoder
 (
@@ -17,8 +16,9 @@ CREATE EXTERNAL TABLE parquet_bool_decoder
 ENGINE=file
 PROPERTIES 
 (
-    "path" = "oss://${oss_bucket}/test_parquet_bool_decoder/${uuid0}/", 
-    "format" = "parquet"
+    "path" = "${storage_root}/test_parquet_bool_decoder/${uuid0}/", 
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -28,7 +28,7 @@ select count(*),c_enabled from parquet_bool_decoder group by c_enabled order by 
 9948	0
 10085	1
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_bool_decoder/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_bool_decoder/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

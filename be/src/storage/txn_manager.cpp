@@ -47,13 +47,13 @@
 #include "common/runtime_profile.h"
 #include "common/thread/threadpool.h"
 #include "common/tracer.h"
-#include "exec/schema_scanner/schema_be_txns_scanner.h"
 #include "storage/data_dir.h"
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_metrics.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_meta.h"
+#include "storage_primitive/txn_info.h"
 
 namespace starrocks {
 
@@ -348,7 +348,7 @@ Status TxnManager::publish_overwrite_txn(TPartitionId partition_id, const Tablet
             return st;
         }
     } else {
-        tablet->overwrite_rowset(rowset, version);
+        RETURN_IF_ERROR(tablet->overwrite_rowset(rowset, version));
         VLOG(2) << "publish overwrite txn. txn_id: " << transaction_id << ", partition_id: " << partition_id
                 << ", tablet_id: " << tablet->tablet_id() << ", schema_hash: " << tablet->schema_hash()
                 << ", rowset_id: " << rowset->rowset_id() << ", version: " << rowset->version();
@@ -493,8 +493,9 @@ void TxnManager::flush_dirs(std::unordered_set<DataDir*>& affected_dirs) {
         i++;
     }
 
-    // wait for all the flush task complete
-    token->wait();
+    // wait for all the flush task complete. A flush that a pool shutdown dropped keeps the OK its entry starts
+    // with, so log the drop itself.
+    WARN_IF_ERROR(token->wait(), "failed to flush tablet meta of some dirs");
     for (const auto& pair : pair_vec) {
         if (!pair.first.ok()) {
             LOG(WARNING) << "failed to flush tablet meta, dir:" << pair.second << " res:" << pair.first;

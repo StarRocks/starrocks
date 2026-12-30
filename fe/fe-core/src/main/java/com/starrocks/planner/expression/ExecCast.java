@@ -16,6 +16,7 @@ package com.starrocks.planner.expression;
 
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.thrift.TExprNode;
 import com.starrocks.thrift.TExprNodeType;
 import com.starrocks.thrift.TExprOpcode;
@@ -29,15 +30,22 @@ import java.util.List;
  */
 public class ExecCast extends ExecExpr {
     private final boolean isImplicit;
+    private final boolean keepsDecimalOverflow;
 
     public ExecCast(Type targetType, ExecExpr child, boolean isImplicit) {
+        this(targetType, child, isImplicit, false);
+    }
+
+    public ExecCast(Type targetType, ExecExpr child, boolean isImplicit, boolean keepsDecimalOverflow) {
         super(targetType, List.of(child));
         this.isImplicit = isImplicit;
+        this.keepsDecimalOverflow = keepsDecimalOverflow;
     }
 
     private ExecCast(ExecCast other) {
         super(other.type, other.cloneChildren());
         this.isImplicit = other.isImplicit;
+        this.keepsDecimalOverflow = other.keepsDecimalOverflow;
         this.originType = other.originType;
         this.isIndexOnlyFilter = other.isIndexOnlyFilter;
     }
@@ -85,6 +93,12 @@ public class ExecCast extends ExecExpr {
                     SqlModeHelper.MODE_STRUCT_CAST_BY_NAME)) {
                 node.setCast_struct_by_name(true);
             }
+        }
+        if (CastOperator.checksDecimalPrecision(childType, type, isImplicit, node.isCast_struct_by_name())) {
+            node.setCast_decimal_check_precision(true);
+        }
+        if (keepsDecimalOverflow) {
+            node.setCast_keep_decimal_overflow(true);
         }
     }
 

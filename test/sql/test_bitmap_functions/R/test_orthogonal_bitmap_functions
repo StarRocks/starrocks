@@ -1,0 +1,105 @@
+-- name: test_orthogonal_bitmap_functions
+CREATE TABLE t_ortho (
+    g INT,
+    k INT,
+    s VARCHAR(10),
+    v BITMAP BITMAP_UNION
+) AGGREGATE KEY(g, k, s)
+DISTRIBUTED BY HASH(g, k) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_ortho select 1, 1, 'a', to_bitmap(1);
+-- result:
+-- !result
+insert into t_ortho select 1, 2, 'b', bitmap_agg(x) from table(generate_series(1, 10)) t(x);
+-- result:
+-- !result
+insert into t_ortho select 1, 3, 'c', bitmap_agg(x) from table(generate_series(1, 100)) t(x);
+-- result:
+-- !result
+insert into t_ortho select 2, 1, 'a', bitmap_from_string('5,6,200');
+-- result:
+-- !result
+insert into t_ortho select 2, 2, 'b', bitmap_from_string('6,7');
+-- result:
+-- !result
+insert into t_ortho select 2, 0, 'z', NULL;
+-- result:
+-- !result
+set new_planner_agg_stage = 1;
+-- result:
+-- !result
+select bitmap_to_string(orthogonal_bitmap_intersect(v, k, 1, 2)) from t_ortho;
+-- result:
+1,5,6
+-- !result
+select bitmap_count(orthogonal_bitmap_difference(v, k, 2, 1)) from t_ortho;
+-- result:
+7
+-- !result
+select bitmap_count(orthogonal_bitmap_difference(v, k, 1)) from t_ortho;
+-- result:
+0
+-- !result
+select bitmap_intersect_count_each_column(v, k, 2, 1, 3) from t_ortho;
+-- result:
+[10,3,10]
+-- !result
+select bitmap_difference_count_each_column(v, k, 2, 1, 3) from t_ortho;
+-- result:
+[10,7,0]
+-- !result
+select bitmap_intersect_count_each_column(v, k, 1) from t_ortho;
+-- result:
+[4]
+-- !result
+select bitmap_difference_count_each_column(v, s, 'b', 'a', 'c') from t_ortho;
+-- result:
+[10,7,0]
+-- !result
+select g, bitmap_to_string(orthogonal_bitmap_difference(v, k, 2, 1)), bitmap_intersect_count_each_column(v, k, 2, 1, 3), bitmap_difference_count_each_column(v, k, 2, 1, 3) from t_ortho group by g order by g;
+-- result:
+1	2,3,4,5,6,7,8,9,10	[10,1,10]	[10,9,0]
+2	7	[2,1,0]	[2,1,2]
+-- !result
+set new_planner_agg_stage = 2;
+-- result:
+-- !result
+select bitmap_to_string(orthogonal_bitmap_intersect(v, k, 1, 2)) from t_ortho;
+-- result:
+1,5,6
+-- !result
+select bitmap_count(orthogonal_bitmap_difference(v, k, 2, 1)) from t_ortho;
+-- result:
+7
+-- !result
+select bitmap_count(orthogonal_bitmap_difference(v, k, 1)) from t_ortho;
+-- result:
+0
+-- !result
+select bitmap_intersect_count_each_column(v, k, 2, 1, 3) from t_ortho;
+-- result:
+[10,3,10]
+-- !result
+select bitmap_difference_count_each_column(v, k, 2, 1, 3) from t_ortho;
+-- result:
+[10,7,0]
+-- !result
+select bitmap_intersect_count_each_column(v, k, 1) from t_ortho;
+-- result:
+[4]
+-- !result
+select bitmap_difference_count_each_column(v, s, 'b', 'a', 'c') from t_ortho;
+-- result:
+[10,7,0]
+-- !result
+select g, bitmap_to_string(orthogonal_bitmap_difference(v, k, 2, 1)), bitmap_intersect_count_each_column(v, k, 2, 1, 3), bitmap_difference_count_each_column(v, k, 2, 1, 3) from t_ortho group by g order by g;
+-- result:
+1	2,3,4,5,6,7,8,9,10	[10,1,10]	[10,9,0]
+2	7	[2,1,0]	[2,1,2]
+-- !result
+select bitmap_intersect_count_each_column(v, k, 2, 1, 3) from t_ortho where g = 3;
+-- result:
+None
+-- !result

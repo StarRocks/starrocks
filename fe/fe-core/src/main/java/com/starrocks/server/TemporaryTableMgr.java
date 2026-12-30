@@ -21,6 +21,9 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Table;
 import com.starrocks.common.CloseableLock;
+import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.qe.ConnectScheduler;
+import com.starrocks.service.ExecuteEnv;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -95,6 +98,11 @@ public class TemporaryTableMgr {
             }
         }
 
+        public boolean isEmpty() {
+            try (CloseableLock ignored = CloseableLock.lock(this.rwLock.readLock())) {
+                return temporaryTables.isEmpty();
+            }
+        }
     }
 
     // session id -> TemporaryTableTable
@@ -102,27 +110,59 @@ public class TemporaryTableMgr {
     private ReadWriteLock rwLock = new ReentrantReadWriteLock();
 
     public void addTemporaryTable(UUID sessionId, long databaseId, String tableName, long tableId) {
+        // The table goes into the session's entry under the same lock as the entry is created or found with, so that
+        // removeSessionIfUnused cannot take the entry away in between.
         try (CloseableLock ignored = CloseableLock.lock(rwLock.writeLock())) {
-            tablesMap.computeIfAbsent(sessionId, k -> new TemporaryTableTable(System.nanoTime()));
+            tablesMap.computeIfAbsent(sessionId, k -> new TemporaryTableTable(System.nanoTime()))
+                    .addTable(databaseId, tableName, tableId);
         }
-        TemporaryTableTable tables = tablesMap.get(sessionId);
-        tables.addTable(databaseId, tableName, tableId);
         LOG.info("add temporary table, session[{}], db id[{}], table name[{}], table id[{}]",
                 sessionId.toString(), databaseId, tableName, tableId);
     }
 
+    /**
+     * Registers a temporary table that this FE loads from an image or replays from the journal, under the session
+     * that created it. Only the thread that loads an image or replays the journal calls it, and while an FE is not
+     * the leader no other thread adds or drops its temporary tables, so the steps below need not be atomic.
+     *
+     * <p>Unlike {@link #addTemporaryTable}, it accepts a second table of the same name in the session. Versions that
+     * registered the tables of an image under random sessions could write one: a leader that had loaded a table
+     * from its image did not find it under the session, so the session could create another table of that name.
+     * The session keeps the newer table, which has the larger id, as that leader did. The older one goes under a
+     * new random session, which no FE reports as alive, so the cleaner on the leader drops it.
+     */
+    public void addLoadedTemporaryTable(UUID sessionId, long databaseId, String tableName, long tableId) {
+        TemporaryTableTable tables = tablesMap.get(sessionId);
+        Long registeredId = tables == null ? null : tables.getTableId(databaseId, tableName);
+        if (registeredId == null) {
+            addTemporaryTable(sessionId, databaseId, tableName, tableId);
+            return;
+        }
+        if (registeredId == tableId) {
+            return;
+        }
+        long olderId = Math.min(registeredId, tableId);
+        if (olderId == registeredId) {
+            tables.removeTable(databaseId, tableName);
+            addTemporaryTable(sessionId, databaseId, tableName, tableId);
+        }
+        UUID orphanSessionId = UUIDUtil.genUUID();
+        addTemporaryTable(orphanSessionId, databaseId, tableName, olderId);
+        LOG.warn("session[{}] has two temporary tables named [{}] in db id[{}]; it keeps table id[{}], and table "
+                + "id[{}] goes to session[{}] for the cleaner to drop",
+                sessionId, tableName, databaseId, Math.max(registeredId, tableId), olderId, orphanSessionId);
+    }
+
     public Long getTable(UUID sessionId, long databaseId, String tableName) {
-        if (!tablesMap.containsKey(sessionId)) {
+        TemporaryTableTable tables = tablesMap.get(sessionId);
+        if (tables == null) {
             return null;
         }
-        return tablesMap.get(sessionId).getTableId(databaseId, tableName);
+        return tables.getTableId(databaseId, tableName);
     }
 
     public boolean tableExists(UUID sessionId, long databaseId, String tblName) {
-        if (!tablesMap.containsKey(sessionId)) {
-            return false;
-        }
-        return tablesMap.get(sessionId).getTableId(databaseId, tblName) != null;
+        return getTable(sessionId, databaseId, tblName) != null;
     }
 
     public void dropTemporaryTable(UUID sessionId, long databaseId, String tableName) {
@@ -133,6 +173,21 @@ public class TemporaryTableMgr {
         tables.removeTable(databaseId, tableName);
         LOG.info("drop temporary table, session[{}], db id[{}], table name[{}]",
                 sessionId.toString(), databaseId, tableName);
+        removeSessionIfUnused(sessionId);
+    }
+
+    /**
+     * Drops the registration of the temporary table {@code tableId}, which a replayed journal drops, if the session
+     * still registers it under the name: it can register a newer table of that name instead, see
+     * {@link #addLoadedTemporaryTable}. Called by the thread that replays the journal, like that method.
+     */
+    public void dropTemporaryTable(UUID sessionId, long databaseId, String tableName, long tableId) {
+        // One read of the entry: the cleaner of a leader that is demoting can still remove it meanwhile.
+        TemporaryTableTable tables = tablesMap.get(sessionId);
+        Long registeredId = tables == null ? null : tables.getTableId(databaseId, tableName);
+        if (registeredId != null && registeredId == tableId) {
+            dropTemporaryTable(sessionId, databaseId, tableName);
+        }
     }
 
     public void dropTemporaryTables(UUID sessionId, long databaseId) {
@@ -142,6 +197,43 @@ public class TemporaryTableMgr {
         }
         tables.removeTables(databaseId);
         LOG.info("drop all temporary tables on database[{}], session[{}]", databaseId, sessionId.toString());
+        removeSessionIfUnused(sessionId);
+    }
+
+    /**
+     * Removes the entry of a session that has no temporary table left, unless the session is connected to this
+     * frontend.
+     * <p>
+     * The leader removes a session's entry in {@link #removeTemporaryTables} when it cleans the session up, and
+     * journals nothing for that: the other frontends replay only the drops of the session's tables, so they remove
+     * the entry here once those drops leave it empty. Otherwise every session that ever created a temporary table
+     * would keep an empty entry on every other frontend until that frontend restarts.
+     * <p>
+     * A session connected to this frontend keeps its entry, empty or not, until it disconnects: this frontend reports
+     * the session alive to the leader's {@link TemporaryTableCleaner} only while it has an entry for it
+     * (FrontendServiceImpl#listSessions), and a follower learns of the session's next temporary table only when it
+     * replays the creation, after the leader has added the table. Without the entry, the cleaner could find the
+     * session dead in between and drop the new table. {@link com.starrocks.qe.ConnectContext#cleanTemporaryTable}
+     * calls this again once the session has disconnected.
+     */
+    public void removeSessionIfUnused(UUID sessionId) {
+        TemporaryTableTable tables = tablesMap.get(sessionId);
+        // the connection check walks this frontend's connections, so it runs only for an empty entry
+        if (tables == null || !tables.isEmpty() || isConnectedToThisFrontend(sessionId)) {
+            return;
+        }
+        try (CloseableLock ignored = CloseableLock.lock(rwLock.writeLock())) {
+            // checked again under the lock addTemporaryTable holds while it adds a table
+            tables = tablesMap.get(sessionId);
+            if (tables != null && tables.isEmpty()) {
+                tablesMap.remove(sessionId);
+            }
+        }
+    }
+
+    private static boolean isConnectedToThisFrontend(UUID sessionId) {
+        ConnectScheduler scheduler = ExecuteEnv.getInstance().getScheduler();
+        return scheduler != null && scheduler.hasSession(sessionId);
     }
 
     public Table<Long, String, Long> getTemporaryTables(UUID sessionId) {

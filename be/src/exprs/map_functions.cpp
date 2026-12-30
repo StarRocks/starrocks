@@ -125,6 +125,86 @@ StatusOr<ColumnPtr> MapFunctions::map_from_arrays(FunctionContext* context, cons
     }
 }
 
+// map_from_entries(array<struct<k, v>>) -> map<k, v>
+// Builds the same map as map_from_arrays(the keys of the entries, the values of the entries): a NULL key is kept
+// and a duplicated key keeps its last value. A NULL array gives NULL; a NULL entry has no key and is an error.
+// Example: map_from_entries([row(1, 'a'), row(2, 'b')]) -> {1:"a",2:"b"}
+StatusOr<ColumnPtr> MapFunctions::map_from_entries(FunctionContext* context, const Columns& columns) {
+    DCHECK_EQ(1, columns.size());
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
+
+    auto arg0 = ColumnHelper::unpack_and_duplicate_const_column(columns[0]->size(), columns[0]);
+    const auto* array = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(arg0.get()));
+    const size_t num_rows = array->size();
+    const auto& array_offsets = array->offsets().immutable_data();
+    const uint8_t* row_nulls = nullptr;
+    if (arg0->has_null()) {
+        row_nulls = down_cast<const NullableColumn*>(arg0.get())->immutable_null_column_data().data();
+    }
+
+    const Column& elements = array->elements();
+    if (elements.has_null()) {
+        const auto entry_nulls = down_cast<const NullableColumn&>(elements).immutable_null_column_data();
+        for (size_t row = 0; row < num_rows; ++row) {
+            if (row_nulls != nullptr && row_nulls[row]) {
+                continue;
+            }
+            for (uint32_t i = array_offsets[row]; i < array_offsets[row + 1]; ++i) {
+                if (entry_nulls[i]) {
+                    return Status::InvalidArgument("map_from_entries does not accept a NULL entry");
+                }
+            }
+        }
+    }
+    const Column* entries = ColumnHelper::get_data_column(&elements);
+    const Column* entry_keys = &elements;
+    const Column* entry_values = &elements;
+    if (entries->is_struct()) {
+        DCHECK_EQ(2, down_cast<const StructColumn*>(entries)->fields_size());
+        entry_keys = down_cast<const StructColumn*>(entries)->field_column_raw_ptr(0);
+        entry_values = down_cast<const StructColumn*>(entries)->field_column_raw_ptr(1);
+    } else {
+        // An array of the NULL type, such as [], has no entry fields. Its NULL entries are rejected above, so its
+        // non-NULL rows are empty, and its elements serve as the empty keys and values of the NULL-typed map.
+    }
+
+    // Copy the entries of the non-NULL rows, a run of consecutive rows at a time.
+    auto map_keys = entry_keys->clone_empty();
+    auto map_values = entry_values->clone_empty();
+    auto map_offsets = UInt32Column::create();
+    map_offsets->reserve(num_rows + 1);
+    map_offsets->append(0);
+    uint32_t map_size = 0;
+    size_t row = 0;
+    while (row < num_rows) {
+        const size_t run_begin = row;
+        while (row < num_rows && (row_nulls == nullptr || !row_nulls[row])) {
+            map_size += array_offsets[row + 1] - array_offsets[row];
+            map_offsets->append(map_size);
+            ++row;
+        }
+        if (row > run_begin) {
+            const uint32_t from = array_offsets[run_begin];
+            const uint32_t count = array_offsets[row] - from;
+            map_keys->append(*entry_keys, from, count);
+            map_values->append(*entry_values, from, count);
+        }
+        while (row < num_rows && row_nulls != nullptr && row_nulls[row]) {
+            map_offsets->append(map_size);
+            ++row;
+        }
+    }
+
+    auto map_column = MapColumn::create(std::move(map_keys), std::move(map_values), std::move(map_offsets));
+    map_column->remove_duplicated_keys();
+    if (row_nulls == nullptr) {
+        return map_column;
+    }
+    auto null_column = NullColumn::static_pointer_cast(
+            down_cast<const NullableColumn*>(arg0.get())->null_column_raw_ptr()->clone());
+    return NullableColumn::create(std::move(map_column), std::move(null_column));
+}
+
 StatusOr<ColumnPtr> MapFunctions::map_size(FunctionContext* context, const Columns& columns) {
     DCHECK_EQ(1, columns.size());
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
@@ -297,30 +377,71 @@ void MapFunctions::_filter_map_items(const MapColumn* src_column, const ColumnPt
     } else {
         filter = down_cast<const ArrayColumn*>(raw_filter.get());
     }
+    // The loop below runs once per map entry, so everything that does not depend on the entry is
+    // resolved here: the offsets buffers, and the filter's elements. The filter is ARRAY<BOOLEAN>,
+    // so its elements are a one-byte column, optionally nullable - reading them through raw pointers
+    // lifts two virtual calls and a Datum out of the inner loop.
+    const size_t num_rows = src_column->size();
+    const uint32_t* src_offsets = src_column->offsets().immutable_data().data();
+    const uint32_t* filter_offsets = filter->offsets().immutable_data().data();
+    const uint8_t* dest_nulls = dest_null_map == nullptr ? nullptr : dest_null_map->get_data().data();
+    const uint8_t* filter_nulls = filter_null_map == nullptr ? nullptr : filter_null_map->immutable_data().data();
+
+    const Column& generic_elements = filter->elements();
+    const Column* filter_elements = &generic_elements;
+    const uint8_t* elem_nulls = nullptr;
+    if (filter_elements->is_nullable()) {
+        const auto* nullable_elements = down_cast<const NullableColumn*>(filter_elements);
+        if (nullable_elements->has_null()) {
+            elem_nulls = nullable_elements->immutable_null_column_data().data();
+        }
+        filter_elements = nullable_elements->data_column().get();
+    }
+    // BOOLEAN is UInt8Column; accept Int8Column too, the zero/non-zero test is the same either way.
+    const uint8_t* elem_data = nullptr;
+    if (const auto* u8 = dynamic_cast<const UInt8Column*>(filter_elements); u8 != nullptr) {
+        elem_data = u8->immutable_data().data();
+    } else if (const auto* i8 = dynamic_cast<const Int8Column*>(filter_elements); i8 != nullptr) {
+        elem_data = reinterpret_cast<const uint8_t*>(i8->immutable_data().data());
+    }
+
+    // Reserve for the common case without letting a wide chunk turn into a large speculative
+    // allocation: a predicate that rejects nearly everything would otherwise pay four bytes per
+    // input entry for a result that keeps none. The buffer still grows on demand past the cap.
+    constexpr size_t kIndexReserveCap = 16 * 1024; // 64 KiB of indexes
     Buffer<uint32_t> indexes;
+    indexes.reserve(std::min<size_t>(src_offsets[num_rows] - src_offsets[0], kIndexReserveCap));
+    dest_offsets.reserve(dest_offsets.size() + num_rows);
+
     // only keep the elements whose filter is not null and not 0.
-    for (size_t i = 0; i < src_column->size(); ++i) {
-        if (dest_null_map == nullptr || !dest_null_map->get_data()[i]) {               // dest_null_map[i] is not null
-            if (filter_null_map == nullptr || !filter_null_map->immutable_data()[i]) { // filter_null_map[i] is not null
-                size_t elem_size = 0;
-                size_t filter_elem_id = filter->offsets().immutable_data()[i];
-                size_t filter_elem_limit = filter->offsets().immutable_data()[i + 1];
-                for (size_t src_elem_id = src_column->offsets().immutable_data()[i];
-                     src_elem_id < src_column->offsets().immutable_data()[i + 1]; ++filter_elem_id, ++src_elem_id) {
-                    // only keep the valid elements
-                    if (filter_elem_id < filter_elem_limit && !filter->elements().is_null(filter_elem_id) &&
-                        filter->elements().get(filter_elem_id).get_int8() != 0) {
-                        indexes.emplace_back(src_elem_id);
-                        ++elem_size;
+    auto scan = [&](auto keep) {
+        for (size_t i = 0; i < num_rows; ++i) {
+            if (dest_nulls == nullptr || !dest_nulls[i]) {         // dest_null_map[i] is not null
+                if (filter_nulls == nullptr || !filter_nulls[i]) { // filter_null_map[i] is not null
+                    size_t elem_size = 0;
+                    size_t filter_elem_id = filter_offsets[i];
+                    const size_t filter_elem_limit = filter_offsets[i + 1];
+                    for (size_t src_elem_id = src_offsets[i]; src_elem_id < src_offsets[i + 1];
+                         ++filter_elem_id, ++src_elem_id) {
+                        // only keep the valid elements
+                        if (filter_elem_id < filter_elem_limit && keep(filter_elem_id)) {
+                            indexes.emplace_back(src_elem_id);
+                            ++elem_size;
+                        }
                     }
+                    dest_offsets.emplace_back(dest_offsets.back() + elem_size);
+                } else { // filter_null_map[i] is null, empty the map by design[, alternatively keep all elements]
+                    dest_offsets.emplace_back(dest_offsets.back());
                 }
-                dest_offsets.emplace_back(dest_offsets.back() + elem_size);
-            } else { // filter_null_map[i] is null, empty the map by design[, alternatively keep all elements]
+            } else { // dest_null_map[i] is null
                 dest_offsets.emplace_back(dest_offsets.back());
             }
-        } else { // dest_null_map[i] is null
-            dest_offsets.emplace_back(dest_offsets.back());
         }
+    };
+    if (elem_data != nullptr) {
+        scan([&](size_t id) { return (elem_nulls == nullptr || !elem_nulls[id]) && elem_data[id] != 0; });
+    } else { // the filter's elements are not a plain 1-byte column - fall back to the generic accessors.
+        scan([&](size_t id) { return !generic_elements.is_null(id) && generic_elements.get(id).get_int8() != 0; });
     }
     dest_column->keys_column_raw_ptr()->append_selective(src_column->keys(), indexes);
     dest_column->values_column_raw_ptr()->append_selective(src_column->values(), indexes);
@@ -340,7 +461,7 @@ StatusOr<ColumnPtr> MapFunctions::distinct_map_keys(FunctionContext* context, co
     auto values = col_map->values_column();
     if (values->is_map()) {
         const Columns map_values = {std::move(values)};
-        values = distinct_map_keys(context, map_values).value();
+        ASSIGN_OR_RETURN(values, distinct_map_keys(context, map_values));
     }
 
     Filter filter(keys->size(), 1);

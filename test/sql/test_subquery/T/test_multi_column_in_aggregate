@@ -1,0 +1,9 @@
+-- name: test_multi_column_in_aggregate
+CREATE TABLE t (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE s (a INT, b INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 10), (2, 20), (2, 30), (3, 40);
+INSERT INTO s VALUES (1, 1), (2, 50), (3, 3);
+SELECT k FROM t GROUP BY k HAVING (k, k) IN (SELECT a, b FROM s) ORDER BY k;
+SELECT k FROM t GROUP BY k HAVING (k, k) NOT IN (SELECT a, b FROM s) ORDER BY k;
+SELECT k, SUM(v) FROM t GROUP BY k HAVING (k, SUM(v)) IN (SELECT a, b FROM s) ORDER BY k;
+SELECT k, v FROM t GROUP BY k, v HAVING (k, v) IN (SELECT a, b * 10 FROM s) ORDER BY k, v;

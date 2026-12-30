@@ -15,6 +15,7 @@
 package com.starrocks.sql.analyzer;
 
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
@@ -29,12 +30,9 @@ import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
 import java.util.List;
 
-import static com.starrocks.sql.plan.ConnectorPlanTestBase.newFolder;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -48,16 +46,13 @@ public class UpdateAnalyzerIcebergTest {
     private static ConnectContext connectContext;
     private static StarRocksAssert starRocksAssert;
 
-    @TempDir
-    public static File temp;
-
     @BeforeAll
     public static void beforeClass() throws Exception {
         UtFrameUtils.createMinStarRocksCluster();
         connectContext = UtFrameUtils.createDefaultCtx();
         starRocksAssert = new StarRocksAssert(connectContext);
 
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
     }
 
     @Test
@@ -182,15 +177,27 @@ public class UpdateAnalyzerIcebergTest {
     }
 
     @Test
+    public void testIcebergUpdateOnBranch() {
+        String sql = "UPDATE iceberg0.unpartitioned_db.t0_v2 FOR VERSION AS OF no_such_branch SET data = 'new' " +
+                "WHERE id = 1";
+        UpdateStmt updateStmt = (UpdateStmt) SqlParser.parse(
+                sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+        assertEquals("no_such_branch", updateStmt.getTargetBranch());
+
+        SemanticException exception = assertThrows(SemanticException.class,
+                () -> UpdateAnalyzer.analyze(updateStmt, connectContext));
+        assertTrue(exception.getMessage().contains("Cannot find snapshot with reference name: no_such_branch"));
+    }
+
+    @Test
     public void testIcebergUpdateWithCTEClause() {
         String sql = "WITH cte AS (SELECT id FROM iceberg0.unpartitioned_db.t0_v2) " +
                 "UPDATE iceberg0.unpartitioned_db.t0_v2 SET data = 'new' WHERE id IN (SELECT id FROM cte)";
         UpdateStmt updateStmt = (UpdateStmt) SqlParser.parse(
                 sql, connectContext.getSessionVariable().getSqlMode()).get(0);
 
-        SemanticException exception = assertThrows(SemanticException.class,
-                () -> UpdateAnalyzer.analyze(updateStmt, connectContext));
-        assertTrue(exception.getMessage().contains("with"));
+        assertDoesNotThrow(() -> UpdateAnalyzer.analyze(updateStmt, connectContext));
+        assertNotNull(updateStmt.getQueryStatement());
     }
 
     @Test

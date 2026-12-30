@@ -25,6 +25,7 @@
 #include "column/decimalv3_column.h"
 #include "column/field.h"
 #include "column/fixed_length_column.h"
+#include "column/geo_column.h"
 #include "column/json_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
@@ -95,9 +96,13 @@ struct ColumnPtrBuilder {
 };
 
 MutableColumnPtr column_from_pool(const Field& field) {
+    const auto type = field.type()->type();
+    if (is_geo_type(type)) {
+        return ChunkFactory::column_from_field(field);
+    }
     auto precision = field.type()->precision();
     auto scale = field.type()->scale();
-    return field_type_dispatch_column(field.type()->type(), ColumnPtrBuilder(), field, precision, scale);
+    return field_type_dispatch_column(type, ColumnPtrBuilder(), field, precision, scale);
 }
 
 Chunk* ChunkFactory::new_chunk_pooled(const Schema& schema, size_t chunk_size) {
@@ -147,6 +152,9 @@ MutableColumnPtr ChunkFactory::column_from_field(const Field& field) {
     };
     auto type = field.type()->type();
     switch (type) {
+    case TYPE_GEOGRAPHY:
+    case TYPE_GEOMETRY:
+        return NullableIfNeed(GeoColumn::create(GeoColumnDescriptor{*field.geo_descriptor()}));
     case TYPE_DECIMAL32:
         return NullableIfNeed(Decimal32Column::create(field.type()->precision(), field.type()->scale()));
     case TYPE_DECIMAL64:
@@ -156,13 +164,15 @@ MutableColumnPtr ChunkFactory::column_from_field(const Field& field) {
     case TYPE_DECIMAL256:
         return NullableIfNeed(Decimal256Column::create(field.type()->precision(), field.type()->scale()));
     case TYPE_ARRAY: {
-        return NullableIfNeed(
-                ArrayColumn::create(ChunkFactory::column_from_field(field.sub_field(0)), UInt32Column::create()));
+        // ArrayColumn/MapColumn require nullable children, no matter how the sub-fields are declared.
+        auto elements = NullableColumn::wrap_if_necessary(ChunkFactory::column_from_field(field.sub_field(0)));
+        return NullableIfNeed(ArrayColumn::create(std::move(elements), UInt32Column::create()));
     }
-    case TYPE_MAP:
-        return NullableIfNeed(MapColumn::create(ChunkFactory::column_from_field(field.sub_field(0)),
-                                                ChunkFactory::column_from_field(field.sub_field(1)),
-                                                UInt32Column::create()));
+    case TYPE_MAP: {
+        auto keys = NullableColumn::wrap_if_necessary(ChunkFactory::column_from_field(field.sub_field(0)));
+        auto values = NullableColumn::wrap_if_necessary(ChunkFactory::column_from_field(field.sub_field(1)));
+        return NullableIfNeed(MapColumn::create(std::move(keys), std::move(values), UInt32Column::create()));
+    }
     case TYPE_STRUCT: {
         std::vector<std::string> names;
         MutableColumns fields;

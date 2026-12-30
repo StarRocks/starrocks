@@ -121,7 +121,7 @@ public:
 
     Status set_partition_desc_map(const TIcebergTable& thrift_table, ObjectPool* pool);
 
-    const std::vector<std::string>& partition_source_column_names() { return _source_column_names; }
+    const std::vector<std::string>& partition_source_column_names() const { return _source_column_names; }
 
 private:
     TIcebergSchema _t_iceberg_schema;
@@ -192,12 +192,32 @@ public:
     bool has_partition() const override { return false; }
     std::string_view get_paimon_native_table() const;
     std::string_view get_time_zone() const;
+    std::string_view get_paimon_table_path() const;
+    std::string_view get_paimon_table_schema_json() const;
     const TIcebergSchema* get_paimon_schema() const { return &_t_paimon_schema; }
 
 private:
     std::pmr::string _paimon_native_table;
     std::pmr::string _time_zone;
+    std::pmr::string _paimon_table_path;
+    std::pmr::string _paimon_table_schema_json;
     TIcebergSchema _t_paimon_schema;
+};
+
+class FlussTableDescriptor : public HiveTableDescriptor {
+public:
+    FlussTableDescriptor(const TTableDescriptor& tdesc, ObjectPool* pool,
+                         std::pmr::memory_resource* mr = std::pmr::get_default_resource());
+    ~FlussTableDescriptor() override = default;
+    bool has_partition() const override { return false; }
+    std::string_view get_runtime_conf() const;
+    std::string_view get_time_zone() const;
+    std::string_view get_catalog_name() const;
+
+private:
+    std::pmr::string _runtime_conf;
+    std::pmr::string _time_zone;
+    std::pmr::string _catalog_name;
 };
 
 class OdpsTableDescriptor : public HiveTableDescriptor {
@@ -238,6 +258,19 @@ public:
                         std::pmr::memory_resource* mr = std::pmr::get_default_resource());
     ~KuduTableDescriptor() override = default;
     bool has_partition() const override { return false; }
+};
+
+class LanceTableDescriptor : public TableDescriptor {
+public:
+    LanceTableDescriptor(const TTableDescriptor& tdesc,
+                         std::pmr::memory_resource* mr = std::pmr::get_default_resource());
+    std::string_view lance_dataset_uri() const { return _lance_dataset_uri; }
+    int64_t lance_dataset_version() const { return _lance_dataset_version; }
+    std::string debug_string() const override;
+
+private:
+    std::pmr::string _lance_dataset_uri;
+    int64_t _lance_dataset_version;
 };
 
 class OlapTableDescriptor : public TableDescriptor {

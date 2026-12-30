@@ -29,6 +29,7 @@ import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
@@ -37,6 +38,8 @@ import com.starrocks.type.Type;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -51,47 +54,90 @@ public abstract class SplitAggregateRule extends TransformationRule {
         super(ruleType, Pattern.create(OperatorType.LOGICAL_AGGR, OperatorType.PATTERN_LEAF));
     }
 
-    public Map<ColumnRefOperator, CallOperator> createNormalAgg(AggType aggType,
-                                                                Map<ColumnRefOperator, CallOperator> aggregationMap) {
-        Map<ColumnRefOperator, CallOperator> newAggregationMap = Maps.newHashMap();
-        for (Map.Entry<ColumnRefOperator, CallOperator> entry : aggregationMap.entrySet()) {
-            ColumnRefOperator column = entry.getKey();
-            CallOperator aggregation = entry.getValue();
+    /**
+     * Prepare both phases from the same resolved aggregate definitions. Splitting preserves DISTINCT;
+     * the transformation that supplies deduplicated input must consume it before calling this method.
+     */
+    protected final AggregationStages prepareAggregationStages(Map<ColumnRefOperator, CallOperator> aggregations) {
+        return new AggregationStages(aggregations);
+    }
 
-            CallOperator callOperator;
-            Type intermediateType = getIntermediateType(aggregation);
-            // For merge agg function, we need to replace the agg input args to the update agg function result
-            if (aggType.isGlobal()) {
-                List<ScalarOperator> arguments =
-                        Lists.newArrayList(new ColumnRefOperator(column.getId(), intermediateType, column.getName(),
-                                column.isNullable()));
-                appendConstantColumns(arguments, aggregation);
-                callOperator = new CallOperator(
-                        aggregation.getFnName(),
-                        aggregation.getType(),
-                        arguments,
-                        aggregation.getFunction());
-            } else {
-                callOperator = new CallOperator(aggregation.getFnName(), intermediateType,
-                        aggregation.getChildren(), aggregation.getFunction(),
-                        aggregation.isDistinct(), aggregation.isRemovedDistinct());
-            }
+    protected static final class AggregationStages {
+        private final Map<ColumnRefOperator, PreparedAggregation> aggregations;
 
-            newAggregationMap.put(
-                    new ColumnRefOperator(column.getId(), column.getType(), column.getName(), column.isNullable()),
-                    callOperator);
+        private AggregationStages(Map<ColumnRefOperator, CallOperator> source) {
+            Map<ColumnRefOperator, PreparedAggregation> prepared = new LinkedHashMap<>();
+            source.forEach((column, call) -> prepared.put(column, new PreparedAggregation(call)));
+            aggregations = Collections.unmodifiableMap(prepared);
         }
 
-        return newAggregationMap;
+        public Map<ColumnRefOperator, CallOperator> updateAggregations() {
+            return createAggregations(AggType.LOCAL);
+        }
+
+        public Map<ColumnRefOperator, CallOperator> mergeAggregations() {
+            return createAggregations(AggType.GLOBAL);
+        }
+
+        private Map<ColumnRefOperator, CallOperator> createAggregations(AggType phase) {
+            Map<ColumnRefOperator, CallOperator> result = Maps.newHashMap();
+            aggregations.forEach((column, prepared) -> {
+                CallOperator source = prepared.source;
+                List<ScalarOperator> arguments;
+                if (phase.isGlobal()) {
+                    arguments = Lists.newArrayList(new ColumnRefOperator(column.getId(), prepared.intermediateType,
+                            column.getName(), column.isNullable()));
+                    appendConstantColumns(arguments, source);
+                } else {
+                    arguments = source.getChildren();
+                }
+                CallOperator call = new CallOperator(source.getFnName(),
+                        phase.isGlobal() ? prepared.finalType : prepared.intermediateType, arguments,
+                        source.getFunction(), source.isDistinct(), !phase.isGlobal() && source.isRemovedDistinct());
+                call.setIgnoreNulls(source.getIgnoreNulls());
+                result.put(new ColumnRefOperator(column.getId(), column.getType(), column.getName(), column.isNullable()), call);
+            });
+            return result;
+        }
+    }
+
+    private static final class PreparedAggregation {
+        private final CallOperator source;
+        private final Type finalType;
+        private final Type intermediateType;
+
+        private PreparedAggregation(CallOperator call) {
+            source = (CallOperator) call.clone();
+            finalType = call.getType();
+            AggregateFunction function = (AggregateFunction) source.getFunction();
+            Preconditions.checkNotNull(function);
+            intermediateType = function.getIntermediateTypeOrReturnType();
+        }
     }
 
     // For Multi args aggregation functions, if they have const args,
     // We should also pass the const args to merge phase aggregator for performance.
     // For example, for intersect_count(user_id, dt, '20191111'),
     // We should pass '20191111' to update and merge phase aggregator in BE both.
+    //
+    // The aggregated value (argument 0) is skipped: in the merge phase it is already replaced by
+    // the intermediate column, so appending its constant again shifts every following const arg
+    // one slot to the right. BE reads these const args positionally -- approx_top_k reads arg 1/2
+    // as k/counter_num, histogram reads 1/2/3, group_concat reads 1 as the separator -- so
+    //     approx_top_k(cast(1 as tinyint), 3, 10)
+    // would otherwise plan as approx_top_k(<intermediate>, 1, 3, 10) and make BE read the TINYINT
+    // value column as k, aborting on the type mismatch.
+    //
+    // window_funnel is the exception: its argument 0 is the window_size PARAMETER, not the
+    // aggregated value, and BE reads it back in the merge phase from slot 1 precisely because it
+    // is re-appended here (see the layout comment in be/src/exprs/agg/window_funnel.h).
     protected static void appendConstantColumns(List<ScalarOperator> arguments, CallOperator aggregation) {
-        if (aggregation.getChildren().size() > 1) {
-            aggregation.getChildren().stream().filter(ScalarOperator::isConstant).forEach(arguments::add);
+        List<ScalarOperator> children = aggregation.getChildren();
+        int from = FunctionSet.WINDOW_FUNNEL.equalsIgnoreCase(aggregation.getFnName()) ? 0 : 1;
+        for (int i = from; i < children.size(); i++) {
+            if (children.get(i).isConstant()) {
+                arguments.add(children.get(i));
+            }
         }
     }
 
@@ -156,25 +202,15 @@ public abstract class SplitAggregateRule extends TransformationRule {
     private boolean canGenerateTwoStageAggregate(CallOperator distinctCall) {
         List<ColumnRefOperator> distinctCols = distinctCall.getColumnRefs();
         List<ScalarOperator> children = distinctCall.getChildren();
-        // 1. multiple cols distinct is not support two stage aggregate
+        // 1. multiple cols distinct is not support two stage aggregate. This also holds for multiple
+        //    arguments that read one column, like count(distinct v, NULL): the multi_distinct_* function of
+        //    the two stage aggregate reads only the first argument.
         // 2. array type col is not support two stage aggregate
-        if (distinctCols.size() > 1 || children.get(0).getType().isComplexType()) {
+        if (distinctCols.size() > 1 || children.size() > 1 || children.get(0).getType().isComplexType()) {
             return false;
         }
 
-        // 3. group_concat distinct or avg distinct is not support two stage aggregate
-        // 4. array_agg with order by clause or decimal distinct col is not support two stage aggregate
-        String fnName = distinctCall.getFnName();
-        if (FunctionSet.GROUP_CONCAT.equalsIgnoreCase(fnName) || FunctionSet.AVG.equalsIgnoreCase(fnName)) {
-            return false;
-        } else if (FunctionSet.ARRAY_AGG.equalsIgnoreCase(fnName)) {
-            AggregateFunction aggregateFunction = (AggregateFunction) distinctCall.getFunction();
-            if (CollectionUtils.isNotEmpty(aggregateFunction.getIsAscOrder()) ||
-                    children.get(0).getType().isDecimalOfAnyVersion()) {
-                return false;
-            }
-        }
-        return true;
+        return AggregateDistinctUtils.canRewriteInTwoPhases(distinctCall);
     }
 
     private boolean isTwoStageMoreEfficient(OptExpression input, List<ColumnRefOperator> distinctColumns) {

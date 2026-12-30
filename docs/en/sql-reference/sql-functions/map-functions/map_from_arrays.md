@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Creates a MAP value from the given pair of key item array and value item array."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # map_from_arrays
@@ -19,7 +20,7 @@ MAP map_from_arrays(ARRAY keys, ARRAY values)
 
 ## Parameters
 
-- `keys`: uses to construct the keys of the result MAP. Make sure the elements of keys are unique.
+- `keys`: uses to construct the keys of the result MAP. Make sure the elements of keys are unique. The elements cannot be of the BITMAP, HLL, or PERCENTILE type, or contain these types.
 - `values`: used to construct the values of the result MAP.
 
 ## Return value

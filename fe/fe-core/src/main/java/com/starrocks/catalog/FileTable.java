@@ -30,6 +30,9 @@ import com.starrocks.connector.hive.HiveRemoteFileIO;
 import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.hive.TextFileFormatDesc;
 import com.starrocks.connector.share.credential.CloudConfigurationConstants;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.FileTablePB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.thrift.TColumn;
 import com.starrocks.thrift.TFileTable;
@@ -66,6 +69,19 @@ public class FileTable extends Table {
 
     public FileTable() {
         super(TableType.FILE);
+    }
+
+    @Override
+    protected void fillProtoVariant(TablePB.Builder builder) {
+        FileTablePB.Builder file = FileTablePB.newBuilder();
+        if (fileProperties != null) {
+            file.putAllFileProperties(ProtoMaps.withoutNullValues(fileProperties));
+        }
+        builder.setFile(file);
+    }
+
+    void fillFromVariantProto(FileTablePB pb) {
+        fileProperties = Maps.newHashMap(pb.getFilePropertiesMap());
     }
 
     public FileTable(long id, String name, List<Column> fullSchema, Map<String, String> properties)
@@ -200,6 +216,17 @@ public class FileTable extends Table {
 
     @Override
     public void onReload() {
+    }
+
+    /**
+     * Not a lock target, although it lives in an internal database. The data is in the file system, and
+     * nothing writes to a published FileTable: ALTER TABLE rejects it and listing files caches nothing on the
+     * object. So the reference a query resolves is already a consistent snapshot, and planning -- which lists
+     * the files for statistics and scan ranges -- runs without the lock.
+     */
+    @Override
+    public boolean isMetaLockTarget() {
+        return false;
     }
 
     @Override

@@ -18,6 +18,7 @@
 
 #include "base/container/raw_container.h"
 #include "base/utility/alignment.h"
+#include "column/serde/column_array_serde.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/statusor.h"
 #include "compute_env/spill/options.h"
@@ -25,8 +26,7 @@
 #include "gen_cpp/types.pb.h"
 #include "gutil/port.h"
 #include "runtime/runtime_state.h"
-#include "serde/column_array_serde.h"
-#include "serde/encode_context.h"
+#include "runtime/serde/chunk_encode_context.h"
 
 namespace starrocks::spill {
 
@@ -60,9 +60,9 @@ private:
     static constexpr int32_t HEADER_SIZE = ATTACHMENT_SIZE_OFFSET + sizeof(int64_t);
     static constexpr int32_t SEQUENCE_MAGIC_ID = 0xface;
 
-    size_t _max_serialized_size(const ChunkPtr& chunk) const;
+    size_t _max_serialized_size(const ChunkPtr& chunk, const std::vector<uint32_t>& encode_levels) const;
 
-    inline const std::vector<uint32_t>& _get_encode_levels() {
+    inline std::vector<uint32_t> _get_encode_levels() {
         DCHECK(_encode_context != nullptr);
         std::shared_lock l(_mutex);
         return _encode_context->get_encode_levels();
@@ -86,25 +86,24 @@ private:
     DECLARE_RACE_DETECTOR(detect_prepare)
 };
 
-size_t ColumnarSerde::_max_serialized_size(const ChunkPtr& chunk) const {
+size_t ColumnarSerde::_max_serialized_size(const ChunkPtr& chunk, const std::vector<uint32_t>& encode_levels) const {
     size_t total_size = 0;
     const auto& columns = chunk->columns();
-    if (_encode_context == nullptr) {
-        for (const auto& column : columns) {
-            total_size += serde::ColumnArraySerde::max_serialized_size(*column);
-        }
-    } else {
-        for (size_t i = 0; i < columns.size(); i++) {
-            total_size +=
-                    serde::ColumnArraySerde::max_serialized_size(*columns[i], _encode_context->get_encode_level(i));
-        }
+    for (size_t i = 0; i < columns.size(); i++) {
+        total_size += serde::ColumnArraySerde::max_serialized_size(*columns[i], encode_levels[i]);
     }
     return total_size;
 }
 
 Status ColumnarSerde::serialize(RuntimeState* state, SerdeContext& ctx, const ChunkPtr& chunk,
                                 const SpillOutputDataStreamPtr& output, bool aligned) {
-    raw::RawString& serialize_buffer = ctx.serialize_buffer;
+    // Defense in depth: prepare() must have created the encode context before any serialize()
+    // call. Return an error instead of dereferencing a null context in _get_encode_levels()
+    // (which would crash the process), mirroring the existing null guard in _max_serialized_size().
+    if (_encode_context == nullptr) {
+        return Status::InternalError("ColumnarSerde::serialize() called before prepare(): encode context is null");
+    }
+    raw::RawStringPage& serialize_buffer = ctx.serialize_buffer;
     {
         SCOPED_TIMER(_parent->metrics().serialize_timer);
         size_t ALIGNED_SIZE = 1;
@@ -118,14 +117,20 @@ Status ColumnarSerde::serialize(RuntimeState* state, SerdeContext& ctx, const Ch
         char header_buffer[HEADER_SIZE];
         UNALIGNED_STORE32(header_buffer + SEQUENCE_OFFSET, SEQUENCE_MAGIC_ID);
 
-        size_t encode_level_sizes = columns.size() * sizeof(int32_t);
-        size_t max_serialized_size = _max_serialized_size(chunk);
+        // Acquire a single consistent encode_levels snapshot under shared_lock so
+        // buffer sizing and column serialization use the exact same levels.
+        auto encode_levels = _get_encode_levels();
+        if (UNLIKELY(encode_levels.size() != columns.size())) {
+            return Status::InternalError(fmt::format("encode levels size mismatch {} vs chunk columns {}",
+                                                     encode_levels.size(), columns.size()));
+        }
+
+        size_t encode_level_sizes = columns.size() * sizeof(uint32_t);
+        size_t max_serialized_size = _max_serialized_size(chunk, encode_levels);
         ctx.serialize_buffer.resize(ALIGN_UP(HEADER_SIZE + encode_level_sizes + max_serialized_size, ALIGNED_SIZE));
         uint8_t* buf = reinterpret_cast<uint8_t*>(serialize_buffer.data());
         const uint8_t* head = buf;
 
-        // acquire encode level
-        auto encode_levels = _get_encode_levels();
         {
             buf = buf + HEADER_SIZE;
             for (auto encode_level : encode_levels) {
@@ -178,6 +183,12 @@ StatusOr<ChunkUniquePtr> ColumnarSerde::deserialize(SerdeContext& ctx, BlockRead
 
     auto chunk = _chunk_builder();
     auto& columns = chunk->columns();
+    const size_t encode_levels_size = columns.size() * sizeof(uint32_t);
+    if (UNLIKELY(attachment_size < encode_levels_size)) {
+        return Status::InternalError(
+                fmt::format("invalid spill attachment size {} is smaller than encode levels header size {}",
+                            attachment_size, encode_levels_size));
+    }
 
     auto& serialize_buffer = ctx.serialize_buffer;
     serialize_buffer.resize(attachment_size);

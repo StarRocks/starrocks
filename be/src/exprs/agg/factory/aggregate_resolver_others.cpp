@@ -27,7 +27,7 @@ struct PercentileDiscDispatcher {
     template <LogicalType pt>
     void operator()(AggregateFuncResolver* resolver) {
         if constexpr (lt_is_datetime<pt> || lt_is_date<pt> || lt_is_arithmetic<pt> || lt_is_string<pt> ||
-                      lt_is_decimal_of_any_version<pt>) {
+                      lt_is_decimal_of_any_version<pt> || lt_is_decimal<pt>) {
             resolver->add_aggregate_mapping_variadic<pt, pt, PercentileState<pt>>(
                     "percentile_disc", false, AggregateFactory::MakePercentileDiscAggregateFunction<pt>());
         }
@@ -38,11 +38,12 @@ struct LowCardPercentileDispatcher {
     template <LogicalType pt>
     void operator()(AggregateFuncResolver* resolver) {
         if constexpr (lt_is_datetime<pt> || lt_is_date<pt> || lt_is_arithmetic<pt> ||
-                      lt_is_decimal_of_any_version<pt>) {
+                      lt_is_decimal_of_any_version<pt> || lt_is_decimal<pt>) {
             resolver->add_aggregate_mapping_variadic<pt, pt, LowCardPercentileState<pt>>(
                     "percentile_disc_lc", false, AggregateFactory::MakeLowCardPercentileCntAggregateFunction<pt>());
             resolver->add_aggregate_mapping<pt, TYPE_VARCHAR, LowCardPercentileState<pt>>(
-                    "percentile_build_lc", false, AggregateFactory::MakeLowCardPercentileBinAggregateFunction<pt>());
+                    "percentile_build_lc", kWithoutWindow,
+                    AggregateFactory::MakeLowCardPercentileBinAggregateFunction<pt>());
         }
     }
 };
@@ -73,7 +74,7 @@ void AggregateFuncResolver::register_others() {
             AggregateFactory::MakePercentileApproxWeightedArrayAggregateFunction());
 
     add_aggregate_mapping<TYPE_PERCENTILE, TYPE_PERCENTILE, PercentileValue>(
-            "percentile_union", false, AggregateFactory::MakePercentileUnionAggregateFunction());
+            "percentile_union", kWithoutWindow, AggregateFactory::MakePercentileUnionAggregateFunction());
 
     add_aggregate_mapping_variadic<TYPE_DOUBLE, TYPE_DOUBLE, PercentileState<TYPE_DOUBLE>>(
             "percentile_cont", false, AggregateFactory::MakePercentileContAggregateFunction<TYPE_DOUBLE>());

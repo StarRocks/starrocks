@@ -1,0 +1,29 @@
+-- name: test_ai_provider
+fixture_suffix=SELECT '${uuid0}';
+-- result:
+[REGEX]^[0-9a-f]{32}$
+-- !result
+CREATE AI PROVIDER ai_embedding_${uuid0} TYPE embedding COMMENT 'test embedding provider'
+PROPERTIES ("endpoint" = "https://api.openai.com/v1/embeddings", "model" = "text-embedding-3-small", "dimensions" = "1536", "api_key" = "sk-test");
+-- result:
+-- !result
+CREATE AI PROVIDER IF NOT EXISTS ai_embedding_${uuid0} TYPE embedding
+PROPERTIES ("endpoint" = "https://api.openai.com/v1/embeddings", "model" = "must-not-replace");
+-- result:
+-- !result
+CREATE AI PROVIDER ai_embedding_${uuid0} TYPE embedding
+PROPERTIES ("endpoint" = "https://api.openai.com/v1/embeddings", "model" = "text-embedding-3-small");
+-- result:
+[REGEX]^E: .*AI provider 'ai_embedding_[0-9a-f]{32}' already exists
+-- !result
+SHOW AI PROVIDERS LIKE 'ai_embedding_${uuid0}';
+-- result:
+[REGEX]^ai_embedding_[0-9a-f]{32}\tembedding\topenai\tfalse\thttps://api\.openai\.com/v1/embeddings\ttext-embedding-3-small\t1536\t\t\t\*{6}\ttest embedding provider$
+-- !result
+DESC AI PROVIDER ai_embedding_${uuid0};
+-- result:
+[REGEX](?s)^(?!.*sk-test)(?=.*model\ttext-embedding-3-small(?:\n|$)).*api_key\t\*{6}(?:\n|$)
+-- !result
+CLEANUP {
+    DROP AI PROVIDER IF EXISTS ai_embedding_${fixture_suffix};
+} END CLEANUP

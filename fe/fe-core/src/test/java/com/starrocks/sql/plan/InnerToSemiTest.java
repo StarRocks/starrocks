@@ -72,7 +72,7 @@ public class InnerToSemiTest extends PlanWithCostTestBase {
         connectContext.getSessionVariable().setCboPushDownAggregateMode(-1);
         StarRocksAssert starRocksAssert = new StarRocksAssert(connectContext);
         String createTbl0StmtStr = "" +
-                "create table table_struct_smallint (\n" +
+                "create table if not exists table_struct_smallint (\n" +
                 "    col_int int,\n" +
                 "    col_struct struct < c_smallint smallint >,\n" +
                 "    col_struct2 struct < c_double double >,\n" +
@@ -82,7 +82,7 @@ public class InnerToSemiTest extends PlanWithCostTestBase {
                 "properties (\"replication_num\" = \"1\")";
 
         String createTbl1StmtStr = "" +
-                "create table duplicate_table_struct (\n" +
+                "create table if not exists duplicate_table_struct (\n" +
                 "    col_int int,\n" +
                 "    col_string string,\n" +
                 "    col_struct struct < c_int int,\n" +
@@ -124,5 +124,38 @@ public class InnerToSemiTest extends PlanWithCostTestBase {
                 "where t1.col_struct.c_int = t2.col_struct3.c_int ) order by 1;";
         plan = getLogicalFragmentPlan(sql);
         assertContains(plan, "LEFT SEMI JOIN (join-predicate [13: expr = 12: expr AND 14: expr = 9: max]");
+    }
+
+    @Test
+    public void testKeepInnerJoinOnlyWhenSemiLosesBroadcast() throws Exception {
+        GlobalStateMgr globalStateMgr = connectContext.getGlobalStateMgr();
+        setTableStatistics((OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t0"), 1000_000_000L);
+        setTableStatistics((OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t1"), 1000L);
+        setTableStatistics((OlapTable) globalStateMgr.getLocalMetastore().getDb("test").getTable("t2"), 10_000_000L);
+
+        // t1 (1000 rows) only filtered by t0 (1B rows): the inner join sends t1 to t0 and pushes its runtime
+        // filter into the t0 scan, a semi join would have to shuffle t0.
+        String sql = "select distinct t1.v5 from t1 join t0 on t1.v4 = t0.v1";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "join op: INNER JOIN");
+        assertNotContains(plan, "SEMI JOIN");
+
+        // Few join keys on both sides: the inner join would output far more rows than t0 has, while the semi join
+        // outputs at most the rows of t2.
+        sql = "select distinct t2.v9 from t2 join t0 on t2.v7 = t0.v1";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "SEMI JOIN");
+
+        // The inner join cannot be commuted, so the small output side on the left cannot be broadcast anyway.
+        boolean disableJoinReorder = connectContext.getSessionVariable().isDisableJoinReorder();
+        try {
+            connectContext.getSessionVariable().disableJoinReorder();
+            plan = getFragmentPlan("select distinct t1.v5 from t1 join t0 on t1.v4 = t0.v1");
+            assertContains(plan, "SEMI JOIN");
+        } finally {
+            if (!disableJoinReorder) {
+                connectContext.getSessionVariable().enableJoinReorder();
+            }
+        }
     }
 }

@@ -27,13 +27,21 @@ public class FileScanTask {
     private final long records;
     private final Map<String, String> partitionValues;
     private final DeletionVectorDescriptor dv;
+    // True when records came from bytes / row width because the add-file has no numRecords.
+    private final boolean recordsEstimated;
 
     public FileScanTask(FileStatus fileStatus, long records, Map<String, String> partitionValues,
                         DeletionVectorDescriptor dv) {
+        this(fileStatus, records, partitionValues, dv, false);
+    }
+
+    public FileScanTask(FileStatus fileStatus, long records, Map<String, String> partitionValues,
+                        DeletionVectorDescriptor dv, boolean recordsEstimated) {
         this.fileStatus = fileStatus;
         this.records = records;
         this.partitionValues = new CaseInsensitiveMap<>(partitionValues);
         this.dv = dv;
+        this.recordsEstimated = recordsEstimated;
     }
 
     public FileStatus getFileStatus() {
@@ -46,6 +54,10 @@ public class FileScanTask {
 
     public long getRecords() {
         return this.records;
+    }
+
+    public boolean isRecordsEstimated() {
+        return recordsEstimated;
     }
 
     public Map<String, String> getPartitionValues() {

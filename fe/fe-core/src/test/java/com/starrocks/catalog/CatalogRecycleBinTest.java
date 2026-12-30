@@ -22,6 +22,7 @@ import com.google.common.collect.Sets;
 import com.starrocks.common.Config;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.lake.LakeTable;
+import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.snapshot.ClusterSnapshotMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
@@ -48,13 +49,17 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
 
 public class CatalogRecycleBinTest {
     private static void waitTableClearFinished(CatalogRecycleBin recycleBin, long id,
@@ -668,6 +673,50 @@ public class CatalogRecycleBinTest {
     }
 
     @Test
+    public void testRecycleTemporaryTableByIdOnly() throws Exception {
+        // A temporary table may have the name of a table of its database, and DROP DATABASE recycles it as
+        // recoverable like the other tables of the database.
+        long dbId = 91001;
+        OlapTable table = newOlapTable(91002, "t");
+        OlapTable temporaryTable = newOlapTable(91004, "t");
+        temporaryTable.setSessionId(UUID.randomUUID());
+        CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+        recycleBin.recycleTable(dbId, table, true);
+        recycleBin.recycleTable(dbId, temporaryTable, true);
+
+        // The temporary table is kept by its id alone, under its own name and as unrecoverable; the table keeps its
+        // name and stays recoverable.
+        Assertions.assertEquals("t", temporaryTable.getName());
+        Assertions.assertFalse(recycleBin.isTableRecoverable(dbId, temporaryTable.getId()));
+        Assertions.assertEquals("t", table.getName());
+        Assertions.assertTrue(recycleBin.isTableRecoverable(dbId, table.getId()));
+
+        // So it is once loaded from an image, also from one that an older version wrote with it recoverable.
+        recycleBin.getRecycleTableInfo(temporaryTable.getId()).setRecoverable(true);
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        recycleBin.save(image.getImageWriter());
+        CatalogRecycleBin loadedRecycleBin = new CatalogRecycleBin();
+        loadedRecycleBin.load(image.getMetaBlockReader());
+        Assertions.assertFalse(loadedRecycleBin.isTableRecoverable(dbId, temporaryTable.getId()));
+
+        // Erasing the temporary table leaves the table to RECOVER TABLE.
+        loadedRecycleBin.removeTableFromRecycleBin(List.of(temporaryTable.getId()));
+        Database db = new Database(dbId, "db_with_temporary_table");
+        Assertions.assertTrue(loadedRecycleBin.recoverTable(db, "t"));
+        Assertions.assertEquals(table.getId(), db.getTable("t").getId());
+    }
+
+    private static OlapTable newOlapTable(long id, String name) {
+        long baseIndexMetaId = id + 1;
+        List<Column> columns = Lists.newArrayList(new Column("k1", IntegerType.INT, true, null, "", ""));
+        OlapTable table = new OlapTable(id, name, columns, KeysType.DUP_KEYS, new SinglePartitionInfo(),
+                new RandomDistributionInfo(1));
+        table.setIndexMeta(baseIndexMetaId, name, columns, 0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        table.setBaseIndexMetaId(baseIndexMetaId);
+        return table;
+    }
+
+    @Test
     public void testRecyclePartition() {
         Partition p1 = new Partition(111, 112, "uno", new MaterializedIndex(), null);
         Partition p2SameName = new Partition(22, 221, "dos", new MaterializedIndex(), null);
@@ -725,6 +774,82 @@ public class CatalogRecycleBinTest {
         Assertions.assertEquals(recycleBin.getPartition(p2.getId()), null);
         Assertions.assertEquals(0, recycleBin.idToRecycleTime.size());
         Assertions.assertEquals(0, recycleBin.enableEraseLater.size());
+    }
+
+    @Test
+    public void testRecycleAndEraseMaterializedIndex() {
+        long savedRetention = Config.partition_recycle_retention_period_secs;
+        try {
+            CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+            long dbId = 1;
+            long tableId = 2;
+            long physicalPartitionId = 3;
+            long indexId = 1001;
+            RecycleMaterializedIndexInfo info =
+                    new RecycleMaterializedIndexInfo(dbId, tableId, physicalPartitionId, indexId);
+
+            // 1. recycle: the index is scheduled for removal (it stays installed on its partition until
+            //    erase, so nothing is detached here).
+            recycleBin.recycleMaterializedIndex(info);
+            Assertions.assertTrue(recycleBin.isMaterializedIndexRecycled(indexId));
+            Assertions.assertTrue(recycleBin.idToRecycleTime.containsKey(indexId));
+
+            // 2. idempotent: a re-run/replay of the reshard cleanup is a no-op.
+            recycleBin.recycleMaterializedIndex(info);
+            Assertions.assertTrue(recycleBin.isMaterializedIndexRecycled(indexId));
+
+            // 3. not expired yet -> retained.
+            Config.partition_recycle_retention_period_secs = 3600;
+            recycleBin.eraseMaterializedIndex(System.currentTimeMillis());
+            Assertions.assertTrue(recycleBin.isMaterializedIndexRecycled(indexId));
+
+            // 4. expired -> erased. The table does not exist in this fixture, so delete() takes the
+            //    table lock and then no-ops (null-safe); the recycle-bin bookkeeping is still cleared.
+            recycleBin.idToRecycleTime.put(indexId, 1L);
+            recycleBin.eraseMaterializedIndex(System.currentTimeMillis());
+            Assertions.assertFalse(recycleBin.isMaterializedIndexRecycled(indexId));
+            Assertions.assertFalse(recycleBin.idToRecycleTime.containsKey(indexId));
+
+            // 5. replaying an erase for an already-gone index is null-safe (no NPE).
+            recycleBin.replayEraseMaterializedIndex(
+                    new RecycleMaterializedIndexInfo(dbId, tableId, physicalPartitionId, indexId));
+        } finally {
+            Config.partition_recycle_retention_period_secs = savedRetention;
+        }
+    }
+
+    @Test
+    public void testDeleteDetachesInstalledIndex() {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        long dbId = 91;
+        long tableId = 92;
+        long physicalPartitionId = 93;
+        long indexId = 9001;
+
+        // A real superseded index carrying two tablets, registered in the inverted index -- the state
+        // a reshard leaves behind (index still installed on its partition).
+        TabletInvertedIndex invertedIndex = globalStateMgr.getTabletInvertedIndex();
+        TabletMeta tabletMeta = new TabletMeta(dbId, tableId, physicalPartitionId, indexId, TStorageMedium.HDD, true);
+        MaterializedIndex index = new MaterializedIndex(indexId, MaterializedIndex.IndexState.NORMAL, 7777L);
+        index.addTablet(new LakeTablet(90001L), tabletMeta, false);
+        index.addTablet(new LakeTablet(90002L), tabletMeta, false);
+        invertedIndex.addTablet(90001L, tabletMeta);
+        invertedIndex.addTablet(90002L, tabletMeta);
+        Assertions.assertNotNull(invertedIndex.getTabletMeta(90001L));
+
+        // Stub the metastore so delete() finds the live partition still carrying the index, then
+        // detaches it under the table write lock.
+        OlapTable olapTable = mock(OlapTable.class);
+        PhysicalPartition physicalPartition = mock(PhysicalPartition.class);
+        doReturn(olapTable).when(globalStateMgr.getLocalMetastore()).getTable(dbId, tableId);
+        when(olapTable.getPhysicalPartition(physicalPartitionId)).thenReturn(physicalPartition);
+        when(physicalPartition.deleteMaterializedIndexByIndexId(indexId)).thenReturn(index);
+
+        new RecycleMaterializedIndexInfo(dbId, tableId, physicalPartitionId, indexId).delete();
+
+        // Detached: the index was removed from its partition and its tablets dropped from the inverted index.
+        Assertions.assertNull(invertedIndex.getTabletMeta(90001L));
+        Assertions.assertNull(invertedIndex.getTabletMeta(90002L));
     }
 
     @Test

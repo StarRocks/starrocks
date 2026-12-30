@@ -55,6 +55,7 @@ public class FunctionCallExpr extends Expr {
     private FunctionRef fnRef;
     // private BuiltinAggregateFunction.Operator aggOp;
     private FunctionParams fnParams;
+    private final String aiProviderId;
 
     // check analytic function
     private boolean isAnalyticFnCall = false;
@@ -66,7 +67,7 @@ public class FunctionCallExpr extends Expr {
 
     // TODO(yan): add more known functions which are monotonic.
     private static final ImmutableSet<String> MONOTONIC_FUNCTION_SET =
-            new ImmutableSet.Builder<String>().add(FunctionSet.YEAR).build();
+            new ImmutableSet.Builder<String>().add(FunctionSet.YEAR, FunctionSet.DATE_TRUNC).build();
 
     public boolean isAnalyticFnCall() {
         return isAnalyticFnCall;
@@ -114,6 +115,7 @@ public class FunctionCallExpr extends Expr {
     // only used restore from readFields.
     private FunctionCallExpr() {
         super(NodePosition.ZERO);
+        aiProviderId = null;
     }
 
     public FunctionCallExpr(String functionName, List<Expr> params) {
@@ -140,6 +142,11 @@ public class FunctionCallExpr extends Expr {
         this(createFunctionRef(fnName, pos), params, pos);
     }
 
+    /** Constructor for planner-created AI calls carrying immutable, credential-free wire metadata. */
+    public FunctionCallExpr(String fnName, FunctionParams params, String aiProviderId) {
+        this(createFunctionRef(fnName, NodePosition.ZERO), params, false, NodePosition.ZERO, aiProviderId);
+    }
+
     public FunctionCallExpr(FunctionRef fnRef, FunctionParams params) {
         this(fnRef, params, false, NodePosition.ZERO);
     }
@@ -150,10 +157,17 @@ public class FunctionCallExpr extends Expr {
 
     private FunctionCallExpr(
             FunctionRef fnRef, FunctionParams params, boolean isMergeAggFn, NodePosition pos) {
+        this(fnRef, params, isMergeAggFn, pos, null);
+    }
+
+    private FunctionCallExpr(
+            FunctionRef fnRef, FunctionParams params, boolean isMergeAggFn, NodePosition pos,
+            String aiProviderId) {
         super(pos);
         this.fnRef = fnRef;
         fnParams = params;
         this.isMergeAggFn = isMergeAggFn;
+        this.aiProviderId = aiProviderId;
         if (params.exprs() != null) {
             children.addAll(params.exprs());
         }
@@ -183,12 +197,17 @@ public class FunctionCallExpr extends Expr {
         // Just inherit the function object from 'e'.
         fn = e.fn;
         this.isMergeAggFn = e.isMergeAggFn;
+        this.aiProviderId = e.aiProviderId;
         if (params.exprs() != null) {
             children.addAll(params.exprs());
         }
     }
 
     protected FunctionCallExpr(FunctionCallExpr other) {
+        this(other, other.aiProviderId);
+    }
+
+    private FunctionCallExpr(FunctionCallExpr other, String aiProviderId) {
         super(other);
         fn = other.fn;
         fnRef = other.fnRef;
@@ -202,8 +221,21 @@ public class FunctionCallExpr extends Expr {
             fnParams = FunctionParams.createStarParam();
         } else {
             fnParams = new FunctionParams(other.fnParams.isDistinct(), children, other.fnParams.getOrderByElements());
+            if (other.fnParams.getExprsNames() != null) {
+                fnParams.setExprsNames(List.copyOf(other.fnParams.getExprsNames()));
+            }
         }
         this.isMergeAggFn = other.isMergeAggFn;
+        this.aiProviderId = aiProviderId;
+    }
+
+    /** Copies a planner-created execution call with its immutable, credential-free configuration ID. */
+    public FunctionCallExpr withAIProviderId(String aiProviderId) {
+        return new FunctionCallExpr(this, aiProviderId);
+    }
+
+    public String getAIProviderId() {
+        return aiProviderId;
     }
 
     public static final Set<String> NULLABLE_SAME_WITH_CHILDREN_FUNCTIONS =
@@ -261,6 +293,14 @@ public class FunctionCallExpr extends Expr {
 
     public boolean isDistinct() {
         return fnParams.isDistinct();
+    }
+
+    /**
+     * SQL and EXPLAIN must retain DISTINCT after execution lowering moves it to the backend function flag.
+     * Keep this separate from isDistinct(), which describes the logical requirement used by the optimizer.
+     */
+    public boolean shouldPrintDistinct() {
+        return isDistinct() || (fn instanceof AggregateFunction aggregateFunction && aggregateFunction.isDistinct());
     }
 
     public boolean hasNullableChild() {
@@ -341,13 +381,23 @@ public class FunctionCallExpr extends Expr {
         return Objects.hash(super.hashCode(), type, fnRef.getFnName().toString(), nondeterministicId, fn);
     }
 
+    // Same as comparing the dot-joined toString() of both names, without building the strings for one-part names.
+    private static boolean sameFunctionName(QualifiedName left, QualifiedName right) {
+        List<String> leftParts = left.getParts();
+        List<String> rightParts = right.getParts();
+        if (leftParts.size() == 1 && rightParts.size() == 1) {
+            return leftParts.get(0).equals(rightParts.get(0));
+        }
+        return left.toString().equals(right.toString());
+    }
+
     @Override
     public boolean equalsWithoutChild(Object obj) {
         if (!super.equalsWithoutChild(obj)) {
             return false;
         }
         FunctionCallExpr o = (FunctionCallExpr) obj;
-        return /*opcode == o.opcode && aggOp == o.aggOp &&*/ fnRef.getFnName().toString().equals(o.fnRef.getFnName().toString())
+        return /*opcode == o.opcode && aggOp == o.aggOp &&*/ sameFunctionName(fnRef.getFnName(), o.fnRef.getFnName())
                 && fnParams.isDistinct() == o.fnParams.isDistinct()
                 && fnParams.isStar() == o.fnParams.isStar()
                 && nondeterministicId.equals(o.nondeterministicId)

@@ -1,0 +1,27 @@
+-- name: test_nullable_agg_batch
+-- Aggregate functions over nullable inputs whose chunks contain NULLs: spread NULLs, a group that only gets NULLs,
+-- and a filter that leaves NULLs only, for one state per query and one state per group, over several chunks.
+create database test_nullable_agg_batch_${uuid0};
+use test_nullable_agg_batch_${uuid0};
+CREATE TABLE t (
+  k int NOT NULL,
+  g int NOT NULL,
+  v int,
+  s varchar(64),
+  d decimal(18, 4)
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 3
+PROPERTIES ('replication_num' = '1');
+INSERT INTO t SELECT x, x % 11, if(x % 3 = 0 or x % 11 = 10, NULL, (x * 31) % 4001), if(x % 7 = 0 or x % 11 = 10, NULL, concat('s', (x * 7919) % 5003)), if(x % 5 = 0 or x % 11 = 10, NULL, x / 8.0) FROM table(generate_series(1, 20000)) s(x);
+
+select count(v), sum(v), min(v), max(v), round(avg(v), 6), ndv(v), count(distinct v), sum(distinct v) from t;
+select count(s), min(s), max(s), ndv(s), approx_count_distinct(s), ds_hll_count_distinct(s), ds_theta_count_distinct(s) from t;
+select count(d), sum(d), min(d), max(d), round(avg(d), 6), round(variance(v), 2), round(stddev(d), 2) from t;
+select g, count(v), sum(v), min(v), max(v), round(avg(v), 6), ndv(v), count(s), min(s), max(s), ndv(s), sum(d), max(d) from t group by g order by g;
+select g, ds_hll_count_distinct(v), ds_theta_count_distinct(s), count(distinct s), round(variance(d), 2) from t group by g order by g;
+select count(v), sum(v), max(v), max(s), min(s), ndv(s), ds_theta_count_distinct(v), sum(d) from t where g = 10;
+select g, count(v), sum(v), max(s), ndv(v), sum(d) from t where g >= 9 group by g order by g;
+select array_length(array_agg(v)), array_slice(array_sort(array_agg(v)), 1, 3), max(v) from t where k <= 30;
+select g, array_length(array_agg(s)), max(s) from t where k <= 60 group by g order by g;
+drop database test_nullable_agg_batch_${uuid0};

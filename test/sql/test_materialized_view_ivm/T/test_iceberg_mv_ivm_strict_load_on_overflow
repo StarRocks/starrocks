@@ -1,12 +1,6 @@
 -- name: test_iceberg_mv_ivm_strict_load_on_overflow
 
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 set catalog default_catalog;
 create database db_${uuid0};
@@ -35,10 +29,12 @@ AS SELECT k, v FROM mv_iceberg_${uuid0}.c5_db_${uuid0}.c5_base;
 SELECT STATE FROM information_schema.task_runs WHERE TASK_NAME = '${C5_IVM_TASK}' ORDER BY CREATE_TIME DESC LIMIT 1;
 SELECT k, v FROM c5_ivm_mv ORDER BY k;
 
--- Insert a value that overflows DECIMAL(10,2): 1234567890.12 has 10 integer digits.
+-- Add a file with a value that overflows DECIMAL(10,2): 1234567890.12 has 10 integer digits. An INSERT fails it.
 set catalog mv_iceberg_${uuid0};
 use c5_db_${uuid0};
-insert into c5_base values (3, 1234567890.12);
+insert into files("path" = "${storage_root}/test_iceberg_mv_ivm_strict_load_on_overflow/${uuid0}/", "format" = "parquet", ${storage_props})
+select 3 as k, cast(1234567890.12 as decimal(12,2)) as v;
+alter table c5_base execute add_files(location = "${storage_root}/test_iceberg_mv_ivm_strict_load_on_overflow/${uuid0}", file_format = "parquet");
 
 -- Refresh must FAIL with strict-load filter error, matching PCT behavior.
 -- Pre-fix: IVM silently dropped the overflow row and reported SUCCESS.
@@ -52,11 +48,11 @@ SELECT ERROR_MESSAGE LIKE '%Insert has filtered data%' FROM information_schema.t
 -- MV is NOT marked inactive — this is a refresh-time data error, not schema drift.
 SELECT IS_ACTIVE FROM information_schema.materialized_views WHERE TABLE_SCHEMA = 'db_${uuid0}' AND TABLE_NAME = 'c5_ivm_mv';
 
-DROP MATERIALIZED VIEW c5_ivm_mv;
-
--- Cleanup
-drop database db_${uuid0} force;
-set catalog mv_iceberg_${uuid0};
-drop table c5_db_${uuid0}.c5_base force;
-drop database c5_db_${uuid0} force;
-drop catalog mv_iceberg_${uuid0};
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_iceberg_${uuid0}.c5_db_${uuid0}.c5_base force;
+drop database if exists mv_iceberg_${uuid0}.c5_db_${uuid0} force;
+drop catalog if exists mv_iceberg_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_mv_ivm_strict_load_on_overflow/${uuid0}/ > /dev/null
+} END CLEANUP

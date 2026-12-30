@@ -64,6 +64,12 @@ public:
      */
     void tokenize(char* mutable_text, size_t text_size, std::vector<SliceToken>& tokens) const;
 
+    /**
+     * @brief Whether tokenize() can produce `term` from the text, checked without copying or tokenizing it
+     * @return false only when no maximal run of token characters of the text normalizes to `term`
+     */
+    bool may_produce(const char* text, size_t text_size, std::string_view term) const;
+
 private:
     static const size_t LOOKUP_SIZE = 256;
 
@@ -91,6 +97,10 @@ private:
             return c; // Return unchanged for non-ASCII
         }
         return _normalize_table[index];
+    }
+
+    inline bool _is_token_char_at(const char* text, size_t text_size, size_t offset) const {
+        return offset < text_size && _is_token_char(text[offset]);
     }
 
     bool _normalize_case;

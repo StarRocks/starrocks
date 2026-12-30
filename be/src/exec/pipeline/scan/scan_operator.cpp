@@ -22,10 +22,14 @@
 #include "common/runtime_profile.h"
 #include "common/status.h"
 #include "common/statusor.h"
+#include "compute_env/pipeline/pipeline_timer_context.h"
+#include "compute_env/query/query_remote_read.h"
 #include "compute_env/workgroup/scan_executor.h"
 #include "compute_env/workgroup/work_group.h"
+#include "exec/exec_env.h"
 #include "exec/olap_scan_node.h"
 #include "exec/pipeline/exec_node_pipeline_adapter.h"
+#include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/limit_operator.h"
 #include "exec/pipeline/pipeline_builder.h"
 #include "exec/pipeline/pipeline_builder_operators.h"
@@ -37,10 +41,23 @@
 #include "exprs/expr_executor.h"
 #include "gutil/casts.h"
 #include "runtime/current_thread.h"
-#include "runtime/exec_env.h"
-#include "util/time_guard.h"
+#include "runtime/service_contexts.h"
+#include "runtime/time_guard.h"
 
 namespace starrocks::pipeline {
+
+namespace {
+// The pipeline timer used to wake a throttled scan driver when its TopN back-pressure window ends.
+// Mirrors wait_operator.cpp: the timer lives on the per-query ExecutionEnv, reached through the
+// runtime state's query-execution services (FragmentContext exposes no direct accessor).
+PipelineTimer* scan_pipeline_timer(RuntimeState* state) {
+    const auto* services = state == nullptr ? nullptr : state->query_execution_services();
+    if (services == nullptr || services->execution == nullptr) {
+        return nullptr;
+    }
+    return services->execution->pipeline_timer;
+}
+} // namespace
 
 // ========== ScanOperator ==========
 
@@ -66,6 +83,7 @@ ScanOperator::~ScanOperator() {
         return;
     }
 
+    _destroying = true;
     for (size_t i = 0; i < _chunk_sources.size(); i++) {
         _close_chunk_source(state, i);
     }
@@ -99,21 +117,63 @@ Status ScanOperator::prepare(RuntimeState* state) {
     _prepare_chunk_source_timer = ADD_TIMER(_unique_metrics, "PrepareChunkSourceTime");
     _submit_io_task_timer = ADD_TIMER(_unique_metrics, "SubmitTaskTime");
 
-    if (_scan_node->is_enable_topn_filter_back_pressure()) {
+    const bool fe_enable_back_pressure = _scan_node->is_enable_topn_filter_back_pressure();
+    // FE suppresses back-pressure for this scan when the TopN RF only reaches it across a
+    // non-aggregation deterministic pipeline breaker (blocking sort, analytic/window): the RF can't
+    // arrive while the scan is still reading, so throttling would only stall it.
+    if ((fe_enable_back_pressure || _self_enable_topn_back_pressure(state)) &&
+        !_scan_node->is_topn_filter_back_pressure_disabled()) {
         if (auto* runtime_filters = get_factory()->get_runtime_bloom_filters(); runtime_filters != nullptr) {
             auto has_topn_filters =
                     std::any_of(runtime_filters->descriptors().begin(), runtime_filters->descriptors().end(),
                                 [](const auto& e) { return e.second->is_stream_build_filter(); });
             if (has_topn_filters) {
-                _topn_filter_back_pressure = std::make_unique<TopnRfBackPressure>(
-                        0.1, _scan_node->get_back_pressure_throttle_time_upper_bound(),
-                        _scan_node->get_back_pressure_max_rounds(), _scan_node->get_back_pressure_throttle_time(),
-                        _scan_node->get_back_pressure_num_rows());
+                if (fe_enable_back_pressure) {
+                    // FE-driven path: honor the per-scan-node throttle parameters sent over thrift.
+                    _topn_filter_back_pressure = std::make_unique<TopnRfBackPressure>(
+                            0.1, _scan_node->get_back_pressure_throttle_time_upper_bound(),
+                            _scan_node->get_back_pressure_max_rounds(), _scan_node->get_back_pressure_throttle_time(),
+                            _scan_node->get_back_pressure_num_rows());
+                } else {
+                    // Lake/connector self-enabled path: throttle parameters are session-tunable via
+                    // TQueryOptions (defaults match the tuned values).
+                    const auto& opts = state->query_options();
+                    const int64_t upper_bound_ms = opts.__isset.topn_back_pressure_throttle_time_upper_bound_ms
+                                                           ? opts.topn_back_pressure_throttle_time_upper_bound_ms
+                                                           : 100;
+                    const int max_rounds =
+                            opts.__isset.topn_back_pressure_max_rounds ? opts.topn_back_pressure_max_rounds : 8;
+                    const int64_t throttle_time_ms = opts.__isset.topn_back_pressure_throttle_time_ms
+                                                             ? opts.topn_back_pressure_throttle_time_ms
+                                                             : 8;
+                    const int64_t num_rows =
+                            opts.__isset.topn_back_pressure_num_rows ? opts.topn_back_pressure_num_rows : 1024;
+                    _topn_filter_back_pressure = std::make_unique<TopnRfBackPressure>(
+                            0.1, upper_bound_ms, max_rounds, throttle_time_ms, static_cast<size_t>(num_rows));
+                }
+                const auto& query_options = state->query_options();
+                _topn_back_pressure_io_tasks = query_options.__isset.topn_filter_back_pressure_io_tasks
+                                                       ? query_options.topn_filter_back_pressure_io_tasks
+                                                       : 1;
+                if (_topn_back_pressure_io_tasks > 0) {
+                    _register_topn_rf_arrival_wakeup(state);
+                }
             }
         }
     }
     RETURN_IF_ERROR(do_prepare(state));
     return Status::OK();
+}
+
+std::function<void()> ScanOperator::input_ready_callback(std::shared_ptr<std::atomic<bool>> waiting) {
+    // Like an IO task, the callback reaches the operator only while it keeps the query alive: the query owns the
+    // fragment, which owns the operator.
+    return [weak_query = _query_ctx, this, waiting = std::move(waiting)]() {
+        waiting->store(false, std::memory_order_release);
+        if (auto query = weak_query.lock()) {
+            auto notify = scan_defer_notify(this);
+        }
+    };
 }
 
 void ScanOperator::close(RuntimeState* state) {
@@ -139,8 +199,91 @@ void ScanOperator::close(RuntimeState* state) {
 
     _merge_chunk_source_profiles(state);
 
+    if (_bp_throttle_timer != nullptr) {
+        if (auto* timer = scan_pipeline_timer(state); timer != nullptr) {
+            _bp_throttle_timer->unschedule_and_join(timer);
+        }
+        _bp_throttle_timer.reset();
+    }
+
     do_close(state);
     Operator::close(state);
+}
+
+void ScanOperator::_arm_back_pressure_throttle_timer() const {
+    auto* factory = get_factory();
+    auto* state = factory != nullptr ? factory->runtime_state() : nullptr;
+    if (state == nullptr || !state->enable_event_scheduler()) {
+        return;
+    }
+    const int64_t deadline = _topn_filter_back_pressure->current_throttle_deadline();
+    if (deadline <= 0 || deadline == _bp_throttle_timer_deadline) {
+        // Not throttling, or a timer is already armed for this window.
+        return;
+    }
+    auto* timer = scan_pipeline_timer(state);
+    if (timer == nullptr) {
+        return;
+    }
+    if (_bp_throttle_timer != nullptr) {
+        _bp_throttle_timer->unschedule_and_join(timer);
+    }
+    const int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+    const int64_t delay_ns = std::max<int64_t>(0, deadline - now_ms) * 1000000;
+    auto timer_task = std::make_shared<RFScanWaitTimeout>(false);
+    timer_task->add_observer(state, observer());
+    const timespec abstime = butil::nanoseconds_from_now(delay_ns);
+    WARN_IF_ERROR(timer->schedule(timer_task.get(), abstime), "schedule topn back-pressure throttle timer");
+    _bp_throttle_timer = std::move(timer_task);
+    _bp_throttle_timer_deadline = deadline;
+}
+
+bool ScanOperator::_topn_runtime_filter_arrived() const {
+    auto* runtime_filters = get_factory()->get_runtime_bloom_filters();
+    if (runtime_filters == nullptr) {
+        return false;
+    }
+    for (const auto& [_, desc] : runtime_filters->descriptors()) {
+        if (desc->is_stream_build_filter() && desc->runtime_filter(_runtime_filter_probe_sequence) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ScanOperator::_register_topn_rf_arrival_wakeup(RuntimeState* state) {
+    auto* driver_observer = observer();
+    if (!state->enable_event_scheduler() || driver_observer == nullptr) {
+        return;
+    }
+    _topn_rf_wakeup_armed = std::make_shared<std::atomic<bool>>(false);
+    for (const auto& [_, desc] : get_factory()->get_runtime_bloom_filters()->descriptors()) {
+        if (desc->is_stream_build_filter()) {
+            desc->add_observer(state, [driver_observer, armed = _topn_rf_wakeup_armed]() {
+                if (armed->exchange(false)) {
+                    driver_observer->source_trigger();
+                }
+            });
+        }
+    }
+}
+
+int ScanOperator::_topn_back_pressure_io_task_limit() const {
+    if (_topn_filter_back_pressure == nullptr || _topn_back_pressure_io_tasks <= 0 || _topn_runtime_filter_arrived() ||
+        _topn_filter_back_pressure->is_pass_through()) {
+        return 0;
+    }
+    return _topn_back_pressure_io_tasks;
+}
+
+bool ScanOperator::_self_enable_topn_back_pressure(RuntimeState* state) const {
+    // Self-enable TopN back-pressure for any scan that a TopN RF targets, even when the FE
+    // topn_filter_back_pressure_mode is 0. Gated by the enable_topn_filter_back_pressure session
+    // variable (default true); applies to both shared-nothing olap and shared-data lake/connector.
+    const auto* opts = state == nullptr ? nullptr : &state->query_options();
+    return opts == nullptr || !opts->__isset.enable_topn_filter_back_pressure || opts->enable_topn_filter_back_pressure;
 }
 
 size_t ScanOperator::_buffer_unplug_threshold() const {
@@ -162,7 +305,11 @@ bool ScanOperator::has_output() const {
         return true;
     }
 
+    if (_topn_filter_back_pressure != nullptr && _topn_runtime_filter_arrived()) {
+        _topn_filter_back_pressure->notify_rf_arrived();
+    }
     if (!_morsel_queue->empty() && _topn_filter_back_pressure && _topn_filter_back_pressure->should_throttle()) {
+        _arm_back_pressure_throttle_timer();
         return false;
     }
 
@@ -199,18 +346,51 @@ bool ScanOperator::has_output() const {
         return false;
     }
 
+    // Under the back-pressure IO limit pull_chunk cannot submit another IO task, so only buffered chunks can be
+    // pulled; reporting output anyway makes the driver pull nothing until its time slice ends. The driver parks until
+    // a chunk is buffered or the TopN RF lifts the limit.
+    if (const int limit = _topn_back_pressure_io_task_limit(); limit > 0 && _num_running_io_tasks >= limit) {
+        if (chunk_number > 0) {
+            return true;
+        }
+        if (_topn_rf_wakeup_armed == nullptr) {
+            return false;
+        }
+        // Armed before the re-check, so an RF published in between still wakes the driver.
+        _topn_rf_wakeup_armed->store(true);
+        if (!_topn_runtime_filter_arrived()) {
+            return false;
+        }
+    }
+
     // Can pick up more morsels or submit more tasks
     if (!_morsel_queue->empty()) {
         std::shared_lock guard(_task_mutex);
-        auto status_or_is_ready = _morsel_queue->ready_for_next();
-        if (status_or_is_ready.ok() && status_or_is_ready.value()) {
-            return true;
+        // A chunk source that waits for its input keeps its slot without an IO task: a morsel needs a slot that neither
+        // runs an IO task nor waits, and without one the operator waits until an input wakes it.
+        bool has_slot_for_morsel = false;
+        for (int i = 0; i < _io_tasks_per_scan_operator; ++i) {
+            if (_chunk_sources[i] != nullptr && _chunk_sources[i]->is_waiting_for_memory()) {
+                has_slot_for_morsel = false;
+                break;
+            }
+            const bool waiting = _chunk_sources[i] != nullptr && _chunk_sources[i]->is_waiting_for_input();
+            if (!_is_io_task_running[i] && !waiting) {
+                has_slot_for_morsel = true;
+            }
+        }
+        if (has_slot_for_morsel) {
+            auto status_or_is_ready = _morsel_queue->ready_for_next();
+            if (status_or_is_ready.ok() && status_or_is_ready.value()) {
+                return true;
+            }
         }
     }
 
     for (int i = 0; i < _io_tasks_per_scan_operator; ++i) {
         std::shared_lock guard(_task_mutex);
-        if (_chunk_sources[i] != nullptr && !_is_io_task_running[i] && _chunk_sources[i]->has_next_chunk()) {
+        if (_chunk_sources[i] != nullptr && !_is_io_task_running[i] && _chunk_sources[i]->has_next_chunk() &&
+            !_chunk_sources[i]->is_waiting_for_input()) {
             return true;
         }
     }
@@ -237,7 +417,7 @@ bool ScanOperator::is_finished() const {
         return false;
     }
 
-    // Any shared chunk source from other ScanOperator
+    // Any chunk source that may still produce output or work for this operator.
     if (has_shared_chunk_source()) {
         return false;
     }
@@ -307,12 +487,38 @@ StatusOr<ChunkPtr> ScanOperator::pull_chunk(RuntimeState* state) {
         evaluate_topn_runtime_filters(res.get());
         eval_runtime_bloom_filters(res.get());
         res->owner_info().set_owner_id(owner_id, is_eos);
+        _audit_output_rows += res->num_rows();
     }
 
     if (_scan_node->limit() != -1 && _op_pull_rows >= _scan_node->limit()) {
         _morsel_queue->set_reach_limit(true);
     }
 
+    return res;
+}
+
+void ScanOperator::_add_scan_audit_counters(const ScanAuditCounters& delta) {
+    if (delta.empty()) {
+        return;
+    }
+    std::lock_guard l(_audit_counters_lock);
+    _audit_counters.add(delta);
+}
+
+ScanAuditCounters ScanOperator::take_scan_audit_counters() {
+    ScanAuditCounters res;
+    {
+        std::lock_guard l(_audit_counters_lock);
+        std::swap(res, _audit_counters);
+    }
+    // Every scan counts its output rows; the reader counters apply only where the reader tracks them.
+    res.output_rows = _audit_output_rows.exchange(0);
+    // Report at least once, even a scan that read nothing: the receiver tells a scan that read nothing from one that
+    // never reported.
+    if (!res.empty() || !_audit_counters_reported) {
+        res.mask |= ScanAuditCounters::OUTPUT_ROWS;
+        _audit_counters_reported = true;
+    }
     return res;
 }
 
@@ -338,7 +544,22 @@ Status ScanOperator::_try_to_trigger_next_scan(RuntimeState* state) {
     // because we want to update state based on raw data.
     int total_cnt = available_pickup_morsel_count();
 
-    if (_num_running_io_tasks >= _io_tasks_per_scan_operator) {
+    // TopN-RF back-pressure: until the runtime filter actually arrives at the scan, clamp
+    // read-ahead to a small number of IO tasks regardless of io_tasks_per_scan_operator. A burst
+    // of concurrent readers overshoots the back-pressure row budget (which is not concurrency-aware)
+    // and floods the downstream aggregation before the RF can prune. The clamp count is tunable via
+    // the topn_filter_back_pressure_io_tasks session variable (default 1; <=0 disables the clamp).
+    // Full DOP resumes once the RF arrives, OR once back-pressure gives up (PASS_THROUGH) after
+    // exhausting its round/time/row budget without the RF ever arriving -- otherwise a query whose
+    // TopN RF is never published (e.g. an aggregation whose group count stays below the limit) would
+    // stay clamped to a single IO task for its entire lifetime.
+    int effective_io_tasks = _io_tasks_per_scan_operator;
+    if (const int limit = _topn_back_pressure_io_task_limit(); limit > 0) {
+        effective_io_tasks = std::min(effective_io_tasks, limit);
+    }
+    total_cnt = std::min(total_cnt, effective_io_tasks);
+
+    if (_num_running_io_tasks >= effective_io_tasks) {
         return Status::OK();
     }
     if (_unpluging && num_buffered_chunks() >= _buffer_unplug_threshold()) {
@@ -349,6 +570,7 @@ Status ScanOperator::_try_to_trigger_next_scan(RuntimeState* state) {
 
     int to_sched[_io_tasks_per_scan_operator];
     int size = 0;
+    bool out_of_memory = false;
 
     // right here, we want total running io tasks as `total_cnt`
     {
@@ -360,27 +582,60 @@ Status ScanOperator::_try_to_trigger_next_scan(RuntimeState* state) {
             }
         }
         // update skip vector, and pick up already started chunk source.
-        for (int i = 0; i < _io_tasks_per_scan_operator && total_cnt > 0; i++) {
-            if (_is_io_task_running[i]) {
+        // A quota of 0 only keeps new morsels out. A started chunk source holds memory and can only be finished here, so
+        // one of them always goes on.
+        int resume_cnt = std::max(total_cnt, 1);
+        for (int i = 0; i < _io_tasks_per_scan_operator && resume_cnt > 0; i++) {
+            if (!_is_io_task_running[i] && _chunk_sources[i] != nullptr && _chunk_sources[i]->is_waiting_for_memory()) {
+                out_of_memory = true;
+                skip[i] = true;
+            } else if (_is_io_task_running[i]) {
                 skip[i] = true;
                 total_cnt -= 1;
+                resume_cnt -= 1;
+            } else if (_chunk_sources[i] != nullptr && _chunk_sources[i]->is_waiting_for_input()) {
+                // keeps its slot without an IO task until its input wakes the operator
+                skip[i] = true;
             } else if (_chunk_sources[i] != nullptr && _chunk_sources[i]->has_next_chunk()) {
                 RETURN_IF_ERROR(_trigger_next_scan(state, i));
                 skip[i] = true;
                 total_cnt -= 1;
+                resume_cnt -= 1;
             } else {
                 skip[i] = false;
             }
         }
 
-        // now skip vector includes already started chunk source
-        // we are going to pick up `total_cnt` new chunk source to start.
-        for (int i = 0; i < _io_tasks_per_scan_operator && size < total_cnt; i++) {
+        int empty_slots[_io_tasks_per_scan_operator];
+        int normal_slots[_io_tasks_per_scan_operator];
+        int empty_count = 0;
+        int normal_count = 0;
+
+        // Collect the next `total_cnt` schedulable slots in the existing round-robin order (advancing
+        // _chunk_source_idx exactly as the original single loop did, so the anti-skew rotation is
+        // preserved across calls), then schedule truly-empty slots before reusable-state-holding ones.
+        for (int i = 0; i < _io_tasks_per_scan_operator && (empty_count + normal_count) < total_cnt; i++) {
             _chunk_source_idx = (_chunk_source_idx + 1) % _io_tasks_per_scan_operator;
             int idx = _chunk_source_idx;
             if (skip[idx]) continue;
-            to_sched[size++] = idx;
+            if (_is_empty_slot_for_new_morsel(idx)) {
+                empty_slots[empty_count++] = idx;
+            } else {
+                normal_slots[normal_count++] = idx;
+            }
         }
+
+        for (int i = 0; i < empty_count && size < total_cnt; ++i) {
+            to_sched[size++] = empty_slots[i];
+        }
+        for (int i = 0; i < normal_count && size < total_cnt; ++i) {
+            to_sched[size++] = normal_slots[i];
+        }
+    }
+
+    // A source that waits for memory goes first, a new morsel would only wait behind it.
+    if (out_of_memory) {
+        return Status::OK();
     }
 
     // pick up new chunk source.
@@ -399,14 +654,23 @@ Status ScanOperator::_try_to_trigger_next_scan(RuntimeState* state) {
 void ScanOperator::_close_chunk_source_unlocked(RuntimeState* state, int chunk_source_index) {
     if (_chunk_sources[chunk_source_index] != nullptr) {
         _chunk_sources[chunk_source_index]->close(state);
+        // Some readers complete their audit counters only when closed, e.g. a lake tablet reader adds the IO bytes of
+        // its segment files then. Taken before the detach: is_finished() holds while the source is attached, so the
+        // driver collects the scan statistics for the last time after these counters are in.
+        _add_scan_audit_counters(_chunk_sources[chunk_source_index]->take_unreported_scan_audit_counters());
         _chunk_sources[chunk_source_index] = nullptr;
         detach_chunk_source(chunk_source_index);
     }
 }
 
 void ScanOperator::_close_chunk_source(RuntimeState* state, int chunk_source_index) {
-    std::lock_guard guard(_task_mutex);
-    _close_chunk_source_unlocked(state, chunk_source_index);
+    {
+        std::lock_guard guard(_task_mutex);
+        _close_chunk_source_unlocked(state, chunk_source_index);
+    }
+    if (!_destroying) {
+        wake_mem_waiters();
+    }
 }
 
 void ScanOperator::_finish_chunk_source_task(RuntimeState* state, int chunk_source_index, int64_t cpu_time_ns,
@@ -425,10 +689,20 @@ void ScanOperator::_finish_chunk_source_task(RuntimeState* state, int chunk_sour
         std::lock_guard guard(_task_mutex);
         if (!_chunk_sources[chunk_source_index]->has_next_chunk() || _is_finished) {
             _chunk_sources[chunk_source_index]->update_chunk_exec_stats(state);
-            _close_chunk_source_unlocked(state, chunk_source_index);
+            if (!_is_finished && _chunk_sources[chunk_source_index]->has_reusable_state()) {
+                auto reusable_chunk_source = std::move(_chunk_sources[chunk_source_index]);
+                reusable_chunk_source->release_for_reuse(state);
+                // Counters completed by the release, taken before the detach as in _close_chunk_source_unlocked.
+                _add_scan_audit_counters(reusable_chunk_source->take_unreported_scan_audit_counters());
+                detach_chunk_source(chunk_source_index);
+                _stash_reusable_chunk_source(state, chunk_source_index, std::move(reusable_chunk_source));
+            } else {
+                _close_chunk_source_unlocked(state, chunk_source_index);
+            }
         }
         _is_io_task_running[chunk_source_index] = false;
     }
+    wake_mem_waiters();
 }
 
 Status ScanOperator::_trigger_next_scan(RuntimeState* state, int chunk_source_index) {
@@ -459,6 +733,8 @@ Status ScanOperator::_trigger_next_scan(RuntimeState* state, int chunk_source_in
             SCOPED_SET_TRACE_PLAN_NODE_ID(get_plan_node_id());
             SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(state->instance_mem_tracker());
             DUMP_TRACE_IF_TIMEOUT(config::pipeline_scan_timeout_guard_ms);
+            // The files the scan opens here without a remote read context of their own are this query's.
+            ScopedRemoteReadContext remote_read_scope(query_remote_read_context(state));
 
             auto chunk_source = _chunk_sources[chunk_source_index];
             SCOPED_SET_CUSTOM_COREDUMP_MSG(chunk_source->get_custom_coredump_msg());
@@ -499,6 +775,7 @@ Status ScanOperator::_trigger_next_scan(RuntimeState* state, int chunk_source_in
             }
 
             int64_t delta_cpu_time = chunk_source->get_cpu_time_spent() - prev_cpu_time;
+            _add_scan_audit_counters(chunk_source->take_unreported_scan_audit_counters());
             _finish_chunk_source_task(state, chunk_source_index, delta_cpu_time,
                                       chunk_source->get_scan_rows() - prev_scan_rows,
                                       chunk_source->get_scan_bytes() - prev_scan_bytes);
@@ -532,6 +809,8 @@ Status ScanOperator::_trigger_next_scan(RuntimeState* state, int chunk_source_in
 
 Status ScanOperator::_pickup_morsel(RuntimeState* state, int chunk_source_index) {
     DCHECK(_morsel_queue != nullptr);
+    // A split morsel queue loads the rowsets and indexes it splits while handing out morsels, on this thread.
+    ScopedRemoteReadContext remote_read_scope(query_remote_read_context(state));
     _close_chunk_source(state, chunk_source_index);
 
     // NOTE: attach an active source before really creating it, to avoid the race condition
@@ -602,12 +881,39 @@ Status ScanOperator::_pickup_morsel(RuntimeState* state, int chunk_source_index)
 
         {
             SCOPED_TIMER(_prepare_chunk_source_timer);
-            _chunk_sources[chunk_source_index] = create_chunk_source(std::move(morsel), chunk_source_index);
-            auto status = _chunk_sources[chunk_source_index]->prepare(state);
-            if (!status.ok()) {
-                _chunk_sources[chunk_source_index] = nullptr;
-                static_cast<void>(set_finishing(state));
-                return status;
+            if (_can_reuse_chunk_source_for(*morsel)) {
+                _record_reusable_chunk_source_event(ReusableChunkSourceEvent::CANDIDATE);
+                ReusableChunkSourceLookup reusable_lookup;
+                {
+                    std::lock_guard guard(_task_mutex);
+                    reusable_lookup = _take_reusable_chunk_source(state, chunk_source_index, *morsel);
+                }
+                if (reusable_lookup.stale_chunk_source != nullptr) {
+                    _record_reusable_chunk_source_event(ReusableChunkSourceEvent::STALE_CLOSE);
+                    reusable_lookup.stale_chunk_source->close(state);
+                }
+                if (reusable_lookup.reusable_chunk_source != nullptr) {
+                    auto status = reusable_lookup.reusable_chunk_source->reuse(state, std::move(morsel));
+                    if (!status.ok()) {
+                        _record_reusable_chunk_source_event(ReusableChunkSourceEvent::FAILURE);
+                        reusable_lookup.reusable_chunk_source->close(state);
+                        static_cast<void>(set_finishing(state));
+                        return status;
+                    }
+                    _record_reusable_chunk_source_event(ReusableChunkSourceEvent::HIT);
+                    _chunk_sources[chunk_source_index] = std::move(reusable_lookup.reusable_chunk_source);
+                } else {
+                    _record_reusable_chunk_source_event(ReusableChunkSourceEvent::MISS);
+                }
+            }
+            if (_chunk_sources[chunk_source_index] == nullptr) {
+                _chunk_sources[chunk_source_index] = create_chunk_source(std::move(morsel), chunk_source_index);
+                auto status = _chunk_sources[chunk_source_index]->prepare(state);
+                if (!status.ok()) {
+                    _chunk_sources[chunk_source_index] = nullptr;
+                    static_cast<void>(set_finishing(state));
+                    return status;
+                }
             }
         }
 

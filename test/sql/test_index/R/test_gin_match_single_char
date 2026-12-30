@@ -1,0 +1,137 @@
+-- name: test_gin_match_single_char
+CREATE DATABASE test_gin_match_single_char_${uuid0};
+-- result:
+-- !result
+USE test_gin_match_single_char_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_en (
+  k bigint(20) NULL COMMENT "",
+  msg varchar(100) NULL COMMENT "",
+  INDEX idx_msg (msg) USING GIN("imp_lib"="builtin","parser"="english") COMMENT ''
+) ENGINE=OLAP DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO t_en VALUES (1,'cache hit'),(2,'caache'),(3,'cche'),(4,'c4che miss'),(5,'niche cache'),(6,'nocache'),(7,'snake_case word');
+-- result:
+-- !result
+CREATE TABLE t_en_gram (
+  k bigint(20) NULL COMMENT "",
+  msg varchar(100) NULL COMMENT "",
+  INDEX idx_msg (msg) USING GIN("imp_lib"="builtin","parser"="english","dict_gram_num"="2") COMMENT ''
+) ENGINE=OLAP DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO t_en_gram VALUES (1,'cache hit'),(2,'caache'),(3,'cche'),(4,'c4che miss'),(5,'niche cache'),(6,'nocache'),(7,'snake_case word');
+-- result:
+-- !result
+SELECT k FROM t_en WHERE msg MATCH 'c_che' ORDER BY k;
+-- result:
+1
+4
+5
+-- !result
+SELECT k FROM t_en WHERE msg MATCH 'c__che' ORDER BY k;
+-- result:
+2
+-- !result
+SELECT k FROM t_en WHERE msg MATCH '_ache' ORDER BY k;
+-- result:
+1
+5
+-- !result
+SELECT k FROM t_en WHERE msg MATCH '%_ache' ORDER BY k;
+-- result:
+1
+2
+5
+6
+-- !result
+SELECT k FROM t_en WHERE msg MATCH 'c_se' ORDER BY k;
+-- result:
+7
+-- !result
+SELECT k FROM t_en WHERE msg MATCH 'snake_case' ORDER BY k;
+-- result:
+-- !result
+SELECT k FROM t_en WHERE msg MATCH 'c_che' OR msg MATCH 'c_he' ORDER BY k;
+-- result:
+1
+3
+4
+5
+-- !result
+SELECT k FROM t_en WHERE msg MATCH 'cach_' OR msg MATCH 'cac_e' OR msg MATCH 'ca_he' ORDER BY k;
+-- result:
+1
+5
+-- !result
+SELECT k FROM t_en_gram WHERE msg MATCH 'c_che' ORDER BY k;
+-- result:
+1
+4
+5
+-- !result
+SELECT k FROM t_en_gram WHERE msg MATCH 'c__che' ORDER BY k;
+-- result:
+2
+-- !result
+SELECT k FROM t_en_gram WHERE msg MATCH '_ache' ORDER BY k;
+-- result:
+1
+5
+-- !result
+SELECT k FROM t_en_gram WHERE msg MATCH '%_ache' ORDER BY k;
+-- result:
+1
+2
+5
+6
+-- !result
+SELECT k FROM t_en_gram WHERE msg MATCH 'c_se' ORDER BY k;
+-- result:
+7
+-- !result
+SELECT k FROM t_en_gram WHERE msg MATCH 'snake_case' ORDER BY k;
+-- result:
+-- !result
+SELECT k FROM t_en_gram WHERE msg MATCH 'c_che' OR msg MATCH 'c_he' ORDER BY k;
+-- result:
+1
+3
+4
+5
+-- !result
+SELECT k FROM t_en_gram WHERE msg MATCH 'cach_' OR msg MATCH 'cac_e' OR msg MATCH 'ca_he' ORDER BY k;
+-- result:
+1
+5
+-- !result
+CREATE TABLE t_none (
+  k bigint(20) NULL COMMENT "",
+  msg varchar(100) NULL COMMENT "",
+  INDEX idx_msg (msg) USING GIN("imp_lib"="builtin","parser"="none") COMMENT ''
+) ENGINE=OLAP DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO t_none VALUES (1,'a_b'),(2,'axb'),(3,'a_bc'),(4,'ab');
+-- result:
+-- !result
+SELECT k FROM t_none WHERE msg MATCH 'a_b' ORDER BY k;
+-- result:
+1
+-- !result
+SELECT k FROM t_none WHERE msg MATCH 'a_b%' ORDER BY k;
+-- result:
+1
+3
+-- !result
+SELECT k FROM t_none WHERE msg MATCH 'a_' ORDER BY k;
+-- result:
+-- !result
+DROP DATABASE test_gin_match_single_char_${uuid0};
+-- result:
+-- !result

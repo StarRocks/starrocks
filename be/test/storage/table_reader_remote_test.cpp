@@ -27,7 +27,6 @@
 #include "gutil/walltime.h"
 #include "runtime/descriptor_helper.h"
 #include "storage/chunk_helper.h"
-#include "storage/primitive/union_iterator.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_options.h"
 #include "storage/rowset/rowset_writer.h"
@@ -38,7 +37,10 @@
 #include "storage/table_reader.h"
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
+#include "storage/tablet_updates.h"
 #include "storage/update_manager.h"
+#include "storage_primitive/union_iterator.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -98,19 +100,19 @@ public:
         TColumn pk1;
         pk1.column_name = "pk1";
         pk1.__set_is_key(true);
-        pk1.column_type.type = TPrimitiveType::BIGINT;
+        pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(pk1);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        v1.column_type.type = TPrimitiveType::BIGINT;
+        v1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(v1);
 
         TColumn v2;
         v2.column_name = "v2";
         v2.__set_is_key(false);
-        v2.column_type.type = TPrimitiveType::INT;
+        v2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.emplace_back(v2);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();

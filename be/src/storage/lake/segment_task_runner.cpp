@@ -22,7 +22,7 @@ namespace starrocks::lake {
 
 SegmentTaskRunner::SegmentTaskRunner(ThreadPool* pool, int /*max_concurrency*/) {
     // The `max_concurrency` parameter is informational — at runtime the
-    // outer pool is already sized to
+    // storage-owned lake_schema_change pool is already sized to
     //   alter_tablet_worker_count * lake_schema_change_per_tablet_parallelism
     // so a single job naturally observes at most that many concurrent
     // slots without any per-token cap inside the runner.
@@ -68,11 +68,15 @@ Status SegmentTaskRunner::submit(std::function<Status()> task) {
 }
 
 Status SegmentTaskRunner::wait() {
+    Status dropped;
     if (_token != nullptr) {
-        _token->wait();
+        // A task that a pool shutdown dropped never ran and recorded nothing, so the error has to come from
+        // the token.
+        dropped = _token->wait();
     }
     std::lock_guard<std::mutex> lg(_err_mtx);
-    return _first_error;
+    RETURN_IF_ERROR(_first_error);
+    return dropped;
 }
 
 void SegmentTaskRunner::record_error(const Status& s) {

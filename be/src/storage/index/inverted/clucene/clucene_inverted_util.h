@@ -19,6 +19,7 @@
 #include <boost/locale/encoding_utf.hpp>
 #include <codecvt>
 
+#include "base/string/slice.h"
 #include "common/statusor.h"
 #include "storage/index/inverted/inverted_index_common.h"
 
@@ -39,6 +40,40 @@ inline StatusOr<std::unique_ptr<lucene::analysis::Analyzer>> get_analyzer(Invert
     default:
         return Status::NotSupported("Not support UNKNOWN parser_type");
     }
+}
+
+// Whether the CLucene analyzer of `parser_type` can produce `term` from `text`, checked without converting or
+// tokenizing the text: false only when it cannot. On an ASCII text, the english (LowerCaseTokenizer) and chinese
+// (CJKTokenizer) analyzers emit runs of contiguous characters of the text, lower-cased, so an ASCII term they emit
+// appears in the text ignoring ASCII case. Nothing else is checked: the standard analyzer rewrites acronyms
+// ("I.B.M." -> "ibm") and possessives, and a non-ASCII text may hold characters that fold into ASCII (full-width
+// forms, U+212A KELVIN SIGN) or invalid UTF-8 that the conversion drops, joining its neighbours.
+inline bool clucene_analyzer_may_produce(InvertedIndexParserType parser_type, const Slice& text, const Slice& term) {
+    if (parser_type != InvertedIndexParserType::PARSER_ENGLISH &&
+        parser_type != InvertedIndexParserType::PARSER_CHINESE) {
+        return true;
+    }
+    auto is_ascii = [](const Slice& s) {
+        unsigned char bits = 0;
+        for (size_t i = 0; i < s.size; ++i) {
+            bits |= static_cast<unsigned char>(s.data[i]);
+        }
+        return bits < 0x80;
+    };
+    if (term.empty() || !is_ascii(term) || !is_ascii(text)) {
+        return true;
+    }
+    auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+    for (size_t start = 0; start + term.size <= text.size; ++start) {
+        size_t i = 0;
+        while (i < term.size && lower(text.data[start + i]) == lower(term.data[i])) {
+            ++i;
+        }
+        if (i == term.size) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline Status tokenize_text(InvertedIndexParserType parser_type, const std::string& search_str,

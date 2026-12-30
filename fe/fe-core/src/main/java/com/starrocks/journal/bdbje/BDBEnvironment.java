@@ -49,10 +49,12 @@ import com.sleepycat.je.rep.NetworkRestore;
 import com.sleepycat.je.rep.NetworkRestoreConfig;
 import com.sleepycat.je.rep.NoConsistencyRequiredPolicy;
 import com.sleepycat.je.rep.NodeType;
+import com.sleepycat.je.rep.RepInternal;
 import com.sleepycat.je.rep.ReplicatedEnvironment;
 import com.sleepycat.je.rep.ReplicationConfig;
 import com.sleepycat.je.rep.ReplicationNode;
 import com.sleepycat.je.rep.UnknownMasterException;
+import com.sleepycat.je.rep.impl.node.Replica;
 import com.sleepycat.je.rep.util.DbResetRepGroup;
 import com.sleepycat.je.rep.util.ReplicationGroupAdmin;
 import com.starrocks.common.Config;
@@ -104,6 +106,9 @@ public class BDBEnvironment {
 
     // mark whether environment is closing, if true, all calling to environment will fail
     private volatile boolean closing = false;
+
+    // see hasReceivedLeaderCommits(), 0 until it is known
+    private long leaderVlsnToReach = 0;
 
     private final File envHome;
     private final String selfNodeName;
@@ -231,6 +236,10 @@ public class BDBEnvironment {
                 String.valueOf(Config.bdbje_cleaner_threads));
         environmentConfig.setConfigParam(EnvironmentConfig.RESERVED_DISK,
                 String.valueOf(Config.bdbje_reserved_disk_size));
+        // Keep bdb-je's own threshold aligned with the startup gate in MetaHelper#checkMetaDir, otherwise
+        // lowering the gate only yields an FE that starts and then has bdb-je reject every write.
+        environmentConfig.setConfigParam(EnvironmentConfig.FREE_DISK,
+                String.valueOf(Config.bdbje_free_disk_size));
 
         if (isElectable) {
             Durability durability = new Durability(getSyncPolicy(Config.master_sync_policy),
@@ -435,6 +444,23 @@ public class BDBEnvironment {
     // Return a handle to the environment
     public ReplicatedEnvironment getReplicatedEnvironment() {
         return replicatedEnvironment;
+    }
+
+    /**
+     * Whether this node, which is not the leader, has received everything that it knew the leader had committed when this
+     * was called for the first time. BDB JE numbers all commits in one sequence, whichever database they belong to. The
+     * leader sends a node the number (VLSN) of its newest commit as soon as the node has joined, and about every second
+     * after that.
+     */
+    public boolean hasReceivedLeaderCommits() {
+        Replica replica = RepInternal.getNonNullRepImpl(replicatedEnvironment).getRepNode().replica();
+        long leaderVlsn = replica.getMasterTxnEndVLSN(); // 0 if this node has not joined a leader yet
+        // The number only grows while the leader stays the same. If it is smaller, there is another leader, and the commits
+        // beyond it are gone with the old one: they had not reached a majority of the nodes.
+        if (leaderVlsnToReach <= 0 || leaderVlsn < leaderVlsnToReach) {
+            leaderVlsnToReach = leaderVlsn;
+        }
+        return leaderVlsnToReach > 0 && replica.getTxnEndVLSN().getSequence() >= leaderVlsnToReach;
     }
 
     /**

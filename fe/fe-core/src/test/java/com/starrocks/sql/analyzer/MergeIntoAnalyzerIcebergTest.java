@@ -15,8 +15,12 @@
 package com.starrocks.sql.analyzer;
 
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.ast.HintNode;
+import com.starrocks.sql.ast.JoinRelation;
 import com.starrocks.sql.ast.MergeIntoStmt;
+import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.parser.SqlParser;
@@ -25,12 +29,9 @@ import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
 import java.util.List;
 
-import static com.starrocks.sql.plan.ConnectorPlanTestBase.newFolder;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -43,16 +44,13 @@ public class MergeIntoAnalyzerIcebergTest {
     private static ConnectContext connectContext;
     private static StarRocksAssert starRocksAssert;
 
-    @TempDir
-    public static File temp;
-
     @BeforeAll
     public static void beforeClass() throws Exception {
         UtFrameUtils.createMinStarRocksCluster();
         connectContext = UtFrameUtils.createDefaultCtx();
         starRocksAssert = new StarRocksAssert(connectContext);
 
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
     }
 
     private static MergeIntoStmt parseMerge(String sql) {
@@ -60,7 +58,30 @@ public class MergeIntoAnalyzerIcebergTest {
                 sql, connectContext.getSessionVariable().getSqlMode()).get(0);
     }
 
+    private static JoinRelation analyzeAndGetSyntheticJoin(String sql) {
+        MergeIntoStmt stmt = parseMerge(sql);
+        MergeIntoAnalyzer.analyze(stmt, connectContext);
+        SelectRelation selectRelation = (SelectRelation) stmt.getQueryStatement().getQueryRelation();
+        return (JoinRelation) selectRelation.getRelation();
+    }
+
     // ---- Error cases ----
+
+    @Test
+    public void testMergeIntoBranch() {
+        String sql = "MERGE INTO iceberg0.unpartitioned_db.t0_v2 FOR VERSION AS OF no_such_branch AS t " +
+                "USING (SELECT 1 AS id, 'x' AS data) AS s " +
+                "ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET data = s.data";
+        MergeIntoStmt stmt = parseMerge(sql);
+        assertEquals("no_such_branch", stmt.getTargetBranch());
+        assertEquals("t", stmt.getTargetAlias());
+
+        SemanticException exception = assertThrows(SemanticException.class,
+                () -> MergeIntoAnalyzer.analyze(stmt, connectContext));
+        assertTrue(exception.getMessage().contains("Cannot find snapshot with reference name: no_such_branch"),
+                exception.getMessage());
+    }
 
     @Test
     public void testMergeIntoNonV2Table() {
@@ -558,6 +579,36 @@ public class MergeIntoAnalyzerIcebergTest {
         assertTrue(stmt.getTable() instanceof IcebergTable);
         assertNotNull(stmt.getQueryStatement());
         assertNotNull(stmt.getOutputColumnNames());
+    }
+
+    @Test
+    public void testUnpartitionedMergeForcesShuffleJoinHint() {
+        String sql = "MERGE INTO iceberg0.unpartitioned_db.t0_v2 AS t " +
+                "USING (SELECT 1 AS id, 'new' AS data, '2024-01-01' AS date) AS s " +
+                "ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET data = s.data";
+
+        JoinRelation joinRelation = analyzeAndGetSyntheticJoin(sql);
+
+        // The commutative shuffle hint pins the shuffle but lets the optimizer pick the build side.
+        assertEquals(HintNode.HINT_JOIN_SHUFFLE_COMMUTATIVE, joinRelation.getJoinHint(),
+                "Unpartitioned Iceberg MERGE must not broadcast the target side");
+    }
+
+    @Test
+    public void testPartitionedMergePinsShuffleJoin() {
+        String sql = "MERGE INTO iceberg0.partitioned_db.t1_v2 AS t " +
+                "USING (SELECT 1 AS id, 'new' AS data, '2024-01-01' AS date) AS s " +
+                "ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET data = s.data";
+
+        JoinRelation joinRelation = analyzeAndGetSyntheticJoin(sql);
+
+        // The duplicate-match check sits above this join and is correct only when the target
+        // side is never broadcast/replicated. That holds for partitioned targets too, so the
+        // shuffle hint is pinned unconditionally (not only for the unpartitioned case).
+        assertEquals(HintNode.HINT_JOIN_SHUFFLE_COMMUTATIVE, joinRelation.getJoinHint(),
+                "Partitioned Iceberg MERGE must also keep the target side shuffle-distributed");
     }
 
     // ---- Positional INSERT VALUES tests ----

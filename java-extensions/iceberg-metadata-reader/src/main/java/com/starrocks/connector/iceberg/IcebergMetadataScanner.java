@@ -103,7 +103,11 @@ public class IcebergMetadataScanner extends AbstractIcebergMetadataScanner {
 
     @Override
     public void doOpen() {
-        this.predicate = predicateInfo.isEmpty() ? Expressions.alwaysTrue() : deserializeFromBase64(predicateInfo);
+        if (jsonPredicate != null) {
+            this.predicate = jsonPredicate;
+        } else {
+            this.predicate = predicateInfo.isEmpty() ? Expressions.alwaysTrue() : deserializeFromBase64(predicateInfo);
+        }
         this.manifestFile = deserializeFromBase64(manifestBean);
         initSerializer();
     }
@@ -200,6 +204,8 @@ public class IcebergMetadataScanner extends AbstractIcebergMetadataScanner {
                 return getIcebergMetrics(file);
             case "key_metadata":
                 return file.keyMetadata() == null ? null : toByteArray(file.keyMetadata());
+            case "first_row_id":
+                return file.firstRowId();
             default:
                 throw new IllegalArgumentException("Unrecognized column name " + columnName);
         }

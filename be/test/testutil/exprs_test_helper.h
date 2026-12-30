@@ -92,9 +92,21 @@ public:
         return type_desc;
     }
 
+    // Scalar type with an explicit length, e.g. CHAR(n) or VARCHAR(n).
+    static TTypeDesc create_scalar_type_desc(const TPrimitiveType::type t_type, int32_t len) {
+        TTypeDesc type_desc = create_scalar_type_desc(t_type);
+        type_desc.types[0].scalar_type.__set_len(len);
+        return type_desc;
+    }
+
+    static const TTypeDesc TinyIntTTypeDesc;
     static const TTypeDesc SmallIntTTypeDesc;
     static const TTypeDesc IntTTypeDesc;
     static const TTypeDesc BigIntTTypeDesc;
+    static const TTypeDesc LargeIntTTypeDesc;
+    static const TTypeDesc FloatTTypeDesc;
+    static const TTypeDesc DoubleTTypeDesc;
+    static const TTypeDesc JsonTTypeDesc;
     static const TTypeDesc DateTTypeDesc;
     static const TTypeDesc DateTimeTTypeDesc;
     // precision=27, scale=9

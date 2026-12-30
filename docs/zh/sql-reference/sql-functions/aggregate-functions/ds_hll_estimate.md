@@ -1,3 +1,9 @@
+---
+displayed_sidebar: docs
+description: "从序列化的 DataSketches HyperLogLog (HLL) 草图估算近似去重计数。"
+products: [oss, enterprise, cloud, anywhere]
+---
+
 # ds_hll_estimate
 
 从序列化的 HyperLogLog 草图估算近似去重计数。此函数是 DataSketches HLL 近似去重计数函数族的一部分。
@@ -56,7 +62,8 @@ SELECT id, dt,
        ds_hll_accumulate(province, 20),
        ds_hll_accumulate(age, 12, "HLL_6"),
        ds_hll_accumulate(dt, 10, "HLL_8") 
-FROM t1;
+FROM t1
+GROUP BY id, dt;
 
 -- 按日期分组估算去重计数
 SELECT dt, 

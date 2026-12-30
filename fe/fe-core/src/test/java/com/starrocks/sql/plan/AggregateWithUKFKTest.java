@@ -493,6 +493,46 @@ public class AggregateWithUKFKTest extends PlanTestBase {
     }
 
     @Test
+    public void testEliminateAggForMultiArgGroupConcat() throws Exception {
+        // over a single row group_concat(e1, e2) is e1 and e2 concatenated, NULL if either is NULL, and still
+        // truncated to group_concat_max_len, without a full concat first
+        String sql = "select c11, c12, group_concat(c11, c12) from tt1 group by c11, c12";
+        String plan = getFragmentPlan(sql);
+        assertNotContains(plan, "group_concat(");
+        assertContains(plan, "__group_concat_truncate(1024, CAST(1: c11 AS VARCHAR), CAST(2: c12 AS VARCHAR))");
+        assertNotContains(plan, "concat(CAST");
+
+        // the separator goes between rows and ORDER BY orders rows: neither shows up for a single row
+        sql = "select c11, group_concat(c12, c13 order by c14 separator '-') from tt1 group by c11";
+        plan = getFragmentPlan(sql);
+        assertNotContains(plan, "group_concat(");
+        assertContains(plan, "__group_concat_truncate(1024, CAST(2: c12 AS VARCHAR), CAST(3: c13 AS VARCHAR))");
+        assertNotContains(plan, "'-'");
+        assertNotContains(plan, "c14");
+
+        // a single expression is truncated as well
+        sql = "select c11, group_concat(c12 order by c14) from tt1 group by c11";
+        plan = getFragmentPlan(sql);
+        assertNotContains(plan, "group_concat(");
+        assertContains(plan, "__group_concat_truncate(1024, CAST(2: c12 AS VARCHAR))");
+    }
+
+    @Test
+    public void testEliminateAggGroupConcatUsesSessionMaxLen() throws Exception {
+        long oldMaxLen = connectContext.getSessionVariable().getGroupConcatMaxLen();
+        try {
+            connectContext.getSessionVariable().setGroupConcatMaxLen(7);
+            String sql = "select c11, group_concat(c12, c13) from tt1 group by c11";
+            String plan = getFragmentPlan(sql);
+            assertNotContains(plan, "group_concat(");
+            assertContains(plan,
+                    "__group_concat_truncate(7, CAST(2: c12 AS VARCHAR), CAST(3: c13 AS VARCHAR))");
+        } finally {
+            connectContext.getSessionVariable().setGroupConcatMaxLen(oldMaxLen);
+        }
+    }
+
+    @Test
     public void testEliminateAggForCountReturnType() throws Exception {
         String sql;
         String plan;

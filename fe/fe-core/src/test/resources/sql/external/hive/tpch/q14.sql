@@ -6,7 +6,7 @@ RESULT SINK
 
 10:Project
 |  output columns:
-|  30 <-> 100.00 * [28: sum, DECIMAL128(38,4), true] / [29: sum, DECIMAL128(38,4), true]
+|  30 <-> (100.00 * [28: sum, DECIMAL128(38,4), true]) / [29: sum, DECIMAL128(38,4), true]
 |  cardinality: 1
 |  column statistics:
 |  * expr-->[0.0, 12942.348008385745, 0.0, 16.0, 1.0] ESTIMATE

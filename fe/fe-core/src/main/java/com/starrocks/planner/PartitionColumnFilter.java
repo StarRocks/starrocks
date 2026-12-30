@@ -45,6 +45,7 @@ import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.PartitionValue;
 import com.starrocks.sql.ast.expression.InPredicate;
 import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -72,6 +73,19 @@ public class PartitionColumnFilter {
      */
     private boolean fromFunctionCall = false;
 
+    /**
+     * Set when the bounds came from a partition expression that plateaus at this constant -- some
+     * neighbouring source value maps to the same partition value. The mapping is then
+     * one-directional: every row matching the predicate falls inside the bounds, which is all
+     * partition pruning needs, but a partition the bounds keep also holds rows the predicate rejects.
+     * Anything asking "do these partitions imply the predicate" must not use such a filter.
+     */
+    private boolean mappedThroughPartitionExpr = false;
+
+    // Set when an IN list came from a partition expression such as date_trunc('day', dt) IN (...): the listed values
+    // are values of the expression, not of the column, so they must not pick buckets.
+    private boolean inPredicateFromFunctionCall = false;
+
     public InPredicate getInPredicate() {
         return inPredicate;
     }
@@ -84,6 +98,14 @@ public class PartitionColumnFilter {
         }
     }
 
+    public boolean isMappedThroughPartitionExpr() {
+        return mappedThroughPartitionExpr;
+    }
+
+    public void setMappedThroughPartitionExpr() {
+        this.mappedThroughPartitionExpr = true;
+    }
+
     public boolean isFromFunctionCall() {
         return fromFunctionCall;
     }
@@ -92,6 +114,14 @@ public class PartitionColumnFilter {
         if (!this.fromFunctionCall) {
             this.fromFunctionCall = true;
         }
+    }
+
+    public boolean isInPredicateFromFunctionCall() {
+        return inPredicateFromFunctionCall;
+    }
+
+    public void setInPredicateFromFunctionCall() {
+        this.inPredicateFromFunctionCall = true;
     }
 
     public List<LiteralExpr> getInPredicateLiterals() {
@@ -202,6 +232,13 @@ public class PartitionColumnFilter {
             return inPredicateLiterals.get(0).getType();
         }
         return null;
+    }
+
+    // Whether a bound or an IN member is a VARBINARY value; a NULL-only filter is not.
+    public boolean hasVarBinaryLiteral() {
+        return lowerBound instanceof VarBinaryLiteral || upperBound instanceof VarBinaryLiteral
+                || (inPredicateLiterals != null
+                && inPredicateLiterals.stream().anyMatch(literal -> literal instanceof VarBinaryLiteral));
     }
 
     public boolean isPoint() {

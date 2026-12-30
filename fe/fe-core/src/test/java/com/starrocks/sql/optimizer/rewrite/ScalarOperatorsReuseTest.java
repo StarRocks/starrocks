@@ -21,16 +21,20 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.common.Config;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.tree.exprreuse.ScalarOperatorsReuse;
+import com.starrocks.type.BooleanType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.StringType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +52,22 @@ public class ScalarOperatorsReuseTest {
     private static final Logger LOG = LogManager.getLogger(ScalarOperatorsReuseTest.class);
 
     private ColumnRefFactory columnRefFactory;
+
+    @Test
+    public void testReusedLikeProjectionKeepsMutableChildren() {
+        ColumnRefOperator input = columnRefFactory.create("s", StringType.STRING, true);
+        CallOperator lower = new CallOperator("lower", StringType.STRING, List.of(input));
+        LikePredicateOperator like = new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE,
+                lower, ConstantOperator.createVarchar("abc_%"));
+        ColumnRefOperator lowered = columnRefFactory.create("lowered", StringType.STRING, true);
+        ColumnRefOperator matches = columnRefFactory.create("matches", BooleanType.BOOLEAN, true);
+        Projection result = ScalarOperatorsReuse.rewriteProjectionOrLambdaExpr(
+                new Projection(Map.of(lowered, lower, matches, like)), columnRefFactory, false);
+        assertFalse(result.getCommonSubOperatorMap().isEmpty());
+        LikePredicateOperator rewritten = (LikePredicateOperator) result.getColumnRefMap().get(matches);
+        rewritten.setChild(0, rewritten.getChild(0).clone());
+        assertTrue(rewritten.getChild(0).isColumnRef());
+    }
 
     @BeforeEach
     public void init() {

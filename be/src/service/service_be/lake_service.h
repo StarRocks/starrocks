@@ -18,12 +18,16 @@
 #include <unordered_set>
 
 #ifndef __APPLE__
+#include <bthread/condition_variable.h>
+#include <bthread/mutex.h>
+
 #include "common/status.h"
 #include "gen_cpp/lake_service.pb.h"
 
 namespace starrocks {
 
 class ExecEnv;
+class LoadChannelMgr;
 
 namespace lake {
 class TabletManager;
@@ -31,7 +35,7 @@ class TabletManager;
 
 class LakeServiceImpl : public ::starrocks::LakeService {
 public:
-    explicit LakeServiceImpl(ExecEnv* env, lake::TabletManager* tablet_mgr);
+    explicit LakeServiceImpl(ExecEnv* env, lake::TabletManager* tablet_mgr, LoadChannelMgr* load_channel_mgr);
 
     ~LakeServiceImpl() override;
 
@@ -139,11 +143,18 @@ private:
 
     ExecEnv* _env;
     lake::TabletManager* _tablet_mgr;
+    LoadChannelMgr* _load_channel_mgr;
 
     // Tablets currently being built by this CN. Used to dedup repeated
     // build_vector_index RPCs for the same tablet (e.g. after FE re-enqueue).
     std::mutex _building_vi_mutex;
     std::unordered_set<int64_t> _building_vi_tablets;
+
+    // Guarded by _dropping_cache_mutex: the drop_tablet_cache requests on the CLONE pool, and the signal that one of
+    // them has finished.
+    bthread::Mutex _dropping_cache_mutex;
+    int _cache_drops_on_pool = 0;
+    bthread::ConditionVariable _cache_drop_finished;
 };
 
 // Get txn_ids string from PublishVersionRequest (compatible with both new and old FE versions)

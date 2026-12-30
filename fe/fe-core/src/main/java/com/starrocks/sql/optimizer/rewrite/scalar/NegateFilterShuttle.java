@@ -92,7 +92,7 @@ public class NegateFilterShuttle extends ScalarOperatorVisitor<ScalarOperator, V
     @Override
     public ScalarOperator visitInPredicate(InPredicateOperator predicate, Void context) {
         boolean containsNullValue = predicate.getChildren().stream().skip(1).anyMatch(ScalarOperator::isNullable);
-        ScalarOperator negation = new InPredicateOperator(!predicate.isNotIn(), predicate.getChildren());
+        ScalarOperator negation = predicate.withArguments(!predicate.isNotIn(), predicate.getChildren());
         if (containsNullValue) {
             return new CompoundPredicateOperator(CompoundType.OR, negation, new IsNullPredicateOperator(predicate));
         } else {

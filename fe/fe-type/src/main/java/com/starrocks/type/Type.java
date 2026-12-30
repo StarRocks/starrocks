@@ -35,6 +35,8 @@
 package com.starrocks.type;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 
 /**
  * Abstract class describing an Impala data type (scalar/complex type).
@@ -74,6 +76,40 @@ public abstract class Type implements Cloneable {
     // Maximum nesting depth of a type. This limit may be changed after running more
     // performance tests.
     public static int MAX_NESTING_DEPTH = 15;
+
+    // Types that can be a distribution, key or sort key column. This is an allowlist, so a new type is unsupported
+    // until it is added here. The BE encodes these columns with an order-preserving KeyCoder and can crash without
+    // one, so a type added here must also have a key coder in the BE (key_coder.cpp).
+    private static final ImmutableSet<PrimitiveType> KEY_COLUMN_TYPES = Sets.immutableEnumSet(
+            PrimitiveType.BOOLEAN,
+            PrimitiveType.TINYINT,
+            PrimitiveType.SMALLINT,
+            PrimitiveType.INT,
+            PrimitiveType.BIGINT,
+            PrimitiveType.LARGEINT,
+            PrimitiveType.DECIMALV2,
+            PrimitiveType.DECIMAL32,
+            PrimitiveType.DECIMAL64,
+            PrimitiveType.DECIMAL128,
+            PrimitiveType.DECIMAL256,
+            PrimitiveType.DATE,
+            PrimitiveType.DATETIME,
+            PrimitiveType.CHAR,
+            PrimitiveType.VARCHAR,
+            PrimitiveType.VARBINARY);
+
+    // Types that can have a bloom filter index. This is an allowlist, so a new type is unsupported until it is
+    // added here. A type added here must also be in APPLY_FOR_BLOOMFILTER_TYPE of the BE (olap_type_infra.h).
+    private static final ImmutableSet<PrimitiveType> BLOOM_FILTER_TYPES = Sets.immutableEnumSet(
+            PrimitiveType.SMALLINT,
+            PrimitiveType.INT,
+            PrimitiveType.BIGINT,
+            PrimitiveType.LARGEINT,
+            PrimitiveType.DECIMALV2,
+            PrimitiveType.DATE,
+            PrimitiveType.DATETIME,
+            PrimitiveType.CHAR,
+            PrimitiveType.VARCHAR);
 
     /**
      * The output of this is stored directly in the hive metastore as the column type.
@@ -208,13 +244,13 @@ public abstract class Type implements Cloneable {
     }
 
     public boolean isValidMapKeyType() {
-        return !isComplexType() && !isJsonType() && !isOnlyMetricType() && !isFunctionType();
+        return !isComplexType() && !isJsonType() && !isOnlyMetricType() && !isFunctionType() && !isGeoType();
     }
 
     public boolean canApplyToNumeric() {
         // TODO(mofei) support sum, avg for JSON
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() && !isBinaryType() && !isStructType() &&
-                !isMapType() && !isArrayType() && !isVariantType();
+                !isMapType() && !isArrayType() && !isVariantType() && !isFileType();
     }
 
     public boolean canJoinOn() {
@@ -234,7 +270,7 @@ public abstract class Type implements Cloneable {
         }
 
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() &&
-                !isVariantType();
+                !isVariantType() && !isFileType() && !isGeoType();
     }
 
     public boolean canGroupBy() {
@@ -253,7 +289,7 @@ public abstract class Type implements Cloneable {
             return true;
         }
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() &&
-                !isVariantType();
+                !isVariantType() && !isFileType() && !isGeoType();
     }
 
     public boolean canOrderBy() {
@@ -272,7 +308,7 @@ public abstract class Type implements Cloneable {
             return true;
         }
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() &&
-                !isMapType() && !isVariantType();
+                !isMapType() && !isVariantType() && !isFileType() && !isGeoType();
     }
 
     public boolean canPartitionBy() {
@@ -281,7 +317,7 @@ public abstract class Type implements Cloneable {
             return ((ArrayType) this).getItemType().canPartitionBy();
         }
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() && !isBinaryType() && !isStructType() &&
-                !isMapType() && !isVariantType();
+                !isMapType() && !isVariantType() && !isFileType() && !isGeoType();
     }
 
     public boolean canDistinct() {
@@ -296,25 +332,61 @@ public abstract class Type implements Cloneable {
             return ((MapType) this).getKeyType().canDistinct() && ((MapType) this).getValueType().canDistinct();
         }
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() && !isBinaryType() && !isStructType() &&
-                !isMapType() && !isVariantType();
+                !isMapType() && !isVariantType() && !isFileType() && !isGeoType();
     }
 
     public boolean canStatistic() {
         // TODO(mofei) support statistic by for JSON
         return !isOnlyMetricType() && !isJsonType() && !isStructType() && !isFunctionType()
-                && !isBinaryType() && !isVariantType();
+                && !isBinaryType() && !isVariantType() && !isFileType() && !isGeoType();
+    }
+
+    // Returns true if this type is VARIANT or transitively contains a VARIANT inside an
+    // ARRAY/MAP/STRUCT. VARIANT has no native storage write path: an OLAP column (or generated MV
+    // column) containing it aborts the BE on write (the storage LogicalType dispatch hits its
+    // default LOG(FATAL) for TYPE_VARIANT), so native schemas must reject any contained VARIANT.
+    public boolean containsVariant() {
+        if (isVariantType()) {
+            return true;
+        }
+        if (isArrayType()) {
+            return ((ArrayType) this).getItemType().containsVariant();
+        }
+        if (isMapType()) {
+            return ((MapType) this).getKeyType().containsVariant() || ((MapType) this).getValueType().containsVariant();
+        }
+        if (isStructType()) {
+            return ((StructType) this).getFields().stream().anyMatch(sf -> sf.getType().containsVariant());
+        }
+        return false;
+    }
+
+    // Returns true if this type is FILE or transitively contains a FILE inside an ARRAY/MAP/STRUCT.
+    // FILE is a read-only external reference with no native storage write path.
+    public boolean containsFile() {
+        if (isFileType()) {
+            return true;
+        }
+        if (isArrayType()) {
+            return ((ArrayType) this).getItemType().containsFile();
+        }
+        if (isMapType()) {
+            return ((MapType) this).getKeyType().containsFile() || ((MapType) this).getValueType().containsFile();
+        }
+        if (isStructType()) {
+            return ((StructType) this).getFields().stream().anyMatch(sf -> sf.getType().containsFile());
+        }
+        return false;
     }
 
     public boolean canDistributedBy() {
         // TODO(mofei) support distributed by for JSON
-        // Allow VARBINARY as distribution key
-        return !isComplexType() && !isFloatingPointType() && !isOnlyMetricType() && !isJsonType()
-                && !isFunctionType() && !isVariantType();
+        return KEY_COLUMN_TYPES.contains(getPrimitiveType());
     }
 
     public boolean canBeWindowFunctionArgumentTypes() {
         return !(isNull() || isChar() || isTime() || isComplexType()
-                || isPseudoType() || isFunctionType() || isBinaryType() || isVariantType());
+                || isPseudoType() || isFunctionType() || isBinaryType() || isVariantType() || isFileType());
     }
 
     /**
@@ -325,8 +397,7 @@ public abstract class Type implements Cloneable {
     }
 
     public boolean supportBloomFilter() {
-        return isScalarType() && !isFloatingPointType() && !isTinyint() && !isBoolean() && !isDecimalV3() &&
-                !isJsonType() && !isOnlyMetricType() && !isFunctionType() && !isBinaryType();
+        return BLOOM_FILTER_TYPES.contains(getPrimitiveType());
     }
 
     public boolean supportZoneMap() {
@@ -359,6 +430,36 @@ public abstract class Type implements Cloneable {
 
     public boolean isVariantType() {
         return isScalarType(PrimitiveType.VARIANT);
+    }
+
+    public boolean isFileType() {
+        return isScalarType(PrimitiveType.FILE);
+    }
+
+    public boolean isGeoType() {
+        return isScalarType(PrimitiveType.GEOGRAPHY) || isScalarType(PrimitiveType.GEOMETRY);
+    }
+
+    public boolean hasNestedGeoType() {
+        if (isArrayType()) {
+            Type item = ((ArrayType) this).getItemType();
+            return item.isGeoType() || item.hasNestedGeoType();
+        }
+        if (isMapType()) {
+            MapType map = (MapType) this;
+            return map.getKeyType().isGeoType() || map.getKeyType().hasNestedGeoType()
+                    || map.getValueType().isGeoType() || map.getValueType().hasNestedGeoType();
+        }
+        if (isStructType()) {
+            StructType struct = (StructType) this;
+            for (int i = 0; i < struct.getFields().size(); i++) {
+                Type field = struct.getFields().get(i).getType();
+                if (field.isGeoType() || field.hasNestedGeoType()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public boolean isPercentile() {

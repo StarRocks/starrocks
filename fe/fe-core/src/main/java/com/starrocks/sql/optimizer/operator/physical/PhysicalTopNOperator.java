@@ -14,7 +14,6 @@
 
 package com.starrocks.sql.optimizer.operator.physical;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
@@ -36,7 +35,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 public class PhysicalTopNOperator extends PhysicalOperator {
     private long offset;
@@ -191,29 +189,6 @@ public class PhysicalTopNOperator extends PhysicalOperator {
             preAggCall.values().forEach(v -> set.union(v.getUsedColumns()));
         }
         return set;
-    }
-
-    public void fillDisableDictOptimizeColumns(ColumnRefSet resultSet, Set<Integer> dictColIds) {
-        // nothing to do
-        if (preAggCall == null) {
-            return;
-        }
-        preAggCall.forEach((k, v) -> {
-            resultSet.union(v.getUsedColumns());
-        });
-    }
-
-    public boolean couldApplyStringDict(Set<Integer> childDictColumns) {
-        Preconditions.checkState(!childDictColumns.isEmpty());
-        ColumnRefSet dictSet = ColumnRefSet.createByIds(childDictColumns);
-
-        for (Ordering orderDesc : orderSpec.getOrderDescs()) {
-            if (orderDesc.getColumnRef().getUsedColumns().isIntersect(dictSet)) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     public static PhysicalTopNOperator.Builder builder() {

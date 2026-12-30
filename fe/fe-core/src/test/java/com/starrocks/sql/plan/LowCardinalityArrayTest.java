@@ -20,17 +20,75 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.planner.AnalyticEvalNode;
 import com.starrocks.planner.TableFunctionNode;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.utframe.StarRocksAssert;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 public class LowCardinalityArrayTest extends PlanTestBase {
+
+    @Test
+    public void testDistinctLoweringAfterDictionaryEncoding() throws Exception {
+        String sql = "select /*+set_var(new_planner_agg_stage=1) */ array_agg(distinct S_COMMENT) from supplier_nullable";
+        assertContains(getFragmentPlan(sql), "Decode");
+        List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
+        Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+                op -> op instanceof PhysicalHashAggregateOperator);
+        List<CallOperator> distinctArrays = aggregates.stream().flatMap(agg -> agg.getAggregations().values().stream())
+                .filter(call -> call.getFnName().equals(FunctionSet.ARRAY_AGG_DISTINCT)).toList();
+        Assertions.assertFalse(distinctArrays.isEmpty());
+        distinctArrays.forEach(call -> {
+            Assertions.assertFalse(call.isDistinct());
+            Assertions.assertTrue(call.getChild(0).getType().isInt());
+            Assertions.assertTrue(call.getFunction().getArgs()[0].isInt());
+            Assertions.assertEquals(call.getFunction().getReturnType(), call.getType());
+        });
+    }
+
+    @Test
+    public void testSplitDistinctRequirementsWithDictionaryEncoding() throws Exception {
+        String[] queries = {
+                "select /*+set_var(new_planner_agg_stage=2) */ S_COMMENT, " +
+                        "array_agg(distinct case when S_NAME = 'x' then cast(7 as decimal(18,2)) " +
+                        "else cast(7 as decimal(18,2)) end) from supplier_nullable group by S_COMMENT",
+                "select /*+set_var(new_planner_agg_stage=4) */ " +
+                        "array_agg(distinct S_COMMENT order by S_NAME) from supplier_nullable"
+        };
+        for (String sql : queries) {
+            assertContains(getFragmentPlan(sql), "Decode");
+            List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
+            Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+                    op -> op instanceof PhysicalHashAggregateOperator);
+            List<CallOperator> arrays = aggregates.stream().flatMap(agg -> agg.getAggregations().values().stream())
+                    .filter(call -> call.getFnName().equals(FunctionSet.ARRAY_AGG)).toList();
+            Assertions.assertFalse(arrays.isEmpty());
+            arrays.forEach(call -> {
+                Assertions.assertFalse(call.isDistinct());
+                Assertions.assertTrue(call.getFunction().toThrift().getAggregate_fn().isIs_distinct());
+            });
+        }
+
+        String sql = "select /*+set_var(new_planner_agg_stage=4) */ " +
+                "group_concat(distinct S_COMMENT order by S_NAME) from supplier_nullable";
+        List<PhysicalHashAggregateOperator> aggregates = new ArrayList<>();
+        Utils.extractOperator(getExecPlan(sql).getPhysicalPlan(), aggregates,
+                op -> op instanceof PhysicalHashAggregateOperator);
+        aggregates.stream().flatMap(agg -> agg.getAggregations().values().stream())
+                .filter(call -> call.getFnName().equals(FunctionSet.GROUP_CONCAT)).forEach(call -> {
+                    Assertions.assertFalse(call.isDistinct());
+                    Assertions.assertTrue(call.getFunction().getArgs()[0].isStringType());
+                    Assertions.assertTrue(call.getFunction().toThrift().getAggregate_fn().isIs_distinct());
+                });
+    }
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -150,14 +208,12 @@ public class LowCardinalityArrayTest extends PlanTestBase {
         connectContext.getSessionVariable().setSqlMode(2);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         connectContext.getSessionVariable().setCboCteReuse(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
     }
 
     @AfterAll
     public static void afterClass() {
         connectContext.getSessionVariable().setSqlMode(0);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
     }
 
     @Test
@@ -192,7 +248,7 @@ public class LowCardinalityArrayTest extends PlanTestBase {
         String sql = "with cte as (select * from supplier_nullable, unnest(S_ADDRESS)) " +
                 "select * from cte union all select * from cte";
         String plan = getVerboseExplain(sql);
-        assertContains(plan, "40: DictDefine(37: S_ADDRESS, [<place-holder>])");
+        assertContains(plan, "42: DictDefine(39: S_ADDRESS, [<place-holder>])");
         connectContext.getSessionVariable().setCboCteReuse(false);
     }
 
@@ -1177,5 +1233,90 @@ public class LowCardinalityArrayTest extends PlanTestBase {
         String secondSlot = m.group(1);
         Assertions.assertNotEquals(firstSlot, secondSlot,
                 "two array_map calls reusing arg name `x` must get distinct slot ids, plan was:\n" + plan);
+    }
+
+    @Test
+    public void testArrayFunctionsWithConstant() throws Exception {
+        String sql = """
+                SELECT  ARRAY_CONTAINS(S_ADDRESS, 'A'),
+                        ARRAY_CONTAINS_ALL(S_ADDRESS, ['B', 'C']),
+                        ARRAY_CONTAINS_SEQ(S_ADDRESS, ['A', 'C']),
+                        ARRAY_INTERSECT(S_ADDRESS, ['B', 'C']),
+                        ARRAY_POSITION(S_ADDRESS, 'D'),
+                        ARRAY_REMOVE(S_ADDRESS, 'A')
+                FROM supplier_nullable;
+                """;
+
+        String plan = getFragmentPlan(sql);
+        Assertions.assertTrue(plan.contains("  1:Project\n" +
+                "  |  <slot 9> : array_contains(15: S_ADDRESS, dict_encode('A', 15))\n" +
+                "  |  <slot 10> : array_contains_all(15: S_ADDRESS, [dict_encode('B', 15),dict_encode('C', 15)])\n" +
+                "  |  <slot 11> : array_contains_seq(15: S_ADDRESS, [dict_encode('A', 15),dict_encode('C', 15)])\n" +
+                "  |  <slot 12> : DictDecode(15: S_ADDRESS, [<place-holder>], " +
+                "array_intersect(15: S_ADDRESS, [dict_encode('B', 15),dict_encode('C', 15)]))\n" +
+                "  |  <slot 13> : array_position(15: S_ADDRESS, dict_encode('D', 15))\n" +
+                "  |  <slot 14> : DictDecode(15: S_ADDRESS, [<place-holder>], " +
+                "array_remove(15: S_ADDRESS, dict_encode('A', 15)))"), plan);
+    }
+
+    @Test
+    public void testArrayFunctionsWithConstantDerivedDict() throws Exception {
+        String sql = """
+                WITH CTE AS (
+                    SELECT ARRAY_AGG(UPPER(S_COMMENT)) AS arr
+                    FROM supplier_nullable
+                )
+                SELECT  ARRAY_CONTAINS(arr, 'A'),
+                        ARRAY_CONTAINS_ALL(arr, ['B', 'C']),
+                        ARRAY_CONTAINS_SEQ(arr, ['A', 'C']),
+                        ARRAY_INTERSECT(arr, ['B', 'C']),
+                        ARRAY_POSITION(arr, 'D'),
+                        ARRAY_REMOVE(arr, 'A')
+                FROM CTE;
+                """;
+
+        String plan = getFragmentPlan(sql);
+        Assertions.assertTrue(plan.contains("3:Project\n" +
+                "  |  <slot 11> : array_contains(22: array_agg, dict_encode('A', 22))\n" +
+                "  |  <slot 12> : array_contains_all(22: array_agg, [dict_encode('B', 22),dict_encode('C', 22)])\n" +
+                "  |  <slot 13> : array_contains_seq(22: array_agg, [dict_encode('A', 22),dict_encode('C', 22)])\n" +
+                "  |  <slot 14> : DictDecode(22: array_agg, [<place-holder>], " +
+                "array_intersect(22: array_agg, [dict_encode('B', 22),dict_encode('C', 22)]))\n" +
+                "  |  <slot 15> : array_position(22: array_agg, dict_encode('D', 22))\n" +
+                "  |  <slot 16> : DictDecode(22: array_agg, [<place-holder>], " +
+                "array_remove(22: array_agg, dict_encode('A', 22)))\n" +
+                "  |  \n" +
+                "  2:AGGREGATE (update finalize)\n" +
+                "  |  output: array_agg(21: UPPER)\n" +
+                "  |  group by: \n" +
+                "  |  \n" +
+                "  1:Project\n" +
+                "  |  <slot 21> : DictDefine(20: S_COMMENT, [upper(<place-holder>)])\n" +
+                "  |  "), plan);
+    }
+
+    @Test
+    public void testArrayFunctionsWithConstantArray() throws Exception {
+        String sql = """
+                SELECT  ARRAY_CONTAINS(['A', 'B'], S_COMMENT)
+                FROM supplier_nullable
+                ORDER BY S_COMMENT;
+                """;
+        String plan = getFragmentPlan(sql);
+        Assertions.assertTrue(plan.contains("  1:Project\n" +
+                "  |  <slot 9> : array_contains(['A','B'], DictDecode(10: S_COMMENT, [<place-holder>]))\n" +
+                "  |  <slot 10> : 10: S_COMMENT"), plan);
+    }
+
+    @Test
+    public void testArrayFunctionsWithNonConstantInput() throws Exception {
+        String sql = """
+                SELECT  ARRAY_INTERSECT(S_ADDRESS, ARRAY_DISTINCT(S_ADDRESS))
+                FROM supplier_nullable
+                """;
+        String plan = getFragmentPlan(sql);
+        Assertions.assertTrue(plan.contains("1:Project\n" +
+                "  |  <slot 9> : DictDecode(10: S_ADDRESS, [<place-holder>], " +
+                "array_intersect(10: S_ADDRESS, array_distinct(10: S_ADDRESS)))"), plan);
     }
 }

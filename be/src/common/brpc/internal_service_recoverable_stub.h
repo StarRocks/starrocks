@@ -16,6 +16,7 @@
 
 #include "base/brpc/recoverable_closure.h"
 #include "base/status.h"
+#include "common/brpc/brpc_connection_load.h"
 #include "gen_cpp/internal_service.pb.h"
 
 namespace starrocks {
@@ -25,10 +26,15 @@ class PInternalService_RecoverableStub : public PInternalService_Stub,
 public:
     using RecoverableClosureType = RecoverableClosure<PInternalService_RecoverableStub>;
 
-    PInternalService_RecoverableStub(const butil::EndPoint& endpoint, std::string protocol = "");
+    PInternalService_RecoverableStub(const butil::EndPoint& endpoint, std::string protocol = "",
+                                     int64_t connection_group_seed = 0);
     ~PInternalService_RecoverableStub() override;
 
     Status reset_channel(int64_t next_connection_group = 0);
+
+    // Resets the channel if its connection has failed. BRPC health-checks a failed connection in the background
+    // until the channel is destroyed. Returns whether the channel was replaced.
+    bool reset_channel_if_failed();
 
     std::shared_ptr<starrocks::PInternalService_Stub> stub() const {
         std::shared_lock l(_mutex);
@@ -37,10 +43,28 @@ public:
 
     int64_t connection_group() const { return _connection_group.load(); }
 
+    // In-flight RPCs and payload bytes through this stub. See BrpcConnectionLoad.
+    int64_t num_in_flight_rpcs() const { return _connection_load->num_in_flight_rpcs(); }
+    int64_t num_in_flight_payload_bytes() const { return _connection_load->num_in_flight_payload_bytes(); }
+
+    const butil::EndPoint& endpoint() const { return _endpoint; }
+
+#ifdef BE_TEST
+    // Counts an RPC as in flight without sending one, so tests can make a stub look busy.
+    BrpcConnectionLoadGuard reserve_for_test(int64_t payload_bytes = 0) {
+        return _connection_load->reserve(payload_bytes);
+    }
+#endif
+
 private:
+    friend class RecoverableChannel;
+
     std::shared_ptr<starrocks::PInternalService_Stub> _stub;
+    std::shared_ptr<BrpcConnectionLoad> _connection_load;
     const butil::EndPoint _endpoint;
     std::atomic<int64_t> _connection_group = 0;
+    // Distinguishes stubs that share the same endpoint.
+    const int64_t _connection_group_seed = 0;
     mutable std::shared_mutex _mutex;
     std::string _protocol;
 

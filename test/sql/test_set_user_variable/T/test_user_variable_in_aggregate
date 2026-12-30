@@ -1,0 +1,9 @@
+-- name: test_user_variable_in_aggregate
+CREATE TABLE t (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 10), (2, 20), (2, 30);
+SET @x = 5;
+SELECT COUNT(*), @x FROM t;
+SELECT k, @x FROM t GROUP BY k ORDER BY k;
+SELECT k, SUM(v) + @x FROM t GROUP BY k ORDER BY k;
+SELECT k FROM t GROUP BY k HAVING SUM(v) > @x * 4 ORDER BY k;
+SELECT k, COUNT(*) FROM t GROUP BY k ORDER BY k * @x DESC;

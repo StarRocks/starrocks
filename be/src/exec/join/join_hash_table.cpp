@@ -14,6 +14,7 @@
 
 #include "exec/join/join_hash_table.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "base/failpoint/fail_point.h"
@@ -26,6 +27,7 @@
 #include "common/statusor.h"
 #include "common/system/cpu_info.h"
 #include "exec/join/join_hash_map_method.h"
+#include "exec/join/join_hash_table_descriptor.h"
 #include "exec/join/join_key_constructor.h"
 #include "exprs/column_ref.h"
 #include "runtime/descriptors.h"
@@ -122,7 +124,7 @@ size_t JoinHashMapSelector::_get_binary_column_max_size(RuntimeState* state, con
         return 0;
     }
 
-    if (column->is_large_binary() || column->is_view()) {
+    if (column->is_view()) {
         return 0;
     }
 
@@ -139,9 +141,12 @@ size_t JoinHashMapSelector::_get_binary_column_max_size(RuntimeState* state, con
     auto bytes = binary_column->get_immutable_bytes();
 
     bool has_tail_zero = false;
-    for (size_t i = offsets.size() - 1; i > 0 && offsets[i] > 0; i--) {
-        has_tail_zero |= bytes[offsets[i] - 1] == 0;
-    }
+    offsets.visit_storage([&](const auto& offsets_buf) {
+        const auto* __restrict offset_data = offsets_buf.data();
+        for (size_t i = offsets_buf.size() - 1; i > 0 && offset_data[i] > 0; i--) {
+            has_tail_zero |= bytes[offset_data[i] - 1] == 0;
+        }
+    });
     if (has_tail_zero) {
         return 0;
     }
@@ -291,9 +296,9 @@ std::pair<bool, JoinHashMapMethodUnaryType> JoinHashMapSelector::_try_use_range_
 
     if ((table_items->join_type == TJoinOp::LEFT_ANTI_JOIN || table_items->join_type == TJoinOp::LEFT_SEMI_JOIN) &&
         !table_items->with_other_conjunct) {
-        const uint64_t memory_usage = (value_interval + 7) / 8;
+        const uint64_t bitset_bytes = (value_interval + 7) / 8;
         // one bit vs. 8 bytes(`first` and `next`)
-        if (memory_usage <= bucket_size * 64 || memory_usage <= HALF_L3_CACHE_SIZE) {
+        if (bitset_bytes <= bucket_size * 8 || bitset_bytes <= HALF_L3_CACHE_SIZE) {
             return {true, JoinHashMapMethodTypeTraits<JoinHashMapMethodType::RANGE_DIRECT_MAPPING_SET, LT>::unary_type};
         }
     } else {
@@ -340,27 +345,58 @@ std::pair<bool, JoinHashMapMethodUnaryType> JoinHashMapSelector::_try_use_linear
 }
 
 // ------------------------------------------------------------------------------------
-// JoinHashTable
+// JoinHashTable::build
 // ------------------------------------------------------------------------------------
 
-JoinHashTable JoinHashTable::clone_readable_table() {
-    JoinHashTable ht;
-
-    ht._is_empty_map = this->_is_empty_map;
-    ht._key_constructor_type = this->_key_constructor_type;
-    ht._hash_map_method_type = this->_hash_map_method_type;
-
-    ht._table_items = this->_table_items;
-    // Clone a new probe state.
-    ht._probe_state = std::make_unique<HashTableProbeState>(*this->_probe_state);
-
-    visit([&](const auto& hash_map) {
-        using HashMapType = std::decay_t<decltype(*hash_map)>;
-        ht._hash_map = std::make_unique<HashMapType>(ht._table_items.get(), ht._probe_state.get());
+Status JoinHashTable::build(RuntimeState* state, bool allow_build_empty_table) {
+    CancelableDefer defer = CancelableDefer([&]() {
+        _table_items->key_columns.clear();
+        _table_items->build_chunk->columns().clear();
+        _hash_map = {};
     });
 
-    return ht;
+    RETURN_IF_ERROR(_table_items->build_chunk->capacity_limit_reached());
+
+    // If the join key is column ref of build chunk, fetch from build chunk directly
+    size_t join_key_count = _table_items->join_keys.size();
+    for (size_t i = 0; i < join_key_count; i++) {
+        if (_table_items->join_keys[i].col_ref != nullptr) {
+            SlotId slot_id = _table_items->join_keys[i].col_ref->slot_id();
+            _table_items->key_columns[i] = _table_items->build_chunk->get_column_by_slot_id(slot_id);
+        }
+    }
+
+    RETURN_IF_ERROR(_check_key_columns_capacity());
+
+    if (_table_items->row_count == 0 && allow_build_empty_table) {
+        _is_empty_map = true;
+        _hash_map = std::make_unique<JoinHashMapForEmpty>(_table_items.get(), _probe_state.get());
+    } else {
+        _is_empty_map = false;
+        std::tie(_key_constructor_type, _hash_map_method_type) =
+                JoinHashMapSelector::construct_key_and_determine_hash_map(state, _table_items.get());
+        // Look up the concrete factory registered by the join_hash_map_*_inst.cpp files and
+        // invoke it. build.cpp thus never names a concrete JoinHashMap<LT, CT, MT> and avoids the
+        // per-combo instantiation cost that a compile-time dispatch pays here.
+        JoinHashMapFactoryFn factory = find_join_hash_map_factory(_key_constructor_type, _hash_map_method_type);
+        if (factory == nullptr) {
+            return Status::InternalError("no join hash map factory registered for the selected key/method type");
+        }
+        _hash_map = factory(_table_items.get(), _probe_state.get());
+    }
+    // Dispatch is now a single virtual call rather than an ~80-way std::visit.
+    _hash_map->build_prepare(state);
+    _hash_map->probe_prepare(state);
+    _hash_map->build(state);
+    FAIL_POINT_TRIGGER_EXECUTE(hash_join_build_bad_alloc, { throw std::bad_alloc(); });
+    defer.cancel();
+
+    return Status::OK();
 }
+
+// ------------------------------------------------------------------------------------
+// JoinHashTable
+// ------------------------------------------------------------------------------------
 
 void JoinHashTable::set_probe_profile(RuntimeProfile::Counter* search_ht_timer,
                                       RuntimeProfile::Counter* output_probe_column_timer,
@@ -375,26 +411,6 @@ void JoinHashTable::set_probe_profile(RuntimeProfile::Counter* search_ht_timer,
 
 float JoinHashTable::get_keys_per_bucket() const {
     return _table_items->get_keys_per_bucket();
-}
-
-std::string JoinHashTable::get_hash_map_type() const {
-    if (const bool has_not_built = visit([&](const auto& map) { return map == nullptr; }); has_not_built) {
-        return "NONE";
-    }
-
-    if (_is_empty_map) {
-        return "EMPTY";
-    }
-
-    return dispatch_join_hash_map(
-            _key_constructor_type, _hash_map_method_type,
-            [&]<JoinKeyConstructorUnaryType CUT, JoinHashMapMethodUnaryType MUT>() {
-                static constexpr auto LT = JoinKeyConstructorUnaryTypeTraits<CUT>::logical_type;
-                static constexpr auto CT = JoinKeyConstructorUnaryTypeTraits<CUT>::key_constructor_type;
-                static constexpr auto MT = JoinHashMapMethodUnaryTypeTraits<MUT>::map_method_type;
-                return fmt::format("{}-{}-{}", join_key_constructor_type_to_string(CT),
-                                   join_hash_map_method_type_to_string(MT), logical_type_to_string(LT));
-            });
 }
 
 void JoinHashTable::close() {
@@ -451,9 +467,9 @@ void JoinHashTable::create(const HashTableParam& param) {
 }
 
 void JoinHashTable::_init_probe_column(const HashTableParam& param) {
-    const auto& probe_desc = *param.probe_row_desc;
-    for (const auto& tuple_desc : probe_desc.tuple_descriptors()) {
-        for (const auto& slot : tuple_desc->slots()) {
+    const auto& probe_desc = *param.probe_record_desc;
+    for (auto* slot : probe_desc.slots()) {
+        {
             HashTableSlotDescriptor hash_table_slot;
             hash_table_slot.slot = slot;
 
@@ -509,15 +525,15 @@ void JoinHashTable::_init_probe_column(const HashTableParam& param) {
 }
 
 void JoinHashTable::_init_build_column(const HashTableParam& param) {
-    const auto& build_desc = *param.build_row_desc;
+    const auto& build_desc = *param.build_record_desc;
     std::unordered_set<SlotId> join_key_col_refs;
     for (const auto& join_key : param.join_keys) {
         if (join_key.col_ref != nullptr) {
             join_key_col_refs.insert(join_key.col_ref->slot_id());
         }
     }
-    for (const auto& tuple_desc : build_desc.tuple_descriptors()) {
-        for (const auto& slot : tuple_desc->slots()) {
+    for (auto* slot : build_desc.slots()) {
+        {
             HashTableSlotDescriptor hash_table_slot;
             hash_table_slot.slot = slot;
 
@@ -596,12 +612,11 @@ void JoinHashTable::_init_join_keys() {
 }
 
 int64_t JoinHashTable::mem_usage() const {
-    // Theoretically, `_table_items` may be a nullptr after a cancel, even though in practice we haven’t observed any
-    // cases where `_table_items` was unexpectedly cleared or left uninitialized.
-    // To prevent potential null pointer exceptions, we add a defensive check here.
+    // `_table_items` is legitimately null after a cancel: the build hash table can be reset/torn down
+    // while a memory-tracking query (ht_mem_usage from estimated_memory_reserved / revocable-bytes /
+    // close metrics) races in. Return 0 defensively; do NOT DCHECK(false) here -- that is a real,
+    // expected state on cancel and would abort debug/ASan builds (release already returns 0).
     if (_table_items == nullptr) {
-        LOG(WARNING) << "table_items is nullptr in mem_usage, stack:" << get_stack_trace();
-        DCHECK(false);
         return 0;
     }
 
@@ -622,85 +637,6 @@ int64_t JoinHashTable::mem_usage() const {
     }
     usage += _table_items->build_slice.size() * sizeof(Slice);
     return usage;
-}
-
-Status JoinHashTable::build(RuntimeState* state, bool allow_build_empty_table) {
-    CancelableDefer defer = CancelableDefer([&]() {
-        _table_items->key_columns.clear();
-        _table_items->build_chunk->columns().clear();
-        _hash_map = {};
-    });
-
-    RETURN_IF_ERROR(_table_items->build_chunk->upgrade_if_overflow());
-    _table_items->has_large_column = _table_items->build_chunk->has_large_column();
-
-    // If the join key is column ref of build chunk, fetch from build chunk directly
-    size_t join_key_count = _table_items->join_keys.size();
-    for (size_t i = 0; i < join_key_count; i++) {
-        if (_table_items->join_keys[i].col_ref != nullptr) {
-            SlotId slot_id = _table_items->join_keys[i].col_ref->slot_id();
-            _table_items->key_columns[i] = _table_items->build_chunk->get_column_by_slot_id(slot_id);
-        }
-    }
-
-    RETURN_IF_ERROR(_upgrade_key_columns_if_overflow());
-
-    if (_table_items->row_count == 0 && allow_build_empty_table) {
-        _is_empty_map = true;
-        _hash_map = std::make_unique<JoinHashMapForEmpty>(_table_items.get(), _probe_state.get());
-    } else {
-        _is_empty_map = false;
-        std::tie(_key_constructor_type, _hash_map_method_type) =
-                JoinHashMapSelector::construct_key_and_determine_hash_map(state, _table_items.get());
-        auto create_hash_map = [&]<JoinKeyConstructorUnaryType CUT, JoinHashMapMethodUnaryType MUT>() {
-            static constexpr auto LT = JoinKeyConstructorUnaryTypeTraits<CUT>::logical_type;
-            if constexpr (LT != JoinHashMapMethodUnaryTypeTraits<MUT>::logical_type) {
-                return Status::InvalidArgument(
-                        strings::Substitute("Join key logical type {} does not match hash map logical type {}",
-                                            static_cast<int>(CUT), static_cast<int>(MUT)));
-            } else {
-                static constexpr auto CT = JoinKeyConstructorUnaryTypeTraits<CUT>::key_constructor_type;
-                static constexpr auto MT = JoinHashMapMethodUnaryTypeTraits<MUT>::map_method_type;
-                _hash_map = std::make_unique<JoinHashMap<LT, CT, MT>>(_table_items.get(), _probe_state.get());
-                return Status::OK();
-            }
-        };
-        RETURN_IF_ERROR(dispatch_join_hash_map(_key_constructor_type, _hash_map_method_type, create_hash_map));
-    }
-    visit([&](auto& hash_map) {
-        hash_map->build_prepare(state);
-        hash_map->probe_prepare(state);
-        hash_map->build(state);
-        FAIL_POINT_TRIGGER_EXECUTE(hash_join_build_bad_alloc, { throw std::bad_alloc(); });
-    });
-    defer.cancel();
-
-    return Status::OK();
-}
-
-void JoinHashTable::reset_probe_state(RuntimeState* state) {
-    visit([&](const auto& hash_map) {
-        auto new_hash_map = std::make_unique<std::decay_t<decltype(*hash_map)>>(_table_items.get(), _probe_state.get());
-        new_hash_map->probe_prepare(state);
-        _hash_map = std::move(new_hash_map);
-    });
-}
-
-Status JoinHashTable::probe(RuntimeState* state, const Columns& key_columns, ChunkPtr* probe_chunk, ChunkPtr* chunk,
-                            bool* eos) {
-    visit([&](const auto& hash_map) { hash_map->probe(state, key_columns, probe_chunk, chunk, eos); });
-    if (_table_items->has_large_column) {
-        RETURN_IF_ERROR((*chunk)->downgrade());
-    }
-    return Status::OK();
-}
-
-Status JoinHashTable::probe_remain(RuntimeState* state, ChunkPtr* chunk, bool* eos) {
-    visit([&](const auto& hash_map) { hash_map->probe_remain(state, chunk, eos); });
-    if (_table_items->has_large_column) {
-        RETURN_IF_ERROR((*chunk)->downgrade());
-    }
-    return Status::OK();
 }
 
 void JoinHashTable::append_chunk(const ChunkPtr& chunk, const Columns& key_columns) {
@@ -786,6 +722,50 @@ void JoinHashTable::merge_ht(const JoinHashTable& ht) {
     defer.cancel();
 }
 
+static bool contains_array(const TypeDescriptor& type) {
+    return type.is_array_type() || std::any_of(type.children.begin(), type.children.end(), contains_array);
+}
+
+void JoinHashTable::reserve_build_rows(const std::vector<ChunkPtr>& chunks) {
+    size_t num_rows = _table_items->row_count + 1; // with the dummy row
+    for (const auto& chunk : chunks) {
+        num_rows += chunk->num_rows();
+    }
+
+    auto& columns = _table_items->build_chunk->columns();
+    for (size_t i = 0; i < _table_items->build_column_count; i++) {
+        // ArrayColumn::reserve() also allocates one element per row, which is too much if most arrays are empty.
+        if (columns[i]->is_view() || contains_array(_table_items->build_slots[i].slot->type())) {
+            continue;
+        }
+        auto* column = columns[i]->as_mutable_raw_ptr();
+        column->reserve(num_rows);
+
+        // Reserve bytes for BinaryColumn as well.
+        auto* data_column = ColumnHelper::get_data_column(column);
+        if (data_column->is_binary()) {
+            const SlotId slot_id = _table_items->build_slots[i].slot->id();
+            auto* binary_column = down_cast<BinaryColumn*>(data_column);
+            size_t num_bytes = binary_column->get_offset().back();
+            for (const auto& chunk : chunks) {
+                const auto* src_column = ColumnHelper::get_data_column(chunk->get_column_by_slot_id(slot_id));
+                if (src_column->is_binary()) {
+                    num_bytes += down_cast<const BinaryColumn*>(src_column)->get_offset().back();
+                }
+            }
+            binary_column->reserve(num_rows, num_bytes);
+        }
+    }
+
+    // Reserve rows for expression keys as well.
+    for (size_t i = 0; i < _table_items->key_columns.size(); i++) {
+        const auto& join_key = _table_items->join_keys[i];
+        if (join_key.col_ref == nullptr && !contains_array(*join_key.type)) {
+            _table_items->key_columns[i]->as_mutable_raw_ptr()->reserve(num_rows);
+        }
+    }
+}
+
 ChunkPtr JoinHashTable::convert_to_spill_schema(const ChunkPtr& chunk) const {
     DCHECK(chunk != nullptr && chunk->num_rows() > 0);
     ChunkPtr output = std::make_shared<Chunk>();
@@ -851,18 +831,11 @@ void JoinHashTable::remove_duplicate_index(Filter* filter) {
     }
 }
 
-Status JoinHashTable::_upgrade_key_columns_if_overflow() {
-    for (auto& column : _table_items->key_columns) {
-        auto mut_col = column->as_mutable_ptr();
-        auto ret = mut_col->upgrade_if_overflow();
-        if (!ret.ok()) {
-            return ret.status();
-        } else if (ret.value() != nullptr) {
-            column = ret.value();
-        } else {
-            // keep the original column
-            column = std::move(mut_col);
-        }
+// A key column that comes from an expression is built separately from build_chunk, so check its row-count and
+// nested-element limits on its own.
+Status JoinHashTable::_check_key_columns_capacity() const {
+    for (const auto& column : _table_items->key_columns) {
+        RETURN_IF_ERROR(column->capacity_limit_reached());
     }
     return Status::OK();
 }
@@ -974,11 +947,70 @@ void JoinHashTable::_remove_duplicate_index_for_full_outer_join(Filter* filter) 
     }
 }
 
+std::string JoinHashTable::get_hash_map_type() const {
+    if (_hash_map == nullptr) {
+        return "NONE";
+    }
+
+    if (_is_empty_map) {
+        return "EMPTY";
+    }
+
+    return dispatch_join_hash_map(
+            _key_constructor_type, _hash_map_method_type,
+            [&]<JoinKeyConstructorUnaryType CUT, JoinHashMapMethodUnaryType MUT>() {
+                static constexpr auto LT = JoinKeyConstructorUnaryTypeTraits<CUT>::logical_type;
+                static constexpr auto CT = JoinKeyConstructorUnaryTypeTraits<CUT>::key_constructor_type;
+                static constexpr auto MT = JoinHashMapMethodUnaryTypeTraits<MUT>::map_method_type;
+                return fmt::format("{}-{}-{}", join_key_constructor_type_to_string(CT),
+                                   join_hash_map_method_type_to_string(MT), logical_type_to_string(LT));
+            });
+}
+
+JoinHashTable JoinHashTable::clone_readable_table() {
+    JoinHashTable ht;
+
+    ht._is_empty_map = this->_is_empty_map;
+    ht._key_constructor_type = this->_key_constructor_type;
+    ht._hash_map_method_type = this->_hash_map_method_type;
+
+    ht._table_items = this->_table_items;
+    // Clone a new probe state.
+    ht._probe_state = std::make_unique<HashTableProbeState>(*this->_probe_state);
+
+    // Clone a fresh hash map of the same concrete type, bound to the cloned items/state.
+    if (_hash_map != nullptr) {
+        ht._hash_map = _hash_map->clone(ht._table_items.get(), ht._probe_state.get());
+    }
+
+    return ht;
+}
+
+void JoinHashTable::reset_probe_state(RuntimeState* state) {
+    if (_hash_map == nullptr) {
+        return;
+    }
+    _hash_map = _hash_map->clone(_table_items.get(), _probe_state.get());
+    _hash_map->probe_prepare(state);
+}
+
+Status JoinHashTable::probe(RuntimeState* state, const Columns& key_columns, ChunkPtr* probe_chunk, ChunkPtr* chunk,
+                            bool* eos) {
+    _hash_map->probe(state, key_columns, probe_chunk, chunk, eos);
+    return Status::OK();
+}
+
+Status JoinHashTable::probe_remain(RuntimeState* state, ChunkPtr* chunk, bool* eos) {
+    _hash_map->probe_remain(state, chunk, eos);
+    return Status::OK();
+}
+
 template <bool is_remain>
 Status JoinHashTable::lazy_output(RuntimeState* state, ChunkPtr* probe_chunk, ChunkPtr* result_chunk) {
-    visit([&](const auto& hash_map) { hash_map->template lazy_output<is_remain>(state, probe_chunk, result_chunk); });
-    if (_table_items->has_large_column) {
-        RETURN_IF_ERROR((*result_chunk)->downgrade());
+    if constexpr (is_remain) {
+        _hash_map->lazy_output_for_remain(state, probe_chunk, result_chunk);
+    } else {
+        _hash_map->lazy_output_for_probe(state, probe_chunk, result_chunk);
     }
     return Status::OK();
 }

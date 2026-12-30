@@ -44,6 +44,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import static com.starrocks.connector.hive.RemoteFileInputFormat.ORC;
 import static org.apache.hadoop.hive.common.StatsSetupConst.NUM_FILES;
@@ -112,6 +114,50 @@ public class HiveMetastoreTest {
         HiveMetastore metastore = new HiveMetastore(client, "hive_catalog", MetastoreType.HMS);
         Assertions.assertEquals(Lists.newArrayList("col1"), metastore.getPartitionKeysByValue("db1", "tbl1",
                 HivePartitionValue.ALL_PARTITION_VALUES));
+    }
+
+    @Test
+    public void testGetPartitionsByFilter() {
+        short[] lastMaxParts = new short[1];
+        HiveMetaClient client = new MockedHiveMetaClient() {
+            @Override
+            public List<Partition> getPartitionsByFilter(
+                    String dbName, String tableName, String filter, short maxParts) {
+                lastMaxParts[0] = maxParts;
+                return super.getPartitionsByFilter(dbName, tableName, filter, maxParts);
+            }
+        };
+        HiveMetastore metastore = new HiveMetastore(client, "hive_catalog", MetastoreType.HMS);
+
+        // Within limit (N = 2 -> requests N + 1 = 3, receives 2 <= 2)
+        Optional<Map<String, com.starrocks.connector.hive.Partition>> partitions =
+                metastore.getPartitionsByFilter(
+                        "db1", "table1", Lists.newArrayList("col1"), "col1 = \"1\"", 2);
+        Assertions.assertTrue(partitions.isPresent());
+        Assertions.assertEquals((short) 3, lastMaxParts[0]);
+        Assertions.assertEquals(2, partitions.get().size());
+        Assertions.assertTrue(partitions.get().containsKey("col1=1"));
+        Assertions.assertTrue(partitions.get().containsKey("col1=2"));
+        Assertions.assertEquals(1700000000L, partitions.get().get("col1=1").getCreateTime());
+
+        // Exceeds limit (N = 1 -> requests N + 1 = 2, receives 2 > 1 -> falls back via Optional.empty())
+        Optional<Map<String, com.starrocks.connector.hive.Partition>> exceeded =
+                metastore.getPartitionsByFilter(
+                        "db1", "table1", Lists.newArrayList("col1"), "col1 = \"1\"", 1);
+        Assertions.assertTrue(exceeded.isEmpty());
+        Assertions.assertEquals((short) 2, lastMaxParts[0]);
+
+        // Unlimited (-1) passes -1 directly; 0 disables pushdown; > 32766 clamps to Short.MAX_VALUE (32767)
+        Assertions.assertTrue(metastore.getPartitionsByFilter(
+                "db1", "table1", Lists.newArrayList("col1"), "col1 = \"1\"", -1).isPresent());
+        Assertions.assertEquals((short) -1, lastMaxParts[0]);
+
+        Assertions.assertTrue(metastore.getPartitionsByFilter(
+                "db1", "table1", Lists.newArrayList("col1"), "col1 = \"1\"", 0).isEmpty());
+
+        Assertions.assertTrue(metastore.getPartitionsByFilter(
+                "db1", "table1", Lists.newArrayList("col1"), "col1 = \"1\"", 50000).isPresent());
+        Assertions.assertEquals(Short.MAX_VALUE, lastMaxParts[0]);
     }
 
     @Test
@@ -259,6 +305,79 @@ public class HiveMetastoreTest {
         Assertions.assertEquals(0, columnStatistics2.getTotalSizeBytes());
         Assertions.assertEquals(2, columnStatistics2.getNumNulls());
         Assertions.assertEquals(5, columnStatistics2.getNdv());
+    }
+
+    @Test
+    public void testGetTableStatisticsDegradesToEmptyWhenColumnStatsCallFails() {
+        HiveMetaClient client = new MockedHiveMetaClient() {
+            @Override
+            public List<ColumnStatisticsObj> getTableColumnStats(String dbName, String tableName, List<String> columns) {
+                throw new StarRocksConnectorException(
+                        "MetaException: User is not authorized to perform: glue:GetColumnStatisticsForTable");
+            }
+        };
+        HiveMetastore metastore = new HiveMetastore(client, "hive_catalog", MetastoreType.HMS);
+        HivePartitionStats statistics = Assertions.assertDoesNotThrow(
+                () -> metastore.getTableStatistics("db1", "table1"));
+        HiveCommonStats commonStats = statistics.getCommonStats();
+        Assertions.assertEquals(50, commonStats.getRowNums());
+        Assertions.assertEquals(100, commonStats.getTotalFileBytes());
+        Assertions.assertTrue(statistics.getColumnStats().isEmpty());
+    }
+
+    @Test
+    public void testGetPartitionStatisticsDegradesToEmptyWhenColumnStatsCallFails() {
+        HiveMetaClient client = new MockedHiveMetaClient() {
+            @Override
+            public Map<String, List<ColumnStatisticsObj>> getPartitionColumnStats(String dbName, String tableName,
+                                                                                   List<String> columns,
+                                                                                   List<String> partitionNames) {
+                throw new StarRocksConnectorException(
+                        "MetaException: User is not authorized to perform: glue:GetPartitionColumnStatistics");
+            }
+        };
+        HiveMetastore metastore = new HiveMetastore(client, "hive_catalog", MetastoreType.HMS);
+        com.starrocks.catalog.Table hiveTable = metastore.getTable("db1", "table1");
+        Map<String, HivePartitionStats> statistics = Assertions.assertDoesNotThrow(
+                () -> metastore.getPartitionStatistics(hiveTable, Lists.newArrayList("col1=1", "col1=2")));
+
+        HivePartitionStats stats1 = statistics.get("col1=1");
+        Assertions.assertEquals(50, stats1.getCommonStats().getRowNums());
+        Assertions.assertTrue(stats1.getColumnStats().isEmpty());
+
+        HivePartitionStats stats2 = statistics.get("col1=2");
+        Assertions.assertEquals(50, stats2.getCommonStats().getRowNums());
+        Assertions.assertTrue(stats2.getColumnStats().isEmpty());
+        Assertions.assertTrue(stats1.isColumnStatsFetchFailed());
+        Assertions.assertTrue(stats2.isColumnStatsFetchFailed());
+    }
+
+    @Test
+    public void testGetPartitionStatisticsKeepsFetchedColumnStatsOnPartialFailure() {
+        HiveMetaClient client = new MockedHiveMetaClient() {
+            @Override
+            public Map<String, List<ColumnStatisticsObj>> getPartitionColumnStats(String dbName, String tableName,
+                                                                                   List<String> partitionNames,
+                                                                                   List<String> columns) {
+                Map<String, List<ColumnStatisticsObj>> fetched =
+                        super.getPartitionColumnStats(dbName, tableName, partitionNames, columns);
+                fetched.remove("col1=2");
+                throw new HiveMetaClient.PartitionColumnStatsException("timed out", null, fetched, Set.of("col1=2"));
+            }
+        };
+        HiveMetastore metastore = new HiveMetastore(client, "hive_catalog", MetastoreType.HMS);
+        com.starrocks.catalog.Table hiveTable = metastore.getTable("db1", "table1");
+        Map<String, HivePartitionStats> statistics =
+                metastore.getPartitionStatistics(hiveTable, Lists.newArrayList("col1=1", "col1=2"));
+
+        HivePartitionStats stats1 = statistics.get("col1=1");
+        Assertions.assertFalse(stats1.getColumnStats().isEmpty());
+        Assertions.assertFalse(stats1.isColumnStatsFetchFailed());
+
+        HivePartitionStats stats2 = statistics.get("col1=2");
+        Assertions.assertEquals(50, stats2.getCommonStats().getRowNums());
+        Assertions.assertTrue(stats2.getColumnStats().isEmpty());
+        Assertions.assertTrue(stats2.isColumnStatsFetchFailed());
     }
 
     @Test
@@ -535,10 +654,20 @@ public class HiveMetastoreTest {
                 Partition partition = new Partition();
                 partition.setSd(sd);
                 partition.setParameters(ImmutableMap.of(TOTAL_SIZE, "100", ROW_COUNT, "50"));
+                partition.setCreateTime(1700000000);
                 partition.setValues(Lists.newArrayList(PartitionUtil.toPartitionValues(partitionName)));
                 res.add(partition);
             }
             return res;
+        }
+
+        public List<Partition> getPartitionsByFilter(
+                String dbName, String tableName, String filter, short maxParts) {
+            List<Partition> all = getPartitionsByNames(dbName, tableName, Lists.newArrayList("col1=1", "col1=2"));
+            if (maxParts > 0 && all.size() > maxParts) {
+                return all.subList(0, maxParts);
+            }
+            return all;
         }
 
         public List<ColumnStatisticsObj> getTableColumnStats(String dbName, String tableName, List<String> columns) {

@@ -27,17 +27,17 @@
 #include "base/uid_util.h"
 #include "compute_env/pipeline/driver_limiter.h"
 #include "compute_env/pipeline/pipeline_timer_context.h"
+#include "compute_env/query/fragment_runtime_state.h"
 #include "compute_env/query_cache/cache_param.h"
 #include "compute_env/workgroup/work_group_fwd.h"
-#include "exec/exec_node.h"
-#include "exec/pipeline/pipeline_fwd.h"
-#include "exec/pipeline/primitives/execution_group_lifecycle.h"
-#include "exec/pipeline/primitives/fragment_lifecycle.h"
-#include "exec/pipeline/runtime_filter_hub.h"
-#include "exec/pipeline/scan/morsel_queue_factory_base.h"
 #include "exec/runtime/adaptive/adaptive_dop_param.h"
-#include "exec/runtime/fragment_runtime_state.h"
 #include "exec/runtime/group_execution/execution_group_fwd.h"
+#include "exec_primitive/exec_node.h"
+#include "exec_primitive/pipeline/pipeline_fwd.h"
+#include "exec_primitive/pipeline/primitives/execution_group_lifecycle.h"
+#include "exec_primitive/pipeline/primitives/fragment_lifecycle.h"
+#include "exec_primitive/pipeline/runtime_filter_hub.h"
+#include "exec_primitive/pipeline/scan/morsel_queue_factory_base.h"
 #include "gen_cpp/FrontendService.h"
 #include "gen_cpp/HeartbeatService.h"
 #include "gen_cpp/InternalService_types.h"
@@ -45,7 +45,7 @@
 #include "gen_cpp/QueryPlanExtra_types.h"
 #include "gen_cpp/Types_types.h"
 #include "runtime/runtime_state.h"
-#include "storage/primitive/predicate_tree_params.h"
+#include "storage_primitive/predicate_tree_params.h"
 
 namespace starrocks {
 
@@ -105,8 +105,6 @@ public:
     bool need_report_exec_state();
     void report_exec_state_if_necessary();
 
-    void set_final_status(const Status& status);
-
     Status final_status() const { return _fragment_runtime_state.final_status(); }
 
     void cancel(const Status& status);
@@ -144,6 +142,8 @@ public:
     bool enable_cache() const { return _fragment_runtime_state.enable_cache(); }
 
     void set_fragment_attachments(std::vector<std::unique_ptr<FragmentAttachment>>&& attachments);
+    // Like set_fragment_attachments, but keeps the attachments that are already set.
+    void append_fragment_attachments(std::vector<std::unique_ptr<FragmentAttachment>>&& attachments);
 
     void set_enable_adaptive_dop(bool val) { _fragment_runtime_state.set_enable_adaptive_dop(val); }
     bool enable_adaptive_dop() const { return _fragment_runtime_state.enable_adaptive_dop(); }
@@ -165,10 +165,6 @@ public:
 
     void set_expired_log_count(size_t val) { _expired_log_count = val; }
 
-    void init_jit_profile(bool jit_enabled);
-
-    void update_jit_profile(int64_t time_ns);
-
     void iterate_pipeline(const std::function<void(Pipeline*)>& call);
     Status iterate_pipeline(const std::function<Status(Pipeline*)>& call);
 
@@ -178,7 +174,18 @@ public:
     bool enable_group_execution() const { return _enable_group_execution; }
     void set_enable_group_execution(bool enable_group_execution) { _enable_group_execution = enable_group_execution; }
 
+    // Whether the FE handed some scan of this instance its scan ranges per driver sequence. The FE makes that
+    // choice once per instance, and the same choice binds every bucket shuffle exchange sent to this instance to
+    // the driver owning each bucket; without it the sender spreads each bucket over the drivers by hash.
+    bool has_per_driver_scan_ranges() const { return _has_per_driver_scan_ranges; }
+    void set_has_per_driver_scan_ranges() { _has_per_driver_scan_ranges = true; }
+
     void set_report_when_finish(bool report) { _report_when_finish = report; }
+    // Optional event-driven completion hook. Set only for BE-local synchronous stream
+    // load (see orchestration::StreamLoadOrchestrator): invoked exactly once on the
+    // driver thread when all execution groups finish, so results can be harvested from
+    // runtime_state() without an FE coordinator. Empty for every other fragment.
+    void set_finish_cb(std::function<void(FragmentContext*)> cb) { _finish_cb = std::move(cb); }
 
     // acquire runtime filter from cache
     void acquire_runtime_filters();
@@ -188,9 +195,11 @@ public:
     void init_event_scheduler();
 
 private:
+    void set_final_status(const Status& status);
     void _close_fragment_attachments();
 
     bool _enable_group_execution = false;
+    bool _has_per_driver_scan_ranges = false;
     // Id of this query
     TUniqueId _query_id;
     // Id of this instance
@@ -210,6 +219,13 @@ private:
     std::unique_ptr<FragmentDictState> _fragment_dict_state;
     ExecNode* _plan = nullptr; // lives in _runtime_state->obj_pool()
     size_t _next_driver_id = 0;
+    // MorselQueueFactory must outlive the pipelines/operators declared below: a
+    // scan operator's ConnectorChunkSource::close() is invoked from ~ScanOperator
+    // during _pipelines teardown and calls back into the MorselQueueFactory via
+    // ScanOperatorFactory::morsel_queue_factory(). Declaring _morsel_queue_factories
+    // before _pipelines makes it destroyed after them, avoiding a use-after-free on
+    // non-EOF (cancel/error/limit) teardown paths.
+    MorselQueueFactoryMap _morsel_queue_factories;
     // Must outlive PipelineDriver observers owned by _pipelines.
     std::unique_ptr<EventScheduler> _event_scheduler;
     Pipelines _pipelines;
@@ -221,7 +237,6 @@ private:
     std::shared_ptr<PipelineTimerTask> _timeout_task = nullptr;
     std::shared_ptr<PipelineTimerTask> _report_state_task = nullptr;
 
-    MorselQueueFactoryMap _morsel_queue_factories;
     DriverLimiter::TokenPtr _driver_token = nullptr;
 
     std::unique_ptr<PassThroughChunkBufferGuard> _pass_through_chunk_buffer_guard;
@@ -233,9 +248,7 @@ private:
 
     size_t _expired_log_count = 0;
 
-    RuntimeProfile::Counter* _jit_counter = nullptr;
-    RuntimeProfile::Counter* _jit_timer = nullptr;
-
+    std::function<void(FragmentContext*)> _finish_cb;
     bool _report_when_finish{};
 };
 } // namespace pipeline

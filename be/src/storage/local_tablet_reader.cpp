@@ -17,15 +17,15 @@
 #include "column/chunk_factory.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "runtime/current_thread.h"
-#include "serde/protobuf_serde.h"
+#include "runtime/serde/protobuf_chunk_serde.h"
 #include "storage/chunk_helper.h"
 #include "storage/primary_index.h"
-#include "storage/primary_key_encoder.h"
-#include "storage/primitive/projection_iterator.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_reader.h"
 #include "storage/tablet_updates.h"
+#include "storage_primitive/primary_key_encoder.h"
+#include "storage_primitive/projection_iterator.h"
 
 namespace starrocks {
 
@@ -158,8 +158,12 @@ Status LocalTabletReader::multi_get(const Chunk& keys, const std::vector<uint32_
     for (uint32_t i = 0; i < read_columns.size(); ++i) {
         read_columns[i] = ChunkFactory::column_from_field(*read_column_schema.field(i).get())->clone_empty();
     }
+    // No CHAR padding: get_column_values pads CHAR to its declared width for a partial update, which writes the
+    // values back to storage, but these values go to a query (a short-circuit point lookup, dict_mapping), which
+    // must see them as a scan does, with the padding stripped.
     RETURN_IF_ERROR(_tablet->updates()->get_column_values(value_column_ids_by_order, _version, false, rowids_by_rssid,
-                                                          &read_columns, nullptr, tablet_schema));
+                                                          &read_columns, nullptr, tablet_schema, nullptr,
+                                                          /*pad_char=*/false));
 
     // reorder read values to input keys' order and put into values output parameter
     values.reset();

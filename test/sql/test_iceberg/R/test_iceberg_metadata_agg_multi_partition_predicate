@@ -1,0 +1,57 @@
+-- name: test_iceberg_metadata_agg_multi_partition_predicate
+function: create_catalog("iceberg_meta_agg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_metadata_agg_multi_partition_predicate/${uuid0}/warehouse/"})
+-- result:
+None
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_metadata_agg_multi_partition_predicate/${uuid0}/warehouse/meta_agg_db > /dev/null
+-- result:
+0
+
+-- !result
+create table iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0}(
+    c1 int,
+    p1 int,
+    p2 int
+) partition by(p1, p2);
+-- result:
+-- !result
+insert into iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} values (1, 1, 1), (2, 1, 1), (3, 1, 2), (4, 1, 2), (5, 2, 3);
+-- result:
+-- !result
+select count(*) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 + p2 = 3;
+-- result:
+2
+-- !result
+select count(*) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 = 1 and p1 + p2 = 3;
+-- result:
+2
+-- !result
+select p1, p2, count(*) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 + p2 = 3 group by p1, p2;
+-- result:
+1	2	2
+-- !result
+select min(c1), max(c1) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 + p2 = 3;
+-- result:
+3	4
+-- !result
+select min(c1), max(c1) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 = 1 and p1 + p2 = 3;
+-- result:
+3	4
+-- !result
+select max(p2) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 + p2 = 3;
+-- result:
+2
+-- !result
+select count(*) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 = 1;
+-- result:
+4
+-- !result
+select min(c1), max(c1) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p2 = 2;
+-- result:
+3	4
+-- !result
+CLEANUP {
+drop table if exists iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} force;
+drop catalog if exists iceberg_meta_agg_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_metadata_agg_multi_partition_predicate/${uuid0}/ > /dev/null
+} END CLEANUP

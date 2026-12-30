@@ -35,11 +35,17 @@ import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.RangeDistributionInfo;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
+import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.DateUtils;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.RangeUtils;
 import com.starrocks.common.util.SRStringUtils;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
+import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.mv.analyzer.MVPartitionExpr;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
@@ -90,6 +96,7 @@ import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalMysqlScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
@@ -99,6 +106,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalTreeAnchorOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalViewScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
@@ -120,6 +128,7 @@ import com.starrocks.sql.optimizer.transformer.TransformerContext;
 import com.starrocks.sql.parser.ParsingException;
 import com.starrocks.sql.util.Box;
 import org.apache.commons.collections4.SetUtils;
+import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -134,6 +143,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedSet;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -226,6 +236,51 @@ public class MvUtils {
                 getAllTables(child, tables);
             }
         }
+    }
+
+    /**
+     * True when any scan below root reads a table pinned to an explicit time-travel version, i.e. a
+     * {@code FOR VERSION/TIMESTAMP AS OF} clause (a snapshot id, tag or branch name).
+     * <p>
+     * A query period reaches the plan in one of two shapes, the same two that
+     * {@link com.starrocks.sql.analyzer.AnalyzerUtils#prohibitTimeTravelQuery} has to handle on the
+     * definition side: connectors that resolve the version themselves carry a non-snapshot range on the scan,
+     * while a MySQL temporal read keeps the clause verbatim on the operator and leaves its range at the
+     * default. An ordinary read carries a {@link com.starrocks.common.tvr.TvrTableSnapshot} of the
+     * table's current version. Connector-specific version ranges may also carry a branch identity,
+     * which must not become eligible for main-state MV rewrites.
+     */
+    public static boolean containsTimeTravelScan(OptExpression root) {
+        if (root.getOp() instanceof LogicalScanOperator) {
+            LogicalScanOperator scanOperator = (LogicalScanOperator) root.getOp();
+            if (scanOperator.getTvrVersionRange() != null
+                    && !(scanOperator.getTvrVersionRange() instanceof TvrTableSnapshot)) {
+                return true;
+            }
+            return scanOperator instanceof LogicalMysqlScanOperator
+                    && !Strings.isNullOrEmpty(((LogicalMysqlScanOperator) scanOperator).getTemporalClause());
+        }
+        return root.getInputs().stream().anyMatch(MvUtils::containsTimeTravelScan);
+    }
+
+    // Whether the plan computes an approx_* vector function, the functions an ANN search orders by.
+    public static boolean containsApproxVectorFunction(OptExpression root) {
+        Operator op = root.getOp();
+        List<ScalarOperator> exprs = new ArrayList<>();
+        if (op instanceof LogicalProjectOperator project) {
+            exprs.addAll(project.getColumnRefMap().values());
+        }
+        if (op.getProjection() != null) {
+            exprs.addAll(op.getProjection().getColumnRefMap().values());
+        }
+        return exprs.stream().anyMatch(MvUtils::isApproxVectorCall)
+                || root.getInputs().stream().anyMatch(MvUtils::containsApproxVectorFunction);
+    }
+
+    private static boolean isApproxVectorCall(ScalarOperator expr) {
+        return (expr instanceof CallOperator call
+                && FunctionSet.VECTOR_COMPUTE_FUNCTIONS.contains(call.getFnName().toLowerCase()))
+                || expr.getChildren().stream().anyMatch(MvUtils::isApproxVectorCall);
     }
 
     public static List<MaterializedView> collectMaterializedViews(OptExpression optExpression) {
@@ -1192,20 +1247,19 @@ public class MvUtils {
     }
 
     /**
-     * Returns the maximum refresh timestamp among all partition infos.
-     * If no valid refresh time is found, returns the current system time.
+     * Returns the maximum refresh timestamp among all partition infos, or 0 when there is none -- not the
+     * wall clock: this is persisted as a base-table data timestamp, and <= 0 already means "unknown".
      */
     public static long getMaxTablePartitionInfoRefreshTime(
             Collection<Map<String, MaterializedView.BasePartitionInfo>> partitionInfos) {
         return partitionInfos.stream()
                 .map(MvUtils::getMaxTablePartitionInfoRefreshTime)
                 .max(Long::compareTo)
-                .orElseGet(System::currentTimeMillis);
+                .orElse(0L);
     }
 
     /**
-     * Returns the maximum refresh timestamp from a single partition info map.
-     * If no valid refresh time is found, returns the current system time.
+     * Returns the maximum refresh timestamp from a single partition info map, or 0 when it is empty.
      */
     public static long getMaxTablePartitionInfoRefreshTime(
             Map<String, MaterializedView.BasePartitionInfo> partitionInfos) {
@@ -1213,7 +1267,7 @@ public class MvUtils {
                 .map(MaterializedView.BasePartitionInfo::getLastRefreshTime)
                 .filter(Objects::nonNull)
                 .max(Long::compareTo)
-                .orElseGet(System::currentTimeMillis);
+                .orElse(0L);
     }
 
     public static List<ScalarOperator> collectOnPredicate(OptExpression optExpression) {
@@ -1288,7 +1342,11 @@ public class MvUtils {
         if (op instanceof LogicalViewScanOperator) {
             LogicalViewScanOperator viewScanOperator = op.cast();
             OptExpression inlineViewPlan = viewScanOperator.getOriginalPlanEvaluator();
-            if (viewScanOperator.getPredicate() != null) {
+            // A view scan may carry a merged projection even without a predicate (e.g. an unfiltered
+            // view usage, or the null-supplying side of an outer join). Keep the projection in that
+            // case too; dropping it leaves parents referencing columns the inlined plan no longer
+            // produces, which later hard-errors in statistics derivation.
+            if (viewScanOperator.getPredicate() != null || viewScanOperator.getProjection() != null) {
                 Operator inlineViewOp = inlineViewPlan.getOp();
 
                 // original map records inlined view's column ref to non-inlined view's column ref mapping,
@@ -1310,9 +1368,10 @@ public class MvUtils {
                 builder.withOperator(inlineViewOp);
                 if (viewScanOperator.getPredicate() != null) {
                     // If viewScanOperator contains predicate, we need to rewrite them, otherwise predicate will be
-                    // lost.
+                    // lost. The root of the inlined plan may carry a predicate of its own (the view's WHERE or
+                    // HAVING), and both have to hold.
                     ScalarOperator rewrittenPredicate = rewriter.rewrite(viewScanOperator.getPredicate());
-                    builder.setPredicate(rewrittenPredicate);
+                    builder.setPredicate(Utils.compoundAnd(inlineViewOp.getPredicate(), rewrittenPredicate));
                 }
                 // rewrite projection
                 if (viewScanOperator.getProjection() != null) {
@@ -1483,13 +1542,10 @@ public class MvUtils {
         try (ConnectContext.ContextScope scope = ConnectContext.enterOnlyReadIcebergCacheScope(ConnectContext.get())) {
             return GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(scope.getContext(), baseTableInfo);
         } catch (Exception e) {
-            // For hive catalog, when meets NoSuchObjectException, we should return empty
-            //  msg: NoSuchObjectException: hive_db_8b48cd2f_4bfe_11f0_bc1a_00163e09349d.t1 table not found
-            //        at com.starrocks.connector.hive.HiveMetaClient.callRPC(HiveMetaClient.java:178)
-            //        at com.starrocks.connector.hive.HiveMetaClient.callRPC(HiveMetaClient.java:163)
-            //        at com.starrocks.connector.hive.HiveMetaClient.getTable(HiveMetaClient.java:272)
-            //        at com.starrocks.connector.hive.HiveMetastore.getTable(HiveMetastore.java:116)
-            if (e.getMessage() != null && e.getMessage().contains("NoSuchObjectException")) {
+            // For hive catalog, the metastore client always throws (wrapping NoSuchObjectException as the
+            // cause) instead of returning null when the table doesn't exist, so we must unwrap the cause
+            // chain to tell "table not found" apart from other failures.
+            if (LogUtil.isCausedBy(e, NoSuchObjectException.class)) {
                 return Optional.empty();
             }
             throw e;
@@ -1501,14 +1557,11 @@ public class MvUtils {
             return GlobalStateMgr.getCurrentState().getMetadataMgr()
                     .getTableWithIdentifier(scope.getContext(), baseTableInfo);
         } catch (Exception e) {
-            // For hive catalog, when meets NoSuchObjectException, we should return empty
-            //  msg: NoSuchObjectException: hive_db_8b48cd2f_4bfe_11f0_bc1a_00163e09349d.t1 table not found
-            //        at com.starrocks.connector.hive.HiveMetaClient.callRPC(HiveMetaClient.java:178)
-            //        at com.starrocks.connector.hive.HiveMetaClient.callRPC(HiveMetaClient.java:163)
-            //        at com.starrocks.connector.hive.HiveMetaClient.getTable(HiveMetaClient.java:272)
-            //        at com.starrocks.connector.hive.HiveMetastore.getTable(HiveMetastore.java:116)
+            // For hive catalog, the metastore client always throws (wrapping NoSuchObjectException as the
+            // cause) instead of returning null when the table doesn't exist, so we must unwrap the cause
+            // chain to tell "table not found" apart from other failures.
             LOG.warn("Failed to get table with baseTableInfo: {}, error: {}", baseTableInfo, e.getMessage());
-            if (e.getMessage() != null && e.getMessage().contains("NoSuchObjectException")) {
+            if (LogUtil.isCausedBy(e, NoSuchObjectException.class)) {
                 return Optional.empty();
             }
             throw e;
@@ -1518,6 +1571,52 @@ public class MvUtils {
     public static Table getTableChecked(BaseTableInfo baseTableInfo) {
         try (ConnectContext.ContextScope scope = ConnectContext.enterOnlyReadIcebergCacheScope(ConnectContext.get())) {
             return GlobalStateMgr.getCurrentState().getMetadataMgr().getTableChecked(scope.getContext(), baseTableInfo);
+        }
+    }
+
+    @FunctionalInterface
+    public interface BaseTableRead<T, E extends Exception> {
+        T read() throws E;
+    }
+
+    /**
+     * Run {@code read} over an internal base table of {@code mv} under the base table's READ lock, for an mv refresh.
+     * <p>
+     * An olap table's partition maps are mutated in place under its WRITE lock (automatic partition creation, TTL
+     * drops, INSERT OVERWRITE), so walking the live table without the lock fails with a
+     * ConcurrentModificationException, or looks up a partition that was dropped after its name was listed. An
+     * external base table, or one the mv does not name, is read as before: no FE lock protects it.
+     * <p>
+     * A freshness check for query rewrite, or for {@code inspect_mv_refresh_info} ({@code unlocked}), reads unlocked,
+     * as before: it runs while the planner may already hold other tables' locks, so taking a base table's lock
+     * there could wait out of order, and its staleness check may reach a connector.
+     *
+     * @throws LockTimeoutException if the lock is not acquired within {@code mv_refresh_try_lock_timeout_ms}
+     */
+    public static <T, E extends Exception> T readBaseTableUnderLock(MaterializedView mv, Table baseTable,
+                                                                    boolean unlocked,
+                                                                    BaseTableRead<T, E> read)
+            throws E, LockTimeoutException {
+        Optional<BaseTableInfo> baseTableInfo = unlocked || !baseTable.isNativeTableOrMaterializedView()
+                ? Optional.empty()
+                : mv.getBaseTableInfos().stream()
+                        .filter(info -> info.isInternalCatalog() && info.getTableId() == baseTable.getId())
+                        .findFirst();
+        if (baseTableInfo.isEmpty()) {
+            return read.read();
+        }
+        long dbId = baseTableInfo.get().getDbId();
+        Locker locker = new Locker();
+        if (!locker.tryLockTableWithIntensiveDbLock(dbId, baseTable.getId(), LockType.READ,
+                Config.mv_refresh_try_lock_timeout_ms, TimeUnit.MILLISECONDS)) {
+            throw new LockTimeoutException(String.format("Materialized view %s failed to acquire read lock on " +
+                    "base table %s within %d ms", mv.getName(), baseTable.getName(),
+                    Config.mv_refresh_try_lock_timeout_ms));
+        }
+        try {
+            return read.read();
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(dbId, baseTable.getId(), LockType.READ);
         }
     }
 

@@ -40,14 +40,20 @@ if (APPLE AND BISON_VERSION VERSION_LESS "3.0.0")
 endif()
 
 ADD_BE_LIB(Geo
+    geo_buffer.cpp
+    geo_coverage_simplify.cpp
+    geo_topology_simplify.cpp
     geo_common.cpp
+    geo_measurements.cpp
+    geo_overlay.cpp
     geo_types.cpp
+    wkb.cpp
     wkt_parse.cpp
     ${GENSRC_DIR}/geo/wkt_lex.l.cpp
     ${GENSRC_DIR}/geo/wkt_yacc.y.cpp
 )
 
-if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
     if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "15.0.0")
         # ignore warning from geo
         target_compile_options(Geo PUBLIC "-Wno-unused-but-set-variable")

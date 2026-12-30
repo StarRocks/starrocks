@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.JoinRelation;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
@@ -137,6 +138,8 @@ public class AnalyzeJoinTest {
     public void testJoinHint() {
         //CROSS JOIN does not support SHUFFLE
         analyzeFail("select v1 from t0 inner join [shuffle] t1");
+        analyzeFail("select v1 from t0 inner join [shuffle_commutative] t1",
+                "CROSS JOIN does not support SHUFFLE_COMMUTATIVE.");
         //Right outer does not support BROADCAST
         analyzeFail("select v1 from t0 right join [broadcast] t1 on t0.v1 = t1.v4");
         //Full outer does not support BROADCAST
@@ -147,6 +150,12 @@ public class AnalyzeJoinTest {
         SelectRelation selectRelation = (SelectRelation) queryStatement.getQueryRelation();
         JoinRelation joinRelation = (JoinRelation) selectRelation.getRelation();
         Assertions.assertEquals("BROADCAST", joinRelation.getJoinHint());
+
+        queryStatement = (QueryStatement) analyzeSuccess(
+                "select v1 from t0 left join [shuffle_commutative] t1 on t0.v1 = t1.v4");
+        selectRelation = (SelectRelation) queryStatement.getQueryRelation();
+        joinRelation = (JoinRelation) selectRelation.getRelation();
+        Assertions.assertEquals(HintNode.HINT_JOIN_SHUFFLE_COMMUTATIVE, joinRelation.getJoinHint());
     }
 
     @Test

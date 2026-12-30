@@ -55,6 +55,7 @@ import com.starrocks.catalog.constraint.ForeignKeyConstraint;
 import com.starrocks.catalog.constraint.GlobalConstraintManager;
 import com.starrocks.catalog.constraint.TableWithFKConstraint;
 import com.starrocks.catalog.constraint.UniqueConstraint;
+import com.starrocks.clone.DynamicPartitionScheduler;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -84,7 +85,6 @@ import com.starrocks.sql.ast.AlterClause;
 import com.starrocks.sql.ast.AlterDatabaseQuotaStmt;
 import com.starrocks.sql.ast.AlterDatabaseRenameStatement;
 import com.starrocks.sql.ast.AlterMaterializedViewStmt;
-import com.starrocks.sql.ast.AlterSystemStmt;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.CancelRefreshMaterializedViewStmt;
 import com.starrocks.sql.ast.ColumnRenameClause;
@@ -120,6 +120,8 @@ import com.starrocks.warehouse.Warehouse;
 import mockit.Mock;
 import mockit.MockUp;
 import org.apache.commons.collections4.CollectionUtils;
+import org.awaitility.Awaitility;
+import org.awaitility.core.ConditionFactory;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -133,6 +135,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -597,7 +600,7 @@ public class AlterTest {
         // alterTable(stmt, true);
 
         // no conflict
-        stmt = "alter table test.tbl1 add column k3 int, add column k4 int";
+        stmt = "alter table test.tbl1 add column k3 int key, add column k4 int key";
         alterTableWithNewParser(stmt, false);
         waitSchemaChangeJobDone(false, tbl);
 
@@ -622,6 +625,19 @@ public class AlterTest {
 
         Assertions.assertTrue(tbl.getTableProperty().getDynamicPartitionProperty().isEnabled());
         Assertions.assertEquals(4, tbl.getIndexMetaIdToSchema().size());
+
+        DynamicPartitionScheduler scheduler = GlobalStateMgr.getCurrentState().getDynamicPartitionScheduler();
+        long dbId = db.getId();
+        long tableId = tbl.getId();
+        String tableIds = "dbId=" + dbId + ", tableId=" + tableId;
+        ConditionFactory schedulerWait = Awaitility.await()
+                .pollInSameThread()
+                .dontCatchUncaughtExceptions()
+                .pollInterval(50, TimeUnit.MILLISECONDS)
+                .pollDelay(0, TimeUnit.MILLISECONDS)
+                .atMost(10, TimeUnit.SECONDS);
+        schedulerWait.alias("dynamic partition registration for " + tableIds)
+                .until(() -> scheduler.isInScheduler(dbId, tableId));
 
         // add partition when dynamic partition is enable
         stmt = "alter table test.tbl1 add partition p3 values less than('2020-04-01') " +
@@ -684,7 +700,9 @@ public class AlterTest {
                     Short.valueOf(tbl2.getPartitionInfo().getReplicationNum(partition.getId())));
         Assertions.assertEquals(Short.valueOf("1"), tbl2.getDefaultReplicationNum());
 
-        Thread.sleep(5000); // sleep to wait dynamic partition scheduler run
+        schedulerWait.alias("dynamic partition removal for " + tableIds)
+                .until(() -> !scheduler.isInScheduler(dbId, tableId));
+
         // add partition without set replication num
         stmt = "alter table test.tbl1 add partition p4 values less than('2020-04-10')";
         alterTableWithNewParser(stmt, true);
@@ -1474,22 +1492,22 @@ public class AlterTest {
         ConnectContext ctx = starRocksAssert.getCtx();
 
         String addBackendSql = "ALTER SYSTEM ADD BACKEND \"192.168.1.1:8080\",\"192.168.1.2:8080\"";
-        AlterSystemStmt addBackendStmt = (AlterSystemStmt) UtFrameUtils.parseStmtWithNewParser(addBackendSql, ctx);
+        UtFrameUtils.parseStmtWithNewParser(addBackendSql, ctx);
 
         String dropBackendSql = "ALTER SYSTEM DROP BACKEND \"192.168.1.1:8080\",\"192.168.1.2:8080\"";
-        AlterSystemStmt dropBackendStmt = (AlterSystemStmt) UtFrameUtils.parseStmtWithNewParser(dropBackendSql, ctx);
+        UtFrameUtils.parseStmtWithNewParser(dropBackendSql, ctx);
 
         String addObserverSql = "ALTER SYSTEM ADD OBSERVER \"192.168.1.1:8080\"";
-        AlterSystemStmt addObserverStmt = (AlterSystemStmt) UtFrameUtils.parseStmtWithNewParser(addObserverSql, ctx);
+        UtFrameUtils.parseStmtWithNewParser(addObserverSql, ctx);
 
         String dropObserverSql = "ALTER SYSTEM DROP OBSERVER \"192.168.1.1:8080\"";
-        AlterSystemStmt dropObserverStmt = (AlterSystemStmt) UtFrameUtils.parseStmtWithNewParser(dropObserverSql, ctx);
+        UtFrameUtils.parseStmtWithNewParser(dropObserverSql, ctx);
 
         String addFollowerSql = "ALTER SYSTEM ADD FOLLOWER \"192.168.1.1:8080\"";
-        AlterSystemStmt addFollowerStmt = (AlterSystemStmt) UtFrameUtils.parseStmtWithNewParser(addFollowerSql, ctx);
+        UtFrameUtils.parseStmtWithNewParser(addFollowerSql, ctx);
 
         String dropFollowerSql = "ALTER SYSTEM DROP FOLLOWER \"192.168.1.1:8080\"";
-        AlterSystemStmt dropFollowerStmt = (AlterSystemStmt) UtFrameUtils.parseStmtWithNewParser(dropFollowerSql, ctx);
+        UtFrameUtils.parseStmtWithNewParser(dropFollowerSql, ctx);
     }
 
     @Test
@@ -2726,7 +2744,7 @@ public class AlterTest {
             PartitionRef partitionNames = new PartitionRef(Arrays.asList("p1"), true, NodePosition.ZERO);
             TruncatePartitionClause clause = new TruncatePartitionClause(partitionNames);
             cList.add(clause);
-            AlterJobMgr alter = new AlterJobMgr(
+            new AlterJobMgr(
                     new SchemaChangeHandler(),
                     new MaterializedViewHandler(),
                     new SystemHandler());
@@ -2792,7 +2810,7 @@ public class AlterTest {
                     .withMaterializedView("CREATE MATERIALIZED VIEW `mv2` (a comment \"a1\", b comment \"b2\", c)\n" +
                                 "COMMENT \"MATERIALIZED_VIEW\"\n" +
                                 "DISTRIBUTED BY HASH(a) BUCKETS 12\n" +
-                                "REFRESH ASYNC\n" +
+                                "REFRESH ON_CHANGE\n" +
                                 "PROPERTIES (\n" +
                                 "\"replication_num\" = \"1\",\n" +
                                 "\"replicated_storage\" = \"true\",\n" +

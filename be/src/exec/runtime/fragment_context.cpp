@@ -17,9 +17,11 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <thread>
 
+#include "base/testutil/sync_point.h"
 #include "base/time/time.h"
 #include "base/uid_util.h"
 #include "common/config_exec_flow_fwd.h"
@@ -31,17 +33,17 @@
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/pipeline/pipeline_timer_context.h"
 #include "compute_env/profile_report_worker.h"
+#include "compute_env/query/query_runtime_state.h"
 #include "compute_env/workgroup/pipeline_executor_set.h"
 #include "compute_env/workgroup/work_group.h"
 #include "compute_env/workgroup/work_group_manager.h"
-#include "exec/data_sink.h"
-#include "exec/pipeline/primitives/driver_executor.h"
-#include "exec/pipeline/primitives/pipeline_observer.h"
 #include "exec/runtime/group_execution/execution_group.h"
 #include "exec/runtime/pipeline.h"
 #include "exec/runtime/pipeline_driver.h"
-#include "exec/runtime/query_runtime_state.h"
 #include "exec/runtime/schedule/event_scheduler.h"
+#include "exec_primitive/data_sink.h"
+#include "exec_primitive/pipeline/primitives/driver_executor.h"
+#include "exec_primitive/pipeline/primitives/pipeline_observer.h"
 #include "platform/query_timeout_hook.h"
 #include "platform/thrift_rpc_helper.h"
 #include "runtime/fragment_attachment.h"
@@ -69,9 +71,10 @@ const RuntimeServices& runtime_services(const RuntimeState* state) {
 // RAII guard for pass-through chunk buffer lifecycle.
 class PassThroughChunkBufferGuard {
 public:
-    PassThroughChunkBufferGuard(DataStreamMgr* stream_mgr, const TUniqueId& query_id)
+    PassThroughChunkBufferGuard(DataStreamMgr* stream_mgr, const TUniqueId& query_id,
+                                std::shared_ptr<MemTracker> query_mem_tracker)
             : _stream_mgr(stream_mgr), _query_id(query_id) {
-        _stream_mgr->prepare_pass_through_chunk_buffer(_query_id);
+        _stream_mgr->prepare_pass_through_chunk_buffer(_query_id, std::move(query_mem_tracker));
     }
 
     ~PassThroughChunkBufferGuard() { _stream_mgr->destroy_pass_through_chunk_buffer(_query_id); }
@@ -186,6 +189,10 @@ void FragmentContext::count_down_execution_group(size_t val) {
         (void)execution_services(state).streaming_load_thread_pool->submit(runnable);
     }
 
+    if (_finish_cb) {
+        _finish_cb(this);
+    }
+
     destroy_pass_through_chunk_buffer();
 
     auto fragment_lifecycle = _fragment_lifecycle.lock();
@@ -233,21 +240,12 @@ void FragmentContext::report_exec_state_if_necessary() {
         normalized_report_ns = last_report_ns + interval_ns;
     }
 
-    // only report after prepare successfully
-    bool allPrepared = true;
-    iterate_pipeline([&allPrepared](const Pipeline* pipeline) {
-        if (!allPrepared) return;
-        for (const auto& driver : pipeline->drivers()) {
-            if (!driver->local_prepare_is_done()) {
-                allPrepared = false;
-                break;
-            }
-        }
-    });
-
-    if (allPrepared && _fragment_runtime_state._last_report_exec_state_ns.compare_exchange_strong(
-                               last_report_ns, normalized_report_ns)) {
+    if (_fragment_runtime_state._last_report_exec_state_ns.compare_exchange_strong(last_report_ns,
+                                                                                   normalized_report_ns)) {
         iterate_pipeline([](const Pipeline* pipeline) {
+            if (!pipeline->is_drivers_prepared()) {
+                return;
+            }
             for (const auto& driver : pipeline->drivers()) {
                 driver->runtime_report_action();
             }
@@ -257,25 +255,22 @@ void FragmentContext::report_exec_state_if_necessary() {
 }
 
 void FragmentContext::set_final_status(const Status& status) {
-    auto& final_status = _fragment_runtime_state._final_status;
-    auto& s_status = _fragment_runtime_state._s_status;
-    if (final_status.load() != nullptr) {
-        return;
-    }
-    Status* old_status = nullptr;
-    if (final_status.compare_exchange_strong(old_status, &s_status)) {
-        s_status = status;
+    const auto* final_status = _fragment_runtime_state.try_publish_final_status(status);
+    // Drivers may read the final status as soon as cancellation becomes visible.
+    _runtime_state->set_is_cancelled(true);
+    if (final_status != nullptr) {
+        TEST_SYNC_POINT("FragmentContext::set_final_status:after_publish");
 
         _driver_token.reset();
 
-        auto detailed_message = s_status.detailed_message();
+        auto detailed_message = final_status->detailed_message();
         bool is_timeout = detailed_message == "TimeOut";
         if (is_timeout) {
             hook_on_query_timeout(_query_id, _runtime_state->query_runtime_state()->get_query_expire_seconds());
         }
 
         const bool finished_cancel = detailed_message == "QueryFinished" || detailed_message == "LimitReach";
-        if (!s_status.ok() && !finished_cancel) {
+        if (!final_status->ok() && !finished_cancel) {
             const auto* executors =
                     workgroup() != nullptr
                             ? workgroup()->executors()
@@ -287,7 +282,7 @@ void FragmentContext::set_final_status(const Status& status) {
             }
         }
 
-        if (s_status.is_cancelled()) {
+        if (final_status->is_cancelled()) {
             std::string cancel_msg =
                     fmt::format("[Driver] Canceled, query_id={}, instance_id={}, reason={}", print_id(_query_id),
                                 print_id(fragment_instance_id()), detailed_message);
@@ -303,7 +298,12 @@ void FragmentContext::set_final_status(const Status& status) {
                             ? workgroup()->executors()
                             : execution_services(_runtime_state.get()).workgroup_manager->shared_executors();
             auto* executor = executors->driver_executor();
-            iterate_drivers([executor](const DriverPtr& driver) { executor->cancel(driver.get()); });
+            if (executor == nullptr) {
+                LOG(WARNING) << "[Driver] driver_executor is null, skip cancel drivers, query_id="
+                             << print_id(_query_id);
+            } else {
+                iterate_drivers([executor](const DriverPtr& driver) { executor->cancel(driver.get()); });
+            }
         }
 
         // cancel drivers in event scheduler
@@ -318,7 +318,7 @@ void FragmentContext::set_final_status(const Status& status) {
 
         for (const auto& attachment : _fragment_attachments) {
             if (attachment != nullptr) {
-                attachment->cancel(s_status);
+                attachment->cancel(*final_status);
             }
         }
     }
@@ -345,9 +345,14 @@ void FragmentContext::set_fragment_attachments(std::vector<std::unique_ptr<Fragm
     _fragment_attachments = std::move(attachments);
 }
 
+void FragmentContext::append_fragment_attachments(std::vector<std::unique_ptr<FragmentAttachment>>&& attachments) {
+    _fragment_attachments.insert(_fragment_attachments.end(), std::make_move_iterator(attachments.begin()),
+                                 std::make_move_iterator(attachments.end()));
+    attachments.clear();
+}
+
 // Note: this function should be thread safe
 void FragmentContext::cancel(const Status& status) {
-    _runtime_state->set_is_cancelled(true);
     set_final_status(status);
 
     const TQueryOptions& query_options = _runtime_state->query_options();
@@ -360,8 +365,8 @@ void FragmentContext::cancel(const Status& status) {
 }
 
 void FragmentContext::prepare_pass_through_chunk_buffer() {
-    _pass_through_chunk_buffer_guard =
-            std::make_unique<PassThroughChunkBufferGuard>(runtime_services(_runtime_state.get()).stream_mgr, _query_id);
+    _pass_through_chunk_buffer_guard = std::make_unique<PassThroughChunkBufferGuard>(
+            runtime_services(_runtime_state.get()).stream_mgr, _query_id, _runtime_state->query_mem_tracker_ptr());
 }
 void FragmentContext::destroy_pass_through_chunk_buffer() {
     _pass_through_chunk_buffer_guard.reset();
@@ -394,22 +399,6 @@ TQueryType::type FragmentContext::query_type() const {
     return _runtime_state->query_options().query_type;
 }
 
-void FragmentContext::init_jit_profile(bool jit_enabled) {
-    if (runtime_state() && jit_enabled && runtime_state()->runtime_profile()) {
-        _jit_timer = ADD_TIMER(_runtime_state->runtime_profile(), "JITTotalCostTime");
-        _jit_counter = ADD_COUNTER(_runtime_state->runtime_profile(), "JITCounter", TUnit::UNIT);
-    }
-}
-
-void FragmentContext::update_jit_profile(int64_t time_ns) {
-    if (_jit_counter != nullptr) {
-        COUNTER_UPDATE(_jit_counter, 1);
-    }
-
-    if (_jit_timer != nullptr) {
-        COUNTER_UPDATE(_jit_timer, time_ns);
-    }
-}
 void FragmentContext::iterate_pipeline(const std::function<void(Pipeline*)>& call) {
     for (auto& group : _execution_groups) {
         group->for_each_pipeline(call);
@@ -425,6 +414,9 @@ Status FragmentContext::iterate_pipeline(const std::function<Status(Pipeline*)>&
 
 void FragmentContext::iterate_drivers(const std::function<void(const DriverPtr&)>& call) {
     iterate_pipeline([&](const Pipeline* pipeline) {
+        if (!pipeline->is_drivers_prepared()) {
+            return;
+        }
         for (const auto& driver : pipeline->drivers()) {
             call(driver);
         }
@@ -462,33 +454,35 @@ Status FragmentContext::prepare_active_drivers() {
         for (auto& group : _execution_groups) {
             RETURN_IF_ERROR(group->prepare_active_drivers_sequentially(_runtime_state.get()));
         }
-        if (_pipeline_timer_context != nullptr) {
-            RETURN_IF_ERROR(_pipeline_timer_context->submit_rf_timeout_tasks());
+    } else {
+        // prepare pipeline-driver parallelly
+        // only do prepare operation that is thread safe in prepare_operators_local_state
+        // Use shared_ptr to manage sync context lifecycle to avoid use-after-free
+        auto sync_ctx = std::make_shared<DriverPrepareSyncContext>();
+        sync_ctx->pending_tasks = total_active_driver_size;
+
+        for (auto& group : _execution_groups) {
+            group->prepare_active_drivers_parallel(_runtime_state, pipeline_prepare_pool, sync_ctx);
         }
-        return Status::OK();
+
+        // wait for all the tasks finished
+        {
+            std::unique_lock<std::mutex> lock(sync_ctx->mutex);
+            sync_ctx->cv.wait(lock, [&sync_ctx] { return sync_ctx->pending_tasks.load() == 0; });
+        }
+
+        Status* error = sync_ctx->first_error.load();
+        if (error != nullptr) {
+            Status ret = *error;
+            return ret;
+        }
     }
 
-    // prepare pipeline-driver parallelly
-    // only do prepare operation that is thread safe in prepare_operators_local_state
-    // Use shared_ptr to manage sync context lifecycle to avoid use-after-free
-    auto sync_ctx = std::make_shared<DriverPrepareSyncContext>();
-    sync_ctx->pending_tasks = total_active_driver_size;
-
-    for (auto& group : _execution_groups) {
-        group->prepare_active_drivers_parallel(_runtime_state, pipeline_prepare_pool, sync_ctx);
-    }
-
-    // wait for all the tasks finished
-    {
-        std::unique_lock<std::mutex> lock(sync_ctx->mutex);
-        sync_ctx->cv.wait(lock, [&sync_ctx] { return sync_ctx->pending_tasks.load() == 0; });
-    }
-
-    Status* error = sync_ctx->first_error.load();
-    if (error != nullptr) {
-        Status ret = *error;
-        return ret;
-    }
+    iterate_pipeline([](Pipeline* pipeline) {
+        if (!pipeline->drivers().empty() && pipeline->source_operator_factory()->is_adaptive_group_initial_active()) {
+            pipeline->set_drivers_prepared(true);
+        }
+    });
 
     if (_pipeline_timer_context != nullptr) {
         RETURN_IF_ERROR(_pipeline_timer_context->submit_rf_timeout_tasks());

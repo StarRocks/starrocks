@@ -1,0 +1,15 @@
+-- name: test_meta_scan_partial_fold_keeps_aggregates
+-- When the simple-aggregate meta rewrite folds count() but keeps a max() it cannot answer from metadata, a sort or a
+-- window reading the kept max() failed with "slot_id N not found" or "Input dependency cols check failed".
+CREATE DATABASE test_meta_scan_partial_fold_keeps_aggregates_${uuid0};
+USE test_meta_scan_partial_fold_keeps_aggregates_${uuid0};
+CREATE TABLE t1 (id INT NOT NULL, ts DATETIME NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1, '2024-01-01 00:00:01'), (2, '2024-01-02 00:00:02'), (3, '2024-01-03 00:00:03'), (4, '2024-01-04 00:00:04'), (5, '2024-01-05 00:00:05'), (6, '2024-01-06 00:00:06');
+CREATE TABLE t2 (k INT NOT NULL, b BOOLEAN) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t2 VALUES (1, true), (2, false), (3, true);
+SELECT count(id) FROM t1 ORDER BY max(ts), ROW_NUMBER() OVER (ORDER BY count(id));
+SELECT count(id), max(ts), ROW_NUMBER() OVER (ORDER BY max(ts)) FROM t1;
+SELECT count(k), row_number() OVER (ORDER BY max(b)) FROM t2;
+SELECT count(k), row_number() OVER (ORDER BY min(b)) FROM t2;
+SELECT k FROM t2 WHERE (k, k) IN (SELECT count(k), row_number() OVER (ORDER BY max(b)) FROM t2);
+DROP DATABASE test_meta_scan_partial_fold_keeps_aggregates_${uuid0} FORCE;

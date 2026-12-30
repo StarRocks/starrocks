@@ -780,6 +780,16 @@ public class ArrayTypeTest extends PlanTestBase {
     }
 
     @Test
+    public void testNoneMatch() throws Exception {
+        // the lambda form takes the same array_map rewrite as its any_match/all_match siblings
+        assertContains(getFragmentPlan("select none_match([1,2,3], x -> x > 0)"),
+                "none_match(array_map(<slot 2> -> <slot 2> > 0, [1,2,3]))");
+
+        // the no-lambda form resolves against the registered none_match(ARRAY<BOOLEAN>) signature
+        assertContains(getFragmentPlan("select none_match([true,false])"), "none_match");
+    }
+
+    @Test
     public void testDecimal256ArrayFunctionsRestriction() {
         Throwable exception = assertThrows(SemanticException.class, () ->
                 getFragmentPlan("select array_sum(d_1) from adec256"));
@@ -854,5 +864,23 @@ public class ArrayTypeTest extends PlanTestBase {
                 + "from test_cte;";
         String plan = getThriftPlan(sql);
         assertContains(plan, "function_name:array_agg");
+    }
+
+    @Test
+    public void testArrayJoinSyntax() throws Exception {
+        String sql = "select c0, c1 from test_array array join c2 as c1";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "TableValueFunction");
+        assertContains(plan, "tableFunctionName: unnest");
+        // Both flags have to reach the BE, which checks the array lengths and keeps the empty rows.
+        plan = getThriftPlan(sql);
+        assertContains(plan, "is_left_join:false", "is_array_join:true");
+
+        sql = "select c0, c1 from test_array left array join c2 as c1";
+        plan = getThriftPlan(sql);
+        assertContains(plan, "is_left_join:true", "is_array_join:true");
+
+        plan = getThriftPlan("select c0, unnest from test_array, unnest(c2)");
+        assertContains(plan, "is_array_join:false");
     }
 }

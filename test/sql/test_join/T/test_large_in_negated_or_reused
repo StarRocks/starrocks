@@ -1,0 +1,15 @@
+-- name: test_large_in_negated_or_reused @sequential
+-- A large IN list outside a filter makes the query retry without the large IN optimization. NOT (...) and a
+-- repeated IN expression used to rebuild it as a plain IN holding only the first value of the list (RB-1137).
+CREATE DATABASE test_large_in_negated_or_reused_${uuid0};
+USE test_large_in_negated_or_reused_${uuid0};
+CREATE TABLE t (id INT, v INT, s VARCHAR(10)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c'), (4, 500, 'z'), (5, NULL, NULL);
+set large_in_predicate_threshold = 3;
+SELECT id, v IN (1, 2, 3, 7, 9), NOT (v IN (1, 2, 3, 7, 9)), v NOT IN (1, 2, 3, 7, 9) FROM t ORDER BY id;
+SELECT id, if(NOT (v IN (1, 2, 3, 7, 9)), 1, 0), NOT (s IN ('a', 'b', 'c', 'x')) FROM t ORDER BY id;
+SELECT id, (v IN (1, 2, 3, 7, 9)) + (v IN (1, 2, 3, 7, 9)) FROM t ORDER BY id;
+SELECT NOT (v IN (1, 2, 3, 7, 9)) k, count(*) FROM t GROUP BY NOT (v IN (1, 2, 3, 7, 9)) ORDER BY k;
+SELECT id, sum(id) OVER (PARTITION BY NOT (v IN (1, 2, 3, 7, 9))) FROM t ORDER BY id;
+SELECT id FROM t WHERE NOT (v IN (1, 2, 3, 7, 9)) ORDER BY id;
+DROP DATABASE test_large_in_negated_or_reused_${uuid0};

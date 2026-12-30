@@ -64,6 +64,7 @@ public class DefaultAuthorizationProvider implements AuthorizationProvider {
                 PrivilegeType.CREATE_RESOURCE_GROUP,
                 PrivilegeType.CREATE_GLOBAL_FUNCTION,
                 PrivilegeType.CREATE_STORAGE_VOLUME,
+                PrivilegeType.CREATE_AI_PROVIDER,
                 PrivilegeType.CREATE_WAREHOUSE,
                 PrivilegeType.SECURITY));
 
@@ -78,7 +79,8 @@ public class DefaultAuthorizationProvider implements AuthorizationProvider {
         typeToActionList.put(ObjectType.VIEW, Lists.newArrayList(
                 PrivilegeType.SELECT,
                 PrivilegeType.ALTER,
-                PrivilegeType.DROP));
+                PrivilegeType.DROP,
+                PrivilegeType.EXPORT));
 
         typeToActionList.put(ObjectType.CATALOG, Lists.newArrayList(
                 PrivilegeType.USAGE,
@@ -90,7 +92,8 @@ public class DefaultAuthorizationProvider implements AuthorizationProvider {
                 PrivilegeType.ALTER,
                 PrivilegeType.REFRESH,
                 PrivilegeType.DROP,
-                PrivilegeType.SELECT));
+                PrivilegeType.SELECT,
+                PrivilegeType.EXPORT));
 
         typeToActionList.put(ObjectType.FUNCTION, Lists.newArrayList(
                 PrivilegeType.USAGE,
@@ -115,6 +118,12 @@ public class DefaultAuthorizationProvider implements AuthorizationProvider {
                 PrivilegeType.USAGE));
 
         typeToActionList.put(ObjectType.WAREHOUSE, Lists.newArrayList(
+                PrivilegeType.USAGE,
+                PrivilegeType.ALTER,
+                PrivilegeType.DROP));
+
+        typeToActionList.put(ObjectType.AI_FUNCTION, Lists.newArrayList(PrivilegeType.USAGE));
+        typeToActionList.put(ObjectType.AI_PROVIDER, Lists.newArrayList(
                 PrivilegeType.USAGE,
                 PrivilegeType.ALTER,
                 PrivilegeType.DROP));
@@ -191,6 +200,10 @@ public class DefaultAuthorizationProvider implements AuthorizationProvider {
             return PipePEntryObject.generate(objectTokens);
         } else if (ObjectType.WAREHOUSE.equals(objectType)) {
             return WarehousePEntryObject.generate(objectTokens);
+        } else if (ObjectType.AI_FUNCTION.equals(objectType)) {
+            return AIFunctionPEntryObject.generate(objectTokens);
+        } else if (ObjectType.AI_PROVIDER.equals(objectType)) {
+            return AIProviderPEntryObject.generate(objectTokens);
         }
         throw new PrivilegeException(UNEXPECTED_TYPE + objectType.name());
     }

@@ -130,7 +130,8 @@ public class InsertEvent extends MetastoreTableEvent {
                         catalogName, dbName, tblName, partition, hiveCommonStats);
                 cache.refreshTableByEvent(hiveTable, hiveCommonStats, partition);
             } else {
-                partition = HiveMetastoreApiConverter.toPartition(insertPartition.getSd(), insertPartition.getParameters());
+                partition = HiveMetastoreApiConverter.toPartition(insertPartition.getSd(), insertPartition.getParameters(),
+                        insertPartition.getCreateTime());
                 hiveCommonStats = toHiveCommonStats(insertPartition.getParameters());
                 LOG.info("Start to process INSERT_EVENT event on {}.{}.{}.{}. Partition:[{}], HveCommonStats:[{}]",
                         catalogName, dbName, tblName, getHivePartitionName(), partition, hiveCommonStats);

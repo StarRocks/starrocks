@@ -45,6 +45,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.BackendService;
 import com.starrocks.thrift.HeartbeatService;
 import com.starrocks.thrift.TNetworkAddress;
+import com.starrocks.utframe.ExitTraceHook;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.commons.dbcp2.BasicDataSource;
@@ -212,8 +213,8 @@ public class PseudoCluster {
 
         @Override
         public List<Long> createShards(int numShards, FilePathInfo pathInfo, FileCacheInfo cacheInfo,
-                                       long groupId, List<Long> matchShardIds, Map<String, String> properties,
-                                       ComputeResource computeResource)
+                                       List<Long> groupIds, List<Long> matchShardIds, Map<String, String> properties,
+                                       long metaGroupId, ComputeResource computeResource)
                 throws DdlException {
             List<Long> shardIds = new ArrayList<>();
             for (int i = 0; i < numShards; i++) {
@@ -527,6 +528,7 @@ public class PseudoCluster {
 
     public static synchronized PseudoCluster getOrCreate(String runDir, boolean fakeJournal, int queryPort, int numBackends)
             throws Exception {
+        ExitTraceHook.install();
         if (instance == null) {
             instance = build(runDir, fakeJournal, queryPort, numBackends);
         }

@@ -22,7 +22,9 @@ import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.ast.CTERelation;
 import com.starrocks.sql.ast.JoinRelation;
 import com.starrocks.sql.ast.NormalizedTableFunctionRelation;
+import com.starrocks.sql.ast.OrderByElement;
 import com.starrocks.sql.ast.ParseNode;
+import com.starrocks.sql.ast.QueryPeriod;
 import com.starrocks.sql.ast.SelectList;
 import com.starrocks.sql.ast.SelectListItem;
 import com.starrocks.sql.ast.SelectRelation;
@@ -35,6 +37,7 @@ import com.starrocks.sql.ast.ViewRelation;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
+import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -46,6 +49,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.MapExpr;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.type.MapType;
 import com.starrocks.type.Type;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -72,6 +76,30 @@ public class AST2SQLVisitor extends AST2StringVisitor {
         AST2SQLVisitor visitor = new AST2SQLVisitor();
         visitor.options = options;
         return visitor;
+    }
+
+    /**
+     * Whether the text keeps its historical form. Persisted SQL digest blacklists and SPM baselines depend on it, and
+     * SPM keeps it while serializing concrete plan bindings with literals, so it is separate from the literal
+     * placeholders that {@code options.isEnableDigest()} controls.
+     */
+    protected boolean useLegacyDigestText() {
+        return options.isEnableDigest();
+    }
+
+    /**
+     * Always writes the NULL ordering. Which ordering a bare ASC / DESC means depends on the sql_mode the text is
+     * parsed under (SORT_NULLS_LAST), and a view definition is parsed again under the sql_mode it was created with,
+     * so leaving out the "default" would change the ordering for a mode where it is not the default. The digest
+     * text keeps its historical form, which leaves the default out.
+     */
+    @Override
+    protected String renderOrderByElement(OrderByElement node, String renderedExpr) {
+        if (useLegacyDigestText() || node.getNullsFirstParam() == null) {
+            return super.renderOrderByElement(node, renderedExpr);
+        }
+        return renderedExpr + (node.getIsAsc() ? " ASC" : " DESC") +
+                (node.getNullsFirstParam() ? " NULLS FIRST" : " NULLS LAST");
     }
 
     // --------------------------------------- Statement -------------------------------------------------
@@ -238,7 +266,7 @@ public class AST2SQLVisitor extends AST2StringVisitor {
                     if (!item.getExcludedColumns().isEmpty()) {
                         tmp += " EXCLUDE ( ";
                         tmp += item.getExcludedColumns().stream()
-                                .map(col -> "\"" + col + "\"")
+                                .map(ParseUtil::backquote)
                                 .collect(Collectors.joining(","));
                         tmp += " ) ";
                     }
@@ -282,7 +310,7 @@ public class AST2SQLVisitor extends AST2StringVisitor {
             return sqlBuilder.toString();
         }
 
-        if (relation.getColumnOutputNames() != null) {
+        if (relation.getColumnOutputNames() != null && !options.isHideCteColumnNames()) {
             sqlBuilder.append(" (")
                     .append(Joiner.on(", ").join(
                             relation.getColumnOutputNames().stream().map(c -> "`" + c + "`").collect(toList())))
@@ -344,10 +372,7 @@ public class AST2SQLVisitor extends AST2StringVisitor {
 
         // ORDER BY clause
         if (queryRelation.hasOrderByClause()) {
-            java.util.List<com.starrocks.sql.ast.OrderByElement> sortClause = queryRelation.getOrderBy();
-            String orderByStr = Joiner.on(", ").join(
-                    sortClause.stream().map(this::visit).collect(java.util.stream.Collectors.toList()));
-            sqlBuilder.append(" ORDER BY ").append(orderByStr).append(" ");
+            sqlBuilder.append(" ORDER BY ").append(visitOrderByClause(queryRelation)).append(" ");
         }
 
         // LIMIT clause
@@ -388,6 +413,15 @@ public class AST2SQLVisitor extends AST2StringVisitor {
         return sqlBuilder.toString();
     }
 
+    // "AS OF <expr>" is the only typed form that exists: QueryPeriod's constructor always takes an end and
+    // never a start, and the StarRocks parser records the BETWEEN/FROM..TO/ALL forms as raw text instead of
+    // building a period. Fail loudly rather than emit SQL that has quietly lost the clause.
+    private String buildQueryPeriod(QueryPeriod queryPeriod) {
+        Expr end = queryPeriod.getEnd().orElseThrow(
+                () -> new IllegalStateException("Cannot render a query period without an end bound"));
+        return "FOR " + queryPeriod.getPeriodType().name() + " AS OF " + visit(end);
+    }
+
     @Override
     public String visitTable(TableRelation node, Void outerScope) {
         StringBuilder sqlBuilder = new StringBuilder();
@@ -396,11 +430,22 @@ public class AST2SQLVisitor extends AST2StringVisitor {
         if (StringUtils.isNotEmpty(node.getQueryPeriodString())) {
             sqlBuilder.append(" ");
             sqlBuilder.append(StringUtils.trim(node.getQueryPeriodString()));
+        } else if (node.getQueryPeriod() != null) {
+            // The raw clause text is only recorded by the StarRocks parser (it is also what gets pushed
+            // down to MySQL external tables). Other producers - the Trino dialect - build the typed period
+            // alone, so render that here: without it a serialize/reparse round trip would drop the time
+            // travel clause and silently read the latest snapshot.
+            sqlBuilder.append(" ").append(buildQueryPeriod(node.getQueryPeriod()));
         }
 
         if (node.getPartitionNames() != null) {
             List<String> partitionNames = node.getPartitionNames().getPartitionNames();
             if (partitionNames != null && !partitionNames.isEmpty()) {
+                // Temporary and formal partitions are separate namespaces, so dropping the qualifier
+                // does not merely lose formatting: it names a different partition.
+                if (node.getPartitionNames().isTemp()) {
+                    sqlBuilder.append(" TEMPORARY");
+                }
                 sqlBuilder.append(" PARTITION (");
                 sqlBuilder.append(partitionNames.stream().map(c -> "`" + c + "`")
                         .collect(Collectors.joining(", ")));
@@ -496,8 +541,17 @@ public class AST2SQLVisitor extends AST2StringVisitor {
     @Override
     public String visitArrayExpr(ArrayExpr node, Void context) {
         StringBuilder sb = new StringBuilder();
-        Type type = AnalyzerUtils.replaceNullType2Boolean(node.getType());
-        sb.append(type.toString());
+        Type nodeType = node.getType();
+        // An unanalyzed [...] has no type yet (the parser leaves it null), e.g. a generated column expression
+        // rendered by SHOW CREATE TABLE. Print the bare literal and let analysis infer the type on the way back in.
+        // The type prefix exists to preserve an element type the literal alone would not reproduce, as in
+        // ARRAY<DATE>['2020-01-01']. When the element type still contains NULL the literal never carried a type
+        // of its own -- it was inferred from context -- and NULL has no SQL spelling: printing a BOOLEAN stand-in
+        // would freeze a type the original did not have, which changes function overload resolution on the way
+        // back in.
+        if (nodeType != null && !AnalyzerUtils.containsNullType(nodeType)) {
+            sb.append(nodeType.toString());
+        }
         sb.append('[');
         sb.append(node.getChildren().stream().map(this::visit).collect(Collectors.joining(", ")));
         sb.append(']');
@@ -507,17 +561,44 @@ public class AST2SQLVisitor extends AST2StringVisitor {
     @Override
     public String visitMapExpr(MapExpr node, Void context) {
         StringBuilder sb = new StringBuilder();
-        Type type = AnalyzerUtils.replaceNullType2Boolean(node.getType());
-        sb.append(type.toString());
+        Type nodeType = node.getType();
+        // An unanalyzed map{...} / map(k, v) only carries the ANY_MAP placeholder from the parser, whose
+        // toString() is not valid SQL. A map whose type still contains NULL, such as an untyped map{}, took
+        // that type from the context, and NULL has no SQL spelling: printing a BOOLEAN stand-in would freeze a
+        // type the original did not have (the same reason visitArrayExpr omits it). In both cases print the
+        // untyped MAP{...} constructor (uppercase, like the other keywords and type names printed here) and let
+        // analysis infer the type.
+        Type keyType = null;
+        Type valueType = null;
+        if (nodeType != null && nodeType.isMapType() && !AnalyzerUtils.containsNullType(nodeType)) {
+            sb.append(nodeType.toString());
+        } else {
+            sb.append("MAP");
+            // Without the prefix, a key or value takes the type its own text implies, which can be narrower than
+            // the type analysis gave it: in map{1:NULL,1.1:NULL} the keys are DECIMAL32(4,1) because 1 is a
+            // TINYINT, but 1 is printed as the decimal 1E0, and 1E0 and 1.1 read back as DECIMAL32(2,1). Cast
+            // every key (or value) to its analyzed type when that type has no NULL in it. The digest leaves the
+            // cast out: it never reads back, and the literal types are not part of a fingerprint.
+            if (nodeType != null && nodeType.isMapType() && !options.isEnableDigest()) {
+                MapType mapType = (MapType) nodeType;
+                keyType = AnalyzerUtils.containsNullType(mapType.getKeyType()) ? null : mapType.getKeyType();
+                valueType = AnalyzerUtils.containsNullType(mapType.getValueType()) ? null : mapType.getValueType();
+            }
+        }
         sb.append("{");
         for (int i = 0; i < node.getChildren().size(); i = i + 2) {
             if (i > 0) {
                 sb.append(',');
             }
-            sb.append(visit(node.getChild(i)) + ":" + visit(node.getChild(i + 1)));
+            sb.append(castMapItem(node.getChild(i), keyType)).append(':')
+                    .append(castMapItem(node.getChild(i + 1), valueType));
         }
         sb.append("}");
         return sb.toString();
+    }
+
+    private String castMapItem(Expr item, Type type) {
+        return type == null ? visit(item) : "CAST(" + printWithParentheses(item) + " AS " + type + ")";
     }
 
     @Override
@@ -584,9 +665,9 @@ public class AST2SQLVisitor extends AST2StringVisitor {
     }
 
     @Override
-    public String visitValues(ValuesRelation node, Void scope) {
+    protected String visitValueRows(ValuesRelation node) {
         if (!options.isEnableDigest()) {
-            return super.visitValues(node, scope);
+            return super.visitValueRows(node);
         }
 
         if (node.isNullValues()) {
@@ -606,6 +687,15 @@ public class AST2SQLVisitor extends AST2StringVisitor {
     }
 
     @Override
+    public String visitValues(ValuesRelation node, Void scope) {
+        if (!options.isEnableDigest()) {
+            return super.visitValues(node, scope);
+        }
+        // The digest form is deliberately unparenthesized and keeps only the first row.
+        return visitValueRows(node);
+    }
+
+    @Override
     protected void visitInsertLabel(String label, StringBuilder sb) {
         if (!options.isEnableDigest()) {
             super.visitInsertLabel(label, sb);
@@ -622,6 +712,20 @@ public class AST2SQLVisitor extends AST2StringVisitor {
             return super.visitLiteral(expr, context);
         }
         return "?";
+    }
+
+    /**
+     * Writes the DATE / DATETIME keyword in front of a date literal. Without it the text reads back as a string
+     * literal, so a view selecting {@code DATE '2020-02-02'} would turn the column into a VARCHAR once its definition
+     * is parsed again. The digest text keeps its historical form, which leaves the keyword out.
+     */
+    @Override
+    public String visitDateLiteral(DateLiteral node, Void context) {
+        String sql = visitLiteral(node, context);
+        if (useLegacyDigestText()) {
+            return sql;
+        }
+        return (node.getType().isDatetime() ? "DATETIME " : "DATE ") + sql;
     }
 
     @Override

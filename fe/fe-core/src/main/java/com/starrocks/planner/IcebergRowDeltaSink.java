@@ -17,6 +17,7 @@ package com.starrocks.planner;
 import com.google.common.base.Preconditions;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergUtil;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.SessionVariable;
@@ -26,13 +27,20 @@ import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
 import com.starrocks.thrift.TIcebergWriteMode;
+import com.starrocks.thrift.TTypeDesc;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+
+import java.util.Map;
 
 import static com.starrocks.sql.ast.OutFileClause.PARQUET_COMPRESSION_TYPE_MAP;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
 import static org.apache.iceberg.TableProperties.DELETE_PARQUET_COMPRESSION;
 import static org.apache.iceberg.TableProperties.PARQUET_COMPRESSION;
+import static org.apache.iceberg.TableProperties.PARQUET_DICT_SIZE_BYTES;
+import static org.apache.iceberg.TableProperties.PARQUET_PAGE_SIZE_BYTES;
+import static org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES;
 
 /**
  * IcebergRowDeltaSink is used to support row-delta operations on Iceberg tables
@@ -80,12 +88,24 @@ public class IcebergRowDeltaSink extends DataSink {
     private final String tableLocation;
     private final String dataLocation;
     private final String dataCompressionType;
+    private final Integer parquetCompressionLevel;
+    private final Map<String, TCompressionType> parquetColumnCompressionCodec;
+    private final Map<String, Integer> parquetColumnCompressionLevel;
+    private final String parquetDataPageVersion;
+    private final Integer parquetPageRowLimit;
+    private final Map<String, Boolean> parquetColumnDictEncodingEnabled;
+    private final Map<String, String> parquetColumnEncoding;
     private final String deleteCompressionType;
     private final long targetMaxFileSize;
+    private final Integer parquetPageSizeBytes;
+    private final Integer parquetDictSizeBytes;
+    private final Integer parquetRowGroupSizeBytes;
     private final String tableIdentifier;
     private final TIcebergWriteMode writeMode;
     private CloudConfiguration cloudConfiguration;
     private com.starrocks.connector.iceberg.IcebergMetadata.IcebergSinkExtra sinkExtraInfo;
+    // the branch the commit goes to, or null for the main branch
+    private String targetBranch;
 
     /**
      * Constructor for IcebergRowDeltaSink
@@ -99,6 +119,7 @@ public class IcebergRowDeltaSink extends DataSink {
                                SessionVariable sessionVariable, TIcebergWriteMode writeMode) {
         this.icebergTable = icebergTable;
         Table nativeTable = icebergTable.getNativeTable();
+        IcebergApiConverter.checkPartitionTransformsWritable(nativeTable.spec());
         this.desc = desc;
         this.tableLocation = nativeTable.location();
         this.dataLocation = IcebergUtil.tableDataLocation(nativeTable);
@@ -113,8 +134,25 @@ public class IcebergRowDeltaSink extends DataSink {
         String sessionCodec = sessionVariable.getConnectorSinkCompressionCodec();
         String dataCodec = nativeTable.properties().getOrDefault(PARQUET_COMPRESSION, sessionCodec);
         this.dataCompressionType = dataCodec;
+        this.parquetCompressionLevel = IcebergUtil.getParquetCompressionLevel(nativeTable.properties(), dataCodec);
+        boolean needSchema = IcebergUtil.hasParquetColumnCompressionProperties(nativeTable.properties())
+                || IcebergUtil.hasParquetColumnEncodingProperties(nativeTable.properties());
+        Schema schema = needSchema ? nativeTable.schema() : null;
+        this.parquetColumnCompressionCodec = IcebergUtil.getParquetColumnCompressionCodecs(nativeTable.properties(), schema);
+        this.parquetColumnCompressionLevel = IcebergUtil.getParquetColumnCompressionLevels(
+                nativeTable.properties(), dataCodec, parquetCompressionLevel, schema);
+        this.parquetDataPageVersion = IcebergUtil.getParquetDataPageVersion(nativeTable.properties());
+        this.parquetPageRowLimit = IcebergUtil.getParquetPageRowLimit(nativeTable.properties());
+        this.parquetColumnEncoding = IcebergUtil.getParquetColumnEncoding(nativeTable.properties(), schema);
+        this.parquetColumnDictEncodingEnabled = IcebergUtil.mergeParquetColumnDictEncodingEnabled(
+                IcebergUtil.getParquetColumnDictEncodingEnabled(nativeTable.properties(), schema),
+                this.parquetColumnEncoding);
         this.deleteCompressionType = nativeTable.properties().getOrDefault(DELETE_PARQUET_COMPRESSION, dataCodec);
         this.targetMaxFileSize = IcebergUtil.resolveTargetMaxFileSize(nativeTable, sessionVariable);
+        this.parquetPageSizeBytes = IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_PAGE_SIZE_BYTES);
+        this.parquetDictSizeBytes = IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_DICT_SIZE_BYTES);
+        this.parquetRowGroupSizeBytes =
+                IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_ROW_GROUP_SIZE_BYTES);
         Preconditions.checkArgument(writeMode == TIcebergWriteMode.ROW_DELTA_UPDATE ||
                         writeMode == TIcebergWriteMode.ROW_DELTA_MIXED,
                 "IcebergRowDeltaSink write mode must be ROW_DELTA_UPDATE or ROW_DELTA_MIXED");
@@ -195,11 +233,46 @@ public class IcebergRowDeltaSink extends DataSink {
         Preconditions.checkState(deleteCompression != null,
                 "delete file compression type not supported: " + deleteCompressionType);
         tIcebergTableSink.setCompression_type(dataCompression);
+        if (parquetCompressionLevel != null) {
+            tIcebergTableSink.setParquet_compression_level(parquetCompressionLevel);
+        }
+        if (parquetColumnCompressionCodec != null && !parquetColumnCompressionCodec.isEmpty()) {
+            tIcebergTableSink.setParquet_column_compression_codec(parquetColumnCompressionCodec);
+        }
+        if (parquetColumnCompressionLevel != null && !parquetColumnCompressionLevel.isEmpty()) {
+            tIcebergTableSink.setParquet_column_compression_level(parquetColumnCompressionLevel);
+        }
+        if (parquetDataPageVersion != null) {
+            tIcebergTableSink.setParquet_data_page_version(parquetDataPageVersion);
+        }
+        if (parquetPageRowLimit != null) {
+            tIcebergTableSink.setParquet_page_row_limit(parquetPageRowLimit);
+        }
+        if (parquetColumnDictEncodingEnabled != null) {
+            tIcebergTableSink.setParquet_column_dict_encoding_enabled(parquetColumnDictEncodingEnabled);
+        }
+        if (parquetColumnEncoding != null) {
+            tIcebergTableSink.setParquet_column_encoding(parquetColumnEncoding);
+        }
         tIcebergTableSink.setDelete_compression_type(deleteCompression);
         tIcebergTableSink.setTarget_max_file_size(targetMaxFileSize);
+        if (parquetPageSizeBytes != null) {
+            tIcebergTableSink.setParquet_page_size_bytes(parquetPageSizeBytes);
+        }
+        if (parquetDictSizeBytes != null) {
+            tIcebergTableSink.setParquet_dict_size_bytes(parquetDictSizeBytes);
+        }
+        if (parquetRowGroupSizeBytes != null) {
+            tIcebergTableSink.setParquet_row_group_size_bytes(parquetRowGroupSizeBytes);
+        }
         com.starrocks.thrift.TCloudConfiguration tCloudConfiguration = new com.starrocks.thrift.TCloudConfiguration();
         cloudConfiguration.toThrift(tCloudConfiguration);
         tIcebergTableSink.setCloud_configuration(tCloudConfiguration);
+
+        Map<String, TTypeDesc> decimalColumnTypes = getDecimalColumnTypes(icebergTable);
+        if (!decimalColumnTypes.isEmpty()) {
+            tIcebergTableSink.setDecimal_column_types(decimalColumnTypes);
+        }
 
         tDataSink.setIceberg_table_sink(tIcebergTableSink);
         return tDataSink;
@@ -236,6 +309,14 @@ public class IcebergRowDeltaSink extends DataSink {
      */
     public com.starrocks.connector.iceberg.IcebergMetadata.IcebergSinkExtra getSinkExtraInfo() {
         return sinkExtraInfo;
+    }
+
+    public String getTargetBranch() {
+        return targetBranch;
+    }
+
+    public void setTargetBranch(String targetBranch) {
+        this.targetBranch = targetBranch;
     }
 
     public boolean isUnpartitionedTable() {

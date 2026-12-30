@@ -93,7 +93,6 @@ public class ShowRoutineLoadStmt extends ShowStmt {
     private RoutineLoadFunctionalExprProvider functionalExprProvider;
     private Expr whereClause;
     private List<OrderByElement> orderElements;
-    private LimitElement limitElement;
 
 
     public ShowRoutineLoadStmt(LabelName labelName, boolean includeHistory) {

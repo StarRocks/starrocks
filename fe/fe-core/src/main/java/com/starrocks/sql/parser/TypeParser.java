@@ -24,6 +24,7 @@ import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.FunctionType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.JsonType;
@@ -46,6 +47,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static com.starrocks.sql.parser.AstBuilderUtils.createPos;
+import static com.starrocks.sql.parser.AstBuilderUtils.decodeStringLiteral;
 import static com.starrocks.sql.parser.AstBuilderUtils.getIdentifier;
 import static com.starrocks.sql.parser.ErrorMsgProxy.PARSER_ERROR_MSG;
 
@@ -82,6 +84,14 @@ public class TypeParser {
             return HLLType.HLL;
         } else if (context.BINARY() != null || context.VARBINARY() != null) {
             return TypeFactory.createVarbinary(length);
+        } else if (context.GEOGRAPHY() != null) {
+            return GeoType.createGeographyType("OGC:CRS84");
+        } else if (context.GEOMETRY() != null) {
+            String crs = decodeStringLiteral(context.SINGLE_QUOTED_TEXT().getText());
+            if (crs.isEmpty()) {
+                throw new ParsingException("GEOMETRY requires a non-empty CRS", createPos(context));
+            }
+            return GeoType.createGeometryType(crs);
         } else {
             String typeStr = context.getChild(0).getText();
             return getTypeByName(typeStr);
@@ -143,6 +153,13 @@ public class TypeParser {
         List<com.starrocks.sql.parser.StarRocksParser.SubfieldDescContext> subfields =
                 context.subfieldDescs().subfieldDesc();
         for (com.starrocks.sql.parser.StarRocksParser.SubfieldDescContext type : subfields) {
+            if (type.identifier() == null) {
+                // subfieldDesc also accepts a dotted path, which only ALTER ... ADD FIELD a.b uses; a STRUCT field
+                // is one name
+                String name = type.nestedFieldName().getText();
+                throw new ParsingException("Struct field name '%s' must be a single identifier, " +
+                        "quote it as `%s` to use the dotted name", name, name);
+            }
             Identifier fieldIdentifier = getIdentifier(type.identifier());
             String fieldName = fieldIdentifier.getValue();
             fields.add(new StructField(fieldName, getType(type.type()), null));

@@ -43,6 +43,10 @@ public:
 
     bool get_is_left_join() { return _is_left_join; }
 
+    void set_is_array_join_mode(bool _is_array_join_mode) { this->_is_array_join_mode = _is_array_join_mode; }
+
+    bool get_is_array_join_mode() { return _is_array_join_mode; }
+
     // How many rows of `get_columns()` have been processed/consumed by the table function.
     //
     // If `processed_rows()` < `input_rows()`, the table function will be invoked again with the same parameter columns.
@@ -83,6 +87,7 @@ private:
 
     // used to identify left join for table function
     bool _is_left_join = false;
+    bool _is_array_join_mode = false;
     bool _is_required = true;
 };
 
@@ -101,6 +106,12 @@ public:
     //Table function processing logic
     virtual std::pair<Columns, UInt32Column::Ptr> process(RuntimeState* runtime_state,
                                                           TableFunctionState* state) const = 0;
+
+    // Whether process() is safe to run wrapped in TRY_CATCH_BAD_ALLOC: a std::bad_alloc thrown
+    // by an over-limit allocation can unwind out of process() without leaking memory or leaving
+    // any state corrupted. Default false; override to true only for implementations whose
+    // process() is fully RAII / exception-safe (e.g. Unnest/MultiUnnest).
+    virtual bool is_exception_safe() const { return false; }
 
     //Release the resources constructed in init and prepare
     virtual Status close(RuntimeState* runtime_state, TableFunctionState* context) const = 0;

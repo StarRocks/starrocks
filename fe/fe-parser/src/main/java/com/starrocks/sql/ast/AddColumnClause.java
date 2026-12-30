@@ -22,6 +22,7 @@ import java.util.Map;
 // clause which is used to add one column to
 public class AddColumnClause extends AlterTableColumnClause {
     private final ColumnDef columnDef;
+    private final boolean ifNotExists;
     // Column position
     private ColumnPosition colPos;
     private String rollupName;
@@ -45,10 +46,25 @@ public class AddColumnClause extends AlterTableColumnClause {
 
     public AddColumnClause(ColumnDef columnDef, ColumnPosition colPos, String rollupName,
                            Map<String, String> properties, NodePosition pos) {
+        this(columnDef, colPos, rollupName, properties, false, pos);
+    }
+
+    public AddColumnClause(ColumnDef columnDef, ColumnPosition colPos, String rollupName,
+                           Map<String, String> properties, boolean ifNotExists) {
+        this(columnDef, colPos, rollupName, properties, ifNotExists, NodePosition.ZERO);
+    }
+
+    public AddColumnClause(ColumnDef columnDef, ColumnPosition colPos, String rollupName,
+                           Map<String, String> properties, boolean ifNotExists, NodePosition pos) {
         super(properties, pos);
         this.columnDef = columnDef;
+        this.ifNotExists = ifNotExists;
         this.colPos = colPos;
         this.rollupName = rollupName;
+    }
+
+    public boolean isIfNotExists() {
+        return ifNotExists;
     }
 
     public String getRollupName() {

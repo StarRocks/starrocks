@@ -96,8 +96,7 @@ public class StatisticsEstimateUtils {
         }
 
         // Neither side has buckets
-        boolean noBuckets = (left == null || left.getBuckets() == null || left.getBuckets().isEmpty())
-                && (right == null || right.getBuckets() == null || right.getBuckets().isEmpty());
+        boolean noBuckets = (left == null || left.getBuckets().isEmpty()) && (right == null || right.getBuckets().isEmpty());
 
         // The merged MCV rows account for at least 50% of the total rows.
         final double totalRowCount = leftRowCount + rightRowCount;
@@ -310,11 +309,15 @@ public class StatisticsEstimateUtils {
 
             double constantValue = StatisticUtils.convertStatisticsToDouble(
                     constantOperator.getType(), constantOperator.toString()).orElse(NEGATIVE_INFINITY);
+            // col = constant leaves one distinct value; a histogram then holds that value only, as for a single
+            // equality
             ColumnStatistic updatedColumnStats = ColumnStatistic.buildFrom(originalColumnStats)
-                    .setDistinctValuesCount(originalColumnStats.getDistinctValuesCount())
+                    .setDistinctValuesCount(1)
                     .setNullsFraction(0.0)
                     .setMinValue(constantValue)
                     .setMaxValue(isInfinite(constantValue) ? POSITIVE_INFINITY : constantValue)
+                    .setHistogram(originalColumnStats.getHistogram() == null || constantOperator.isNull() ? null :
+                            BinaryPredicateStatisticCalculator.singleValueHistogram(constantOperator, filteredRowCount))
                     .build();
 
             filteredStatsBuilder.addColumnStatistic(columnRef, updatedColumnStats);

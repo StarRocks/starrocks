@@ -22,6 +22,7 @@
 #include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "common/config_scan_io_fwd.h"
+#include "common/runtime_profile.h"
 #include "exprs/chunk_predicate_evaluator.h"
 #include "exprs/expr.h"
 #include "formats/parquet/read_range_planner.h"
@@ -77,11 +78,16 @@ void ColumnMaterializer::rebuild_read_order_ctx() {
 }
 
 void ColumnMaterializer::add_dict_filter_column(int col_idx, std::vector<std::string>& sub_field_path) {
-    _dict_column_indices.emplace_back(col_idx);
-    if (_dict_column_sub_field_paths.find(col_idx) == _dict_column_sub_field_paths.end()) {
-        _dict_column_sub_field_paths.insert({col_idx, std::vector<std::vector<std::string>>({sub_field_path})});
-    } else {
-        _dict_column_sub_field_paths[col_idx].emplace_back(sub_field_path);
+    // The column reader merges every conjunct of one (column, sub field path) into a single
+    // ColumnDictFilterContext, so register each pair only once. Registering it per conjunct makes
+    // the dict predicate rewrite run N^2 times per row group for N conjuncts on the same column.
+    auto [it, inserted] = _dict_column_sub_field_paths.try_emplace(col_idx);
+    if (inserted) {
+        _dict_column_indices.emplace_back(col_idx);
+    }
+    auto& sub_field_paths = it->second;
+    if (std::find(sub_field_paths.begin(), sub_field_paths.end(), sub_field_path) == sub_field_paths.end()) {
+        sub_field_paths.emplace_back(sub_field_path);
     }
 }
 
@@ -95,8 +101,8 @@ Status ColumnMaterializer::init_read_chunk() {
     for (const auto& column : _param.read_cols) {
         read_slots.emplace_back(column.slot_desc);
     }
-    if (!_param.scanner_ctx->reserved_field_slots.empty()) {
-        for (auto* slot : _param.scanner_ctx->reserved_field_slots) {
+    if (!_param.scan_ctx->reserved_field_slots.empty()) {
+        for (auto* slot : _param.scan_ctx->reserved_field_slots) {
             read_slots.push_back(slot);
         }
     }
@@ -120,8 +126,8 @@ ChunkPtr ColumnMaterializer::create_read_chunk(const std::vector<SlotId>& slot_i
         ColumnPtr& column = _read_chunk->get_column_by_slot_id(slot_id);
         chunk->append_column(column, slot_id);
     }
-    if (include_reserved_fields && !_param.scanner_ctx->reserved_field_slots.empty()) {
-        for (const auto* slot : _param.scanner_ctx->reserved_field_slots) {
+    if (include_reserved_fields && !_param.scan_ctx->reserved_field_slots.empty()) {
+        for (const auto* slot : _param.scan_ctx->reserved_field_slots) {
             ColumnPtr& column = _read_chunk->get_column_by_slot_id(slot->id());
             chunk->append_column(column, slot->id());
         }
@@ -162,8 +168,8 @@ StatusOr<size_t> ColumnMaterializer::read_active_range_round_by_round(const Rang
     DeferOp defer([&]() { _column_read_order_ctx->update_ctx(round_cost, first_selectivity); });
     size_t hit_count = 0;
 
-    if (!_param.scanner_ctx->reserved_field_slots.empty()) {
-        for (const auto* slot : _param.scanner_ctx->reserved_field_slots) {
+    if (!_param.scan_ctx->reserved_field_slots.empty()) {
+        for (const auto* slot : _param.scan_ctx->reserved_field_slots) {
             SlotId slot_id = slot->id();
             RETURN_IF_ERROR(read_slot(slot_id, range, filter, chunk));
             if (_post_read_conjuncts_by_slot.find(slot_id) != _post_read_conjuncts_by_slot.end()) {
@@ -171,7 +177,10 @@ StatusOr<size_t> ColumnMaterializer::read_active_range_round_by_round(const Rang
                 std::vector<ExprContext*> ctxs = _post_read_conjuncts_by_slot.at(slot_id);
                 ASSIGN_OR_RETURN(hit_count, eval_slot_conjuncts(ctxs, slot_id, chunk, filter));
                 if (hit_count == 0) {
-                    break;
+                    // No row left: skip the regular columns too, like the other early exits below. Reading
+                    // them with an all-zero filter is wasted work and leaves the stored readers' page state
+                    // out of step with their read cursors.
+                    return hit_count;
                 }
             }
         }
@@ -249,11 +258,11 @@ StatusOr<size_t> ColumnMaterializer::eval_slot_conjuncts(const std::vector<ExprC
 
 Status ColumnMaterializer::read_range(const std::vector<int>& read_columns, const Range<uint64_t>& range,
                                       const Filter* filter, ChunkPtr* chunk, bool ignore_reserved_field) {
-    if (read_columns.empty() && _param.scanner_ctx->reserved_field_slots.empty()) {
+    if (read_columns.empty() && _param.scan_ctx->reserved_field_slots.empty()) {
         return Status::OK();
     }
-    if (!ignore_reserved_field && !_param.scanner_ctx->reserved_field_slots.empty()) {
-        for (const auto& slot : _param.scanner_ctx->reserved_field_slots) {
+    if (!ignore_reserved_field && !_param.scan_ctx->reserved_field_slots.empty()) {
+        for (const auto& slot : _param.scan_ctx->reserved_field_slots) {
             RETURN_IF_ERROR(read_slot(slot->id(), range, filter, chunk));
         }
     }
@@ -273,6 +282,13 @@ Status ColumnMaterializer::fill_dst_column(SlotId slot_id, ColumnPtr& dst, Colum
 void ColumnMaterializer::collect_io_ranges(std::vector<SharedBufferedInputStream::IORange>* ranges, int64_t* end,
                                            ColumnIOTypeFlags types) {
     _read_range_planner->collect_ranges(_active_column_indices, true, ranges, end, types);
+    // Reserved slots are read with the active columns. A physical one (_row_id written by compaction) must join the
+    // coalesced ranges too, or each of its pages becomes a separate direct read.
+    for (const auto* slot : _param.scan_ctx->reserved_field_slots) {
+        if (auto it = _column_readers->find(slot->id()); it != _column_readers->end()) {
+            it->second->collect_column_io_range(ranges, end, types, true);
+        }
+    }
     // Still plan lazy column ranges so that materialize_slot() can read them
     // when triggered during compound OR eval.  Range planning alone does NOT
     // cause IO — only read_range() does.
@@ -292,12 +308,13 @@ Status ColumnMaterializer::read_lazy_columns(const Range<uint64_t>& full_range,
         SlotId slot_id = _param.read_cols[col_idx].slot_id();
         if (_slot_cache.count(slot_id)) {
             // Column was triggered during predicate eval: it has full_range data.
-            // Mutate (COW) and filter to match active_chunk's surviving row count.
+            // Filter a copy to match active_chunk's surviving row count; the read chunk and the slot cache
+            // still hold the original. Not Column::mutate: with COW off it copies every subcolumn twice.
             ColumnPtr& col = _read_chunk->get_column_by_slot_id(slot_id);
             if (has_filter) {
-                auto mutable_col = Column::mutate(col);
-                mutable_col->filter(chunk_filter);
-                active_chunk->append_column(ColumnPtr(std::move(mutable_col)), slot_id);
+                auto filtered = col->clone();
+                filtered->filter(chunk_filter);
+                active_chunk->append_column(ColumnPtr(std::move(filtered)), slot_id);
             } else {
                 active_chunk->append_column(col, slot_id);
             }
@@ -375,8 +392,8 @@ Status ColumnMaterializer::emit_physical_columns(ChunkPtr& active_chunk, ChunkPt
                                             active_chunk->get_column_by_slot_id(slot_id)));
         }
     }
-    if (!_param.scanner_ctx->reserved_field_slots.empty()) {
-        for (const auto* slot : _param.scanner_ctx->reserved_field_slots) {
+    if (!_param.scan_ctx->reserved_field_slots.empty()) {
+        for (const auto* slot : _param.scan_ctx->reserved_field_slots) {
             SlotId slot_id = slot->id();
             RETURN_IF_ERROR(fill_dst_column(slot_id, (*dst)->get_column_by_slot_id(slot_id),
                                             active_chunk->get_column_by_slot_id(slot_id)));
@@ -431,8 +448,8 @@ void ColumnMaterializer::classify_columns(const std::unordered_set<SlotId>& defe
         ++read_col_idx;
     }
 
-    if (!_param.scanner_ctx->reserved_field_slots.empty()) {
-        for (auto* slot : _param.scanner_ctx->reserved_field_slots) {
+    if (!_param.scan_ctx->reserved_field_slots.empty()) {
+        for (auto* slot : _param.scan_ctx->reserved_field_slots) {
             SlotId slot_id = slot->id();
             auto it = conjunct_ctxs_by_slot.find(slot_id);
             if (it != conjunct_ctxs_by_slot.end()) {

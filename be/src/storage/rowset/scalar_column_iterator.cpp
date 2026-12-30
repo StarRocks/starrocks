@@ -34,8 +34,15 @@
 
 #include "storage/rowset/scalar_column_iterator.h"
 
+#include <algorithm>
+
 #include "base/bit/bitmap.h"
+#include "base/hash/hash.h"
+#include "base/phmap/phmap.h"
 #include "cache/mem_cache/page_handle_fwd.h"
+#include "column/column_hash.h"
+#include "column/column_helper.h"
+#include "column/geo_column.h"
 #include "common/config_rowset_fwd.h"
 #include "common/config_scan_io_fwd.h"
 #include "common/config_storage_fwd.h"
@@ -43,15 +50,22 @@
 #include "storage/lake/index_delta_group.h"
 #include "storage/lake/index_delta_group_loader.h"
 #include "storage/olap_common.h"
-#include "storage/primitive/column_predicate_factory.h"
 #include "storage/rowset/binary_dict_page.h"
 #include "storage/rowset/bitshuffle_page.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/dict_page.h"
 #include "storage/rowset/encoding_info.h"
+#include "storage_primitive/column_predicate_factory.h"
+#include "types/datum.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
+
+namespace {
+
+constexpr size_t kDictLookupHashThreshold = 100;
+
+} // namespace
 
 ScalarColumnIterator::ScalarColumnIterator(ColumnReader* reader) : _reader(reader) {}
 
@@ -224,17 +238,36 @@ Status ScalarColumnIterator::seek_to_ordinal_and_calc_element_ordinal(ordinal_t 
         RETURN_IF_ERROR(_reader->seek_at_or_before(ord, &_page_iter));
         RETURN_IF_ERROR(_read_data_page(_page_iter));
     }
-    _array_size.resize(0);
-    _element_ordinal = static_cast<int64_t>(_page->corresponding_element_ordinal());
-    _current_ordinal = _page->first_ordinal();
-    RETURN_IF_ERROR(_seek_to_pos_in_page(_page.get(), 0));
-    size_t size_to_read = ord - _current_ordinal;
-    RETURN_IF_ERROR(_page->read(&_array_size, &size_to_read));
-    _current_ordinal += size_to_read;
-    CHECK_EQ(ord, _current_ordinal);
-    for (auto e : _array_size.get_data()) {
-        _element_ordinal += e;
+    // The page starts at element `corresponding_element_ordinal`, so the elements before `ord` are the page's sizes
+    // summed up to `ord`. The sums are kept for the page and extended only past the furthest row sought so far: no
+    // seek decodes more sizes than summing from the page start would, and none of them twice.
+    const uint32_t page_index = _page->page_index();
+    const ordinal_t pos = ord - _page->first_ordinal();
+    if (page_index != _offsets_page) {
+        _offsets_page = page_index;
+        _page_element_offsets.clear();
+        _page_element_offsets.reserve(_page->num_rows() + 1);
+        _page_element_offsets.push_back(0);
     }
+    const size_t known = _page_element_offsets.size() - 1;
+    if (pos > known) {
+        RETURN_IF_ERROR(_seek_to_pos_in_page(_page.get(), known));
+        _array_size.resize(0);
+        size_t size_to_read = pos - known;
+        RETURN_IF_ERROR(_page->read(&_array_size, &size_to_read));
+        if (size_to_read != pos - known) {
+            return Status::Corruption(fmt::format("array size page {} of {} rows: read {} sizes from row {} to {}",
+                                                  page_index, _page->num_rows(), size_to_read, known, pos));
+        }
+        uint64_t elements = _page_element_offsets.back();
+        for (auto e : _array_size.get_data()) {
+            elements += e;
+            _page_element_offsets.push_back(elements);
+        }
+    }
+    _element_ordinal = static_cast<int64_t>(_page->corresponding_element_ordinal() + _page_element_offsets[pos]);
+    RETURN_IF_ERROR(_seek_to_pos_in_page(_page.get(), pos));
+    _current_ordinal = ord;
     return Status::OK();
 }
 
@@ -246,7 +279,20 @@ Status ScalarColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t of
     return page->seek(offset_in_page);
 }
 
+bool ScalarColumnIterator::_geo_destination_matches(const Column* dst) const {
+    const auto* descriptor = _reader->geo_descriptor();
+    if (descriptor == nullptr) {
+        return true;
+    }
+    if (dst->is_constant() || (_reader->is_nullable() && !dst->is_nullable())) {
+        return false;
+    }
+    const auto* geo = dynamic_cast<const GeoColumn*>(ColumnHelper::get_data_column(dst));
+    return geo != nullptr && geo->descriptor().type == *descriptor;
+}
+
 Status ScalarColumnIterator::next_batch(size_t* n, Column* dst) {
+    DCHECK(_geo_destination_matches(dst)) << "GEO read destination descriptor mismatch";
     size_t remaining = *n;
     size_t prev_bytes = dst->byte_size();
     bool contain_deleted_row = (dst->delete_state() != DEL_NOT_SATISFIED);
@@ -285,7 +331,8 @@ Status ScalarColumnIterator::null_count(size_t* count) {
     }
     bool eos = false;
     while (!eos) {
-        *count += _page->read_null_count();
+        ASSIGN_OR_RETURN(size_t page_null_count, _page->read_null_count());
+        *count += page_null_count;
         _current_ordinal += _page->num_rows();
         RETURN_IF_ERROR(_load_next_page(&eos));
         if (eos) {
@@ -304,6 +351,7 @@ Status ScalarColumnIterator::null_count(size_t* count) {
 }
 
 Status ScalarColumnIterator::next_batch(const SparseRange<>& range, Column* dst) {
+    DCHECK(_geo_destination_matches(dst)) << "GEO read destination descriptor mismatch";
     auto read_func = [](ParsedPage* page, Column* column, const SparseRange<>& read_range) -> Status {
         return page->read(column, read_range);
     };
@@ -401,6 +449,15 @@ Status ScalarColumnIterator::next_batch_with_filter(const SparseRange<>& range, 
 }
 
 Status ScalarColumnIterator::_load_next_page(bool* eos) {
+    // The page iterator is already past the last data page: a previous call
+    // consumed the final page and reported eos. Re-entering here is legal --
+    // a caller that got a short read may issue one more next_batch() -- so
+    // report eos again instead of stepping the ordinal page index out of
+    // bounds (DCHECK_LT in OrdinalPageIndexIterator::next()).
+    if (!_page_iter.valid()) {
+        *eos = true;
+        return Status::OK();
+    }
     _page_iter.next();
     if (!_page_iter.valid()) {
         *eos = true;
@@ -420,8 +477,8 @@ Status ScalarColumnIterator::_load_dict_page() {
     Slice dict_data;
     PageFooterPB dict_footer;
     PageHandle dict_page_handle;
-    RETURN_IF_ERROR(
-            _reader->read_page(_opts, _reader->get_dict_page_pointer(), &dict_page_handle, &dict_data, &dict_footer));
+    RETURN_IF_ERROR(_reader->read_page(_opts, _reader->get_dict_page_pointer(), &dict_page_handle, &dict_data,
+                                       &dict_footer, PageCacheKind::INDEX));
     // ignore dict_footer.dict_page_footer().encoding() due to only
     // PLAIN_ENCODING is supported for dict page right now
     if constexpr (Type == TYPE_CHAR || Type == TYPE_VARCHAR || Type == TYPE_JSON) {
@@ -566,6 +623,42 @@ int ScalarColumnIterator::dict_lookup(const Slice& word) {
     return (this->*_dict_lookup_func)(word);
 }
 
+void ScalarColumnIterator::dict_lookup_batch(const std::vector<Datum>& words, std::vector<int>* codes) {
+    DCHECK(all_page_dict_encoded());
+    if (words.empty()) {
+        return;
+    }
+
+    const size_t dict_sz = static_cast<size_t>(dict_size());
+    if (std::max(dict_sz, words.size()) < kDictLookupHashThreshold) {
+        for (const auto& word : words) {
+            if (int code = dict_lookup(word.get_slice()); code >= 0) {
+                codes->emplace_back(code);
+            }
+        }
+        return;
+    }
+
+    switch (delegate_type(_reader->column_type())) {
+    case TYPE_CHAR:
+        _do_dict_lookup_batch<TYPE_CHAR>(words, codes);
+        break;
+    case TYPE_VARCHAR:
+        _do_dict_lookup_batch<TYPE_VARCHAR>(words, codes);
+        break;
+    case TYPE_JSON:
+        _do_dict_lookup_batch<TYPE_JSON>(words, codes);
+        break;
+    default:
+        for (const auto& word : words) {
+            if (int code = dict_lookup(word.get_slice()); code >= 0) {
+                codes->emplace_back(code);
+            }
+        }
+        break;
+    }
+}
+
 Status ScalarColumnIterator::next_dict_codes(size_t* n, Column* dst) {
     DCHECK(all_page_dict_encoded());
     return (this->*_next_dict_codes_func)(n, dst);
@@ -607,6 +700,43 @@ template <LogicalType Type>
 int ScalarColumnIterator::_do_dict_lookup(const Slice& word) {
     auto dict = down_cast<BinaryPlainPageDecoder<Type>*>(_dict_decoder.get());
     return dict->find(word);
+}
+
+template <LogicalType Type>
+void ScalarColumnIterator::_do_dict_lookup_batch(const std::vector<Datum>& words, std::vector<int>* codes) {
+    auto dict = down_cast<BinaryPlainPageDecoder<Type>*>(_dict_decoder.get());
+    const size_t dict_sz = static_cast<size_t>(dict->dict_size());
+
+    if (words.size() <= dict_sz) {
+        phmap::flat_hash_set<Slice, SliceHash, SliceEqual> values;
+        values.reserve(words.size());
+        for (const auto& word : words) {
+            values.emplace(word.get_slice());
+        }
+
+        codes->reserve(codes->size() + std::min(values.size(), dict_sz));
+        for (uint32_t i = 0; i < dict_sz; i++) {
+            if (values.find(dict->string_at_index(i)) != values.end()) {
+                codes->emplace_back(i);
+            }
+        }
+    } else {
+        phmap::flat_hash_map<Slice, int, SliceHash, SliceEqual> dict_map;
+        dict_map.reserve(dict_sz);
+        for (uint32_t i = 0; i < dict_sz; i++) {
+            dict_map.emplace(dict->string_at_index(i), i);
+        }
+
+        phmap::flat_hash_set<int> code_set;
+        code_set.reserve(dict_sz);
+        codes->reserve(codes->size() + dict_sz);
+        for (const auto& word : words) {
+            auto iter = dict_map.find(word.get_slice());
+            if (iter != dict_map.end() && code_set.emplace(iter->second).second) {
+                codes->emplace_back(iter->second);
+            }
+        }
+    }
 }
 
 template <LogicalType Type>
@@ -750,6 +880,7 @@ Status ScalarColumnIterator::_fetch_by_rowid_helper(const rowid_t* rowids, size_
 }
 
 Status ScalarColumnIterator::fetch_values_by_rowid(const rowid_t* rowids, size_t size, Column* values) {
+    DCHECK(_geo_destination_matches(values)) << "GEO read destination descriptor mismatch";
     auto rowid_reader = [&](ParsedPage* page, Column* column, const rowid_t* rowid_batch, size_t* count) {
         return page->read_by_rowids(column, rowid_batch, count);
     };
@@ -768,18 +899,23 @@ Status ScalarColumnIterator::fetch_dict_codes_by_rowid(const rowid_t* rowids, si
 }
 
 int ScalarColumnIterator::dict_size() {
-    if (_reader->column_type() == TYPE_CHAR) {
+    switch (delegate_type(_reader->column_type())) {
+    case TYPE_CHAR: {
         auto dict = down_cast<BinaryPlainPageDecoder<TYPE_CHAR>*>(_dict_decoder.get());
         return static_cast<int>(dict->dict_size());
-    } else if (_reader->column_type() == TYPE_JSON) {
-        auto dict = down_cast<BinaryPlainPageDecoder<TYPE_JSON>*>(_dict_decoder.get());
-        return static_cast<int>(dict->dict_size());
-    } else if (_reader->column_type() == TYPE_VARCHAR) {
+    }
+    case TYPE_VARCHAR: {
         auto dict = down_cast<BinaryPlainPageDecoder<TYPE_VARCHAR>*>(_dict_decoder.get());
         return static_cast<int>(dict->dict_size());
     }
-    __builtin_unreachable();
-    return 0;
+    case TYPE_JSON: {
+        auto dict = down_cast<BinaryPlainPageDecoder<TYPE_JSON>*>(_dict_decoder.get());
+        return static_cast<int>(dict->dict_size());
+    }
+    default:
+        __builtin_unreachable();
+        return 0;
+    }
 }
 
 bool ScalarColumnIterator::_contains_deleted_row(uint32_t page_index) const {

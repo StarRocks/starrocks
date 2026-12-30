@@ -43,8 +43,8 @@
 #include "common/status.h"
 #include "compute_env/data_stream/local_pass_through_buffer.h"
 #include "compute_env/sorting/merge_path.h"
-#include "exec/pipeline/pipeline_fwd.h"
-#include "exec/pipeline/primitives/pipeline_observer.h"
+#include "exec_primitive/pipeline/pipeline_fwd.h"
+#include "exec_primitive/pipeline/primitives/pipeline_observer.h"
 #include "gen_cpp/Types_types.h" // for TUniqueId
 #include "runtime/descriptors.h"
 #include "runtime/query_statistics.h"
@@ -119,7 +119,6 @@ public:
 
     const TUniqueId& fragment_instance_id() const { return _fragment_instance_id; }
     PlanNodeId dest_node_id() const { return _dest_node_id; }
-    const RowDescriptor& row_desc() const { return _row_desc; }
 
     void add_sub_plan_statistics(const PQueryStatistics& statistics, int sender_id) {
         if (_sub_plan_query_statistics_recvr) {
@@ -131,11 +130,19 @@ public:
 
     bool has_output_for_pipeline(const int32_t driver_sequence) const;
 
+    // See PipelineSenderQueue::set_deliver_eagerly. Only meaningful for a non-merging pipeline receiver.
+    void set_deliver_eagerly(bool deliver_eagerly);
+
     bool is_finished() const;
 
     bool is_data_ready();
 
     bool get_encode_level() const { return _encode_level; }
+
+#ifdef BE_TEST
+    size_t num_buffered_bytes_for_test() const;
+    RuntimeProfile::HighWaterMarkCounter* peak_buffer_mem_counter_for_test(int32_t driver_sequence);
+#endif
 
     void attach_query_ctx(const pipeline::QueryContextPtr& query_ctx);
     void attach_observer(RuntimeState* state, pipeline::PipelineObserver* observer) {
@@ -158,7 +165,7 @@ private:
     class PipelineSenderQueue;
     struct Metrics;
 
-    DataStreamRecvr(DataStreamMgr* stream_mgr, RuntimeState* runtime_state, const RowDescriptor& row_desc,
+    DataStreamRecvr(DataStreamMgr* stream_mgr, RuntimeState* runtime_state, const RecordDescriptor& record_desc,
                     const TUniqueId& fragment_instance_id, PlanNodeId dest_node_id, int num_senders, bool is_merging,
                     int total_buffer_limit, std::shared_ptr<QueryStatisticsRecvr> sub_plan_query_statistics_recvr,
                     bool is_pipeline, int32_t degree_of_parallelism, bool keep_order,
@@ -193,8 +200,8 @@ private:
     // exceeds this value
     size_t _total_buffer_limit;
 
-    // Row schema, copied from the caller of CreateRecvr().
-    RowDescriptor _row_desc;
+    // Describes the record the senders produce, used to type the incoming chunks.
+    RecordDescriptor _record_desc;
 
     // True if this reciver merges incoming rows from different senders. Per-sender
     // row batch queues are maintained in this case.

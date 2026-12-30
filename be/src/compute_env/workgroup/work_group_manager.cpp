@@ -15,6 +15,7 @@
 #include "compute_env/workgroup/work_group_manager.h"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "base/metrics.h"
@@ -22,7 +23,7 @@
 #include "base/utility/defer_op.h"
 #include "common/config_exec_flow_fwd.h"
 #include "compute_env/workgroup/pipeline_executor_set.h"
-#include "exec/pipeline/primitives/pipeline_metrics.h"
+#include "exec_primitive/pipeline/primitives/pipeline_metrics.h"
 #include "glog/logging.h"
 #include "runtime/mem_tracker.h"
 
@@ -33,6 +34,54 @@ namespace starrocks::workgroup {
 // ------------------------------------------------------------------------------------
 
 struct WorkGroupMetrics {
+    struct DriverQueueLevelMetrics {
+        std::unique_ptr<IntGauge> accu_time_ns = nullptr;
+        std::unique_ptr<IntAtomicCounter> wait_time_ns = nullptr;
+        std::unique_ptr<IntAtomicCounter> schedule_count = nullptr;
+
+        void begin_update() {
+            _wait_time_ns = _retired_wait_time_ns;
+            _schedule_count = _retired_schedule_count;
+        }
+
+        void collect(const pipeline::DriverQueueLevelStats& stats, bool current_version) {
+            _wait_time_ns = add_counter(_wait_time_ns, stats.wait_time_ns);
+            _schedule_count = add_counter(_schedule_count, stats.schedule_count);
+            if (current_version && accu_time_ns != nullptr) accu_time_ns->set_value(stats.accu_time_ns);
+        }
+
+        void retire(const pipeline::DriverQueueLevelStats& stats) {
+            _retired_wait_time_ns = add_counter(_retired_wait_time_ns, stats.wait_time_ns);
+            _retired_schedule_count = add_counter(_retired_schedule_count, stats.schedule_count);
+        }
+
+        void publish_counters() {
+            // Saturation stays sticky even if a wrapped queue counter later becomes positive again.
+            if (wait_time_ns != nullptr) wait_time_ns->set_value(std::max(wait_time_ns->value(), _wait_time_ns));
+            if (schedule_count != nullptr)
+                schedule_count->set_value(std::max(schedule_count->value(), _schedule_count));
+        }
+
+        // Take over the metrics of `other` that are registered, and keep the others.
+        void move_registered_from(DriverQueueLevelMetrics& other) {
+            if (other.accu_time_ns != nullptr) accu_time_ns = std::move(other.accu_time_ns);
+            if (other.wait_time_ns != nullptr) wait_time_ns = std::move(other.wait_time_ns);
+            if (other.schedule_count != nullptr) schedule_count = std::move(other.schedule_count);
+        }
+
+    private:
+        static int64_t add_counter(int64_t total, int64_t value) {
+            constexpr auto max = std::numeric_limits<int64_t>::max();
+            // A negative cumulative queue counter has wrapped. Keep the exported total in range too.
+            return value < 0 || value > max - total ? max : total + value;
+        }
+
+        int64_t _retired_wait_time_ns = 0;
+        int64_t _retired_schedule_count = 0;
+        int64_t _wait_time_ns = 0;
+        int64_t _schedule_count = 0;
+    };
+
     int128_t group_unique_id;
 
     std::unique_ptr<DoubleGauge> cpu_limit = nullptr;
@@ -50,6 +99,20 @@ struct WorkGroupMetrics {
     std::unique_ptr<DoubleGauge> inuse_cpu_cores = nullptr;
     int64_t timestamp_ns = 0;
     int64_t cpu_runtime_ns = 0;
+
+    // Indexed by the level of the driver queue.
+    std::vector<DriverQueueLevelMetrics> driver_queue_levels;
+
+    void collect_driver_queue_stats(const WorkGroupPtr& wg, bool retire = false) {
+        const auto stats = wg->driver_sched_entity()->queue()->level_stats();
+        for (size_t level = 0; level < driver_queue_levels.size() && level < stats.size(); ++level) {
+            if (retire) {
+                driver_queue_levels[level].retire(stats[level]);
+            } else {
+                driver_queue_levels[level].collect(stats[level], group_unique_id == wg->unique_id());
+            }
+        }
+    }
 };
 
 // ------------------------------------------------------------------------------------
@@ -70,13 +133,26 @@ WorkGroupManager::WorkGroupManager(PipelineExecutorSetConfig executors_manager_c
     DCHECK(_driver_queue_factory != nullptr);
 }
 
-WorkGroupManager::~WorkGroupManager() = default;
+WorkGroupManager::~WorkGroupManager() {
+    std::unique_lock write_lock(_mutex);
+    unregister_default_workgroup_unlocked();
+}
 
 void WorkGroupManager::destroy() {
     std::unique_lock write_lock(_mutex);
 
+    unregister_default_workgroup_unlocked();
     update_metrics_unlocked();
+    for (const auto& [_, wg] : _workgroups) {
+        auto it = _wg_metrics.find(wg->name());
+        if (it != _wg_metrics.end()) it->second->collect_driver_queue_stats(wg, true);
+    }
     _workgroups.clear();
+}
+
+void WorkGroupManager::publish_default_workgroup(const WorkGroupPtr& wg) {
+    _previous_default_workgroup = WorkGroup::default_workgroup();
+    WorkGroup::set_default_workgroup(wg);
 }
 
 WorkGroupPtr WorkGroupManager::add_workgroup(const WorkGroupPtr& wg) {
@@ -166,6 +242,25 @@ void WorkGroupManager::add_metrics_unlocked(const WorkGroupPtr& wg, UniqueLockTy
                 _metrics->register_metric("resource_group_bigquery_count", MetricLabels().add("name", wg->name()),
                                           resource_group_bigquery_count.get());
 
+        // accumulated time and ready wait of each driver queue level
+        auto register_or_reset = [this](const std::string& name, const MetricLabels& labels, auto& metric) {
+            if (!_metrics->register_metric(name, labels, metric.get())) {
+                metric.reset();
+            }
+        };
+        std::vector<WorkGroupMetrics::DriverQueueLevelMetrics> driver_queue_levels(
+                wg->driver_sched_entity()->queue()->level_stats().size());
+        for (size_t level = 0; level < driver_queue_levels.size(); ++level) {
+            const auto labels = MetricLabels().add("name", wg->name()).add("level", std::to_string(level));
+            auto& level_metrics = driver_queue_levels[level];
+            level_metrics.accu_time_ns = std::make_unique<IntGauge>(MetricUnit::NANOSECONDS);
+            register_or_reset("resource_group_driver_queue_level_accu_time_ns", labels, level_metrics.accu_time_ns);
+            level_metrics.wait_time_ns = std::make_unique<IntAtomicCounter>(MetricUnit::NANOSECONDS);
+            register_or_reset("resource_group_driver_queue_level_wait_time_ns", labels, level_metrics.wait_time_ns);
+            level_metrics.schedule_count = std::make_unique<IntAtomicCounter>(MetricUnit::NOUNIT);
+            register_or_reset("resource_group_driver_queue_level_schedule_count", labels, level_metrics.schedule_count);
+        }
+
         unique_lock.lock();
         auto it = _wg_metrics.find(wg->name());
         if (it == _wg_metrics.end()) {
@@ -191,6 +286,10 @@ void WorkGroupManager::add_metrics_unlocked(const WorkGroupPtr& wg, UniqueLockTy
         if (concurrency_registered)
             wg_metrics->concurrency_overflow_count = std::move(resource_group_concurrency_overflow);
         if (bigquery_registered) wg_metrics->bigquery_count = std::move(resource_group_bigquery_count);
+        wg_metrics->driver_queue_levels.resize(driver_queue_levels.size());
+        for (size_t level = 0; level < driver_queue_levels.size(); ++level) {
+            wg_metrics->driver_queue_levels[level].move_registered_from(driver_queue_levels[level]);
+        }
     }
     _wg_metrics[wg->name()]->group_unique_id = wg->unique_id();
 }
@@ -203,6 +302,9 @@ static double _calculate_ratio(int64_t curr_value, int64_t sum_value) {
 }
 
 void WorkGroupManager::update_metrics_unlocked() {
+    for (auto& [_, wg_metrics] : _wg_metrics) {
+        for (auto& level_metrics : wg_metrics->driver_queue_levels) level_metrics.begin_update();
+    }
     int64_t sum_cpu_runtime_ns = 0;
     int64_t sum_scan_runtime_ns = 0;
     int64_t sum_connector_scan_runtime_ns = 0;
@@ -214,6 +316,10 @@ void WorkGroupManager::update_metrics_unlocked() {
         sum_cpu_runtime_ns += wg->driver_sched_entity()->growth_runtime_ns();
         sum_scan_runtime_ns += wg->scan_sched_entity()->growth_runtime_ns();
         sum_connector_scan_runtime_ns += wg->connector_scan_sched_entity()->growth_runtime_ns();
+
+        // Include draining versions as well as the current queue. Removed queues are kept in the retired base.
+        auto it = _wg_metrics.find(wg->name());
+        if (it != _wg_metrics.end()) it->second->collect_driver_queue_stats(wg);
     }
     DeferOp mark_last_runtime_op([this] {
         for (const auto& [_, wg] : _workgroups) {
@@ -270,7 +376,11 @@ void WorkGroupManager::update_metrics_unlocked() {
             wg_metrics->concurrency_overflow_count->set_value(0);
             wg_metrics->bigquery_count->set_value(0);
             wg_metrics->inuse_cpu_cores->set_value(0);
+            for (auto& level_metrics : wg_metrics->driver_queue_levels) {
+                if (level_metrics.accu_time_ns != nullptr) level_metrics.accu_time_ns->set_value(0);
+            }
         }
+        for (auto& level_metrics : wg_metrics->driver_queue_levels) level_metrics.publish_counters();
     }
 }
 
@@ -290,6 +400,15 @@ WorkGroupPtr WorkGroupManager::get_default_workgroup_unlocked() {
     return _workgroups.at(unique_id);
 }
 
+void WorkGroupManager::unregister_default_workgroup_unlocked() {
+    const auto unique_id = WorkGroup::create_unique_id(WorkGroup::DEFAULT_VERSION, WorkGroup::DEFAULT_WG_ID);
+    const auto it = _workgroups.find(unique_id);
+    if (it != _workgroups.end()) {
+        WorkGroup::unset_default_workgroup(it->second.get(), _previous_default_workgroup.lock());
+    }
+    _previous_default_workgroup.reset();
+}
+
 WorkGroupPtr WorkGroupManager::get_default_mv_workgroup() {
     std::shared_lock read_lock(_mutex);
     auto unique_id = WorkGroup::create_unique_id(WorkGroup::DEFAULT_MV_VERSION, WorkGroup::DEFAULT_MV_WG_ID);
@@ -305,6 +424,9 @@ void WorkGroupManager::apply(const std::vector<TWorkGroupOp>& ops) {
     while (it != _workgroup_expired_versions.end()) {
         auto wg_it = _workgroups.find(*it);
         if (wg_it != _workgroups.end() && wg_it->second->is_removable()) {
+            // Preserve the final increments even if the queue was not scraped since its last execution.
+            auto metrics_it = _wg_metrics.find(wg_it->second->name());
+            if (metrics_it != _wg_metrics.end()) metrics_it->second->collect_driver_queue_stats(wg_it->second, true);
             const auto id = wg_it->second->id();
             const auto version = wg_it->second->version();
             const auto mem_pool = wg_it->second->mem_pool();
@@ -517,8 +639,10 @@ DefaultWorkGroupInitialization::DefaultWorkGroupInitialization(WorkGroupManager*
                                                                int64_t max_executor_threads)
         : _workgroup_manager(workgroup_manager), _max_executor_threads(max_executor_threads) {
     DCHECK(_workgroup_manager != nullptr);
-    auto default_wg = create_default_workgroup();
-    _workgroup_manager->add_workgroup(default_wg);
+    auto default_wg = _workgroup_manager->add_workgroup(create_default_workgroup());
+    // Publish the default workgroup process-wide so ComputeEnv-layer code (e.g. the spill
+    // framework) can resolve a nullptr workgroup to the default without the ExecEnv singleton.
+    _workgroup_manager->publish_default_workgroup(default_wg);
 
     auto default_mv_wg = create_default_mv_workgroup();
     _workgroup_manager->add_workgroup(default_mv_wg);

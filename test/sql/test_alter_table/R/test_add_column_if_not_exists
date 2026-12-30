@@ -1,0 +1,104 @@
+-- name: test_add_column_if_not_exists
+CREATE DATABASE test_add_column_if_not_exists_${uuid0};
+-- result:
+-- !result
+USE test_add_column_if_not_exists_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+    k INT NOT NULL,
+    existing INT DEFAULT "5"
+) DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t(k) VALUES (1);
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN IF NOT EXISTS Existing BIGINT DEFAULT "99" FIRST;
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN IF NOT EXISTS a INT DEFAULT "7" AFTER k;
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN IF NOT EXISTS A BIGINT DEFAULT "99" FIRST;
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN IF NOT EXISTS (
+    existing INT DEFAULT "99", b INT DEFAULT "8", c INT DEFAULT "9", B BIGINT DEFAULT "88"
+);
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+-- !result
+ALTER TABLE t
+    ADD COLUMN IF NOT EXISTS d INT DEFAULT "10" AFTER b,
+    ADD COLUMN IF NOT EXISTS D BIGINT DEFAULT "11" FIRST,
+    ADD COLUMN IF NOT EXISTS existing BIGINT DEFAULT "12" AFTER k;
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN IF NOT EXISTS (
+    existing INT DEFAULT "99", b INT DEFAULT "8", c INT DEFAULT "9", B BIGINT DEFAULT "88"
+);
+-- result:
+-- !result
+ALTER TABLE t
+    ADD COLUMN IF NOT EXISTS d INT DEFAULT "10" AFTER b,
+    ADD COLUMN IF NOT EXISTS D BIGINT DEFAULT "11" FIRST,
+    ADD COLUMN IF NOT EXISTS existing BIGINT DEFAULT "12" AFTER k;
+-- result:
+-- !result
+INSERT INTO t(k) VALUES (2);
+-- result:
+-- !result
+SELECT COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION
+FROM information_schema.columns
+WHERE TABLE_SCHEMA = 'test_add_column_if_not_exists_${uuid0}' AND TABLE_NAME = 't'
+ORDER BY ORDINAL_POSITION;
+-- result:
+k	int	1
+a	int	2
+existing	int	3
+b	int	4
+d	int	5
+c	int	6
+-- !result
+SELECT k, existing, a, b, c, d FROM t ORDER BY k;
+-- result:
+1	5	7	8	9	10
+2	5	7	8	9	10
+-- !result
+ALTER TABLE t ADD COLUMN existing INT;
+-- result:
+[REGEX].*already exists.*
+-- !result
+ALTER TABLE t ADD COLUMN IF NOT EXISTS existing INT DEFAULT "invalid";
+-- result:
+[REGEX].*Column definition is wrong.*
+-- !result
+ALTER TABLE t ADD COLUMN IF NOT EXISTS existing INT AFTER missing_column;
+-- result:
+[REGEX].*Column\[missing_column\] does not found.*
+-- !result
+ALTER TABLE t ADD COLUMN IF NOT EXISTS existing INT PROPERTIES ("bloom_filter_columns" = "k");
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN IF NOT EXISTS existing INT PROPERTIES ("bloom_filter_columns" = "k");
+-- result:
+-- !result
+SELECT k, existing, a, b, c, d FROM t ORDER BY k;
+-- result:
+1	5	7	8	9	10
+2	5	7	8	9	10
+-- !result
+DROP DATABASE test_add_column_if_not_exists_${uuid0};
+-- result:
+-- !result

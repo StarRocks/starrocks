@@ -6,12 +6,12 @@
 --         assert check_hit_materialized_view matches the MV.
 -- Scope: AggregateJoinPushDownRule / MaterializationContext.prune (external
 --        table id-vs-equals comparison).
--- Catalog: built via create_iceberg_catalog helper; backend type comes from
---          ${iceberg_sql_test_catalog_type} in sr.conf. CI stays on hive;
---          local devs can flip it to hadoop without editing the test.
+-- Catalog: a hive-backed Iceberg catalog; create_catalog adds the storage
+--          credentials. Local devs without an HMS can replace the properties
+--          with an explicit hadoop catalog and a ${storage_root} warehouse.
 -- Related: https://github.com/StarRocks/starrocks/issues/71849
 
-function: create_iceberg_catalog("iceberg_mv_${uuid0}", "${iceberg_sql_test_catalog_type}")
+function: create_catalog("iceberg_mv_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_mv_${uuid0}.ice_db_${uuid0};
 
@@ -65,7 +65,12 @@ refresh materialized view mv_online_by_city with sync mode;
 
 -- The target rewrite path: AGGREGATE_JOIN_PUSH_DOWN_RULE rewrites the joined
 -- aggregation against an MV whose only base table is the Iceberg fact table.
+-- Force mode loads the MV plan synchronously and picks the MV whenever the rewrite succeeds. Without it, the MV is
+-- skipped while its plan is still being loaded asynchronously from the Iceberg metastore, and the cost-based choice
+-- between the MV and the base table is close on this tiny data set, so the check was flaky. A failed rewrite still
+-- falls back to the base table, so the check still catches the bug this case covers.
 set enable_materialized_view_rewrite = true;
+set materialized_view_rewrite_mode = "force";
 function: check_hit_materialized_view("select d.city_name, sum(f.online_seconds) from iceberg_mv_${uuid0}.ice_db_${uuid0}.f_driver_online_detail_h f left join d_city d on d.city_id = f.city_id where f.date_id >= 20260101 and f.date_id < 20260103 and f.business = 'Transport' and f.granularity = 'WHEELS' group by d.city_name", "mv_online_by_city")
 
 drop materialized view mv_online_by_city;

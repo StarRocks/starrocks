@@ -27,6 +27,7 @@ import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.ScanNode;
 import com.starrocks.planner.StreamLoadPlanner;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.CoordinatorPreprocessor;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.QeProcessorImpl;
 import com.starrocks.qe.QueryStatisticsItem;
@@ -42,6 +43,7 @@ import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.TLoadJobType;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TPlanFragmentExecParams;
+import com.starrocks.thrift.TQueryGlobals;
 import com.starrocks.thrift.TQueryOptions;
 import com.starrocks.thrift.TQueryType;
 import com.starrocks.thrift.TUniqueId;
@@ -56,6 +58,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -145,6 +148,46 @@ public class JobSpecTest extends SchedulerTestBase {
         Assertions.assertEquals(LOAD_RESOURCE_GROUP, jobSpec.getResourceGroup());
     }
 
+    @Test
+    public void testQueryGlobalsWithCstTimeZone() throws Exception {
+        String prevTimeZone = connectContext.getSessionVariable().getTimeZone();
+        try {
+            connectContext.executeSql("SET time_zone = 'CST'");
+            Assertions.assertEquals("CST", connectContext.getSessionVariable().getTimeZone());
+
+            ExecPlan execPlan = getExecPlan("select * from lineitem");
+            connectContext.setExecutionId(new TUniqueId(2, 4));
+            DefaultCoordinator coordinator = COORDINATOR_FACTORY.createQueryScheduler(
+                    connectContext, execPlan.getFragments(), execPlan.getScanNodes(),
+                    new DescriptorTable().toThrift(), execPlan);
+            Assertions.assertEquals("Asia/Shanghai", coordinator.getJobSpec().getQueryGlobals().getTime_zone());
+        } finally {
+            connectContext.getSessionVariable().setTimeZone(prevTimeZone);
+        }
+    }
+
+    @Test
+    public void testGenQueryGlobalsTimeZone() {
+        Instant startTime = Instant.parse("2026-07-01T20:00:00Z");
+
+        // CST stands for Asia/Shanghai, not America/Chicago.
+        assertQueryGlobals(startTime, "CST", "Asia/Shanghai", "2026-07-02 04:00:00");
+
+        // Other time zones are sent to the BE as they are.
+        assertQueryGlobals(startTime, "PRC", "PRC", "2026-07-02 04:00:00");
+        assertQueryGlobals(startTime, "America/Chicago", "America/Chicago", "2026-07-01 15:00:00");
+        assertQueryGlobals(startTime, "+05:30", "+05:30", "2026-07-02 01:30:00");
+        assertQueryGlobals(startTime, "UTC", "UTC", "2026-07-01 20:00:00");
+    }
+
+    private static void assertQueryGlobals(Instant startTime, String timezone, String expectedTimeZone,
+                                           String expectedNowString) {
+        TQueryGlobals queryGlobals = CoordinatorPreprocessor.genQueryGlobals(startTime, timezone);
+        Assertions.assertEquals(expectedTimeZone, queryGlobals.getTime_zone());
+        Assertions.assertEquals(expectedNowString, queryGlobals.getNow_string());
+        Assertions.assertEquals(startTime.toEpochMilli(), queryGlobals.getTimestamp_ms());
+    }
+
     /**
      * Mock {@link ResourceGroupMgr#chooseResourceGroup(ConnectContext, ResourceGroupClassifier.QueryType, Set)}.
      */
@@ -202,7 +245,6 @@ public class JobSpecTest extends SchedulerTestBase {
     @Test
     public void testFromBrokerLoadJobSpec() throws Exception {
         // Prepare input arguments.
-        String sql = "insert into lineitem select * from lineitem";
 
         long loadJobId = 1L;
         TUniqueId queryId = new TUniqueId(2, 3);
@@ -270,7 +312,6 @@ public class JobSpecTest extends SchedulerTestBase {
     @Test
     public void testFromStreamLoadJobSpec() throws Exception {
         // Prepare input arguments.
-        String sql = "insert into lineitem select * from lineitem";
 
         long loadJobId = 1L;
         TUniqueId queryId = new TUniqueId(2, 3);
@@ -406,6 +447,25 @@ public class JobSpecTest extends SchedulerTestBase {
         Assertions.assertNull(jobSpec.getResourceGroup());
         Assertions.assertFalse(jobSpec.getQueryOptions().isSetEnable_profile());
         Assertions.assertFalse(coordinator.isEnableLoadProfile());
+    }
+
+    // A cancelled sync stream load clears its external resources on a cleanup thread. With null scan nodes that threw
+    // an NPE, which killed the thread and, the cleanup being marked done already, left the resources uncleared.
+    @Test
+    public void testSyncStreamLoadClearsExternalResources(@Mocked StreamLoadPlanner planner) throws Exception {
+        new Expectations(planner) {
+            {
+                planner.getExecPlanFragmentParams();
+                result = new TExecPlanFragmentParams().setParams(
+                        new TPlanFragmentExecParams().setFragment_instance_id(new TUniqueId(2, 3)));
+                planner.getConnectContext();
+                result = new ConnectContext();
+            }
+        };
+
+        DefaultCoordinator coordinator = COORDINATOR_FACTORY.createSyncStreamLoadScheduler(planner, new TNetworkAddress());
+        coordinator.clearExternalResources();
+        Assertions.assertTrue(coordinator.getJobSpec().getScanNodes().isEmpty());
     }
 
     @Test

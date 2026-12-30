@@ -115,7 +115,7 @@ public:
             _bitmap->add(value);
             break;
         case SET:
-            if (_set->size() < 32) {
+            if (_set->size() < kMaxSetSize) {
                 _set->insert(value);
             } else {
                 _from_set_to_bitmap();
@@ -228,6 +228,8 @@ public:
     }
 
 private:
+    static constexpr size_t kMaxSetSize = 32;
+
     void _from_bitmap_to_smaller_type();
     void _from_set_to_bitmap();
 
@@ -269,9 +271,12 @@ public:
     uint64_t offset() { return _offset; }
     void set_offset(uint64_t offset) { _offset = offset; }
 
-private:
-    uint64_t _remain_rows() const { return _cardinality - _offset; }
+    // How many values of the bitmap this iterator has not returned yet. Public so that a caller
+    // slicing one bitmap across several batches can close the row out as soon as it is exhausted,
+    // instead of having to call next_batch() one more time and get zero back.
+    uint64_t remain_rows() const { return _cardinality - _offset; }
 
+private:
     const BitmapValue* _bitmap = nullptr;
     uint64_t _offset = 0;
     uint64_t _cardinality = 0;

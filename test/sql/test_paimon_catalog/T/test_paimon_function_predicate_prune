@@ -1,0 +1,38 @@
+-- name: test_paimon_function_predicate_prune
+-- description: The Paimon predicate converter only takes plain column comparisons. A predicate on a function of a
+-- DATE column prunes on the range it implies (year(dt) = 2026 becomes a range on dt), and any other deterministic
+-- predicate over partition columns, such as concat(y, m, d) = ..., is folded per split partition; a NULL partition
+-- value is kept, and the predicate is still evaluated on the rows.
+function: create_paimon_ddl_catalog("paimon_fn_${uuid0}", "${uuid0}")
+set paimon_reader_mode = 'native';
+create database paimon_fn_${uuid0}.fn_db;
+create table paimon_fn_${uuid0}.fn_db.t1 (k int, y varchar(8), m varchar(8), d varchar(8)) partition by (y, m, d) properties ('bucket'='-1', 'file.format'='parquet');
+insert into paimon_fn_${uuid0}.fn_db.t1 values (1, '2026', '09', '01'), (2, '2026', '09', '02'), (3, '2026', '10', '01'), (4, '2025', '09', '01'), (5, null, '09', '01');
+create table paimon_fn_${uuid0}.fn_db.t2 (k int, dt date) partition by (dt) properties ('bucket'='-1', 'file.format'='parquet');
+insert into paimon_fn_${uuid0}.fn_db.t2 values (1, '2025-12-31'), (2, '2026-01-01'), (3, '2026-06-15'), (4, '2026-12-31'), (5, '2027-01-01');
+
+select k from paimon_fn_${uuid0}.fn_db.t1 where cast(concat(y, m, d) as int) = 20260901 order by k;
+function: assert_explain_contains("select * from paimon_fn_${uuid0}.fn_db.t1 where cast(concat(y, m, d) as int) = 20260901", "partitions=2/5")
+select k from paimon_fn_${uuid0}.fn_db.t1 where concat(y, '-', m, '-', d) in ('2026-09-02', '2025-09-01') order by k;
+function: assert_explain_contains("select * from paimon_fn_${uuid0}.fn_db.t1 where concat(y, '-', m, '-', d) in ('2026-09-02', '2025-09-01')", "partitions=3/5")
+select k from paimon_fn_${uuid0}.fn_db.t2 where year(dt) = 2026 order by k;
+function: assert_explain_contains("select * from paimon_fn_${uuid0}.fn_db.t2 where year(dt) = 2026", "partitions=3/5")
+select k from paimon_fn_${uuid0}.fn_db.t2 where date_trunc('month', dt) = '2026-06-01' order by k;
+function: assert_explain_contains("select * from paimon_fn_${uuid0}.fn_db.t2 where date_trunc('month', dt) = '2026-06-01'", "partitions=1/5")
+
+-- control: without function predicate pruning every partition is read, and the result is the same
+set enable_paimon_function_predicate_pruning = false;
+select k from paimon_fn_${uuid0}.fn_db.t1 where cast(concat(y, m, d) as int) = 20260901 order by k;
+function: assert_explain_contains("select * from paimon_fn_${uuid0}.fn_db.t1 where cast(concat(y, m, d) as int) = 20260901", "partitions=5/5")
+select k from paimon_fn_${uuid0}.fn_db.t2 where year(dt) = 2026 order by k;
+function: assert_explain_contains("select * from paimon_fn_${uuid0}.fn_db.t2 where year(dt) = 2026", "partitions=5/5")
+set enable_paimon_function_predicate_pruning = true;
+
+CLEANUP {
+  set catalog default_catalog;
+  set enable_paimon_function_predicate_pruning = true;
+  drop table if exists paimon_fn_${paimon_ddl_warehouse_id}.fn_db.t1;
+  drop table if exists paimon_fn_${paimon_ddl_warehouse_id}.fn_db.t2;
+  drop database if exists paimon_fn_${paimon_ddl_warehouse_id}.fn_db;
+  drop catalog if exists paimon_fn_${paimon_ddl_warehouse_id};
+} END CLEANUP

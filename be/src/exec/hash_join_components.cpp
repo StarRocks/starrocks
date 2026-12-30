@@ -17,6 +17,7 @@
 #include <deque>
 #include <memory>
 #include <numeric>
+#include <utility>
 
 #include "column/vectorized_fwd.h"
 #include "common/config_exec_flow_fwd.h"
@@ -138,6 +139,8 @@ public:
     }
 
     size_t size() const { return _chunks.size(); }
+
+    const std::deque<ChunkPtr>& chunks() const { return _chunks; }
 
     bool is_empty() const { return _chunks.empty() || _chunks.front()->is_empty(); }
 
@@ -364,6 +367,7 @@ void PartitionedHashJoinProberImpl::reset(RuntimeState* runtime_state) {
     }
     _partition_input_channels.clear();
     _mem_tracker.release(_mem_tracker.consumption());
+    _partition_input_channels.resize(_probers.size(), PartitionChunkChannel(&_mem_tracker));
     _all_input_finished = false;
     _remain_partition_idx = 0;
 }
@@ -437,6 +441,36 @@ ChunkPtr SingleHashJoinBuilder::convert_to_spill_schema(const ChunkPtr& chunk) c
 
 enum class CacheLevel { L2, L3, MEMORY };
 
+// Creates the builder and its hash table on the first -> access. ht_mem_usage() and close() never do, so polling
+// memory while the build side buffers does not create the partition hash tables.
+class LazySingleHashJoinBuilder {
+public:
+    LazySingleHashJoinBuilder(HashJoiner* hash_joiner, const HashTableParam* param)
+            : _hash_joiner(hash_joiner), _param(param) {}
+    explicit LazySingleHashJoinBuilder(std::unique_ptr<SingleHashJoinBuilder> builder) : _builder(std::move(builder)) {}
+
+    SingleHashJoinBuilder* operator->() const {
+        if (_builder == nullptr) {
+            _builder = std::make_unique<SingleHashJoinBuilder>(*_hash_joiner);
+            _builder->create(*_param);
+        }
+        return _builder.get();
+    }
+
+    int64_t ht_mem_usage() const { return _builder == nullptr ? 0 : _builder->ht_mem_usage(); }
+
+    void close() {
+        if (_builder != nullptr) {
+            _builder->close();
+        }
+    }
+
+private:
+    HashJoiner* _hash_joiner = nullptr;
+    const HashTableParam* _param = nullptr;
+    mutable std::unique_ptr<SingleHashJoinBuilder> _builder;
+};
+
 class AdaptivePartitionHashJoinBuilder final : public HashJoinBuilder {
 public:
     explicit AdaptivePartitionHashJoinBuilder(HashJoiner& hash_joiner);
@@ -491,7 +525,9 @@ private:
     bool _need_partition_join_for_append(size_t ht_num_rows) const;
 
 private:
-    std::vector<std::unique_ptr<SingleHashJoinBuilder>> _builders;
+    std::vector<LazySingleHashJoinBuilder> _builders;
+    // The lazy builders point at this copy.
+    HashTableParam _hash_table_param;
 
     // Split append chunk into two stages:
     // - BUFFERING: buffers chunks without partitioning until the number of rows exceeds _partition_join_l2_max_rows or _partition_join_l3_max_rows.
@@ -571,12 +607,10 @@ size_t AdaptivePartitionHashJoinBuilder::_estimate_hash_table_probing_bytes_per_
     }
 
     // 3. output bytes
-    for (auto* tuple : param.build_row_desc->tuple_descriptors()) {
-        for (const auto* slot : tuple->slots()) {
-            if (param.build_output_slots.empty() || param.build_output_slots.contains(slot->id())) {
-                estimated_each_row += get_size_of_fixed_length_type(slot->type().type);
-                estimated_each_row += type_estimated_overhead_bytes(slot->type().type);
-            }
+    for (auto* slot : param.build_record_desc->slots()) {
+        if (param.build_output_slots.empty() || param.build_output_slots.contains(slot->id())) {
+            estimated_each_row += get_size_of_fixed_length_type(slot->type().type);
+            estimated_each_row += type_estimated_overhead_bytes(slot->type().type);
         }
     }
 
@@ -588,11 +622,9 @@ size_t AdaptivePartitionHashJoinBuilder::_estimate_probe_row_bytes(const HashTab
     size_t size = 0;
 
     // shuffling probe bytes
-    for (auto* tuple : param.probe_row_desc->tuple_descriptors()) {
-        for (const auto* slot : tuple->slots()) {
-            size += get_size_of_fixed_length_type(slot->type().type);
-            size += type_estimated_overhead_bytes(slot->type().type);
-        }
+    for (auto* slot : param.probe_record_desc->slots()) {
+        size += get_size_of_fixed_length_type(slot->type().type);
+        size += type_estimated_overhead_bytes(slot->type().type);
     }
 
     return std::max<size_t>(size, 1);
@@ -707,15 +739,15 @@ void AdaptivePartitionHashJoinBuilder::create(const HashTableParam& param) {
     if (_partition_num > 1) {
         _partition_input_channels.resize(_partition_num, PartitionChunkChannel(&_mem_tracker));
     }
+    _hash_table_param = param;
     for (size_t i = 0; i < _partition_num; ++i) {
-        _builders.emplace_back(std::make_unique<SingleHashJoinBuilder>(_hash_joiner));
-        _builders.back()->create(param);
+        _builders.emplace_back(&_hash_joiner, &_hash_table_param);
     }
 }
 
 void AdaptivePartitionHashJoinBuilder::close() {
-    for (const auto& builder : _builders) {
-        builder->close();
+    for (auto& builder : _builders) {
+        builder.close();
     }
     _builders.clear();
     _partition_input_channels.clear();
@@ -777,7 +809,7 @@ size_t AdaptivePartitionHashJoinBuilder::get_output_build_column_count() const {
 
 int64_t AdaptivePartitionHashJoinBuilder::ht_mem_usage() const {
     return std::accumulate(_builders.begin(), _builders.end(), 0L,
-                           [](int64_t sum, const auto& builder) { return sum + builder->ht_mem_usage(); });
+                           [](int64_t sum, const auto& builder) { return sum + builder.ht_mem_usage(); });
 }
 
 Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeState* state) {
@@ -789,17 +821,32 @@ Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeSta
                   << "[partition_join_l3_max_rows=" << _partition_join_l3_max_rows << "] "
                   << "[hash_table_row_count=" << hash_table_row_count() << "] ";
 
-    // merge all partition data to the first partition
+    // Merge all partition data to the first partition. Free each source as soon as it is copied, so that the build side
+    // is not held twice.
     if (_stage == Stage::BUFFERING) {
+        TRY_CATCH_BAD_ALLOC(_builders[0]->hash_table().reserve_build_rows(_unpartition_chunks));
         _mem_tracker.set(0);
-        for (const auto& unpartition_chunk : _unpartition_chunks) {
+        auto unpartition_chunks = std::exchange(_unpartition_chunks, {});
+        for (auto& unpartition_chunk : unpartition_chunks) {
             RETURN_IF_ERROR(_builders[0]->do_append_chunk(state, unpartition_chunk));
+            unpartition_chunk.reset();
         }
-        _unpartition_chunks.clear();
     } else {
+        {
+            std::vector<ChunkPtr> chunks;
+            for (size_t i = 0; i < _builders.size(); ++i) {
+                if (i != 0) {
+                    chunks.push_back(_builders[i]->hash_table().get_build_chunk());
+                }
+                const auto& channel_chunks = _partition_input_channels[i].chunks();
+                chunks.insert(chunks.end(), channel_chunks.begin(), channel_chunks.end());
+            }
+            TRY_CATCH_BAD_ALLOC(_builders[0]->hash_table().reserve_build_rows(chunks));
+        }
         for (size_t i = 0; i < _builders.size(); ++i) {
             if (i != 0) {
                 _builders[0]->hash_table().merge_ht(_builders[i]->hash_table());
+                _builders[i].close();
             }
             auto& channel = _partition_input_channels[i];
             while (!channel.is_empty()) {
@@ -808,7 +855,7 @@ Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeSta
         }
         _partition_input_channels.clear();
     }
-    _builders.resize(1);
+    _builders.erase(_builders.begin() + 1, _builders.end());
 
     _partition_num = 1;
     COUNTER_SET(_hash_joiner.build_metrics().partition_nums, static_cast<int64_t>(1));
@@ -819,10 +866,11 @@ Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeSta
 Status AdaptivePartitionHashJoinBuilder::_transfer_to_appending_stage(RuntimeState* state) {
     _stage = Stage::APPENDING;
     _mem_tracker.set(0); // All the buffered chunks are moved to the partition builders, so clear the memory tracker.
-    for (const auto& unpartition_chunk : _unpartition_chunks) {
+    auto unpartition_chunks = std::exchange(_unpartition_chunks, {});
+    for (auto& unpartition_chunk : unpartition_chunks) {
         RETURN_IF_ERROR(_append_chunk_to_partitions(state, unpartition_chunk));
+        unpartition_chunk.reset();
     }
-    _unpartition_chunks.clear();
 
     return Status::OK();
 }
@@ -1020,8 +1068,9 @@ void AdaptivePartitionHashJoinBuilder::clone_readable(HashJoinBuilder* other_bui
     other->_partition_join_l3_max_rows = _partition_join_l3_max_rows;
     other->_ready = _ready;
     for (size_t i = 0; i < _partition_num; ++i) {
-        other->_builders.emplace_back(std::make_unique<SingleHashJoinBuilder>(_hash_joiner));
-        _builders[i]->clone_readable(other->_builders[i].get());
+        auto readable_builder = std::make_unique<SingleHashJoinBuilder>(_hash_joiner);
+        _builders[i]->clone_readable(readable_builder.get());
+        other->_builders.emplace_back(std::move(readable_builder));
     }
 }
 

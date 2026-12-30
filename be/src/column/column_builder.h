@@ -34,6 +34,7 @@ public:
 
     ColumnBuilder(int32_t chunk_size) {
         static_assert(!lt_is_decimal<Type>, "Not support Decimal32/64/128 types");
+        static_assert(!lt_is_geo<Type>, "GEO columns need a descriptor: use ColumnBuilder(chunk_size, descriptor)");
         _has_null = false;
         _column = RunTimeColumnType<Type>::create();
         _null_column = NullColumn::create();
@@ -41,6 +42,7 @@ public:
     }
 
     ColumnBuilder(int32_t chunk_size, int precision, int scale) {
+        static_assert(!lt_is_geo<Type>, "GEO columns need a descriptor: use ColumnBuilder(chunk_size, descriptor)");
         _has_null = false;
         _column = RunTimeColumnType<Type>::create();
         _null_column = NullColumn::create();
@@ -53,6 +55,16 @@ public:
             raw_column->set_precision(precision);
             raw_column->set_scale(scale);
         }
+    }
+
+    // A GeoColumn carries the column's GEO type (logical type, edges, CRS, SRID), which a default-constructed
+    // one lacks, so GEO builders take it explicitly. Values are appended as WKB slices.
+    ColumnBuilder(int32_t chunk_size, GeoColumnDescriptor descriptor) {
+        static_assert(lt_is_geo<Type>, "Only GEO columns take a GeoColumnDescriptor");
+        _has_null = false;
+        _column = DataColumn::create(std::move(descriptor));
+        _null_column = NullColumn::create();
+        reserve(chunk_size);
     }
 
     ColumnBuilder(DataColumnMutablePtr&& column, NullColumnMutablePtr&& null_column, bool has_null)
@@ -114,6 +126,27 @@ public:
         return NullableColumn::create(std::move(*_column).mutate(), std::move(*_null_column).mutate());
     }
 
+    // Same result as build_nullable_column(), without its copy: mutate() clones both columns while
+    // enable_cow_optimization is off (the default), although the builder is their only owner. This hands them over
+    // instead, and leaves the builder empty; do not use it afterwards.
+    // Only the columns themselves are handed over: their subcolumns still go through mutate(), so a VARIANT column's
+    // subcolumns are copied as before. A JSON column built here has none, since it only gets flat columns on reads.
+    MutableColumnPtr release_nullable_column() && {
+        return NullableColumn::create(_release<DataColumn>(_column), _release<NullColumn>(_null_column));
+    }
+
+    // Same result as build(is_const), without its copy; see release_nullable_column() for what is handed over. The
+    // builder must not be used afterwards.
+    MutableColumnPtr release(bool is_const) && {
+        if (is_const) {
+            const size_t size = _column->size();
+            if (_has_null) return ColumnHelper::create_const_null_column(size);
+            return ConstColumn::create(_release<DataColumn>(_column), size);
+        }
+        if (_has_null) return std::move(*this).release_nullable_column();
+        return _release<DataColumn>(_column);
+    }
+
     void reserve(size_t size) {
         _column->reserve(size);
         _null_column->reserve(size);
@@ -129,6 +162,13 @@ public:
     void set_has_null(bool v) { _has_null = v; }
 
 protected:
+    // Column::mutate(Ptr) reuses the column when this was its last reference, whatever enable_cow_optimization says.
+    template <typename T>
+    static MutableColumnPtr _release(typename T::WrappedPtr& column) {
+        typename T::Ptr owned = std::move(static_cast<typename T::Ptr&>(column));
+        return Column::mutate(std::move(owned));
+    }
+
     typename DataColumn::WrappedPtr _column;
     NullColumn::WrappedPtr _null_column;
     bool _has_null;
@@ -148,15 +188,16 @@ public:
     // reserve bytes_size bytes for Bytes. size of offsets
     // and null_column are deterministic, so proper memory
     // room can be allocated, but bytes' size is non-deterministic,
-    // so just reserve moderate memory room. offsets need no
-    // initialization(raw::make_room), because it is overwritten
-    // fully. null_columns should be zero-out(resize), just
-    // slot corresponding to null elements is marked to 1.
+    // so just reserve moderate memory room. Offset slots are initialized so
+    // scalar set() remains promotion-safe even when bytes_size is only an estimate.
+    // null_columns should be zero-out(resize), just slot corresponding to null
+    // elements is marked to 1.
     void resize(size_t num_rows, size_t bytes_size) {
         _column->get_bytes().reserve(bytes_size);
         auto& offsets = _column->get_offset();
-        raw::make_room(&offsets, num_rows + 1);
-        offsets[0] = 0;
+        offsets.ensure_width_for_value(bytes_size);
+        offsets.resize(num_rows + 1, 0);
+        offsets.set(0, 0);
         _null_column->get_data().resize(num_rows);
     }
 
@@ -166,21 +207,21 @@ public:
         Bytes& bytes = _column->get_bytes();
         Offsets& offsets = _column->get_offset();
         NullColumn::Container& nulls = _null_column->get_data();
-        offsets[i + 1] = bytes.size();
+        offsets.set(i + 1, bytes.size());
         nulls[i] = 1;
     }
 
     void append_empty(size_t i) {
         Bytes& bytes = _column->get_bytes();
         Offsets& offsets = _column->get_offset();
-        offsets[i + 1] = bytes.size();
+        offsets.set(i + 1, bytes.size());
     }
 
     void append(uint8_t* begin, uint8_t* end, size_t i) {
         Bytes& bytes = _column->get_bytes();
         Offsets& offsets = _column->get_offset();
         bytes.insert(bytes.end(), begin, end);
-        offsets[i + 1] = bytes.size();
+        offsets.set(i + 1, bytes.size());
     }
     // for concat and concat_ws, several columns are concatenated
     // together into a string, so append must be invoked as many times
@@ -202,7 +243,7 @@ public:
     void append_complete(size_t i) {
         Bytes& bytes = _column->get_bytes();
         Offsets& offsets = _column->get_offset();
-        offsets[i + 1] = bytes.size();
+        offsets.set(i + 1, bytes.size());
     }
 
     // move current ptr backwards for n bytes, used in concat_ws

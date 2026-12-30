@@ -40,6 +40,7 @@ import com.starrocks.sql.ast.expression.CompoundPredicate;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
@@ -74,6 +75,24 @@ class ParserTest {
                 "(select * from skew_tbl where c_custkey_skew = 100) t on abs(c_custkey) = c_custkey_skew;";
         SqlParser.parse(sql, new SessionVariable());
         System.out.println();
+    }
+
+    @Test
+    void testStringLiteralEscapes() {
+        String sql = "select 'a\\nb\\tc\\rd\\be\\0f\\Zg', '\\_\\%', 'a\\qb', 'tail\\\\', "
+                + "'can''t', \"a\"\"b\", 'a\\'b', \"a\\\"b\"";
+        QueryStatement stmt = (QueryStatement) SqlParser.parseSingleStatement(sql, SqlModeHelper.MODE_DEFAULT);
+        SelectRelation select = (SelectRelation) stmt.getQueryRelation();
+        List<String> values = select.getSelectList().getItems().stream()
+                .map(item -> ((StringLiteral) item.getExpr()).getStringValue())
+                .toList();
+        assertEquals(List.of("a\nb\tc\rd\be\0f\032g", "\\_\\%", "aqb", "tail\\", "can't", "a\"b", "a'b", "a\"b"),
+                values);
+    }
+
+    @Test
+    void testStringLiteralDecoderPreservesUnpairedTrailingBackslash() {
+        assertEquals("tail\\", AstBuilderUtils.decodeStringLiteral("'tail\\'"));
     }
 
     @Test
@@ -172,12 +191,13 @@ class ParserTest {
     @Test
     void testNonReservedWords_1() {
         String sql = "select anti, authentication, auto_increment, cancel, distributed, enclose, escape, export," +
-                "host, incremental, minus, nodes, optimizer, privileges, qualify, skip_header, semi, trace, trim_space "
+                "host, incremental, minus, nodes, on_change, optimizer, privileges, qualify, skip_header, " +
+                "semi, trace, trim_space "
                 +
                 "from tbl left anti join t1 on ture left semi join t2 on false full join t3 on true minus select * from tbl";
         SessionVariable sessionVariable = new SessionVariable();
         try {
-            QueryStatement stmt = (QueryStatement) SqlParser.parse(sql, sessionVariable).get(0);
+            SqlParser.parse(sql, sessionVariable).get(0);
         } catch (Exception e) {
             fail("sql should success. errMsg: " + e.getMessage());
         }
@@ -214,6 +234,38 @@ class ParserTest {
                 "select t.`variant` from t",
                 "select cast(c as struct<variant int, other varchar(10)>) from t",
                 "select cast(c as struct<`variant` int, other varchar(10)>) from t");
+        for (String sql : sqls) {
+            try {
+                SqlParser.parse(sql, sessionVariable).get(0);
+            } catch (Exception e) {
+                fail("sql should succeed: " + sql + " errMsg: " + e.getMessage());
+            }
+        }
+    }
+
+    @Test
+    void testFloorCeilAsIdentifier() {
+        // FLOOR and CEIL are non-reserved keywords (the time_slice/date_slice boundary argument).
+        // They must remain usable as ordinary identifiers (column / table names) and must not be
+        // parsed as a UnitBoundary literal in expression position. Regression for:
+        // "class com.starrocks.sql.ast.UnitBoundary cannot be cast to ...ast.expression.Expr".
+        SessionVariable sessionVariable = new SessionVariable();
+        List<String> sqls = Lists.newArrayList(
+                // bare keyword as a column reference (the originally reported failure)
+                "select floor from t",
+                "select ceil from t",
+                "select floor, ceil from t",
+                "select floor + 1 as c from t",
+                "select * from t where floor > 1 and ceil < 2",
+                "select floor as f from t group by floor order by floor",
+                // back-quoted / qualified / as a table name
+                "select `floor` from t",
+                "select t.floor from t",
+                "select * from floor",
+                // the time_slice/date_slice boundary keyword must still parse
+                "select time_slice(th, interval 1 year, floor) from t",
+                "select time_slice(th, interval 1 year, CEIL) from t",
+                "select date_slice(th, interval 1 year, ceil) from t");
         for (String sql : sqls) {
             try {
                 SqlParser.parse(sql, sessionVariable).get(0);
@@ -288,12 +340,10 @@ class ParserTest {
         } catch (Throwable err) {
             Assertions.fail(err.getMessage());
         }
-        try {
-            sessionVariable.setLargeDecimalUnderlyingType("foobar");
-            Assertions.fail();
-        } catch (Throwable error) {
-
-        }
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> sessionVariable.setLargeDecimalUnderlyingType("foobar"));
+        Assertions.assertTrue(error.getMessage()
+                .contains("Legal values of large_decimal_underlying_type are panic|decimal|double"));
     }
 
     @Test
@@ -932,5 +982,44 @@ class ParserTest {
                     exception.getMessage().contains("Unsupported operation alter db properties under external catalog"),
                     exception.getMessage());
         }
+    }
+
+    @Test
+    public void testPartitionByDateArithmeticFunction() {
+        // date_add and its siblings are rewritten into a TimestampArithmeticExpr while being parsed,
+        // so the partition paths that cast a function call to FunctionCallExpr used to leak a
+        // ClassCastException to the client instead of reporting an unsupported partition expression.
+        List<String> sqls = Lists.newArrayList(
+                // CREATE TABLE, single expression
+                "CREATE TABLE t(id bigint, d datetime) PARTITION BY date_add(d, 1)",
+                "CREATE TABLE t(id bigint, d datetime) PARTITION BY adddate(d, 1)",
+                "CREATE TABLE t(id bigint, d datetime) PARTITION BY date_sub(d, 1)",
+                "CREATE TABLE t(id bigint, d datetime) PARTITION BY subdate(d, 1)",
+                "CREATE TABLE t(id bigint, d datetime) PARTITION BY days_sub(d, 1)",
+                // CREATE TABLE, expression inside a multi-column partition list
+                "CREATE TABLE t(id bigint, d datetime, e datetime) PARTITION BY (e, date_add(d, 1))",
+                // CREATE TABLE AS SELECT reaches the same casts through visitPartitionDesc
+                "CREATE TABLE t PARTITION BY date_add(d, 1) AS SELECT id, d FROM src",
+                "CREATE TABLE t PARTITION BY (e, date_add(d, 1)) AS SELECT id, d, e FROM src");
+
+        for (String sql : sqls) {
+            ParsingException exception = Assertions.assertThrows(ParsingException.class,
+                    () -> SqlParser.parse(sql, new SessionVariable()), sql);
+            Assertions.assertTrue(exception.getMessage().contains("PARTITION BY"),
+                    sql + " => " + exception.getMessage());
+        }
+
+        // a genuine function call of the same shape still parses
+        SqlParser.parse("CREATE TABLE t(id bigint, d datetime) PARTITION BY days_add(d, 1)", new SessionVariable());
+        SqlParser.parse("CREATE TABLE t(id bigint, d date) PARTITION BY years_add(d, 1)", new SessionVariable());
+    }
+
+    @Test
+    void testIntervalArithmeticRejectsUnsupportedOperator() {
+        String sql = "select date '2026-06-26' + interval 1 day % 2";
+        ParsingException exception = Assertions.assertThrows(ParsingException.class,
+                () -> SqlParser.parse(sql, new SessionVariable()), sql);
+        Assertions.assertTrue(exception.getMessage().contains("Interval arithmetic only supports + and -"),
+                exception.getMessage());
     }
 }

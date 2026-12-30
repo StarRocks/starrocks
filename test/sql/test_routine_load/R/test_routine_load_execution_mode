@@ -1,0 +1,136 @@
+-- name: test_routine_load_execution_mode
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_classic (
+    col_0 int not null,
+    col_1 double not null,
+    col_2 string not null,
+    col_3 date not null,
+    col_4 string not null
+) PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+create table t_coordinated like t_classic;
+-- result:
+-- !result
+CREATE ROUTINE LOAD rl_classic on t_classic
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "classic"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2",
+"kafka_partitions" = "0",
+"kafka_offsets" = "OFFSET_BEGINNING"
+);
+-- result:
+-- !result
+CREATE ROUTINE LOAD rl_coordinated on t_coordinated
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "coordinated",
+"load_interval" = "500ms"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2",
+"kafka_partitions" = "0",
+"kafka_offsets" = "OFFSET_BEGINNING"
+);
+-- result:
+-- !result
+CREATE ROUTINE LOAD rl_invalid on t_classic
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "batch"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2"
+);
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: execution_mode should be classic or coordinated, but is batch.')
+-- !result
+CREATE ROUTINE LOAD rl_too_short on t_classic
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv",
+"execution_mode" = "coordinated",
+"load_interval" = "100ms"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2"
+);
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: load_interval should be at least 200ms, but is 100ms.')
+-- !result
+SELECT sleep(30);
+-- result:
+1
+-- !result
+select name, state from information_schema.routine_load_jobs where db_name = 'db_${uuid0}' order by name;
+-- result:
+rl_classic	RUNNING
+rl_coordinated	RUNNING
+-- !result
+select (select count(*) from t_classic) = (select count(*) from t_coordinated), (select count(*) from t_coordinated) > 0;
+-- result:
+1	1
+-- !result
+select name, get_json_string(statistics, '$.executionMode'), get_json_string(statistics, '$.executionPath'), get_json_int(statistics, '$.currentParallelism') from information_schema.routine_load_jobs where db_name = 'db_${uuid0}' order by name;
+-- result:
+rl_classic	classic	classic	1
+rl_coordinated	coordinated	coordinated	1
+-- !result
+SHOW CREATE ROUTINE LOAD rl_coordinated;
+-- result:
+[REGEX](?s)rl_coordinated\tCREATE ROUTINE LOAD db_\w+\.rl_coordinated on t_coordinated\n COLUMNS TERMINATED BY '\|',\nCOLUMNS \(col_0, col_1, col_2, col_3, col_4\)\nPROPERTIES\n\(\n"execution_mode"="coordinated",\n.*\n"load_interval"="500ms",\n.*\n"log_rejected_record_num"="0"(,\n"warehouse"="default_warehouse")?\n\)\nFROM KAFKA\n\(\n"kafka_broker_list"="[^"]+",\n"kafka_topic"="topic-csv-file2",\n"kafka_partitions"="0",\n"kafka_offsets"="OFFSET_BEGINNING"\n\);
+-- !result
+SHOW CREATE ROUTINE LOAD rl_classic;
+-- result:
+[REGEX](?s)rl_classic\tCREATE ROUTINE LOAD db_\w+\.rl_classic on t_classic\n COLUMNS TERMINATED BY '\|',\nCOLUMNS \(col_0, col_1, col_2, col_3, col_4\)\nPROPERTIES\n\(\n"execution_mode"="classic",\n.*\n"max_batch_interval"="10",\n.*\n"log_rejected_record_num"="0"(,\n"warehouse"="default_warehouse")?\n\)\nFROM KAFKA\n\(\n"kafka_broker_list"="[^"]+",\n"kafka_topic"="topic-csv-file2",\n"kafka_partitions"="0",\n"kafka_offsets"="OFFSET_BEGINNING"\n\);
+-- !result
+PAUSE ROUTINE LOAD FOR rl_classic;
+-- result:
+-- !result
+ALTER ROUTINE LOAD FOR rl_classic PROPERTIES ("execution_mode" = "coordinated") FROM KAFKA ("kafka_partitions" = "0", "kafka_offsets" = "OFFSET_BEGINNING");
+-- result:
+-- !result
+RESUME ROUTINE LOAD FOR rl_classic;
+-- result:
+-- !result
+SHOW CREATE ROUTINE LOAD rl_classic;
+-- result:
+[REGEX](?s)rl_classic\tCREATE ROUTINE LOAD db_\w+\.rl_classic on t_classic\n COLUMNS TERMINATED BY '\|',\nCOLUMNS \(col_0, col_1, col_2, col_3, col_4\)\nPROPERTIES\n\(\n"execution_mode"="coordinated",\n.*\n"max_batch_interval"="10",\n.*\n"log_rejected_record_num"="0"(,\n"warehouse"="default_warehouse")?\n\)\nFROM KAFKA\n\(\n"kafka_broker_list"="[^"]+",\n"kafka_topic"="topic-csv-file2",\n"kafka_partitions"="0",\n"kafka_offsets"="[^"]+"\n\);
+-- !result
+SELECT sleep(30);
+-- result:
+1
+-- !result
+select get_json_string(statistics, '$.executionMode'), get_json_string(statistics, '$.executionPath'), get_json_int(statistics, '$.currentParallelism') from information_schema.routine_load_jobs where db_name = 'db_${uuid0}' and name = 'rl_classic';
+-- result:
+coordinated	coordinated	1
+-- !result
+select (select count(*) from t_classic) = 2 * (select count(*) from t_coordinated);
+-- result:
+1
+-- !result
+STOP ROUTINE LOAD FOR rl_classic;
+-- result:
+-- !result
+STOP ROUTINE LOAD FOR rl_coordinated;
+-- result:
+-- !result

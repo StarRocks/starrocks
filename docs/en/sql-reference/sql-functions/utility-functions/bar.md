@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Draw a bar graph like histogram to inspect the data distribution."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # bar
@@ -23,9 +24,11 @@ bar(size, min, max, width)
 
 ## Example
 
-```SQL
-MYSQL > select r, bar(r, 0, 10, 20) as x from table(generate_series(0, 10)) as s(r);
+```sql
+select r, bar(r, 0, 10, 20) as x from table(generate_series(0, 10)) as s(r);
+```
 
+```plaintext
 0	
 1	▓▓
 2	▓▓▓▓
@@ -37,5 +40,4 @@ MYSQL > select r, bar(r, 0, 10, 20) as x from table(generate_series(0, 10)) as s
 8	▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
 9	▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
 10	▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
-
 ```

@@ -14,6 +14,7 @@
 
 #include "exec/pipeline/hashjoin/hash_join_build_operator.h"
 
+#include <algorithm>
 #include <numeric>
 #include <utility>
 
@@ -22,10 +23,10 @@
 #include "exec/pipeline/hashjoin/hash_joiner_factory.h"
 #include "exec/pipeline/query_context.h"
 #include "exec/pipeline/runtime_filter_types.h"
-#include "exec/runtime_filter/runtime_filter_descriptor.h"
-#include "exec/runtime_filter/runtime_filter_probe.h"
+#include "exec/runtime_filter_compat/runtime_filter_port.h"
+#include "exec_primitive/runtime_filter/runtime_filter_descriptor.h"
+#include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "runtime/current_thread.h"
-#include "runtime/runtime_filter_worker.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks::pipeline {
@@ -151,6 +152,10 @@ Status HashJoinBuildOperator::set_finishing(RuntimeState* state) {
     if (is_colocate_runtime_filter) {
         // init local colocate in/bloom filters
         RuntimeInFilterList in_filter_lists(partial_in_filters.begin(), partial_in_filters.end());
+        // Skip the nullptr kept for a join key without an IN filter (e.g. an ARRAY or MAP key), as
+        // PartialRuntimeFilterMerger::merge_local_in_filters does on the non-colocate path.
+        in_filter_lists.erase(std::remove(in_filter_lists.begin(), in_filter_lists.end(), nullptr),
+                              in_filter_lists.end());
         if (partial_bloom_filters.size() == partial_bloom_filter_build_params.size()) {
             for (size_t i = 0; i < partial_bloom_filters.size(); ++i) {
                 if (partial_bloom_filter_build_params[i].has_value()) {
@@ -171,9 +176,19 @@ Status HashJoinBuildOperator::set_finishing(RuntimeState* state) {
         bool all_build_merged = false;
         {
             SCOPED_TIMER(_join_builder->build_metrics().build_runtime_filter_timer);
-            auto status = _partial_rf_merger->add_partial_filters(
-                    merger_index, ht_row_count, std::move(partial_in_filters),
-                    std::move(partial_bloom_filter_build_params), std::move(partial_bloom_filters));
+            // When all the probers are finished early, e.g. by an empty join above, this operator is finished before it has
+            // got all its input. The other instances may still need the rows it has not got, so the filters built from
+            // the partial hash table must not be used. If the phase is EOS, no filter has been built from a partial hash
+            // table, and add_partial_filters handles the empty params.
+            const bool build_finished_early = _join_builder->is_finished() && !_join_builder->is_done();
+            if (build_finished_early) {
+                _unique_metrics->add_info_string("RuntimeFilterSkipped", "BuildFinishedEarly");
+            }
+            auto status = build_finished_early ? _partial_rf_merger->set_always_true(std::move(partial_bloom_filters))
+                                               : _partial_rf_merger->add_partial_filters(
+                                                         merger_index, ht_row_count, std::move(partial_in_filters),
+                                                         std::move(partial_bloom_filter_build_params),
+                                                         std::move(partial_bloom_filters));
             ASSIGN_OR_RETURN(all_build_merged, status);
         }
 

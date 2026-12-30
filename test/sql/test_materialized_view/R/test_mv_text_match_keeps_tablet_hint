@@ -1,0 +1,41 @@
+-- name: test_mv_text_match_keeps_tablet_hint
+create table t1 (id int, name varchar(20)) duplicate key(id) distributed by hash(id) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t1 values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f');
+-- result:
+-- !result
+create materialized view mv1 distributed by hash(id) buckets 3 refresh deferred manual properties ("replication_num" = "1") as select id, name from t1;
+-- result:
+-- !result
+refresh materialized view mv1 with sync mode;
+function: set_first_tablet_id("t1")
+-- result:
+None
+-- !result
+select id, name from t1;
+-- result:
+2	b
+1	a
+3	c
+4	d
+5	e
+6	f
+-- !result
+select id, name from t1 tablet (${tablet_id});
+-- result:
+2	b
+-- !result
+set enable_materialized_view_text_match_rewrite = false;
+-- result:
+-- !result
+select id, name from t1 tablet (${tablet_id});
+-- result:
+2	b
+-- !result
+set enable_materialized_view_text_match_rewrite = true;
+-- result:
+-- !result
+drop materialized view mv1;
+-- result:
+-- !result

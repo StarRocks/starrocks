@@ -19,11 +19,12 @@
 
 #include "roaring/roaring.hh"
 #include "storage/olap_common.h"
-#include "storage/primitive/column_predicate_factory.h"
+#include "storage_primitive/column_predicate_factory.h"
 
 namespace starrocks {
 
 class ColumnExprPredicate;
+class PredicateTree;
 
 // Wrapper for ColumnExprPredicate that adds segment-specific inverted index bitmap state.
 // Used for fallback evaluation of MATCH predicates in OR queries when multiple segments
@@ -51,12 +52,6 @@ public:
     PredicateType type() const override { return PredicateType::kGinFallback; }
     bool can_vectorized() const override;
 
-    // Fallback predicates already have their bitmap loaded, shouldn't call seek_inverted_index again
-    Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
-                               roaring::Roaring* row_bitmap) const override {
-        return Status::InternalError("seek_inverted_index should not be called on InvertedIndexFallbackPredicate");
-    }
-
     Status convert_to(const ColumnPredicate** output, const TypeInfoPtr& target_type_info,
                       ObjectPool* obj_pool) const override;
 
@@ -65,17 +60,25 @@ public:
     // Access to the wrapped predicate
     const ColumnExprPredicate* wrapped_predicate() const { return _wrapped_predicate; }
 
-    // Forward to wrapped predicate
-    bool is_negated_expr() const;
-
     // Access to the segment-specific bitmap for optimization decisions
     const roaring::Roaring& get_bitmap() const { return _bitmap; }
+
+protected:
+    // Fallback predicates already have their bitmap loaded, shouldn't call seek_inverted_index again
+    Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
+                               roaring::Roaring* row_bitmap) const override {
+        return Status::InternalError("seek_inverted_index should not be called on InvertedIndexFallbackPredicate");
+    }
 
 private:
     roaring::Roaring _bitmap;                      // Segment-specific bitmap
     const ColumnExprPredicate* _wrapped_predicate; // Shared across segments
-    const std::vector<rowid_t>* _rowid_buffer;     // Pointer to SegmentIterator's rowid buffer
+    const std::vector<rowid_t>* _rowid_buffer;     // Pointer to InvertedIndexEvaluator's rowid buffer
     mutable std::vector<uint8_t> _tmp_select;      // Reusable buffer for evaluate_and/evaluate_or
 };
+
+// Returns whether any remaining predicate for cid needs physical column data.
+// A GIN fallback predicate evaluates a pre-loaded rowid bitmap and does not read the column.
+bool remaining_predicates_require_column(const PredicateTree& tree, ColumnId cid);
 
 } // namespace starrocks

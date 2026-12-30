@@ -26,10 +26,13 @@ public abstract class HintNode implements Comparable<HintNode>, ParseNode {
 
     public static final String HINT_JOIN_SKEW = "SKEW";
     public static final String HINT_JOIN_UNREORDER = "UNREORDER";
+    // A shuffle join whose two sides the optimizer may still swap. Every other join hint also pins the join order.
+    public static final String HINT_JOIN_SHUFFLE_COMMUTATIVE = "SHUFFLE_COMMUTATIVE";
 
     public static final String HINT_ANALYTIC_SORT = "sort";
     public static final String HINT_ANALYTIC_HASH = "hash";
     public static final String HINT_ANALYTIC_SKEW = "skewed";
+    public static final String HINT_ANALYTIC_MERGE_SORT = "merge_sort";
     public static final String HINT_ANALYTIC_SKEW_EXPLICIT = HINT_JOIN_SKEW;
     protected final NodePosition pos;
 
@@ -42,6 +45,10 @@ public abstract class HintNode implements Comparable<HintNode>, ParseNode {
 
     public Scope getScope() {
         return Scope.QUERY;
+    }
+
+    public static boolean isShuffleJoinHint(String hint) {
+        return HINT_JOIN_SHUFFLE.equals(hint) || HINT_JOIN_SHUFFLE_COMMUTATIVE.equals(hint);
     }
 
     public abstract Map<String, String> getValue();

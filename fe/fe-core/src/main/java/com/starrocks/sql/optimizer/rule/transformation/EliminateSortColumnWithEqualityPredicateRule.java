@@ -15,12 +15,15 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.Ordering;
 import com.starrocks.sql.optimizer.operator.OperatorType;
+import com.starrocks.sql.optimizer.operator.TopNType;
+import com.starrocks.sql.optimizer.operator.logical.LogicalLimitOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
@@ -29,7 +32,10 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
+import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rule.RuleType;
+import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.collections4.MapUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -62,8 +68,13 @@ public class EliminateSortColumnWithEqualityPredicateRule extends Transformation
         }
 
         if (reservedOrdering.isEmpty()) {
-            if (topn.hasLimit()) {
-                scan.setLimit(topn.getLimit());
+            // All the rows tie on the sort columns. A LIMIT can replace a plain TopN only: RANK and DENSE_RANK keep
+            // every tied row, and a partition TopN limits each partition.
+            boolean plainTopN = topn.getTopNType() == TopNType.ROW_NUMBER &&
+                    CollectionUtils.isEmpty(topn.getPartitionByColumns());
+            // the operators above read the results of the pre-aggregation
+            if ((topn.hasLimit() && !plainTopN) || MapUtils.isNotEmpty(topn.getPartitionPreAggCall())) {
+                return Lists.newArrayList();
             }
             // if topn has projection, we should merge topn's projection into scan's projection
             if (topn.getProjection() != null) {
@@ -71,15 +82,28 @@ public class EliminateSortColumnWithEqualityPredicateRule extends Transformation
                     scan.setProjection(topn.getProjection());
                 } else {
                     Map<ColumnRefOperator, ScalarOperator> scanProjectMap = scan.getProjection().getColumnRefMap();
+                    // topn's projection reads the outputs of scan's projection, not the columns of the scan
+                    ReplaceColumnRefRewriter rewriter =
+                            new ReplaceColumnRefRewriter(Maps.newHashMap(scanProjectMap));
                     topn.getProjection().getColumnRefMap().forEach(((columnRefOperator, scalarOperator) -> {
                         if (!scanProjectMap.containsKey(columnRefOperator)) {
-                            scanProjectMap.put(columnRefOperator, scalarOperator);
+                            scanProjectMap.put(columnRefOperator, rewriter.rewrite(scalarOperator));
                         }
 
                     }));
                 }
             }
 
+            if (topn.hasLimit()) {
+                // Eliminating the sort removes the only operator that would force a global merge.
+                // This rule runs after the limit split/merge rules, so emitting an init-phase limit
+                // would never be split and would fail in the implementation phase. Emit a GLOBAL
+                // limit instead, which is enforced after the gather. Without it the bound would be
+                // applied independently per tablet and inflate downstream aggregates such as count(*).
+                scan.setLimit(topn.getLimit() + topn.getOffset());
+                LogicalLimitOperator global = LogicalLimitOperator.global(topn.getLimit(), topn.getOffset());
+                return Lists.newArrayList(OptExpression.create(global, input.getInputs()));
+            }
             return input.getInputs();
         } else {
             LogicalTopNOperator newTopn = LogicalTopNOperator.builder().withOperator(topn)

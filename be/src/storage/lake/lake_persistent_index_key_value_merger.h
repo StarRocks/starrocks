@@ -70,6 +70,9 @@ public:
 
     Status create_table_builder();
 
+    // Bloom filter bits per key of the sstables this merger writes.
+    void set_bloom_filter_bits_per_key(int bits_per_key) { _bloom_filter_bits_per_key = bits_per_key; }
+
 private:
     Status flush();
 
@@ -88,6 +91,7 @@ private:
     // Enable multiple output files. We will generate multiple output files when
     // data volume larger than pk_index_target_file_size.
     bool _enable_multiple_output_files = false;
+    int _bloom_filter_bits_per_key = 10;
     std::vector<TableBuilderWrapper> _output_builders;
     // Scratch buffers reused across merge()/flush() to avoid per-key protobuf
     // allocator churn. Cleared between calls so internal capacity is retained.

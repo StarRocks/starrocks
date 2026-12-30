@@ -18,7 +18,6 @@
 #include "fs/fs.h"
 #include "gen_cpp/lake_types.pb.h"
 #include "gen_cpp/tablet_schema.pb.h"
-#include "runtime/exec_env.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/general_tablet_writer.h"
 #include "storage/lake/location_provider.h"
@@ -67,10 +66,6 @@ StatusOr<TxnLogPtr> Tablet::get_txn_log(int64_t txn_id) {
 
 StatusOr<TxnLogPtr> Tablet::get_txn_slog(int64_t txn_id) {
     return _mgr->get_txn_slog(_id, txn_id);
-}
-
-StatusOr<TxnLogPtr> Tablet::get_txn_vlog(int64_t version) {
-    return _mgr->get_txn_vlog(_id, version);
 }
 
 StatusOr<std::unique_ptr<TabletWriter>> Tablet::new_writer(WriterType type, int64_t txn_id,

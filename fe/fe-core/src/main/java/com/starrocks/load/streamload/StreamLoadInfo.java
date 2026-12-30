@@ -30,6 +30,7 @@ import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.ColumnSeparator;
 import com.starrocks.sql.ast.ImportColumnDesc;
 import com.starrocks.sql.ast.ImportColumnsStmt;
+import com.starrocks.sql.ast.ImportMetadataStmt;
 import com.starrocks.sql.ast.ImportWhereStmt;
 import com.starrocks.sql.ast.LoadStmt;
 import com.starrocks.sql.ast.RowDelimiter;
@@ -86,11 +87,20 @@ public class StreamLoadInfo {
     private long execMemLimit = 0;
     private long loadMemLimit = 0;
     private boolean partialUpdate = false;
+    // Flexible partial update: each row updates only the columns present in it.
+    private boolean flexiblePartialUpdate = false;
     private TCompressionType compressionType = TCompressionType.NO_COMPRESSION;
     private int loadParallelRequestNum = 0;
     private boolean enableReplicatedStorage = false;
     private String confluentSchemaRegistryUrl;
+    // "KAFKA"/"PULSAR" for routine load, null otherwise. Scopes the INCLUDE METADATA clause to routine
+    // load and selects the source-dependent metadata keys.
+    private String routineLoadSourceType;
+    // INCLUDE METADATA clause (routine load); null otherwise.
+    private ImportMetadataStmt metadata;
     private long logRejectedRecordNum = 0;
+    // Whether the load set log_rejected_record_num, so that an explicit 0 can be told from an absent header.
+    private boolean logRejectedRecordNumSet = false;
     private TPartialUpdateMode partialUpdateMode = TPartialUpdateMode.ROW_MODE;
     private ComputeResource computeResource = WarehouseManager.DEFAULT_RESOURCE;
 
@@ -123,6 +133,14 @@ public class StreamLoadInfo {
 
     public void setConfluentSchemaRegistryUrl(String confluentSchemaRegistryUrl) {
         this.confluentSchemaRegistryUrl = confluentSchemaRegistryUrl;
+    }
+
+    public String getRoutineLoadSourceType() {
+        return routineLoadSourceType;
+    }
+
+    public ImportMetadataStmt getMetadata() {
+        return metadata;
     }
 
     public TUniqueId getId() {
@@ -253,6 +271,14 @@ public class StreamLoadInfo {
         this.partialUpdate = partialUpdate;
     }
 
+    public boolean isFlexiblePartialUpdate() {
+        return flexiblePartialUpdate;
+    }
+
+    public void setFlexiblePartialUpdate(boolean flexiblePartialUpdate) {
+        this.flexiblePartialUpdate = flexiblePartialUpdate;
+    }
+
     public TCompressionType getTransmisionCompressionType() {
         return compressionType;
     }
@@ -275,6 +301,11 @@ public class StreamLoadInfo {
 
     public void setLogRejectedRecordNum(long logRejectedRecordNum) {
         this.logRejectedRecordNum = logRejectedRecordNum;
+        this.logRejectedRecordNumSet = true;
+    }
+
+    public boolean isLogRejectedRecordNumSet() {
+        return logRejectedRecordNumSet;
     }
 
     public void setComputeResource(ComputeResource computeResource) {
@@ -296,6 +327,13 @@ public class StreamLoadInfo {
                 params.getFileType().orElse(TFileType.FILE_STREAM),
                 params.getFileFormatType().orElse(TFileFormatType.FORMAT_CSV_PLAIN), timeout);
         streamLoadInfo.setOptionalFromStreamLoad(params);
+        // A classic Stream Load gets exec_mem_limit from the compute node, which sets it on the plan the FE returns.
+        // The loads planned from these parameters, merge commit and the transaction stream loads of StreamLoadTask,
+        // have no such step, so the planner must take it from here.
+        Optional<Long> execMemLimit = params.getExecMemLimit();
+        if (execMemLimit.isPresent()) {
+            streamLoadInfo.execMemLimit = execMemLimit.get();
+        }
 
         // acquire compute resource from warehouse
         final WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
@@ -407,9 +445,24 @@ public class StreamLoadInfo {
         params.getLoadDop().ifPresent(value -> loadParallelRequestNum = value);
         params.getEnableReplicatedStorage().ifPresent(value -> enableReplicatedStorage = value);
         params.getMergeCondition().ifPresent(value -> mergeConditionStr = value);
-        params.getLogRejectedRecordNum().ifPresent(value -> logRejectedRecordNum = value);
+        params.getLogRejectedRecordNum().ifPresent(this::setLogRejectedRecordNum);
         params.getPartialUpdate().ifPresent(value -> partialUpdate = value);
         params.getPartialUpdateMode().ifPresent(value -> partialUpdateMode = value);
+        if (params.isFlexiblePartialUpdate().orElse(false)) {
+            // A row can omit a column, as opposed to setting it to null, only in JSON.
+            if (formatType != TFileFormatType.FORMAT_JSON) {
+                throw new StarRocksException("flexible partial update is only supported for json format load");
+            }
+            if (!partialUpdate) {
+                throw new StarRocksException("flexible partial update requires partial_update=true");
+            }
+            // Only the row-mode apply understands the per-row column sets (partial_update_mode=flexible_row).
+            if (partialUpdateMode != TPartialUpdateMode.ROW_MODE) {
+                throw new StarRocksException(
+                        "flexible partial update is only supported in row mode (partial_update_mode=flexible_row)");
+            }
+            flexiblePartialUpdate = true;
+        }
 
         Optional<String> compressionType = params.getPayloadCompressionType();
         if (compressionType.isPresent()) {
@@ -477,6 +530,8 @@ public class StreamLoadInfo {
         enclose = routineLoadJob.getEnclose();
         escape = routineLoadJob.getEscape();
         computeResource = routineLoadJob.getComputeResource();
+        routineLoadSourceType = routineLoadJob.getDataSourceTypeName();
+        metadata = routineLoadJob.getMetadata();
     }
 
     // used for stream load

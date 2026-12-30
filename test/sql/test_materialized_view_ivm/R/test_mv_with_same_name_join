@@ -1,12 +1,7 @@
 -- name: test_ivm_with_iceberg_same_name_join
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog mv_iceberg_${uuid0};
 -- result:
@@ -100,14 +95,9 @@ drop database mv_iceberg_${uuid0}.mv_ice_db_b_${uuid0} force;
 -- result:
 -- !result
 -- name: test_pct_mv_with_iceberg_same_name_join
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog mv_iceberg_${uuid0};
 -- result:
@@ -197,14 +187,9 @@ drop database mv_iceberg_${uuid0}.mv_ice_db_b_${uuid0} force;
 -- result:
 -- !result
 -- name: test_mv_with_iceberg_self_join
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog mv_iceberg_${uuid0};
 -- result:
@@ -271,7 +256,6 @@ drop table mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.tj force;
 drop database mv_iceberg_${uuid0}.mv_ice_db_${uuid0} force;
 -- result:
 -- !result
-
 -- name: test_pct_mv_with_olap_same_name_join
 create database mv_olap_db_a_${uuid0};
 -- result:
@@ -360,25 +344,21 @@ drop database mv_olap_db_a_${uuid0} force;
 drop database mv_olap_db_b_${uuid0} force;
 -- result:
 -- !result
-
 -- name: test_pct_mv_with_hive_same_name_join
-create external catalog mv_hive_${uuid0}
-properties
-(
-    "type" = "hive",
-    "hive.catalog.type" = "hive",
-    "hive.metastore.uris" = "${hive_metastore_uris}"
-);
+function: create_catalog("mv_hive_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog mv_hive_${uuid0};
 -- result:
 -- !result
-create database mv_hive_db_a_${uuid0};
+function: create_hive_database("mv_hive_db_a_${uuid0}")
 -- result:
+None
 -- !result
-create database mv_hive_db_b_${uuid0};
+function: create_hive_database("mv_hive_db_b_${uuid0}")
 -- result:
+None
 -- !result
 create table mv_hive_db_a_${uuid0}.tj (
   k int,
@@ -445,18 +425,12 @@ SELECT dt, k, v, w FROM test_mv1 ORDER BY dt, k;
 2023-12-02	2	20	200
 2023-12-03	3	30	300
 -- !result
-DROP MATERIALIZED VIEW test_mv1;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_a_${uuid0}.tj force;
--- result:
--- !result
-drop table mv_hive_${uuid0}.mv_hive_db_b_${uuid0}.tj force;
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_a_${uuid0};
--- result:
--- !result
-drop database mv_hive_${uuid0}.mv_hive_db_b_${uuid0};
--- result:
--- !result
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_a_${uuid0}.tj force;
+drop table if exists mv_hive_${uuid0}.mv_hive_db_b_${uuid0}.tj force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_a_${uuid0} force;
+drop database if exists mv_hive_${uuid0}.mv_hive_db_b_${uuid0} force;
+drop catalog if exists mv_hive_${uuid0};
+} END CLEANUP

@@ -21,12 +21,41 @@
 #include "exprs/expr.h"
 #include "exprs/expr_context.h"
 #include "exprs/expr_factory.h"
+#include "gen_cpp/Exprs_types.h"
+#include "gen_cpp/Types_types.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks {
 
+namespace {
+
+// Whether |node| is a string literal in the form the FE sends a path: no children, no function, and a VARCHAR or CHAR
+// type. Built as an expression, such a node is only a literal of its string, so reading the string gives the same
+// path. Any other node is built and evaluated, which checks it.
+bool is_plain_string_literal(const TExprNode& node) {
+    if (node.node_type != TExprNodeType::STRING_LITERAL || node.num_children != 0 || !node.__isset.string_literal ||
+        node.__isset.fn) {
+        return false;
+    }
+    const auto& types = node.type.types;
+    if (types.size() != 1 || types[0].type != TTypeNodeType::SCALAR || !types[0].__isset.scalar_type) {
+        return false;
+    }
+    return types[0].scalar_type.type == TPrimitiveType::VARCHAR || types[0].scalar_type.type == TPrimitiveType::CHAR;
+}
+
+} // namespace
+
 StatusOr<std::string> resolve_column_access_path(const TColumnAccessPath& column_path, RuntimeState* state,
                                                  ObjectPool* pool) {
+    // The FE sends every path as one string literal: read it directly. Evaluating it as an expression adds the
+    // expression context to |pool| under its spin lock, which a scan building the paths for every tablet at once takes
+    // for every node of every path: most of the CN time of a query with thousands of paths.
+    const auto& nodes = column_path.path.nodes;
+    if (nodes.size() == 1 && is_plain_string_literal(nodes[0])) {
+        return nodes[0].string_literal.value;
+    }
+
     ExprContext* expr_ctx = nullptr;
     // Todo: may support late materialization? to compute path by other column predicate.
     RETURN_IF_ERROR(ExprFactory::create_expr_tree(pool, column_path.path, &expr_ctx, state));

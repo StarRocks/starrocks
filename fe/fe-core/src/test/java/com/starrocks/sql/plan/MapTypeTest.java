@@ -15,6 +15,7 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.utframe.StarRocksAssert;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -66,7 +67,7 @@ public class MapTypeTest extends PlanTestBase {
     public void testInsertErrorType() throws Exception {
         String sql = "insert into test_map values (1, map{1: map{1:2}}, map{1:1});";
         try {
-            String plan = getFragmentPlan(sql);
+            getFragmentPlan(sql);
         } catch (Exception e) {
             assertContains(e.getMessage(), 
                     "Cannot cast 'map{1:map{1:2}}' from " + 
@@ -77,10 +78,53 @@ public class MapTypeTest extends PlanTestBase {
     @Test
     public void testComplexAnyValue() throws Exception {
         String sql = "select any_value(c2) from test_map limit 1";
-        String plan = getFragmentPlan(sql);
+        getFragmentPlan(sql);
         assertContains("1:AGGREGATE (update finalize)\n" +
                 "  |  output: any_value(3: c2)\n" +
                 "  |  group by: \n" +
                 "  |  limit: 1");
+    }
+
+    @Test
+    public void testIsNullOnMapLiteralWithNullType() throws Exception {
+        // map{} is MAP<NULL_TYPE, NULL_TYPE>; the strict lookup found no map_size signature for it
+        String[] sqls = {
+                "select map{} is null",
+                "select map{} is not null",
+                "select map{1:NULL} is null",
+                "select map{NULL:'a'} is null",
+                "select count(*) from test_map where map{} is null",
+                "select map{} is null from test_map",
+        };
+        for (String sql : sqls) {
+            getFragmentPlan(sql);
+        }
+        String plan = getFragmentPlan("select map{1:'a'} is null from test_map");
+        assertContains(plan, "map_size");
+        // the NULL_TYPE literals are rewritten to map_size as well, cast to the generated argument type
+        plan = getFragmentPlan("select map{} is null, map{1:NULL} is not null from test_map");
+        assertContains(plan, "map_size(CAST(map{} AS MAP<BOOLEAN,BOOLEAN>)) IS NULL");
+        assertContains(plan, "map_size(CAST(map{1:NULL} AS MAP<TINYINT,BOOLEAN>)) IS NOT NULL");
+    }
+
+    @Test
+    public void testMapLiteralInAggregateQuery() throws Exception {
+        String[] sqls = {
+                "select count(*), map{1:'a'} from test_map",
+                "select c0, map{1:'a'} from test_map group by c0",
+                "select c0 from test_map group by c0 having map{1:'a'} is not null",
+                "select c0 from test_map group by c0 having map_size(map{1:'a'}) > 0",
+                "select c0 from test_map group by c0 order by map_size(map{1:'a'})",
+                "select c0, map{c0:'a'} from test_map group by c0",
+        };
+        for (String sql : sqls) {
+            getFragmentPlan(sql);
+        }
+        try {
+            getFragmentPlan("select count(*), map{c0:'a'} from test_map");
+            Assertions.fail("map on a non-grouped column must be rejected");
+        } catch (Exception e) {
+            assertContains(e.getMessage(), "GROUP BY clause");
+        }
     }
 }

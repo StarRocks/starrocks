@@ -23,12 +23,14 @@ import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.ColumnOutputInfo;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalCTEConsumeOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalSetOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalValuesOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
@@ -41,7 +43,6 @@ import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 public class InputDependenciesChecker implements PlanValidator.Checker {
 
@@ -79,39 +80,29 @@ public class InputDependenciesChecker implements PlanValidator.Checker {
                 }
             }
 
-            // If projection of Operator is present, ensure that projection's required input columns can be obtained
-            // from Operator's original output columns.
-            Optional<Map<ColumnRefOperator, ScalarOperator>> optColumnRefMap =
-                    Optional.ofNullable(operator.getProjection()).map(Projection::getColumnRefMap);
-            Optional<Map<ColumnRefOperator, ScalarOperator>> optCseColumnRefMap =
-                    Optional.ofNullable(operator.getProjection()).map(Projection::getCommonSubOperatorMap);
-            if (optColumnRefMap.isEmpty()) {
-                return context;
+            checkProjection(optExpression);
+            return context;
+        }
+
+        // The expressions of a projection are evaluated over the operator's own output columns, plus the common
+        // sub expressions of the projection. An output column of the projection is not visible to them, so a
+        // column that only the projection itself defines, including a pass-through `b -> b`, is a missing column.
+        private void checkProjection(OptExpression optExpression) {
+            Projection projection = optExpression.getOp().getProjection();
+            if (projection == null) {
+                return;
             }
-
-            ColumnRefSet projectUsedColumns = new ColumnRefSet();
-            optColumnRefMap.ifPresent(columnRefMap -> {
-                columnRefMap.values().forEach(expr -> projectUsedColumns.union(expr.getUsedColumns()));
-                projectUsedColumns.except(columnRefMap.keySet());
-            });
-
-            optCseColumnRefMap.ifPresent(cseColumnRefMap -> {
-                cseColumnRefMap.values().forEach(expr -> projectUsedColumns.union(expr.getUsedColumns()));
-                projectUsedColumns.except(cseColumnRefMap.keySet());
-            });
-
-            ColumnRefSet originalOutputColRefSets =
+            ColumnRefSet originalOutputCols =
                     ColumnRefSet.createByIds(optExpression.getRowOutputInfo().getOriginalColOutputInfo().keySet());
-            ColumnRefSet missedCols = projectUsedColumns.clone();
-            missedCols.except(originalOutputColRefSets);
+            ColumnRefSet missedCols = projection.getUsedColumns();
+            missedCols.except(originalOutputCols);
             if (!missedCols.isEmpty()) {
                 String message = String.format("Invalid plan:%s%s\n%s \nThe projection required cols %s cannot" +
                                 " obtain from original input cols %s.",
                         System.lineSeparator(), optExpression.debugString(), PREFIX, missedCols,
-                        originalOutputColRefSets);
+                        originalOutputCols);
                 throw new StarRocksPlannerException(message, ErrorType.INTERNAL_ERROR);
             }
-            return context;
         }
 
         private void checkOptWithoutChild(OptExpression optExpression) {
@@ -159,7 +150,9 @@ public class InputDependenciesChecker implements PlanValidator.Checker {
             }
             ColumnRefSet inputCols = optExpression.inputAt(0).getRowOutputInfo().getOutputColumnRefSet();
             ColumnRefSet usedCols = optExpression.getRowOutputInfo().getUsedColumnRefSet();
-            if (optExpression.getOp().getPredicate() != null) {
+            if (isAggregate(optExpression.getOp())) {
+                checkAggregatePredicate(optExpression);
+            } else if (optExpression.getOp().getPredicate() != null) {
                 ColumnRefSet predicateCols = optExpression.getOp().getPredicate().getUsedColumns();
                 // The predicate cols should be from the input cols or the output cols of this operator
                 // So we need except the used columns from the output of this operator
@@ -172,6 +165,29 @@ public class InputDependenciesChecker implements PlanValidator.Checker {
                 }
             }
             checkInputCols(inputCols, usedCols, optExpression);
+        }
+
+        private static boolean isAggregate(Operator operator) {
+            return operator instanceof LogicalAggregationOperator || operator instanceof PhysicalHashAggregateOperator;
+        }
+
+        // The predicate of an aggregation (HAVING) is evaluated over the aggregated rows, so it can only read the
+        // grouping keys and the aggregate results, not the other columns of the input.
+        private void checkAggregatePredicate(OptExpression optExpression) {
+            Operator operator = optExpression.getOp();
+            if (operator.getPredicate() == null) {
+                return;
+            }
+            ColumnRefSet usedCols = new ColumnRefSet();
+            usedCols.union(operator.getPredicate().getUsedColumns());
+            Map<ColumnRefOperator, ScalarOperator> commonOperators = operator.getPredicateCommonOperators();
+            if (commonOperators != null) {
+                commonOperators.values().forEach(expr -> usedCols.union(expr.getUsedColumns()));
+                usedCols.except(commonOperators.keySet());
+            }
+            ColumnRefSet outputCols =
+                    ColumnRefSet.createByIds(optExpression.getRowOutputInfo().getOriginalColOutputInfo().keySet());
+            checkInputCols(outputCols, usedCols, optExpression);
         }
 
         private void checkJoinOpt(OptExpression optExpression) {

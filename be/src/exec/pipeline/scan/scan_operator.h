@@ -14,17 +14,22 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+
 #include "base/concurrency/race_detect.h"
 #include "base/concurrency/spinlock.h"
 #include "compute_env/pipeline/driver_scan_operator.h"
 #include "compute_env/query_cache/pipeline_cache_context.h"
 #include "compute_env/workgroup/work_group_fwd.h"
-#include "exec/pipeline/pipeline_fwd.h"
 #include "exec/pipeline/scan/balanced_chunk_buffer.h"
 #include "exec/pipeline/scan/chunk_source.h"
-#include "exec/pipeline/scan/split_morsel_ticket_checker.h"
-#include "exec/pipeline/source_operator.h"
 #include "exec/pipeline/topn_runtime_filter_back_pressure.h"
+#include "exec_primitive/pipeline/pipeline_fwd.h"
+#include "exec_primitive/pipeline/scan/split_morsel_ticket_checker.h"
+#include "exec_primitive/pipeline/source_operator.h"
 #include "exprs/chunk_predicate_evaluator.h"
 
 namespace starrocks {
@@ -34,6 +39,7 @@ class ScanNode;
 
 namespace pipeline {
 
+class RFScanWaitTimeout;
 class ChunkBufferToken;
 using ChunkBufferTokenPtr = std::unique_ptr<ChunkBufferToken>;
 class ScanOperator : public SourceOperator, public DriverScanOperator {
@@ -79,6 +85,8 @@ public:
 
     int64_t get_last_scan_rows_num() override { return _last_scan_rows_num.exchange(0); }
     int64_t get_last_scan_bytes() override { return _last_scan_bytes.exchange(0); }
+    int32_t get_scan_plan_node_id() const override { return get_plan_node_id(); }
+    ScanAuditCounters take_scan_audit_counters() override;
 
     void set_cache_context(const query_cache::ScanCacheContextPtr& cache_context) override {
         _cache_context = cache_context;
@@ -88,6 +96,15 @@ public:
     }
 
     void set_query_ctx(const QueryContextPtr& query_ctx) override;
+
+    // A callback that clears `waiting` and wakes the operator, for a chunk source whose input became readable
+    // (ChunkSource::is_waiting_for_input). It may run on any thread, also after the operator closed; it holds no lock,
+    // and touches the operator only while it keeps the query alive.
+    std::function<void()> input_ready_callback(std::shared_ptr<std::atomic<bool>> waiting);
+
+    // Wakes the chunk sources that wait for memory (ChunkSource::is_waiting_for_memory), after chunk sources were closed
+    // and may have released some. Must be called without holding a lock.
+    virtual void wake_mem_waiters() {}
 
     virtual int available_pickup_morsel_count() { return _io_tasks_per_scan_operator; }
     bool output_chunk_by_bucket() const { return _output_chunk_by_bucket; }
@@ -108,6 +125,18 @@ public:
     bool has_full_events() { return get_chunk_buffer().limiter()->has_full_events(); }
     virtual bool need_notify_all() { return true; }
 
+    // Wake the single consumer driver that owns chunk-buffer slot `buffer_index` -- the slot a
+    // just-produced chunk was written to (the return value of BalancedChunkBuffer::put). In
+    // shared scan the round-robin buffer routes a chunk to an arbitrary sibling driver's slot,
+    // so the producer must wake that specific driver; doing it per-slot avoids fanning out to
+    // every sibling on every chunk. For non-shared (kDirect) scan the slot is the producer's
+    // own, so this just wakes itself. `buffer_index < 0` means nothing was produced.
+    void notify_chunk_buffer_consumer(int buffer_index) {
+        if (buffer_index >= 0) {
+            _source_factory()->notify_source_observer(buffer_index);
+        }
+    }
+
     template <class NotifyAll>
     auto defer_notify(NotifyAll notify_all) {
         return DeferOp([this, notify_all]() {
@@ -127,6 +156,24 @@ protected:
     virtual void attach_chunk_source(int32_t source_index) = 0;
     virtual void detach_chunk_source(int32_t source_index) {}
     virtual bool has_shared_chunk_source() const = 0;
+    struct ReusableChunkSourceLookup {
+        ChunkSourcePtr reusable_chunk_source = nullptr;
+        ChunkSourcePtr stale_chunk_source = nullptr;
+    };
+    enum class ReusableChunkSourceEvent { CANDIDATE, HIT, MISS, STALE_CLOSE, FAILURE };
+    virtual bool _can_reuse_chunk_source_for(Morsel& morsel) const { return false; }
+    virtual void _record_reusable_chunk_source_event(ReusableChunkSourceEvent /*event*/) {}
+    virtual bool _is_empty_slot_for_new_morsel(int /*chunk_source_index*/) const { return false; }
+    virtual ReusableChunkSourceLookup _take_reusable_chunk_source(RuntimeState* state, int chunk_source_index,
+                                                                  Morsel& morsel) {
+        return {};
+    }
+    virtual void _stash_reusable_chunk_source(RuntimeState* state, int chunk_source_index,
+                                              ChunkSourcePtr chunk_source) {
+        if (chunk_source != nullptr) {
+            chunk_source->close(state);
+        }
+    }
 
     virtual BalancedChunkBuffer& get_chunk_buffer() const = 0;
 
@@ -154,6 +201,7 @@ protected:
     Status _trigger_next_scan(RuntimeState* state, int chunk_source_index);
     Status _try_to_trigger_next_scan(RuntimeState* state);
     virtual void _close_chunk_source_unlocked(RuntimeState* state, int index);
+    void _add_scan_audit_counters(const ScanAuditCounters& delta);
     void _close_chunk_source(RuntimeState* state, int index);
     virtual void _finish_chunk_source_task(RuntimeState* state, int chunk_source_index, int64_t cpu_time_ns,
                                            int64_t scan_rows, int64_t scan_bytes);
@@ -242,6 +290,9 @@ protected:
     std::vector<std::shared_ptr<RuntimeProfile>> _chunk_source_profiles;
 
     bool _is_finished = false;
+    // Set by ~ScanOperator: the sibling drivers and their observers may already be destroyed, so closing a chunk
+    // source must not leave a wake-up for them.
+    bool _destroying = false;
 
     std::atomic<int> _num_running_io_tasks = 0;
     mutable std::shared_mutex _task_mutex; // Protects the chunk-source from concurrent close and read
@@ -251,6 +302,13 @@ protected:
 
     std::atomic_int64_t _last_scan_rows_num = 0;
     std::atomic_int64_t _last_scan_bytes = 0;
+    // Audit read counters grown since the last take_scan_audit_counters(): reader counters are added by the IO
+    // tasks, output rows by pull_chunk().
+    SpinLock _audit_counters_lock;
+    ScanAuditCounters _audit_counters;
+    std::atomic_int64_t _audit_output_rows = 0;
+    // Only the driver thread takes the counters.
+    bool _audit_counters_reported = false;
 
     // The number of morsels picked up by this scan operator.
     // A tablet may be divided into multiple morsels.
@@ -292,6 +350,29 @@ private:
 
     RuntimeMembershipFilterEvalContext _topn_filter_eval_context;
     std::unique_ptr<TopnRfBackPressure> _topn_filter_back_pressure = nullptr;
+    // Scans self-enable TopN back-pressure whenever a TopN RF targets them, even when the FE flag is
+    // off (e.g. topn_filter_back_pressure_mode=0). Gated by the enable_topn_filter_back_pressure
+    // session variable (read from TQueryOptions, default true); applies to both shared-nothing olap
+    // and shared-data lake/connector scans.
+    bool _self_enable_topn_back_pressure(RuntimeState* state) const;
+    // Arm/refresh the event-scheduler wakeup timer for the current back-pressure throttle window.
+    void _arm_back_pressure_throttle_timer() const;
+    // True once a TopN (stream-build) runtime filter has been received by this scan probe collector.
+    // Back-pressure releases on this: throttling only exists to wait for the filter to arrive, and the
+    // selectivity-based release goes stale once storage zonemap pruning empties the pulled chunks.
+    bool _topn_runtime_filter_arrived() const;
+    // IO tasks a scan may run while back-pressure waits for the TopN RF (topn_filter_back_pressure_io_tasks, <= 0 = no
+    // limit), and the limit in force now: 0 once the RF has arrived or back-pressure has given up.
+    int _topn_back_pressure_io_tasks = 0;
+    int _topn_back_pressure_io_task_limit() const;
+    // Set while parked at that limit. TopN RF descriptors skip precondition waiting, so a TopN RF observer clears it and
+    // wakes the driver, once: the TopN sink republishes the filter on every chunk.
+    std::shared_ptr<std::atomic<bool>> _topn_rf_wakeup_armed;
+    void _register_topn_rf_arrival_wakeup(RuntimeState* state);
+    // Wakes this driver when the throttle window ends; without it a throttled driver is only re-checked
+    // by the fallback poller (the throttle was never wired into the event scheduler). Re-armed per window.
+    mutable std::shared_ptr<RFScanWaitTimeout> _bp_throttle_timer;
+    mutable int64_t _bp_throttle_timer_deadline = -1;
 
     DECLARE_RACE_DETECTOR(race_pull_chunk)
 };

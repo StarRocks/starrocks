@@ -7,24 +7,22 @@ use db_${uuid0};
 -- result:
 -- !result
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_broker_load/debezium/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_broker_load/debezium/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
 
-shell: ossutil64 cp --force ./sql/test_broker_load/data/debezium_payload.json oss://${oss_bucket}/test_broker_load/debezium/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_broker_load/data/debezium_payload.json ${storage_root}/test_broker_load/debezium/${uuid0}/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 259. OK num: 1(upload 1 files).
 -- !result
 
-shell: ossutil64 cp --force ./sql/test_broker_load/data/debezium_no_payload.json oss://${oss_bucket}/test_broker_load/debezium/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_broker_load/data/debezium_no_payload.json ${storage_root}/test_broker_load/debezium/${uuid0}/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 223. OK num: 1(upload 1 files).
 -- !result
 
 
@@ -40,13 +38,11 @@ PROPERTIES ("replication_num" = "1");
 -- !result
 
 LOAD LABEL label0_${uuid1} (
-    DATA INFILE("s3://${oss_bucket}/test_broker_load/debezium/${uuid0}/debezium_payload.json")
+    DATA INFILE("${storage_root}/test_broker_load/debezium/${uuid0}/debezium_payload.json")
     INTO TABLE t1
     FORMAT AS "json"
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 )
 PROPERTIES
 (
@@ -85,13 +81,11 @@ PROPERTIES ("replication_num" = "1");
 -- !result
 
 LOAD LABEL label1_${uuid1} (
-    DATA INFILE("s3://${oss_bucket}/test_broker_load/debezium/${uuid0}/debezium_no_payload.json")
+    DATA INFILE("${storage_root}/test_broker_load/debezium/${uuid0}/debezium_no_payload.json")
     INTO TABLE t1
     FORMAT AS "json"
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 )
 PROPERTIES
 (
@@ -129,13 +123,11 @@ PROPERTIES ("replication_num" = "1");
 -- !result
 
 LOAD LABEL label2_${uuid1} (
-    DATA INFILE("s3://${oss_bucket}/test_broker_load/debezium/${uuid0}/debezium_payload.json")
+    DATA INFILE("${storage_root}/test_broker_load/debezium/${uuid0}/debezium_payload.json")
     INTO TABLE t1
     FORMAT AS "json"
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 )
 PROPERTIES
 (
@@ -175,13 +167,11 @@ PROPERTIES ("replication_num" = "1");
 -- !result
 
 LOAD LABEL label3_${uuid1} (
-    DATA INFILE("s3://${oss_bucket}/test_broker_load/debezium/dummy.json")
+    DATA INFILE("${storage_root}/test_broker_load/debezium/dummy.json")
     INTO TABLE t1
     FORMAT AS "json"
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 )
 PROPERTIES
 (
@@ -196,13 +186,11 @@ PROPERTIES
 
 -- test_debezium_error_with_strip_outer_array
 LOAD LABEL label4_${uuid1} (
-    DATA INFILE("s3://${oss_bucket}/test_broker_load/debezium/dummy.json")
+    DATA INFILE("${storage_root}/test_broker_load/debezium/dummy.json")
     INTO TABLE t1
     FORMAT AS "json"
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 )
 PROPERTIES
 (
@@ -219,7 +207,7 @@ drop database db_${uuid0};
 -- result:
 -- !result
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_broker_load/debezium/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_broker_load/debezium/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

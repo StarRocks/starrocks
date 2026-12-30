@@ -14,7 +14,6 @@
 
 package com.starrocks.sql.optimizer.operator.physical;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -23,11 +22,12 @@ import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.ColumnOutputInfo;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 public abstract class PhysicalJoinOperator extends PhysicalOperator {
     protected final JoinOperator joinType;
@@ -40,6 +40,7 @@ public abstract class PhysicalJoinOperator extends PhysicalOperator {
                                    String joinHint,
                                    long limit,
                                    ScalarOperator predicate,
+                                   Map<ColumnRefOperator, ScalarOperator> predicateCommonOperators,
                                    Projection projection) {
         super(operatorType);
         this.joinType = joinType;
@@ -47,6 +48,12 @@ public abstract class PhysicalJoinOperator extends PhysicalOperator {
         this.joinHint = joinHint;
         this.limit = limit;
         this.predicate = predicate;
+        // predicateCommonOperators defines the common sub-expression columns that predicate may reference
+        // (produced by ScalarOperatorsReuseRule). It is coupled to predicate, so it is assigned right next to
+        // predicate here; every join subclass threads it through this constructor, which prevents a caller that
+        // rebuilds a join from keeping the predicate but silently dropping the columns it depends on (which
+        // would fail InputDependenciesChecker).
+        this.predicateCommonOperators = predicateCommonOperators;
         this.projection = projection;
     }
 
@@ -123,32 +130,6 @@ public abstract class PhysicalJoinOperator extends PhysicalOperator {
     @Override
     public int hashCode() {
         return Objects.hash(super.hashCode(), joinType, onPredicate);
-    }
-
-    @Override
-    public boolean couldApplyStringDict(Set<Integer> childDictColumns) {
-        Preconditions.checkState(!childDictColumns.isEmpty());
-        ColumnRefSet dictSet = ColumnRefSet.createByIds(childDictColumns);
-
-        if (predicate != null && predicate.getUsedColumns().isIntersect(dictSet)) {
-            return false;
-        }
-
-        if (onPredicate != null && onPredicate.getUsedColumns().isIntersect(dictSet)) {
-            return false;
-        }
-
-        return true;
-    }
-
-    public void fillDisableDictOptimizeColumns(ColumnRefSet columnRefSet) {
-        if (predicate != null) {
-            columnRefSet.union(predicate.getUsedColumns());
-        }
-
-        if (onPredicate != null) {
-            columnRefSet.union(onPredicate.getUsedColumns());
-        }
     }
 
     public void setOutputRequireHashPartition(boolean v) {

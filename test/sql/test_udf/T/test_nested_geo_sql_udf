@@ -1,0 +1,10 @@
+-- name: test_nested_geo_sql_udf
+CREATE DATABASE db_geo_udf_${uuid0};
+USE db_geo_udf_${uuid0};
+CREATE FUNCTION geo_wkt(wkt STRING)
+RETURNS ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]);
+CREATE TABLE wkt_src_${uuid0} (id INT, wkt VARCHAR(64))
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num"="1");
+INSERT INTO wkt_src_${uuid0} VALUES (1, 'POINT (1 2)'), (2, 'POINT (123 45)'), (3, NULL);
+SELECT id, geo_wkt(wkt) FROM wkt_src_${uuid0} ORDER BY id;
+DROP DATABASE db_geo_udf_${uuid0} FORCE;

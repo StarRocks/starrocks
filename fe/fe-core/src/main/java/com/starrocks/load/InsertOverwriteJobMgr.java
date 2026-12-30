@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.alter.reshard.presplit.Estimates;
 import com.starrocks.common.io.Writable;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
@@ -72,7 +73,8 @@ public class InsertOverwriteJobMgr implements Writable, GsonPostProcessable, Mem
         this.lock = new ReentrantReadWriteLock();
     }
 
-    public void executeJob(ConnectContext context, StmtExecutor stmtExecutor, InsertOverwriteJob job) throws Exception {
+    public void executeJob(ConnectContext context, StmtExecutor stmtExecutor, InsertOverwriteJob job,
+                           Estimates outputEstimates) throws Exception {
         boolean registered = registerOverwriteJob(job);
         if (!registered) {
             LOG.warn("register insert overwrite job:{} failed", job.getJobId());
@@ -80,7 +82,7 @@ public class InsertOverwriteJobMgr implements Writable, GsonPostProcessable, Mem
         }
         try {
             InsertOverwriteJobRunner jobRunner =
-                    new InsertOverwriteJobRunner(job, context, stmtExecutor);
+                    new InsertOverwriteJobRunner(job, context, stmtExecutor, outputEstimates);
             jobRunner.run();
         } finally {
             deregisterOverwriteJob(job.getJobId());
@@ -135,6 +137,28 @@ public class InsertOverwriteJobMgr implements Writable, GsonPostProcessable, Mem
         lock.readLock().lock();
         try {
             return tableToOverwriteJobs.containsKey(tableId);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    // Whether the partition is one of the temporary partitions a running static (not dynamic) overwrite job on the
+    // table created for its own write.
+    public boolean isTmpPartitionOfRunningStaticJob(long tableId, long partitionId) {
+        lock.readLock().lock();
+        try {
+            List<Long> jobIds = tableToOverwriteJobs.get(tableId);
+            if (jobIds == null) {
+                return false;
+            }
+            for (Long jobId : jobIds) {
+                InsertOverwriteJob job = overwriteJobMap.get(jobId);
+                if (job != null && !job.isDynamicOverwrite() && job.getTmpPartitionIds() != null
+                        && job.getTmpPartitionIds().contains(partitionId)) {
+                    return true;
+                }
+            }
+            return false;
         } finally {
             lock.readLock().unlock();
         }

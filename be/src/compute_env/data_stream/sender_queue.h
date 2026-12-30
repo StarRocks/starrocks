@@ -21,7 +21,7 @@
 #include "base/concurrency/spinlock.h"
 #include "column/vectorized_fwd.h"
 #include "compute_env/data_stream/data_stream_recvr.h"
-#include "serde/protobuf_serde.h"
+#include "runtime/serde/protobuf_chunk_serde.h"
 
 namespace google::protobuf {
 class Closure;
@@ -176,6 +176,12 @@ public:
 
     bool is_finished() const;
 
+    // Hand every received chunk to the consumer at once instead of batching (see has_output). Set for exchanges
+    // with a LIMIT above them in their fragment, where a few rows can finish the query.
+    void set_deliver_eagerly(bool deliver_eagerly) {
+        _deliver_eagerly.store(deliver_eagerly, std::memory_order_relaxed);
+    }
+
 private:
     struct ChunkItem {
         int64_t chunk_bytes = 0;
@@ -192,6 +198,11 @@ private:
         ChunkPB pchunk;
         // Time in nano of saving closure
         int64_t queue_enter_time = -1;
+        // The peak-buffer counter charged when this item was enqueued. A request's
+        // metrics are chosen round-robin per RPC, which may differ from the target
+        // driver_sequence; dequeue/short-circuit/cleanup must subtract from the same
+        // counter they charged.
+        RuntimeProfile::HighWaterMarkCounter* peak_buffer_mem_bytes = nullptr;
 
         ChunkItem() = default;
 
@@ -230,6 +241,7 @@ private:
 
     std::atomic<bool> _is_cancelled{false};
     std::atomic<int> _num_remaining_senders;
+    std::atomic<bool> _deliver_eagerly{false};
 
     typedef SpinLock Mutex;
     Mutex _lock;

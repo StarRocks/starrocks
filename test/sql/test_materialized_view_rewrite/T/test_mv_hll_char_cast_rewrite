@@ -1,0 +1,29 @@
+-- name: test_mv_hll_char_cast_rewrite
+-- description: CAST(x AS CHAR(N)) keeps only N characters, so an MV holding
+--              hll_union(hll_hash(CAST(x AS CHAR(N)))) must not answer a distinct count over x,
+--              and an MV over x must not answer one over CAST(x AS CHAR(N)).
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE t (id INT, s VARCHAR(20)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t SELECT g, concat('ab', g) FROM TABLE(generate_series(1, 20)) tt(g);
+
+CREATE MATERIALIZED VIEW mv_hll_char DISTRIBUTED BY HASH(k) BUCKETS 1 REFRESH MANUAL PROPERTIES ("replication_num" = "1")
+AS SELECT id % 2 AS k, hll_union(hll_hash(CAST(s AS CHAR(2)))) AS h FROM t GROUP BY id % 2;
+REFRESH MATERIALIZED VIEW mv_hll_char WITH SYNC MODE;
+SET enable_materialized_view_rewrite = false;
+SELECT id % 2, approx_count_distinct(s) FROM t GROUP BY id % 2 ORDER BY 1;
+SELECT id % 2, approx_count_distinct(CAST(s AS CHAR(2))) FROM t GROUP BY id % 2 ORDER BY 1;
+SET enable_materialized_view_rewrite = true;
+SELECT id % 2, approx_count_distinct(s) FROM t GROUP BY id % 2 ORDER BY 1;
+SELECT id % 2, approx_count_distinct(CAST(s AS CHAR(2))) FROM t GROUP BY id % 2 ORDER BY 1;
+DROP MATERIALIZED VIEW mv_hll_char;
+
+CREATE MATERIALIZED VIEW mv_hll DISTRIBUTED BY HASH(k) BUCKETS 1 REFRESH MANUAL PROPERTIES ("replication_num" = "1")
+AS SELECT id % 2 AS k, hll_union(hll_hash(s)) AS h FROM t GROUP BY id % 2;
+REFRESH MATERIALIZED VIEW mv_hll WITH SYNC MODE;
+SET enable_materialized_view_rewrite = false;
+SELECT id % 2, hll_union_agg(hll_hash(CAST(s AS CHAR(2)))) FROM t GROUP BY id % 2 ORDER BY 1;
+SET enable_materialized_view_rewrite = true;
+SELECT id % 2, hll_union_agg(hll_hash(CAST(s AS CHAR(2)))) FROM t GROUP BY id % 2 ORDER BY 1;
+DROP MATERIALIZED VIEW mv_hll;
+DROP DATABASE db_${uuid0};

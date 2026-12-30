@@ -15,15 +15,19 @@
 package com.starrocks.leader;
 
 import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Table;
 import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.catalog.ColocateTableIndex;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.FlatJsonConfig;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.OlapTable.OlapTableState;
+import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Replica.ReplicaState;
@@ -32,6 +36,7 @@ import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
@@ -44,8 +49,10 @@ import com.starrocks.system.Backend.BackendStatus;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.task.AgentBatchTask;
+import com.starrocks.task.AgentTask;
 import com.starrocks.task.AgentTaskExecutor;
 import com.starrocks.task.AgentTaskQueue;
+import com.starrocks.task.CreateReplicaTask;
 import com.starrocks.thrift.TBackend;
 import com.starrocks.thrift.TMasterResult;
 import com.starrocks.thrift.TReportRequest;
@@ -54,10 +61,12 @@ import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TTablet;
 import com.starrocks.thrift.TTabletInfo;
+import com.starrocks.thrift.TTabletMetaType;
 import com.starrocks.thrift.TTaskType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.apache.thrift.TException;
@@ -66,12 +75,16 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 public class ReportHandlerTest {
     private static ConnectContext connectContext;
@@ -99,13 +112,14 @@ public class ReportHandlerTest {
                                 "'primary_index_cache_expire_sec' = '3600');")
                     .withTable("CREATE TABLE test.update_schema(k1 int, v1 int) " +
                                 "primary key(k1) distributed by hash(k1) buckets 5 properties('replication_num' = '1', " +
-                                "'primary_index_cache_expire_sec' = '3600');");
+                                "'primary_index_cache_expire_sec' = '3600');")
+                    .withTable("CREATE TABLE test.flat_json_report_handler_test(k1 int, v1 int) " +
+                                "duplicate key(k1) distributed by hash(k1) buckets 5 properties('replication_num' = '1', " +
+                                "'flat_json.enable' = 'true');");
     }
 
     @Test
     public void testHandleSetTabletEnablePersistentIndex() {
-        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
-        long dbId = db.getId();
         long backendId = 10001L;
         List<Long> tabletIds = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletIdsByBackendId(10001);
         Assertions.assertFalse(tabletIds.isEmpty());
@@ -129,8 +143,7 @@ public class ReportHandlerTest {
     @Test
     public void testHandleSetPrimaryIndexCacheExpireSec() {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
-        long dbId = db.getId();
-        OlapTable olapTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+        GlobalStateMgr.getCurrentState().getLocalMetastore()
                     .getTable(db.getFullName(), "primary_index_cache_expire_sec_test");
         long backendId = 10001L;
         List<Long> tabletIds = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletIdsByBackendId(10001);
@@ -155,7 +168,6 @@ public class ReportHandlerTest {
     @Test
     public void testHandleUpdateTableSchema() throws Exception {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
-        long dbId = db.getId();
         OlapTable olapTable =
                     (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), "update_schema");
 
@@ -491,29 +503,51 @@ public class ReportHandlerTest {
     }
 
     @Test
-    public void testTabletDropDelay() throws InterruptedException {
+    public void testTabletDropDelay() throws ReflectiveOperationException {
         long tabletId = 100001;
         long backendId = 100002;
-        Config.tablet_report_drop_tablet_delay_sec = 3;
+        Field field = ReportHandler.class.getDeclaredField("TABLET_TO_DROP_TIME");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Table<Long, Long, Long> dropTimes = (Table<Long, Long, Long>) field.get(null);
 
-        boolean ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertFalse(ready);
+        long originalDelaySec = Config.tablet_report_drop_tablet_delay_sec;
+        Long originalDeadline = dropTimes.get(tabletId, backendId);
+        try {
+            dropTimes.remove(tabletId, backendId);
+            Config.tablet_report_drop_tablet_delay_sec = 60;
+            for (int round = 0; round < 2; round++) {
+                long delayMs = TimeUnit.SECONDS.toMillis(Config.tablet_report_drop_tablet_delay_sec);
+                long earliest = System.currentTimeMillis() + delayMs;
+                boolean ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
+                long latest = System.currentTimeMillis() + delayMs;
+                Assertions.assertFalse(ready);
+                Long deadline = dropTimes.get(tabletId, backendId);
+                Assertions.assertNotNull(deadline);
+                Assertions.assertTrue(earliest <= deadline && deadline <= latest,
+                        "Expected drop deadline in [" + earliest + ", " + latest + "], got " + deadline);
 
-        Thread.sleep(1000);
-        ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertFalse(ready);
+                if (round == 0) {
+                    // Changing the delay exposes a reset even if both reports arrive in the same millisecond.
+                    Config.tablet_report_drop_tablet_delay_sec = 90;
+                    Assertions.assertTrue(System.currentTimeMillis() < deadline);
+                    Assertions.assertFalse(ReportHandler.checkReadyToBeDropped(tabletId, backendId));
+                    Assertions.assertEquals(deadline, dropTimes.get(tabletId, backendId));
+                }
 
-        Thread.sleep(3000);
-        ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertTrue(ready);
-
-        // check map is cleaned
-        ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertFalse(ready);
-
-        Thread.sleep(4000);
-        ready = ReportHandler.checkReadyToBeDropped(tabletId, backendId);
-        Assertions.assertTrue(ready);
+                // Expire only this entry and let the handler remove it.
+                dropTimes.put(tabletId, backendId, System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(1));
+                Assertions.assertTrue(ReportHandler.checkReadyToBeDropped(tabletId, backendId));
+                Assertions.assertFalse(dropTimes.contains(tabletId, backendId));
+            }
+        } finally {
+            Config.tablet_report_drop_tablet_delay_sec = originalDelaySec;
+            if (originalDeadline == null) {
+                dropTimes.remove(tabletId, backendId);
+            } else {
+                dropTimes.put(tabletId, backendId, originalDeadline);
+            }
+        }
     }
 
     @Test
@@ -556,6 +590,213 @@ public class ReportHandlerTest {
                 "exception message should mention stop reason, got: " + ex.getMessage());
         Assertions.assertEquals(0, reportHandler.getPendingTabletReportTaskCnt());
         Assertions.assertEquals(0, reportHandler.getReportQueueSize());
+    }
+
+    private static OlapTable getFlatJsonTable() {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        return (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "flat_json_report_handler_test");
+    }
+
+    private static List<Long> getTableTabletIds(OlapTable table) {
+        List<Long> ids = new ArrayList<>();
+        for (Partition partition : table.getPartitions()) {
+            PhysicalPartition physPartition = partition.getDefaultPhysicalPartition();
+            for (MaterializedIndex index :
+                    physPartition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
+                for (Tablet tablet : index.getTablets()) {
+                    ids.add(tablet.getId());
+                }
+            }
+        }
+        return ids;
+    }
+
+    private static Map<Long, TTablet> buildBackendTablets(long backendId, List<Long> tabletIds,
+                                                          Consumer<TTabletInfo> setup) {
+        List<TTabletInfo> infos = Lists.newArrayList();
+        TTablet tablet = new TTablet(infos);
+        for (Long id : tabletIds) {
+            TTabletInfo info = new TTabletInfo();
+            info.setTablet_id(id);
+            info.setSchema_hash(60000);
+            setup.accept(info);
+            tablet.tablet_infos.add(info);
+        }
+        Map<Long, TTablet> backendTablets = new HashMap<>();
+        backendTablets.put(backendId, tablet);
+        return backendTablets;
+    }
+
+    private static List<AgentBatchTask> mockSubmitCapture() {
+        List<AgentBatchTask> submitted = new ArrayList<>();
+        new MockUp<AgentTaskExecutor>() {
+            @Mock
+            public void submit(AgentBatchTask task) {
+                submitted.add(task);
+            }
+        };
+        return submitted;
+    }
+
+    @Test
+    public void testHandleSetTabletFlatJsonConfigStaleBe() {
+        List<AgentBatchTask> submitted = mockSubmitCapture();
+        List<Long> tabletIds = getTableTabletIds(getFlatJsonTable());
+        Assertions.assertFalse(tabletIds.isEmpty());
+
+        Map<Long, TTablet> backendTablets = buildBackendTablets(
+                10001L, tabletIds, info -> info.setFlat_json_config_version(-1));
+
+        ReportHandler handler = new ReportHandler();
+        handler.testHandleSetTabletFlatJsonConfig(10001L, backendTablets);
+
+        Assertions.assertFalse(submitted.isEmpty());
+        Assertions.assertTrue(submitted.get(0).getTaskNum() > 0);
+    }
+
+    @Test
+    public void testHandleSetTabletFlatJsonConfigCreateTimeConfigOrphanBe() {
+        // A config that comes from CREATE TABLE keeps version 0 on the FE. A tablet that
+        // reports no flat_json_config_version (isSet=false) has no config at all, so it must
+        // still be reconciled: the unset report maps below any real version (-1 < 0).
+        List<AgentBatchTask> submitted = mockSubmitCapture();
+        List<Long> tabletIds = getTableTabletIds(getFlatJsonTable());
+        Assertions.assertFalse(tabletIds.isEmpty());
+        Assertions.assertEquals(0, getFlatJsonTable().getFlatJsonConfig().getVersion());
+
+        Map<Long, TTablet> backendTablets = buildBackendTablets(10001L, tabletIds, info -> {});
+
+        ReportHandler handler = new ReportHandler();
+        handler.testHandleSetTabletFlatJsonConfig(10001L, backendTablets);
+
+        Assertions.assertFalse(submitted.isEmpty());
+    }
+
+    @Test
+    public void testHandleSetTabletFlatJsonConfigOrphanBe() {
+        // flat_json_config_version not reported by BE (isSet=false) maps below any real
+        // version, so a BE that never received the config is reconciled on the next heartbeat.
+        FlatJsonConfig config = getFlatJsonTable().getFlatJsonConfig();
+        config.incVersion();
+        try {
+            List<AgentBatchTask> submitted = mockSubmitCapture();
+            List<Long> tabletIds = getTableTabletIds(getFlatJsonTable());
+            Assertions.assertFalse(tabletIds.isEmpty());
+
+            Map<Long, TTablet> backendTablets = buildBackendTablets(10001L, tabletIds, info -> {});
+
+            ReportHandler handler = new ReportHandler();
+            handler.testHandleSetTabletFlatJsonConfig(10001L, backendTablets);
+
+            Assertions.assertFalse(submitted.isEmpty());
+        } finally {
+            config.setVersion(0);
+        }
+    }
+
+    @Test
+    public void testHandleSetTabletFlatJsonConfigUpToDateBe() {
+        List<AgentBatchTask> submitted = mockSubmitCapture();
+        List<Long> tabletIds = getTableTabletIds(getFlatJsonTable());
+        Assertions.assertFalse(tabletIds.isEmpty());
+
+        Map<Long, TTablet> backendTablets = buildBackendTablets(
+                10001L, tabletIds, info -> info.setFlat_json_config_version(0));
+
+        ReportHandler handler = new ReportHandler();
+        handler.testHandleSetTabletFlatJsonConfig(10001L, backendTablets);
+
+        Assertions.assertTrue(submitted.isEmpty());
+    }
+
+    @Test
+    public void testHandleSetTabletFlatJsonConfigAheadBe() {
+        List<AgentBatchTask> submitted = mockSubmitCapture();
+        List<Long> tabletIds = getTableTabletIds(getFlatJsonTable());
+        Assertions.assertFalse(tabletIds.isEmpty());
+
+        Map<Long, TTablet> backendTablets = buildBackendTablets(
+                10001L, tabletIds, info -> info.setFlat_json_config_version(1));
+
+        ReportHandler handler = new ReportHandler();
+        handler.testHandleSetTabletFlatJsonConfig(10001L, backendTablets);
+
+        Assertions.assertTrue(submitted.isEmpty());
+    }
+
+    @Test
+    public void testHandleSetTabletFlatJsonConfigTableWithoutFlatJson() {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable nonFlatJsonTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "properties_change_test");
+        List<Long> tabletIds = getTableTabletIds(nonFlatJsonTable);
+        Assertions.assertFalse(tabletIds.isEmpty());
+
+        List<AgentBatchTask> submitted = mockSubmitCapture();
+        Map<Long, TTablet> backendTablets = buildBackendTablets(
+                10001L, tabletIds, info -> info.setFlat_json_config_version(-1));
+
+        ReportHandler handler = new ReportHandler();
+        handler.testHandleSetTabletFlatJsonConfig(10001L, backendTablets);
+
+        Assertions.assertTrue(submitted.isEmpty());
+    }
+
+    // Concurrent ALTER race: session-2 changes a factor (validated while enabled) while session-1
+    // disables flat_json. Under the write lock the change is rebased onto the now-disabled config,
+    // and the re-validation there must reject it so no disabled-with-factor state is persisted.
+    @Test
+    public void testConcurrentDisableRacesFactorChangeViaRebase() {
+        SchemaChangeHandler sch = GlobalStateMgr.getCurrentState().getSchemaChangeHandler();
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = getFlatJsonTable();
+
+        // Restore the shared fixture's config afterwards.
+        long origVersion = table.getFlatJsonConfig().getVersion();
+        boolean origEnable = table.getFlatJsonConfig().getFlatJsonEnable();
+        try {
+            table.getFlatJsonConfig().setFlatJsonEnable(true);
+            double racingFactor = 0.6;
+            double defaultNullFactor = new FlatJsonConfig().getFlatJsonNullFactor();
+            Assertions.assertNotEquals(racingFactor, defaultNullFactor);
+
+            mockSubmitCapture();
+
+            // session-1 disables flat_json (and bumps the version) when session-2 takes the write lock.
+            // The mock is JVM-wide: inject only for this thread and table, and always take the real lock.
+            // Stubbing lock/unlock out leaked TabletChecker's locks and hung testHandleUpdateTableSchema.
+            final Thread testThread = Thread.currentThread();
+            final boolean[] injected = {false};
+            new MockUp<Locker>() {
+                @Mock
+                public void lockTablesWithIntensiveDbLock(Invocation inv, Long dbId, List<Long> tableList,
+                                                          LockType lockType) {
+                    if (Thread.currentThread() == testThread && lockType == LockType.WRITE
+                            && tableList.contains(table.getId()) && !injected[0]) {
+                        injected[0] = true;
+                        FlatJsonConfig live = table.getFlatJsonConfig();
+                        live.setFlatJsonEnable(false);
+                        live.incVersion();
+                    }
+                    inv.proceed();
+                }
+            };
+
+            // session-2 changes null.factor, validated while flat_json was still enabled.
+            Map<String, String> props = new HashMap<>();
+            props.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR, String.valueOf(racingFactor));
+            boolean ok = sch.updateFlatJsonConfigMeta(db, table.getId(), props, TTabletMetaType.FLAT_JSON_CONFIG);
+
+            Assertions.assertTrue(injected[0]);
+            FlatJsonConfig result = table.getFlatJsonConfig();
+            Assertions.assertFalse(ok, "factor change rebased onto a disabled config must be rejected");
+            Assertions.assertFalse(result.getFlatJsonEnable());
+            Assertions.assertNotEquals(racingFactor, result.getFlatJsonNullFactor());
+        } finally {
+            table.getFlatJsonConfig().setFlatJsonEnable(origEnable);
+            table.getFlatJsonConfig().setVersion(origVersion);
+        }
     }
 
     private static final long VERSION_MISS_VISIBLE = 100L;
@@ -704,5 +945,130 @@ public class ReportHandlerTest {
         LocalTablet tablet = new LocalTablet(1005L, Lists.newArrayList(holed, caughtUpSource));
         // Colocate tables are excluded even when every other condition for recovery holds (baseline primed).
         Assertions.assertFalse(invokeNeedRecoverVersionMiss(dupTable, tablet, holed, versionMissInfo(50L)));
+    }
+
+    @Test
+    public void testDeleteFromMetaRecoverWithEmptyTablet() {
+        long backendId = 10001L;
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "properties_change_test");
+        Partition partition = table.getPartition("properties_change_test");
+        PhysicalPartition physicalPartition = partition.getDefaultPhysicalPartition();
+        MaterializedIndex baseIndex = physicalPartition.getLatestBaseIndex();
+        List<Long> tabletIds = getTableTabletIds(table);
+        Assertions.assertFalse(tabletIds.isEmpty());
+
+        Table<Long, Long, List<Long>> tabletDeleteFromMeta = HashBasedTable.create();
+        tabletDeleteFromMeta.put(db.getId(), table.getId(), new ArrayList<>(tabletIds));
+
+        long reportVersion = GlobalStateMgr.getCurrentState().getNodeMgr()
+                .getClusterInfo().getBackendReportVersion(backendId);
+        List<AgentBatchTask> submitted = mockSubmitCapture();
+
+        boolean origRecoverWithEmptyTablet = Config.recover_with_empty_tablet;
+        for (Long tabletId : tabletIds) {
+            AgentTaskQueue.removeTask(backendId, TTaskType.CREATE, tabletId);
+        }
+        try {
+            Config.recover_with_empty_tablet = true;
+            ReportHandler.deleteFromMeta(tabletDeleteFromMeta, backendId, reportVersion);
+
+            Assertions.assertEquals(1, submitted.size());
+            AgentBatchTask batchTask = submitted.get(0);
+            Assertions.assertEquals(tabletIds.size(), batchTask.getTaskNum());
+
+            Map<Long, CreateReplicaTask> taskByTabletId = new HashMap<>();
+            for (AgentTask agentTask : batchTask.getAllTasks()) {
+                Assertions.assertInstanceOf(CreateReplicaTask.class, agentTask);
+                CreateReplicaTask createTask = (CreateReplicaTask) agentTask;
+                Assertions.assertNotEquals(CreateReplicaTask.Builder.INVALID_ID, createTask.getTabletId());
+                Assertions.assertEquals(backendId, createTask.getBackendId());
+                Assertions.assertEquals(db.getId(), createTask.getDbId());
+                Assertions.assertEquals(table.getId(), createTask.getTableId());
+                Assertions.assertEquals(physicalPartition.getId(), createTask.getPartitionId());
+                Assertions.assertEquals(baseIndex.getId(), createTask.getIndexId());
+                Assertions.assertEquals(CreateReplicaTask.RecoverySource.REPORT, createTask.getRecoverySource());
+                Assertions.assertEquals(createTask.getTabletId(), createTask.toThrift().getTablet_id());
+                Assertions.assertEquals(physicalPartition.getVisibleVersion(), createTask.toThrift().getVersion());
+                Assertions.assertSame(createTask,
+                        AgentTaskQueue.getTask(backendId, TTaskType.CREATE, createTask.getTabletId()));
+                taskByTabletId.put(createTask.getTabletId(), createTask);
+            }
+            Assertions.assertEquals(new HashSet<>(tabletIds), taskByTabletId.keySet());
+
+            for (Long tabletId : tabletIds) {
+                LocalTablet localTablet = (LocalTablet) baseIndex.getTablet(tabletId);
+                Replica replica = localTablet.getReplicaByBackendId(backendId);
+                Assertions.assertNotNull(replica);
+                Assertions.assertFalse(replica.isBad());
+            }
+        } finally {
+            Config.recover_with_empty_tablet = origRecoverWithEmptyTablet;
+            for (Long tabletId : tabletIds) {
+                AgentTaskQueue.removeTask(backendId, TTaskType.CREATE, tabletId);
+            }
+        }
+    }
+
+    @Test
+    public void testTabletReportRecoverWithEmptyTabletUpdatesLastSuccessTime() throws Exception {
+        long backendId = 10001L;
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "properties_change_test");
+        List<Long> expectedTabletIds = getTableTabletIds(table);
+        Assertions.assertFalse(expectedTabletIds.isEmpty());
+
+        SystemInfoService clusterInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        Backend backend = clusterInfo.getBackend(backendId);
+        Assertions.assertNotNull(backend);
+        BackendStatus backendStatus = backend.getBackendStatus();
+        long reportVersion = clusterInfo.getBackendReportVersion(backendId);
+
+        List<AgentBatchTask> submitted = mockSubmitCapture();
+        List<Long> allBackendTabletIds = GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                .getTabletIdsByBackendId(backendId);
+        for (Long tabletId : allBackendTabletIds) {
+            AgentTaskQueue.removeTask(backendId, TTaskType.CREATE, tabletId);
+        }
+
+        boolean origRecoverWithEmptyTablet = Config.recover_with_empty_tablet;
+        long origLastSuccessTime = backendStatus.lastSuccessReportTabletsTimeMs;
+        List<CreateReplicaTask> createdTasks = new ArrayList<>();
+        try {
+            Config.recover_with_empty_tablet = true;
+            backendStatus.lastSuccessReportTabletsTimeMs = 0L;
+
+            Method tabletReportMethod = ReportHandler.class.getDeclaredMethod(
+                    "tabletReport", long.class, Map.class, long.class);
+            tabletReportMethod.setAccessible(true);
+            tabletReportMethod.invoke(null, backendId, new HashMap<Long, TTablet>(), reportVersion);
+
+            Assertions.assertTrue(backendStatus.lastSuccessReportTabletsTimeMs > 0L,
+                    "lastSuccessReportTabletsTimeMs must be updated when empty-tablet recovery succeeds");
+
+            Set<Long> recoveredTabletIds = new HashSet<>();
+            for (AgentBatchTask batchTask : submitted) {
+                for (AgentTask agentTask : batchTask.getAllTasks()) {
+                    if (agentTask instanceof CreateReplicaTask) {
+                        CreateReplicaTask createTask = (CreateReplicaTask) agentTask;
+                        Assertions.assertNotEquals(CreateReplicaTask.Builder.INVALID_ID, createTask.getTabletId());
+                        Assertions.assertEquals(CreateReplicaTask.RecoverySource.REPORT,
+                                createTask.getRecoverySource());
+                        createdTasks.add(createTask);
+                        recoveredTabletIds.add(createTask.getTabletId());
+                    }
+                }
+            }
+            Assertions.assertTrue(recoveredTabletIds.containsAll(expectedTabletIds),
+                    "expected CreateReplicaTask for all missing single-replica tablets");
+        } finally {
+            Config.recover_with_empty_tablet = origRecoverWithEmptyTablet;
+            backendStatus.lastSuccessReportTabletsTimeMs = origLastSuccessTime;
+            for (CreateReplicaTask task : createdTasks) {
+                AgentTaskQueue.removeTask(backendId, TTaskType.CREATE, task.getTabletId());
+            }
+        }
     }
 }

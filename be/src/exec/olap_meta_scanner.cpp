@@ -18,6 +18,7 @@
 
 #include "exec/olap_meta_scan_node.h"
 #include "runtime/runtime_state.h"
+#include "storage/extends_column_utils.h"
 #include "storage/metadata_util.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet.h"
@@ -72,7 +73,7 @@ Status OlapMetaScanner::_init_meta_reader_params() {
                              << preprocess_status.to_string();
             }
 
-            _reader_params.tablet_schema = TabletSchema::copy(*_tablet->tablet_schema(), columns_copy);
+            ASSIGN_OR_RETURN(_reader_params.tablet_schema, TabletSchema::copy(*_tablet->tablet_schema(), columns_copy));
         } else {
             _reader_params.tablet_schema = _tablet->tablet_schema();
         }
@@ -86,6 +87,14 @@ Status OlapMetaScanner::_init_meta_reader_params() {
         TabletSchemaSPtr tmp_schema = TabletSchema::copy(*_reader_params.tablet_schema);
         int field_number = starrocks::next_uniq_id(_parent->_meta_scan_node);
         for (auto& path : _parent->_column_access_paths) {
+            // Only JSONV2 extended paths become synthetic tablet columns here, and they are always
+            // linear (one subfield per path). Non-extended paths (e.g. cbo_prune_subfield's merged
+            // multi-child subfield tree) are consumed by the reader's leaf iterator, not the schema;
+            // linear_path() below assumes a single-child chain and crashes on a multi-child tree.
+            // Skip them, consistent with extend_schema_by_access_paths().
+            if (!path->is_extended()) {
+                continue;
+            }
             int root_column_index = tmp_schema->field_index(path->path());
             RETURN_IF(root_column_index < 0, Status::RuntimeError("unknown access path: " + path->path()));
 
@@ -95,8 +104,15 @@ Status OlapMetaScanner::_init_meta_reader_params() {
             column.set_type(path->value_type().type);
             column.set_length(path->value_type().len);
             column.set_is_nullable(true);
-            int32_t root_uid = tmp_schema->column(static_cast<size_t>(root_column_index)).unique_id();
-            column.set_extended_info(std::make_unique<ExtendedColumnInfo>(path.get(), root_uid));
+            const auto& root_column = tmp_schema->column(static_cast<size_t>(root_column_index));
+            column.set_extended_info(std::make_unique<ExtendedColumnInfo>(path.get(), root_column.unique_id()));
+
+            // Same as the scan path (extend_schema_by_access_paths / LakeDataSource): inherit the
+            // root JSON column's default value. Segments written before the JSON column was added
+            // serve the subfield from a DefaultValueColumnIterator; without the default that
+            // iterator reports only_nulls() and dictionary collection skips those rows, so the
+            // global dictionary would miss the default value the scan actually returns.
+            inherit_default_value_from_json(&column, root_column, path.get());
 
             tmp_schema->append_column(column);
             VLOG(2) << "extend the tablet-schema: " << column.debug_string();

@@ -1,0 +1,16 @@
+-- name: test_order_by_all_expansion
+-- Test Point:
+--   ORDER BY ALL is ORDER BY 1, ..., n over the select list. It failed when a select item held a subquery,
+--   under SELECT DISTINCT with an aggregate, and on set operations / parenthesized queries.
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE t1 (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1,10),(2,20),(3,30),(4,20);
+SELECT k, (SELECT max(v) FROM t1) AS m FROM t1 ORDER BY ALL;
+SELECT k IN (SELECT v / 10 FROM t1 WHERE v < 30) AS hit, k FROM t1 ORDER BY ALL;
+SELECT DISTINCT count(k) FROM t1 GROUP BY v ORDER BY ALL DESC;
+SELECT DISTINCT count(k) FROM t1 GROUP BY v ORDER BY count(k) DESC;
+SELECT k, v FROM t1 UNION ALL SELECT v, k FROM t1 ORDER BY ALL;
+SELECT k, v FROM t1 INTERSECT SELECT k, v FROM t1 WHERE k > 1 ORDER BY ALL DESC;
+(SELECT k, v FROM t1) ORDER BY ALL DESC LIMIT 2;
+drop database db_${uuid0};

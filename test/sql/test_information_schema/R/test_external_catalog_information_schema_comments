@@ -2,20 +2,12 @@
 admin set frontend config ("enable_external_catalog_information_schema_tables_access_full_metadata" = "true");
 -- result:
 -- !result
-create external catalog ice_hive_${uuid0}
-properties (
-    "type"="iceberg", 
-    "iceberg.catalog.type"="hive", 
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "enable_iceberg_metadata_cache"="true",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("ice_hive_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 -- result:
+None
 -- !result
 create database ice_hive_${uuid0}.db_${uuid0} properties (
-    "location" = "oss://${oss_bucket}/ice_hive_${uuid0}/db_${uuid0}"
+    "location" = "${storage_root}/ice_hive_${uuid0}/db_${uuid0}"
 );
 -- result:
 -- !result

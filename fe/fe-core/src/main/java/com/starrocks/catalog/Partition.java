@@ -39,7 +39,9 @@ import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonUtils;
-import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.PartitionPB;
+import com.starrocks.persist.proto.PhysicalPartitionPB;
 import com.starrocks.transaction.TransactionType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -94,6 +96,11 @@ public class Partition extends MetaObject implements GsonPostProcessable {
     private Partition() {
     }
 
+    /**
+     * Leaves the default physical partition without a version epoch, because taking one means
+     * calling the GTID generator, which only the leader may do. Creating a partition for a table
+     * goes through the metastore's DDL path, which assigns the epoch after construction.
+     */
     public Partition(long id,
                      long physicalPartitionId,
                      String name,
@@ -111,7 +118,6 @@ public class Partition extends MetaObject implements GsonPostProcessable {
         this.nextVersion = this.visibleVersion + 1;
         this.dataVersion = this.visibleVersion;
         this.nextDataVersion = this.nextVersion;
-        this.versionEpoch = this.nextVersionEpoch();
         this.versionTxnType = TransactionType.TXN_NORMAL;
         this.distributionInfo = distributionInfo;
 
@@ -197,6 +203,15 @@ public class Partition extends MetaObject implements GsonPostProcessable {
         return idToSubPartition.get(id);
     }
 
+    // Most recent user-write time (ms epoch) across sub-partitions.
+    public long getLastUpdateTime() {
+        long maxTime = 0;
+        for (PhysicalPartition subPartition : getSubPartitions()) {
+            maxTime = Math.max(maxTime, subPartition.getLastUpdateTime());
+        }
+        return maxTime;
+    }
+
     public PhysicalPartition getLatestPhysicalPartition() {
         return getSubPartitions()
                 .stream()
@@ -227,7 +242,7 @@ public class Partition extends MetaObject implements GsonPostProcessable {
     public long getRowCount() {
         long rowCount = 0;
         for (PhysicalPartition subPartition : getSubPartitions()) {
-            rowCount += subPartition.storageRowCount();
+            rowCount += subPartition.getQueryableBaseIndex().getRowCount();
         }
 
         return rowCount;
@@ -278,9 +293,6 @@ public class Partition extends MetaObject implements GsonPostProcessable {
         }
         if (nextDataVersion == 0) {
             nextDataVersion = nextVersion;
-        }
-        if (versionEpoch == 0) {
-            versionEpoch = nextVersionEpoch();
         }
         if (versionTxnType == null) {
             versionTxnType = TransactionType.TXN_NORMAL;
@@ -361,7 +373,56 @@ public class Partition extends MetaObject implements GsonPostProcessable {
     @SerializedName(value = "versionTxnType")
     private volatile TransactionType versionTxnType;
 
-    public long nextVersionEpoch() {
-        return GlobalStateMgr.getCurrentState().getGtidGenerator().nextGtid();
+    /**
+     * Image v3 form: one entry of the PARTITION section, with the whole physical-partition subtree. The legacy
+     * physical-partition members this class still declares are only written at construction time and never read,
+     * so they are not persisted.
+     */
+    public PartitionPB toProto() {
+        PartitionPB.Builder builder = PartitionPB.newBuilder()
+                .setMeta(toMetaObjectProto())
+                .setId(id)
+                .setDefaultPhysicalPartitionId(defaultPhysicalPartitionId);
+        if (name != null) {
+            builder.setName(name);
+        }
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, PartitionPB.State.class));
+        }
+        for (PhysicalPartition subPartition : idToSubPartition.values()) {
+            builder.addSubPartitions(subPartition.toProto());
+        }
+        if (distributionInfo != null) {
+            builder.setDistributionInfo(distributionInfo.toProto());
+        }
+        return builder.build();
+    }
+
+    public static Partition fromProto(PartitionPB pb) {
+        // The same constructor GSON uses.
+        Partition partition = new Partition();
+        if (pb.hasMeta()) {
+            partition.fillFromMetaObjectProto(pb.getMeta());
+        }
+        partition.id = pb.getId();
+        if (pb.hasName()) {
+            partition.name = pb.getName();
+        }
+        if (pb.hasState()) {
+            partition.state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(),
+                    PartitionState.class, partition.state);
+        }
+        if (pb.hasDefaultPhysicalPartitionId()) {
+            partition.defaultPhysicalPartitionId = pb.getDefaultPhysicalPartitionId();
+        }
+        partition.idToSubPartition = Maps.newHashMap();
+        for (PhysicalPartitionPB subPartition : pb.getSubPartitionsList()) {
+            PhysicalPartition physicalPartition = PhysicalPartition.fromProto(subPartition);
+            partition.idToSubPartition.put(physicalPartition.getId(), physicalPartition);
+        }
+        if (pb.hasDistributionInfo()) {
+            partition.distributionInfo = DistributionInfo.fromProto(pb.getDistributionInfo());
+        }
+        return partition;
     }
 }

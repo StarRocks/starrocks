@@ -3,32 +3,27 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/avro_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_files/avro_format/${uuid0} > /dev/null
 
-shell: ossutil64 cp --force ./sql/test_files/avro_format/user.avro oss://${oss_bucket}/test_files/avro_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ./sql/test_files/avro_format/user.avro ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 217. OK num: 1(upload 1 files).
 -- !result
 
 desc files(
-    "path" = "s3://${oss_bucket}/test_files/avro_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 id	bigint	YES
 name	varchar(1048576)	YES
 -- !result
 
 select * from files(
-    "path" = "s3://${oss_bucket}/test_files/avro_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 1001	Alice
 2147483648	Bob
@@ -42,11 +37,9 @@ create table t1 (id int, name varchar(5));
 
 insert into t1
 select * from files(
-    "path" = "s3://${oss_bucket}/test_files/avro_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 [REGEX].*Insert has filtered data.*
 -- !result
@@ -66,11 +59,9 @@ select * from t1;
 
 insert into t1 properties("max_filter_ratio" = "1")
 select * from files(
-    "path" = "s3://${oss_bucket}/test_files/avro_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 -- !result
 
@@ -86,11 +77,9 @@ truncate table t1;
 
 insert into t1 properties("strict_mode" = "false")
 select * from files(
-    "path" = "s3://${oss_bucket}/test_files/avro_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/avro_format/${uuid0}/*",
     "format" = "avro",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 -- !result
 
@@ -106,4 +95,4 @@ truncate table t1;
 -- !result
 
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/avro_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/avro_format/${uuid0}/ > /dev/null

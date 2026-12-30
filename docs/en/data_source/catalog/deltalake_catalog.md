@@ -1,20 +1,30 @@
 ---
+sidebar_position: 60
 displayed_sidebar: docs
 toc_max_heading_level: 5
 description: "Query data directly from Delta Lake"
+products: [oss, enterprise, cloud, anywhere]
 ---
-import Intro from '../../_assets/catalog/_deltalake_intro.mdx'
-import DatabricksMetaParams from '../../_assets/catalog/_databricks_meta_params.mdx'
-import DatabricksDataParams from '../../_assets/catalog/_databricks_data_params.mdx'
 
 # Delta Lake catalog
 
-<Intro />
+A Delta Lake catalog is a kind of external catalog that enables you to query data from Delta Lake without ingestion.
+
+Also, you can directly transform and load data from Delta Lake by using [INSERT INTO](../../sql-reference/sql-statements/loading_unloading/INSERT.md) based on Delta Lake catalogs. StarRocks supports Delta Lake catalogs from v2.5 onwards.
+
+To ensure successful SQL workloads on your Delta Lake cluster, your StarRocks cluster must be able to access the storage system and metastore of your Delta Lake cluster. StarRocks supports the following storage systems and metastores:
+
+- Distributed file system (HDFS) or object storage like AWS S3, Microsoft Azure Storage, Google GCS, or other S3-compatible storage system (for example, MinIO)
+
+- Metastore like Hive metastore or AWS Glue. From v4.2 onwards, you can also use a [filesystem metastore](#filesystem), which reads tables directly from a warehouse directory without a metastore service.
+
+:::note
+If you choose AWS S3 as storage, you can use HMS or AWS Glue as metastore. If you choose any other storage system, you can only use HMS as metastore. The filesystem metastore works with all supported storage systems.
+:::
 
 ## Usage notes
 
 - The file format of Delta Lake that StarRocks supports is Parquet. Parquet files support the following compression formats: SNAPPY, LZ4, ZSTD, GZIP, and NO_COMPRESSION.
-- The data types of Delta Lake that StarRocks does not support are MAP and STRUCT.
 
 ## Integration preparations
 
@@ -32,7 +42,7 @@ The following authentication methods are recommended:
 
 Of the above-mentioned three authentication methods, instance profile is the most widely used.
 
-For more information, see [Preparation for authentication in AWS IAM](../../integrations/authenticate_to_aws_resources.md#preparation-for-iam-user-based-authentication).
+For more information, see [Preparation for authentication in AWS IAM](../../integrations/csp_auth/authenticate_to_aws_resources.md#preparation-for-iam-user-based-authentication).
 
 ### HDFS
 
@@ -112,6 +122,49 @@ The following table describes the parameter you need to configure in `MetastoreP
 | hive.metastore.type | Yes      | The type of metastore that you use for your Delta Lake cluster. Set the value to `hive`. |
 | hive.metastore.uris | Yes      | The URI of your Hive metastore. Format: `thrift://<metastore_IP_address>:<metastore_port>`.<br />If high availability (HA) is enabled for your Hive metastore, you can specify multiple metastore URIs and separate them with commas (`,`), for example, `"thrift://<metastore_IP_address_1>:<metastore_port_1>,thrift://<metastore_IP_address_2>:<metastore_port_2>,thrift://<metastore_IP_address_3>:<metastore_port_3>"`. |
 
+##### Filesystem
+
+If your Delta Lake tables are not registered in any metastore, you can let StarRocks read them directly from a warehouse directory. Configure `MetastoreParams` as follows:
+
+```SQL
+"hive.metastore.type" = "filesystem",
+"deltalake.catalog.warehouse" = "<warehouse_uri>"
+```
+
+The following table describes the parameters you need to configure in `MetastoreParams`.
+
+| Parameter                   | Required | Description                                                  |
+| --------------------------- | -------- | ------------------------------------------------------------ |
+| hive.metastore.type         | Yes      | The type of metastore that you use for your Delta Lake cluster. Set the value to `filesystem`. |
+| deltalake.catalog.warehouse | Yes      | The URI of the warehouse directory, including the scheme. Examples: `s3://bucket/warehouse`, `hdfs://<namenode>:<port>/warehouse`, `abfss://<container>@<account>.dfs.core.windows.net/warehouse`, `gs://bucket/warehouse`. |
+
+StarRocks maps the warehouse directory to databases and tables as follows. This is the same layout as the Iceberg `hadoop` catalog.
+
+- Each directory directly under the warehouse is a database, unless the directory itself is a Delta Lake table.
+- Each directory directly under a database directory that contains a `_delta_log` directory is a table.
+- Directories whose names start with `_` or `.` are ignored.
+- Tables are not discovered recursively. A Delta Lake table that is nested deeper, or that sits directly under the warehouse, is not visible.
+- Database and table names are the directory names, and are case-sensitive.
+- Directory names are used as-is. In the default Spark warehouse layout (`<warehouse>/<database>.db/<table>/`), a database appears with the `.db` suffix, for example `sales.db`. Enclose such names in backticks in SQL statements, for example ``SELECT * FROM delta_fs.`sales.db`.orders``.
+
+For example, with `"deltalake.catalog.warehouse" = "s3://bucket/warehouse"`:
+
+| Directory                                   | Visible as                 |
+| ------------------------------------------- | -------------------------- |
+| `s3://bucket/warehouse/sales/`              | Database `sales`           |
+| `s3://bucket/warehouse/sales/orders/_delta_log/` | Table `sales.orders`  |
+| `s3://bucket/warehouse/sales.db/orders/_delta_log/` | Table `` `sales.db`.orders `` |
+| `s3://bucket/warehouse/sales/raw/region/orders/_delta_log/` | Not visible (nested too deep) |
+| `s3://bucket/warehouse/orders/_delta_log/`  | Not visible (no database)  |
+
+Usage notes:
+
+- Configure [StorageCredentialParams](#storagecredentialparams) so that the FEs can list the warehouse directory and read the `_delta_log` directories, and the BEs or CNs can read the data files.
+- Catalogs that use the filesystem metastore are read-only.
+- StarRocks caches the lists of databases and tables, so `SHOW DATABASES` and `SHOW TABLES` do not list the storage directories on every call. Once a cached list is older than `metastore_cache_refresh_interval_sec` seconds (default: `60`), the next call returns it and reloads it in the background. A list is discarded `metastore_cache_ttl_sec` seconds (default: `86400`) after it was last loaded, so a list that is not read, and therefore not reloaded, for that long is listed from storage again on the next call. If `metastore_cache_refresh_interval_sec` is not positive or not smaller than `metastore_cache_ttl_sec`, lists are reloaded only after they are discarded. A new table can be queried by name right away, but appears in `SHOW TABLES` only after the cached list is reloaded. To list names directly from storage on every call instead, set `"enable_cache_list_names" = "false"`. No metadata is cached when `enable_deltalake_table_cache` is `false`.
+- You can run [REFRESH EXTERNAL TABLE](../../sql-reference/sql-statements/table_bucket_part_index/REFRESH_EXTERNAL_TABLE.md) to update the metadata of a table. If the table has been deleted from storage, the statement succeeds and removes the table from the metadata cached on all FEs, including the cached table list. Because a deleted table is valid in this statement, it also succeeds for a table name that does not exist.
+- The filesystem metastore is not supported in unified catalogs.
+
 ##### AWS Glue
 
 If you choose AWS Glue as the metastore of your data source, which is supported only when you choose AWS S3 as storage, take one of the following actions:
@@ -154,9 +207,7 @@ The following table describes the parameters you need to configure in `Metastore
 | aws.glue.access_key           | No       | The access key of your AWS IAM user. If you use the IAM user-based authentication method to access AWS Glue, you must specify this parameter. |
 | aws.glue.secret_key           | No       | The secret key of your AWS IAM user. If you use the IAM user-based authentication method to access AWS Glue, you must specify this parameter. |
 
-For information about how to choose an authentication method for accessing AWS Glue and how to configure an access control policy in the AWS IAM Console, see [Authentication parameters for accessing AWS Glue](../../integrations/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-glue).
-
-<DatabricksMetaParams />
+For information about how to choose an authentication method for accessing AWS Glue and how to configure an access control policy in the AWS IAM Console, see [Authentication parameters for accessing AWS Glue](../../integrations/csp_auth/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-glue).
 
 #### StorageCredentialParams
 
@@ -165,8 +216,6 @@ A set of parameters about how StarRocks integrates with your storage system. Thi
 If you use HDFS as storage, you do not need to configure `StorageCredentialParams`.
 
 If you use AWS S3, other S3-compatible storage system, Microsoft Azure Storage, or Google GCS as storage, you must configure `StorageCredentialParams`.
-
-<DatabricksDataParams />
 
 ##### AWS S3
 
@@ -206,7 +255,7 @@ The following table describes the parameters you need to configure in `StorageCr
 | aws.s3.access_key           | No       | The access key of your IAM user. If you use the IAM user-based authentication method to access AWS S3, you must specify this parameter. |
 | aws.s3.secret_key           | No       | The secret key of your IAM user. If you use the IAM user-based authentication method to access AWS S3, you must specify this parameter. |
 
-For information about how to choose an authentication method for accessing AWS S3 and how to configure an access control policy in AWS IAM Console, see [Authentication parameters for accessing AWS S3](../../integrations/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-s3).
+For information about how to choose an authentication method for accessing AWS S3 and how to configure an access control policy in AWS IAM Console, see [Authentication parameters for accessing AWS S3](../../integrations/csp_auth/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-s3).
 
 ##### S3-compatible storage system
 
@@ -453,10 +502,10 @@ In most cases, if your Delta Lake data is updated at a granularity of 1 hour or 
 | enable_deltalake_table_cache                       | -        | true         | Whether to enable Table Cache in the metadata cache for Delta Lake. |
 | enable_deltalake_json_meta_cache                   | -        | true         | Whether to enable cache for Delta Log JSON files. |
 | deltalake_json_meta_cache_ttl_sec                  | Second   | 48 * 60 * 60 | Time-To-Live (TTL) for the Delta Log JSON file cache. |
-| deltalake_json_meta_cache_memory_usage_ratio       | -        | 0.1          | The maximum ratio of JVM Heap size occupied by the Delta Log JSON file cache. |
+| deltalake_json_meta_cache_memory_usage_ratio       | -        | 0.1          | The maximum ratio of JVM Heap size occupied by the Delta Log JSON file cache. Ignored when the FE configuration item `deltalake_json_meta_cache_global_memory_ratio` is greater than `0`. |
 | enable_deltalake_checkpoint_meta_cache             | -        | true         | Whether to enable cache for Delta Log Checkpoint files. |
 | deltalake_checkpoint_meta_cache_ttl_sec            | Second   | 48 * 60 * 60 | Time-To-Live (TTL) for the Delta Log Checkpoint file cache.  |
-| deltalake_checkpoint_meta_cache_memory_usage_ratio | -        | 0.1          | The maximum ratio of JVM Heap size occupied by the Delta Log Checkpoint file cache. |
+| deltalake_checkpoint_meta_cache_memory_usage_ratio | -        | 0.1          | The maximum ratio of JVM Heap size occupied by the Delta Log Checkpoint file cache. Ignored when the FE configuration item `deltalake_checkpoint_meta_cache_global_memory_ratio` is greater than `0`. |
 
 ### Examples
 

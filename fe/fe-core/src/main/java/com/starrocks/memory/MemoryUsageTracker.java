@@ -19,31 +19,31 @@ import com.google.common.collect.Maps;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.FrontendDaemon;
 import com.starrocks.common.util.ProfileManager;
-import com.starrocks.memory.estimate.ByteBufferEstimator;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.memory.estimate.Estimator;
-import com.starrocks.memory.estimate.StringEstimator;
 import com.starrocks.monitor.jvm.JvmStats;
 import com.starrocks.monitor.unit.ByteSizeValue;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.QeProcessorImpl;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.statistics.CacheDictManager;
-import com.starrocks.sql.optimizer.statistics.CacheRelaxDictManager;
 import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
 import com.starrocks.sql.optimizer.statistics.ColumnMinMaxMgr;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
-import com.starrocks.sql.optimizer.statistics.IRelaxDictManager;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class MemoryUsageTracker extends FrontendDaemon {
 
     private static final Logger LOG = LogManager.getLogger(MemoryUsageTracker.class);
+    private static final String CONNECTOR_MODULE = "Connector";
 
     // Used to save references to metadata submodules which need to be tracked memory on.
     // If the object needs to be counted, it first needs to be added to this collection.
@@ -52,14 +52,25 @@ public class MemoryUsageTracker extends FrontendDaemon {
 
     public static final Map<String, Map<String, MemoryStat>> MEMORY_USAGE = Maps.newConcurrentMap();
 
+    public record ObjectCount(String moduleName, String className, String objectName, long count) {
+    }
+
+    private static volatile List<ObjectCount> objectCounts = List.of();
+    private static volatile List<ObjectCount> connectorObjectCounts = List.of();
+
+    private static final long COLLECT_INTERVAL_MS = 10_000;
+
+    private static final Object COLLECT_LOCK = new Object();
+
+    private static final AtomicLong LAST_COLLECT_TIME = new AtomicLong(0);
+
     private boolean initialize;
     public MemoryUsageTracker() {
         super("memory-usage-tracker", Config.memory_tracker_interval_seconds * 1000L);
     }
 
     private void initMemoryTracker() {
-        registerCustomEstimators();
-        registerShallowMemoryClasses();
+        Estimator.registerDefaultEstimators();
 
         GlobalStateMgr currentState = GlobalStateMgr.getCurrentState();
 
@@ -89,7 +100,6 @@ public class MemoryUsageTracker extends FrontendDaemon {
         if (currentState.getStatisticStorage() instanceof CachedStatisticStorage) {
             registerMemoryTracker("Statistics", (CachedStatisticStorage) currentState.getStatisticStorage());
         }
-        registerMemoryTracker("Statistics", (CacheRelaxDictManager) IRelaxDictManager.getInstance());
         registerMemoryTracker("Statistics", (ColumnMinMaxMgr) IMinMaxStatsMgr.internalInstance());
 
         QeProcessorImpl qeProcessor = QeProcessorImpl.INSTANCE;
@@ -97,9 +107,12 @@ public class MemoryUsageTracker extends FrontendDaemon {
             registerMemoryTracker("Coordinator", qeProcessor);
         }
 
+        registerMemoryTracker("Statistics", ConnectorMetadataSummaryStore.get());
+
         IDictManager dictManager = IDictManager.getInstance();
         if (dictManager instanceof CacheDictManager) {
             registerMemoryTracker("Dict", (CacheDictManager) dictManager);
+            ((CacheDictManager) dictManager).registerConfigRefreshListener();
         }
 
         LOG.info("Memory usage tracker init success");
@@ -114,19 +127,82 @@ public class MemoryUsageTracker extends FrontendDaemon {
 
     // Periodic call - only collects counts, no estimateSize()
     public static void trackMemory() {
-        trackCount(REFERENCE);
-        trackCount(ImmutableMap.of("Connector",
-                GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()));
+        List<ObjectCount> internalCounts = new ArrayList<>();
+        trackCount(REFERENCE, internalCounts);
+        List<ObjectCount> latestConnectorCounts = connectorObjectCounts;
+        try {
+            List<ObjectCount> connectorCounts = new ArrayList<>();
+            trackCount(ImmutableMap.of(CONNECTOR_MODULE,
+                    GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()), connectorCounts);
+            latestConnectorCounts = List.copyOf(connectorCounts);
+            connectorObjectCounts = latestConnectorCounts;
+        } finally {
+            // Keep internal counts fresh and retain the last connector snapshot if connector sampling fails.
+            List<ObjectCount> merged = new ArrayList<>(internalCounts.size() + latestConnectorCounts.size());
+            merged.addAll(internalCounts);
+            merged.addAll(latestConnectorCounts);
+            objectCounts = List.copyOf(merged);
+        }
 
         LOG.info("jvm: {}", getJVMMemory());
     }
 
-    // HTTP call - collects full memory stats (estimateSize + estimateCount)
+    public static List<ObjectCount> getObjectCounts() {
+        return objectCounts;
+    }
+
+    /**
+     * Return the memory stats, refreshing them first if the snapshot has expired.
+     *
+     * Only /api/memory_usage and sys.fe_memory_usage request full estimates. MetricRepo reads
+     * cached bytes from MEMORY_USAGE and gets counts from the periodic snapshot separately.
+     *
+     * A collection runs synchronously on the calling thread -- a query waits for it -- and what it
+     * costs is decided by the registered trackers, not here. Each one implements estimateSize() as
+     * it likes, and nothing in the interface bounds what that may do or which locks it may take:
+     *
+     *   LocalMetastore        walks every database and holds that database's READ lock while it
+     *                         estimates the tables inside it, which is the lock DDL writes under
+     *   CachingIcebergCatalog walks every entry of its data-file and delete-file caches, passing
+     *                         the entry count as the sample size, which is to say not sampling
+     *   ReportHandler         loops over pendingTaskMap, one sampled estimate per report type
+     *
+     * So the cost grows with catalog and cache state, and a collection can stand between DDL and
+     * the lock it needs. Hence a shared snapshot rather than a collection per caller: a caller
+     * inside the window reads the last one, and callers that arrive together produce one
+     * collection between them rather than one each.
+     *
+     * Without this, ten sessions running `select * from sys.fe_memory_usage` would take ten
+     * passes over every database lock. The endpoint has never been throttled either, and is
+     * covered here for the same reason -- it runs this same code; only its reachability
+     * (127.0.0.1 alone) has kept it from mattering.
+     *
+     * A stale-by-{@value #COLLECT_INTERVAL_MS}ms answer is the right trade for a diagnostic table.
+     */
     public static Map<String, Map<String, MemoryStat>> collectMemoryUsage() {
-        collectFullMemory(REFERENCE);
-        collectFullMemory(ImmutableMap.of("Connector",
-                GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()));
+        if (isSnapshotFresh()) {
+            return MEMORY_USAGE;
+        }
+        synchronized (COLLECT_LOCK) {
+            // Re-check: whoever held the lock before us may have just refreshed it.
+            if (isSnapshotFresh()) {
+                return MEMORY_USAGE;
+            }
+            collectFullMemory(REFERENCE);
+            collectFullMemory(ImmutableMap.of(CONNECTOR_MODULE,
+                    GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()));
+            LAST_COLLECT_TIME.set(System.currentTimeMillis());
+        }
         return MEMORY_USAGE;
+    }
+
+    /**
+     * An empty map is never fresh: answering nothing because someone else asked a moment ago is
+     * the failure this whole path exists to prevent.
+     */
+    private static boolean isSnapshotFresh() {
+        return !MEMORY_USAGE.isEmpty()
+                && System.currentTimeMillis() - LAST_COLLECT_TIME.get() < COLLECT_INTERVAL_MS;
     }
 
     private static String getJVMMemory() {
@@ -160,7 +236,7 @@ public class MemoryUsageTracker extends FrontendDaemon {
         return jvmMap;
     }
 
-    private static void trackCount(Map<String, Map<String, MemoryTrackable>> trackers) {
+    private static void trackCount(Map<String, Map<String, MemoryTrackable>> trackers, List<ObjectCount> counts) {
         for (Map.Entry<String, Map<String, MemoryTrackable>> entry : trackers.entrySet()) {
             String moduleName = entry.getKey();
             Map<String, MemoryTrackable> statMap = entry.getValue();
@@ -172,6 +248,7 @@ public class MemoryUsageTracker extends FrontendDaemon {
 
                 StringBuilder sb = new StringBuilder();
                 for (Map.Entry<String, Long> subEntry : counterMap.entrySet()) {
+                    counts.add(new ObjectCount(moduleName, className, subEntry.getKey(), subEntry.getValue()));
                     sb.append(subEntry.getKey()).append(" with ").append(subEntry.getValue())
                             .append(" object(s). ");
                 }
@@ -184,6 +261,12 @@ public class MemoryUsageTracker extends FrontendDaemon {
         for (Map.Entry<String, Map<String, MemoryTrackable>> entry : trackers.entrySet()) {
             String moduleName = entry.getKey();
             Map<String, MemoryTrackable> statMap = entry.getValue();
+            // Connector keys include case-sensitive catalog names. Replace the module only after
+            // a successful pass so dropped catalogs disappear and failed estimates keep the last snapshot.
+            boolean isConnector = CONNECTOR_MODULE.equals(moduleName);
+            Map<String, MemoryStat> previous = MEMORY_USAGE.getOrDefault(moduleName, Map.of());
+            Map<String, MemoryStat> usageMap = isConnector ? new ConcurrentSkipListMap<>() :
+                    MEMORY_USAGE.computeIfAbsent(moduleName, k -> new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER));
 
             for (Map.Entry<String, MemoryTrackable> statEntry : statMap.entrySet()) {
                 String className = statEntry.getKey();
@@ -199,10 +282,8 @@ public class MemoryUsageTracker extends FrontendDaemon {
                             .append(" object(s). ");
                 }
                 MemoryStat memoryStat = new MemoryStat();
-                MEMORY_USAGE.computeIfAbsent(moduleName, k -> new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER));
                 memoryStat.setCurrentConsumption(currentEstimateSize);
-                Map<String, MemoryStat> usageMap = MEMORY_USAGE.get(moduleName);
-                MemoryStat oldMemoryStat = usageMap.get(className);
+                MemoryStat oldMemoryStat = previous.get(className);
                 if (oldMemoryStat != null) {
                     memoryStat.setPeakConsumption(Math.max(oldMemoryStat.getPeakConsumption(), currentEstimateSize));
                 } else {
@@ -221,6 +302,13 @@ public class MemoryUsageTracker extends FrontendDaemon {
                             endTime - startTime, moduleName, className, sb.toString());
                 }
             }
+            if (isConnector) {
+                if (usageMap.isEmpty()) {
+                    MEMORY_USAGE.remove(moduleName);
+                } else {
+                    MEMORY_USAGE.put(moduleName, usageMap);
+                }
+            }
         }
     }
 
@@ -233,22 +321,5 @@ public class MemoryUsageTracker extends FrontendDaemon {
         if (Config.memory_tracker_enable) {
             trackMemory();
         }
-    }
-
-    private void registerCustomEstimators() {
-        Estimator.registerCustomEstimator(String.class, new StringEstimator());
-        Estimator.registerCustomEstimator(ByteBuffer.class, new ByteBufferEstimator());
-        Estimator.registerCustomEstimator("java.nio.HeapByteBuffer", new ByteBufferEstimator());
-    }
-
-    private void registerShallowMemoryClasses() {
-        Estimator.registerShallowMemoryClass(Boolean.class);
-        Estimator.registerShallowMemoryClass(Byte.class);
-        Estimator.registerShallowMemoryClass(Character.class);
-        Estimator.registerShallowMemoryClass(Short.class);
-        Estimator.registerShallowMemoryClass(Integer.class);
-        Estimator.registerShallowMemoryClass(Long.class);
-        Estimator.registerShallowMemoryClass(Float.class);
-        Estimator.registerShallowMemoryClass(Double.class);
     }
 }

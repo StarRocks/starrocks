@@ -1,0 +1,90 @@
+-- name: test_regexp_hyperscan_values
+create database test_regexp_hyperscan_values_${uuid0};
+-- result:
+-- !result
+use test_regexp_hyperscan_values_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+  k int NOT NULL,
+  s varchar(8192) NOT NULL,
+  sn varchar(64)
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 3
+PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO t SELECT g, concat('char', g), if(g % 7 = 0, NULL, concat('CHAR', g)) FROM table(generate_series(1, 20000)) t(g);
+-- result:
+-- !result
+INSERT INTO t SELECT 100000 + g, concat(repeat('x', 300), 'char', g), concat(repeat('y', 40), 'char', g) FROM table(generate_series(1, 2000)) t(g);
+-- result:
+-- !result
+INSERT INTO t SELECT 200000 + g, concat(repeat('ab', 2500), 'char', g, 'foo') , NULL FROM table(generate_series(1, 200)) t(g);
+-- result:
+-- !result
+select count(*), sum(if(s regexp 'char1\\d+', 1, 0)) from t;
+-- result:
+22200	12330
+-- !result
+select count(*), sum(if(s rlike 'char1\\d+', 1, 0)), sum(if(s not regexp 'char1\\d+', 1, 0)) from t where k < 100000;
+-- result:
+20000	11110	8890
+-- !result
+select count(*) from t where s regexp '(?i)CHAR5[0-9]';
+-- result:
+1230
+-- !result
+select count(*) from t where s regexp 'foo|bar|char77';
+-- result:
+322
+-- !result
+select count(*) from t where s regexp '^char9';
+-- result:
+1111
+-- !result
+select count(*) from t where s regexp 'char[0-9]{3}5$';
+-- result:
+1000
+-- !result
+select count(*) from t where s regexp 'x.*char12';
+-- result:
+111
+-- !result
+select count(*), count(sn), sum(if(sn regexp '^CHAR1[0-9]{2}$', 1, 0)) from t;
+-- result:
+22200	19143	86
+-- !result
+select k, s regexp 'char1\\d+', sn regexp '(?i)char1' from t where k in (1, 7, 10, 2, 100001, 200001) order by k;
+-- result:
+1	0	1
+2	0	0
+7	0	None
+10	1	1
+100001	0	1
+200001	0	None
+-- !result
+select sum(length(regexp_replace(s, 'char1\\d+', 'x'))), count(*) from t;
+-- result:
+1689729	22200
+-- !result
+select k, regexp_replace(s, 'char[0-9]+', '<n>') from t where k in (1, 12345, 20000) order by k;
+-- result:
+1	<n>
+12345	<n>
+20000	<n>
+-- !result
+select k, regexp_replace(sn, '(?i)char[0-9]', 'c') from t where k in (1, 7, 100002) order by k;
+-- result:
+1	c
+7	None
+100002	yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyc
+-- !result
+select convert_tz('2026-12-10 12:00:00', '+08:00', '-05:30'), convert_tz('2026-12-10 12:00:00', '+00:00', '+08:00');
+-- result:
+2026-12-09 22:30:00	2026-12-10 20:00:00
+-- !result
+drop database test_regexp_hyperscan_values_${uuid0};
+-- result:
+-- !result

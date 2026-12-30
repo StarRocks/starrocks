@@ -269,7 +269,7 @@ add_library(zstd STATIC IMPORTED)
 set_target_properties(zstd PROPERTIES IMPORTED_LOCATION ${ZSTD_LIBRARY})
 
 add_library(streamvbyte STATIC IMPORTED)
-set_target_properties(streamvbyte PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib/libstreamvbyte_static.a)
+set_target_properties(streamvbyte PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib/libstreamvbyte.a)
 
 starrocks_resolve_thirdparty_library(ARROW_LIBRARY libarrow.a)
 add_library(arrow STATIC IMPORTED)
@@ -403,7 +403,7 @@ set_target_properties(simdutf PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib
 add_library(velocypack STATIC IMPORTED)
 set_target_properties(velocypack PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib/libvelocypack.a)
 
-starrocks_resolve_thirdparty_library(HTTP_CLIENT_CURL_LIBRARY libhttp_client_curl.a)
+starrocks_resolve_thirdparty_library(HTTP_CLIENT_CURL_LIBRARY libopentelemetry_http_client_curl.a)
 add_library(http_client_curl STATIC IMPORTED GLOBAL)
 set_target_properties(http_client_curl PROPERTIES IMPORTED_LOCATION ${HTTP_CLIENT_CURL_LIBRARY})
 
@@ -485,11 +485,9 @@ get_target_property(gRPC_INCLUDE_DIR gRPC::grpc INTERFACE_INCLUDE_DIRECTORIES)
 message(STATUS "Using gRPC ${gRPC_VERSION}")
 include_directories(SYSTEM ${gRPC_INCLUDE_DIR})
 
-# Disable libdeflate on aarch64
-if ("${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "x86" OR "${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "x86_64")
-    add_library(libdeflate STATIC IMPORTED GLOBAL)
-    set_target_properties(libdeflate PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib64/libdeflate.a)
-endif()
+starrocks_resolve_thirdparty_library(LIBDEFLATE_LIBRARY libdeflate.a)
+add_library(libdeflate STATIC IMPORTED GLOBAL)
+set_target_properties(libdeflate PROPERTIES IMPORTED_LOCATION ${LIBDEFLATE_LIBRARY})
 
 if (${WITH_TENANN} STREQUAL "ON")
     add_library(tenann STATIC IMPORTED GLOBAL)
@@ -498,6 +496,49 @@ if (${WITH_TENANN} STREQUAL "ON")
     else()
         set_target_properties(tenann PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib/libtenann-bundle.a)
     endif()
+endif()
+
+if (${WITH_PAIMON_CPP} STREQUAL "ON")
+    set(PAIMON_CPP_PREFIX "${THIRDPARTY_DIR}/paimon-cpp")
+    find_package(Paimon_CPP REQUIRED CONFIG
+                 NAMES Paimon
+                 PATHS "${PAIMON_CPP_PREFIX}" NO_DEFAULT_PATH)
+    # paimon-cpp ships its file formats, file/global indexes, and the local
+    # filesystem as plugin shared libraries that register themselves into
+    # libpaimon's FactoryCreator via load-time constructors. Nothing references
+    # their symbols, so they must be linked explicitly (as DT_NEEDED of the
+    # libstarrocks_paimon.so shim; their constructors run when the shim is
+    # dlopen()ed) or FileFormatFactory finds no parquet/orc/avro at runtime.
+    set(PAIMON_CPP_PLUGINS
+        Paimon::paimon_parquet_file_format_shared
+        Paimon::paimon_orc_file_format_shared
+        Paimon::paimon_avro_file_format_shared
+        Paimon::paimon_blob_file_format_shared
+        Paimon::paimon_file_index_shared
+        Paimon::paimon_global_index_shared
+        Paimon::paimon_local_file_system_shared)
+    foreach(PAIMON_PLUGIN ${PAIMON_CPP_PLUGINS})
+        if (NOT TARGET ${PAIMON_PLUGIN})
+            message(FATAL_ERROR "Required Paimon plugin target ${PAIMON_PLUGIN} not found in ${Paimon_CPP_DIR}, "
+                                "run thirdparty/build-thirdparty.sh paimon_cpp first")
+        endif()
+    endforeach()
+    # Rocky9/Ubuntu prebuilt packages bundle Lumina; CentOS7 packages omit it.
+    if (TARGET Paimon::paimon_lumina_index_shared)
+        if (NOT EXISTS "${PAIMON_CPP_PREFIX}/lib/liblumina.so")
+            message(FATAL_ERROR "Paimon::paimon_lumina_index_shared is present under ${PAIMON_CPP_PREFIX}, "
+                                "but liblumina.so is missing under ${PAIMON_CPP_PREFIX}/lib")
+        endif()
+        list(APPEND PAIMON_CPP_PLUGINS Paimon::paimon_lumina_index_shared)
+        message(STATUS "Found Paimon C++ ${Paimon_CPP_VERSION} (with Lumina) at ${PAIMON_CPP_PREFIX}")
+    else()
+        message(STATUS "Found Paimon C++ ${Paimon_CPP_VERSION} (without Lumina) at ${PAIMON_CPP_PREFIX}")
+    endif()
+    # Headers ride on Paimon::paimon_shared's INTERFACE_INCLUDE_DIRECTORIES (treated as
+    # SYSTEM because Paimon::paimon_shared is IMPORTED), so only targets that link
+    # `paimon` can include <paimon/...>.
+    add_library(paimon INTERFACE)
+    target_link_libraries(paimon INTERFACE Paimon::paimon_shared ${PAIMON_CPP_PLUGINS})
 endif()
 
 set(BUNDLED_JAVA_HOME ${THIRDPARTY_DIR}/open_jdk)

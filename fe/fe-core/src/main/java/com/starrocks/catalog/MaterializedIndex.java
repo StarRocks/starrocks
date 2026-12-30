@@ -44,6 +44,9 @@ import com.starrocks.common.Range;
 import com.starrocks.common.io.Writable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.MaterializedIndexPB;
+import com.starrocks.persist.proto.TabletPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TIndexState;
 
@@ -112,10 +115,34 @@ public class MaterializedIndex extends MetaObject implements Writable, GsonPostP
     @SerializedName(value = "shardGroupId")
     private long shardGroupId = PhysicalPartition.INVALID_SHARD_GROUP_ID;
 
+    // The partition version at which this index generation became the serving generation: the
+    // tablet split/merge commit version that installed it. 0 for a generation created with the
+    // partition and for any index not produced by a reshard, so a 0 here means "start of this
+    // partition's history" rather than "version 0". The tablets of this generation hold no
+    // metadata below it -- the retiring generation's last data version is takeoverVersion - 1 --
+    // which is what the autovacuum retain floor needs in order not to ask a backend to retain a
+    // version that does not exist for the tablets it is sending.
+    @SerializedName(value = "takeoverVersion")
+    private long takeoverVersion = 0;
+
     // If this is an index of LakeTable and the index state is SHADOW, all transactions
     // whose txn id is less than 'visibleTxnId' will ignore this index when sending
     // PublishVersionRequest requests to BE nodes.
     private long visibleTxnId;
+
+    // For a SHADOW index of a lake table, the watershed txn id W of the alter job that exposed it.
+    // LakeTableTxnStateListener rejects the commit of a transaction with an id at or above W that did not write
+    // this index (lake compaction is exempt, see checkShadowIndexesLoaded). An id above W only means it was drawn
+    // after W, possibly before the exposure finished. A writer that begins its transaction before resolving
+    // tablets still sees the index: it resolves them under the table READ lock, and the exposure holds the table
+    // WRITE lock. 0 when not stamped: an index no lake alter exposed, or a shadow index loaded from an image
+    // written by an FE without this field (replaying the exposure from the journal stamps it). The stamp stays on
+    // the index after the alter makes it NORMAL, but the commit check only looks at SHADOW indexes. Kept apart
+    // from visibleTxnId because it must not change which transactions publish to the index (a LakeRollupJob leaves
+    // its index visible to every transaction), and persisted, unlike visibleTxnId, so the commit check survives
+    // an FE restart.
+    @SerializedName(value = "shadowWatershedTxnId")
+    private long shadowWatershedTxnId = 0;
 
     // Tablet distribution balance stat
     private AtomicReference<BalanceStat> balanceStat = new AtomicReference<>(BalanceStat.BALANCED_STAT);
@@ -182,6 +209,19 @@ public class MaterializedIndex extends MetaObject implements Writable, GsonPostP
     }
 
     /**
+     * @return the watershed txn id of the lake alter job that exposed this SHADOW index, or 0 if none was
+     *         stamped. See {@link #shadowWatershedTxnId}.
+     */
+    public long getShadowWatershedTxnId() {
+        return shadowWatershedTxnId;
+    }
+
+    public void setShadowWatershedTxnId(long shadowWatershedTxnId) {
+        Preconditions.checkState(state == IndexState.SHADOW);
+        this.shadowWatershedTxnId = shadowWatershedTxnId;
+    }
+
+    /**
      * Update the value of visibleTxnId.
      *
      * @param visibleTxnId the new value of visibleTxnId.
@@ -197,6 +237,14 @@ public class MaterializedIndex extends MetaObject implements Writable, GsonPostP
 
     public long getShardGroupId() {
         return shardGroupId;
+    }
+
+    public void setTakeoverVersion(long takeoverVersion) {
+        this.takeoverVersion = takeoverVersion;
+    }
+
+    public long getTakeoverVersion() {
+        return takeoverVersion;
     }
 
     public List<Tablet> getTablets() {
@@ -361,6 +409,7 @@ public class MaterializedIndex extends MetaObject implements Writable, GsonPostP
         buffer.append("index meta id: ").append(metaId).append("; ");
         buffer.append("index state: ").append(state.name()).append("; ");
         buffer.append("shardGroupId: ").append(shardGroupId).append("; ");
+        buffer.append("takeoverVersion: ").append(takeoverVersion).append("; ");
         buffer.append("row count: ").append(rowCount).append("; ");
         buffer.append("visibleTxnId: ").append(visibleTxnId).append("; ");
         buffer.append("tablets size: ").append(tablets.size()).append("; ");
@@ -376,14 +425,10 @@ public class MaterializedIndex extends MetaObject implements Writable, GsonPostP
     @Override
     public void gsonPostProcess() {
         // build "idToTablets" from "tablets"
-        for (Tablet tablet : tablets) {
-            idToTablets.put(tablet.getId(), tablet);
-        }
         if (metaId == 0L) {
             metaId = id;
         }
-        // Share adjacent tablet range bounds to reduce memory usage
-        shareAdjacentTabletRangeBounds();
+        rebuildTabletIndex();
     }
 
     /**
@@ -435,5 +480,71 @@ public class MaterializedIndex extends MetaObject implements Writable, GsonPostP
                     currRange.isUpperBoundIncluded());
             currTablet.setRange(new TabletRange(newRange));
         }
+    }
+
+    /**
+     * Rebuilds the tablet lookup from the persisted tablet list. Uses the same rules as the GSON hook.
+     */
+    private void rebuildTabletIndex() {
+        // build "idToTablets" from "tablets"
+        for (Tablet tablet : tablets) {
+            idToTablets.put(tablet.getId(), tablet);
+        }
+        // Share adjacent tablet range bounds to reduce memory usage
+        shareAdjacentTabletRangeBounds();
+    }
+
+    public MaterializedIndexPB toProto() {
+        MaterializedIndexPB.Builder builder = MaterializedIndexPB.newBuilder()
+                .setMeta(toMetaObjectProto())
+                .setId(id)
+                .setMetaId(metaId)
+                .setRowCount(rowCount)
+                .setShardGroupId(shardGroupId)
+                .setTakeoverVersion(takeoverVersion)
+                .setShadowWatershedTxnId(shadowWatershedTxnId);
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, MaterializedIndexPB.State.class));
+        }
+        if (tablets != null) {
+            for (Tablet tablet : tablets) {
+                builder.addTablets(tablet.toProto());
+            }
+        }
+        return builder.build();
+    }
+
+    public static MaterializedIndex fromProto(MaterializedIndexPB pb) {
+        // The same constructor GSON uses.
+        MaterializedIndex index = new MaterializedIndex();
+        if (pb.hasMeta()) {
+            index.fillFromMetaObjectProto(pb.getMeta());
+        }
+        index.id = pb.getId();
+        if (pb.hasMetaId()) {
+            index.metaId = pb.getMetaId();
+        }
+        if (pb.hasState()) {
+            index.state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(),
+                    IndexState.class, index.state);
+        }
+        if (pb.hasRowCount()) {
+            index.rowCount = pb.getRowCount();
+        }
+        index.tablets = new ArrayList<>(pb.getTabletsCount());
+        for (TabletPB tablet : pb.getTabletsList()) {
+            index.tablets.add(Tablet.fromProto(tablet));
+        }
+        if (pb.hasShardGroupId()) {
+            index.shardGroupId = pb.getShardGroupId();
+        }
+        if (pb.hasTakeoverVersion()) {
+            index.takeoverVersion = pb.getTakeoverVersion();
+        }
+        if (pb.hasShadowWatershedTxnId()) {
+            index.shadowWatershedTxnId = pb.getShadowWatershedTxnId();
+        }
+        index.rebuildTabletIndex();
+        return index;
     }
 }

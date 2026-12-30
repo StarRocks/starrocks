@@ -17,11 +17,14 @@
 #include <algorithm>
 #include <memory>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 #include "column/chunk.h"
 #include "column/column_helper.h"
+#include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
+#include "common/config_cow_fwd.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/logging.h"
 #include "common/runtime_profile.h"
@@ -30,9 +33,10 @@
 #include "exec/agg_runtime_filter_builder.h"
 #include "exec/aggregate/agg_hash_variant.h"
 #include "exec/aggregate/agg_profile.h"
-#include "exec/exec_node.h"
-#include "exec/pipeline/operator.h"
+#include "exec_primitive/exec_node.h"
+#include "exec_primitive/pipeline/operator.h"
 #include "exprs/agg/aggregate_factory.h"
+#include "exprs/agg/aggregate_memory_threshold.h"
 #include "exprs/agg/aggregate_state_allocator.h"
 #include "exprs/agg/combinator/agg_state_utils.h"
 #include "exprs/expr_executor.h"
@@ -41,12 +45,12 @@
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/current_thread.h"
 #include "runtime/descriptors.h"
+#include "runtime/java/java_env.h"
 #include "runtime/runtime_state.h"
 #include "types/logical_type.h"
 #ifndef __APPLE__
-#include "udf/java/java_udf.h"
+#include "exprs/udf/java/java_udf_context.h"
 #endif
-#include "udf/java/utils.h"
 
 namespace starrocks {
 
@@ -158,9 +162,8 @@ bool AggrAutoContext::is_low_reduction(const size_t agg_count, const size_t chun
     return agg_count <= LowReduction * chunk_size;
 }
 
-Status init_udaf_context(int64_t fid, const std::string& url, const std::string& checksum, const std::string& symbol,
-                         FunctionContext* context, const TCloudConfiguration& cloud_configuration,
-                         bool use_cache = false, bool* cache_hit_out = nullptr);
+Status init_udaf_context(const TFunction& fn, FunctionContext* context, bool use_cache = false,
+                         bool* cache_hit_out = nullptr);
 
 int64_t Aggregator::get_two_level_threahold() {
     if (config::two_level_memory_threshold < 0) {
@@ -180,6 +183,8 @@ AggregatorParamsPtr convert_to_aggregator_params(const TPlanNode& tnode) {
     case TPlanNodeType::AGGREGATION_NODE: {
         params->needs_finalize = tnode.agg_node.need_finalize;
         params->streaming_preaggregation_mode = tnode.agg_node.streaming_preaggregation_mode;
+        params->bound_force_preaggregation =
+                tnode.agg_node.__isset.bound_force_preaggregation && tnode.agg_node.bound_force_preaggregation;
         params->intermediate_tuple_id = tnode.agg_node.intermediate_tuple_id;
         params->output_tuple_id = tnode.agg_node.output_tuple_id;
         params->sql_grouping_keys = tnode.agg_node.__isset.sql_grouping_keys ? tnode.agg_node.sql_grouping_keys : "";
@@ -212,12 +217,10 @@ void AggregatorParams::init() {
         const TExpr& desc = aggregate_functions[i];
         const TFunction& fn = desc.nodes[0].fn;
 
-        if (AggStateUtils::is_count_function(fn.name.function_name) &&
-            fn.name.function_name != FUNCTION_COUNT + AggStateUtils::AGG_STATE_COMBINE_SUFFIX) {
-            // count family output is always non-nullable BIGINT. count_combine is the
-            // exception: it needs the real input nullability so the nested lookup picks
-            // the NULL-skipping CountNullableAggregateFunction (else it counts NULLs too).
-            agg_fn_types[i] = {TypeDescriptor(TYPE_BIGINT), TypeDescriptor(TYPE_BIGINT), {}, false, false};
+        if (AggStateUtils::is_count_function(fn.name.function_name)) {
+            // count family serializes a non-nullable BIGINT. count_combine's NULL-skipping is
+            // re-derived from the real input nullability in _is_agg_result_nullable, not here.
+            agg_fn_types[i] = {TYPE_BIGINT_DESC, TYPE_BIGINT_DESC, {}, false, false};
         } else {
             // whether agg function has nullable child
             const bool has_nullable_child = has_outer_join_child || desc.nodes[0].has_nullable_child;
@@ -301,7 +304,7 @@ Status Aggregator::open(RuntimeState* state) {
     if (_has_udaf) {
         auto& opts = state->query_options();
         bool enable_cache = opts.__isset.enable_cache_udaf && opts.enable_cache_udaf;
-        auto promise_st = call_function_in_pthread(state, [this, enable_cache]() {
+        auto promise_st = JavaEnv::GetInstance()->submit_java_udf_call(state, [this, enable_cache]() {
             std::vector<int> attached_udaf_idx;
             attached_udaf_idx.reserve(_agg_fn_ctxs.size());
             for (int i = 0; i < _agg_fn_ctxs.size(); ++i) {
@@ -313,9 +316,7 @@ Status Aggregator::open(RuntimeState* state) {
                     Status st;
                     {
                         SCOPED_TIMER(_agg_stat->udaf_load_timer);
-                        st = init_udaf_context(fn.fid, fn.hdfs_location, fn.checksum, fn.aggregate_fn.symbol,
-                                               _agg_fn_ctxs[i], fn.cloud_configuration, use_cache,
-                                               use_cache ? &cache_hit : nullptr);
+                        st = init_udaf_context(fn, _agg_fn_ctxs[i], use_cache, use_cache ? &cache_hit : nullptr);
                     }
                     if (use_cache) {
                         if (cache_hit) {
@@ -410,7 +411,7 @@ Status Aggregator::open(RuntimeState* state) {
         RETURN_IF_ERROR(call_agg_create());
 #else
         if (_has_udaf) {
-            auto promise_st = call_function_in_pthread(state, call_agg_create);
+            auto promise_st = JavaEnv::GetInstance()->submit_java_udf_call(state, call_agg_create);
             RETURN_IF_ERROR(promise_st->get_future().get());
         } else {
             RETURN_IF_ERROR(call_agg_create());
@@ -487,7 +488,16 @@ Status Aggregator::prepare(RuntimeState* state, RuntimeProfile* runtime_profile)
     _agg_input_raw_columns.resize(agg_size);
     _agg_states_offsets.resize(agg_size);
     _is_merge_funcs.resize(agg_size);
+    _is_first_value_only_funcs.assign(agg_size, 0);
+    _num_first_value_only_funcs = 0;
     _agg_fn_types = _params->agg_fn_types;
+
+    // Save the TFunction objects up front: close() walks _agg_functions/_agg_fn_ctxs and indexes _fns with
+    // the same index, so _fns must be filled before any error return below can leave prepare half-done.
+    _fns.reserve(agg_size);
+    for (int i = 0; i < agg_size; ++i) {
+        _fns.emplace_back(aggregate_functions[i].nodes[0].fn);
+    }
 
     for (int i = 0; i < agg_size; ++i) {
         const TExpr& desc = aggregate_functions[i];
@@ -498,6 +508,8 @@ Status Aggregator::prepare(RuntimeState* state, RuntimeProfile* runtime_profile)
         // get function
         bool is_result_nullable = _is_agg_result_nullable(desc, agg_fn_type);
         RETURN_IF_ERROR(_create_aggregate_function(state, fn, is_result_nullable, &_agg_functions[i]));
+        _is_first_value_only_funcs[i] = _agg_functions[i]->is_first_value_only();
+        _num_first_value_only_funcs += _is_first_value_only_funcs[i];
         VLOG_ROW << "agg_fn_name: " << fn.name.function_name << ", has_outer_join_child: " << has_outer_join_child
                  << ", is_result_nullable " << is_result_nullable;
 
@@ -574,14 +586,11 @@ Status Aggregator::prepare(RuntimeState* state, RuntimeProfile* runtime_profile)
         if (state->query_options().__isset.group_concat_max_len) {
             _agg_fn_ctxs[i]->set_group_concat_max_len(state->query_options().group_concat_max_len);
         }
+        if (state->query_options().__isset.max_array_length) {
+            _agg_fn_ctxs[i]->set_max_array_length(state->query_options().max_array_length);
+        }
         state->obj_pool()->add(_agg_fn_ctxs[i]);
         _agg_fn_ctxs[i]->set_mem_usage_counter(&_agg_state_mem_usage);
-    }
-
-    // save TFunction object
-    _fns.reserve(_agg_fn_ctxs.size());
-    for (int i = 0; i < _agg_fn_ctxs.size(); ++i) {
-        _fns.emplace_back(aggregate_functions[i].nodes[0].fn);
     }
 
     // prepare for spiller
@@ -594,8 +603,10 @@ Status Aggregator::prepare(RuntimeState* state, RuntimeProfile* runtime_profile)
 
 bool Aggregator::_is_agg_result_nullable(const TExpr& desc, const AggFunctionTypes& agg_func_type) {
     const TFunction& fn = desc.nodes[0].fn;
-    // NOTE: For count, we cannot use agg_func_type since it's only mocked values.
-    if (fn.name.function_name == FUNCTION_COUNT) {
+    // NOTE: count and count_combine carry mocked agg_func_type values (non-nullable fast-path), so
+    // their NULL-skipping choice must come from the real input nullability on the plan node.
+    if (fn.name.function_name == FUNCTION_COUNT ||
+        fn.name.function_name == FUNCTION_COUNT + AggStateUtils::AGG_STATE_COMBINE_SUFFIX) {
         if (fn.arg_types.empty()) {
             return false;
         }
@@ -638,8 +649,9 @@ Status Aggregator::_create_aggregate_function(starrocks::RuntimeState* state, co
             TypeDescriptor serde_type = TypeDescriptor::from_thrift(fn.aggregate_fn.intermediate_type);
             DCHECK_LE(1, fn.arg_types.size());
             const TypeDescriptor& arg_type = arg_types[0];
+            bool is_arrow_input = fn.__isset.input_type && fn.input_type == "arrow";
             auto* func = get_aggregate_function(func_name, return_type, arg_types, is_result_nullable, fn.binary_type,
-                                                state->func_version());
+                                                state->func_version(), is_arrow_input);
             if (func == nullptr) {
                 return Status::InternalError(strings::Substitute(
                         "Invalid agg function plan: $0 with (arg type $1, serde type $2, result type $3, nullable $4)",
@@ -688,6 +700,7 @@ Status Aggregator::_reset_state(RuntimeState* state, bool reset_sink_complete) {
 
     _tmp_agg_states.assign(_tmp_agg_states.size(), nullptr);
     _streaming_selection.assign(_streaming_selection.size(), 0);
+    _new_group_selection_ready = false;
 
     DCHECK(_mem_pool != nullptr);
     // Note: we must free agg_states object before _mem_pool free_all;
@@ -810,7 +823,7 @@ void Aggregator::close(RuntimeState* state) {
     (void)agg_close();
 #else
     if (_has_udaf) {
-        auto promise_st = call_function_in_pthread(state, agg_close);
+        auto promise_st = JavaEnv::GetInstance()->submit_java_udf_call(state, agg_close);
         (void)promise_st->get_future().get();
     } else {
         (void)agg_close();
@@ -882,19 +895,30 @@ Status Aggregator::evaluate_agg_input_column(Chunk* chunk, std::vector<ExprConte
         // We handle const column as normal data column
         // TODO(kks): improve const column aggregate later
         ASSIGN_OR_RETURN(auto&& col, agg_expr_ctxs[j]->evaluate(chunk));
-        // if first column is const, we have to unpack it. Most agg function only has one arg, and treat it as non-const column
-        if (j == 0) {
-            _agg_input_columns[i][j] =
-                    ColumnHelper::unpack_and_duplicate_const_column(chunk->num_rows(), std::move(col));
+        if (!col->is_constant()) {
+            // A non-const argument column stays shared with the chunk (for a column reference it is the chunk's own
+            // column): aggregate functions only read their arguments, and the aggregator never changes the columns
+            // of its input chunk, see _filter_columns_by_streaming_selection(). Materializing it as below would copy
+            // it: Column::mutate() clones a shared column (for an object column such as HLL or bitmap, every object),
+            // and with enable_cow_optimization off it also clones the sub-columns of a nullable or nested column.
+            _agg_input_columns[i][j] = std::move(col);
+        } else if (j == 0) {
+            // if first column is const, we have to unpack it. Most agg function only has one arg, and treat it as non-const column
+            _agg_input_columns[i][j] = ColumnHelper::materialize_const_column(agg_expr_ctxs[j]->root()->type(),
+                                                                              chunk->num_rows(), std::move(col));
         } else {
             // if function has at least two argument, unpack const column selectively
-            // for function like corr, FE forbid second args to be const, we will always unpack const column for it
             // for function like percentile_disc, the second args is const, do not unpack it
+            // NOTE: an argument that the analyzer saw as non-constant can still be constant here,
+            // because the optimizer folds constants after analysis. Every aggregate function that
+            // reads an argument other than the first one must therefore cope with a const column
+            // (see `GetContainer` / `ColumnHelper::get_data_column`), it cannot assume the column
+            // has the concrete type of its argument.
             if (agg_expr_ctxs[j]->root()->is_constant()) {
                 _agg_input_columns[i][j] = std::move(col);
             } else {
-                _agg_input_columns[i][j] =
-                        ColumnHelper::unpack_and_duplicate_const_column(chunk->num_rows(), std::move(col));
+                _agg_input_columns[i][j] = ColumnHelper::materialize_const_column(agg_expr_ctxs[j]->root()->type(),
+                                                                                  chunk->num_rows(), std::move(col));
             }
         }
         _agg_input_raw_columns[i][j] = _agg_input_columns[i][j].get();
@@ -927,17 +951,79 @@ Status Aggregator::compute_single_agg_state(Chunk* chunk, size_t chunk_size) {
     return Status::OK();
 }
 
+// A NULL input never changes the state of a first-value-only function (its nullable wrapper skips it), so a group
+// can still lack a value only if every row of it so far was NULL. Such groups are recorded by state pointer in the
+// bloom filter `_pending_first_value_groups`; a false positive only costs an update that does nothing.
+static constexpr size_t kPendingFirstValueGroupsBits = 23;
+
+static inline size_t pending_first_value_group_bit(AggDataPtr state) {
+    return (reinterpret_cast<uintptr_t>(state) * 0x9E3779B97F4A7C15ULL) >> (64 - kPendingFirstValueGroupsBits);
+}
+
+// The rows a first-value-only function must see: the rows that created a group, plus the non-NULL rows of the groups
+// that may still lack a value.
+const Filter& Aggregator::_first_value_only_selection(size_t i, bool use_intermediate, size_t chunk_size) {
+    const Column* column =
+            (!_is_merge_funcs[i] && !use_intermediate) ? _agg_input_raw_columns[i][0] : _agg_input_columns[i][0].get();
+    const bool all_null = column->only_null();
+    const uint8_t* nulls = nullptr;
+    if (!all_null && column->is_nullable() && column->has_null()) {
+        nulls = down_cast<const NullableColumn*>(column)->null_column_data().data();
+    }
+    if (!all_null && nulls == nullptr && !_has_pending_first_value_groups) {
+        return _new_group_selection;
+    }
+
+    if (_pending_first_value_groups.empty()) {
+        _pending_first_value_groups.assign((1ULL << kPendingFirstValueGroupsBits) / 64, 0);
+    }
+    uint64_t* __restrict pending = _pending_first_value_groups.data();
+    const uint8_t* __restrict new_groups = _new_group_selection.data();
+    _first_value_only_selection_buffer.resize(chunk_size);
+    uint8_t* __restrict selection = _first_value_only_selection_buffer.data();
+    for (size_t row = 0; row < chunk_size; row++) {
+        const bool is_null = all_null || (nulls != nullptr && nulls[row]);
+        const size_t bit = pending_first_value_group_bit(_tmp_agg_states[row]);
+        if (new_groups[row] == 0) {
+            selection[row] = 0;
+            if (is_null) {
+                pending[bit / 64] |= 1ULL << (bit % 64);
+                _has_pending_first_value_groups = true;
+            }
+        } else {
+            selection[row] = is_null || ((pending[bit / 64] >> (bit % 64)) & 1) == 0;
+        }
+    }
+    return _first_value_only_selection_buffer;
+}
+
 Status Aggregator::compute_batch_agg_states(Chunk* chunk, size_t chunk_size) {
     SCOPED_TIMER(_agg_stat->agg_function_compute_timer);
     bool use_intermediate = _use_intermediate_as_input();
     auto& agg_expr_ctxs = use_intermediate ? _intermediate_agg_expr_ctxs : _agg_expr_ctxs;
+    const bool new_group_selection_ready = _new_group_selection_ready;
+    _new_group_selection_ready = false;
 
     for (size_t i = 0; i < _agg_fn_ctxs.size(); i++) {
         // evaluate arguments at i-th agg function
         RETURN_IF_ERROR(evaluate_agg_input_column(chunk, agg_expr_ctxs[i], i));
         SCOPED_THREAD_LOCAL_STATE_ALLOCATOR_SETTER(_allocator.get());
         // batch call update or merge
-        if (!_is_merge_funcs[i] && !use_intermediate) {
+        if (new_group_selection_ready && _is_first_value_only_funcs[i]) {
+            // The states of the other groups already hold their value: skip their rows, never touching the states.
+            DCHECK_EQ(_new_group_selection.size(), chunk_size);
+            const Filter& selection = _first_value_only_selection(i, use_intermediate, chunk_size);
+            if (!_is_merge_funcs[i] && !use_intermediate) {
+                _agg_functions[i]->update_batch_selectively_exception_safe(
+                        _agg_fn_ctxs[i], chunk_size, _agg_states_offsets[i], _agg_input_raw_columns[i].data(),
+                        _tmp_agg_states.data(), selection);
+            } else {
+                DCHECK_GE(_agg_input_columns[i].size(), 1);
+                _agg_functions[i]->merge_batch_selectively_exception_safe(
+                        _agg_fn_ctxs[i], _agg_input_columns[i][0]->size(), _agg_states_offsets[i],
+                        _agg_input_columns[i][0].get(), _tmp_agg_states.data(), selection);
+            }
+        } else if (!_is_merge_funcs[i] && !use_intermediate) {
             _agg_functions[i]->update_batch_exception_safe(_agg_fn_ctxs[i], chunk_size, _agg_states_offsets[i],
                                                            _agg_input_raw_columns[i].data(), _tmp_agg_states.data());
         } else {
@@ -953,6 +1039,7 @@ Status Aggregator::compute_batch_agg_states(Chunk* chunk, size_t chunk_size) {
 
 Status Aggregator::compute_batch_agg_states_with_selection(Chunk* chunk, size_t chunk_size) {
     SCOPED_TIMER(_agg_stat->agg_function_compute_timer);
+    _new_group_selection_ready = false;
     bool use_intermediate = _use_intermediate_as_input();
     auto& agg_expr_ctxs = use_intermediate ? _intermediate_agg_expr_ctxs : _agg_expr_ctxs;
 
@@ -1001,7 +1088,7 @@ RuntimeFilter* Aggregator::build_topn_filters(RuntimeState* state, RuntimeFilter
         _pool->add(_topn_runtime_filter_builder);
         return _topn_runtime_filter_builder->build(this, state->obj_pool());
     } else {
-        return _topn_runtime_filter_builder->runtime_filter();
+        return _topn_runtime_filter_builder->published_runtime_filter();
     }
 }
 
@@ -1085,8 +1172,9 @@ Status Aggregator::output_chunk_by_streaming(Chunk* input_chunk, ChunkPtr* chunk
     const auto& slots = _intermediate_tuple_desc->slots();
 
     DCHECK(!use_selection || !_group_by_columns.empty());
-    // If using selection, then `_group_by_columns` has been filtered by `_streaming_selection`, and input_chunk has
-    // not been filtered yet. `input_chunk` is filtered by `_streaming_selection` after `evaluate_agg_fn_exprs`.
+    // If using selection, then `_group_by_columns` and the aggregate arguments have already been replaced by new
+    // columns holding only the rows selected by `_streaming_selection` (see output_chunk_by_streaming_with_selection),
+    // while `input_chunk` itself is unchanged.
     const size_t num_rows = use_selection ? _group_by_columns[0]->size() : num_input_rows;
 
     // build group by columns
@@ -1107,22 +1195,6 @@ Status Aggregator::output_chunk_by_streaming(Chunk* input_chunk, ChunkPtr* chunk
     if (!_agg_fn_ctxs.empty()) {
         DCHECK(!_group_by_columns.empty());
         RETURN_IF_ERROR(evaluate_agg_fn_exprs(input_chunk));
-        if (use_selection) {
-            for (size_t i = 0; i < _agg_fn_ctxs.size(); i++) {
-                for (auto& agg_input_column : _agg_input_columns[i]) {
-                    // AggColumn and GroupColumn may be the same SharedPtr,
-                    // If ColumnSize and ChunkSize are not equal,
-                    // indicating that the Filter has been executed in GroupByColumn
-                    // e.g.: select c1, count(distinct c1) from t1 group by c1;
-
-                    // At present, the type of problem cannot be completely solved,
-                    // and a new solution needs to be designed to solve it completely
-                    if (agg_input_column != nullptr && agg_input_column->size() == num_input_rows) {
-                        agg_input_column->as_mutable_raw_ptr()->filter(_streaming_selection);
-                    }
-                }
-            }
-        }
 
         MutableColumns agg_result_column = _create_agg_result_columns(num_rows, true);
         for (size_t i = 0; i < _agg_fn_ctxs.size(); i++) {
@@ -1130,13 +1202,16 @@ Status Aggregator::output_chunk_by_streaming(Chunk* input_chunk, ChunkPtr* chunk
             auto slot_id = slots[id]->id();
             if (_is_merge_funcs[i] || use_intermediate_as_input) {
                 DCHECK(i < _agg_input_columns.size() && _agg_input_columns[i].size() >= 1);
-                if (force_use_intermediate_as_output) {
-                    if (agg_result_column[i]->is_nullable()) {
-                        _agg_input_columns[i][0] =
-                                ColumnHelper::cast_to_nullable_column(std::move(_agg_input_columns[i][0]));
-                    }
+                // The argument may be the input chunk's own column, but the operators downstream may modify the result
+                // in place (e.g. ChunkPipelineAccumulator appends to it), so the result must own its column.
+                // cast_to_nullable_column() detaches it as well.
+                ColumnPtr result_column;
+                if (force_use_intermediate_as_output && agg_result_column[i]->is_nullable()) {
+                    result_column = ColumnHelper::cast_to_nullable_column(std::move(_agg_input_columns[i][0]));
+                } else {
+                    result_column = Column::mutate(std::move(_agg_input_columns[i][0]));
                 }
-                result_chunk->append_column(std::move(_agg_input_columns[i][0]), slot_id);
+                result_chunk->append_column(std::move(result_column), slot_id);
             } else {
                 {
                     SCOPED_THREAD_LOCAL_STATE_ALLOCATOR_SETTER(_allocator.get());
@@ -1190,7 +1265,9 @@ Status Aggregator::convert_to_spill_format(Chunk* input_chunk, ChunkPtr* chunk) 
             // and it can be directly converted to intermediate result type at this time
             if (_is_merge_funcs[i] || use_intermediate_as_input) {
                 DCHECK(i < _agg_input_columns.size() && _agg_input_columns[i].size() >= 1);
-                result_chunk->append_column(std::move(_agg_input_columns[i][0]), slot_id);
+                // The spiller may modify the result in place (UnorderedMemTable appends to it), see
+                // output_chunk_by_streaming().
+                result_chunk->append_column(Column::mutate(std::move(_agg_input_columns[i][0])), slot_id);
             } else {
                 _agg_functions[i]->convert_to_serialize_format(_agg_fn_ctxs[i], _agg_input_columns[i],
                                                                result_chunk->num_rows(), agg_result_column[i]);
@@ -1205,22 +1282,70 @@ Status Aggregator::convert_to_spill_format(Chunk* input_chunk, ChunkPtr* chunk) 
     return Status::OK();
 }
 
+void Aggregator::_filter_columns_by_streaming_selection(size_t num_input_rows) {
+    DCHECK_EQ(_streaming_selection.size(), num_input_rows);
+    // Branch-free, because the selection is hard to predict when only part of the rows hit the hash table. Only the
+    // first `num_selected` indexes are valid.
+    _streaming_selection_indexes.resize(num_input_rows);
+    uint32_t num_selected = 0;
+    for (uint32_t row = 0; row < num_input_rows; row++) {
+        _streaming_selection_indexes[num_selected] = row;
+        num_selected += _streaming_selection[row] != 0;
+    }
+    // `_new_group_selection` is indexed by input row, so it no longer matches the columns once they are filtered.
+    _new_group_selection_ready = false;
+
+    // The columns may be the input chunk's own columns, or share sub-columns with them or with each other (e.g. two
+    // nullable columns over one data column), so none of them is filtered in place: each one is replaced by a new
+    // column holding the selected rows. A column held by more than one group-by column or argument (e.g.
+    // `select c1, count(distinct c1) from t group by c1`) is filtered once, and the new column is shared the same way.
+    // The source columns are kept alive in `filtered` until the end.
+    std::vector<std::pair<ColumnPtr, ColumnPtr>> filtered;
+    auto select_rows = [&](const ColumnPtr& column) -> ColumnPtr {
+        for (const auto& [source, result] : filtered) {
+            if (source.get() == column.get()) {
+                return result;
+            }
+        }
+        DCHECK_EQ(column->size(), num_input_rows);
+        ColumnPtr result;
+        if (column->is_constant()) {
+            result = ConstColumn::create(down_cast<const ConstColumn*>(column.get())->data_column(), num_selected);
+        } else {
+            auto selected = column->clone_empty();
+            selected->append_selective(*column, _streaming_selection_indexes.data(), 0, num_selected);
+            result = std::move(selected);
+        }
+        filtered.emplace_back(column, result);
+        return result;
+    };
+
+    // A slot is replaced only once its new column exists, so an allocation failure leaves every slot (and its raw
+    // pointer) consistent.
+    for (auto& group_by_column : _group_by_columns) {
+        group_by_column = select_rows(group_by_column);
+    }
+    for (size_t i = 0; i < _agg_input_columns.size(); i++) {
+        for (size_t j = 0; j < _agg_input_columns[i].size(); j++) {
+            auto& agg_input_column = _agg_input_columns[i][j];
+            if (agg_input_column != nullptr) {
+                agg_input_column = select_rows(agg_input_column);
+                _agg_input_raw_columns[i][j] = agg_input_column.get();
+            }
+        }
+    }
+}
+
 Status Aggregator::output_chunk_by_streaming_with_selection(Chunk* input_chunk, ChunkPtr* chunk,
                                                             bool force_use_intermediate_as_output) {
     // Streaming aggregate at least has one group by column
     const size_t num_input_rows = _group_by_columns[0]->size();
-    for (auto& _group_by_column : _group_by_columns) {
-        // Multi GroupColumn may be have the same SharedPtr
-        // If ColumnSize and ChunkSize are not equal,
-        // indicating that the Filter has been executed in previous GroupByColumn
-        // e.g.: select c1, cast(c1 as int) from t1 group by c1, cast(c1 as int);
-
-        // At present, the type of problem cannot be completely solved,
-        // and a new solution needs to be designed to solve it completely
-        if (_group_by_column->size() == num_input_rows) {
-            _group_by_column->as_mutable_raw_ptr()->filter(_streaming_selection);
-        }
+    // Evaluate the aggregate arguments on the whole input chunk first (if not done yet), then replace the group-by
+    // columns and the arguments by their selected rows together. The input chunk is not changed.
+    if (!_agg_fn_ctxs.empty()) {
+        RETURN_IF_ERROR(evaluate_agg_fn_exprs(input_chunk));
     }
+    _filter_columns_by_streaming_selection(num_input_rows);
 
     RETURN_IF_ERROR(
             output_chunk_by_streaming(input_chunk, chunk, num_input_rows, true, force_use_intermediate_as_output));
@@ -1230,14 +1355,25 @@ Status Aggregator::output_chunk_by_streaming_with_selection(Chunk* input_chunk, 
 void Aggregator::try_convert_to_two_level_map() {
     auto current_size = _hash_map_variant.reserved_memory_usage(mem_pool());
     if (current_size > get_two_level_threahold()) {
+        auto prev_type = _hash_map_variant.type();
         _hash_map_variant.convert_to_two_level(_state);
+        // The sink keeps calling this on every chunk once the table is over the threshold, but
+        // only the first call can migrate. Without this the profile would keep naming the
+        // one-level table the query has stopped using.
+        if (_hash_map_variant.type() != prev_type) {
+            _report_hash_variant(_hash_map_variant.type_name());
+        }
     }
 }
 
 void Aggregator::try_convert_to_two_level_set() {
     auto current_size = _hash_set_variant.reserved_memory_usage(mem_pool());
     if (current_size > get_two_level_threahold()) {
+        auto prev_type = _hash_set_variant.type();
         _hash_set_variant.convert_to_two_level(_state);
+        if (_hash_set_variant.type() != prev_type) {
+            _report_hash_variant(_hash_set_variant.type_name());
+        }
     }
 }
 
@@ -1376,9 +1512,12 @@ Status Aggregator::_evaluate_group_by_exprs(Chunk* chunk) {
             // All hash table could handle only null, and we don't know the real data
             // type for only null column, so we don't unpack it.
             if (!_group_by_columns[i]->only_null()) {
-                auto* const_column = static_cast<const ConstColumn*>(_group_by_columns[i].get());
-                const_column->data_column()->as_mutable_raw_ptr()->assign(chunk->num_rows(), 0);
-                _group_by_columns[i] = const_column->data_column();
+                // Materialize the constant into a new column: the const column may be the input chunk's own column,
+                // which must not be changed in place.
+                const auto& data_column = down_cast<const ConstColumn*>(_group_by_columns[i].get())->data_column();
+                auto unpacked = data_column->clone_empty();
+                unpacked->append_value_multiple_times(*data_column, 0, chunk->num_rows());
+                _group_by_columns[i] = std::move(unpacked);
             }
         }
         // Scalar function compute will return non-nullable column
@@ -1630,6 +1769,7 @@ void Aggregator::_init_agg_hash_variant(HashVariantType& hash_variant) {
         // build with compressed key
         VLOG_ROW << "apply compressed key";
         _build_hash_variant<HashVariantType>(hash_variant, type, std::move(compress_key_ctx));
+        _report_hash_variant(hash_variant.type_name());
         return;
     }
 
@@ -1650,9 +1790,27 @@ void Aggregator::_init_agg_hash_variant(HashVariantType& hash_variant) {
             variant->fixed_byte_size = fixed_byte_size;
         }
     });
+
+    _report_hash_variant(hash_variant.type_name());
+}
+
+// Which rung of the key ladder a query actually landed on leaves no trace in the plan and has no
+// counter of its own, so today it can only be inferred from hash table bytes per group -- which
+// is how the cost of the serialized fallback has had to be diagnosed so far.  Report it the way
+// Velox reports `hashtable.hashMode`.
+//
+// An aggregate with no grouping keys accumulates into a single state and never touches the
+// hash table, so its variant field holds nothing but the enum's default.  Reporting that would
+// read as a missed optimization on exactly the nodes where none was possible.
+void Aggregator::_report_hash_variant(const char* name) {
+    if (_group_by_expr_ctxs.empty()) {
+        return;
+    }
+    _runtime_profile->add_info_string("HashVariant", name);
 }
 
 void Aggregator::build_hash_map(size_t chunk_size, bool agg_group_by_with_limit) {
+    _new_group_selection_ready = false;
     if (agg_group_by_with_limit) {
         if (_hash_map_variant.size() >= _limit) {
             build_hash_map_with_selection(chunk_size);
@@ -1660,6 +1818,22 @@ void Aggregator::build_hash_map(size_t chunk_size, bool agg_group_by_with_limit)
         } else {
             _streaming_selection.assign(chunk_size, 0);
         }
+    }
+
+    if (_num_first_value_only_funcs > 0) {
+        _hash_map_variant.visit([&](auto& hash_map_with_key) {
+            using MapType = std::remove_reference_t<decltype(*hash_map_with_key)>;
+            hash_map_with_key->build_hash_map_marking_new_groups(chunk_size, _group_by_columns, _mem_pool.get(),
+                                                                 AllocateState<MapType>(this), &_tmp_agg_states,
+                                                                 &_new_group_selection);
+        });
+        // The hash map marks a row that created a group with 1; flip it to the Filter convention (0 = selected).
+        uint8_t* __restrict selection = _new_group_selection.data();
+        for (size_t i = 0; i < chunk_size; i++) {
+            selection[i] ^= 1;
+        }
+        _new_group_selection_ready = true;
+        return;
     }
 
     _hash_map_variant.visit([&](auto& hash_map_with_key) {
@@ -1679,6 +1853,7 @@ void Aggregator::build_hash_map(size_t chunk_size, std::atomic<int64_t>& shared_
 }
 
 void Aggregator::_build_hash_map_with_shared_limit(size_t chunk_size, std::atomic<int64_t>& shared_limit_countdown) {
+    _new_group_selection_ready = false;
     auto start_size = _hash_map_variant.size();
     if (_hash_map_variant.size() >= _limit || shared_limit_countdown.load(std::memory_order_relaxed) <= 0) {
         build_hash_map_with_selection(chunk_size);
@@ -1696,6 +1871,7 @@ void Aggregator::_build_hash_map_with_shared_limit(size_t chunk_size, std::atomi
 }
 
 void Aggregator::build_hash_map_with_selection(size_t chunk_size) {
+    _new_group_selection_ready = false;
     _hash_map_variant.visit([&](auto& hash_map_with_key) {
         using MapType = std::remove_reference_t<decltype(*hash_map_with_key)>;
         hash_map_with_key->build_hash_map_with_selection(chunk_size, _group_by_columns, _mem_pool.get(),
@@ -1705,6 +1881,7 @@ void Aggregator::build_hash_map_with_selection(size_t chunk_size) {
 }
 
 void Aggregator::build_hash_map_with_topn_runtime_filter(size_t chunk_size) {
+    _new_group_selection_ready = false;
     _streaming_selection.resize(chunk_size);
     _hash_map_variant.visit([&](auto& hash_map_with_key) {
         using MapType = std::remove_reference_t<decltype(*hash_map_with_key)>;
@@ -1715,7 +1892,7 @@ void Aggregator::build_hash_map_with_topn_runtime_filter(size_t chunk_size) {
     // if _streaming_selection is not all 0, means there are new group by keys,
     // we need to build the topn runtime filter
     if (_topn_runtime_filter_builder != nullptr &&
-        SIMD::count_zero(_streaming_selection.data(), chunk_size) != chunk_size) {
+        SIMD::contains_nonzero_bit(_streaming_selection.data(), chunk_size)) {
         _topn_runtime_filter_builder->update(_group_by_columns, _streaming_selection);
     }
 }
@@ -1724,6 +1901,7 @@ void Aggregator::build_hash_map_with_topn_runtime_filter(size_t chunk_size) {
 // so the following group keys(same as the first not found group keys) are not marked as non-founded.
 // This can be used for stream mv so no need to find multi times for the same non-found group keys.
 void Aggregator::build_hash_map_with_selection_and_allocation(size_t chunk_size, bool agg_group_by_with_limit) {
+    _new_group_selection_ready = false;
     _hash_map_variant.visit([&](auto& hash_map_with_key) {
         using MapType = std::remove_reference_t<decltype(*hash_map_with_key)>;
         hash_map_with_key->build_hash_map_with_selection_and_allocation(chunk_size, _group_by_columns, _mem_pool.get(),
@@ -1834,6 +2012,57 @@ void Aggregator::build_hash_set(size_t chunk_size) {
             [&](auto& hash_set) { hash_set->build_hash_set(chunk_size, _group_by_columns, _mem_pool.get()); });
 }
 
+void Aggregator::build_hash_set_with_new_keys(size_t chunk_size) {
+    _hash_set_variant.visit([&](auto& hash_set) {
+        hash_set->build_hash_set_with_new_keys(chunk_size, _group_by_columns, _mem_pool.get(), &_streaming_selection);
+    });
+}
+
+Status Aggregator::output_new_distinct_keys(ChunkPtr* chunk) {
+    const size_t num_rows = _streaming_selection.size();
+    const bool all_new = SIMD::count_zero(_streaming_selection) == 0;
+    const auto& slots = _use_intermediate_as_output() ? _intermediate_tuple_desc->slots() : _output_tuple_desc->slots();
+    // With COW, group by columns may share sub-columns (e.g. map_keys(m) and m), so filtering them in place would
+    // filter a shared sub-column twice. Copy the selected rows into fresh columns instead.
+    const bool copy = config::enable_cow_optimization;
+    Buffer<uint32_t> indexes;
+    std::unordered_map<const Column*, ColumnPtr> copied;
+    if (copy) {
+        indexes.reserve(num_rows);
+        for (uint32_t i = 0; i < num_rows; i++) {
+            if (_streaming_selection[i]) indexes.push_back(i);
+        }
+    }
+    ChunkPtr result_chunk = std::make_shared<Chunk>();
+    for (size_t i = 0; i < _group_by_columns.size(); i++) {
+        if (_group_by_columns[i]->is_constant()) {
+            _group_by_columns[i] =
+                    ColumnHelper::unfold_const_column(_group_by_types[i].result_type, num_rows, _group_by_columns[i]);
+        }
+        if (copy) {
+            auto& out = copied[_group_by_columns[i].get()];
+            if (out == nullptr) {
+                auto dst = _group_by_columns[i]->clone_empty();
+                dst->append_selective(*_group_by_columns[i], indexes.data(), 0, indexes.size());
+                out = std::move(dst);
+            }
+            // The rvalue overload detaches a column that is already in the chunk, so each slot owns its column.
+            ColumnPtr col = out;
+            result_chunk->append_column(std::move(col), slots[i]->id());
+            continue;
+        }
+        // Several group by expressions may share one column: filter it only once.
+        if (!all_new && _group_by_columns[i]->size() == num_rows) {
+            _group_by_columns[i]->as_mutable_raw_ptr()->filter(_streaming_selection);
+        }
+        ColumnPtr col = _group_by_columns[i];
+        result_chunk->append_column(std::move(col), slots[i]->id());
+    }
+    // The source counts these rows when it hands them downstream, so the sink does not touch _num_rows_returned.
+    *chunk = std::move(result_chunk);
+    return Status::OK();
+}
+
 void Aggregator::build_hash_set_with_selection(size_t chunk_size) {
     _hash_set_variant.visit([&](auto& hash_set) {
         hash_set->build_hash_set_with_selection(chunk_size, _group_by_columns, _mem_pool.get(), &_streaming_selection);
@@ -1863,7 +2092,11 @@ void Aggregator::convert_hash_set_to_chunk(int32_t chunk_size, ChunkPtr* chunk) 
             ++it;
         }
 
-        {
+        // A streaming DISTINCT aggregation re-drains the hash set every time the sink re-arms
+        // streaming_all_states, so this can run right after reset_state() emptied it. results is
+        // then a buffer of default constructed keys with nothing to deserialize out of it; mirror
+        // the read_index > 0 guard convert_hash_map_to_chunk() already has.
+        if (read_index > 0) {
             SCOPED_TIMER(_agg_stat->group_by_append_timer);
             hash_set.insert_keys_to_columns(hash_set.results, group_by_columns, read_index);
         }
@@ -1934,5 +2167,11 @@ void Aggregator::_release_agg_memory() {
         }
     });
 }
+
+// Only prepare() instantiates these, and at -O3 it inlines them, so the out-of-line copies can be
+// dropped before they reach the archive. Requesting them explicitly keeps the key-ladder decision
+// callable from a unit test, which is otherwise reachable only by running a whole plan fragment.
+template void Aggregator::_init_agg_hash_variant<AggHashMapVariant>(AggHashMapVariant&);
+template void Aggregator::_init_agg_hash_variant<AggHashSetVariant>(AggHashSetVariant&);
 
 } // namespace starrocks

@@ -38,6 +38,7 @@
 
 #include "column/chunk_factory.h"
 #include "common/config_storage_fwd.h"
+#include "common/storage_define.h"
 #include "fs/fs_util.h"
 #include "gtest/gtest.h"
 #include "runtime/mem_tracker.h"
@@ -45,7 +46,6 @@
 #include "storage/compaction_manager.h"
 #include "storage/kv_store.h"
 #include "storage/olap_common.h"
-#include "storage/primitive/chunk_iterator.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/metadata_cache.h"
@@ -60,6 +60,8 @@
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage/txn_manager.h"
+#include "storage_primitive/chunk_iterator.h"
+#include "testutil/exprs_test_helper.h"
 
 #ifndef BE_TEST
 #define BE_TEST
@@ -107,11 +109,9 @@ public:
     }
 
     TCreateTabletReq get_create_tablet_request(int64_t tablet_id, int schema_hash) {
-        TColumnType col_type;
-        col_type.__set_type(TPrimitiveType::SMALLINT);
         TColumn col1;
         col1.__set_column_name("col1");
-        col1.__set_column_type(col_type);
+        col1.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         col1.__set_is_key(true);
         std::vector<TColumn> cols;
         cols.push_back(col1);
@@ -162,6 +162,75 @@ TEST_F(TabletMgrTest, CreateTablet) {
     create_tablet_req = get_create_tablet_request(111, 4444);
     create_st = _tablet_mgr->create_tablet(create_tablet_req, data_dirs);
     ASSERT_TRUE(create_st.ok());
+}
+
+// The reason a tablet cannot be created (here, a schema that cannot be persisted) must reach the
+// caller instead of a generic error.
+TEST_F(TabletMgrTest, CreateTabletPropagatesError) {
+    TCreateTabletReq create_tablet_req = get_create_tablet_request(112, 3333);
+    TScalarType scalar_type;
+    scalar_type.__set_type(TPrimitiveType::FILE);
+    TTypeNode node;
+    node.__set_type(TTypeNodeType::SCALAR);
+    node.__set_scalar_type(scalar_type);
+    TTypeDesc type_desc;
+    type_desc.__set_types({node});
+    TColumn file_col;
+    file_col.__set_column_name("file_col");
+    file_col.__set_type_desc(type_desc);
+    file_col.__set_is_key(false);
+    file_col.__set_aggregation_type(TAggregationType::REPLACE);
+    create_tablet_req.tablet_schema.columns.push_back(file_col);
+
+    Status create_st = _tablet_mgr->create_tablet(create_tablet_req, _data_dirs);
+    ASSERT_TRUE(create_st.is_not_supported()) << create_st;
+    ASSERT_NE(std::string_view::npos, create_st.message().find("FILE")) << create_st;
+    ASSERT_EQ(nullptr, _tablet_mgr->get_tablet(112));
+}
+
+// A failure that does not depend on the data dir must not be retried on the remaining data dirs.
+TEST_F(TabletMgrTest, CreateTabletDoesNotRetryNonDiskError) {
+    TCreateTabletReq create_tablet_req = get_create_tablet_request(113, 3333);
+    TScalarType scalar_type;
+    scalar_type.__set_type(TPrimitiveType::FILE);
+    TTypeNode node;
+    node.__set_type(TTypeNodeType::SCALAR);
+    node.__set_scalar_type(scalar_type);
+    TTypeDesc type_desc;
+    type_desc.__set_types({node});
+    TColumn file_col;
+    file_col.__set_column_name("file_col");
+    file_col.__set_type_desc(type_desc);
+    file_col.__set_is_key(false);
+    file_col.__set_aggregation_type(TAggregationType::REPLACE);
+    create_tablet_req.tablet_schema.columns.push_back(file_col);
+
+    Status create_st = _tablet_mgr->create_tablet(create_tablet_req, _data_dirs);
+    ASSERT_TRUE(create_st.is_not_supported()) << create_st;
+
+    // The first data dir allocated a shard before the failure; the second one must not be touched.
+    ASSERT_TRUE(std::filesystem::is_empty(_engine_data_paths[1] + DATA_PREFIX));
+}
+
+// The reported stats must say which tablet version they were computed from: without it the FE
+// cannot tell a fresh snapshot from one this cache served from before the caller's load, and an
+// exact COUNT(*) folded from those numbers goes stale (StarRocks issue #72271).
+TEST_F(TabletMgrTest, GetTabletStatReportsVersion) {
+    TCreateTabletReq create_tablet_req = get_create_tablet_request(111, 3333);
+    std::vector<DataDir*> data_dirs;
+    data_dirs.push_back(_data_dirs[0]);
+    ASSERT_TRUE(_tablet_mgr->create_tablet(create_tablet_req, data_dirs).ok());
+    TabletSharedPtr tablet = _tablet_mgr->get_tablet(111);
+    ASSERT_TRUE(tablet != nullptr);
+
+    TTabletStatResult result;
+    _tablet_mgr->get_tablet_stat(&result);
+
+    auto stat = result.tablets_stats.find(111);
+    ASSERT_NE(result.tablets_stats.end(), stat);
+    ASSERT_TRUE(stat->second.__isset.row_num);
+    ASSERT_TRUE(stat->second.__isset.version);
+    EXPECT_EQ(tablet->max_continuous_version(), stat->second.version);
 }
 
 TEST_F(TabletMgrTest, DropTablet) {
@@ -392,20 +461,20 @@ static void set_default_create_tablet_request(TCreateTabletReq* request) {
     TColumn k1;
     k1.column_name = "k1";
     k1.__set_is_key(true);
-    k1.column_type.type = TPrimitiveType::INT;
+    k1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
     request->tablet_schema.columns.push_back(k1);
 
     TColumn k2;
     k2.column_name = "k2";
     k2.__set_is_key(true);
-    k2.column_type.__set_len(64);
-    k2.column_type.type = TPrimitiveType::VARCHAR;
+    k2.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 64));
+    k2.__set_index_len(0);
     request->tablet_schema.columns.push_back(k2);
 
     TColumn v;
     v.column_name = "v1";
     v.__set_is_key(false);
-    v.column_type.type = TPrimitiveType::INT;
+    v.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
     v.__set_aggregation_type(TAggregationType::SUM);
     request->tablet_schema.columns.push_back(v);
 }

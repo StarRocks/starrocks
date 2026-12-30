@@ -15,25 +15,25 @@
 #include "storage/lake/lake_persistent_index_key_value_merger.h"
 
 #include "base/debug/trace.h"
+#include "column/serde/column_array_serde.h"
 #include "common/config_primary_key_fwd.h"
 #include "common/config_rowset_fwd.h"
 #include "fs/fs_util.h"
-#include "fs/key_cache.h"
-#include "serde/column_array_serde.h"
+#include "platform/key_cache.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/persistent_index_memtable.h"
 #include "storage/lake/persistent_index_sstable.h"
+#include "storage/lake/primary_key_manager.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/tablet_manager.h"
-#include "storage/lake/update_manager.h"
 #include "storage/lake/utils.h"
-#include "storage/primary_key_encoder.h"
 #include "storage/sstable/iterator.h"
 #include "storage/sstable/merger.h"
 #include "storage/sstable/options.h"
 #include "storage/sstable/table_builder.h"
+#include "storage_primitive/primary_key_encoder.h"
 
 namespace starrocks::lake {
 
@@ -50,7 +50,11 @@ Status KeyValueMerger::merge(const sstable::Iterator* iter_ptr) {
     IndexValuesWithVerPB& index_value_ver = _merge_pb_scratch;
     index_value_ver.Clear();
     if (!index_value_ver.ParseFromArray(value.data, value.size)) {
-        return Status::InternalError("Failed to parse index value ver");
+        // These bytes were written as a serialized IndexValuesWithVerPB into the SST
+        // data block, so a parse failure means the persisted content is corrupted
+        // (usually a bad local cache copy). Compaction callers key their
+        // drop-corrupted-cache handling off is_corruption().
+        return Status::Corruption("Failed to parse index value ver");
     }
     if (index_value_ver.values_size() == 0) {
         return Status::OK();
@@ -215,8 +219,9 @@ Status KeyValueMerger::create_table_builder() {
     ASSIGN_OR_RETURN(auto wf, fs::new_writable_file(wopts, location));
     sstable::Options options;
     std::unique_ptr<sstable::FilterPolicy> filter_policy;
-    filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(10)));
+    filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(_bloom_filter_bits_per_key)));
     options.filter_policy = filter_policy.get();
+    options.index_block_restart_interval = PersistentIndexSstable::index_block_restart_interval();
     std::unique_ptr<sstable::TableBuilder> table_builder = std::make_unique<sstable::TableBuilder>(options, wf.get());
     _output_builders.emplace_back(TableBuilderWrapper{filename, encryption_meta, std::move(wf),
                                                       std::move(filter_policy), std::move(table_builder)});

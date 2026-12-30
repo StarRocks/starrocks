@@ -51,6 +51,7 @@
 #include "base/utility/defer_op.h"
 #include "common/compiler_util.h"
 #include "common/logging.h"
+#include "common/storage_define.h"
 #include "common/tracer.h"
 #include "common/util/debug_util.h"
 #include "fmt/format.h"
@@ -60,7 +61,6 @@
 #include "storage/del_vector.h"
 #include "storage/delta_column_group.h"
 #include "storage/kv_store.h"
-#include "storage/olap_define.h"
 #include "storage/rocksdb_status_adapter.h"
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/storage_engine.h"
@@ -1756,13 +1756,6 @@ Status TabletMetaManager::remove_table_persistent_index_meta(DataDir* store, TTa
         return true;
     };
     RETURN_IF_ERROR(meta->iterate(META_COLUMN_FAMILY_INDEX, HEADER_PREFIX, traverse_tabletmeta_func));
-    return meta->write_batch(&batch);
-}
-
-Status TabletMetaManager::remove_tablet_persistent_index_meta(DataDir* store, TTabletId tablet_id) {
-    KVStore* meta = store->get_meta();
-    WriteBatch batch;
-    RETURN_IF_ERROR(clear_persistent_index(store, &batch, tablet_id));
     return meta->write_batch(&batch);
 }
 

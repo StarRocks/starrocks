@@ -3,6 +3,7 @@ sidebar_position: 1
 sidebar_label: '概要'
 keywords: ['S3 API', 'reduce cost', 'efficiency', 'efficient', 'performance']
 description: "経験豊富なデータベースエンジニアが執筆した、StarRocks の効率的な設計のベストプラクティス。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ベストプラクティス
@@ -11,11 +12,12 @@ description: "経験豊富なデータベースエンジニアが執筆した、
 
 ## 一般的なテーブル設計
 
-3つのガイドをカバー：
+4つのガイドをカバー：
 
 - [ Partitioning](./partitioning.md)
 - [ Clustering](./table_clustering.md)
 - [ Bucketing](./bucketing.md)
+- [v4.1 以降の共有データクラスタにおけるテーブル設計のベストプラクティス](./table_design_v41.md)
 
 以下について学びます：
 

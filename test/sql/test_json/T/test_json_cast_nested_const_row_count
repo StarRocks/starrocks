@@ -1,0 +1,81 @@
+-- name: test_json_cast_nested_const_row_count
+-- Regression for a *constant* nested value that is cast a second time, i.e. MAP -> MAP and
+-- STRUCT -> STRUCT rather than JSON -> MAP / JSON -> STRUCT.
+--
+-- #62440 taught CastJsonToMap / CastJsonToStruct and their consumers to keep a constant input
+-- wrapped in a ConstColumn, but it did not touch the nested-to-nested casts in
+-- be/src/exprs/cast_nested.cpp. CastArrayExpr already re-wrapped the result, while CastMapExpr and
+-- CastStructExpr returned the bare one-row column that ColumnViewer had produced. Handed into a
+-- many-row chunk that column made MapElementExpr / SubfieldExpr address row numbers the column
+-- does not have, so rows past the first returned NULL or uninitialized heap memory, and an
+-- aggregate over the whole table crashed the BE.
+--
+-- Every assertion below is "the same correct value on every row".
+CREATE DATABASE test_db_${uuid0};
+USE test_db_${uuid0};
+
+CREATE TABLE t (
+  id int,
+  j json
+) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+
+INSERT INTO t VALUES
+ (1,  parse_json('{"c":101,"s":"r01"}')),
+ (2,  parse_json('{"c":102,"s":"r02"}')),
+ (3,  parse_json('{"c":103,"s":"r03"}')),
+ (4,  parse_json('{"c":104,"s":"r04"}')),
+ (5,  parse_json('{"c":105,"s":"r05"}')),
+ (6,  parse_json('{"c":106,"s":"r06"}')),
+ (7,  parse_json('{"c":107,"s":"r07"}')),
+ (8,  parse_json('{"c":108,"s":"r08"}')),
+ (9,  parse_json('{"c":109,"s":"r09"}')),
+ (10, parse_json('{"c":110,"s":"r10"}')),
+ (11, parse_json('{"c":111,"s":"r11"}')),
+ (12, parse_json('{"c":112,"s":"r12"}'));
+
+-- ------------------------------------------------------------------
+-- 1. Constant MAP cast to another MAP. Rows past the first returned NULL or garbage integers.
+-- ------------------------------------------------------------------
+select cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)['c'] as v;
+select id, cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t order by id;
+select count(*) as rows_seen, count(distinct v) as distinct_values, min(v) as min_v, max(v) as max_v
+from (select cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t) x;
+select id, cast(cast(parse_json('{"c":"hello"}') as map<varchar, varchar>) as map<varchar, varchar>)['c'] as v from t order by id;
+
+-- to_json() over the same shape used to crash the BE on a multi row chunk.
+select to_json(cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)) as v;
+select id, to_json(cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)) as v from t order by id;
+
+-- A constant MAP literal that never passes through JSON must behave the same way.
+select id, cast(cast(map('c', 7) as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t order by id;
+
+-- ------------------------------------------------------------------
+-- 2. Constant STRUCT cast to another STRUCT. Same defect in the sibling class.
+-- ------------------------------------------------------------------
+select cast(cast(parse_json('{"c":7}') as struct<c int>) as struct<c bigint>).c as v;
+select id, cast(cast(parse_json('{"c":7}') as struct<c int>) as struct<c bigint>).c as v from t order by id;
+select count(*) as rows_seen, count(distinct v) as distinct_values, min(v) as min_v, max(v) as max_v
+from (select cast(cast(parse_json('{"c":7}') as struct<c int>) as struct<c bigint>).c as v from t) x;
+select id, to_json(cast(cast(parse_json('{"c":7}') as struct<c int>) as struct<c bigint>)) as v from t order by id;
+select id, cast(cast(parse_json('{"c":"hello"}') as struct<c varchar>) as struct<c varchar>).c as v from t order by id;
+select id, cast(cast(named_struct('c', 7) as struct<c int>) as struct<c bigint>).c as v from t order by id;
+
+-- Nested one level deeper: a struct inside a struct, and a map inside a struct.
+select id, cast(cast(parse_json('{"a":{"b":5}}') as struct<a struct<b int>>) as struct<a struct<b bigint>>).a.b as v from t order by id;
+
+-- ------------------------------------------------------------------
+-- 3. Controls: ARRAY already re-wrapped, and non constant inputs must be untouched.
+-- ------------------------------------------------------------------
+select id, cast(cast(parse_json('[1,2,3]') as array<int>) as array<bigint>)[2] as v from t order by id;
+select id, cast(cast(j as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t order by id;
+select id, cast(cast(j as struct<c int, s varchar>) as struct<c bigint, s varchar>).c as c,
+           cast(cast(j as struct<c int, s varchar>) as struct<c bigint, s varchar>).s as s from t order by id;
+select id, to_json(cast(cast(j as map<varchar, int>) as map<varchar, bigint>)) as v from t order by id;
+
+-- A constant NULL input must stay NULL on every row, not just on the first one.
+select id, cast(cast(cast(NULL as json) as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t order by id;
+select id, cast(cast(cast(NULL as json) as struct<c int>) as struct<c bigint>).c as v from t order by id;
+
+drop database test_db_${uuid0};

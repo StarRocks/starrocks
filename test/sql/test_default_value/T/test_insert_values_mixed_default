@@ -1,0 +1,36 @@
+-- name: test_insert_values_mixed_default
+CREATE DATABASE mixed_default_${uuid0};
+USE mixed_default_${uuid0};
+CREATE TABLE mixed_defaults_${uuid0} (
+    id INT NOT NULL, a ARRAY<INT> NULL DEFAULT NULL, m MAP<INT,INT> NULL,
+    s STRUCT<x INT,y INT> NULL, n INT NOT NULL DEFAULT '17'
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO mixed_defaults_${uuid0} VALUES
+    (1, DEFAULT, MAP<INT,INT>{1:2}, DEFAULT, DEFAULT),
+    (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT),
+    (3, [7,8], DEFAULT, named_struct('x',1,'y',2), 25),
+    (4, DEFAULT, NULL, named_struct('x',3,'y',4), DEFAULT),
+    (5, NULL, DEFAULT, NULL, DEFAULT);
+INSERT INTO mixed_defaults_${uuid0} (a,id) VALUES ([9],6),(DEFAULT,7);
+INSERT INTO mixed_defaults_${uuid0} VALUES (8,DEFAULT,DEFAULT,DEFAULT,DEFAULT),(9,[10],NULL,NULL,DEFAULT);
+INSERT INTO mixed_defaults_${uuid0} VALUES (10,DEFAULT,DEFAULT,DEFAULT,DEFAULT),(11,[1],NULL,NULL,1),(12,2,NULL,NULL,1);
+[ORDER]SELECT id,a,m,s,n FROM mixed_defaults_${uuid0} ORDER BY id;
+
+CREATE TABLE mixed_auto_${uuid0} (
+    id BIGINT NOT NULL, seq BIGINT NOT NULL AUTO_INCREMENT,
+    a ARRAY<INT> NULL, n INT NOT NULL DEFAULT '17'
+) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num'='1', 'replicated_storage'='true');
+INSERT INTO mixed_auto_${uuid0} VALUES (1,DEFAULT,[1],1),(2,100,[2],2);
+INSERT INTO mixed_auto_${uuid0} VALUES (3,200,[3],3),(4,DEFAULT,[4],4);
+INSERT INTO mixed_auto_${uuid0} VALUES (5,DEFAULT,[5],5),(6,NULL,[6],6);
+SET enable_insert_partial_update = true;
+INSERT INTO mixed_auto_${uuid0} (id,n) VALUES (1,DEFAULT),(2,80);
+INSERT INTO mixed_auto_${uuid0} (id,a) VALUES (1,DEFAULT),(2,[9]);
+SET enable_insert_partial_update = default;
+[ORDER]SELECT id, CASE id WHEN 2 THEN seq=100 WHEN 3 THEN seq=200 ELSE seq>0 END AS seq_ok, a, n
+FROM mixed_auto_${uuid0} ORDER BY id;
+
+CLEANUP {
+DROP DATABASE IF EXISTS default_catalog.mixed_default_${uuid0} FORCE;
+} END CLEANUP

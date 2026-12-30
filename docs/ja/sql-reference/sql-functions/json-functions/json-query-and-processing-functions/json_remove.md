@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "指定されたJSONパスからデータを削除し、修正されたJSONドキュメントを返します。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # json_remove
@@ -30,6 +31,7 @@ json_remove(json_object_expr, json_path[, json_path] ...)
 > - パスがJSONドキュメントに存在しない場合、無視されます。
 > - 無効なパスが提供された場合、無視されます。
 > - すべてのパスが無効または存在しない場合、元のJSONドキュメントが変更されずに返されます。
+> - JSONドキュメントまたはいずれかのパスがNULLの場合、NULLが返されます。
 
 ## 例
 

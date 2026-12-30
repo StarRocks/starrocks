@@ -1,6 +1,6 @@
 -- name: test_iceberg_metadata_cache
 
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true");
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 
 create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
 create external table iceberg_sql_test_${uuid0}.iceberg_db_${uuid0}.ice_tbl_${uuid0}(c_tinyint tinyint,c_int int,c_bigint bigint,c_bool boolean,c_float float,c_double double,c_decimal decimal(38,18),c_datetime datetime,c_char char(10),c_varchar varchar(20),c_string string,c_struct struct<col_int int, col_string string, col_date date>,c_map map<boolean, string>,c_array array<int>,

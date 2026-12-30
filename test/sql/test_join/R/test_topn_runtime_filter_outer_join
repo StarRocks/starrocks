@@ -1,0 +1,43 @@
+-- name: test_topn_runtime_filter_outer_join
+CREATE TABLE o (id BIGINT NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE i (p1 BIGINT) DUPLICATE KEY(p1) DISTRIBUTED BY HASH(p1) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO o SELECT generate_series FROM TABLE(generate_series(1, 100000));
+-- result:
+-- !result
+INSERT INTO o SELECT generate_series FROM TABLE(generate_series(100001, 200000));
+-- result:
+-- !result
+INSERT INTO i SELECT generate_series FROM TABLE(generate_series(1, 100000));
+-- result:
+-- !result
+set pipeline_dop = 1;
+-- result:
+-- !result
+SELECT i.p1, count(*) FROM o LEFT JOIN [broadcast] i ON o.id = i.p1 GROUP BY i.p1 ORDER BY i.p1 LIMIT 3;
+-- result:
+None	100000
+1	1
+2	1
+-- !result
+SELECT i.p1, count(*) FROM o LEFT JOIN [broadcast] i ON o.id = i.p1 GROUP BY i.p1 ORDER BY i.p1 NULLS LAST LIMIT 3;
+-- result:
+1	1
+2	1
+3	1
+-- !result
+SELECT i.p1, count(*) FROM i RIGHT JOIN [shuffle] o ON o.id = i.p1 GROUP BY i.p1 ORDER BY i.p1 LIMIT 3;
+-- result:
+None	100000
+1	1
+2	1
+-- !result
+SELECT o.id, count(*) FROM o LEFT JOIN [broadcast] i ON o.id = i.p1 GROUP BY o.id ORDER BY o.id LIMIT 3;
+-- result:
+1	1
+2	1
+3	1
+-- !result

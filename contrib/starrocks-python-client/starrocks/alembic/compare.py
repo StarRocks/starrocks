@@ -15,6 +15,7 @@
 from functools import wraps
 import logging
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type, Union
+import uuid
 import warnings
 
 from alembic.autogenerate import comparators
@@ -24,7 +25,7 @@ from alembic.operations.ops import AlterColumnOp, AlterTableOp, UpgradeOps
 from sqlalchemy import Column
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.exc import ArgumentError
-from sqlalchemy.sql import schema as sa_schema, sqltypes, quoted_name
+from sqlalchemy.sql import quoted_name, schema as sa_schema, sqltypes
 from sqlalchemy.sql.schema import Table
 from sqlalchemy.util import OrderedSet
 
@@ -38,7 +39,7 @@ from starrocks.alembic.ops import (
     DropMaterializedViewOp,
     DropViewOp,
 )
-from starrocks.common import utils
+from starrocks.common import sql_canonical, utils
 from starrocks.common.defaults import ReflectionMVDefaults, ReflectionTableDefaults, ReflectionViewDefaults
 from starrocks.common.params import (
     AlterMVEnablement,
@@ -53,13 +54,14 @@ from starrocks.common.params import (
     TableObjectInfoKey,
     TablePropertyForFuturePartitions,
 )
+from starrocks.common.types import TableType
 from starrocks.common.utils import (
     CaseInsensitiveDict,
     TableAttributeNormalizer,
     extract_dialect_options_as_case_insensitive,
 )
 from starrocks.datatype import ARRAY, BOOLEAN, MAP, STRING, STRUCT, TINYINT, VARCHAR
-from starrocks.engine.interfaces import ReflectedPartitionInfo, ReflectedTableKeyInfo
+from starrocks.engine.interfaces import ReflectedDistributionInfo, ReflectedPartitionInfo, ReflectedTableKeyInfo
 from starrocks.reflection import StarRocksTableDefinitionParser
 from starrocks.sql.schema import MaterializedView, View
 
@@ -68,6 +70,10 @@ logger = logging.getLogger(__name__)
 
 
 INTEGER_VISIT_NAMES_WITH_DISPLAY_WIDTH = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "LARGEINT"}
+
+# ``context.configure()`` option: schema to host the transient view/MV canonicalization
+# view. When unset, it is created in the compared object's own schema (the prior default).
+TEMP_VIEW_SCHEMA_OPT = "starrocks_temp_view_schema"
 
 
 def _is_integer_with_display_width(type_obj: sqltypes.TypeEngine) -> bool:
@@ -503,8 +509,13 @@ def compare_view(
 
     # Compare each view attribute using dedicated functions
     # Order: definition+columns -> comment -> security
+    resolved_schema = schema or autogen_context.dialect.default_schema_name
+    temp_view_schema = _configured_temp_view_schema(autogen_context) or resolved_schema
     definition_changed = _compare_view_definition_and_columns(
-        alter_view_op, view_fqn, conn_view, metadata_view
+        alter_view_op, view_fqn, conn_view, metadata_view,
+        conn=autogen_context.connection,
+        schema=resolved_schema,
+        temp_view_schema=temp_view_schema,
     )
     comment_changed = _compare_view_comment(
         alter_view_op, view_fqn, conn_view, metadata_view
@@ -529,11 +540,77 @@ def compare_view(
 
         logger.debug(f"Detected changed view attributes ({', '.join(changed_attrs)}) on {view_fqn!r}")
 
+def _configured_temp_view_schema(autogen_context) -> Optional[str]:
+    """Return the schema configured by user, or ``None`` when it is not set"""
+    migration_context = getattr(autogen_context, "migration_context", None)
+    opts = getattr(migration_context, "opts", None) or {}
+    return opts.get(TEMP_VIEW_SCHEMA_OPT) or None
+
+
+def _get_canonical_sql_via_temp_view(conn, schema: str, sql: str) -> Optional[str]:
+    """Canonicalize SQL by round-tripping it through a temporary VIEW.
+
+    Returns the reflected canonical SQL, or ``None`` if the temp VIEW could not be
+    created (e.g. a referenced table does not exist yet in this migration, or the
+    migration user lacks ``CREATE VIEW`` on ``schema``), in which case the caller falls
+    back to the regex-based normalizer.
+    """
+    temp_name = f"_alembic_cmp_{uuid.uuid4().hex[:12]}"
+    quoted = f"`{schema}`.`{temp_name}`"
+    try:
+        conn.exec_driver_sql(f"CREATE OR REPLACE VIEW {quoted} AS {sql}")
+        row = conn.exec_driver_sql(
+            "SELECT view_definition FROM information_schema.views "
+            "WHERE table_schema = %s AND table_name = %s",
+            (schema, temp_name),
+        ).fetchone()
+        return row[0] if row else None
+    except Exception as e:
+        # Expected when the migration user lacks privileges on ``schema`` (or a referenced
+        # object is missing); logged so the fallback is diagnosable rather than silent. The
+        # round-trip needs create + read-back + drop, so all three privileges are required.
+        logger.debug(
+            "Temp-view canonicalization could not create %s (falling back to AST/regex "
+            "normalization). Grant the migration user privileges on schema %r with "
+            "`GRANT CREATE VIEW ON DATABASE %s; GRANT SELECT, DROP ON ALL VIEWS IN DATABASE %s;`, "
+            "or set %s to a schema it can already write to. Error: %s",
+            quoted, schema, schema, schema, TEMP_VIEW_SCHEMA_OPT, e,
+        )
+        return None
+    finally:
+        try:
+            conn.exec_driver_sql(f"DROP VIEW IF EXISTS {quoted}")
+        except Exception as e:
+            logger.warning(
+                "Failed to drop temp canonicalization view %s; it may need to be dropped manually: %s",
+                quoted, e,
+            )
+
+
+def _normalize_definitions_for_compare(conn_sql: str, meta_sql: str) -> Tuple[Optional[str], Optional[str]]:
+    """Canonicalize a (connection, metadata) definition pair when the temp-view path is
+    unavailable (no CREATE VIEW privilege, referenced object missing, or no connection).
+    """
+    conn_canonical = sql_canonical.canonicalize_sql(conn_sql, remove_qualifiers=True)
+    meta_canonical = sql_canonical.canonicalize_sql(meta_sql, remove_qualifiers=True)
+    if conn_canonical is not None and meta_canonical is not None:
+        logger.debug("Definition comparison via sqlglot AST canonicalization.")
+        return conn_canonical, meta_canonical
+    logger.debug("sqlglot canonicalization unavailable for the pair; using plain string normalization.")
+    return (
+        TableAttributeNormalizer.normalize_sql(conn_sql, remove_qualifiers=True),
+        TableAttributeNormalizer.normalize_sql(meta_sql, remove_qualifiers=True),
+    )
+
+
 def _compare_view_definition_and_columns(
     alter_view_op: AlterViewOp,
     view_fqn: str,
     conn_view: View,
     metadata_view: View,
+    conn=None,
+    schema: Optional[str] = None,
+    temp_view_schema: Optional[str] = None,
 ) -> bool:
     """
     Compare view definition and columns, and update AlterViewOp if changed.
@@ -558,8 +635,18 @@ def _compare_view_definition_and_columns(
     meta_definition = metadata_view.info.get(TableObjectInfoKey.DEFINITION, "")
     logger.debug("Compare view definition: conn_definition=%s, meta_definition=%s", conn_definition, meta_definition)
 
-    conn_def_norm = TableAttributeNormalizer.normalize_sql(conn_definition, remove_qualifiers=True)
-    meta_def_norm = TableAttributeNormalizer.normalize_sql(meta_definition, remove_qualifiers=True)
+    if conn is not None and schema is not None:
+        host_schema = temp_view_schema or schema
+        canonical_meta = _get_canonical_sql_via_temp_view(conn, host_schema, meta_definition)
+        if canonical_meta is not None:
+            conn_def_norm = TableAttributeNormalizer.normalize_sql(conn_definition)
+            meta_def_norm = TableAttributeNormalizer.normalize_sql(canonical_meta)
+            logger.debug("View definition comparison via temp-view canonicalization (temp schema %r).", host_schema)
+        else:
+            logger.debug("Temp-view canonicalization failed for %r; falling back to AST/regex normalizer.", view_fqn)
+            conn_def_norm, meta_def_norm = _normalize_definitions_for_compare(conn_definition, meta_definition)
+    else:
+        conn_def_norm, meta_def_norm = _normalize_definitions_for_compare(conn_definition, meta_definition)
     definition_changed = conn_def_norm != meta_def_norm
 
     # Compare columns (if metadata specifies columns explicitly)
@@ -967,7 +1054,9 @@ def _compare_mv_definition(
     schema: Optional[str],
     mv_name: str,
     conn_mv: Union[MaterializedView, Table],
-    metadata_mv: Union[MaterializedView, Table]
+    metadata_mv: Union[MaterializedView, Table],
+    conn=None,
+    temp_view_schema: Optional[str] = None,
 ) -> None:
     """
     Compare MV definition and raise error if changed.
@@ -980,9 +1069,21 @@ def _compare_mv_definition(
     meta_def_raw = getattr(metadata_mv, "definition", None) or metadata_mv.info.get(TableObjectInfoKey.DEFINITION, "")
     logger.debug("Compare mv definition: conn_def_raw=%s, meta_def_raw=%s", conn_def_raw, meta_def_raw)
 
-    # Normalize and remove qualifiers (schema/table) to avoid false diffs on equivalent SQL
-    conn_def_norm = TableAttributeNormalizer.normalize_sql(conn_def_raw, remove_qualifiers=True)
-    meta_def_norm = TableAttributeNormalizer.normalize_sql(meta_def_raw, remove_qualifiers=True)
+    # Preferred path: canonicalize both sides through temporary VIEWs.
+    if conn is not None and schema is not None:  # schema is already resolved by _compare_mv
+        host_schema = temp_view_schema or schema
+        canonical_conn = _get_canonical_sql_via_temp_view(conn, host_schema, conn_def_raw)
+        canonical_meta = _get_canonical_sql_via_temp_view(conn, host_schema, meta_def_raw)
+        if canonical_conn is not None and canonical_meta is not None:
+            conn_def_norm = TableAttributeNormalizer.normalize_sql(canonical_conn)
+            meta_def_norm = TableAttributeNormalizer.normalize_sql(canonical_meta)
+            logger.debug("MV definition comparison via temp-view canonicalization.")
+        else:
+            logger.debug("Temp-view canonicalization failed for MV %r; falling back to AST/regex normalizer.", mv_name)
+            conn_def_norm, meta_def_norm = _normalize_definitions_for_compare(conn_def_raw, meta_def_raw)
+    else:
+        # Canonicalize and remove qualifiers (schema/table) to avoid false diffs on equivalent SQL
+        conn_def_norm, meta_def_norm = _normalize_definitions_for_compare(conn_def_raw, meta_def_raw)
 
     if conn_def_norm != meta_def_norm:
         check_similar_string_and_warn(
@@ -1045,7 +1146,20 @@ def _compare_mv_refresh(
         if val is None:
             return None
         # Collapse whitespace and compare case-insensitively
-        return " ".join(str(val).split()).upper()
+        normalized = " ".join(str(val).split()).upper()
+        # IMMEDIATE is not rendered in SHOW CREATE, so drop
+        if normalized.startswith("IMMEDIATE "):
+            normalized = normalized[len("IMMEDIATE "):]
+        # SCHEDULE (4.1.1+) and ON_CHANGE (26.2+) are later spellings of what ASYNC used to
+        # cover; fold them so metadata written for one release is not a diff against another.
+        for moment_prefix in ("", "DEFERRED "):
+            for keyword in ("SCHEDULE", "ON_CHANGE"):
+                legacy = moment_prefix + keyword
+                if normalized.startswith(legacy):
+                    normalized = moment_prefix + "ASYNC" + normalized[len(legacy):]
+        # Normalize START("...") (SHOW CREATE) vs START('...') (metadata) quote styles.
+        normalized = normalized.replace('"', "'")
+        return normalized
 
     conn_refresh_raw = conn_mv_attributes.get(TableInfoKey.REFRESH)
     meta_refresh_raw = meta_mv_attributes.get(TableInfoKey.REFRESH)
@@ -1156,7 +1270,10 @@ def _compare_mv(
     # Compare each MV attribute using dedicated functions
     # Order: immutable attributes first (will raise error if changed), then mutable attributes
     # Immutable attributes (will raise NotImplementedError if changed):
-    _compare_mv_definition(upgrade_ops.ops, schema, mv_name, conn_mv, metadata_mv)
+    resolved_schema = schema or autogen_context.dialect.default_schema_name
+    temp_view_schema = _configured_temp_view_schema(autogen_context) or resolved_schema
+    _compare_mv_definition(upgrade_ops.ops, resolved_schema, mv_name, conn_mv, metadata_mv,
+                           conn=autogen_context.connection, temp_view_schema=temp_view_schema)
     _compare_table_partition(
         upgrade_ops.ops,
         schema,
@@ -1178,6 +1295,7 @@ def _compare_mv(
         support_change_override=AlterMVEnablement.DISTRIBUTED_BY,
         ddl_object="MATERIALIZED VIEW",
         object_label="Materialized view",
+        skip_when_meta_unset=True,
     )
     _compare_table_order_by(
         upgrade_ops.ops,
@@ -1621,6 +1739,7 @@ def _compare_table_distribution(
     support_change_override: Optional[bool] = None,
     ddl_object: str = "TABLE",
     object_label: str = "Table",
+    skip_when_meta_unset: bool = False,
 ) -> None:
     """Compare distribution changes and add AlterTableDistributionOp if needed."""
     conn_distribution = conn_table_attributes.get(TableInfoKey.DISTRIBUTED_BY)
@@ -1636,10 +1755,19 @@ def _compare_table_distribution(
             )
             meta_distribution = starrocks_distribution
 
+    # For materialized views, if the distribution is undefined, it is auto-assigned, but appears in SHOW CREATE
+    # Should be skipped because the auto-assign is not managed by user
+    if meta_distribution is None and skip_when_meta_unset:
+        return
+
     if isinstance(conn_distribution, str):
         conn_distribution = StarRocksTableDefinitionParser.parse_distribution(conn_distribution)
     if isinstance(meta_distribution, str):
         meta_distribution = StarRocksTableDefinitionParser.parse_distribution(meta_distribution)
+
+    if utils.is_range_distribution(conn_distribution) or utils.is_range_distribution(meta_distribution):
+        _check_range_distribution(schema, table_name, conn_distribution, meta_distribution, ddl_object, object_label)
+        return
 
     # If distribution method is the same and meta doesn't specify buckets,
     # consider it unchanged, as conn buckets might be system-assigned.
@@ -1683,6 +1811,63 @@ def _compare_table_distribution(
         table_fqn = utils.gen_simple_qualified_name(table_name, schema)
         logger.info(f"Detected DISTRIBUTION change on {object_label.lower()} {table_fqn!r}, "
                     f"from {conn_distribution!r} to {meta_distribution!r}")
+
+
+def _check_range_distribution(
+    schema: Optional[str],
+    table_name: str,
+    conn_distribution: Optional[ReflectedDistributionInfo],
+    meta_distribution: Optional[ReflectedDistributionInfo],
+    ddl_object: str,
+    object_label: str,
+) -> None:
+    """Compare distributions when either side is RANGE; no ALTER is ever generated.
+
+    Range distribution has no DISTRIBUTED BY syntax: a table gets it by omitting the clause, so
+    a RANGE table whose metadata leaves DISTRIBUTED BY unset (or sets it to 'RANGE') matches.
+    Range distribution has no bucket count (StarRocks reports a placeholder 1), so buckets are
+    not compared. Switching between RANGE and HASH/RANDOM cannot be done with ALTER, so it raises
+    instead.
+    """
+    conn_is_range = utils.is_range_distribution(conn_distribution)
+    meta_is_range = utils.is_range_distribution(meta_distribution)
+    if conn_is_range and (meta_distribution is None or meta_is_range):
+        return
+    if not conn_is_range and conn_distribution is None:
+        # Nothing reflected to compare against.
+        return
+
+    table_fqn = utils.gen_simple_qualified_name(table_name, schema)
+    if conn_is_range:
+        reason = (
+            f"StarRocks cannot change the distribution of a RANGE-distributed {ddl_object.lower()}. "
+            f"Set DISTRIBUTED BY to 'RANGE' (or leave it unset) in metadata to keep it, "
+            f"or recreate the {ddl_object.lower()} to change it."
+        )
+    else:
+        # Metadata says RANGE but the database doesn't: almost always the cluster did not apply
+        # range distribution when the object was created, rather than a deliberate change.
+        if ddl_object.upper() == "MATERIALIZED VIEW":
+            config_hint = (
+                "materialized views also need the FE config 'enable_mv_range_distribution' "
+                "(default false)"
+            )
+        else:
+            config_hint = "shared-nothing clusters do not use it by default"
+        reason = (
+            f"This usually means the cluster did not apply range distribution when the "
+            f"{ddl_object.lower()} was created: it is opt-in on StarRocks 4.1 (FE config "
+            f"'enable_range_distribution' defaults to false), and {config_hint}. "
+            f"StarRocks has no DISTRIBUTED BY RANGE syntax, so an existing {ddl_object.lower()} "
+            f"cannot be altered to RANGE distribution. Set DISTRIBUTED BY to match the database, "
+            f"or recreate the {ddl_object.lower()} after enabling range distribution. For models "
+            f"shared across clusters, leave DISTRIBUTED BY unset instead of setting 'RANGE'."
+        )
+    raise NotImplementedError(
+        f"{object_label} {table_fqn!r}: Attribute 'DISTRIBUTED BY' differs: "
+        f"'{conn_distribution}' (in database) vs '{meta_distribution}' (in metadata). "
+        f"{reason} No ALTER statement will be generated automatically."
+    )
 
 
 def _compare_table_order_by(
@@ -1735,6 +1920,26 @@ def _compare_table_order_by(
         logger.info(f"Detected ORDER BY change on {object_label.lower()} {table_fqn!r}, "
                     f"from {conn_order!r} to {meta_order!r}")
 
+def _value_omitted_from_a_table_that_holds_it(key: str, conn_table_attributes: Dict[str, Any]) -> Optional[str]:
+    """The value of a property the database left out of a table that does hold it, or None.
+
+    StarRocks reports ``bucket_size`` only for RANDOM-distributed tables, and
+    ``primary_index_cache_expire_sec`` only for PRIMARY KEY tables. On those tables it omits
+    each only when it is 0 (``OlapTable.getProperties``), so absent there means 0. On any
+    other table, absent means the table cannot hold it; see ``_UNREPORTED_PROPERTY_REASONS``.
+    """
+    if key == 'bucket_size' and utils.is_random_distribution(conn_table_attributes.get(TableInfoKey.DISTRIBUTED_BY)):
+        return '0'
+    if key == 'primary_index_cache_expire_sec' and _is_primary_key_table(conn_table_attributes):
+        return '0'
+    return None
+
+
+def _is_primary_key_table(table_attributes: Dict[str, Any]) -> bool:
+    key_info = _get_table_key_type(table_attributes)
+    return key_info is not None and key_info.type == TableType.PRIMARY_KEY
+
+
 def _compare_table_properties_impl(
     schema: Optional[str],
     table_name: str,
@@ -1747,9 +1952,13 @@ def _compare_table_properties_impl(
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Compare properties changes and add AlterTablePropertiesOp if needed.
 
-    - If a property is specified in metadata, it is compared with the database.
-    - If a property is NOT specified in metadata but exists in the database with a NON-DEFAULT value,
-      a change is detected.
+    - If a property is specified in metadata, it is compared with the database. When the
+      database does not report it, the default from ``default_cls`` stands in for its value.
+    - If a property is NOT specified in metadata, it is unmanaged: the database value is left
+      alone and no operation is generated. Many defaults depend on the StarRocks version or
+      FE config (e.g. ``bucket_size``, ``replication_num``), so a hardcoded default cannot
+      tell a user-set value from one StarRocks filled in. Unknown properties (no entry in
+      ``default_cls``) are additionally warned about.
     - The generated operation will set only the properties that have changed.
       Because some of the properties are not supported to be changed.
 
@@ -1780,6 +1989,8 @@ def _compare_table_properties_impl(
         conn_value = normalized_conn.get(key)
         meta_value = normalized_meta.get(key)
         default_value = default_cls.properties(run_mode).get(key)
+        if conn_value is None:
+            conn_value = _value_omitted_from_a_table_that_holds_it(key, conn_table_attributes)
 
         # Convert all to strings for comparison to avoid type issues (e.g., int vs str)
         conn_str = str(conn_value) if conn_value is not None else None
@@ -1791,33 +2002,42 @@ def _compare_table_properties_impl(
         # The effective value in the metadata is meta_str if set, otherwise default_str
         effective_meta_str = meta_str if meta_str is not None else default_str
 
-        if effective_conn_str == effective_meta_str:
+        if (default_cls.normalize_property_value(key, effective_conn_str)
+                == default_cls.normalize_property_value(key, effective_meta_str)):
             # logger.debug("Property no changes. key: %s, effective_conn_str: %s, effective_meta_str: %s", key, effective_conn_str, effective_meta_str)
             continue
 
-        logger.debug("Property changes. key: %s, effective_conn_str: %s, effective_meta_str: %s", key, effective_conn_str, effective_meta_str)
         if meta_value is None:
+            # Unmanaged property: leave the database value alone. See the docstring.
             if default_value is None:
-                # Scenario 1: Implicit deletion of a property with no default.
-                if conn_value is not None:
-                    logger.warning(
-                        f"{object_label} '{full_name}': Property '{key}' exists in the database with value '{conn_value}' "
-                        f"but is not specified in metadata and no default is defined in {default_cls.__name__}."
-                        f"Implicit deletion is not recommended. "
-                        f"To manage this property, please specify it explicitly in your metadata. "
-                        f"No ALTER TABLE SET operation will be generated for this property."
-                    )
-                    continue  # Skip generating an op for this property
-            else:
-                # Scenario 2: Implicit reset to default.
                 logger.warning(
-                    f"{object_label} '{full_name}': Property '{key}' has non-default value '{conn_value}' in database "
-                    f"but is not specified in metadata. An ALTER TABLE SET operation will be generated to "
-                    f"reset it to its default value '{default_value}'. "
-                    f"Consider explicitly setting default properties in your metadata to avoid ambiguity."
+                    f"{object_label} '{full_name}': Property '{key}' exists in the database with value '{conn_value}' "
+                    f"but is not specified in metadata and no default is defined in {default_cls.__name__}. "
+                    f"To manage this property, please specify it explicitly in your metadata. "
+                    f"No ALTER TABLE SET operation will be generated for this property."
                 )
+            else:
+                logger.debug(
+                    "Property %r is not specified in metadata for %r; leaving the database "
+                    "value %r unchanged (default %r).",
+                    key, full_name, conn_value, default_value,
+                )
+            continue
+
+        unreported_reason = default_cls.unreported_property_reason(key)
+        if conn_value is None and unreported_reason:
+            # The database does not report it, so the table cannot hold it: an ALTER would
+            # fail or repeat on every run.
+            logger.warning(
+                f"{object_label} '{full_name}': Property '{key}' is set to '{meta_value}' in metadata "
+                f"but the database does not report it ({unreported_reason}). It cannot be compared. "
+                f"No ALTER TABLE SET operation will be generated for this property."
+            )
+            continue
+
+        logger.debug("Property changes. key: %s, effective_conn_str: %s, effective_meta_str: %s", key, effective_conn_str, effective_meta_str)
         # Determine the value for the upgrade operation.
-        target_val_upgrade = meta_str if meta_str is not None else default_str
+        target_val_upgrade = meta_str
         prop_key = (
             TablePropertyForFuturePartitions.wrap(key)
             if add_default_prefix and TablePropertyForFuturePartitions.contains(key)

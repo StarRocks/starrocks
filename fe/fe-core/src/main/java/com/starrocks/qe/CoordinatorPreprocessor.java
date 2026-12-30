@@ -26,6 +26,7 @@ import com.starrocks.common.util.TimeUtils;
 import com.starrocks.lake.qe.scheduler.DefaultSharedDataWorkerProvider;
 import com.starrocks.planner.DataPartition;
 import com.starrocks.planner.DataSink;
+import com.starrocks.planner.IcebergScanNode;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanFragmentId;
 import com.starrocks.planner.ResultSink;
@@ -60,6 +61,7 @@ import org.apache.logging.log4j.Logger;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -135,7 +137,9 @@ public class CoordinatorPreprocessor {
 
     public static TQueryGlobals genQueryGlobals(Instant startTime, String timezone) {
         TQueryGlobals queryGlobals = new TQueryGlobals();
-        String nowString = DATE_FORMAT.format(startTime.atZone(ZoneId.of(timezone)));
+        // SET time_zone accepts aliases such as "CST", which ZoneId cannot resolve without the alias map.
+        ZoneId zoneId = ZoneId.of(timezone, TimeUtils.TIME_ZONE_ALIAS_MAP);
+        String nowString = DATE_FORMAT.format(startTime.atZone(zoneId));
         queryGlobals.setNow_string(nowString);
         queryGlobals.setTimestamp_ms(startTime.toEpochMilli());
         queryGlobals.setTimestamp_us(startTime.getEpochSecond() * 1000000 + startTime.getNano() / 1000);
@@ -150,7 +154,7 @@ public class CoordinatorPreprocessor {
     private WorkerProvider.Factory newWorkerProviderFactory() {
         SessionVariable sessionVariable = connectContext.getSessionVariable();
         boolean skipBlackList = sessionVariable.isSkipBlackList();
-        
+
         if (RunMode.isSharedDataMode()) {
             BlacklistBackupRoutingPolicy blacklistBackupRoutingPolicy =
                     sessionVariable.getBlacklistBackupRoutingPolicy();
@@ -267,6 +271,7 @@ public class CoordinatorPreprocessor {
 
     @VisibleForTesting
     void computeFragmentInstances() throws StarRocksException {
+        startIcebergPlanningAhead();
         for (ExecutionFragment execFragment : executionDAG.getFragmentsInPostorder()) {
             fragmentAssignmentStrategyFactory.create(execFragment, lazyWorkerProvider.get()).assignFragmentToWorker(execFragment);
         }
@@ -281,6 +286,26 @@ public class CoordinatorPreprocessor {
         executionDAG.prepareCaptureVersion(enablePhasedSchedule);
         executionDAG.preparePreExecutedFragments();
         executionDAG.finalizeDAG();
+    }
+
+    // The fragments below assign the first scan ranges of their scans one scan after another, and the first pull of
+    // an Iceberg scan plans its files. Start that planning for every Iceberg scan first, so the scans plan at the
+    // same time; one scan alone gains nothing.
+    private void startIcebergPlanningAhead() {
+        if (connectContext == null || !connectContext.getSessionVariable().isEnableIcebergParallelScanPlanning()) {
+            return;
+        }
+        List<IcebergScanNode> scans = new ArrayList<>();
+        for (ExecutionFragment execFragment : executionDAG.getFragmentsInPostorder()) {
+            for (ScanNode scanNode : execFragment.getScanNodes()) {
+                if (scanNode instanceof IcebergScanNode icebergScan) {
+                    scans.add(icebergScan);
+                }
+            }
+        }
+        if (scans.size() > 1) {
+            scans.forEach(IcebergScanNode::startPlanningAhead);
+        }
     }
 
     public void assignIncrementalScanRangesToFragmentInstances(ExecutionFragment execFragment) throws
@@ -350,13 +375,13 @@ public class CoordinatorPreprocessor {
         // 1. try to use the resource group specified by the variable
         if (StringUtils.isNotEmpty(sessionVariable.getResourceGroup())) {
             String rgName = sessionVariable.getResourceGroup();
-            resourceGroup = resourceGroupMgr.chooseResourceGroupByName(rgName);
+            resourceGroup = resourceGroupMgr.chooseResourceGroupByName(connect, rgName);
         }
 
         // 2. try to use the resource group specified by workgroup_id
         long workgroupId = connect.getSessionVariable().getResourceGroupId();
         if (resourceGroup == null && workgroupId > 0) {
-            resourceGroup = resourceGroupMgr.chooseResourceGroupByID(workgroupId);
+            resourceGroup = resourceGroupMgr.chooseResourceGroupByID(connect, workgroupId);
         }
 
         // 3. if the specified resource group not exist try to use the default one
@@ -366,7 +391,7 @@ public class CoordinatorPreprocessor {
         }
 
         if (resourceGroup == null) {
-            resourceGroup = resourceGroupMgr.chooseResourceGroupByName(ResourceGroup.DEFAULT_RESOURCE_GROUP_NAME);
+            resourceGroup = resourceGroupMgr.chooseResourceGroupByName(connect, ResourceGroup.DEFAULT_RESOURCE_GROUP_NAME);
         }
 
         if (resourceGroup != null) {

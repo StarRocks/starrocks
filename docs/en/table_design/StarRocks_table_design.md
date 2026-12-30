@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 sidebar_position: 10
 description: "Overview of StarRocks table design principles: columnar storage, sort keys, data organization, and how to structure tables for optimized query performance."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Table overview
@@ -149,6 +150,8 @@ You can use the `TEMPORARY` keyword in the following SQL statements to create an
 - [CREATE TABLE AS SELECT](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_AS_SELECT.md)
 - [CREATE TABLE LIKE](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE_LIKE.md)
 - [DROP TABLE](../sql-reference/sql-statements/table_bucket_part_index/DROP_TABLE.md)
+
+`CREATE TEMPORARY TABLE` and temporary CTAS support [experimental native GEO value columns](../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#experimental-native-geo-columns) in `DUPLICATE KEY` tables.
 
 :::note
 

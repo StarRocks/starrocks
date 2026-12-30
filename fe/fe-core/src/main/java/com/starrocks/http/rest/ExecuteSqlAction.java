@@ -41,12 +41,14 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksHttpException;
 import com.starrocks.common.util.LogUtil;
+import com.starrocks.common.util.SqlCredentialRedactor;
 import com.starrocks.http.ActionController;
 import com.starrocks.http.BaseRequest;
 import com.starrocks.http.BaseResponse;
 import com.starrocks.http.HttpConnectContext;
 import com.starrocks.http.HttpConnectProcessor;
 import com.starrocks.http.IllegalArgException;
+import com.starrocks.http.WebUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.qe.QueryState;
@@ -111,6 +113,8 @@ public class ExecuteSqlAction extends RestBaseAction {
         response.setContentType("application/x-ndjson; charset=utf-8");
 
         HttpConnectContext context = request.getConnectContext();
+        // The context outlives a request, but this flag describes only the current response.
+        context.setSendDate(false);
 
         String catalogName = request.getSingleParameter(CATALOG_KEY);
         String databaseName = request.getSingleParameter(DB_KEY);
@@ -128,7 +132,8 @@ public class ExecuteSqlAction extends RestBaseAction {
                 context.setResultSinkFormatType(TResultSinkFormatType.JSON);
                 checkSessionVariable(requestBody.sessionVariables, context);
                 if (Config.enable_print_sql) {
-                    LOG.info("Begin to execute sql, type: query，query id:{}, sql:{}", context.getQueryId(), requestBody.query);
+                    LOG.info("Begin to execute sql, type: query，query id:{}, sql:{}", context.getQueryId(),
+                            SqlCredentialRedactor.redact(requestBody.query));
                 }
                 // parse the sql here, for the convenience of verification of http request
                 parsedStmt = parse(requestBody.query, context.getSessionVariable());
@@ -142,9 +147,14 @@ public class ExecuteSqlAction extends RestBaseAction {
                 // process this request
                 HttpConnectProcessor connectProcessor = new HttpConnectProcessor(context);
                 connectProcessor.processOnce();
+            } catch (StarRocksHttpException e) {
+                if (SERVICE_UNAVAILABLE.equals(e.getCode())) {
+                    throw e;
+                }
+                throw new StarRocksHttpException(INTERNAL_SERVER_ERROR, e.getMessage());
             } catch (Exception e) {
                 // just for safe. most Exception is handled in execute(), and set error code in context
-                throw new StarRocksHttpException(HttpResponseStatus.INTERNAL_SERVER_ERROR, e.getMessage());
+                throw new StarRocksHttpException(INTERNAL_SERVER_ERROR, e.getMessage());
             } finally {
                 ConnectContext.remove();
             }
@@ -156,9 +166,10 @@ public class ExecuteSqlAction extends RestBaseAction {
                 context.getNettyChannel().close();
             }
         } catch (StarRocksHttpException e) {
-            LOG.warn("fail to process url: {}", request.getRequest().uri(), e);
+            LOG.warn("fail to process url: {}", WebUtils.sanitizeHttpReqUriForLog(request.getRequest().uri()), e);
             RestBaseResult failResult = new RestBaseResult(e.getMessage());
             response.getContent().append(failResult.toJson());
+            response.updateHeader(BaseResponse.HEADER_QUERY_ID, context.getQueryId().toString());
             writeResponse(request, response, HttpResponseStatus.valueOf(e.getCode().code()));
         }
     }
@@ -237,7 +248,11 @@ public class ExecuteSqlAction extends RestBaseAction {
 
         // now register this request in connectScheduler
         ConnectScheduler connectScheduler = ExecuteEnv.getInstance().getScheduler();
-        context.setConnectionId(connectScheduler.getNextConnectionId());
+        try {
+            context.setConnectionId(connectScheduler.getNextConnectionId());
+        } catch (ConnectScheduler.ConnectionIdExhaustedException e) {
+            throw new StarRocksHttpException(SERVICE_UNAVAILABLE, e.getMessage());
+        }
         context.resetConnectionStartTime();
 
         // mark as registered
@@ -299,7 +314,8 @@ public class ExecuteSqlAction extends RestBaseAction {
             if (parsedStmt instanceof QueryStatement && context.getSendDate()) {
                 context.getNettyChannel().close();
                 LOG.warn("http sql:Netty channel is closed, query id:{}, query:{}, reason:{}", context.getQueryId(),
-                        parsedStmt.getOrigStmt().getOrigStmt(), context.getState().getErrorMessage());
+                        LogUtil.redactSqlForLog(parsedStmt.getOrigStmt().getOrigStmt(), parsedStmt),
+                        LogUtil.desensitizeText(context.getState().getErrorMessage()));
                 return;
             }
             // send error message

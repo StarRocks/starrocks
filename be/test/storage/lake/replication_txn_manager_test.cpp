@@ -14,25 +14,31 @@
 
 #include "storage/lake/replication_txn_manager.h"
 
+#include <butil/file_util.h>
+#include <butil/files/file_path.h>
 #include <fmt/format.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <fstream>
+#include <functional>
+#include <set>
 #include <thread>
 
 #include "base/path/filesystem_util.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "common/config_rowset_fwd.h"
 #include "common/config_storage_fwd.h"
+#include "common/storage_define.h"
+#include "common/system/master_info.h"
 #include "fs/fs.h"
 #include "fs/fs_util.h"
-#include "fs/key_cache.h"
+#include "platform/key_cache.h"
 #include "platform/store_path.h"
-#include "runtime/exec_env.h"
 #include "storage/chunk_helper.h"
 #include "storage/del_file_stream_converter.h"
 #include "storage/delta_column_group.h"
@@ -40,19 +46,21 @@
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
 #include "storage/lake/location_provider.h"
+#include "storage/lake/primary_key_manager.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reshard.h"
 #include "storage/lake/transactions.h"
-#include "storage/lake/update_manager.h"
-#include "storage/olap_define.h"
 #include "storage/replication_utils.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_options.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset/segment.h"
+#include "storage/snapshot_manager.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema.h"
+#include "testutil/exprs_test_helper.h"
+#include "testutil/local_snapshot_client.h"
 
 namespace starrocks {
 
@@ -60,24 +68,27 @@ class LakeReplicationTxnManagerTest : public testing::TestWithParam<TKeysType::t
 public:
     LakeReplicationTxnManagerTest() : _test_dir(){};
 
-    ~LakeReplicationTxnManagerTest() override = default;
+    ~LakeReplicationTxnManagerTest() override { config::enable_transparent_data_encryption = _encryption_enabled; }
 
     void SetUp() override {
         config::enable_transparent_data_encryption = false;
-        std::vector<starrocks::StorePath> paths;
-        CHECK_OK(starrocks::parse_conf_store_paths(starrocks::config::storage_root_path, &paths));
-        _test_dir = paths[0].path + "/lake";
+        butil::FilePath dir;
+        ASSERT_TRUE(butil::CreateNewTempDirectory("lake_replication_", &dir));
+        _test_dir = dir.value();
         _location_provider = std::make_shared<lake::FixedLocationProvider>(_test_dir);
         CHECK_OK(FileSystem::Default()->create_dir_recursive(_location_provider->metadata_root_location(1)));
         CHECK_OK(FileSystem::Default()->create_dir_recursive(_location_provider->txn_log_root_location(1)));
         CHECK_OK(FileSystem::Default()->create_dir_recursive(_location_provider->segment_root_location(1)));
         _mem_tracker = std::make_unique<MemTracker>(1024 * 1024);
-        _update_manager = std::make_unique<lake::UpdateManager>(_location_provider, _mem_tracker.get());
-        _tablet_manager = std::make_unique<lake::TabletManager>(_location_provider, _update_manager.get(), 16384);
-        _replication_txn_manager = std::make_unique<lake::ReplicationTxnManager>(_tablet_manager.get());
+        _primary_key_manager = std::make_unique<lake::PrimaryKeyManager>(_location_provider, _mem_tracker.get());
+        _tablet_manager =
+                std::make_unique<lake::TabletManager>(_location_provider, _primary_key_manager.get(), 16384, 16384);
+        _replication_txn_manager =
+                std::make_unique<lake::ReplicationTxnManager>(_tablet_manager.get(), local_snapshot_client_for_test());
 
         ASSERT_TRUE(_tablet_manager->create_tablet(get_create_tablet_req(_tablet_id, _version, _schema_hash)).ok());
 
+        ASSERT_EQ(nullptr, StorageEngine::instance()->tablet_manager()->get_tablet(_src_tablet_id, false));
         if (GetParam() != TKeysType::type::PRIMARY_KEYS) {
             create_tablet(_src_tablet_id, _src_version, _schema_hash);
         } else {
@@ -94,24 +105,45 @@ public:
     }
 
     void TearDown() override {
-        auto status = StorageEngine::instance()->tablet_manager()->drop_tablet(_src_tablet_id, kDeleteFiles);
-        EXPECT_TRUE(status.ok()) << status;
-        // For primary key tablets, `rowset_commit` schedules an async ApplyCommitTask that holds a
-        // reference to the tablet. `drop_tablet` only waits until the apply logic finishes
-        // (_apply_running == false), not until the task object is destroyed, so there is a short
-        // window where the tablet's use_count is still > 1 and delete_shutdown_tablet() returns
-        // ResourceBusy. The extra reference is transient, so retry until the task is reclaimed.
-        for (int i = 0; i < 100; ++i) {
-            status = StorageEngine::instance()->tablet_manager()->delete_shutdown_tablet(_src_tablet_id);
-            if (!status.is_resource_busy()) {
-                break;
+        // Some cases only create the remote snapshot. Release those not cleared by the transaction.
+        for (const auto& path : _snapshot_paths) {
+            if (fs::path_exist(path)) {
+                EXPECT_OK(SnapshotManager::instance()->release_snapshot(path));
+                EXPECT_FALSE(fs::path_exist(path));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        EXPECT_TRUE(status.ok()) << status;
-        status = fs::remove_all(config::storage_root_path);
-        EXPECT_TRUE(status.ok() || status.is_not_found()) << status;
-        config::enable_transparent_data_encryption = false;
+        if (_created_source) {
+            auto status = StorageEngine::instance()->tablet_manager()->drop_tablet(_src_tablet_id, kDeleteFiles);
+            EXPECT_TRUE(status.ok()) << status;
+            if (status.ok()) {
+                // For primary key tablets, `rowset_commit` schedules an async ApplyCommitTask that holds a
+                // reference to the tablet. `drop_tablet` only waits until the apply logic finishes
+                // (_apply_running == false), not until the task object is destroyed, so there is a short
+                // window where the tablet's use_count is still > 1 and delete_shutdown_tablet() returns
+                // ResourceBusy. The extra reference is transient, so retry until the task is reclaimed.
+                for (int i = 0; i < 100; ++i) {
+                    status = StorageEngine::instance()->tablet_manager()->delete_shutdown_tablet(_src_tablet_id);
+                    if (!status.is_resource_busy()) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                EXPECT_TRUE(status.ok()) << status;
+            }
+        }
+        if (!_test_dir.empty()) {
+            auto status = fs::remove_all(_test_dir);
+            EXPECT_TRUE(status.ok() || status.is_not_found()) << status;
+        }
+        EXPECT_TRUE(fs::path_exist(config::storage_root_path));
+    }
+
+    Status remote_snapshot(const TRemoteSnapshotRequest& request, TSnapshotInfo* info) {
+        auto status = _replication_txn_manager->remote_snapshot(request, info);
+        if (status.ok() && !info->snapshot_path.empty()) {
+            _snapshot_paths.insert(info->snapshot_path);
+        }
+        return status;
     }
 
     TCreateTabletReq get_create_tablet_req(int64_t tablet_id, int64_t version, int32_t schema_hash,
@@ -130,37 +162,37 @@ public:
             TColumn pk1;
             pk1.column_name = "pk1_bigint";
             pk1.__set_is_key(true);
-            pk1.column_type.type = TPrimitiveType::BIGINT;
+            pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.push_back(pk1);
             TColumn pk2;
             pk2.column_name = "pk2_varchar";
             pk2.__set_is_key(true);
-            pk2.column_type.type = TPrimitiveType::VARCHAR;
-            pk2.column_type.len = 128;
+            pk2.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 128));
+            pk2.__set_index_len(0);
             request.tablet_schema.columns.push_back(pk2);
             TColumn pk3;
             pk3.column_name = "pk3_int";
             pk3.__set_is_key(true);
-            pk3.column_type.type = TPrimitiveType::INT;
+            pk3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             request.tablet_schema.columns.push_back(pk3);
         } else {
             TColumn k1;
             k1.column_name = "pk";
             k1.__set_is_key(true);
-            k1.column_type.type = TPrimitiveType::BIGINT;
+            k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.push_back(k1);
         }
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
         return request;
     }
@@ -170,6 +202,7 @@ public:
         auto st = StorageEngine::instance()->create_tablet(
                 get_create_tablet_req(tablet_id, version, schema_hash, multi_column_key));
         CHECK(st.ok()) << st.to_string();
+        _created_source = true;
         return StorageEngine::instance()->tablet_manager()->get_tablet(tablet_id, false);
     }
 
@@ -228,10 +261,13 @@ public:
 
 protected:
     std::unique_ptr<starrocks::lake::TabletManager> _tablet_manager;
+    const bool _encryption_enabled = config::enable_transparent_data_encryption;
+    bool _created_source = false;
+    std::set<std::string> _snapshot_paths;
     std::string _test_dir;
     std::shared_ptr<lake::LocationProvider> _location_provider;
     std::unique_ptr<MemTracker> _mem_tracker;
-    std::unique_ptr<lake::UpdateManager> _update_manager;
+    std::unique_ptr<lake::PrimaryKeyManager> _primary_key_manager;
     std::unique_ptr<lake::ReplicationTxnManager> _replication_txn_manager;
 
     int64_t _transaction_id = 300;
@@ -254,15 +290,15 @@ TEST_P(LakeReplicationTxnManagerTest, test_remote_snapshot_no_missing_versions) 
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
     remote_snapshot_request.__set_data_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_FALSE(status.ok());
 }
 
@@ -276,15 +312,15 @@ TEST_P(LakeReplicationTxnManagerTest, test_remote_snapshot_no_versions) {
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
     remote_snapshot_request.__set_data_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version + 1);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_FALSE(status.ok());
 }
 
@@ -298,18 +334,18 @@ TEST_P(LakeReplicationTxnManagerTest, test_replicate_snapshot_failed) {
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
     remote_snapshot_request.__set_data_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
-    status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     TReplicateSnapshotRequest replicate_snapshot_request;
@@ -321,7 +357,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_replicate_snapshot_failed) {
     replicate_snapshot_request.__set_schema_hash(_schema_hash);
     replicate_snapshot_request.__set_visible_version(_version);
     replicate_snapshot_request.__set_data_version(_version);
-    replicate_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    replicate_snapshot_request.__set_src_token(get_master_token());
     replicate_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     replicate_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     replicate_snapshot_request.__set_src_schema_hash(_schema_hash + 1);
@@ -348,15 +384,15 @@ TEST_P(LakeReplicationTxnManagerTest, test_publish_failed) {
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
     remote_snapshot_request.__set_data_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     auto txn_info = TxnInfoPB();
@@ -382,15 +418,15 @@ TEST_P(LakeReplicationTxnManagerTest, test_run_normal) {
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
     remote_snapshot_request.__set_data_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     TReplicateSnapshotRequest replicate_snapshot_request;
@@ -402,7 +438,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_run_normal) {
     replicate_snapshot_request.__set_schema_hash(_schema_hash);
     replicate_snapshot_request.__set_visible_version(_version);
     replicate_snapshot_request.__set_data_version(_version);
-    replicate_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    replicate_snapshot_request.__set_src_token(get_master_token());
     replicate_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     replicate_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     replicate_snapshot_request.__set_src_schema_hash(_schema_hash);
@@ -451,15 +487,15 @@ TEST_P(LakeReplicationTxnManagerTest, test_run_normal_encrypted) {
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
     remote_snapshot_request.__set_data_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     TReplicateSnapshotRequest replicate_snapshot_request;
@@ -471,7 +507,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_run_normal_encrypted) {
     replicate_snapshot_request.__set_schema_hash(_schema_hash);
     replicate_snapshot_request.__set_visible_version(_version);
     replicate_snapshot_request.__set_data_version(_version);
-    replicate_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    replicate_snapshot_request.__set_src_token(get_master_token());
     replicate_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     replicate_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     replicate_snapshot_request.__set_src_schema_hash(_schema_hash);
@@ -513,15 +549,15 @@ TEST_P(LakeReplicationTxnManagerTest, test_incremental_non_pk_skips_dcg_download
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
     remote_snapshot_request.__set_data_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     ASSERT_TRUE(status.ok()) << status;
 
     // Place a .dcgs_snapshot file with real DCG data in the snapshot directory.
@@ -554,7 +590,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_incremental_non_pk_skips_dcg_download
     replicate_snapshot_request.__set_schema_hash(_schema_hash);
     replicate_snapshot_request.__set_visible_version(_version);
     replicate_snapshot_request.__set_data_version(_version);
-    replicate_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    replicate_snapshot_request.__set_src_token(get_master_token());
     replicate_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     replicate_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     replicate_snapshot_request.__set_src_schema_hash(_schema_hash);
@@ -591,15 +627,15 @@ TEST_P(LakeReplicationTxnManagerTest, test_full_snapshot_creates_dcg_file_even_w
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
     remote_snapshot_request.__set_data_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = _replication_txn_manager->remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_FALSE(remote_snapshot_info.incremental_snapshot) << "data_version=1 should trigger full snapshot";
 
@@ -618,7 +654,7 @@ TEST_P(LakeReplicationTxnManagerTest, test_full_snapshot_creates_dcg_file_even_w
     replicate_snapshot_request.__set_schema_hash(_schema_hash);
     replicate_snapshot_request.__set_visible_version(_version);
     replicate_snapshot_request.__set_data_version(_version);
-    replicate_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    replicate_snapshot_request.__set_src_token(get_master_token());
     replicate_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     replicate_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     replicate_snapshot_request.__set_src_schema_hash(_schema_hash);
@@ -741,6 +777,45 @@ TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_convert_delete_predicat
     EXPECT_EQ("1", delete_predicate.in_predicates(0).values(0));
 }
 
+TEST_F(LakeReplicationTxnManagerStaticFunctionTest, conversion_preserves_overlap_across_versions) {
+    const auto encryption_enabled = config::enable_transparent_data_encryption;
+    DeferOp restore_encryption([&] { config::enable_transparent_data_encryption = encryption_enabled; });
+    config::enable_transparent_data_encryption = false;
+    for (const auto& version : {Version(2, 2), Version(0, 2)}) {
+        for (auto overlap : {OVERLAPPING, NONOVERLAPPING}) {
+            for (int segments : {0, 1, 2}) {
+                SCOPED_TRACE(testing::Message() << version.first << "," << overlap << "," << segments);
+                RowsetMetaPB pb;
+                pb.set_rowset_id("0");
+                pb.set_start_version(version.first);
+                pb.set_end_version(version.second);
+                pb.set_segments_overlap_pb(overlap);
+                pb.set_num_segments(segments);
+                pb.set_num_rows(segments * 10);
+                pb.set_data_disk_size(segments * 1024);
+                pb.set_rowset_seg_id(5);
+                RowsetMeta source(pb);
+                TxnLogPB::OpWrite converted;
+                std::unordered_map<std::string, std::pair<std::string, FileEncryptionPair>> filename_map;
+                ASSERT_OK(lake::ReplicationTxnManager::convert_rowset_meta(source, 12345, &converted, &filename_map));
+
+                TxnLogPB::OpWrite reloaded;
+                ASSERT_TRUE(reloaded.ParseFromString(converted.SerializeAsString()));
+                EXPECT_EQ(segments > 1 && overlap == OVERLAPPING, reloaded.rowset().overlapped());
+                EXPECT_EQ(segments, reloaded.rowset().segment_metas_size());
+                EXPECT_EQ(segments, filename_map.size());
+                EXPECT_EQ(segments * 10, reloaded.rowset().num_rows());
+                EXPECT_EQ(segments * 1024, reloaded.rowset().data_size());
+                for (int i = 0; i < segments; ++i) {
+                    const auto canonical = source.rowset_id().to_string() + "_" + std::to_string(i) + ".dat";
+                    ASSERT_EQ(1, filename_map.count(canonical));
+                    EXPECT_EQ(filename_map.at(canonical).first, reloaded.rowset().segment_metas(i).filename());
+                }
+            }
+        }
+    }
+}
+
 TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_convert_rowset_meta_column_mode_partial_update) {
     // Create a RowsetMetaPB with num_update_files > 0 (column mode partial update)
     RowsetMetaPB rowset_meta_pb;
@@ -770,6 +845,32 @@ TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_convert_rowset_meta_col
     // Verify all segment files are .dat files
     for (const auto& segment : op_write.rowset().segment_metas()) {
         EXPECT_TRUE(lake::is_segment(segment.filename()));
+    }
+}
+
+TEST_F(LakeReplicationTxnManagerStaticFunctionTest, rejects_encrypted_shared_nothing_rowset_files) {
+    const std::vector<std::pair<std::string, std::function<void(RowsetMetaPB*)>>> cases = {
+            {"segment", [](RowsetMetaPB* meta) { meta->add_segment_encryption_metas("source-encrypted"); }},
+            {"delete", [](RowsetMetaPB* meta) { meta->add_delfile_encryption_metas("source-encrypted"); }},
+            {"update", [](RowsetMetaPB* meta) { meta->add_updatefile_encryption_metas("source-encrypted"); }},
+    };
+
+    for (const auto& [file_type, set_encryption_meta] : cases) {
+        SCOPED_TRACE(file_type);
+        RowsetMetaPB rowset_meta_pb;
+        rowset_meta_pb.set_rowset_id("0");
+        rowset_meta_pb.set_num_segments(1);
+        rowset_meta_pb.set_num_delete_files(1);
+        rowset_meta_pb.set_num_update_files(1);
+        rowset_meta_pb.set_rowset_seg_id(5);
+        set_encryption_meta(&rowset_meta_pb);
+        RowsetMeta rowset_meta(rowset_meta_pb);
+
+        TxnLogPB::OpWrite op_write;
+        std::unordered_map<std::string, std::pair<std::string, FileEncryptionPair>> filename_map;
+        Status status = lake::ReplicationTxnManager::convert_rowset_meta(rowset_meta, 12345, &op_write, &filename_map);
+
+        EXPECT_TRUE(status.is_not_supported()) << status;
     }
 }
 
@@ -916,8 +1017,9 @@ TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_build_file_converters_d
     auto location_provider = std::make_shared<lake::FixedLocationProvider>(test_dir);
     ASSERT_TRUE(FileSystem::Default()->create_dir_recursive(location_provider->segment_root_location(1)).ok());
     auto mem_tracker = std::make_unique<MemTracker>(1024 * 1024);
-    auto update_manager = std::make_unique<lake::UpdateManager>(location_provider, mem_tracker.get());
-    auto tablet_manager = std::make_unique<lake::TabletManager>(location_provider, update_manager.get(), 16384);
+    auto primary_key_manager = std::make_unique<lake::PrimaryKeyManager>(location_provider, mem_tracker.get());
+    auto tablet_manager =
+            std::make_unique<lake::TabletManager>(location_provider, primary_key_manager.get(), 16384, 16384);
 
     TReplicateSnapshotRequest request;
     request.tablet_id = 1;
@@ -967,8 +1069,9 @@ TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_build_file_converters_d
     auto location_provider = std::make_shared<lake::FixedLocationProvider>(test_dir);
     ASSERT_TRUE(FileSystem::Default()->create_dir_recursive(location_provider->segment_root_location(1)).ok());
     auto mem_tracker = std::make_unique<MemTracker>(1024 * 1024);
-    auto update_manager = std::make_unique<lake::UpdateManager>(location_provider, mem_tracker.get());
-    auto tablet_manager = std::make_unique<lake::TabletManager>(location_provider, update_manager.get(), 16384);
+    auto primary_key_manager = std::make_unique<lake::PrimaryKeyManager>(location_provider, mem_tracker.get());
+    auto tablet_manager =
+            std::make_unique<lake::TabletManager>(location_provider, primary_key_manager.get(), 16384, 16384);
 
     TReplicateSnapshotRequest request;
     request.tablet_id = 1;
@@ -1057,6 +1160,34 @@ TEST_F(LakeReplicationTxnManagerStaticFunctionTest, test_convert_dcg_meta_for_pk
     for (const auto& [old_name, pair] : filename_map) {
         EXPECT_TRUE(lake::is_cols(pair.first));
     }
+}
+
+TEST_F(LakeReplicationTxnManagerStaticFunctionTest, rejects_encrypted_shared_nothing_dcg_files) {
+    DeltaColumnGroupSnapshotPB non_pk_snapshot;
+    non_pk_snapshot.add_rowset_id("source-rowset");
+    non_pk_snapshot.add_segment_id(0);
+    auto* non_pk_list = non_pk_snapshot.add_dcg_lists();
+    non_pk_list->add_versions(1);
+    auto* non_pk_dcg = non_pk_list->add_dcgs();
+    non_pk_dcg->add_column_ids()->add_column_ids(1);
+    non_pk_dcg->add_column_files("source-non-pk.cols");
+    non_pk_dcg->add_encryption_metas("source-encrypted");
+
+    std::unordered_map<std::string, uint32_t> rowset_id_to_seg_id = {{"source-rowset", 5}};
+    DeltaColumnGroupMetadataPB target_non_pk_meta;
+    std::unordered_map<std::string, std::pair<std::string, FileEncryptionPair>> non_pk_filename_map;
+    Status non_pk_status = lake::ReplicationTxnManager::convert_dcg_meta_for_non_pk(
+            non_pk_snapshot, rowset_id_to_seg_id, 12345, &target_non_pk_meta, &non_pk_filename_map);
+    EXPECT_TRUE(non_pk_status.is_not_supported()) << non_pk_status;
+
+    auto source_pk_dcg = std::make_shared<DeltaColumnGroup>();
+    source_pk_dcg->init(1, {{1}}, {"source-pk.cols"}, {"source-encrypted"});
+    std::unordered_map<uint32_t, DeltaColumnGroupList> pk_dcgs = {{5, {source_pk_dcg}}};
+    DeltaColumnGroupMetadataPB target_pk_meta;
+    std::unordered_map<std::string, std::pair<std::string, FileEncryptionPair>> pk_filename_map;
+    Status pk_status =
+            lake::ReplicationTxnManager::convert_dcg_meta_for_pk(pk_dcgs, 12345, &target_pk_meta, &pk_filename_map);
+    EXPECT_TRUE(pk_status.is_not_supported()) << pk_status;
 }
 
 // Test convert_dcg_column_unique_ids

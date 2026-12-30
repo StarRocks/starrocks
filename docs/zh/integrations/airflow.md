@@ -1,3 +1,10 @@
+---
+displayed_sidebar: docs
+sidebar_position: 100
+description: "如何使用 Apache Airflow 的 DAG、SQLExecuteQueryOperator 和 MySQLHook 编排和调度 StarRocks 数据工作流。"
+products: [oss, anywhere]
+---
+
 # Apache Airflow
 
 通过使用 DAG（有向无环图）和 SQL 操作符来实现与 StarRocks 的数据工作流编排和调度。使用 Airflow 进行数据导入和转换时，可以使用 `SQLExecuteQueryOperator` 和 `MySQLHook`，无需任何实现或复杂配置。
@@ -642,7 +649,7 @@ def starrocks_materialized_view_example():
         create_sql = """
         CREATE MATERIALIZED VIEW IF NOT EXISTS quickstart.mv_daily_crash_stats
         DISTRIBUTED BY HASH(`crash_date`)
-        REFRESH ASYNC
+        REFRESH ON_CHANGE
         AS
         SELECT 
             DATE(CRASH_DATE) as crash_date,

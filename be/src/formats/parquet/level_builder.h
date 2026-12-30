@@ -20,6 +20,7 @@
 #include <arrow/io/api.h>
 #include <arrow/io/file.h>
 #include <arrow/io/interfaces.h>
+#include <cctz/time_zone.h>
 #include <gen_cpp/DataSinks_types.h>
 #include <glog/logging.h>
 #include <parquet/api/reader.h>
@@ -32,19 +33,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "base/container/raw_container.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
+#include "common/compiler_util.h"
 #include "common/status.h"
 #include "common/thread/priority_thread_pool.hpp"
-#include "formats/parquet/chunk_writer.h"
 #include "fs/fs.h"
 #include "types/logical_type.h"
 #include "types/type_descriptor.h"
+
+namespace starrocks {
+class TzOffsetCache;
+} // namespace starrocks
 
 namespace starrocks::parquet {
 
@@ -104,6 +112,11 @@ public:
     LevelBuilder(TypeDescriptor type_desc, ::parquet::schema::NodePtr node, std::string timezone,
                  bool use_legacy_decimal_encoding, bool use_int96_timestamp_encoding);
 
+    LevelBuilder(TypeDescriptor type_desc, ::parquet::schema::NodePtr node, cctz::time_zone ctz,
+                 bool use_legacy_decimal_encoding, bool use_int96_timestamp_encoding);
+
+    ~LevelBuilder();
+
     Status init();
 
     // Determine rep/def level information for the array.
@@ -111,6 +124,10 @@ public:
     // The callback will be invoked for each leaf Array that is a descendant of array.  Each leaf array is
     // processed in a depth first traversal-order.
     Status write(const LevelBuilderContext& ctx, const ColumnPtr& col, const CallbackFunction& write_leaf_callback);
+
+    static constexpr size_t kMaxRetainedScratchBytesPerBuffer = 256 * 1024;
+
+    size_t retained_scratch_bytes() const;
 
 private:
     Status _write_column_chunk(const LevelBuilderContext& ctx, const TypeDescriptor& type_desc,
@@ -169,12 +186,34 @@ private:
                                        const ::parquet::schema::NodePtr& node, const ColumnPtr& col,
                                        const CallbackFunction& write_leaf_callback);
 
-    std::shared_ptr<std::vector<uint8_t>> _make_null_bitset(const LevelBuilderContext& ctx, const uint8_t* nulls,
-                                                            const size_t col_size) const;
+    uint8_t* _make_leaf_null_bitset(const LevelBuilderContext& ctx, const uint8_t* nulls, const size_t col_size);
+
+    int16_t* _make_leaf_def_levels(const LevelBuilderContext& ctx, const ::parquet::schema::NodePtr& node,
+                                   const uint8_t* nulls, const size_t col_size);
 
     std::shared_ptr<std::vector<int16_t>> _make_def_levels(const LevelBuilderContext& ctx,
                                                            const ::parquet::schema::NodePtr& node, const uint8_t* nulls,
                                                            const size_t col_size) const;
+
+    TzOffsetCache& _get_tz_offset_cache();
+
+    void _trim_oversized_scratch_buffers();
+
+    struct alignas(16) AlignedScratchSlot {
+        uint64_t words[2];
+    };
+
+    template <typename T>
+    T* _alloc_scratch_values(size_t count) {
+        static_assert(std::is_trivially_destructible_v<T>);
+        static_assert(alignof(T) <= alignof(AlignedScratchSlot));
+        const size_t bytes = count * sizeof(T);
+        const size_t slots = std::max<size_t>(1, (bytes + sizeof(AlignedScratchSlot) - 1) / sizeof(AlignedScratchSlot));
+        if (UNLIKELY(_scratch_values.size() < slots)) {
+            _scratch_values.resize(slots);
+        }
+        return reinterpret_cast<T*>(_scratch_values.data());
+    }
 
 private:
     TypeDescriptor _type_desc;
@@ -183,6 +222,17 @@ private:
     cctz::time_zone _ctz;
     bool _use_legacy_decimal_encoding = false;
     bool _use_int96_timestamp_encoding = false;
+
+    // Reusable per-column scratch buffers across chunks in a row group.
+    // Only used by non-recursive primitive leaf writers and consumed synchronously by ColumnChunkWriter::write.
+    raw::RawVector<AlignedScratchSlot> _scratch_values;
+    raw::RawVector<uint64_t> _scratch_flba;
+    raw::RawVector<uint8_t> _scratch_null_bitset;
+    raw::RawVector<int16_t> _leaf_def_levels;
+    std::vector<int16_t> _all_ones_def_levels;
+    raw::RawVector<int64_t> _scratch_day_seconds;
+    raw::RawVector<int64_t> _scratch_tz_offsets;
+    std::unique_ptr<TzOffsetCache> _tz_offset_cache;
 };
 
 } // namespace starrocks::parquet

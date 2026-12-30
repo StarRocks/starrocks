@@ -1,0 +1,68 @@
+-- name: test_ols
+CREATE TABLE ols_t (
+    id INT,
+    y DOUBLE,
+    x1 DOUBLE,
+    x2 DOUBLE,
+    x3 DOUBLE
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+
+INSERT INTO ols_t VALUES
+    (1, 5, 1, 2, 3),
+    (2, 6, 2, 5, 7),
+    (3, 7, 3, 6, 9),
+    (4, 8, 1, 2, 3),
+    (5, 9, 3, 7, 12),
+    (6, 10, 4, 9, 15);
+
+-- The report of a model with an intercept, with default and with given variable names.
+SELECT ols(y, [x1, x2, x3], true) FROM ols_t;
+SELECT ols(y, [x1, x2, x3], true, 'd, a, b, c') FROM ols_t;
+
+-- The fitted coefficients, the intercept last.
+SELECT round(cast(json_query(m, '$.coef[0]') AS DOUBLE), 6), round(cast(json_query(m, '$.coef[1]') AS DOUBLE), 6),
+       round(cast(json_query(m, '$.coef[2]') AS DOUBLE), 6), round(cast(json_query(m, '$.coef[3]') AS DOUBLE), 6)
+FROM (SELECT ols_train(y, [x1, x2, x3], true) AS m FROM ols_t) t;
+
+-- Without an intercept.
+SELECT json_query(m, '$.use_bias'), json_length(json_query(m, '$.coef'))
+FROM (SELECT ols_train(y, [x1, x2], false) AS m FROM ols_t) t;
+
+-- A row whose y or an element of X is NULL is skipped.
+INSERT INTO ols_t VALUES (7, NULL, 1, 1, 1), (8, 100, NULL, 1, 1);
+SELECT round(cast(json_query(m, '$.coef[3]') AS DOUBLE), 6)
+FROM (SELECT ols_train(y, [x1, x2, x3], true) AS m FROM ols_t) t;
+
+-- A weight of 2 counts the row twice: wls on (weights 1, 2) equals ols on the row repeated.
+CREATE TABLE wls_t (id INT, y DOUBLE, x DOUBLE, w DOUBLE)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 2
+PROPERTIES ("replication_num" = "1");
+INSERT INTO wls_t VALUES (1, 1, 1, 1), (2, 3, 2, 2), (3, 2, 3, 1), (4, 5, 4, 2), (5, 4, 5, 1);
+SELECT round(cast(json_query(m, '$.coef[0]') AS DOUBLE), 6), round(cast(json_query(m, '$.coef[1]') AS DOUBLE), 6)
+FROM (SELECT wls_train(y, [x], w, true) AS m FROM wls_t) t;
+SELECT round(cast(json_query(m, '$.coef[0]') AS DOUBLE), 6), round(cast(json_query(m, '$.coef[1]') AS DOUBLE), 6)
+FROM (SELECT ols_train(y, [x], true) AS m
+      FROM (SELECT y, x FROM wls_t UNION ALL SELECT y, x FROM wls_t WHERE w = 2) u) t;
+
+-- One model per group, also when every row is pre-aggregated on its own.
+CREATE TABLE ols_g (id INT, g INT, y DOUBLE, x DOUBLE)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4
+PROPERTIES ("replication_num" = "1");
+INSERT INTO ols_g SELECT n, n % 3, (n % 3 + 1) * n + 7 + (n % 5), n FROM TABLE(generate_series(1, 3000)) AS s(n);
+SELECT g, round(cast(json_query(ols_train(y, [x], true), '$.coef[0]') AS DOUBLE), 6) FROM ols_g GROUP BY g ORDER BY g;
+SET new_planner_agg_stage = 2;
+SET streaming_preaggregation_mode = 'force_streaming';
+SELECT g, round(cast(json_query(ols_train(y, [x], true), '$.coef[0]') AS DOUBLE), 6) FROM ols_g GROUP BY g ORDER BY g;
+SET streaming_preaggregation_mode = 'auto';
+SET new_planner_agg_stage = 0;
+
+-- Over no rows the result is NULL.
+SELECT ols_train(y, [x1], true), ols(y, [x1], true) FROM ols_t WHERE id < 0;
+
+-- Every row's X must have the same length.
+SELECT ols_train(y, if(id = 1, [x1], [x1, x2]), true) FROM ols_t;

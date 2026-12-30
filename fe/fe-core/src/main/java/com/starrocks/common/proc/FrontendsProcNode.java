@@ -63,6 +63,7 @@ public class FrontendsProcNode implements ProcNodeInterface {
             .add("Id").add("Name").add("IP").add("EditLogPort").add("HttpPort").add("QueryPort").add("RpcPort")
             .add("Role").add("ClusterId").add("Join").add("Alive").add("ReplayedJournalId")
             .add("LastHeartbeat").add("IsHelper").add("ErrMsg").add("StartTime").add("Version")
+            .add("HeapMemoryRatio")
             .build();
 
     private GlobalStateMgr globalStateMgr;
@@ -151,6 +152,15 @@ public class FrontendsProcNode implements ProcNodeInterface {
                 info.add("NULL");
             } else {
                 info.add(fe.getFeVersion());
+            }
+
+            // The leader gets it with the heartbeats it sends, so only the leader shows it: an FE that was the leader
+            // would otherwise show what it read before it stepped down. It is also unknown for an FE that is not
+            // alive or does not report it.
+            if (globalStateMgr.isLeader() && fe.isAlive() && fe.getHeapMemoryRatio() >= 0) {
+                info.add(String.format("%.2f", fe.getHeapMemoryRatio()) + " %");
+            } else {
+                info.add("NULL");
             }
 
             infos.add(info);

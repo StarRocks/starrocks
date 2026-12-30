@@ -31,10 +31,12 @@ import com.starrocks.common.Config;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.proto.TabletStatPB;
 import com.starrocks.proto.TxnFinishStatePB;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.transaction.TransactionState.LoadJobSourceType;
 import com.starrocks.transaction.TransactionState.TxnCoordinator;
+import com.starrocks.transaction.TransactionState.TxnPrepareMode;
 import com.starrocks.transaction.TransactionState.TxnSourceType;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.AfterEach;
@@ -71,10 +73,59 @@ public class TransactionStateTest {
                 3000, "label123", UUIDUtil.genTUniqueId(),
                 LoadJobSourceType.BACKEND_STREAMING, new TxnCoordinator(TxnSourceType.BE, "127.0.0.1"), 50000L,
                 60 * 1000L);
+        transactionState.setReason("persistent reason");
+        transactionState.setTemporaryReason("temporary reason");
 
         String json = GsonUtils.GSON.toJson(transactionState);
         TransactionState readTransactionState = GsonUtils.GSON.fromJson(json, TransactionState.class);
         Assertions.assertEquals(transactionState.getCoordinator().ip, readTransactionState.getCoordinator().ip);
+        Assertions.assertEquals("persistent reason", readTransactionState.getReason());
+        Assertions.assertFalse(json.contains("temporary reason"));
+    }
+
+    // The tablets a commit skipped stay in memory until the transaction is committed and reports them: they follow
+    // the copy on write copies of the state, each copy owning its own map, and they are never persisted.
+    @Test
+    public void testIgnoredTabletsFollowCopiesAndAreNotPersisted() {
+        TransactionState transactionState = new TransactionState(1000L, Lists.newArrayList(20000L),
+                3000, "label_ignored_tablets", UUIDUtil.genTUniqueId(),
+                LoadJobSourceType.BACKEND_STREAMING, new TxnCoordinator(TxnSourceType.BE, "127.0.0.1"), 50000L,
+                60 * 1000L);
+        Map<Long, List<Long>> ignoredTabletsByPartition = new HashMap<>();
+        ignoredTabletsByPartition.put(30000L, Lists.newArrayList(40000L, 40001L));
+        transactionState.setIgnoredTablets(20000L, ignoredTabletsByPartition);
+
+        TransactionState copiedState = new TransactionState(transactionState);
+        assertEquals(Map.of(20000L, ignoredTabletsByPartition), copiedState.getIgnoredTablets());
+
+        // a prepare that skips nothing for the table clears it, without touching the state it was copied from
+        copiedState.setIgnoredTablets(20000L, new HashMap<>());
+        assertTrue(copiedState.getIgnoredTablets().isEmpty());
+        assertEquals(1, transactionState.getIgnoredTablets().size());
+
+        String json = GsonUtils.GSON.toJson(transactionState);
+        TransactionState readTransactionState = GsonUtils.GSON.fromJson(json, TransactionState.class);
+        assertTrue(readTransactionState.getIgnoredTablets().isEmpty());
+    }
+
+    @Test
+    public void testSetHasSendTaskKeepsPublishVersionTime() {
+        TransactionState transactionState = new TransactionState(1000L, Lists.newArrayList(20000L),
+                3000, "label_send_task", UUIDUtil.genTUniqueId(),
+                LoadJobSourceType.BACKEND_STREAMING, new TxnCoordinator(TxnSourceType.BE, "127.0.0.1"), 50000L,
+                60 * 1000L);
+        transactionState.setHasSendTask(true);
+        Assertions.assertTrue(transactionState.hasSendTask());
+        assertEquals(-1, transactionState.getPublishVersionTime());
+        assertEquals(-1, transactionState.getPublishRequestSentTime());
+        transactionState.recordPublishRequestSentTime();
+        long firstRequestSentTime = transactionState.getPublishRequestSentTime();
+        Assertions.assertTrue(firstRequestSentTime > 0);
+        // A later request carrying the same txn keeps the time of the first one.
+        transactionState.recordPublishRequestSentTime();
+        assertEquals(firstRequestSentTime, transactionState.getPublishRequestSentTime());
+        transactionState.updateSendTaskTime();
+        Assertions.assertTrue(transactionState.getPublishVersionTime() > 0);
     }
 
     @Test
@@ -92,11 +143,17 @@ public class TransactionStateTest {
         partitionCommitInfo.setDataVersion(11L);
         partitionCommitInfo.setVersionEpoch(12L);
         partitionCommitInfo.setIsDoubleWrite(true);
-        partitionCommitInfo.getTabletIdToRowCountForPartitionFirstLoad().put(40000L, 123L);
+        TabletStatPB stat = new TabletStatPB();
+        stat.numRows = 123L;
+        partitionCommitInfo.getTabletStats().put(40000L, stat);
         tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
         original.putIdToTableCommitInfo(20000L, tableCommitInfo);
+        original.setHasSendTask(true);
+        original.recordPublishRequestSentTime();
 
         TransactionState copied = new TransactionState(original);
+        Assertions.assertTrue(copied.hasSendTask());
+        assertEquals(original.getPublishRequestSentTime(), copied.getPublishRequestSentTime());
         Assertions.assertSame(original.getTableIdList(), copied.getTableIdList());
         Assertions.assertSame(original.getCoordinator(), copied.getCoordinator());
         Assertions.assertSame(original.getErrorReplicas(), copied.getErrorReplicas());
@@ -115,7 +172,7 @@ public class TransactionStateTest {
 
         partitionCommitInfo.setVersion(20L);
         assertEquals(10L, copiedPartitionCommitInfo.getVersion());
-        assertEquals(Long.valueOf(123L), copiedPartitionCommitInfo.getTabletIdToRowCountForPartitionFirstLoad().get(40000L));
+        assertEquals(Long.valueOf(123L), copiedPartitionCommitInfo.getTabletStats().get(40000L).numRows);
     }
 
     @Test
@@ -259,6 +316,15 @@ public class TransactionStateTest {
             assertFalse(txn.isTimeout(2000 + Config.prepared_transaction_default_timeout_second * 1000L));
             assertTrue(txn.isTimeout(2000 + Config.prepared_transaction_default_timeout_second * 1000L + 10));
 
+            txn.setPreparedTimeAndTimeout(3000, 0);
+            assertEquals(Config.prepared_transaction_default_timeout_second * 1000L, txn.getPreparedTimeoutMs());
+            assertFalse(txn.isTimeout(3000 + Config.prepared_transaction_default_timeout_second * 1000L));
+            assertTrue(txn.isTimeout(3000 + Config.prepared_transaction_default_timeout_second * 1000L + 10));
+
+            txn.setPreparedTimeAndTimeout(4000, 10_000, TxnPrepareMode.INTERNAL_ONE_PHASE);
+            assertEquals(txn.getPrepareTime() + txn.getTimeoutMs(), txn.getTimeoutDeadlineMs());
+            assertTrue(txn.isTimeout(txn.getPrepareTime() + txn.getTimeoutMs() + 1));
+
             txn.setTransactionStatus(TransactionStatus.COMMITTED);
             assertFalse(txn.isTimeout(4000));
         }
@@ -304,6 +370,25 @@ public class TransactionStateTest {
         assertEquals(2, ids.size());
         assertEquals(id1, ids.get(0));
         assertEquals(id2, ids.get(1));
+    }
+
+    @Test
+    public void testShadowRewriteViaSourceType() {
+        // isShadowRewrite() is now driven solely by LoadJobSourceType.SHADOW_REWRITE on the txn.
+        TransactionState txn = new TransactionState(1000L, Lists.newArrayList(20000L, 20001L),
+                3000, "label_shadow", null,
+                LoadJobSourceType.SHADOW_REWRITE, new TxnCoordinator(TxnSourceType.FE, "127.0.0.1"), 0L, 60_000L);
+        assertTrue(txn.isShadowRewrite());
+
+        TransactionState normal = new TransactionState(1000L, Lists.newArrayList(20000L, 20001L),
+                3000, "label_normal", null,
+                LoadJobSourceType.INSERT_STREAMING, new TxnCoordinator(TxnSourceType.FE, "127.0.0.1"), 0L, 60_000L);
+        assertFalse(normal.isShadowRewrite());
+
+        // Verify sourceType round-trips through GSON (it is serialized as "st" on TransactionState).
+        String json = GsonUtils.GSON.toJson(txn);
+        TransactionState replayed = GsonUtils.GSON.fromJson(json, TransactionState.class);
+        assertTrue(replayed.isShadowRewrite());
     }
 
     @Test

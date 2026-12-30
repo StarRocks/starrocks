@@ -25,10 +25,12 @@ Status LRUCacheEngine::init(const MemCacheOptions& options) {
 
 Status LRUCacheEngine::insert(const std::string& key, void* value, size_t size, MemCacheDeleter deleter,
                               MemCacheHandlePtr* handle, const MemCacheWriteOptions& options) {
-    if (!_check_write(size, options)) {
+    auto priority = static_cast<CachePriority>(options.priority);
+    auto* lru_handle = _check_write(size, options) ? _cache->insert(key, value, size, deleter, priority)
+                                                   : _cache->insert_no_evict(key, value, size, deleter, priority);
+    if (lru_handle == nullptr) {
         return Status::InternalError("cache insertion is rejected");
     }
-    auto* lru_handle = _cache->insert(key, value, size, deleter, static_cast<CachePriority>(options.priority));
     if (handle) {
         *handle = reinterpret_cast<MemCacheHandlePtr>(lru_handle);
     }
@@ -45,13 +47,7 @@ Status LRUCacheEngine::lookup(const std::string& key, MemCacheHandlePtr* handle,
 }
 
 bool LRUCacheEngine::exist(const std::string& key) const {
-    auto* handle = _cache->lookup(CacheKey(key));
-    if (!handle) {
-        return false;
-    } else {
-        _cache->release(handle);
-        return true;
-    }
+    return _cache->contains(CacheKey(key));
 }
 
 Status LRUCacheEngine::remove(const std::string& key) {
@@ -123,6 +119,10 @@ size_t LRUCacheEngine::release_evict_count() const {
     return _cache->get_release_evict_count();
 }
 
+size_t LRUCacheEngine::evict_unused_count() const {
+    return _cache->get_evict_unused_count();
+}
+
 bool LRUCacheEngine::_check_write(size_t charge, const MemCacheWriteOptions& options) const {
     if (options.evict_probability >= 100) {
         return true;
@@ -130,14 +130,6 @@ bool LRUCacheEngine::_check_write(size_t charge, const MemCacheWriteOptions& opt
     if (options.evict_probability <= 0) {
         return false;
     }
-
-    /*
-    // TODO: The cost of this call may be relatively high, and it needs to be optimized later.
-    if (_cache->get_memory_usage() + charge <= _cache->get_capacity()) {
-        return true;
-    }
-    */
-
     if (butil::fast_rand_less_than(100) < options.evict_probability) {
         return true;
     }

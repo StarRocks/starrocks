@@ -20,6 +20,8 @@ import com.starrocks.sql.ast.DmlStmt;
 import com.starrocks.thrift.TUniqueId;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +38,7 @@ public class ExplicitTxnState {
     // Track tables that are WRITE targets (insert/update/delete) in this explicit transaction.
     // We use table id for uniqueness even if renamed.
     private final Set<Long> modifiedTableIds = new HashSet<>();
+    private final Map<Long, Set<Long>> planningLayoutReservations = new HashMap<>();
 
     public ExplicitTxnState() {
     }
@@ -75,6 +78,23 @@ public class ExplicitTxnState {
         return modifiedTableIds;
     }
 
+    void reservePlanningLayout(long dbId, long tableId) {
+        planningLayoutReservations.computeIfAbsent(dbId, ignored -> new HashSet<>()).add(tableId);
+    }
+
+    boolean hasPlanningLayoutReservation(long dbId, List<Long> tableIds) {
+        Set<Long> reserved = planningLayoutReservations.get(dbId);
+        return reserved != null && !Collections.disjoint(reserved, tableIds);
+    }
+
+    Set<Long> getPlanningLayoutTables(long dbId) {
+        return planningLayoutReservations.getOrDefault(dbId, Collections.emptySet());
+    }
+
+    void retainPlanningLayoutsForDatabase(long dbId) {
+        planningLayoutReservations.keySet().removeIf(reservedDbId -> reservedDbId != dbId);
+    }
+
     public static class ExplicitTxnStateItem {
         private long loadedRows;
         private long loadedBytes;
@@ -85,6 +105,16 @@ public class ExplicitTxnState {
 
         private DmlStmt dmlStmt;
         private TUniqueId loadId;
+        // Stream load items have their own lifecycle and do not register an InsertLoadJob.
+        private long insertLoadJobId = -1;
+
+        public long getInsertLoadJobId() {
+            return insertLoadJobId;
+        }
+
+        public void setInsertLoadJobId(long insertLoadJobId) {
+            this.insertLoadJobId = insertLoadJobId;
+        }
 
         public TUniqueId getLoadId() {
             return loadId;

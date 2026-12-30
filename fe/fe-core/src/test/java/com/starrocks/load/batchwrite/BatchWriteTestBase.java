@@ -21,6 +21,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.lock.LockTestUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.schema.MTable;
 import com.starrocks.server.GlobalStateMgr;
@@ -29,6 +30,7 @@ import com.starrocks.thrift.TTabletCommitInfo;
 import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 
 import java.util.ArrayList;
@@ -39,9 +41,16 @@ import java.util.stream.Collectors;
 
 public abstract class BatchWriteTestBase {
 
+    // Same G3 check as StarRocksTestBase, which this base does not extend.
+    @AfterEach
+    public void assertNoLockInvariantViolations() {
+        LockTestUtils.assertNoLockInvariantViolations();
+    }
+
     protected static final String DB_NAME_1 = "batch_write_load_db_1";
     protected static final String TABLE_NAME_1_1 = "batch_write_load_tbl_1_1";
     protected static final String TABLE_NAME_1_2 = "batch_write_load_tbl_1_2";
+    protected static final String TABLE_NAME_1_3 = "batch_write_load_tbl_1_3";
     protected static final String DB_NAME_2 = "batch_write_load_db_2";
     protected static final String TABLE_NAME_2_1 = "batch_write_load_tbl_2_1";
     protected static final String TABLE_NAME_2_2 = "batch_write_load_tbl_2_2";
@@ -69,7 +78,8 @@ public abstract class BatchWriteTestBase {
         starRocksAssert.withDatabase(DB_NAME_1)
                 .useDatabase(DB_NAME_1)
                 .withTable(new MTable(TABLE_NAME_1_1, Arrays.asList("c0 INT", "c1 STRING")))
-                .withTable(new MTable(TABLE_NAME_1_2, Arrays.asList("c0 INT")));
+                .withTable(new MTable(TABLE_NAME_1_2, Arrays.asList("c0 INT")))
+                .withTable(new MTable(TABLE_NAME_1_3, Arrays.asList("c0 INT", "c1 DATETIME DEFAULT CURRENT_TIMESTAMP")));
         starRocksAssert.withDatabase(DB_NAME_2)
                 .useDatabase(DB_NAME_2)
                 .withTable(new MTable(TABLE_NAME_2_1, Arrays.asList("c0 INT", "c1 STRING")))

@@ -24,6 +24,7 @@ import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.qe.DmlType;
 import com.starrocks.scheduler.Constants;
+import com.starrocks.scheduler.MVActiveChecker;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.transaction.InsertOverwriteJobStats;
 import com.starrocks.transaction.PartitionCommitInfo;
@@ -34,7 +35,6 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -153,19 +153,22 @@ public class LoadJobMVListener implements LoadJobListener {
         if (relatedMvs == null || relatedMvs.isEmpty()) {
             return;
         }
-        Iterator<MvId> mvIdIterator = relatedMvs.iterator();
-        while (mvIdIterator.hasNext()) {
-            MvId mvId = mvIdIterator.next();
+        for (MvId mvId : new ArrayList<>(relatedMvs)) {
             Database mvDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(mvId.getDbId());
             MaterializedView materializedView = (MaterializedView) GlobalStateMgr.getCurrentState().getLocalMetastore()
                     .getTable(mvId.getDbId(), mvId.getId());
             if (materializedView == null) {
                 LOG.warn("materialized view {} does not exists.", mvId.getId());
-                mvIdIterator.remove();
+                table.removeRelatedMaterializedView(mvId);
                 continue;
             }
             // It's fine to no lock here, since it's not a critical operation and can be retried.
             if (materializedView.shouldTriggeredRefreshBy(db.getFullName(), table.getName())) {
+                if (!materializedView.isActive()
+                        && MVActiveChecker.isNonAutoActivatableReason(materializedView.getInactiveReason())) {
+                    // Won't self-heal via retry; skip instead of resubmitting a doomed refresh on every write.
+                    continue;
+                }
                 LOG.info("Trigger auto materialized view refresh because of base table {} has changed, " +
                                 "db:{}, mv:{}", table.getName(), mvDb.getFullName(),
                         materializedView.getName());

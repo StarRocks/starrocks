@@ -1,0 +1,90 @@
+-- name: test_flat_json_deep_field_under_json_ancestor
+set cbo_prune_json_subfield = true;
+-- result:
+-- !result
+set cbo_json_v2_rewrite = true;
+-- result:
+-- !result
+create table t1(id int, j json) duplicate key(id)
+  distributed by hash(id) buckets 1
+  properties("replication_num"="1","flat_json.enable"="true");
+-- result:
+-- !result
+insert into t1 select generate_series,
+  case when generate_series % 20 = 0
+       then parse_json(concat('{"a":', generate_series, ',"k":', generate_series % 7, '}'))
+       else parse_json(concat('{"a":{"b":{"c":', generate_series, ',"d":', generate_series * 2, '}},"k":', generate_series % 7, '}'))
+  end
+  from table(generate_series(1,200));
+-- result:
+-- !result
+select j from t1 where id = 1;
+-- result:
+{"a": {"b": {"c": 1, "d": 2}}, "k": 1}
+-- !result
+select cast(j->'$.a.b.d' as bigint) from t1 where id = 1;
+-- result:
+2
+-- !result
+select get_json_int(j, '$.a.b.c') from t1 where id = 3;
+-- result:
+3
+-- !result
+select count(*) from t1 where cast(j->'$.a.b.d' as bigint) > 30;
+-- result:
+175
+-- !result
+select sum(cast(j->'$.a.b.c' as bigint)), count(cast(j->'$.a.b.c' as bigint)), count(*) from t1;
+-- result:
+19000	190	200
+-- !result
+select id from t1 where cast(j->'$.a.b.d' as bigint) is not null order by cast(j->'$.a.b.d' as bigint) desc limit 3;
+-- result:
+199
+198
+197
+-- !result
+select count(*) from t1 where json_exists(j, '$.a.b.c');
+-- result:
+190
+-- !result
+select cast(j->'$.a.b' as string) from t1 where id = 1;
+-- result:
+{"c": 1, "d": 2}
+-- !result
+select cast(j->'$.a' as string) from t1 where id = 20;
+-- result:
+20
+-- !result
+select count(*) from t1 where cast(j->'$.a.b.zz' as bigint) is not null;
+-- result:
+0
+-- !result
+select count(*) from (select /*+ SET_VAR(cbo_prune_json_subfield=false) */ j from t1) x where cast(j->'$.a.b.d' as bigint) > 30;
+-- result:
+175
+-- !result
+create table t2(id int, j json) primary key(id)
+  distributed by hash(id) buckets 1
+  properties("replication_num"="1","flat_json.enable"="true");
+-- result:
+-- !result
+insert into t2 select generate_series,
+  case when generate_series % 20 = 0
+       then parse_json(concat('{"a":', generate_series, ',"k":', generate_series % 7, '}'))
+       else parse_json(concat('{"a":{"b":{"c":', generate_series, ',"d":', generate_series * 2, '}},"k":', generate_series % 7, '}'))
+  end
+  from table(generate_series(1,200));
+-- result:
+-- !result
+delete from t2 where cast(j->'$.a.b.d' as bigint) > 100;
+-- result:
+-- !result
+select count(*) from t2;
+-- result:
+58
+-- !result
+select count(*) from t2 where cast(j->'$.a.b.d' as bigint) > 100;
+-- result:
+0
+-- !result

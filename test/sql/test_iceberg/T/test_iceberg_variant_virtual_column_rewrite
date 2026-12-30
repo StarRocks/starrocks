@@ -1,13 +1,8 @@
 -- name: test_iceberg_variant_virtual_column_rewrite
 
-create external catalog iceberg_variant_vc_test_${uuid0}
-PROPERTIES (
-    "type"="iceberg",
-    "iceberg.catalog.type"="hadoop",
-    "iceberg.catalog.warehouse"="oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/warehouse/"
-);
+function: create_catalog("iceberg_variant_vc_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/warehouse/"})
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/warehouse/zya > /dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/warehouse/zya > /dev/null
 
 use iceberg_variant_vc_test_${uuid0}.zya;
 
@@ -18,15 +13,15 @@ CREATE TABLE test_variant_virtual_column (
   'iceberg.enableVariantShredding' = 'true'
 );
 
-shell: ossutil64 cp ../be/test/formats/parquet/test_data/variant_shredding.parquet oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/data/shredding.parquet > /dev/null
+shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_shredding.parquet ${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/data/shredding.parquet > /dev/null
 
-alter table test_variant_virtual_column execute add_files(location='oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/data/shredding.parquet', file_format='parquet');
+alter table test_variant_virtual_column execute add_files(location='${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/data/shredding.parquet', file_format='parquet');
 
 set cbo_variant_path_rewrite = false;
 function: assert_explain_not_contains("select get_variant_int(data, '$.id') from test_variant_virtual_column", "ExtendedColumnAccessPath")
 
 set cbo_variant_path_rewrite = true;
-function: assert_explain_verbose_contains("select get_variant_int(data, '$.id') as id, get_variant_string(data, '$.profile.department') as dept from test_variant_virtual_column", "ColumnAccessPath: [/data/id(bigint(20)), /data/profile/department(varchar)]")
+function: assert_explain_verbose_contains("select get_variant_int(data, '$.id') as id, get_variant_string(data, '$.profile.department') as dept from test_variant_virtual_column", "ColumnAccessPath: [/data/id(bigint(20)), /data/profile/department(varchar(1048576))]")
 function: assert_explain_verbose_contains("select get_variant_int(data, '$.id') from test_variant_virtual_column", "ExtendedColumnAccessPath: [/data(bigint(20))/id(bigint(20))]")
 function: assert_explain_verbose_contains("select cast(variant_query(data, '$.profile.rank') as bigint) from test_variant_virtual_column", "ExtendedColumnAccessPath: [/data(bigint(20))/profile(bigint(20))/rank(bigint(20))]")
 function: assert_explain_verbose_contains("select sum(get_variant_int(data, '$.profile.metrics.views')) from test_variant_virtual_column", "ExtendedColumnAccessPath: [/data(bigint(20))/profile(bigint(20))/metrics(bigint(20))/views(bigint(20))]")
@@ -130,6 +125,16 @@ from test_variant_virtual_column
 where get_variant_int(data, '$.profile.salary') >= 52000
 order by id;
 
+-- Cross-type predicate correctness: DECIMAL(5,2) 10.50 projects to BIGINT 10.
+-- The virtual predicate must not be delegated as DECIMAL leaf = 10.00.
+set cbo_variant_path_rewrite = false;
+select count(*) from test_variant_virtual_column
+where get_variant_int(data, '$.profile.price') = 10;
+
+set cbo_variant_path_rewrite = true;
+select count(*) from test_variant_virtual_column
+where get_variant_int(data, '$.profile.price') = 10;
+
 -- DECIMAL read correctness: all three precision tiers (DECIMAL4/8/16), with virtual-column rewrite
 select cast(variant_query(data, '$.profile.price') as decimal(5, 2)) as price
 from test_variant_virtual_column
@@ -193,8 +198,9 @@ from test_variant_virtual_column
 where get_variant_datetime(data, '$.updated_at') >= '2024-01-01 02:00:00'
 order by updated_at;
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/ > /dev/null
-
+-- Cleanup: drop the table before removing its storage. The hadoop catalog keeps the metadata under the
+-- warehouse, so a drop after the removal fails once the table is no longer cached in the FE.
 drop table test_variant_virtual_column force;
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/ > /dev/null
 set catalog default_catalog;
 drop catalog iceberg_variant_vc_test_${uuid0};

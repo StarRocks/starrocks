@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="300" viewBox="0 0 900 300" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+<rect width="900" height="300" fill="#ffffff"/>
+<rect x="30" y="30" width="195" height="170" rx="10" fill="#dbe7fb" stroke="#2f6fd6" stroke-width="1.5"/>
+<text x="44" y="54" font-size="14" fill="#5f6b7a" text-anchor="start" font-weight="bold">CN 1</text>
+<rect x="60" y="70" width="24" height="24" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="94" y="70" width="24" height="24" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="128" y="70" width="24" height="24" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="162" y="70" width="24" height="24" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="60" y="104" width="24" height="24" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="94" y="104" width="24" height="24" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="128" y="104" width="24" height="24" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="162" y="104" width="24" height="24" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.2"/>
+<rect x="50" y="150" width="155" height="36" rx="6" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1.5"/>
+<text x="127" y="174" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">200 GB のタブレット</text>
+<rect x="245" y="30" width="195" height="170" rx="10" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="259" y="54" font-size="14" fill="#5f6b7a" text-anchor="start" font-weight="bold">CN 2</text>
+<rect x="275" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="309" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="343" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="377" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="275" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="309" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="343" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="377" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<text x="342" y="174" font-size="13" fill="#5f6b7a" text-anchor="middle" font-weight="normal">アイドル</text>
+<rect x="460" y="30" width="195" height="170" rx="10" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="474" y="54" font-size="14" fill="#5f6b7a" text-anchor="start" font-weight="bold">CN 3</text>
+<rect x="490" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="524" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="558" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="592" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="490" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="524" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="558" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="592" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<text x="557" y="174" font-size="13" fill="#5f6b7a" text-anchor="middle" font-weight="normal">アイドル</text>
+<rect x="675" y="30" width="195" height="170" rx="10" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="689" y="54" font-size="14" fill="#5f6b7a" text-anchor="start" font-weight="bold">CN 4</text>
+<rect x="705" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="739" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="773" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="807" y="70" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="705" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="739" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="773" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<rect x="807" y="104" width="24" height="24" rx="4" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.2"/>
+<text x="772" y="174" font-size="13" fill="#5f6b7a" text-anchor="middle" font-weight="normal">アイドル</text>
+<text x="450" y="245" font-size="15" fill="#1f2933" text-anchor="middle" font-weight="bold">タブレット内の並列処理は所在ノード内に限られ、</text>
+<text x="450" y="270" font-size="14" fill="#5f6b7a" text-anchor="middle" font-weight="normal">他のノードはこのタブレットの処理を分担できない。</text>
+</svg>

@@ -16,6 +16,11 @@
 package com.starrocks.sql.optimizer.operator.scalar;
 
 import com.google.common.collect.Lists;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.MapType;
+import com.starrocks.type.ScalarType;
+import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 
 import java.util.Objects;
@@ -23,14 +28,23 @@ import java.util.Objects;
 public class CastOperator extends CallOperator {
     private final boolean isImplicit;
 
+    // See CastExpr
+    private final boolean keepsDecimalOverflow;
+
+    // An explicit cast. A rule that adds a cast for its own purposes should mark it implicit, or a cast to a DECIMAL
+    // also checks its precision (checksDecimalPrecision)
     public CastOperator(Type returnType, ScalarOperator args) {
-        super("cast", returnType, Lists.newArrayList(args));
-        this.isImplicit = false;
+        this(returnType, args, false);
     }
 
     public CastOperator(Type returnType, ScalarOperator args, boolean isImplicit) {
+        this(returnType, args, isImplicit, false);
+    }
+
+    public CastOperator(Type returnType, ScalarOperator args, boolean isImplicit, boolean keepsDecimalOverflow) {
         super("cast", returnType, Lists.newArrayList(args));
         this.isImplicit = isImplicit;
+        this.keepsDecimalOverflow = keepsDecimalOverflow;
     }
 
     public Type fromType() {
@@ -39,6 +53,58 @@ public class CastOperator extends CallOperator {
 
     public boolean isImplicit() {
         return isImplicit;
+    }
+
+    public boolean keepsDecimalOverflow() {
+        return keepsDecimalOverflow;
+    }
+
+    public boolean isTruncatingCharCast() {
+        return !isImplicit && getType().isChar() && ((ScalarType) getType()).getLength() >= 0;
+    }
+
+    // Whether a cast turns a DECIMAL value with more digits than its precision, also one in an ARRAY, MAP or
+    // STRUCT, into NULL. Only an explicit cast does: an implicit one keeps the value for the sink to check. Nor does
+    // a cast between fully compatible types, which the planner takes for one that gives no NULL (isNullable).
+    public static boolean checksDecimalPrecision(Type childType, Type type, boolean isImplicit) {
+        return checksDecimalPrecision(childType, type, isImplicit, false);
+    }
+
+    // A STRUCT cast by name pairs the fields by name, where isFullyCompatible pairs them by position, so an explicit
+    // one is checked anyway: a NULL field doesn't make the STRUCT NULL
+    public static boolean checksDecimalPrecision(Type childType, Type type, boolean isImplicit, boolean structByName) {
+        if (isImplicit || !containsDecimalV3(type) || !isDecimalCastPrecisionCheckEnabled()) {
+            return false;
+        }
+        return (structByName && childType.isStructType() && type.isStructType()) || !childType.isFullyCompatible(type);
+    }
+
+    private static boolean isDecimalCastPrecisionCheckEnabled() {
+        ConnectContext ctx = ConnectContext.get();
+        return ctx == null || ctx.getSessionVariable().isEnableDecimalCastPrecisionCheck();
+    }
+
+    // Whether a type is a DECIMALV3 or an ARRAY, MAP or STRUCT with one in it: a cast to any other type has no
+    // precision to check
+    public static boolean containsDecimalV3(Type type) {
+        if (type.isDecimalV3()) {
+            return true;
+        }
+        if (type.isArrayType()) {
+            return containsDecimalV3(((ArrayType) type).getItemType());
+        }
+        if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsDecimalV3(mapType.getKeyType()) || containsDecimalV3(mapType.getValueType());
+        }
+        if (type.isStructType()) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsDecimalV3(field.getType()));
+        }
+        return false;
+    }
+
+    public boolean checksDecimalPrecision() {
+        return checksDecimalPrecision(getChild(0).getType(), getType(), isImplicit);
     }
 
     @Override
@@ -70,12 +136,13 @@ public class CastOperator extends CallOperator {
             return false;
         }
         CastOperator that = (CastOperator) o;
-        return isImplicit == that.isImplicit && type.equals(that.type);
+        return isImplicit == that.isImplicit && keepsDecimalOverflow == that.keepsDecimalOverflow
+                && type.equals(that.type);
     }
 
     @Override
     public int hashCodeSelf() {
-        return Objects.hash(super.hashCodeSelf(), isImplicit, type);
+        return Objects.hash(super.hashCodeSelf(), isImplicit, keepsDecimalOverflow, type);
     }
 
     @Override

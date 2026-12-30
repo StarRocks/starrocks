@@ -24,6 +24,8 @@ import com.starrocks.sql.plan.ExecPlan;
 
 public class PrepareStmtContext {
     private final PrepareStmt stmt;
+    // what the last EXECUTE analyzed. stmt stays for the parameters: a client sends their types only once
+    private PreparedQuery queryToExecute;
     private final ConnectContext connectContext;
     private ExecPlan execPlan;
     private boolean isCached = false;
@@ -31,13 +33,29 @@ public class PrepareStmtContext {
     private long tableId = -1;
 
     public PrepareStmtContext(PrepareStmt stmt, ConnectContext connectContext, ExecPlan execPlan) {
+        this(stmt, connectContext, execPlan, PreparedQuery.ParserSettings.of(connectContext.getSessionVariable()));
+    }
+
+    // to be created before the first analysis of the statement, see PreparedQuery
+    PrepareStmtContext(PrepareStmt stmt, ConnectContext connectContext, ExecPlan execPlan,
+                       PreparedQuery.ParserSettings parserSettings) {
         this.stmt = stmt;
+        this.queryToExecute = new PreparedQuery(stmt, parserSettings);
         this.connectContext = connectContext;
         this.execPlan = execPlan;
     }
 
     public PrepareStmt getStmt() {
         return stmt;
+    }
+
+    // the statement for one EXECUTE to analyze, free of what the analysis of the last one may have left in it
+    public PrepareStmt getStmtToExecute(ConnectContext session) {
+        if (!queryToExecute.canAnalyzeAgain(session)) {
+            reset();
+            queryToExecute = queryToExecute.parseAgain(session.getSessionVariable());
+        }
+        return queryToExecute.getStmt();
     }
 
     public ConnectContext getConnectContext() {
@@ -57,12 +75,24 @@ public class PrepareStmtContext {
     }
 
     public void updateLastSchemaUpdateTime(QueryStatement stmt, ConnectContext session) {
+        OlapTable table = resolveOlapTable(stmt, session);
+        this.lastSchemaUpdateTime = table.lastSchemaUpdateTime.get();
+        this.tableId = table.getId();
+    }
+
+    // true when the plan scans the live table itself rather than a private copy of it -- planning with the meta
+    // lock held for the whole phase (cbo_use_lock_db, or a copy-unsafe table) does -- such a plan must not be cached,
+    // since a hit prunes partitions and tablets on the table the plan scans without any lock, which on the live one
+    // races a concurrent INSERT OVERWRITE or partition change
+    public boolean isPlannedOnLiveTable(QueryStatement stmt, ConnectContext session, OlapTable plannedTable) {
+        return plannedTable == resolveOlapTable(stmt, session);
+    }
+
+    private static OlapTable resolveOlapTable(QueryStatement stmt, ConnectContext session) {
         SelectRelation selectRelation = (SelectRelation) (stmt.getQueryRelation());
         TableRelation tableRelation = (TableRelation) selectRelation.getRelation();
         QueryAnalyzer queryAnalyzer = new QueryAnalyzer(session);
-        OlapTable table = (OlapTable) queryAnalyzer.resolveTable(tableRelation);
-        this.lastSchemaUpdateTime = table.lastSchemaUpdateTime.get();
-        this.tableId = table.getId();
+        return (OlapTable) queryAnalyzer.resolveTable(tableRelation);
     }
 
     public void cachePlan(ExecPlan execPlan) {

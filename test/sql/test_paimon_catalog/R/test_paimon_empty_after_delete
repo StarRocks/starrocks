@@ -1,0 +1,59 @@
+-- name: test_paimon_empty_after_delete
+function: create_catalog("paimon_coverage_${uuid0}", {"type": "paimon", "paimon.catalog.type": "filesystem", "paimon.catalog.warehouse": "${storage_root}/ci_catalog_test_data/paimon/"})
+-- result:
+None
+-- !result
+set paimon_reader_mode = 'native';
+-- result:
+-- !result
+select count(*), count(id), sum(id), min(id), max(id) from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1;
+-- result:
+0	0	None	None	None
+-- !result
+select id, value from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1;
+-- result:
+-- !result
+select id from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1 where id = 1 limit 1;
+-- result:
+-- !result
+select value, count(*) from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1 group by value;
+-- result:
+-- !result
+set paimon_reader_mode = 'jni';
+-- result:
+-- !result
+select count(*), count(id), sum(id), min(id), max(id) from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1;
+-- result:
+0	0	None	None	None
+-- !result
+select id, value from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1;
+-- result:
+-- !result
+select id from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1 where id = 1 limit 1;
+-- result:
+-- !result
+select value, count(*) from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1 group by value;
+-- result:
+-- !result
+set paimon_reader_mode = 'auto';
+-- result:
+-- !result
+select count(*), count(id), sum(id), min(id), max(id) from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1;
+-- result:
+0	0	None	None	None
+-- !result
+select id, value from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1;
+-- result:
+-- !result
+select id from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1 where id = 1 limit 1;
+-- result:
+-- !result
+select value, count(*) from paimon_coverage_${uuid0}.paimon_test.empty_deleted_v1 group by value;
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop catalog paimon_coverage_${uuid0};
+-- result:
+-- !result

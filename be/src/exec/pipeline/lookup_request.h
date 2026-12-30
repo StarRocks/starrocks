@@ -14,16 +14,21 @@
 
 #pragma once
 
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <vector>
+
 #include "base/phmap/phmap.h"
 #include "column/column.h"
-#include "compute_env/sorting/sort_permute.h"
+#include "column/sorting/sort_permute.h"
 #include "exec/pipeline/fetch_task.h"
 #include "exec/pipeline/lookup/tablet_adaptor.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "runtime/descriptors_fwd.h"
 #include "runtime/runtime_fwd.h"
-#include "storage/primitive/range.h"
-#include "storage/primitive/rowid_types.h"
+#include "storage_primitive/range.h"
+#include "storage_primitive/rowid_types.h"
 
 namespace starrocks::pipeline {
 
@@ -146,6 +151,13 @@ private:
 
     StatusOr<ChunkPtr> _late_materialize_by_row_locators(RuntimeState* state, const std::vector<SlotDescriptor*>& slots,
                                                          const RowLocators& row_locators, const ChunkPtr& chunk);
+
+    // Starts the cache fills of the index pages of every locator's segment, then of the pages that hold its rows, and
+    // appends their handles to |handles|. |init_adaptor| prepares |adaptor| for a tablet. The row pages of the other
+    // segments are not warmed when those of the first segment are all cached.
+    static Status _warm_row_locators(LookUpTabletAdaptor* adaptor, const RowLocators& row_locators,
+                                     const std::function<Status(int64_t)>& init_adaptor,
+                                     std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles);
 
 private:
     LookUpTabletAdaptorPtr _tablet_adaptor;

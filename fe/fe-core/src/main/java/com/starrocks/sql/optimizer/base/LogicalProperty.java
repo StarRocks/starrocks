@@ -18,6 +18,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.optimizer.ExpressionContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
@@ -42,6 +43,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalViewScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.logical.MockOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.statistics.StatisticsCalcUtils;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -96,6 +98,12 @@ public class LogicalProperty implements Property {
         usedCTEs = other.usedCTEs;
     }
 
+    public LogicalProperty withReboundScan(LogicalOlapScanOperator scan, List<Long> tabletIds) {
+        LogicalProperty rebound = new LogicalProperty(this);
+        rebound.oneTabletProperty = OneTabletProperty.forOlapScan(scan, tabletIds);
+        return rebound;
+    }
+
     public void derive(ExpressionContext expressionContext) {
         LogicalOperator op = (LogicalOperator) expressionContext.getOp();
         outputColumns = op.getOutputColumns(expressionContext);
@@ -144,6 +152,28 @@ public class LogicalProperty implements Property {
             this.bucketColumns = bucketColumns;
         }
 
+        private static OneTabletProperty forOlapScan(LogicalOlapScanOperator scan, List<Long> tabletIds) {
+            if (tabletIds == null || tabletIds.size() > 1) {
+                return notSupport();
+            }
+            ConnectContext connectContext = ConnectContext.get();
+            long maxTabletRows = connectContext == null ? -1
+                    : connectContext.getSessionVariable().getOneTabletOptMaxTabletRows();
+            if (Utils.isSelectedSingleTabletTooLarge(scan.getTable(), scan.getSelectedIndexMetaId(),
+                    scan.getSelectedPartitionId(), tabletIds, maxTabletRows)
+                    && !StatisticsCalcUtils.isSmallSingleTabletRange(scan, maxTabletRows)) {
+                return notSupport();
+            }
+            Set<String> distributionColumnNames = scan.getTable().getDistributionColumnNames();
+            List<ColumnRefOperator> bucketColumns = Lists.newArrayList();
+            for (Map.Entry<ColumnRefOperator, Column> entry : scan.getColRefToColumnMetaMap().entrySet()) {
+                if (distributionColumnNames.contains(entry.getValue().getName())) {
+                    bucketColumns.add(entry.getKey());
+                }
+            }
+            return supportWithoutChangeDistribution(new ColumnRefSet(bucketColumns));
+        }
+
         private static OneTabletProperty supportButChangeDistribution(ColumnRefSet bucketColumns) {
             return new OneTabletProperty(true, false, bucketColumns);
         }
@@ -176,19 +206,8 @@ public class LogicalProperty implements Property {
 
         @Override
         public OneTabletProperty visitLogicalTableScan(LogicalScanOperator node, ExpressionContext context) {
-            if (node instanceof LogicalOlapScanOperator) {
-                LogicalOlapScanOperator olapScanOperator = (LogicalOlapScanOperator) node;
-                if (olapScanOperator.getSelectedTabletId() != null && olapScanOperator.getSelectedTabletId().size() <= 1) {
-                    Set<String> distributionColumnNames = node.getTable().getDistributionColumnNames();
-                    List<ColumnRefOperator> bucketColumns = Lists.newArrayList();
-                    for (Map.Entry<ColumnRefOperator, Column> entry : node.getColRefToColumnMetaMap().entrySet()) {
-                        if (distributionColumnNames.contains(entry.getValue().getName())) {
-                            bucketColumns.add(entry.getKey());
-                        }
-                    }
-                    return OneTabletProperty.supportWithoutChangeDistribution(new ColumnRefSet(bucketColumns));
-                }
-                return OneTabletProperty.notSupport();
+            if (node instanceof LogicalOlapScanOperator scan) {
+                return OneTabletProperty.forOlapScan(scan, scan.getSelectedTabletId());
             } else if (node instanceof LogicalMysqlScanOperator || node instanceof LogicalJDBCScanOperator) {
                 return OneTabletProperty.supportWithoutChangeDistribution(new ColumnRefSet());
             }

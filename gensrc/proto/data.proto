@@ -39,6 +39,22 @@ option java_package = "com.starrocks.proto";
 
 import "types.proto";
 
+// Observed statistics of completed AI tasks. Usage counts distinguish unreported tokens from reported zero.
+message AIExecutionStatisticsPB {
+    optional int64 task_count = 1;
+    optional int64 request_count = 2;
+    optional int64 retry_count = 3;
+    optional int64 timeout_count = 4;
+    optional int64 error_count = 5;
+    optional int64 http_time_ns = 6;
+    optional int64 prompt_tokens = 7;
+    optional int64 completion_tokens = 8;
+    optional int64 total_tokens = 9;
+    optional int64 prompt_usage_count = 10;
+    optional int64 completion_usage_count = 11;
+    optional int64 total_usage_count = 12;
+}
+
 message PQueryStatistics {
     optional int64 scan_rows = 1;
     optional int64 scan_bytes = 2;
@@ -51,12 +67,25 @@ message PQueryStatistics {
     repeated NodeExecStatsItemPB node_exec_stats_items = 11;
     optional int64 read_local_cnt = 12;
     optional int64 read_remote_cnt = 13;
+    optional AIExecutionStatisticsPB ai_statistics = 14;
+    // Read counters of each scan node, keyed by plan node id, for the audit log.
+    repeated PerScanStatsItemPB per_scan_stats_items = 15;
 }
 
 message QueryStatisticsItemPB {
     optional int64 scan_rows = 1;
     optional int64 scan_bytes = 2;
     optional int64 table_id = 3;
+}
+
+// A counter is set only when the scan tracks it; an unset counter does not apply to the scan.
+message PerScanStatsItemPB {
+    optional int32 plan_node_id = 1;
+    optional int64 physical_rows_read = 2;
+    optional int64 logical_rows_read = 3;
+    optional int64 output_rows = 4;
+    optional int64 remote_bytes = 5;
+    optional int64 cache_bytes = 6;
 }
 
 message NodeExecStatsItemPB {
@@ -138,4 +167,7 @@ message SegmentPB {
     // for index
     optional int64 seg_index_data_size = 30;
     repeated SegmentIndexPB seg_indexes = 31;
+    // Bytes of standalone index files (e.g. the vector index .vi) that are counted in
+    // index_size but are not part of the segment file described by data_size.
+    optional int64 standalone_index_size = 32;
 };

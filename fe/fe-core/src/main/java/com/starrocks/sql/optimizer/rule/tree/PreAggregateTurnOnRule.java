@@ -100,9 +100,43 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             return null;
         }
 
+        // The aggregate above a set operation refers to the set operation's own output columns, so nothing
+        // it records applies to the scans of a branch. All branches also used to share the one mutable
+        // context: an aggregate in one branch ("Only save the recently aggregate") stayed in it for the next
+        // branch, and a constant GROUP BY there switched pre-aggregation on for a scan of a UNIQUE / AGGREGATE
+        // KEY table that nothing aggregates, which then returned unmerged row versions. Each branch starts
+        // from an empty context, so only an aggregate inside that branch can turn pre-aggregation on.
+        @Override
+        public Void visitPhysicalUnion(OptExpression optExpression, PreAggregationContext context) {
+            return visitSetOperation(optExpression);
+        }
+
+        @Override
+        public Void visitPhysicalExcept(OptExpression optExpression, PreAggregationContext context) {
+            return visitSetOperation(optExpression);
+        }
+
+        @Override
+        public Void visitPhysicalIntersect(OptExpression optExpression, PreAggregationContext context) {
+            return visitSetOperation(optExpression);
+        }
+
+        private Void visitSetOperation(OptExpression optExpression) {
+            optExpression.getInputs().forEach(o -> process(o, new PreAggregationContext()));
+            return null;
+        }
+
         public Void process(OptExpression opt, PreAggregationContext context) {
             if (opt.getOp().getProjection() != null) {
                 rewriteProject(opt, context);
+            }
+
+            // A limit below the aggregation (LIMIT, TOP-N, or a limit pushed into an exchange, a projection or the
+            // scan itself) decides which rows reach the aggregation. With pre-aggregation on, the unmerged versions
+            // of one key are separate rows, so they take places in the limit that other keys should have taken.
+            // An aggregation resets this: its own limit applies to its output, not to the rows it reads.
+            if (opt.getOp().hasLimit()) {
+                context.notPreAggregationReason = "Has limit between aggregation and scan";
             }
 
             opt.getOp().accept(this, opt, context);
@@ -135,8 +169,17 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             context.groupings =
                     aggregate.getGroupBys().stream().map(ScalarOperator::clone).collect(Collectors.toList());
             context.notPreAggregationJoin = false;
+            context.notPreAggregationReason = null;
 
             return process(optExpression.inputAt(0), context);
+        }
+
+        // A window function computes its result over the rows the scan returns, and a filter or a limit above it can
+        // drop rows by that result. Unmerged versions of one key would be counted as separate rows.
+        @Override
+        public Void visitPhysicalAnalytic(OptExpression optExpression, PreAggregationContext context) {
+            context.notPreAggregationReason = "Has window function between aggregation and scan";
+            return visit(optExpression, context);
         }
 
         @Override
@@ -162,6 +205,11 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
 
             if (context.aggregations.isEmpty() && context.groupings.isEmpty()) {
                 scan.setTurnOffReason("None aggregate function");
+                return null;
+            }
+
+            if (context.notPreAggregationReason != null) {
+                scan.setTurnOffReason(context.notPreAggregationReason);
                 return null;
             }
             // check has value conjunct
@@ -339,6 +387,25 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
                                                 Column column,
                                                 PhysicalOlapScanOperator scan) {
             String queryAggFuncName = queryAggFunc.getFnName();
+            if (column.getAggregationType() == null) {
+                // A scan column without an aggregation type is not a stored column of this table. The JSON
+                // subfield pushdown adds a synthetic column per `get_json_xxx(col, '<constant path>')` to the
+                // scan, and a derived subfield carries no aggregation semantics of its own -- nothing can be
+                // pre-aggregated through it, so turn pre-aggregation off. Reading the missing type instead
+                // threw, and the raw NullPointerException reached the client as ERROR 1064 for every
+                // aggregate over a JSON subfield of an AGGREGATE KEY table. Key columns never get here; they
+                // are handled by the caller.
+                scan.setTurnOffReason("Column " + column.getName() + " has no aggregate type");
+                return true;
+            }
+            // A DISTINCT aggregate must see the merged values: two unmerged parts of one SUM value (10 and 11
+            // for a stored 21) are different values to it. Only MAX / MIN give the same answer either way.
+            if (queryAggFunc.isDistinct() && !FunctionSet.MAX.equalsIgnoreCase(queryAggFuncName) &&
+                    !FunctionSet.MIN.equalsIgnoreCase(queryAggFuncName)) {
+                scan.setTurnOffReason("Aggregate function " + queryAggFuncName.toUpperCase() +
+                        " with DISTINCT needs merged values");
+                return true;
+            }
             if (FunctionSet.HLL_UNION_AGG.equalsIgnoreCase(queryAggFuncName) ||
                     FunctionSet.HLL_RAW_AGG.equalsIgnoreCase(queryAggFuncName)) {
                 return false;
@@ -459,6 +526,8 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
     public static class PreAggregationContext {
         // Indicates that a pre-aggregation can not be turned on below the join
         public boolean notPreAggregationJoin = false;
+        // Why pre-aggregation can not be turned on below an operator between the aggregation and the scan, or null
+        public String notPreAggregationReason = null;
         public List<ScalarOperator> aggregations = Lists.newArrayList();
         public List<ScalarOperator> groupings = Lists.newArrayList();
         public List<ScalarOperator> joinPredicates = Lists.newArrayList();

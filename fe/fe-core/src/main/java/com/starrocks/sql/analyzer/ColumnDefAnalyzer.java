@@ -27,6 +27,7 @@ import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
+import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
@@ -58,6 +59,8 @@ import java.util.Set;
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
 
 public class ColumnDefAnalyzer {
+    public static final String ADDED_NATIVE_GEO_REQUIRES_NULLABLE = "Added native GEO value columns must be nullable";
+
     private static final Set<String> CHARSET_NAMES;
 
     static {
@@ -66,7 +69,27 @@ public class ColumnDefAnalyzer {
         CHARSET_NAMES.add("gbk");
     }
 
+    static void validateNativeGeoColumn(ColumnDef column, boolean internalOlap, KeysType keysType) {
+        if (!internalOlap) {
+            throw new SemanticException("Native GEO columns require an internal OLAP table", column.getPos());
+        }
+        if (keysType != KeysType.DUP_KEYS) {
+            throw new SemanticException("Native GEO columns require a DUPLICATE KEY table", column.getPos());
+        }
+        if (column.isGeneratedColumn()) {
+            throw new SemanticException("Generated columns cannot have a native GEO type", column.getPos());
+        }
+        ColumnDef.DefaultValueDef defaultValue = column.getDefaultValueDef();
+        if (defaultValue.isSet && defaultValue != ColumnDef.DefaultValueDef.NULL_DEFAULT_VALUE) {
+            throw new SemanticException("Native GEO columns only support DEFAULT NULL", column.getPos());
+        }
+    }
+
     public static void analyze(ColumnDef columnDef, boolean isOlap) throws AnalysisException {
+        analyze(columnDef, isOlap, false);
+    }
+
+    static void analyze(ColumnDef columnDef, boolean isOlap, boolean allowNativeGeo) throws AnalysisException {
         final String name = columnDef.getName();
         final TypeDef typeDef = columnDef.getTypeDef();
         final Boolean isPartitionColumn = columnDef.isPartitionColumn();
@@ -85,6 +108,9 @@ public class ColumnDefAnalyzer {
             throw new AnalysisException("No column name or column type in column definition");
         }
         FeNameFormat.checkColumnName(name, isPartitionColumn);
+        if (isOlap) {
+            FeNameFormat.checkVirtualColumnNameNotUsed(name);
+        }
 
         // When string type length is not assigned, it needs to be assigned to 1.
         if (typeDef.getType().isScalarType()) {
@@ -126,9 +152,22 @@ public class ColumnDefAnalyzer {
             typeDef.setType(extendedPrecision(typeDef.getType(), Config.enable_legacy_compatibility_for_replication));
         }
 
-        TypeDefAnalyzer.analyze(typeDef);
+        TypeDefAnalyzer.analyze(typeDef, true, allowNativeGeo);
 
         Type type = typeDef.getType();
+
+        // VARIANT is only an internal representation for reading external catalogs (e.g. Iceberg);
+        // it has no native storage write path, so an OLAP column containing VARIANT -- at the top
+        // level or nested inside ARRAY/MAP/STRUCT -- is accepted by DDL but aborts the BE on the
+        // first insert. ChunkFactory::column_from_field recurses into sub-fields and
+        // field_type_dispatch_column still hits its default LOG(FATAL) for TYPE_VARIANT, so a nested
+        // VARIANT crashes the node just like a top-level one. Reject any contained VARIANT at DDL for
+        // native tables; external engines keep using it for reads (their schema does not go through
+        // this OLAP column validation).
+        if (isOlap && type.containsVariant()) {
+            throw new AnalysisException(
+                    String.format("VARIANT is not supported as a column type for OLAP tables: column '%s'", name));
+        }
 
         if (isKey && isOlap && !type.canDistributedBy()) {
             if (type.isFloatingPointType()) {

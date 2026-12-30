@@ -22,10 +22,62 @@ public class Partition implements PartitionInfo {
     private final long modifiedTime;
     private final long version;
     private int specId;
+    // Row counts from the Iceberg PARTITIONS metadata table. recordCount is the pre-delete live-data-file row
+    // count; the delete counts track rows logically removed by MOR delete files. -1 means unknown (metadata
+    // did not carry it). Used by bounded-cost statistics collection to extrapolate a truncated sample back to
+    // the full partition, and to gate that extrapolation when deletes make record_count unreliable as a
+    // live-row total (see IcebergPartitionTraits#getPartitionRowCounts).
+    private long recordCount = -1;
+    private long positionDeleteRecordCount = -1;
+    private long equalityDeleteRecordCount = -1;
+    // Live data files and their total size, also from the PARTITIONS table; -1 when unknown. Lets statistics
+    // collection size a query covering several partitions against the scan caps before it runs.
+    private long dataFileCount = -1;
+    private long dataFileSizeInBytes = -1;
 
     @Override
     public long getModifiedTime() {
         return modifiedTime;
+    }
+
+    public long getRecordCount() {
+        return recordCount;
+    }
+
+    public void setRecordCount(long recordCount) {
+        this.recordCount = recordCount;
+    }
+
+    public long getPositionDeleteRecordCount() {
+        return positionDeleteRecordCount;
+    }
+
+    public void setPositionDeleteRecordCount(long positionDeleteRecordCount) {
+        this.positionDeleteRecordCount = positionDeleteRecordCount;
+    }
+
+    public long getEqualityDeleteRecordCount() {
+        return equalityDeleteRecordCount;
+    }
+
+    public void setEqualityDeleteRecordCount(long equalityDeleteRecordCount) {
+        this.equalityDeleteRecordCount = equalityDeleteRecordCount;
+    }
+
+    public long getDataFileCount() {
+        return dataFileCount;
+    }
+
+    public void setDataFileCount(long dataFileCount) {
+        this.dataFileCount = dataFileCount;
+    }
+
+    public long getDataFileSizeInBytes() {
+        return dataFileSizeInBytes;
+    }
+
+    public void setDataFileSizeInBytes(long dataFileSizeInBytes) {
+        this.dataFileSizeInBytes = dataFileSizeInBytes;
     }
 
     @Override

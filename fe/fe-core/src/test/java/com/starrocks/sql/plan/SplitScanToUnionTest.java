@@ -146,7 +146,9 @@ class SplitScanToUnionTest extends DistributedEnvPlanTestBase {
         sql = "select * from orders where O_CUSTKEY in (1, 100, 1000, 2000) or O_COMMENT in ('a', 'b')";
         arguments = Arguments.of(sql, ImmutableList.of("UNION",
                 "PREDICATES: 12: O_CUSTKEY IN (1, 100, 1000, 2000)",
-                "PREDICATES: 29: O_COMMENT IN ('a', 'b'), 22: O_CUSTKEY NOT IN (1, 100, 1000, 2000)"));
+                "PREDICATES: DictDecode(32: O_COMMENT, [<place-holder> IN ('a', 'b')]), " +
+                        "22: O_CUSTKEY NOT IN (1, 100, 1000, 2000)",
+                "5:Decode"));
         list.add(arguments);
 
         sql = "select * from orders where O_CUSTKEY in " + generateMultipleValues(2048);
@@ -162,28 +164,37 @@ class SplitScanToUnionTest extends DistributedEnvPlanTestBase {
         sql =
                 "select * from orders where (O_ORDERKEY < 1 and O_CLERK = 'a') or (O_COMMENT = 'c' and O_CUSTKEY <=> null)";
         arguments = Arguments.of(sql, ImmutableList.of("UNION",
-                "PREDICATES: 19: O_COMMENT = 'c', 12: O_CUSTKEY <=> NULL",
-                "PREDICATES: 21: O_ORDERKEY < 1, 27: O_CLERK = 'a', NOT ((29: O_COMMENT = 'c') AND (22: O_CUSTKEY <=> NULL))"));
+                "PREDICATES: DictDecode(31: O_COMMENT, [<place-holder> = 'c']), 12: O_CUSTKEY <=> NULL",
+                "PREDICATES: 21: O_ORDERKEY < 1, 27: O_CLERK = 'a', " +
+                        "NOT ((DictDecode(32: O_COMMENT, [<place-holder> = 'c'])) AND (22: O_CUSTKEY <=> NULL))"));
         list.add(arguments);
 
         sql = "select * from orders where ((O_COMMENT = 'c' and O_CUSTKEY in (1, 100, 1000)) " +
                 "or (O_CLERK = 'a')) or (O_ORDERKEY in (200, 300))";
         arguments = Arguments.of(sql, ImmutableList.of("UNION",
-                "PREDICATES: 19: O_COMMENT = 'c', 12: O_CUSTKEY IN (1, 100, 1000)",
-                "PREDICATES: 21: O_ORDERKEY IN (200, 300), NOT ((29: O_COMMENT = 'c') AND (22: O_CUSTKEY IN (1, 100, 1000)))",
-                "PREDICATES: 37: O_CLERK = 'a', NOT ((39: O_COMMENT = 'c') AND (32: O_CUSTKEY IN (1, 100, 1000))), " +
+                "PREDICATES: DictDecode(41: O_COMMENT, [<place-holder> = 'c']), 12: O_CUSTKEY IN (1, 100, 1000)",
+                "PREDICATES: 21: O_ORDERKEY IN (200, 300), " +
+                        "NOT ((DictDecode(42: O_COMMENT, [<place-holder> = 'c'])) AND (22: O_CUSTKEY IN (1, 100, 1000)))",
+                "PREDICATES: 37: O_CLERK = 'a', " +
+                        "NOT ((DictDecode(43: O_COMMENT, [<place-holder> = 'c'])) AND (32: O_CUSTKEY IN (1, 100, 1000))), " +
                         "31: O_ORDERKEY NOT IN (200, 300)"));
         list.add(arguments);
 
         sql = "select max(p_type) from part where p_name = 'a' or p_size = 1 group by p_name";
-        arguments = Arguments.of(sql, ImmutableList.of("UNION", "8:Decode", "4:Decode"));
+        // the dict column stays encoded through the UNION and is decoded once above the aggregation
+        arguments = Arguments.of(sql, ImmutableList.of("UNION", "11:Decode",
+                "PREDICATES: DictDecode(32: P_NAME, [<place-holder> = 'a'])",
+                "PREDICATES: 27: P_SIZE = 1, DictDecode(34: P_NAME, [<place-holder> != 'a'])"));
         list.add(arguments);
 
         sql = "select max(p_type) from part left semi join (" +
                 "select * from orders where O_COMMENT != 'c' and (O_CUSTKEY in (1, 100, 1000) or O_CLERK = 'a' )" +
                 " " +
                 ") t on p_size = O_ORDERKEY where p_type > 'a' and (p_name = 'a' or p_size = 1)";
-        arguments = Arguments.of(sql, ImmutableList.of("UNION", "4:Decode", "8:Decode"));
+        arguments = Arguments.of(sql, ImmutableList.of("UNION", "21:Decode",
+                "PREDICATES: DictDecode(62: P_NAME, [<place-holder> = 'a']), " +
+                        "DictDecode(63: P_TYPE, [<place-holder> > 'a'])",
+                "PREDICATES: 23: O_CUSTKEY IN (1, 100, 1000), DictDecode(66: O_COMMENT, [<place-holder> != 'c'])"));
         list.add(arguments);
 
         return list.stream();

@@ -4,6 +4,16 @@
 # There're several ENV variables used in the BE entrypoint script:
 # * COREDUMP_ENABLED: when it's set to true and BE process is crashed, a coredump is generated and the BE process would be restarted;
 # * DEBUG_MODE: when it's set to true, BE process is restarted always;
+# * BE_RESTART_WAIT_SECONDS: restart delay in seconds, defaults to 5;
+# Without COREDUMP_ENABLED and DEBUG_MODE (production mode), this script replaces itself with the BE process.
+
+# Kubernetes and `docker stop` send SIGTERM to the container's PID 1 only, and a PID 1 that has no handler for it
+# drops it. When an init launched this script (the tini ENTRYPOINT of the image, `docker run --init`), the init is
+# PID 1 and passes SIGTERM on, so nothing is done here. The StarRocks operator, however, runs this script as the
+# container command, which bypasses the ENTRYPOINT and leaves this script as PID 1: restart it under tini then.
+if [[ $$ -eq 1 && -x /usr/bin/tini-static ]] ; then
+    exec /usr/bin/tini-static -- /bin/bash "$0" "$@"
+fi
 
 HOST_TYPE=${HOST_TYPE:-"IP"}
 FE_QUERY_PORT=${FE_QUERY_PORT:-9030}
@@ -21,6 +31,30 @@ BE_CONFIG=$STARROCKS_HOME/conf/be.conf
 log_stderr()
 {
     echo "[`date`] $@" >&2
+}
+
+check_restart_configuration()
+{
+    if [[ "$COREDUMP_ENABLED" == "true" ]]; then
+        local missing_dependencies=()
+        for dependency in inotifywait pigz rclone; do
+            if ! command -v "$dependency" >/dev/null 2>&1; then
+                missing_dependencies+=("$dependency")
+            fi
+        done
+
+        if [[ ${#missing_dependencies[@]} -ne 0 ]]; then
+            log_stderr "COREDUMP_ENABLED=true requires these commands: ${missing_dependencies[*]}"
+            return 1
+        fi
+    fi
+
+    if [[ ("$COREDUMP_ENABLED" == "true" || "$DEBUG_MODE" == "true") && ! "$BE_RESTART_WAIT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+        log_stderr "BE_RESTART_WAIT_SECONDS must be a positive integer, got: $BE_RESTART_WAIT_SECONDS"
+        return 1
+    fi
+
+    return 0
 }
 
 update_conf_from_configmap()
@@ -109,6 +143,9 @@ if [[ "x$svc_name" == "x" ]] ; then
     exit 1
 fi
 
+BE_RESTART_WAIT_SECONDS=${BE_RESTART_WAIT_SECONDS:-5}
+check_restart_configuration || exit $?
+
 update_conf_from_configmap
 collect_env_info
 add_self $svc_name || exit $?
@@ -116,7 +153,7 @@ log_stderr "run start_be.sh"
 
 if [[ "$COREDUMP_ENABLED" == "true" ]]; then
   # start inotifywait loop daemon to monitor core dump generation
-  $STARROCKS_ROOT/upload_coredump.sh &
+  "$STARROCKS_ROOT/upload_coredump.sh" &
 fi
 
 
@@ -126,6 +163,13 @@ if [[ "x$LOG_CONSOLE" == "x1" ]] ; then
     addition_args="--logconsole"
 fi
 
+if [[ "$DEBUG_MODE" != "true" && "$COREDUMP_ENABLED" != "true" ]]; then
+  # Production mode: replace this script with the BE process (start_be.sh execs starrocks_be), so that the
+  # SIGTERM sent to the container reaches starrocks_be and stops it gracefully.
+  exec $STARROCKS_HOME/bin/start_be.sh $addition_args
+fi
+
+# Debug and troubleshooting mode: keep this script running to restart the BE process.
 while true; do
   $STARROCKS_HOME/bin/start_be.sh $addition_args
   ret=$?
@@ -159,7 +203,6 @@ while true; do
   echo "Restarting starrocks_be ..."
 
   # Wait for a few seconds before restarting
-  sleep_interval=${BE_RESTART_WAIT_SECONDS:-5}
-  echo "wait for $sleep_interval seconds ..."
-  sleep $sleep_interval
+  echo "wait for $BE_RESTART_WAIT_SECONDS seconds ..."
+  sleep "$BE_RESTART_WAIT_SECONDS"
 done

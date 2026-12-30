@@ -14,10 +14,12 @@
 
 """Tests for SQL normalization functions."""
 
+from sqlalchemy.testing import fixtures
+
 from starrocks.common.utils import TableAttributeNormalizer
 
 
-class TestStripIdentifierBackticks:
+class StripIdentifierBackticksTest(fixtures.TestBase):
     """Test the _strip_identifier_backticks function."""
 
     def test_simple_backtick_removal(self):
@@ -96,7 +98,7 @@ class TestStripIdentifierBackticks:
         assert result == expected
 
 
-class TestNormalizeSQL:
+class NormalizeSQLTest(fixtures.TestBase):
     """Test the normalize_sql function (which uses _strip_identifier_backticks)."""
 
     def test_full_normalization(self):
@@ -131,9 +133,35 @@ class TestNormalizeSQL:
     def test_whitespace_normalization(self):
         """Test whitespace collapse and trimming."""
         sql = "  SELECT   `id`  ,  `name`   FROM   `users`  "
+        # normalize_sql collapses runs of whitespace but no longer canonicalizes comma
+        # spacing (that is sqlglot's job now), so the spaces around the comma survive as
+        # single spaces.
         expected = "select id , name from users"
         result = TableAttributeNormalizer.normalize_sql(sql)
         assert result == expected
+
+    def test_comment_marker_inside_string_literal_preserved(self):
+        """A '--' inside a string literal is data, not a comment, and must survive.
+
+        Regression: the comment-stripping regex truncated the literal (and left it
+        unterminated), so SELECT 'x -- foo' and SELECT 'x -- bar' normalized to the
+        same text — silently missing a real view definition change.
+        """
+        a = TableAttributeNormalizer.normalize_sql("select 'x -- foo' as c from t")
+        b = TableAttributeNormalizer.normalize_sql("select 'x -- bar' as c from t")
+        assert a != b
+        assert a == "select 'x -- foo' as c from t"
+
+    def test_whitespace_inside_string_literal_preserved(self):
+        """Runs of whitespace inside a string literal must not be collapsed.
+
+        Regression: the whitespace-collapse regex ran over the whole string, so
+        SELECT 'a   b' and SELECT 'a b' normalized to the same text.
+        """
+        a = TableAttributeNormalizer.normalize_sql("select 'a   b' as c from t")
+        b = TableAttributeNormalizer.normalize_sql("select 'a b' as c from t")
+        assert a != b
+        assert a == "select 'a   b' as c from t"
 
     def test_none_input(self):
         """Test None input handling."""
@@ -153,7 +181,7 @@ class TestNormalizeSQL:
         assert result == expected
 
 
-class TestStarRocksSpecificScenarios:
+class StarRocksSpecificScenariosTest(fixtures.TestBase):
     """Test scenarios specific to StarRocks SQL patterns."""
 
     def test_distribution_clause(self):
@@ -193,7 +221,7 @@ class TestStarRocksSpecificScenarios:
         assert result == expected
 
 
-class TestRealCases():
+class RealCasesTest(fixtures.TestBase):
     """Test real cases."""
 
     def test_real_case_01(self):

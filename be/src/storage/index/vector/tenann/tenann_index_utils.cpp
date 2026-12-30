@@ -147,14 +147,31 @@ StatusOr<tenann::IndexMeta> get_vector_meta(const std::shared_ptr<TabletIndex>& 
 
     // support dynamic setting of query parameters
     for (const auto& entry : query_params) {
-        if (entry.first == starrocks::index::vector::RANGE_SEARCH_CONFIDENCE) {
-            meta.search_params()[entry.first] = std::stof(entry.second.c_str());
+        // tenann reads HNSW's ef as "efSearch", but ann_params spells it "efsearch" (as the index property does), and
+        // the reader factory already treats any casing as the user setting ef. Store it under tenann's key: a raw
+        // "efsearch" entry is never read, so the search would silently keep the index default.
+        const std::string& key = boost::iequals(entry.first, starrocks::index::vector::EF_SEARCH)
+                                         ? starrocks::index::vector::EF_SEARCH
+                                         : entry.first;
+        if (key == starrocks::index::vector::RANGE_SEARCH_CONFIDENCE) {
+            meta.search_params()[key] = std::stof(entry.second.c_str());
         } else {
-            meta.search_params()[entry.first] = std::atoi(entry.second.c_str());
+            meta.search_params()[key] = std::atoi(entry.second.c_str());
         }
     }
 
     return meta;
+}
+
+std::string resolve_vector_index_cosine_backend(const tenann::IndexMeta& meta) {
+    if (meta.index_type() == tenann::IndexType::kFaissHnsw) {
+        const int quantizer = meta.index_params().value(index::vector::QUANTIZER,
+                                                        static_cast<int>(tenann::ScalarQuantizerType::kFlat));
+        if (quantizer != static_cast<int>(tenann::ScalarQuantizerType::kFlat)) {
+            return "inner_product";
+        }
+    }
+    return config::vector_index_cosine_backend;
 }
 
 int compute_adaptive_ef_search(int user_ef, int query_k, size_t segment_num_rows) {

@@ -1,17 +1,18 @@
 ---
 displayed_sidebar: docs
 description: "展示所有或指定异步物化视图的信息。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # SHOW MATERIALIZED VIEWS
 
 ## 功能
 
-展示所有或指定异步物化视图信息。该语句从 3.0 版本开始更名为 SHOW MATERIALIZED VIEWS，之前版本为 SHOW MATERIALIZED VIEW。
+展示所有或指定物化视图的信息。该语句从 3.0 版本开始更名为 SHOW MATERIALIZED VIEWS，之前版本为 SHOW MATERIALIZED VIEW。
 
 > **注意**
 >
-> 该命令当前仅针对异步物化视图生效。针对同步物化视图您可以通过 [SHOW ALTER MATERIALIZED VIEW](SHOW_ALTER_MATERIALIZED_VIEW.md) 命令查看当前数据库中同步物化视图的构建状态。
+> 如需查看当前数据库中同步物化视图的构建状态，可以使用 [SHOW ALTER MATERIALIZED VIEW](SHOW_ALTER_MATERIALIZED_VIEW.md) 命令。
 > 该操作不需要权限。
 
 ## 语法
@@ -48,8 +49,8 @@ WHERE NAME { = "mv_name" | LIKE "mv_name_matcher"}
 | database_name              | 物化视图所属的数据库名称。                                     |
 | name                       | 物化视图名称。                                               |
 | refresh_type               | 物化视图的更新方式，有效值：`SYNC`（同步物化视图）和 `ASYNC`（异步物化视图，无论以何种方式触发刷新）。   |
-| is_active                  | 物化视图状态是否为 active。有效值：`true` 和 `false`。          |
-| inactive_reason            | 物化视图失效的原因。                                          |
+| is_active                  | 物化视图状态是否为 active。有效值：`true` 和 `false`。同步物化视图的定义已变化，或按基表当前的表结构无法解析时，该值为 `false`，详见 [CREATE MATERIALIZED VIEW](CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability)。 |
+| inactive_reason            | 物化视图失效的原因。同步物化视图的取值示例：`the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`。 |
 | partition_type             | 物化视图的分区类型，包括 RANGE 和 UNPARTITIONED。|
 | task_id                    | 物化视图的刷新任务 ID。                                       |
 | task_name                  | 物化视图的刷新任务名称。                                       |
@@ -73,7 +74,7 @@ WHERE NAME { = "mv_name" | LIKE "mv_name_matcher"}
 | last_refresh_job_id        | 最近一次刷新任务的作业 ID。                                     |
 | last_refresh_time          | 物化视图已反映基表更新的最新时间。                              |
 | warehouse                  | 异步物化视图执行刷新任务所使用的 warehouse 名称。在存算一体模式下，或对于同步（rollup）物化视图，该值为空。 |
-| refresh_mode               | 异步物化视图配置的刷新模式。有效值：`PCT`（分区变更跟踪，仅刷新发生变更的分区）、`INCREMENTAL`（增量视图维护）和 `AUTO`。对于同步物化视图为空。 |
+| refresh_mode               | 异步物化视图配置的刷新模式。有效值：`PCT`（分区变更跟踪，仅刷新发生变更的分区）和 `INCREMENTAL`（增量视图维护）。对于同步物化视图为空。 |
 | refresh_trigger            | 刷新的触发方式。有效值：`NONE`（同步物化视图）、`MANUAL`（仅通过 REFRESH MATERIALIZED VIEW 触发）、`SCHEDULED`（周期性触发，通过 EVERY 间隔）和 `ON_BASE_TABLE_CHANGE`（基表导入或变更时自动触发）。 |
 | refresh_policy             | 可读的刷新策略。有效值：`NONE`、`MANUAL`、`ON_BASE_TABLE_CHANGE`，或形如 `START("yyyy-MM-dd HH:mm:ss") EVERY(INTERVAL n unit)` 的调度（仅当定义了起始时间时才包含 `START` 子句）。 |
 | resource_group             | 物化视图刷新任务所使用的资源组（来自物化视图的 `resource_group` 属性）。未设置时默认为 `default_mv_wg`。 |

@@ -35,15 +35,19 @@
 package com.starrocks.catalog;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.SqlCredentialRedactor;
+import com.starrocks.persist.proto.TablePB;
+import com.starrocks.persist.proto.ViewPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import org.apache.logging.log4j.LogManager;
@@ -106,6 +110,33 @@ public class View extends Table {
         super(id, name, type, schema);
     }
 
+    @Override
+    protected void fillProtoVariant(TablePB.Builder builder) {
+        ViewPB.Builder view = ViewPB.newBuilder().setSqlMode(sqlMode).setSecurity(security);
+        if (originalViewDef != null) {
+            view.setOriginalViewDef(originalViewDef);
+        }
+        if (inlineViewDef != null) {
+            view.setInlineViewDef(inlineViewDef);
+        }
+        builder.setView(view);
+    }
+
+    void fillFromVariantProto(ViewPB pb) {
+        if (pb.hasOriginalViewDef()) {
+            originalViewDef = pb.getOriginalViewDef();
+        }
+        if (pb.hasInlineViewDef()) {
+            inlineViewDef = pb.getInlineViewDef();
+        }
+        if (pb.hasSqlMode()) {
+            sqlMode = pb.getSqlMode();
+        }
+        if (pb.hasSecurity()) {
+            security = pb.getSecurity();
+        }
+    }
+
     public QueryStatement getQueryStatement() throws StarRocksPlannerException {
         Preconditions.checkNotNull(inlineViewDef);
         ParseNode node;
@@ -124,7 +155,18 @@ public class View extends Table {
                     "is not a query statement", name), ErrorType.INTERNAL_ERROR);
         }
 
-        return (QueryStatement) node;
+        QueryStatement query = (QueryStatement) node;
+        if (!isConnectorView()) {
+            // The definition leaves out no catalog but the internal one, see TableName#toSql. Without it the name would
+            // be looked up in the current catalog of the session that reads the view.
+            for (TableRelation relation : AnalyzerUtils.collectTableRelations(query)) {
+                TableName name = relation.getName();
+                if (Strings.isNullOrEmpty(name.getCatalog()) && !Strings.isNullOrEmpty(name.getDb())) {
+                    name.setCatalog(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME);
+                }
+            }
+        }
+        return query;
     }
 
     public void setInlineViewDefWithSqlMode(String inlineViewDef, long sqlMode) {

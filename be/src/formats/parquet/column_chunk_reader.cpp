@@ -34,12 +34,14 @@
 namespace starrocks::parquet {
 
 ColumnChunkReader::ColumnChunkReader(level_t max_def_level, level_t max_rep_level, int32_t type_length,
-                                     const tparquet::ColumnChunk* column_chunk, const ColumnReaderOptions& opts)
+                                     const tparquet::ColumnChunk* column_chunk, const ColumnReaderOptions& opts,
+                                     int16_t column_ordinal)
         : _max_def_level(max_def_level),
           _max_rep_level(max_rep_level),
           _type_length(type_length),
           _chunk_metadata(column_chunk),
           _opts(opts),
+          _column_ordinal(column_ordinal),
           _def_level_decoder(&opts.stats->level_decode_ns),
           _rep_level_decoder(&opts.stats->level_decode_ns) {
     if (_chunk_metadata->meta_data.__isset.statistics && _chunk_metadata->meta_data.statistics.__isset.null_count &&
@@ -60,7 +62,9 @@ Status ColumnChunkReader::init(int chunk_size) {
     int64_t size = metadata().total_compressed_size;
     int64_t num_values = metadata().num_values;
     _stream = _opts.file->stream().get();
-    _page_reader = std::make_unique<PageReader>(_stream, start_offset, size, num_values, _opts, metadata().codec);
+    _page_reader = std::make_unique<PageReader>(_stream, start_offset, size, num_values, _opts, metadata().codec,
+                                                _column_ordinal);
+    _page_reader->set_has_dictionary_page(metadata().__isset.dictionary_page_offset);
 
     // seek to the first page
     RETURN_IF_ERROR(_page_reader->seek_to_offset(start_offset));
@@ -190,6 +194,10 @@ Status ColumnChunkReader::_parse_data_page(tparquet::PageType::type page_type) {
         encoding = tparquet::Encoding::RLE_DICTIONARY;
     }
 
+    if (encoding == tparquet::Encoding::RLE_DICTIONARY && _dict_page_deferred && !_dict_page_parsed) {
+        RETURN_IF_ERROR(_load_deferred_dict_page());
+    }
+
     _cur_decoder = _decoders[static_cast<int>(encoding)].get();
     if (_cur_decoder == nullptr) {
         std::unique_ptr<Decoder> decoder;
@@ -217,7 +225,12 @@ Status ColumnChunkReader::_parse_dict_page() {
     DCHECK_EQ(tparquet::PageType::DICTIONARY_PAGE, header.type);
 
     ASSIGN_OR_RETURN(auto data, _page_reader->read_and_decompress_page_data());
+    RETURN_IF_ERROR(_init_dict_decoder(header, data));
+    _page_parse_state = PAGE_DATA_PARSED;
+    return Status::OK();
+}
 
+Status ColumnChunkReader::_init_dict_decoder(const tparquet::PageHeader& header, const Slice& data) {
     // initialize dict decoder to decode dictionary
     std::unique_ptr<Decoder> dict_decoder;
 
@@ -245,8 +258,32 @@ Status ColumnChunkReader::_parse_dict_page() {
     _decoders[rle_encoding] = std::move(decoder);
     _cur_decoder = _decoders[rle_encoding].get();
     _dict_page_parsed = true;
+    return Status::OK();
+}
 
-    _page_parse_state = PAGE_DATA_PARSED;
+Status ColumnChunkReader::_load_deferred_dict_page() {
+    // Use a separate page reader so that the position and the buffers of the current data page are untouched.
+    // _page_reader seeks the shared stream before every read, so the stream cursor needs no restoring.
+    const uint64_t start_offset =
+            metadata().__isset.dictionary_page_offset ? metadata().dictionary_page_offset : metadata().data_page_offset;
+    PageReader reader(_stream, start_offset, metadata().total_compressed_size, metadata().num_values, _opts,
+                      metadata().codec, _column_ordinal);
+    RETURN_IF_ERROR(reader.seek_to_offset(start_offset));
+    RETURN_IF_ERROR(reader.next_header());
+    if (UNLIKELY(reader.current_header()->type != tparquet::PageType::DICTIONARY_PAGE)) {
+        return Status::InternalError("Not a dictionary page in dictionary page offset");
+    }
+    ASSIGN_OR_RETURN(auto data, reader.read_and_decompress_page_data());
+    return _init_dict_decoder(*reader.current_header(), data);
+}
+
+Status ColumnChunkReader::defer_dictionary_page() {
+    // The page reader of an encrypted chunk derives the decryption context of the first page from its position, so
+    // the dictionary page has to be read first.
+    if (_opts.file_meta_data != nullptr && _opts.file_meta_data->is_encrypted()) {
+        return load_dictionary_page();
+    }
+    _dict_page_deferred = true;
     return Status::OK();
 }
 
@@ -254,12 +291,19 @@ Status ColumnChunkReader::_try_load_dictionary() {
     if (_dict_page_parsed) {
         return Status::OK();
     }
+    if (_dict_page_deferred) {
+        // The page reader has already moved past the dictionary page.
+        return _load_deferred_dict_page();
+    }
 
     RETURN_IF_ERROR(_parse_page_header());
     if (!current_page_is_dict()) {
         return Status::OK();
     }
 
+    // _parse_page_header() times itself; the dictionary page read and decode is timed here, as in
+    // _parse_page_data().
+    SCOPED_RAW_TIMER(&_opts.stats->page_read_ns);
     RETURN_IF_ERROR(_parse_dict_page());
     return Status::OK();
 }
@@ -273,6 +317,7 @@ Status ColumnChunkReader::load_dictionary_page() {
     if (UNLIKELY(!current_page_is_dict())) {
         return Status::InternalError("Not a dictionary page in dictionary page offset");
     }
+    SCOPED_RAW_TIMER(&_opts.stats->page_read_ns);
     return _parse_dict_page();
 }
 

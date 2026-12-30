@@ -108,8 +108,15 @@ Status FullTextCLuceneInvertedReader::query(OlapReaderStatistics* stats, const s
                                                                   search_wstr, true);
         break;
     case InvertedIndexQueryType::MATCH_WILDCARD_QUERY:
-        match_operator =
-                std::make_unique<MatchWildcardOperator>(&index_searcher, nullptr, column_name_ws.c_str(), search_wstr);
+        if (search_str.find('%') == std::string::npos) {
+            // A MATCH pattern with '_' but no '%' reaches here too; on CLucene '_' is itself, and the pattern stays one
+            // exact term (a '*' or '?' in it must not become a CLucene wildcard).
+            match_operator =
+                    std::make_unique<MatchTermOperator>(&index_searcher, nullptr, column_name_ws.c_str(), search_wstr);
+        } else {
+            match_operator = std::make_unique<MatchWildcardOperator>(&index_searcher, nullptr, column_name_ws.c_str(),
+                                                                     search_wstr);
+        }
         break;
     default:
         return Status::InvalidArgument("Unknown query type");

@@ -14,6 +14,8 @@
 
 #include "cache/disk_cache/starcache_engine.h"
 
+#include <fmt/format.h>
+
 #include <filesystem>
 
 #include "base/path/filesystem_util.h"
@@ -35,6 +37,7 @@ Status StarCacheEngine::init(const DiskCacheOptions& options) {
     }
     opt.block_size = options.block_size;
     opt.enable_disk_checksum = options.enable_checksum;
+    opt.skip_fresh_block_checksum_verification = options.skip_fresh_block_checksum_verification;
     opt.max_concurrent_writes = options.max_concurrent_inserts;
     opt.enable_os_page_cache = !options.enable_direct_io;
     opt.scheduler_thread_ratio_per_cpu = options.scheduler_threads_per_cpu;
@@ -54,6 +57,15 @@ Status StarCacheEngine::init(const DiskCacheOptions& options) {
         opt.lru_segment_ratios = {35, 65};
     }
     opt.lru_segment_freq_bits = 0;
+    if (options.lru_shard_refill_low_watermark_percent > options.lru_shard_refill_high_watermark_percent ||
+        options.lru_shard_refill_high_watermark_percent > 100) {
+        return Status::InvalidArgument(fmt::format(
+                "invalid lru shard refill watermarks: low={}, high={}, expect low <= high <= 100",
+                options.lru_shard_refill_low_watermark_percent, options.lru_shard_refill_high_watermark_percent));
+    }
+    opt.lru_shard_evict_fallback_enable = options.lru_shard_evict_fallback_enable;
+    opt.lru_shard_refill_low_watermark_percent = options.lru_shard_refill_low_watermark_percent;
+    opt.lru_shard_refill_high_watermark_percent = options.lru_shard_refill_high_watermark_percent;
 
     _cache = std::make_shared<starcache::StarCache>();
     RETURN_IF_ERROR(to_status(_cache->init(opt)));
@@ -136,6 +148,11 @@ Status StarCacheEngine::update_inline_cache_count_limit(int32_t limit) {
     return to_status(_cache->update_inline_cache_count_limit(limit));
 }
 
+Status StarCacheEngine::update_lru_shard_refill(bool fallback_enable, uint32_t low_watermark_percent,
+                                                uint32_t high_watermark_percent) {
+    return to_status(_cache->update_lru_shard_refill(fallback_enable, low_watermark_percent, high_watermark_percent));
+}
+
 const StarCacheMetrics StarCacheEngine::starcache_metrics(int level) const {
     return _cache->metrics(level);
 }
@@ -144,7 +161,8 @@ const DataCacheDiskMetrics StarCacheEngine::cache_metrics() const {
     auto starcache_metrics = _cache->metrics(0);
     DataCacheDiskMetrics metrics = {.status = static_cast<DataCacheStatus>(starcache_metrics.status),
                                     .disk_quota_bytes = starcache_metrics.disk_quota_bytes,
-                                    .disk_used_bytes = starcache_metrics.disk_used_bytes};
+                                    .disk_used_bytes = starcache_metrics.disk_used_bytes,
+                                    .meta_used_bytes = starcache_metrics.meta_used_bytes};
     return metrics;
 }
 

@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "バージョン 4.1 以降、StarRocks は SQL UDF の作成をサポートしています。"
 sidebar_position: 0.95
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # SQL UDF
@@ -155,6 +156,15 @@ CREATE FUNCTION get_year_month(dt DATETIME)
 RETURNS concat(year(dt), '-', lpad(month(dt), 2, '0'));
 
 SELECT get_year_month(create_time) as ym FROM events GROUP BY ym;
+```
+
+戻り値に GEO を含まない SQL UDF では、関数本体でネストされた `GEOGRAPHY` や `GEOMETRY` の値を使用できます。たとえば、配列から `GEOMETRY` 要素を取り出し、その WKT を文字列として返すことができます。
+
+```SQL
+CREATE FUNCTION geo_wkt(wkt STRING)
+RETURNS ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]);
+
+SELECT geo_wkt('POINT (1 2)');
 ```
 
 ## 表示と管理

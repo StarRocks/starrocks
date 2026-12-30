@@ -18,10 +18,10 @@
 
 #include "common/logging.h"
 #include "common/thread/priority_thread_pool.hpp"
-#include "exec/pipeline/pipeline_fwd.h"
-#include "exec/pipeline/primitives/driver_executor.h"
 #include "exec/runtime/pipeline.h"
 #include "exec/runtime/pipeline_driver.h"
+#include "exec_primitive/pipeline/pipeline_fwd.h"
+#include "exec_primitive/pipeline/primitives/driver_executor.h"
 #include "runtime/current_thread.h"
 #include "runtime/runtime_state.h"
 
@@ -61,11 +61,11 @@ template <DriverPtrCallable Callable>
 auto for_each_active_driver(PipelineRawPtrs& pipelines, Callable call) {
     using ReturnType = std::invoke_result_t<Callable, const DriverPtr&>;
     for (auto& pipeline : pipelines) {
+        auto* source_op = pipeline->source_operator_factory();
+        if (!source_op->is_adaptive_group_initial_active()) {
+            continue;
+        }
         for (auto& driver : pipeline->drivers()) {
-            auto* source_op = pipeline->source_operator_factory();
-            if (!source_op->is_adaptive_group_initial_active()) {
-                continue;
-            }
             if constexpr (std::same_as<ReturnType, Status>) {
                 RETURN_IF_ERROR(call(driver));
             } else {

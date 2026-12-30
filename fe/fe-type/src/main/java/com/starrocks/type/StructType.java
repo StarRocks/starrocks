@@ -35,6 +35,8 @@ import java.util.List;
  */
 public class StructType extends Type {
 
+    public static final boolean DEFAULT_IS_NAMED = false;
+
     private static final Logger LOG = LogManager.getLogger(StructType.class);
 
     private final HashMap<String, StructField> fieldMap = Maps.newHashMap();
@@ -73,7 +75,7 @@ public class StructType extends Type {
     public StructType(List<Type> fieldTypes) {
         Preconditions.checkNotNull(fieldTypes);
         Preconditions.checkArgument(fieldTypes.size() > 0);
-        isNamed = false;
+        isNamed = DEFAULT_IS_NAMED;
         this.fields = new ArrayList<>();
         for (int i = 0; i < fieldTypes.size(); i++) {
             Type fieldType = fieldTypes.get(i);

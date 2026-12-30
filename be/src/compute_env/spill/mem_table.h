@@ -19,10 +19,10 @@
 #include <utility>
 
 #include "column/chunk_slice.h"
+#include "column/sorting/sort_permute.h"
+#include "column/sorting/sorting.h"
 #include "column/vectorized_fwd.h"
 #include "common/status.h"
-#include "compute_env/sorting/sort_permute.h"
-#include "compute_env/sorting/sorting.h"
 #include "compute_env/spill/data_stream.h"
 #include "compute_env/spill/spill_fwd.h"
 #include "compute_env/workgroup/scan_task.h"
@@ -137,6 +137,10 @@ public:
     Status done() override;
     Status finalize(workgroup::YieldContext& yield_ctx, const SpillOutputDataStreamPtr& output) override;
     void reset() override;
+
+    // Checks the mem table chunk before it is sorted and spilled. A chunk over 4GB stays a BinaryColumn, whose offsets
+    // grow to 64 bits on demand; only the capacity limits are checked.
+    static Status check_chunk_before_sort(const Chunk& chunk);
 
 private:
     StatusOr<ChunkPtr> _do_sort(const ChunkPtr& chunk);

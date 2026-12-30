@@ -1,0 +1,52 @@
+-- name: test_json_remove_null_path
+CREATE DATABASE test_json_remove_null_path_${uuid0};
+-- result:
+-- !result
+USE test_json_remove_null_path_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (id INT, j JSON, p VARCHAR(64)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1", "flat_json.enable"="false");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, parse_json('{"a":1,"b":2}'), '$.a'), (2, parse_json('{"a":1,"b":2}'), NULL), (3, NULL, '$.a'), (4, parse_json('{"a":1,"b":2}'), '$.b');
+-- result:
+-- !result
+SELECT id, json_remove(j, p) FROM t ORDER BY id;
+-- result:
+1	{"b": 2}
+2	None
+3	None
+4	{"a": 1}
+-- !result
+SELECT id, json_remove(j, '$.a', p) FROM t ORDER BY id;
+-- result:
+1	{"b": 2}
+2	None
+3	None
+4	{}
+-- !result
+SELECT id, json_remove(j, NULL) FROM t ORDER BY id;
+-- result:
+1	None
+2	None
+3	None
+4	None
+-- !result
+SELECT json_remove(parse_json('{"a":1,"b":2}'), NULL), json_remove(parse_json('{"a":1,"b":2}'), '$.a', NULL);
+-- result:
+None	None
+-- !result
+SELECT id, json_remove(j, nullif(p, p)), json_remove(j, nullif(p, p), '$.a') FROM t ORDER BY id;
+-- result:
+1	None	None
+2	None	None
+3	None	None
+4	None	None
+-- !result
+SELECT count(*) FROM t WHERE json_remove(j, p) IS NULL;
+-- result:
+2
+-- !result
+DROP DATABASE test_json_remove_null_path_${uuid0} FORCE;
+-- result:
+-- !result

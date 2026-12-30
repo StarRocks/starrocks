@@ -37,6 +37,12 @@ Status SpillablePartitionSortSinkOperator::prepare(RuntimeState* state) {
     }
     _peak_revocable_mem_bytes = _unique_metrics->AddHighWaterMarkCounter(
             "PeakRevocableMemoryBytes", TUnit::BYTES, RuntimeProfile::Counter::create_strategy(TUnit::BYTES));
+
+    // Subscribe this sink driver to the spiller's sink list so flush/channel completions wake the OUTPUT_FULL
+    // sleeper directly. Unconditional: the gate for the poller mode lives inside subscribe_sink (no-op when
+    // the event scheduler is disabled). observer() is valid here (assigned before prepare).
+    _chunks_sorter->spiller()->observable().subscribe_sink(state, observer());
+
     return Status::OK();
 }
 
@@ -90,14 +96,16 @@ Status SpillablePartitionSortSinkOperator::set_finishing(RuntimeState* state) {
     };
 
     Status ret_status;
-    auto defer = DeferOp([&]() {
-        SpillProcessTasksBuilder task_builder(state);
-        task_builder.finally(set_call_back_function);
-        Status st = _chunks_sorter->spill_channel()->execute(task_builder);
-        ret_status = ret_status.ok() ? st : ret_status;
-    });
+    {
+        auto defer = DeferOp([&]() {
+            SpillProcessTasksBuilder task_builder(state);
+            task_builder.finally(set_call_back_function);
+            Status st = _chunks_sorter->spill_channel()->execute(task_builder);
+            ret_status = ret_status.ok() ? st : ret_status;
+        });
 
-    ret_status = _chunks_sorter->done(state);
+        ret_status = _chunks_sorter->done(state);
+    } // Complete the final task before constructing the returned Status.
     return ret_status;
 }
 
@@ -115,7 +123,8 @@ OperatorPtr SpillablePartitionSortSinkOperatorFactory::create(int32_t degree_of_
     if (_limit > 0) {
         chunks_sorter = std::make_unique<SpillableChunksSorterTopN>(
                 runtime_state(), &(_sort_exec_exprs.lhs_ordering_expr_ctxs()), &_is_asc_order, &_is_null_first,
-                _sort_keys, 0, _limit + _offset);
+                _sort_keys, 0, _limit + _offset, _topn_type, _max_buffered_rows, _max_buffered_bytes,
+                ChunksSorterTopn::max_buffered_chunks(_limit));
     } else {
         chunks_sorter = std::make_unique<SpillableChunksSorterFullSort>(
                 runtime_state(), &(_sort_exec_exprs.lhs_ordering_expr_ctxs()), &_is_asc_order, &_is_null_first,
@@ -131,9 +140,12 @@ OperatorPtr SpillablePartitionSortSinkOperatorFactory::create(int32_t degree_of_
 
     auto sort_context = _sort_context_factory->create(driver_sequence);
     sort_context->add_partition_chunks_sorter(chunks_sorter);
+    // Anchor the spill channel to the sort context, which owns the sorter the spill tasks reference
+    // (see SpillProcessOperator prepare/close).
+    spill_channel->set_guarded_context(sort_context.get());
     auto ope = std::make_shared<SpillablePartitionSortSinkOperator>(
             this, _id, _plan_node_id, driver_sequence, chunks_sorter, _sort_exec_exprs, _order_by_types,
-            _materialized_tuple_desc, sort_context.get(), _runtime_filter_hub);
+            _materialized_record_desc, sort_context.get(), _runtime_filter_hub);
 
     return ope;
 }

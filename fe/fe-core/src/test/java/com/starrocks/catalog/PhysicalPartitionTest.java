@@ -14,23 +14,45 @@
 
 package com.starrocks.catalog;
 
+import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.gson.JsonObject;
 import com.starrocks.catalog.MaterializedIndex.IndexExtState;
 import com.starrocks.catalog.MaterializedIndex.IndexState;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.lake.LakeTablet;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.transaction.TransactionType;
+import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 public class PhysicalPartitionTest {
+    private static final long BASE_INDEX_ID = 30000L;
+    private static final long BASE_INDEX_META_ID = 3000L;
+    private static final long ROLLUP_A_INDEX_ID = 10000L;
+    private static final long ROLLUP_A_META_ID = 1000L;
+    private static final long ROLLUP_B_INDEX_ID = 20000L;
+    private static final long ROLLUP_B_META_ID = 2000L;
+
     private FakeGlobalStateMgr fakeGlobalStateMgr;
 
     private GlobalStateMgr globalStateMgr;
@@ -143,8 +165,30 @@ public class PhysicalPartitionTest {
         p.gsonPostProcess();
         Assertions.assertEquals(p.getDataVersion(), p.getVisibleVersion());
         Assertions.assertEquals(p.getNextDataVersion(), p.getNextVersion());
-        Assertions.assertTrue(p.getVersionEpoch() > 0);
+        Assertions.assertEquals(0, p.getVersionEpoch());
         Assertions.assertEquals(p.getVersionTxnType(), TransactionType.TXN_NORMAL);
+    }
+
+    @Test
+    public void testConstructorLeavesVersionEpochUnassigned() {
+        PhysicalPartition physicalPartition = new PhysicalPartition(1L, 2L, new MaterializedIndex());
+        PhysicalPartition externalTablePartition = new PhysicalPartition(3L, 4L);
+        Partition partition = new Partition(5L, 6L, "p1", new MaterializedIndex(), null);
+
+        Assertions.assertEquals(0, physicalPartition.getVersionEpoch());
+        Assertions.assertEquals(0, externalTablePartition.getVersionEpoch());
+        Assertions.assertEquals(0, partition.getDefaultPhysicalPartition().getVersionEpoch());
+    }
+
+    @Test
+    public void testVersionEpochStaysZeroWhenAbsentFromStoredMetadata() {
+        PhysicalPartition partition = new PhysicalPartition(1L, 2L, new MaterializedIndex());
+        JsonObject json = GsonUtils.GSON.toJsonTree(partition).getAsJsonObject();
+        json.remove("versionEpoch");
+
+        PhysicalPartition restored = GsonUtils.GSON.fromJson(json, PhysicalPartition.class);
+
+        Assertions.assertEquals(0, restored.getVersionEpoch());
     }
 
     @Test
@@ -445,10 +489,10 @@ public class PhysicalPartitionTest {
         List<MaterializedIndex> allIndices = partition.getAllMaterializedIndices(IndexExtState.VISIBLE);
         Assertions.assertEquals(4, allIndices.size());
 
-        List<MaterializedIndex> latestIndices = partition.getLatestMaterializedIndices(IndexExtState.VISIBLE);
-        Assertions.assertEquals(2, latestIndices.size());
-        Assertions.assertTrue(latestIndices.contains(baseIndex2));
-        Assertions.assertTrue(latestIndices.contains(rollup2));
+        List<MaterializedIndex> writableIndices = partition.getLatestMaterializedIndices(IndexExtState.VISIBLE);
+        Assertions.assertEquals(2, writableIndices.size());
+        Assertions.assertTrue(writableIndices.contains(baseIndex2));
+        Assertions.assertTrue(writableIndices.contains(rollup2));
     }
 
     @Test
@@ -471,11 +515,364 @@ public class PhysicalPartitionTest {
         Assertions.assertEquals(2, indexMetaIdToIndexIds.get(baseMetaId).size());
 
         partition.deleteMaterializedIndexByIndexId(baseIndexId1);
+        indexMetaIdToIndexIds = Deencapsulation.getField(partition, "indexMetaIdToIndexIds");
         Assertions.assertTrue(indexMetaIdToIndexIds.containsKey(baseMetaId));
         Assertions.assertEquals(1, indexMetaIdToIndexIds.get(baseMetaId).size());
         Assertions.assertEquals(baseIndexId2, (long) indexMetaIdToIndexIds.get(baseMetaId).get(0));
 
         partition.deleteMaterializedIndexByIndexId(baseIndexId2);
+        indexMetaIdToIndexIds = Deencapsulation.getField(partition, "indexMetaIdToIndexIds");
         Assertions.assertFalse(indexMetaIdToIndexIds.containsKey(baseMetaId));
+    }
+
+    /** An index carrying {@code tabletNum} tablets, registered without touching the inverted index. */
+    private static MaterializedIndex newIndexWithTablets(long indexId, long metaId, int tabletNum) {
+        MaterializedIndex index = new MaterializedIndex(indexId, metaId, IndexState.NORMAL,
+                PhysicalPartition.INVALID_SHARD_GROUP_ID);
+        for (int i = 0; i < tabletNum; i++) {
+            index.addTablet(new LakeTablet(indexId + i), null, false);
+        }
+        return index;
+    }
+
+    /**
+     * A physical partition whose base index holds 3 tablets and which carries two rollups holding 2
+     * and 4 tablets, so "base", "min", "max" and "legacy 1" are four distinct answers.
+     */
+    private static PhysicalPartition newPartitionWithDivergentRollups() {
+        PhysicalPartition partition = new PhysicalPartition(1L, 2L,
+                newIndexWithTablets(BASE_INDEX_ID, BASE_INDEX_META_ID, 3));
+        partition.createRollupIndex(newIndexWithTablets(ROLLUP_A_INDEX_ID, ROLLUP_A_META_ID, 2));
+        partition.createRollupIndex(newIndexWithTablets(ROLLUP_B_INDEX_ID, ROLLUP_B_META_ID, 4));
+        return partition;
+    }
+
+    @Test
+    public void testGetLatestBaseIndexOrNullReturnsBaseIndex() {
+        PhysicalPartition partition = newPartitionWithDivergentRollups();
+
+        // Precondition: generic enumeration must not already start at the base index, or a wrong
+        // implementation that just takes element 0 would pass this suite by coincidence.
+        Assertions.assertNotEquals(BASE_INDEX_ID,
+                partition.getLatestMaterializedIndices(IndexExtState.ALL).get(0).getId(),
+                "fixture no longer discriminates: adjust the meta ids so a rollup enumerates first");
+
+        Assertions.assertEquals(BASE_INDEX_ID, partition.getLatestBaseIndexOrNull().getId());
+    }
+
+    @Test
+    public void testGetLatestBaseIndexOrNullReturnsNullWhenBaseIndexUnresolvable() {
+        // An external OLAP table builds its physical partitions this way and installs an index only
+        // when the synced metadata's partition id equals the locally minted physical-partition id,
+        // which it never does because the two come from different id spaces, so baseIndexMetaId
+        // stays -1.
+        PhysicalPartition partition = new PhysicalPartition(1L, 2L);
+
+        Assertions.assertNull(partition.getLatestBaseIndexOrNull());
+        Assertions.assertThrows(IllegalStateException.class, partition::getLatestBaseIndex);
+    }
+
+    @Test
+    public void testGetActualBucketNumForRangeReportsBaseIndexTabletNum() {
+        PhysicalPartition partition = newPartitionWithDivergentRollups();
+        partition.setBucketNum(1); // what range distribution seeds at creation
+
+        Assertions.assertEquals(3, partition.getActualBucketNum(new RangeDistributionInfo()));
+    }
+
+    @Test
+    public void testGetActualBucketNumForRangeFallsBackWhenBaseIndexUnresolvable() {
+        PhysicalPartition partition = new PhysicalPartition(1L, 2L);
+
+        partition.setBucketNum(7);
+        Assertions.assertEquals(7, partition.getActualBucketNum(new RangeDistributionInfo()));
+
+        // With no stored per-physical value either, the table-level default is the last resort.
+        partition.setBucketNum(0);
+        Assertions.assertEquals(1, partition.getActualBucketNum(new RangeDistributionInfo()));
+    }
+
+    @Test
+    public void testGetActualBucketNumForRangeFallsBackWhenBaseIndexHasNoTablets() {
+        // A resolvable base index that holds no tablets yet is not an answer, so the stored value wins.
+        PhysicalPartition partition = new PhysicalPartition(1L, 2L,
+                newIndexWithTablets(BASE_INDEX_ID, BASE_INDEX_META_ID, 0));
+        partition.setBucketNum(4);
+
+        Assertions.assertEquals(4, partition.getActualBucketNum(new RangeDistributionInfo()));
+    }
+
+    @Test
+    public void testGetLatestBaseIndexOrNullReturnsNullForDegenerateIndexMaps() {
+        // Both branches are defensive -- the public API cannot reach them, because
+        // deleteMaterializedIndexByIndexId drops the meta entry once its id list empties -- but the
+        // accessor promises null rather than an exception, so pin it.
+        PhysicalPartition emptyList = newPartitionWithDivergentRollups();
+        Map<Long, List<Long>> metaToIds = Deencapsulation.getField(emptyList, "indexMetaIdToIndexIds");
+        metaToIds.put(BASE_INDEX_META_ID, Lists.newArrayList());
+        Assertions.assertNull(emptyList.getLatestBaseIndexOrNull());
+
+        PhysicalPartition danglingId = newPartitionWithDivergentRollups();
+        Map<Long, MaterializedIndex> idToVisible = Deencapsulation.getField(danglingId, "idToVisibleIndex");
+        idToVisible.remove(BASE_INDEX_ID);
+        Assertions.assertNull(danglingId.getLatestBaseIndexOrNull());
+    }
+
+    @Test
+    public void testGetActualBucketNumForNonRangeIsUnchanged() {
+        PhysicalPartition partition = newPartitionWithDivergentRollups();
+        List<Column> distributionColumns = Lists.newArrayList(new Column("k1", IntegerType.INT));
+
+        // A hash or random partition keeps reporting its stored per-physical bucket number, and the
+        // table-level default when that is unset -- exactly today's behavior. The divergent rollups
+        // in the fixture must not influence either answer.
+        partition.setBucketNum(5);
+        Assertions.assertEquals(5, partition.getActualBucketNum(new RandomDistributionInfo(9)));
+        Assertions.assertEquals(5, partition.getActualBucketNum(
+                new HashDistributionInfo(9, distributionColumns)));
+
+        partition.setBucketNum(0);
+        Assertions.assertEquals(9, partition.getActualBucketNum(new RandomDistributionInfo(9)));
+        Assertions.assertEquals(9, partition.getActualBucketNum(
+                new HashDistributionInfo(9, distributionColumns)));
+    }
+
+    @Test
+    public void testQueryableIndexPinnedUntilUnshareFinishes() {
+        long baseMetaId = 3100L;
+        MaterializedIndex parent = new MaterializedIndex(3001L, baseMetaId, IndexState.NORMAL, 100L);
+        PhysicalPartition partition = new PhysicalPartition(1000L, 2000L, parent);
+        MaterializedIndex children = new MaterializedIndex(3002L, baseMetaId, IndexState.NORMAL, 100L);
+
+        partition.pinQueryableIndex(baseMetaId, parent.getId());
+        partition.addMaterializedIndex(children, true);
+
+        Assertions.assertTrue(partition.isUnsharing());
+        Assertions.assertEquals(parent, partition.getQueryableBaseIndex());
+        Assertions.assertEquals(children, partition.getLatestBaseIndex());
+        Assertions.assertEquals(List.of(parent), partition.getQueryableMaterializedIndices(IndexExtState.VISIBLE));
+        Assertions.assertEquals(Set.of(parent.getId(), children.getId()),
+                partition.getMaterializedIndicesForVacuum(IndexExtState.VISIBLE).stream()
+                        .map(MaterializedIndex::getId).collect(Collectors.toSet()));
+
+        String json = GsonUtils.GSON.toJson(partition);
+        PhysicalPartition restored = GsonUtils.GSON.fromJson(json, PhysicalPartition.class);
+        Assertions.assertTrue(restored.isUnsharing());
+        Assertions.assertEquals(parent.getId(), restored.getQueryableBaseIndex().getId());
+        // The publish thread reads the pins without the table lock, so replay must not quietly hand
+        // the field back as the plain map GSON builds.
+        Assertions.assertInstanceOf(ConcurrentHashMap.class,
+                Deencapsulation.getField(restored, "queryIndexMetaIdToIndexId"));
+
+        Assertions.assertTrue(partition.finishUnshare());
+        Assertions.assertFalse(partition.finishUnshare());
+        Assertions.assertFalse(partition.isUnsharing());
+        Assertions.assertEquals(children, partition.getQueryableBaseIndex());
+    }
+
+    @Test
+    public void testReleaseMinRetainVersionKeepsAPinSetByAnotherHolder() {
+        PhysicalPartition partition = new PhysicalPartition(1L, 2L, new MaterializedIndex());
+        partition.setMinRetainVersion(3);
+        Assertions.assertTrue(partition.releaseMinRetainVersion(3));
+        Assertions.assertEquals(0, partition.getMinRetainVersion());
+
+        partition.setMinRetainVersion(3);
+        // Another holder pinned a different version since.
+        partition.setMinRetainVersion(7);
+        Assertions.assertFalse(partition.releaseMinRetainVersion(3));
+        Assertions.assertEquals(7, partition.getMinRetainVersion());
+    }
+
+    @Test
+    public void testIndexMutationsLeaveCapturedMapsUntouched() {
+        // A planner reads these maps off a copy of the table taken under its READ lock, but the copy shares this
+        // PhysicalPartition, so it reads them after the lock is released. No mutator may change a map or an id list
+        // that such a reader may already hold.
+        long baseMetaId = 3100L;
+        long rollupMetaId = 4100L;
+        long shadowMetaId = 5100L;
+        long newBaseMetaId = 6100L;
+        MaterializedIndex base1 = new MaterializedIndex(3001L, baseMetaId, IndexState.NORMAL, 100L);
+        MaterializedIndex base2 = new MaterializedIndex(3002L, baseMetaId, IndexState.NORMAL, 100L);
+        MaterializedIndex base3 = new MaterializedIndex(3003L, baseMetaId, IndexState.NORMAL, 100L);
+        MaterializedIndex rollup1 = new MaterializedIndex(4001L, rollupMetaId, IndexState.NORMAL, 200L);
+        MaterializedIndex rollup2 = new MaterializedIndex(4002L, rollupMetaId, IndexState.NORMAL, 200L);
+        MaterializedIndex shadow = new MaterializedIndex(5001L, shadowMetaId, IndexState.SHADOW, 300L);
+        MaterializedIndex newBase = new MaterializedIndex(6001L, newBaseMetaId, IndexState.SHADOW, 400L);
+
+        PhysicalPartition partition = new PhysicalPartition(1000L, 2000L, base1);
+        mutateAfterCapture(partition, () -> partition.createRollupIndex(rollup1));
+        mutateAfterCapture(partition, () -> partition.addMaterializedIndex(base2, true));
+        mutateAfterCapture(partition, () -> partition.addMaterializedIndex(rollup2, false));
+        Assertions.assertEquals(List.of(3001L, 3002L), indexIds(partition.getBaseIndices()));
+        Assertions.assertSame(rollup2, partition.getLatestIndex(rollupMetaId));
+
+        // The recycle bin erasing a superseded generation, then the last generation of a meta.
+        mutateAfterCapture(partition, () -> partition.deleteMaterializedIndexByIndexId(base1.getId()));
+        Assertions.assertEquals(List.of(3002L), indexIds(partition.getBaseIndices()));
+        mutateAfterCapture(partition, () -> partition.deleteMaterializedIndexByIndexId(rollup1.getId()));
+        mutateAfterCapture(partition, () -> partition.deleteMaterializedIndexByIndexId(rollup2.getId()));
+        Assertions.assertNull(partition.getLatestIndex(rollupMetaId));
+
+        // Erasing the generation queries are pinned to.
+        partition.pinQueryableIndex(baseMetaId, base2.getId());
+        mutateAfterCapture(partition, () -> partition.addMaterializedIndex(base3, true));
+        mutateAfterCapture(partition, () -> partition.deleteMaterializedIndexByIndexId(base2.getId()));
+        Assertions.assertFalse(partition.isUnsharing());
+        Assertions.assertSame(base3, partition.getQueryableBaseIndex());
+
+        // A rollup job: shadow index created, made visible, dropped.
+        mutateAfterCapture(partition, () -> partition.createRollupIndex(shadow));
+        Assertions.assertEquals(List.of(5001L), indexIds(partition.getLatestMaterializedIndices(IndexExtState.SHADOW)));
+        // A shadow index is not a materialized view a query can use.
+        Assertions.assertFalse(partition.hasMaterializedView());
+        mutateAfterCapture(partition, () -> partition.visualiseShadowIndex(shadow.getId(), false));
+        Assertions.assertEquals(IndexState.NORMAL, shadow.getState());
+        Assertions.assertTrue(partition.hasMaterializedView());
+        mutateAfterCapture(partition, () -> partition.deleteMaterializedIndexByMetaId(shadowMetaId));
+        Assertions.assertFalse(partition.hasMaterializedView());
+
+        // A schema change replacing the base index.
+        mutateAfterCapture(partition, () -> partition.createRollupIndex(newBase));
+        mutateAfterCapture(partition, () -> partition.deleteMaterializedIndexByMetaId(baseMetaId));
+        mutateAfterCapture(partition, () -> partition.visualiseShadowIndex(newBase.getId(), true));
+        Assertions.assertSame(newBase, partition.getLatestBaseIndex());
+        Assertions.assertFalse(partition.hasMaterializedView());
+
+        // Restore / external table: the base index is set on a partition created without one.
+        PhysicalPartition restored = new PhysicalPartition(1001L, 2000L);
+        MaterializedIndex restoredBase = new MaterializedIndex(7001L, 7100L, IndexState.NORMAL, 500L);
+        mutateAfterCapture(restored, () -> restored.setBaseIndex(restoredBase));
+        Assertions.assertSame(restoredBase, restored.getLatestBaseIndex());
+    }
+
+    @Test
+    public void testIndexIdListsSurviveImageRoundTrip() {
+        long baseMetaId = 3100L;
+        PhysicalPartition written = new PhysicalPartition(1000L, 2000L,
+                new MaterializedIndex(3001L, baseMetaId, IndexState.NORMAL, 100L));
+        written.addMaterializedIndex(new MaterializedIndex(3002L, baseMetaId, IndexState.NORMAL, 100L), true);
+
+        // The id lists the mutators publish are written to the image as the same arrays, and a loaded partition is
+        // modified the same way.
+        PhysicalPartition loaded = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(written), PhysicalPartition.class);
+        Assertions.assertEquals(List.of(3001L, 3002L), indexIds(loaded.getBaseIndices()));
+        mutateAfterCapture(loaded, () -> loaded.addMaterializedIndex(
+                new MaterializedIndex(3003L, baseMetaId, IndexState.NORMAL, 100L), true));
+        mutateAfterCapture(loaded, () -> loaded.deleteMaterializedIndexByIndexId(3001L));
+
+        PhysicalPartition reloaded = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(loaded), PhysicalPartition.class);
+        Assertions.assertEquals(List.of(3002L, 3003L), indexIds(reloaded.getBaseIndices()));
+    }
+
+    @Test
+    public void testLockFreeReadersSurviveConcurrentIndexMutation() throws Exception {
+        runReadersAgainstConcurrentIndexMutation(true);
+        runReadersAgainstConcurrentIndexMutation(false);
+    }
+
+    /**
+     * One thread keeps doing what tablet split / merge and the recycle bin do to a partition -- add a base index
+     * generation, erase the oldest -- plus a rollup job creating and dropping a shadow index, while another reads the
+     * partition the way a planner does, without the table lock.
+     */
+    private static void runReadersAgainstConcurrentIndexMutation(boolean withRollup) throws InterruptedException {
+        long baseMetaId = 3100L;
+        long shadowMetaId = 5100L;
+        AtomicLong nextIndexId = new AtomicLong(100000L);
+        Deque<Long> baseIndexIds = new ArrayDeque<>();
+        PhysicalPartition partition = new PhysicalPartition(1000L, 2000L,
+                new MaterializedIndex(nextIndexId.get(), baseMetaId, IndexState.NORMAL, 100L));
+        baseIndexIds.add(nextIndexId.getAndIncrement());
+        for (int i = 0; i < 7; i++) {
+            long indexId = nextIndexId.getAndIncrement();
+            partition.addMaterializedIndex(new MaterializedIndex(indexId, baseMetaId, IndexState.NORMAL, 100L), true);
+            baseIndexIds.add(indexId);
+        }
+        if (withRollup) {
+            partition.createRollupIndex(
+                    new MaterializedIndex(nextIndexId.getAndIncrement(), 4100L, IndexState.NORMAL, 200L));
+        }
+
+        AtomicBoolean stop = new AtomicBoolean(false);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread writer = new Thread(() -> runUntilStopped(stop, failure, () -> {
+            long indexId = nextIndexId.getAndIncrement();
+            partition.addMaterializedIndex(new MaterializedIndex(indexId, baseMetaId, IndexState.NORMAL, 100L), true);
+            baseIndexIds.addLast(indexId);
+            partition.deleteMaterializedIndexByIndexId(baseIndexIds.removeFirst());
+            partition.createRollupIndex(new MaterializedIndex(
+                    nextIndexId.getAndIncrement(), shadowMetaId, IndexState.SHADOW, 300L));
+            partition.deleteMaterializedIndexByMetaId(shadowMetaId);
+        }), "index-writer");
+        Thread reader = new Thread(() -> runUntilStopped(stop, failure, () -> {
+            Assertions.assertEquals(withRollup, partition.hasMaterializedView());
+            partition.getLatestBaseIndex();
+            partition.getQueryableBaseIndex();
+            partition.getLatestMaterializedIndices(IndexExtState.ALL);
+            partition.getQueryableMaterializedIndices(IndexExtState.ALL);
+            partition.getAllMaterializedIndices(IndexExtState.ALL);
+            partition.getShardGroupIds();
+            partition.storageDataSize();
+            partition.toString();
+        }), "index-reader");
+
+        writer.start();
+        reader.start();
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+            while (!stop.get() && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+        } finally {
+            stop.set(true);
+            writer.join(TimeUnit.SECONDS.toMillis(30));
+            reader.join(TimeUnit.SECONDS.toMillis(30));
+        }
+        Assertions.assertFalse(writer.isAlive() || reader.isAlive(), "writer or reader did not stop");
+        if (failure.get() != null) {
+            throw new AssertionError("withRollup=" + withRollup + ": " + failure.get(), failure.get());
+        }
+    }
+
+    private static void runUntilStopped(AtomicBoolean stop, AtomicReference<Throwable> failure, Runnable step) {
+        try {
+            while (!stop.get()) {
+                step.run();
+            }
+        } catch (Throwable t) {
+            failure.compareAndSet(null, t);
+            stop.set(true);
+        }
+    }
+
+    private static List<Long> indexIds(List<MaterializedIndex> indexes) {
+        return indexes.stream().map(MaterializedIndex::getId).collect(Collectors.toList());
+    }
+
+    /**
+     * Runs {@code mutation} and checks it left alone the index maps and id lists a lock-free reader may already hold.
+     * The index maps are compared entry by entry by identity, as MaterializedIndex#equals ignores the id.
+     */
+    private static void mutateAfterCapture(PhysicalPartition partition, Runnable mutation) {
+        Map<Long, List<Long>> indexIds = Deencapsulation.getField(partition, "indexMetaIdToIndexIds");
+        Map<Long, MaterializedIndex> visible = Deencapsulation.getField(partition, "idToVisibleIndex");
+        Map<Long, MaterializedIndex> shadow = Deencapsulation.getField(partition, "idToShadowIndex");
+        Map<Long, List<Long>> indexIdsBefore = new HashMap<>();
+        indexIds.forEach((metaId, ids) -> indexIdsBefore.put(metaId, new ArrayList<>(ids)));
+        Map<Long, MaterializedIndex> visibleBefore = new HashMap<>(visible);
+        Map<Long, MaterializedIndex> shadowBefore = new HashMap<>(shadow);
+
+        mutation.run();
+
+        Assertions.assertEquals(indexIdsBefore, indexIds);
+        assertSameEntries(visibleBefore, visible);
+        assertSameEntries(shadowBefore, shadow);
+    }
+
+    private static void assertSameEntries(Map<Long, MaterializedIndex> expected, Map<Long, MaterializedIndex> actual) {
+        Assertions.assertEquals(expected.keySet(), actual.keySet());
+        expected.forEach((id, index) -> Assertions.assertSame(index, actual.get(id), "index " + id));
     }
 }

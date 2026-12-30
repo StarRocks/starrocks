@@ -18,8 +18,9 @@
 
 #include "common/object_pool.h"
 #include "exprs/expr.h"
+#include "exprs/udf/udf_call_stub.h"
+#include "exprs/udf/udf_strict.h"
 #include "runtime/runtime_fwd.h"
-#include "udf/udf_call_stub.h"
 
 namespace starrocks {
 struct ArrowCallStubCtx;
@@ -43,5 +44,6 @@ private:
 
     std::string _lib_path;
     std::shared_ptr<ArrowCallStubCtx> _call_stub_ctx;
+    UdfNullPolicy _null_policy;
 };
 } // namespace starrocks

@@ -113,13 +113,13 @@ public class ExchangeNode extends PlanNode {
             if (inputNode instanceof SortNode) {
                 SortNode sortNode = (SortNode) inputNode;
                 if (Objects.equals(TopNType.ROW_NUMBER, sortNode.getTopNType()) &&
-                        CollectionUtils.isEmpty(sortNode.getSortInfo().getPartitionExprs()) && !sortNode.isPerPipeline()) {
-                    limit = inputNode.limit;
+                        CollectionUtils.isEmpty(sortNode.getSortInfo().getPartitionExprs())) {
+                    limit = inputNode.getOutputLimit();
                 } else {
                     unsetLimit();
                 }
             } else {
-                limit = inputNode.limit;
+                limit = inputNode.getOutputLimit();
             }
         }
         computeTupleIds();
@@ -282,8 +282,9 @@ public class ExchangeNode extends PlanNode {
         // - session variable enabled &
         // - this rf has been accepted by children nodes(global rf).
         boolean isBound = ExprUtils.isBoundByTupleIds(probeExpr, getTupleIds());
-        // local runtime filter won't use partition by expr to evaluate runtime filters
-        if (!description.inLocalFragmentInstance()) {
+        // local runtime filter won't use partition by expr to evaluate runtime filters, unless it is partitioned itself
+        boolean usePartitionByExprs = !description.inLocalFragmentInstance() || description.isLocalFilterPartitioned();
+        if (usePartitionByExprs) {
             isBound = isBound && partitionByExprs.stream()
                     .allMatch(expr -> ExprUtils.isBoundByTupleIds(expr, getTupleIds()));
         }
@@ -291,7 +292,7 @@ public class ExchangeNode extends PlanNode {
             if (onExchangeNode || (description.isLocalApplicable() && description.inLocalFragmentInstance())) {
                 description.addProbeExpr(id.asInt(), probeExpr);
                 description.addPartitionByExprsIfNeeded(id.asInt(), probeExpr,
-                        description.inLocalFragmentInstance() ? Lists.newArrayList() : partitionByExprs);
+                        usePartitionByExprs ? partitionByExprs : Lists.newArrayList());
                 probeRuntimeFilters.add(description);
                 accept = true;
             }

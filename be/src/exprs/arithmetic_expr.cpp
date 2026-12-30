@@ -27,6 +27,7 @@
 #include "exprs/binary_function.h"
 #include "exprs/decimal_binary_function.h"
 #include "exprs/decimal_cast_expr.h"
+#include "exprs/int_div_by_const.h"
 #include "exprs/overflow.h"
 #include "exprs/unary_function.h"
 #include "gutil/casts.h"
@@ -224,7 +225,7 @@ public:
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* ptr) override {
         if constexpr (is_intdiv_op<Op> && lt_is_bigint<Type>) {
 #define EVALUATE_CHECKED_OVERFLOW(Mode)                                                   \
-    using CastFunction = VectorizedUnaryFunction<DecimalTo<Mode>>;                        \
+    using CastFunction = VectorizedDecimalCastFunction<DecimalTo, Mode>;                  \
     switch (_children[0]->type().type) {                                                  \
     case TYPE_DECIMAL32: {                                                                \
         ASSIGN_OR_RETURN(auto column, evaluate_internal<TYPE_DECIMAL32>(context, ptr));   \
@@ -237,6 +238,10 @@ public:
     case TYPE_DECIMAL128: {                                                               \
         ASSIGN_OR_RETURN(auto column, evaluate_internal<TYPE_DECIMAL128>(context, ptr));  \
         return CastFunction::evaluate<TYPE_DECIMAL128, LogicalType::TYPE_BIGINT>(column); \
+    }                                                                                     \
+    case TYPE_DECIMAL256: {                                                               \
+        ASSIGN_OR_RETURN(auto column, evaluate_internal<TYPE_DECIMAL256>(context, ptr));  \
+        return CastFunction::evaluate<TYPE_DECIMAL256, LogicalType::TYPE_BIGINT>(column); \
     }                                                                                     \
     default:                                                                              \
         return evaluate_internal<Type>(context, ptr);                                     \
@@ -259,6 +264,13 @@ public:
         // When error_for_division_by_zero is set, we must use the non-JIT path which checks divisor for zero.
         // JIT-generated code does not include this check.
         if (state->error_for_division_by_zero()) {
+            return false;
+        }
+        // The generated code computes in Type and reads both operands as Type. INT_DIVIDE over DECIMAL operands
+        // (int_col DIV decimal_col) has a BIGINT Type but DECIMAL children, which evaluate_checked divides as
+        // decimals and casts to BIGINT; compiled, the decimal values were divided as BIGINT (wrong results) and for
+        // DECIMAL128 operands the code wrote past the BIGINT result column and corrupted the heap.
+        if (_children[0]->type().type != Type || _children[1]->type().type != Type) {
             return false;
         }
         return state->can_jit_expr(CompilableExprType::DIV) && Type != TYPE_LARGEINT && IRHelper::support_jit(Type);
@@ -328,6 +340,9 @@ private:
                 return VectorizedDiv::template evaluate<LType>(l, r);
             }
         } else {
+            if (auto quotient = int_div_mod_by_const<LType, false>(l, r); quotient != nullptr) {
+                return quotient;
+            }
             using RightZeroCheck = ArithmeticRightZeroCheck<LType>;
             using ArithmeticDiv = ArithmeticBinaryOperator<DivOp, LType>;
             using VectorizedDiv = VectorizedUnstrictBinaryFunction<RightZeroCheck, ArithmeticDiv>;
@@ -361,6 +376,9 @@ public:
                 return VectorizedDiv::template evaluate<Type>(l, r);
             }
         } else {
+            if (auto remainder = int_div_mod_by_const<Type, true>(l, r); remainder != nullptr) {
+                return remainder;
+            }
             using RightZeroCheck = ArithmeticRightZeroCheck<Type>;
             using ArithmeticMod = ArithmeticBinaryOperator<ModOp, Type>;
             using VectorizedMod = VectorizedUnstrictBinaryFunction<RightZeroCheck, ArithmeticMod>;
@@ -496,8 +514,8 @@ class VectorizedBitShiftArithmeticExpr final : public Expr
 public:
     DEFINE_CLASS_CONSTRUCTOR(VectorizedBitShiftArithmeticExpr);
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* ptr) override {
-        auto l = _children[0]->evaluate(context, ptr);
-        auto r = _children[1]->evaluate(context, ptr);
+        ASSIGN_OR_RETURN(auto l, _children[0]->evaluate_checked(context, ptr));
+        ASSIGN_OR_RETURN(auto r, _children[1]->evaluate_checked(context, ptr));
 
         using ArithmeticOp = ArithmeticBinaryOperator<OP, Type>;
         return VectorizedStrictBinaryFunction<ArithmeticOp>::template evaluate<Type, TYPE_BIGINT, Type>(l, r);

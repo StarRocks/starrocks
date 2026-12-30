@@ -1,0 +1,34 @@
+-- name: test_count_distinct_multi_args_one_column
+-- count(distinct v, NULL) reads one column but has two arguments, and is 0. multi_distinct_count reads only its
+-- first argument, so it must not be used for it, with any aggregate stage (RB-1124).
+create table t (k int not null, v int null) duplicate key(k) distributed by hash(k) buckets 2 properties ("replication_num" = "1");
+insert into t values (1, 10), (2, 20), (3, 30), (4, NULL), (5, 10);
+set new_planner_agg_stage = 0;
+select count(distinct v, NULL), count(distinct v, cast(NULL as int)) from t;
+select k % 2 g, count(distinct v, NULL), count(distinct k) from t group by k % 2 order by g;
+select count(distinct v, NULL), count(distinct k) from t;
+set new_planner_agg_stage = 2;
+select count(distinct v, NULL) from t;
+select k % 2 g, count(distinct v, NULL) from t group by k % 2 order by g;
+select count(distinct v, NULL), count(distinct v) from t;
+select count(distinct v, NULL), count(distinct k) from t;
+set new_planner_agg_stage = 4;
+select count(distinct v, NULL), count(distinct k) from t;
+select k % 2 g, count(distinct v, NULL), count(distinct k) from t group by k % 2 order by g;
+select count(distinct v), count(distinct v, k), count(distinct k) from t;
+-- only constant arguments: no distinct column, and multi_distinct_count read only the first one
+create table e (k int not null, v int null) duplicate key(k) distributed by hash(k) buckets 2 properties ("replication_num" = "1");
+set new_planner_agg_stage = 0;
+select count(distinct 1, NULL), count(distinct 1, 2), count(distinct NULL, 1) from t;
+select count(distinct 1, NULL), count(distinct 1, 2) from e;
+set new_planner_agg_stage = 2;
+select count(distinct 1, NULL) from t;
+select count(distinct 1, 2) from t;
+select k % 2 g, count(distinct 1, NULL), count(distinct 1, 2) from t group by k % 2 order by g;
+select count(distinct 1, NULL), sum(v) from t;
+select count(distinct 1, NULL), count(distinct 1, 2) from e;
+set new_planner_agg_stage = 4;
+select count(distinct 1, NULL), count(distinct 1, 2) from t;
+select k, count(distinct 1, NULL) from t group by rollup(k) order by k;
+select count(distinct 1), count(distinct 1, NULL), group_concat(distinct 'a') from t;
+set new_planner_agg_stage = 0;

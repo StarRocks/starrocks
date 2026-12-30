@@ -52,7 +52,8 @@ struct ColumnReaderOptions;
 class ColumnChunkReader {
 public:
     ColumnChunkReader(level_t max_def_level, level_t max_rep_level, int32_t type_length,
-                      const tparquet::ColumnChunk* column_chunk, const ColumnReaderOptions& opts);
+                      const tparquet::ColumnChunk* column_chunk, const ColumnReaderOptions& opts,
+                      int16_t column_ordinal = 0);
     ~ColumnChunkReader();
 
     Status init(int chunk_size);
@@ -76,13 +77,17 @@ public:
 
     uint32_t num_values() const { return _num_values; }
 
+    // True when the column chunk or current data page statistics say it has no nulls; decode_values then
+    // ignores the null flags it is given.
+    bool current_page_no_null() const { return _current_row_group_no_null || _current_page_no_null; }
+
     LevelDecoder& def_level_decoder() { return _def_level_decoder; }
     LevelDecoder& rep_level_decoder() { return _rep_level_decoder; }
 
     Status decode_values(size_t n, const NullInfos& null_infos, ColumnContentType content_type, Column* dst,
                          const FilterData* filter = nullptr) {
         SCOPED_RAW_TIMER(&_opts.stats->value_decode_ns);
-        if (_current_row_group_no_null || _current_page_no_null) {
+        if (current_page_no_null()) {
             return _cur_decoder->next_batch(n, content_type, dst, filter);
         }
         return _cur_decoder->next_batch_with_nulls(n, null_infos, content_type, dst, filter);
@@ -117,12 +122,18 @@ public:
 
     Status load_dictionary_page();
 
+    // The caller is about to seek past the dictionary page. Load it only when a dictionary encoded data page is
+    // actually read: writers fall back to plain encoding once the dictionary is full, so later pages may not need it.
+    Status defer_dictionary_page();
+
 private:
     Status _parse_page_header();
     Status _parse_page_data();
 
     Status _parse_data_page(tparquet::PageType::type page_type);
     Status _parse_dict_page();
+    Status _init_dict_decoder(const tparquet::PageHeader& header, const Slice& data);
+    Status _load_deferred_dict_page();
     Status _try_load_dictionary();
 
 private:
@@ -140,6 +151,7 @@ private:
     int32_t _type_length = 0;
     const tparquet::ColumnChunk* _chunk_metadata = nullptr;
     const ColumnReaderOptions& _opts;
+    int16_t _column_ordinal = 0; // index of this column in the row group (for PME AAD)
     std::unique_ptr<PageReader> _page_reader;
     io::SeekableInputStream* _stream;
 
@@ -152,6 +164,7 @@ private:
     PageParseState _page_parse_state = INITIALIZED;
 
     bool _dict_page_parsed = false;
+    bool _dict_page_deferred = false;
     Decoder* _cur_decoder = nullptr;
     std::unordered_map<int, std::unique_ptr<Decoder>> _decoders;
 };

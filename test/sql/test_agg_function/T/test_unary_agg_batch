@@ -1,0 +1,34 @@
+-- name: test_unary_agg_batch
+-- ndv, approx_count_distinct, ds_hll_count_distinct, ds_theta_count_distinct, max, min and count/sum/avg(distinct) over a window through each batch update:
+-- one state per query, one state per group, a constant input, nullable inputs with and without NULLs, a FILTER clause or its if() form,
+-- and windows, over enough rows for several chunks.
+create database test_unary_agg_batch_${uuid0};
+use test_unary_agg_batch_${uuid0};
+CREATE TABLE t (
+  k int NOT NULL,
+  g int NOT NULL,
+  s varchar(64) NOT NULL,
+  sn varchar(64),
+  i bigint NOT NULL,
+  n bigint
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 3
+PROPERTIES ('replication_num' = '1');
+INSERT INTO t SELECT g, g % 7, concat('v', (g * 7919) % 5003), if(g % 5 = 0, NULL, concat('n', g % 1000)), (g * 31) % 4001, if(g % 11 = 0, NULL, g % 2003) FROM table(generate_series(1, 20000)) s(g);
+
+select ndv(s), approx_count_distinct(sn), ndv(i), approx_count_distinct(n) from t;
+select ds_hll_count_distinct(s), ds_hll_count_distinct(sn, 12), ds_hll_count_distinct(i, 10, 'HLL_8'), ds_hll_count_distinct(n) from t;
+select ds_theta_count_distinct(s), ds_theta_count_distinct(sn), ds_theta_count_distinct(i), ds_theta_count_distinct(n) from t;
+select max(s), min(s), max(sn), min(sn) from t;
+select g, ndv(s), approx_count_distinct(sn), ndv(i), ds_hll_count_distinct(s), ds_theta_count_distinct(n), max(s), min(sn) from t group by g order by g;
+select ndv('const'), ds_hll_count_distinct('const'), ds_theta_count_distinct(7), max('const'), min(concat('x', 'y')) from t;
+select g, ndv('const'), ds_theta_count_distinct(cast(g as string)), max('const') from t group by g order by g;
+select ndv(sn), ds_hll_count_distinct(sn), ds_theta_count_distinct(sn), max(sn) from t where k % 5 = 0;
+select ndv(sn), ds_hll_count_distinct(n), ds_theta_count_distinct(sn), max(sn), min(sn) from t where k % 5 <> 0 and k % 11 <> 0;
+select ndv(if(g = 3, s, NULL)), ds_hll_count_distinct(if(k % 2 = 0, s, NULL)), ds_theta_count_distinct(if(k > 100, i, NULL)), max(s) filter (where g = 4) from t;
+select g, ndv(if(k % 3 = 0, s, NULL)), ds_theta_count_distinct(if(k > 100, sn, NULL)), min(s) filter (where k % 3 = 1) from t group by g order by g;
+select k, max(s) over (partition by g order by k rows between 2 preceding and current row) as a, min(sn) over (partition by g) as b from t where k <= 14 order by k;
+select k, count(distinct s) over (partition by g order by k) as a, sum(distinct i) over (partition by g order by k) as b, avg(distinct i) over (partition by g order by k) as c from t where k <= 30 order by k;
+select g, count(distinct s) over (partition by g) as a, sum(distinct n) over (partition by g) as b from t where k <= 30 order by k;
+drop database test_unary_agg_batch_${uuid0};

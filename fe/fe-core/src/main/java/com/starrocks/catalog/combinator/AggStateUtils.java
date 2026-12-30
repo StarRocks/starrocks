@@ -60,6 +60,14 @@ public class AggStateUtils {
                     .add(FunctionSet.SUM)
                     .add(FunctionSet.AVG)
                     .build();
+    // bitmap_union/hll_union/percentile_union take a metric-typed argument whose combinator state
+    // is that same type, so they are exempt from the metric-type argument rejection below.
+    public static final Set<String> METRIC_STATE_UNION_FUNCTIONS =
+            new ImmutableSortedSet.Builder<>(String.CASE_INSENSITIVE_ORDER)
+                    .add(FunctionSet.BITMAP_UNION)
+                    .add(FunctionSet.HLL_UNION)
+                    .add(FunctionSet.PERCENTILE_UNION)
+                    .build();
 
     /**
      * TODO: Refactor this function to unify the same check policy with FunctionAnalyzer#analyze
@@ -77,12 +85,14 @@ public class AggStateUtils {
                 FunctionSet.onlyAnalyticUsedFunctions.contains(aggFunc.functionName())) {
             return false;
         }
+        String fnName = aggFunc.functionName();
+        boolean isMetricStateUnion = METRIC_STATE_UNION_FUNCTIONS.contains(fnName);
         // unsupported argument types
         if (Stream.of(aggFunc.getArgs()).anyMatch(t -> t.isUnknown() || t.isTime() ||
-                t.isBitmapType() || t.isHllType() || t.isPercentile() || t.isNull() || t.isDecimalV2())) {
+                (!isMetricStateUnion && (t.isBitmapType() || t.isHllType() || t.isPercentile())) ||
+                t.isNull() || t.isDecimalV2())) {
             return false;
         }
-        String fnName = aggFunc.functionName();
         if (ONLY_NUMERIC_ARGUMENT_FUNCTIONS_L1.contains(fnName) &&
                 Stream.of(aggFunc.getArgs()).anyMatch(t -> !t.canApplyToNumeric())) {
             return false;
@@ -148,6 +158,15 @@ public class AggStateUtils {
     }
 
     /**
+     * Base aggregate name from a resolved function, keyed on TYPE not name: a genuine combinator
+     * (avg_union) is stripped to its base (avg), but a plain aggregate whose name merely ends in
+     * "_union" (bitmap_union/hll_union/percentile_union) is kept whole, not mis-stripped to "bitmap".
+     */
+    public static String getBaseAggFuncName(Function fn) {
+        return isAggStateCombinator(fn) ? getAggFuncNameOfCombinator(fn.functionName()) : fn.functionName();
+    }
+
+    /**
      * Analyze the combinator function and return the correct aggregate function for type correction.
      *
      * @param session             connect context
@@ -177,14 +196,10 @@ public class AggStateUtils {
             if (!(argFn instanceof AggregateFunction aggFunc)) {
                 return null;
             }
-            if (aggFunc.getNumArgs() == 1) {
-                // only copy argument if it's a decimal type
-                AggregateFunction argFnCopy = (AggregateFunction) aggFunc.copy();
-                argFnCopy.setArgsType(argumentTypes);
-                result = StateFunctionCombinator.of(argFnCopy);
-            } else {
-                result = StateFunctionCombinator.of(aggFunc);
-            }
+            // Load reads a source field as the type its mappings cast it to, so any other cast here would change what the
+            // other mappings of the field load.
+            result = StateFunctionCombinator.of(isMinOrMaxOfChar(aggFunc, argumentTypes) ? aggFunc
+                    : withArgumentTypes(aggFunc, argumentTypes));
         } else if (func instanceof AggStateCombineCombinator) {
             // correct aggregate function for type correction
             // `_state`'s input types are the same with inputs' types.
@@ -197,14 +212,8 @@ public class AggStateUtils {
             if (!(argFn instanceof AggregateFunction aggFunc)) {
                 return null;
             }
-            if (aggFunc.getNumArgs() == 1) {
-                // only copy argument if it's a decimal type
-                AggregateFunction argFnCopy = (AggregateFunction) aggFunc.copy();
-                argFnCopy.setArgsType(argumentTypes);
-                result = AggStateCombineCombinator.of(argFnCopy);
-            } else {
-                result = AggStateCombineCombinator.of(aggFunc);
-            }
+            result = AggStateCombineCombinator.of(needsArgumentCast(aggFunc, argumentTypes) ? aggFunc
+                    : withArgumentTypes(aggFunc, argumentTypes));
         } else if (func instanceof StateMergeCombinator) {
             AggregateFunction argFn = getAggStateFunction(session, func, argumentTypes, pos);
             if (argFn == null) {
@@ -266,6 +275,42 @@ public class AggStateUtils {
         return result.get();
     }
 
+    private static AggregateFunction withArgumentTypes(AggregateFunction aggFunc, Type[] argumentTypes) {
+        if (aggFunc.getNumArgs() != 1) {
+            return aggFunc;
+        }
+        AggregateFunction adjusted = (AggregateFunction) aggFunc.copy();
+        adjusted.setArgsType(argumentTypes);
+        return adjusted;
+    }
+
+    // CHAR matches the VARCHAR signature, but BE has no min/max that takes CHAR and returns VARCHAR.
+    private static boolean isMinOrMaxOfChar(AggregateFunction aggFunc, Type[] argumentTypes) {
+        String fnName = aggFunc.functionName();
+        return (FunctionSet.MIN.equalsIgnoreCase(fnName) || FunctionSet.MAX.equalsIgnoreCase(fnName))
+                && argumentTypes[0].isChar();
+    }
+
+    // BE looks the nested aggregate up by the argument type, so a type the signature does not accept must be cast to it.
+    private static boolean needsArgumentCast(AggregateFunction aggFunc, Type[] argumentTypes) {
+        if (aggFunc.getNumArgs() != 1) {
+            return false;
+        }
+        // It resolves JSON to BOOLEAN; let BE reject the type rather than silently aggregate cast values.
+        if (FunctionSet.ARRAY_AGG_DISTINCT.equalsIgnoreCase(aggFunc.functionName())) {
+            return false;
+        }
+        if (isMinOrMaxOfChar(aggFunc, argumentTypes)) {
+            return true;
+        }
+        Type signatureType = aggFunc.getArgs()[0];
+        // sum and avg cap the scale, but stored states hold the uncapped one and must not be mixed with capped states.
+        if (signatureType.isDecimalV3() && argumentTypes[0].isDecimalV3()) {
+            return false;
+        }
+        return !signatureType.matchesType(argumentTypes[0]);
+    }
+
     private static AggregateFunction getAggStateFunction(ConnectContext session,
                                                          Function inputFunc,
                                                          Type[] argumentTypes,
@@ -287,8 +332,11 @@ public class AggStateUtils {
                     return (AggregateFunction) dsHllCountDistinctAgg.copy();
                 }
             }
-            throw new SemanticException(String.format("AggState's AggFunc should have AggStateDesc: %s",
-                    inputFunc), pos);
+            // e.g. sum_merge(<a DOUBLE column>): the argument is not an agg_state value.
+            throw new SemanticException(String.format(
+                    "%s requires an agg_state argument, such as the result of %s%s(...), but got %s",
+                    functionName, getAggFuncNameOfCombinator(functionName), FunctionSet.STATE_SUFFIX,
+                    arg0Type.toSql()), pos);
         }
         AggStateDesc aggStateDesc = arg0Type.getAggStateDesc();
         List<Type> argTypes = aggStateDesc.getArgTypes();

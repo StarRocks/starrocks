@@ -16,22 +16,29 @@
 
 #include <gtest/gtest.h>
 
+#include <set>
+#include <vector>
+
 #include "base/testutil/assert.h"
 #include "base/uuid/uuid_generator.h"
 #include "column/chunk_factory.h"
 #include "common/config_storage_fwd.h"
+#include "common/storage_define.h"
+#include "common/system/master_info.h"
 #include "fs/fs.h"
 #include "fs/fs_util.h"
 #include "gen_cpp/AgentService_types.h"
-#include "runtime/exec_env.h"
 #include "storage/chunk_helper.h"
-#include "storage/olap_define.h"
+#include "storage/data_dir.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_options.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset/segment.h"
+#include "storage/snapshot_manager.h"
 #include "storage/tablet_manager.h"
+#include "testutil/exprs_test_helper.h"
+#include "testutil/local_snapshot_client.h"
 
 namespace starrocks {
 
@@ -40,6 +47,15 @@ public:
     ReplicationTxnManagerTest() = default;
     ~ReplicationTxnManagerTest() override = default;
     void SetUp() override {
+        // The private manager still writes transaction files in the store owned by the engine.
+        ASSERT_FALSE(StorageEngine::instance()->replication_txn_manager()->has_txn(_transaction_id));
+        for (auto* store : StorageEngine::instance()->get_stores()) {
+            auto path = store->get_replication_path() + "/" + std::to_string(_transaction_id);
+            ASSERT_FALSE(fs::path_exist(path)) << path;
+            _txn_dirs.push_back(path);
+        }
+        ASSERT_EQ(nullptr, StorageEngine::instance()->tablet_manager()->get_tablet(_tablet_id, false));
+        ASSERT_EQ(nullptr, StorageEngine::instance()->tablet_manager()->get_tablet(_src_tablet_id, false));
         if (GetParam() != TKeysType::type::PRIMARY_KEYS) {
             create_tablet(_tablet_id, _version, _schema_hash);
             create_tablet(_src_tablet_id, _src_version, _schema_hash);
@@ -58,16 +74,38 @@ public:
     }
 
     void TearDown() override {
-        auto status = StorageEngine::instance()->tablet_manager()->drop_tablet(_tablet_id, kDeleteFiles);
-        EXPECT_TRUE(status.ok()) << status;
-        status = StorageEngine::instance()->tablet_manager()->drop_tablet(_src_tablet_id, kDeleteFiles);
-        EXPECT_TRUE(status.ok()) << status;
-        status = StorageEngine::instance()->tablet_manager()->delete_shutdown_tablet(_tablet_id);
-        EXPECT_TRUE(status.ok()) << status;
-        status = StorageEngine::instance()->tablet_manager()->delete_shutdown_tablet(_src_tablet_id);
-        EXPECT_TRUE(status.ok()) << status;
-        status = fs::remove_all(config::storage_root_path);
-        EXPECT_TRUE(status.ok() || status.is_not_found()) << status;
+        if (_manager.has_txn(_transaction_id)) {
+            _manager.clear_txn(_transaction_id);
+        }
+        EXPECT_FALSE(_manager.has_txn(_transaction_id));
+        for (const auto& path : _txn_dirs) {
+            EXPECT_FALSE(fs::path_exist(path)) << path;
+        }
+        for (const auto& path : _snapshot_paths) {
+            if (fs::path_exist(path)) {
+                EXPECT_OK(SnapshotManager::instance()->release_snapshot(path));
+                EXPECT_FALSE(fs::path_exist(path));
+            }
+        }
+        auto* manager = StorageEngine::instance()->tablet_manager();
+        for (auto id : _created_tablets) {
+            auto status = manager->drop_tablet(id, kDeleteFiles);
+            EXPECT_TRUE(status.ok()) << status;
+            if (status.ok()) {
+                status = manager->delete_shutdown_tablet(id);
+                EXPECT_TRUE(status.ok()) << status;
+            }
+        }
+        // The storage root and its spill directory belong to the test environment.
+        EXPECT_TRUE(fs::path_exist(config::storage_root_path));
+    }
+
+    Status remote_snapshot(const TRemoteSnapshotRequest& request, TSnapshotInfo* info) {
+        auto status = _manager.remote_snapshot(request, info);
+        if (status.ok() && !info->snapshot_path.empty()) {
+            _snapshot_paths.insert(info->snapshot_path);
+        }
+        return status;
     }
 
     TabletSharedPtr create_tablet(int64_t tablet_id, int64_t version, int32_t schema_hash,
@@ -86,40 +124,41 @@ public:
             TColumn pk1;
             pk1.column_name = "pk1_bigint";
             pk1.__set_is_key(true);
-            pk1.column_type.type = TPrimitiveType::BIGINT;
+            pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.push_back(pk1);
             TColumn pk2;
             pk2.column_name = "pk2_varchar";
             pk2.__set_is_key(true);
-            pk2.column_type.type = TPrimitiveType::VARCHAR;
-            pk2.column_type.len = 128;
+            pk2.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 128));
+            pk2.__set_index_len(0);
             request.tablet_schema.columns.push_back(pk2);
             TColumn pk3;
             pk3.column_name = "pk3_int";
             pk3.__set_is_key(true);
-            pk3.column_type.type = TPrimitiveType::INT;
+            pk3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             request.tablet_schema.columns.push_back(pk3);
         } else {
             TColumn k1;
             k1.column_name = "pk";
             k1.__set_is_key(true);
-            k1.column_type.type = TPrimitiveType::BIGINT;
+            k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.push_back(k1);
         }
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
+        _created_tablets.push_back(tablet_id);
         return StorageEngine::instance()->tablet_manager()->get_tablet(tablet_id, false);
     }
 
@@ -185,6 +224,10 @@ protected:
     int32_t _schema_hash = 368169781;
     int64_t _version = 2;
     int64_t _src_version = 10;
+    std::vector<int64_t> _created_tablets;
+    ReplicationTxnManager _manager{local_snapshot_client_for_test()};
+    std::vector<std::string> _txn_dirs;
+    std::set<std::string> _snapshot_paths;
 };
 
 TEST_P(ReplicationTxnManagerTest, test_remote_snapshot_no_missing_versions) {
@@ -196,21 +239,20 @@ TEST_P(ReplicationTxnManagerTest, test_remote_snapshot_no_missing_versions) {
     remote_snapshot_request.__set_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = StorageEngine::instance()->replication_txn_manager()->remote_snapshot(remote_snapshot_request,
-                                                                                          &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_FALSE(status.ok()) << status;
 
-    StorageEngine::instance()->replication_txn_manager()->clear_txn(_transaction_id);
+    _manager.clear_txn(_transaction_id);
 
-    StorageEngine::instance()->replication_txn_manager()->clear_expired_snapshots();
+    _manager.clear_expired_snapshots();
 }
 
 TEST_P(ReplicationTxnManagerTest, test_remote_snapshot_no_versions) {
@@ -222,21 +264,20 @@ TEST_P(ReplicationTxnManagerTest, test_remote_snapshot_no_versions) {
     remote_snapshot_request.__set_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version + 1);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = StorageEngine::instance()->replication_txn_manager()->remote_snapshot(remote_snapshot_request,
-                                                                                          &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_FALSE(status.ok()) << status;
 
-    StorageEngine::instance()->replication_txn_manager()->clear_txn(_transaction_id);
+    _manager.clear_txn(_transaction_id);
 
-    StorageEngine::instance()->replication_txn_manager()->clear_expired_snapshots();
+    _manager.clear_expired_snapshots();
 }
 
 TEST_P(ReplicationTxnManagerTest, test_replicate_snapshot_failed) {
@@ -248,20 +289,18 @@ TEST_P(ReplicationTxnManagerTest, test_replicate_snapshot_failed) {
     remote_snapshot_request.__set_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = StorageEngine::instance()->replication_txn_manager()->remote_snapshot(remote_snapshot_request,
-                                                                                          &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
-    status = StorageEngine::instance()->replication_txn_manager()->remote_snapshot(remote_snapshot_request,
-                                                                                   &remote_snapshot_info);
+    status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     TReplicateSnapshotRequest replicate_snapshot_request;
@@ -272,19 +311,19 @@ TEST_P(ReplicationTxnManagerTest, test_replicate_snapshot_failed) {
     replicate_snapshot_request.__set_tablet_type(TTabletType::TABLET_TYPE_DISK);
     replicate_snapshot_request.__set_schema_hash(_schema_hash);
     replicate_snapshot_request.__set_visible_version(_version);
-    replicate_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    replicate_snapshot_request.__set_src_token(get_master_token());
     replicate_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     replicate_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     replicate_snapshot_request.__set_src_schema_hash(_schema_hash + 1);
     replicate_snapshot_request.__set_src_visible_version(_src_version);
     replicate_snapshot_request.__set_src_snapshot_infos({remote_snapshot_info});
 
-    status = StorageEngine::instance()->replication_txn_manager()->replicate_snapshot(replicate_snapshot_request);
+    status = _manager.replicate_snapshot(replicate_snapshot_request);
     EXPECT_FALSE(status.ok()) << status;
 
-    StorageEngine::instance()->replication_txn_manager()->clear_txn(_transaction_id);
+    _manager.clear_txn(_transaction_id);
 
-    StorageEngine::instance()->replication_txn_manager()->clear_expired_snapshots();
+    _manager.clear_expired_snapshots();
 }
 
 TEST_P(ReplicationTxnManagerTest, test_publish_failed) {
@@ -296,28 +335,26 @@ TEST_P(ReplicationTxnManagerTest, test_publish_failed) {
     remote_snapshot_request.__set_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = StorageEngine::instance()->replication_txn_manager()->remote_snapshot(remote_snapshot_request,
-                                                                                          &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     TabletSharedPtr tablet_ptr = StorageEngine::instance()->tablet_manager()->get_tablet(_tablet_id);
     EXPECT_TRUE(tablet_ptr != nullptr);
 
-    status = StorageEngine::instance()->replication_txn_manager()->publish_txn(_transaction_id, _partition_id,
-                                                                               tablet_ptr, _src_version);
+    status = _manager.publish_txn(_transaction_id, _partition_id, tablet_ptr, _src_version);
     EXPECT_TRUE(!status.ok()) << status;
 
-    StorageEngine::instance()->replication_txn_manager()->clear_txn(_transaction_id);
+    _manager.clear_txn(_transaction_id);
 
-    StorageEngine::instance()->replication_txn_manager()->clear_expired_snapshots();
+    _manager.clear_expired_snapshots();
 }
 
 TEST_P(ReplicationTxnManagerTest, test_run_normal) {
@@ -329,16 +366,15 @@ TEST_P(ReplicationTxnManagerTest, test_run_normal) {
     remote_snapshot_request.__set_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_schema_hash(_schema_hash);
     remote_snapshot_request.__set_visible_version(_version);
-    remote_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    remote_snapshot_request.__set_src_token(get_master_token());
     remote_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     remote_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     remote_snapshot_request.__set_src_schema_hash(_schema_hash);
     remote_snapshot_request.__set_src_visible_version(_src_version);
-    remote_snapshot_request.__set_src_backends({TBackend()});
+    remote_snapshot_request.__set_src_backends({local_snapshot_backend_for_test()});
 
     TSnapshotInfo remote_snapshot_info;
-    Status status = StorageEngine::instance()->replication_txn_manager()->remote_snapshot(remote_snapshot_request,
-                                                                                          &remote_snapshot_info);
+    Status status = remote_snapshot(remote_snapshot_request, &remote_snapshot_info);
     EXPECT_TRUE(status.ok()) << status;
 
     TReplicateSnapshotRequest replicate_snapshot_request;
@@ -349,35 +385,33 @@ TEST_P(ReplicationTxnManagerTest, test_run_normal) {
     replicate_snapshot_request.__set_tablet_type(TTabletType::TABLET_TYPE_DISK);
     replicate_snapshot_request.__set_schema_hash(_schema_hash);
     replicate_snapshot_request.__set_visible_version(_version);
-    replicate_snapshot_request.__set_src_token(ExecEnv::GetInstance()->token());
+    replicate_snapshot_request.__set_src_token(get_master_token());
     replicate_snapshot_request.__set_src_tablet_id(_src_tablet_id);
     replicate_snapshot_request.__set_src_tablet_type(TTabletType::TABLET_TYPE_DISK);
     replicate_snapshot_request.__set_src_schema_hash(_schema_hash);
     replicate_snapshot_request.__set_src_visible_version(_src_version);
     replicate_snapshot_request.__set_src_snapshot_infos({remote_snapshot_info});
 
-    status = StorageEngine::instance()->replication_txn_manager()->replicate_snapshot(replicate_snapshot_request);
+    status = _manager.replicate_snapshot(replicate_snapshot_request);
     EXPECT_TRUE(status.ok()) << status;
 
-    status = StorageEngine::instance()->replication_txn_manager()->replicate_snapshot(replicate_snapshot_request);
+    status = _manager.replicate_snapshot(replicate_snapshot_request);
     EXPECT_TRUE(status.ok()) << status;
 
     TabletSharedPtr tablet_ptr = StorageEngine::instance()->tablet_manager()->get_tablet(_tablet_id);
     EXPECT_TRUE(tablet_ptr != nullptr);
 
-    status = StorageEngine::instance()->replication_txn_manager()->publish_txn(_transaction_id, _partition_id,
-                                                                               tablet_ptr, _src_version);
+    status = _manager.publish_txn(_transaction_id, _partition_id, tablet_ptr, _src_version);
     EXPECT_TRUE(status.ok()) << status;
 
-    status = StorageEngine::instance()->replication_txn_manager()->publish_txn(_transaction_id, _partition_id,
-                                                                               tablet_ptr, _src_version);
+    status = _manager.publish_txn(_transaction_id, _partition_id, tablet_ptr, _src_version);
     EXPECT_TRUE(status.ok()) << status;
 
     EXPECT_EQ(_src_version, tablet_ptr->max_version().second);
 
-    StorageEngine::instance()->replication_txn_manager()->clear_txn(_transaction_id);
+    _manager.clear_txn(_transaction_id);
 
-    StorageEngine::instance()->replication_txn_manager()->clear_expired_snapshots();
+    _manager.clear_expired_snapshots();
 }
 
 INSTANTIATE_TEST_SUITE_P(ReplicationTxnManagerTest, ReplicationTxnManagerTest,

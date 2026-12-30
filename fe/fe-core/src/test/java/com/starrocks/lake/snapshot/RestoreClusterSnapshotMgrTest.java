@@ -41,9 +41,11 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public class RestoreClusterSnapshotMgrTest {
     protected static ConnectContext connectContext;
@@ -116,6 +118,7 @@ public class RestoreClusterSnapshotMgrTest {
 
     @Test
     public void testUpdateStorageVolume() throws Exception {
+        Set<String> deletedPaths = new HashSet<>();
         new MockUp<HdfsUtil>() {
             @Mock
             public void copyToLocal(String srcPath, String destPath, Map<String, String> properties)
@@ -125,7 +128,8 @@ public class RestoreClusterSnapshotMgrTest {
 
             @Mock
             public boolean checkPathExist(String remotePath, Map<String, String> properties) throws StarRocksException {
-                return true;
+                // The storage volume access check confirms its temp file is gone after the delete.
+                return !deletedPaths.contains(remotePath);
             }
 
             @Mock
@@ -136,7 +140,8 @@ public class RestoreClusterSnapshotMgrTest {
 
             @Mock
             public void deletePath(String path, Map<String, String> properties) throws StarRocksException {
-                // no-op: simulate successful cleanup of temp access-check file
+                // simulate successful cleanup of temp access-check file
+                deletedPaths.add(path);
             }
         };
 

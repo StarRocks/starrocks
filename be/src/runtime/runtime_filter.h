@@ -14,13 +14,18 @@
 
 #pragma once
 
+#include <cmath>
+#include <limits>
+#include <mutex>
 #include <numeric>
 #include <sstream>
+#include <type_traits>
 
 #include "base/hash/hash_std.hpp"
 #include "column/chunk.h"
 #include "column/column_hash.h"
 #include "column/column_helper.h"
+#include "column/column_sorter_comparator.h"
 #include "column/const_column.h"
 #include "column/nullable_column.h"
 #include "column/runtime_type_traits.h"
@@ -243,7 +248,10 @@ public:
     public:
         Filter selection;
         Filter merged_selection;
-        bool use_merged_selection;
+        // false = read/write `selection`; the callers that want `merged_selection` set it
+        // themselves. Defaulted so a context that never assigns it is deterministic --
+        // every other member here already has an initializer.
+        bool use_merged_selection = false;
         bool compatibility = true;
         std::vector<uint32_t> hash_values;
         std::vector<uint32_t> round_hashes;
@@ -290,6 +298,11 @@ public:
                               uint16_t sel_size, uint16_t* dst_sel) const = 0;
 
     bool always_true() const { return _always_true; }
+    void set_always_true() { _always_true = true; }
+
+    // Whether the filter passes every row by its content, see RuntimeFilterFactory::create_pass_all_filter. Unlike
+    // always_true(), it survives serialization.
+    virtual bool is_pass_all() const { return false; }
 
     bool has_null() const { return _has_null; }
 
@@ -406,7 +419,7 @@ struct BucketAwareFullScanIterator {
         }
     }
 
-    void compute_hash(const std::vector<const Column*>& columns) { calc_hash_values_and_bucket_ids(columns, ctx); }
+    void compute_hash(const std::vector<const Column*>& columns) { compute_hash_values_and_bucket_ids(columns, ctx); }
 
     BucketAwarePartitionCtx& ctx;
     size_t num_rows;
@@ -587,7 +600,12 @@ public:
     using ColumnType = RunTimeColumnType<Type>;
     using ContainerType = RunTimeImmContainerType<Type>;
 
-    MinMaxRuntimeFilter() { _init_min_max(); }
+    // SORTER is used only by local TopN filters. Join filters retain IEEE comparisons.
+    enum class ComparisonMode : uint8_t { IEEE, SORTER };
+
+    explicit MinMaxRuntimeFilter(ComparisonMode mode = ComparisonMode::IEEE) : _comparison_mode(mode) {
+        _init_min_max();
+    }
     MinMaxRuntimeFilter(const MinMaxRuntimeFilter& rhs)
             : RuntimeFilter(rhs),
               _min(rhs._min),
@@ -596,38 +614,43 @@ public:
               _slice_max(rhs._slice_max),
               _has_min_max(rhs._has_min_max),
               _left_close_interval(rhs._left_close_interval),
-              _right_close_interval(rhs._right_close_interval) {}
+              _right_close_interval(rhs._right_close_interval),
+              _comparison_mode(rhs._comparison_mode) {}
     ~MinMaxRuntimeFilter() override = default;
 
     const RuntimeFilter* get_min_max_filter() const override { return this; }
 
     RuntimeFilter* create_empty(ObjectPool* pool) override {
-        auto* p = pool->add(new MinMaxRuntimeFilter());
+        auto* p = pool->add(new MinMaxRuntimeFilter(_comparison_mode));
         return p;
     }
 
-    static MinMaxRuntimeFilter* create_with_empty_range_without_null(ObjectPool* pool) {
-        auto* rf = pool->add(new MinMaxRuntimeFilter());
+    static MinMaxRuntimeFilter* create_with_empty_range_without_null(ObjectPool* pool,
+                                                                     ComparisonMode mode = ComparisonMode::IEEE) {
+        auto* rf = pool->add(new MinMaxRuntimeFilter(mode));
         rf->_always_true = true;
         return rf;
     }
 
-    static MinMaxRuntimeFilter* create_with_only_null_range(ObjectPool* pool) {
-        auto* rf = pool->add(new MinMaxRuntimeFilter());
+    static MinMaxRuntimeFilter* create_with_only_null_range(ObjectPool* pool,
+                                                            ComparisonMode mode = ComparisonMode::IEEE) {
+        auto* rf = pool->add(new MinMaxRuntimeFilter(mode));
         rf->insert_null();
         rf->_always_true = true;
         return rf;
     }
 
-    static MinMaxRuntimeFilter* create_with_full_range_without_null(ObjectPool* pool) {
-        auto* rf = pool->add(new MinMaxRuntimeFilter());
+    static MinMaxRuntimeFilter* create_with_full_range_without_null(ObjectPool* pool,
+                                                                    ComparisonMode mode = ComparisonMode::IEEE) {
+        auto* rf = pool->add(new MinMaxRuntimeFilter(mode));
         rf->_init_full_range();
         rf->_always_true = true;
         return rf;
     }
 
-    static MinMaxRuntimeFilter* create_full_range_with_null(ObjectPool* pool) {
-        auto* rf = pool->add(new MinMaxRuntimeFilter());
+    static MinMaxRuntimeFilter* create_full_range_with_null(ObjectPool* pool,
+                                                            ComparisonMode mode = ComparisonMode::IEEE) {
+        auto* rf = pool->add(new MinMaxRuntimeFilter(mode));
         rf->_init_full_range();
         rf->insert_null();
         rf->_always_true = true;
@@ -636,9 +659,17 @@ public:
 
     // create a min/max LT/GT RuntimeFilter with val
     template <bool is_min>
-    static MinMaxRuntimeFilter* create_with_range(ObjectPool* pool, CppType val, bool is_close_interval) {
-        auto* p = pool->add(new MinMaxRuntimeFilter());
+    static MinMaxRuntimeFilter* create_with_range(ObjectPool* pool, CppType val, bool is_close_interval,
+                                                  ComparisonMode mode = ComparisonMode::IEEE) {
+        auto* p = pool->add(new MinMaxRuntimeFilter(mode));
         p->_init_full_range();
+
+        if constexpr (std::is_floating_point_v<CppType>) {
+            if (!p->uses_sorter_comparator() && std::isnan(val)) {
+                p->_always_true = true;
+                return p;
+            }
+        }
 
         if constexpr (IsSlice<CppType>) {
             if constexpr (is_min) {
@@ -663,13 +694,20 @@ public:
     }
 
     template <bool is_min>
-    static MinMaxRuntimeFilter* create_with_range(ObjectPool* pool, CppType val, bool is_close_internal,
-                                                  bool need_null) {
-        auto* rf = create_with_range<is_min>(pool, val, is_close_internal);
+    static MinMaxRuntimeFilter* create_with_range(ObjectPool* pool, CppType val, bool is_close_internal, bool need_null,
+                                                  ComparisonMode mode = ComparisonMode::IEEE) {
+        auto* rf = create_with_range<is_min>(pool, val, is_close_internal, mode);
         if (need_null) {
             rf->insert_null();
         }
         return rf;
+    }
+
+    bool uses_sorter_comparator() const {
+        if constexpr (std::is_floating_point_v<CppType>) {
+            return _comparison_mode == ComparisonMode::SORTER;
+        }
+        return false;
     }
 
     void set_left_close_interval(bool close_interval) { _left_close_interval = close_interval; }
@@ -677,12 +715,23 @@ public:
     bool left_close_interval() const { return _left_close_interval; }
     bool right_close_interval() const { return _right_close_interval; }
 
-    bool is_empty_range() const { return _min > _max; }
+    bool is_empty_range() const {
+        MinMaxLock lk(_slice_mutex);
+        return _is_empty_range();
+    }
 
     bool is_full_range() const {
+        if constexpr (std::is_floating_point_v<CppType>) {
+            return _with_comparison([&](auto comparison) {
+                return comparison.equal(_min, comparison.lower_bound()) &&
+                       comparison.equal(_max, comparison.upper_bound());
+            });
+        }
+
+        MinMaxLock lk(_slice_mutex);
         if constexpr (IsSlice<CppType>) {
             return _min == Slice::min_value() && _max == Slice::max_value();
-        } else if constexpr (std::is_integral_v<CppType> || std::is_floating_point_v<CppType>) {
+        } else if constexpr (std::is_integral_v<CppType>) {
             return _min == std::numeric_limits<CppType>::lowest() && _max == std::numeric_limits<CppType>::max();
         } else if constexpr (IsDate<CppType>) {
             return _min == DateValue::MIN_DATE_VALUE && _max == DateValue::MAX_DATE_VALUE;
@@ -690,7 +739,7 @@ public:
             return _min = TimestampValue::MIN_TIMESTAMP_VALUE && _max == TimestampValue::MAX_TIMESTAMP_VALUE;
         } else if constexpr (IsDecimal<CppType>) {
             return _min == DecimalV2Value::get_min_decimal() && _max == DecimalV2Value::get_max_decimal();
-        } else if constexpr (Type != TYPE_JSON && Type != TYPE_VARIANT) {
+        } else if constexpr (!lt_is_semi_structured<Type>) {
             return _min == RunTimeTypeLimits<Type>::min_value() && _max == RunTimeTypeLimits<Type>::max_value();
         } else {
             return false;
@@ -698,8 +747,16 @@ public:
     }
 
     void insert(const CppType& value) {
-        _min = std::min(value, _min);
-        _max = std::max(value, _max);
+        _with_comparison([&](auto comparison) {
+            if constexpr (std::is_floating_point_v<CppType> && std::is_same_v<decltype(comparison), IEEEComparison>) {
+                // Bound first: unordered NaN comparisons leave the existing IEEE bounds intact.
+                _min = std::min(_min, value, comparison.less);
+                _max = std::max(_max, value, comparison.less);
+            } else {
+                _min = std::min(value, _min, comparison.less);
+                _max = std::max(value, _max, comparison.less);
+            }
+        });
     }
 
     void insert_null() { _has_null = true; }
@@ -711,59 +768,69 @@ public:
     // this->max = std::min(other->max, this->max)
     void intersect(const RuntimeFilter* rf) override {
         auto other = down_cast<const MinMaxRuntimeFilter*>(rf);
-        update_min_max<true>(other->_min);
-        update_min_max<false>(other->_max);
+        MinMaxLock lk(_slice_mutex);
+        _with_comparison([&](auto comparison) {
+            const bool min_changed = _update_min_max<true>(other->_min, comparison);
+            const bool max_changed = _update_min_max<false>(other->_max, comparison);
+            if (min_changed || max_changed) {
+                _update_version();
+            }
+        });
     }
 
     void concat(RuntimeFilter* rf) override { _merge_min_max(down_cast<const MinMaxRuntimeFilter*>(rf)); }
 
     template <bool is_min>
     void update_min_max(CppType val) {
-        // now slice have not support update min/max
-        if constexpr (IsSlice<CppType>) {
-            std::lock_guard<std::mutex> lk(_slice_mutex);
-            if constexpr (is_min) {
-                if (_min < val) {
-                    _slice_min = val.to_string();
-                    _min.data = _slice_min.data();
-                    _min.size = _slice_min.size();
-                    _update_version();
-                }
-            } else {
-                if (_max > val) {
-                    _slice_max = val.to_string();
-                    _max.data = _slice_max.data();
-                    _max.size = _slice_max.size();
-                    _update_version();
-                }
+        MinMaxLock lk(_slice_mutex);
+        _with_comparison([&](auto comparison) {
+            if (_update_min_max<is_min>(val, comparison)) {
+                _update_version();
             }
-        } else {
-            if constexpr (is_min) {
-                if (_min < val) {
-                    _min = val;
-                    _update_version();
-                }
-            } else {
-                if (_max > val) {
-                    _max = val;
-                    _update_version();
-                }
-            }
-        }
+        });
     }
 
     void update_to_all_null() {
         DCHECK(_has_null);
 
-        if (is_empty_range()) {
+        MinMaxLock lk(_slice_mutex);
+        if (_is_empty_range()) {
             return;
         }
         _init_min_max();
         _update_version();
     }
 
+    // Widen the bounds to every value of the type and admit null, so that the filter passes every row, also after it
+    // is serialized and merged with other filters. Unlike _always_true, this survives serialization.
+    // Return false if the type has no such bounds (floating types, JSON/VARIANT).
+    bool set_pass_all() {
+        MinMaxLock lk(_slice_mutex);
+        if (!_pass_all_bounds(&_min, &_max)) {
+            return false;
+        }
+        _has_min_max = true;
+        _left_close_interval = true;
+        _right_close_interval = true;
+        _has_null = true;
+        _update_version();
+        return true;
+    }
+
+    // Whether the filter is one that set_pass_all() made.
+    bool is_pass_all() const override {
+        CppType min;
+        CppType max;
+        if (!_pass_all_bounds(&min, &max)) {
+            return false;
+        }
+        MinMaxLock lk(_slice_mutex);
+        return _has_min_max && _has_null && _left_close_interval && _right_close_interval && _min == min && _max == max;
+    }
+
     void update_to_empty_and_not_null() {
-        if (!is_empty_range() || _has_null) {
+        MinMaxLock lk(_slice_mutex);
+        if (!_is_empty_range() || _has_null) {
             _init_min_max();
             _has_null = false;
             _update_version();
@@ -816,15 +883,17 @@ public:
             const auto data = GetContainer<Type>::get_data(nullable_column->data_column());
             if (nullable_column->has_null()) {
                 const uint8_t* null_data = nullable_column->immutable_null_column_data().data();
-                for (int i = 0; i < sel_size; i++) {
-                    uint16_t idx = sel[i];
-                    dst_sel[new_size] = idx;
-                    if (null_data[idx]) {
-                        new_size += _has_null;
-                    } else {
-                        new_size += evaluate_min_max(data[idx]);
+                _with_evaluator([&](auto evaluate) {
+                    for (uint16_t i = 0; i < sel_size; ++i) {
+                        const uint16_t idx = sel[i];
+                        dst_sel[new_size] = idx;
+                        if (null_data[idx]) {
+                            new_size += _has_null;
+                        } else {
+                            new_size += evaluate(data[idx]);
+                        }
                     }
-                }
+                });
             } else {
                 new_size = evaluate_min_max(data, sel, sel_size, dst_sel);
             }
@@ -856,74 +925,51 @@ public:
             evaluate_min_max(data, selection, from, to);
         }
     }
-#define RF_EVAL_MINMAX(LEFT_OP, RIGHT_OP)                                       \
-    for (size_t i = 0; i < size; i++) {                                         \
-        if constexpr (std::is_arithmetic_v<CppType>) {                          \
-            selection[i] = ((data[i] LEFT_OP _min) & (data[i] RIGHT_OP _max));  \
-        } else {                                                                \
-            selection[i] = ((data[i] LEFT_OP _min) && (data[i] RIGHT_OP _max)); \
-        }                                                                       \
-    }
     void evaluate_min_max(const ContainerType& values, uint8_t* selection, size_t size) const {
         DCHECK(_has_min_max);
-        if constexpr (!IsSlice<CppType>) {
-            const auto& data = values;
-            if (_left_close_interval) {
-                if (_right_close_interval) {
-                    if constexpr (std::is_arithmetic_v<CppType>) {
-                        RF_EVAL_MINMAX(>=, <=)
-                    } else {
-                        RF_EVAL_MINMAX(>=, <=)
-                    }
-                } else {
-                    RF_EVAL_MINMAX(>=, <)
-                }
-            } else {
-                if (_right_close_interval) {
-                    RF_EVAL_MINMAX(>, <=)
-                } else {
-                    RF_EVAL_MINMAX(>, <)
-                }
-            }
-        } else {
+        if constexpr (IsSlice<CppType>) {
             memset(selection, 0x1, size);
+        } else {
+            _with_evaluator([&](auto evaluate) {
+                for (size_t i = 0; i < size; ++i) {
+                    selection[i] = evaluate(values[i]);
+                }
+            });
         }
     }
 
     ALWAYS_INLINE bool evaluate_min_max(const CppType& value) const {
-        if constexpr (!IsSlice<CppType>) {
-            bool left = _left_close_interval ? value >= _min : value > _min;
-            bool right = _right_close_interval ? value <= _max : value < _max;
-            return left && right;
-        }
-        return true;
+        return _with_evaluator([&](auto evaluate) { return evaluate(value); });
     }
 
     uint16_t evaluate_min_max(const ContainerType& values, uint16_t* sel, uint16_t sel_size, uint16_t* dst_sel) const {
-        if constexpr (!IsSlice<CppType>) {
-            const auto& data = values;
-            uint16_t new_size = 0;
-            for (int i = 0; i < sel_size; i++) {
-                uint16_t idx = sel[i];
-                dst_sel[new_size] = idx;
-                new_size += evaluate_min_max(data[idx]);
-            }
-            return new_size;
-        } else {
+        if constexpr (IsSlice<CppType>) {
             if (sel != dst_sel) {
                 memcpy(dst_sel, sel, sel_size * sizeof(uint16_t));
             }
             return sel_size;
+        } else {
+            return _with_evaluator([&](auto evaluate) {
+                uint16_t new_size = 0;
+                for (uint16_t i = 0; i < sel_size; ++i) {
+                    const uint16_t idx = sel[i];
+                    dst_sel[new_size] = idx;
+                    new_size += evaluate(values[idx]);
+                }
+                return new_size;
+            });
         }
     }
 
     void evaluate_min_max(const ContainerType& values, uint8_t* selection, uint16_t from, uint16_t to) const {
         if constexpr (!IsSlice<CppType>) {
-            for (uint16_t i = from; i < to; i++) {
-                if (selection[i]) {
-                    selection[i] = evaluate_min_max(values[i]);
+            _with_evaluator([&](auto evaluate) {
+                for (uint16_t i = from; i < to; ++i) {
+                    if (selection[i]) {
+                        selection[i] = evaluate(values[i]);
+                    }
                 }
-            }
+            });
         }
     }
 
@@ -954,6 +1000,11 @@ public:
     // filter zonemap by evaluating
     // [min_value, max_value] overlapped with [min, max]
     bool filter_zonemap_with_min_max(const CppType* min_value, const CppType* max_value) const {
+        // Storage statistics do not describe NaNs using the sorting order.
+        if (uses_sorter_comparator()) {
+            return false;
+        }
+
         if (min_value == nullptr || max_value == nullptr) return false;
         if (_left_close_interval) {
             if (*max_value < _min) return true;
@@ -1036,6 +1087,13 @@ public:
             dst += sizeof(_min);
             memcpy(&_max, dst, sizeof(_max));
             dst += sizeof(_max);
+            if constexpr (std::is_floating_point_v<CppType>) {
+                // A peer that let NaN into its bounds lost the build keys before it, so they bound nothing.
+                if (!uses_sorter_comparator() && (std::isnan(_min) || std::isnan(_max))) {
+                    _min = -std::numeric_limits<CppType>::infinity();
+                    _max = std::numeric_limits<CppType>::infinity();
+                }
+            }
         } else {
             _min.data = nullptr;
             _max.data = nullptr;
@@ -1061,6 +1119,13 @@ public:
         return dst - begin;
     }
 
+    // Deliberately not locked, unlike the other readers of _min / _max: every evaluate_min_max()
+    // overload is `if constexpr (!IsSlice<CppType>)`, so a slice filter passes every row through
+    // without ever looking at the bounds, and a bound that is not a slice owns no storage another
+    // thread can free. Taking the lock here would protect nothing and serialize the probe drivers
+    // against each other for the length of a chunk, since they all share one filter object. A
+    // slice comparison added below would need the bounds copied out under the lock first -- do not
+    // just wrap the call.
     void evaluate(const Column* input_column, RunningContext* ctx) const override {
         t_evaluate<true>(input_column, ctx);
     }
@@ -1074,6 +1139,128 @@ public:
     }
 
 private:
+    // Callers already hold _slice_mutex. is_empty_range() is a bound comparison, and for a slice
+    // that is a memcmp through _min.data / _max.data, which update_min_max() reallocates.
+    bool _is_empty_range() const {
+        return _with_comparison([&](auto comparison) { return comparison.greater(_min, _max); });
+    }
+
+    // IEEE comparisons must keep NaN unordered; negating a less-than test is not equivalent to >=.
+    struct IEEEComparison {
+        static bool less(const CppType& lhs, const CppType& rhs) { return lhs < rhs; }
+        static bool greater(const CppType& lhs, const CppType& rhs) { return lhs > rhs; }
+        static bool less_equal(const CppType& lhs, const CppType& rhs) { return lhs <= rhs; }
+        static bool greater_equal(const CppType& lhs, const CppType& rhs) { return lhs >= rhs; }
+        static bool equal(const CppType& lhs, const CppType& rhs) { return lhs == rhs; }
+        static constexpr CppType lower_bound() {
+            if constexpr (std::is_floating_point_v<CppType>) {
+                return -std::numeric_limits<CppType>::infinity();
+            }
+            return std::numeric_limits<CppType>::lowest();
+        }
+        static constexpr CppType upper_bound() {
+            if constexpr (std::is_floating_point_v<CppType>) {
+                return std::numeric_limits<CppType>::infinity();
+            }
+            return std::numeric_limits<CppType>::max();
+        }
+    };
+
+    struct SorterComparison {
+        static bool less(const CppType& lhs, const CppType& rhs) {
+            return SorterComparator<CppType>::compare(lhs, rhs) < 0;
+        }
+        static bool greater(const CppType& lhs, const CppType& rhs) {
+            return SorterComparator<CppType>::compare(lhs, rhs) > 0;
+        }
+        static bool less_equal(const CppType& lhs, const CppType& rhs) {
+            return SorterComparator<CppType>::compare(lhs, rhs) <= 0;
+        }
+        static bool greater_equal(const CppType& lhs, const CppType& rhs) {
+            return SorterComparator<CppType>::compare(lhs, rhs) >= 0;
+        }
+        static bool equal(const CppType& lhs, const CppType& rhs) {
+            return SorterComparator<CppType>::compare(lhs, rhs) == 0;
+        }
+        static constexpr CppType lower_bound() { return -std::numeric_limits<CppType>::infinity(); }
+        static constexpr CppType upper_bound() { return std::numeric_limits<CppType>::quiet_NaN(); }
+    };
+
+    // Dispatch once per operation. The stateless policies and callbacks inline into each specialization.
+    template <typename Function>
+    ALWAYS_INLINE decltype(auto) _with_comparison(Function&& function) const {
+        if constexpr (std::is_floating_point_v<CppType>) {
+            if (uses_sorter_comparator()) {
+                return function(SorterComparison{});
+            }
+        }
+        return function(IEEEComparison{});
+    }
+
+    template <bool is_min, typename Comparison>
+    bool _update_min_max(const CppType& value, Comparison comparison) {
+        CppType& bound = is_min ? _min : _max;
+        const bool tighter = is_min ? comparison.less(bound, value) : comparison.greater(bound, value);
+        if (!tighter) {
+            return false;
+        }
+        if constexpr (IsSlice<CppType>) {
+            auto& storage = is_min ? _slice_min : _slice_max;
+            storage = value.to_string();
+            bound.data = storage.data();
+            bound.size = storage.size();
+        } else {
+            bound = value;
+        }
+        return true;
+    }
+
+    template <bool left_closed, bool right_closed, typename Comparison>
+    ALWAYS_INLINE bool _evaluate_min_max(const CppType& value, Comparison comparison) const {
+        const bool left = left_closed ? comparison.greater_equal(value, _min) : comparison.greater(value, _min);
+        const bool right = right_closed ? comparison.less_equal(value, _max) : comparison.less(value, _max);
+        if constexpr (std::is_floating_point_v<CppType> && std::is_same_v<Comparison, IEEEComparison>) {
+            // IEEE bounds exclude NaN, but serialized multi-column join keys can match NaN to NaN.
+            return (left & right) | (value != value);
+        } else if constexpr (std::is_arithmetic_v<CppType>) {
+            // Evaluate both bounds without short-circuiting, preserving the arithmetic vectorization path.
+            return left & right;
+        } else {
+            return left && right;
+        }
+    }
+
+    // Select comparisons and endpoint tests outside the row loops, including selected and nullable inputs.
+    template <typename Function>
+    ALWAYS_INLINE decltype(auto) _with_evaluator(Function&& function) const {
+        if constexpr (IsSlice<CppType>) {
+            return function([](const CppType&) { return true; });
+        } else {
+            return _with_comparison([&](auto comparison) {
+                if (_left_close_interval) {
+                    if (_right_close_interval) {
+                        return function(
+                                [&](const CppType& value) { return _evaluate_min_max<true, true>(value, comparison); });
+                    } else {
+                        return function([&](const CppType& value) {
+                            return _evaluate_min_max<true, false>(value, comparison);
+                        });
+                    }
+                } else {
+                    if (_right_close_interval) {
+                        return function([&](const CppType& value) {
+                            return _evaluate_min_max<false, true>(value, comparison);
+                        });
+                    } else {
+                        return function([&](const CppType& value) {
+                            return _evaluate_min_max<false, false>(value, comparison);
+                        });
+                    }
+                }
+            });
+        }
+    }
+
     void _init_min_max() {
         if constexpr (IsSlice<CppType>) {
             _min = Slice::max_value();
@@ -1082,8 +1269,10 @@ private:
             _min = std::numeric_limits<CppType>::max();
             _max = std::numeric_limits<CppType>::lowest();
         } else if constexpr (std::is_floating_point_v<CppType>) {
-            _min = std::numeric_limits<CppType>::max();
-            _max = std::numeric_limits<CppType>::lowest();
+            _with_comparison([&](auto comparison) {
+                _min = comparison.upper_bound();
+                _max = comparison.lower_bound();
+            });
         } else if constexpr (IsDate<CppType>) {
             _min = DateValue::MAX_DATE_VALUE;
             _max = DateValue::MIN_DATE_VALUE;
@@ -1093,14 +1282,41 @@ private:
         } else if constexpr (IsDecimal<CppType>) {
             _min = DecimalV2Value::get_max_decimal();
             _max = DecimalV2Value::get_min_decimal();
-        } else if constexpr (Type != TYPE_JSON && Type != TYPE_VARIANT) {
-            // for json vaue, cpp type is JsonValue*
-            // but min/max value type is JsonValue
-            // and JsonValue needs special serialization handling.
+        } else if constexpr (!lt_is_semi_structured<Type>) {
+            // For JSON/VARIANT the cpp type is a pointer (JsonValue* / VariantRowValue*) while
+            // RunTimeTypeLimits exposes the value type, so min/max cannot be stored here.
             _min = RunTimeTypeLimits<Type>::min_value();
             _max = RunTimeTypeLimits<Type>::max_value();
         }
     }
+    static bool _pass_all_bounds(CppType* min, CppType* max) {
+        if constexpr (IsSlice<CppType>) {
+            *min = Slice::min_value();
+            *max = Slice::max_value();
+        } else if constexpr (std::is_floating_point_v<CppType>) {
+            // Floating-point filters retain the existing factory fallback for serialized pass-all filters.
+            return false;
+        } else if constexpr (std::is_integral_v<CppType>) {
+            *min = std::numeric_limits<CppType>::lowest();
+            *max = std::numeric_limits<CppType>::max();
+        } else if constexpr (IsDate<CppType>) {
+            *min = DateValue::MIN_DATE_VALUE;
+            *max = DateValue::MAX_DATE_VALUE;
+        } else if constexpr (IsTimestamp<CppType>) {
+            *min = TimestampValue::MIN_TIMESTAMP_VALUE;
+            *max = TimestampValue::MAX_TIMESTAMP_VALUE;
+        } else if constexpr (IsDecimal<CppType>) {
+            *min = DecimalV2Value::get_min_decimal();
+            *max = DecimalV2Value::get_max_decimal();
+        } else if constexpr (!lt_is_semi_structured<Type>) {
+            *min = RunTimeTypeLimits<Type>::min_value();
+            *max = RunTimeTypeLimits<Type>::max_value();
+        } else {
+            return false;
+        }
+        return true;
+    }
+
     void _init_full_range() {
         if constexpr (IsSlice<CppType>) {
             _max = Slice::max_value();
@@ -1109,8 +1325,10 @@ private:
             _max = std::numeric_limits<CppType>::max();
             _min = std::numeric_limits<CppType>::lowest();
         } else if constexpr (std::is_floating_point_v<CppType>) {
-            _max = std::numeric_limits<CppType>::max();
-            _min = std::numeric_limits<CppType>::lowest();
+            _with_comparison([&](auto comparison) {
+                _max = comparison.upper_bound();
+                _min = comparison.lower_bound();
+            });
         } else if constexpr (IsDate<CppType>) {
             _max = DateValue::MAX_DATE_VALUE;
             _min = DateValue::MIN_DATE_VALUE;
@@ -1120,22 +1338,23 @@ private:
         } else if constexpr (IsDecimal<CppType>) {
             _max = DecimalV2Value::get_max_decimal();
             _min = DecimalV2Value::get_min_decimal();
-        } else if constexpr (Type != TYPE_JSON && Type != TYPE_VARIANT) {
-            // for json vaue, cpp type is JsonValue*
-            // but min/max value type is JsonValue
-            // and JsonValue needs special serialization handling.
-            _max = RunTimeTypeLimits<Type>::min_value();
-            _min = RunTimeTypeLimits<Type>::max_value();
+        } else if constexpr (!lt_is_semi_structured<Type>) {
+            // For JSON/VARIANT the cpp type is a pointer (JsonValue* / VariantRowValue*) while
+            // RunTimeTypeLimits exposes the value type, so min/max cannot be stored here.
+            _max = RunTimeTypeLimits<Type>::max_value();
+            _min = RunTimeTypeLimits<Type>::min_value();
         }
     }
 
     void _merge_min_max(const MinMaxRuntimeFilter* rf) {
         if (rf->_has_min_max) {
-            _min = std::min(_min, rf->_min);
-            _max = std::max(_max, rf->_max);
+            MinMaxLock lk(_slice_mutex);
+            _with_comparison([&](auto comparison) {
+                _min = std::min(_min, rf->_min, comparison.less);
+                _max = std::max(_max, rf->_max, comparison.less);
+            });
 
             if constexpr (IsSlice<CppType>) {
-                std::lock_guard<std::mutex> lk(_slice_mutex);
                 // maybe we are refering to another runtime filter instance
                 // for security we have to copy that back to our instance.
                 if (_min.size != 0 && _min.data != _slice_min.data()) {
@@ -1153,6 +1372,15 @@ private:
     }
 
 private:
+    // Only a slice bound owns backing storage -- _slice_min / _slice_max -- that one thread can
+    // reallocate while another reads through _min / _max. Every other CppType is a self-contained
+    // value whose load and store cannot tear into a freed buffer, so those types must not pay for
+    // a mutex they do not need.
+    struct NoLock {
+        explicit NoLock(std::mutex&) {}
+    };
+    using MinMaxLock = std::conditional_t<IsSlice<CppType>, std::lock_guard<std::mutex>, NoLock>;
+
     CppType _min;
     CppType _max;
     std::string _slice_min;
@@ -1161,6 +1389,7 @@ private:
     bool _has_min_max = true;
     bool _left_close_interval = true;
     bool _right_close_interval = true;
+    const ComparisonMode _comparison_mode;
 };
 
 /// `RuntimeMembershipFilter` and `MinMaxRuntimeFilter` together form ComposedRuntimeFilter.
@@ -1429,6 +1658,14 @@ private:
         }
         // module has been done outside, so actually here is bucket idx.
         const uint32_t bucket_idx = shuffle_hash;
+        // Every branch that produces bucket_idx is supposed to have reduced it into range,
+        // but the bucket-aware specialization of WithModuloArg has DCHECK(false) arms for
+        // the PIPELINE_BUCKET / GLOBAL_BUCKET_2L layouts, and in a release build those
+        // leave hash_value as a raw 32-bit hash.  Fail open rather than read out of
+        // bounds: a runtime filter may return false positives, never false negatives.
+        if (UNLIKELY(bucket_idx >= _hash_partition_bf.size())) {
+            return true;
+        }
         DCHECK(_hash_partition_bf[bucket_idx].can_use());
         size_t hash = compute_hash(value);
         return _hash_partition_bf[bucket_idx].test_hash(hash);
@@ -1477,14 +1714,26 @@ private:
             const auto* const_column = down_cast<const ConstColumn*>(input_column);
             if (const_column->only_null()) {
                 selection[0] = _has_null;
+                memset(selection, selection[0], size);
             } else {
                 const auto input_data = GetContainer<Type>::get_data(const_column->data_column());
-                if constexpr (can_use_bf) {
-                    _rf_test_data<multi_partition>(selection, input_data, hash_values, 0);
+                if constexpr (multi_partition && can_use_bf) {
+                    // The value is the same in every row, but the partition of each row comes from all the
+                    // partition-by expressions and differs from row to row, so each row must be tested against
+                    // the filter of its own partition. Testing row 0 only and copying its result dropped the rows
+                    // of the other partitions.
+                    for (size_t i = 0; i < size; ++i) {
+                        if (selection[i]) {
+                            selection[i] = _test_data_with_hash(input_data[0], hash_values[i]);
+                        }
+                    }
+                } else {
+                    if constexpr (can_use_bf) {
+                        _rf_test_data<multi_partition>(selection, input_data, hash_values, 0);
+                    }
+                    memset(selection, selection[0], size);
                 }
             }
-            uint8_t sel = selection[0];
-            memset(selection, sel, size);
         } else if (input_column->is_nullable()) {
             const auto* nullable_column = down_cast<const NullableColumn*>(input_column);
             const auto input_data = GetContainer<Type>::get_data(nullable_column->data_column());
@@ -1723,6 +1972,9 @@ public:
     CppType min_value() const { return _min_value; }
     CppType max_value() const { return _max_value; }
     size_t value_interval() const { return _value_interval(_max_value); }
+    // Bytes of a bitset covering [min, min + span], i.e. (span + 1 + 7) / 8 written so it cannot wrap:
+    // span is max - min in size_t and reaches 2^64 - 1 for a full-domain BIGINT range.
+    static size_t num_bytes_for_span(size_t span) { return span / 8 + 1; }
     size_t size() const { return _bitset.size(); }
     const uint8_t* data() const { return _bitset.data(); }
     uint8_t* data() { return _bitset.data(); }
@@ -1838,6 +2090,11 @@ public:
 
     const RuntimeFilter* get_min_max_filter() const override { return &_min_max_filter; }
     MembershipFilter* get_membership_filter() override { return &_membership_filter; }
+
+    bool is_pass_all() const override {
+        return _membership_filter.type() == RuntimeFilterSerializeType::EMPTY_FILTER && _membership_filter.has_null() &&
+               _min_max_filter.is_pass_all();
+    }
 
     ComposedRuntimeFilter* create_empty(ObjectPool* pool) override {
         auto* p = pool->add(new ComposedRuntimeFilter());

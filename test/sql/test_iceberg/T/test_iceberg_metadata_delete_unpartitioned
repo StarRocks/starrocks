@@ -5,20 +5,11 @@
 -- ====================================================
 
 -- Create external catalog for Iceberg
-create external catalog iceberg_unpart_${uuid0}
-PROPERTIES (
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "iceberg.catalog.hive.metastore.uris" = "${hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}",
-    "enable_iceberg_metadata_cache"="false"
-);
+function: create_catalog("iceberg_unpart_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 
 -- Create database
 create database iceberg_unpart_${uuid0}.iceberg_unpart_db_${uuid0}
-properties ("location" = "oss://${oss_bucket}/test_unpart_delete/${uuid0}/db");
+properties ("location" = "${storage_root}/test_unpart_delete/${uuid0}/db");
 
 -- Create unpartitioned table
 create table iceberg_unpart_${uuid0}.iceberg_unpart_db_${uuid0}.test_unpartitioned (
@@ -214,4 +205,4 @@ drop database iceberg_unpart_${uuid0}.iceberg_unpart_db_${uuid0};
 set catalog default_catalog;
 drop catalog iceberg_unpart_${uuid0};
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_unpart_delete/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_unpart_delete/${uuid0} >/dev/null || echo "exit 0" >/dev/null

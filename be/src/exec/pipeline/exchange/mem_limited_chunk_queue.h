@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <queue>
 
@@ -23,7 +24,7 @@
 #include "compute_env/spill/block_manager.h"
 #include "compute_env/workgroup/work_group_fwd.h"
 #include "exec/pipeline/exchange/multi_cast_local_exchange.h"
-#include "serde/encode_context.h"
+#include "runtime/serde/chunk_encode_context.h"
 
 namespace starrocks::pipeline {
 
@@ -157,6 +158,8 @@ public:
 
     void enter_release_memory_mode();
 
+    bool has_pending_io_tasks() const { return _pending_io_tasks.load() != 0; }
+
 private:
     void _update_progress(Iterator* iter = nullptr);
 
@@ -172,17 +175,9 @@ private:
 
     void _evict_loaded_block();
 
-    inline void _update_io_task_status(const Status& status) {
-        if (status.ok() || _io_task_status.load() != nullptr) {
-            return;
-        }
-        Status* old_status = nullptr;
-        if (_io_task_status.compare_exchange_strong(old_status, &_status)) {
-            _status = status;
-        }
-    }
+    void _update_io_task_status(const Status& status);
     Status _get_io_task_status() const {
-        auto* status = _io_task_status.load();
+        auto* status = _io_task_status.load(std::memory_order_acquire);
         return status == nullptr ? Status::OK() : *status;
     }
 
@@ -222,10 +217,12 @@ private:
     Options _opts;
 
     // @TODO we can use atomic shared_ptr directly after upgrading compiler
+    std::mutex _io_task_status_mutex;
     std::atomic<Status*> _io_task_status = nullptr;
     Status _status;
 
     std::atomic_bool _has_flush_io_task = false;
+    std::atomic<size_t> _pending_io_tasks = 0;
     phmap::flat_hash_set<Block*> _loaded_blocks;
 
     RuntimeProfile::HighWaterMarkCounter* _peak_memory_bytes_counter = nullptr;

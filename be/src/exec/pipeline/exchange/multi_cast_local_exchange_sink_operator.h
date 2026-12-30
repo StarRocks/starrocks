@@ -16,7 +16,7 @@
 
 #include "common/runtime_profile.h"
 #include "exec/pipeline/exchange/multi_cast_local_exchange.h"
-#include "exec/pipeline/operator_factory.h"
+#include "exec_primitive/pipeline/operator_factory.h"
 
 namespace starrocks::pipeline {
 
@@ -37,6 +37,8 @@ public:
     bool need_input() const override;
 
     bool is_finished() const override { return _is_finished || _exchanger->is_all_sources_finished(); }
+
+    bool pending_finish() const override { return _exchanger->has_pending_io_tasks(); }
 
     Status set_finishing(RuntimeState* state) override;
 

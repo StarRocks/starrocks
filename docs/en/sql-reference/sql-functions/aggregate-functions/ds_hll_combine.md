@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Combines multiple serialized DataSketches HyperLogLog (HLL) sketches into a single serialized sketch for approximate distinct counting."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ds_hll_combine
@@ -59,7 +60,8 @@ INSERT INTO t2 SELECT id, dt,
   ds_hll_accumulate(province, 10), 
   ds_hll_accumulate(age, 20, "HLL_6"), 
   ds_hll_accumulate(dt, 10, "HLL_8") 
-FROM t1;
+FROM t1
+GROUP BY id, dt;
 
 -- Combine sketches grouped by date
 SELECT dt, 

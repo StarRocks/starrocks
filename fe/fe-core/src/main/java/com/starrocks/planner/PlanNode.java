@@ -38,6 +38,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Predicates;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.qe.ConnectContext;
@@ -94,6 +95,7 @@ import java.util.stream.Collectors;
  * its children (= are bound by tupleIds).
  */
 abstract public class PlanNode extends TreeNode<PlanNode> {
+
     protected String planNodeName;
 
     protected PlanNodeId id;  // unique w/in plan tree; assigned by planner
@@ -122,6 +124,10 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
     protected float avgRowSize;
 
     protected Map<ColumnRefOperator, ColumnStatistic> columnStatistics;
+
+    // Where the statistics used to estimate this node come from; set in computeStatistics().
+    // Only meaningful for scan nodes, printed in `explain costs`.
+    protected Statistics.StatsSource statsSource = Statistics.StatsSource.NONE;
 
     protected Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats;
 
@@ -168,7 +174,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
      */
     protected PlanNode(PlanNodeId id, PlanNode node, String planNodeName) {
         this.id = id;
-        this.limit = node.limit;
+        this.limit = node.getOutputLimit();
         this.tupleIds = Lists.newArrayList(node.tupleIds);
         this.nullableTupleIds = Sets.newHashSet(node.nullableTupleIds);
         this.conjuncts = ExprUtils.cloneList(node.conjuncts, null);
@@ -262,6 +268,15 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
 
     public boolean hasLimit() {
         return limit > -1;
+    }
+
+    /**
+     * The most rows this node emits in total, or -1 if unbounded. A node above it that takes over its limit (an
+     * exchange, a project) must use this, not {@link #getLimit()}: the limit of a node is what it applies, which is
+     * not always a bound on what it emits (see {@link SortNode#getOutputLimit()}).
+     */
+    public long getOutputLimit() {
+        return limit;
     }
 
     public long getCardinality() {
@@ -402,6 +417,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
                 expBuilder.append(detailPrefix + "- " + rf.toExplainString(id.asInt()) + "\n");
             }
         }
+        appendStatsSource(expBuilder, detailPrefix);
         // Print the children
         if (traverseChildren) {
             expBuilder.append(detailPrefix).append("\n");
@@ -449,6 +465,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
                 expBuilder.append(detailPrefix + "- " + rf.toExplainString(id.asInt()) + "\n");
             }
         }
+        appendStatsSource(expBuilder, detailPrefix);
         if (!planNodeName.equals("EXCHANGE")) {
             expBuilder.append(detailPrefix).append("column statistics: \n").append(getColumnStatistics(detailPrefix));
         }
@@ -467,6 +484,16 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         return expBuilder.toString();
     }
 
+    // Emit the per-scan StatsSource line (NONE / TABLE_METADATA / TABLE_METADATA_WITH_ANALYZE / ANALYZE / ...) in `explain verbose`
+    // and `explain costs`. Only external/connector scan nodes carry a meaningful source. OlapScanNode
+    // is always ANALYZE and emitting it would churn a large number of existing plan tests, so skip it;
+    // derived (non-scan) operators are skipped as well.
+    private void appendStatsSource(StringBuilder expBuilder, String detailPrefix) {
+        if (this instanceof ScanNode && !(this instanceof OlapScanNode)) {
+            expBuilder.append(detailPrefix).append("stats source: ").append(statsSource).append("\n");
+        }
+    }
+
     protected String getColumnStatistics(String prefix) {
         if (MapUtils.isEmpty(columnStatistics)) {
             return "";
@@ -475,9 +502,10 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         TreeMap<ColumnRefOperator, ColumnStatistic> sortMap =
                 new TreeMap<>(Comparator.comparingInt(ColumnRefOperator::getId));
         sortMap.putAll(columnStatistics);
+        boolean hideValues = ExprToSql.isDigestingLiterals();
         sortMap.forEach((key, value) -> {
             outputBuilder.append(prefix).append("* ").append(key.getName());
-            outputBuilder.append("-->").append(value).append("\n");
+            outputBuilder.append("-->").append(hideValues ? value.toStringWithoutValues() : value).append("\n");
         });
 
         if (!multiColumnCombinedStats.isEmpty()) {
@@ -510,7 +538,15 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
     // Convert this plan node, including all children, to its Thrift representation.
     public TPlan treeToThrift() {
         TPlan result = new TPlan();
-        treeToThriftHelper(result);
+        if (Config.enable_sql_desensitize_in_log) {
+            // the sql_* display strings sent to BE end up in the operator profile
+            ExprToSql.withDigestedLiterals(() -> {
+                treeToThriftHelper(result);
+                return null;
+            });
+        } else {
+            treeToThriftHelper(result);
+        }
         return result;
     }
 
@@ -542,7 +578,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         }
         if (!probeRuntimeFilters.isEmpty()) {
             msg.setProbe_runtime_filters(
-                    RuntimeFilterDescription.toThriftRuntimeFilterDescriptions(probeRuntimeFilters));
+                    RuntimeFilterDescription.toThriftProbeRuntimeFilterDescriptions(probeRuntimeFilters, id.asInt()));
         }
         msg.setLocal_rf_waiting_set(getLocalRfWaitingSet());
         msg.setNeed_create_tuple_columns(false);
@@ -584,6 +620,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
                 mapToDouble(columnStatistic -> columnStatistic.getAverageRowSize()).sum();
         columnStatistics = statistics.getColumnStatistics();
         multiColumnCombinedStats = statistics.getMultiColumnCombinedStats();
+        statsSource = statistics.getStatsSource();
     }
 
     public void setHasNullableGenerateChild() {
@@ -640,7 +677,8 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
     protected String explainExpr(TExplainLevel level, List<? extends Expr> exprs) {
         ConnectContext context = ConnectContext.get();
         FormatOptions options = FormatOptions.allEnable();
-        if (context == null || !context.getSessionVariable().isEnableDesensitizeExplain()) {
+        if (!ExprToSql.isDigestingLiterals()
+                && (context == null || !context.getSessionVariable().isEnableDesensitizeExplain())) {
             options.setEnableDigest(false);
         }
         if (TExplainLevel.VERBOSE.equals(level)) {
@@ -714,6 +752,11 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         }
         List<List<Expr>> candidatesOfSlotExprs =
                 exprs.stream().map(expr -> candidatesOfSlotExpr(expr, couldBound).get()).collect(Collectors.toList());
+        // An expression without any candidate yields no permutation, and an empty result would read as "no
+        // partition-by expressions needed": a runtime filter pushed below a shuffle then tests the wrong partition.
+        if (candidatesOfSlotExprs.stream().anyMatch(List::isEmpty)) {
+            return Optional.empty();
+        }
         return Optional.of(candidateOfPartitionByExprs(candidatesOfSlotExprs));
     }
 
@@ -731,13 +774,14 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         return candidates;
     }
 
-    public Optional<List<List<Expr>>> canPushDownRuntimeFilterCrossExchange(List<Expr> partitionByExprs) {
+    public Optional<List<List<Expr>>> canPushDownRuntimeFilterCrossExchange(List<Expr> partitionByExprs,
+                                                                            DescriptorTable descTbl) {
         if (CollectionUtils.isEmpty(partitionByExprs)) {
             return Optional.of(Lists.newArrayList());
         }
 
-        // rf be crossed exchange when partitionByExprs are slot refs and bound by the plan node.
-        return candidatesOfSlotExprs(partitionByExprs, couldBoundForPartitionExpr());
+        // rf be crossed exchange when partitionByExprs are bound by the plan node.
+        return candidatesOfSlotExprs(partitionByExprs, couldBoundForPartitionExpr(descTbl));
     }
 
     /**
@@ -752,7 +796,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         }
 
         Optional<List<List<Expr>>> optCandidatePartitionByExprs =
-                canPushDownRuntimeFilterCrossExchange(partitionByExprs);
+                canPushDownRuntimeFilterCrossExchange(partitionByExprs, descTbl);
         if (!optCandidatePartitionByExprs.isPresent()) {
             return false;
         }
@@ -783,7 +827,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         if (accept) {
             return true;
         }
-        if (isBound && description.canProbeUse(this, context)) {
+        if (isBound && canEvaluateRuntimeFilter() && description.canProbeUse(this, context)) {
             description.addProbeExpr(id.asInt(), probeExpr);
             description.addPartitionByExprsIfNeeded(id.asInt(), probeExpr, partitionByExprs);
             probeRuntimeFilters.add(description);
@@ -796,8 +840,39 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         return (Expr expr) -> couldBound(expr, rfDesc, descTbl);
     }
 
-    protected Function<Expr, Boolean> couldBoundForPartitionExpr() {
-        return (Expr expr) -> ExprUtils.isBoundByTupleIds(expr, getTupleIds());
+
+
+
+    /**
+     * Whether a probe runtime filter parked on this node has any effect at runtime. A placement is
+     * useful if the node's operator does either of two things:
+     *
+     * 1. evaluates the global bloom filter -- `Operator::eval_runtime_bloom_filters()` is the only
+     *    consumer of a RuntimeFilterProbeCollector, and only scan, exchange source, aggregate
+     *    source, analytic source and hash join probe operators call it;
+     * 2. consumes a LOCAL runtime in-filter -- `Operator::eval_conjuncts_and_in_filters()`. This
+     *    one matters even when the global filter itself is thrown away: fillLocalRfWaitingSet()
+     *    derives localRfWaitingSet from probeRuntimeFilters, and that set is what tells the
+     *    operator which build node's local in-filter to wait for. Select, repeat and join
+     *    operators rely on this.
+     *
+     * When neither holds, the filter is silently never applied, the pipeline driver still blocks
+     * waiting for the global filter to arrive, and the profile reports a non-zero RuntimeFilterNum.
+     *
+     * Defaults to true so unverified node types keep their current behaviour; override to false
+     * only where the operator is known to do neither.
+     */
+    public boolean canEvaluateRuntimeFilter() {
+        return true;
+    }
+
+    protected Function<Expr, Boolean> couldBoundForPartitionExpr(DescriptorTable descTbl) {
+        // Use the same slot-id based criterion as couldBound(). Tuple-id based binding is wrong
+        // here: a ProjectNode re-resolves a passed-through slot onto its OWN output tuple, so an
+        // expression it produced (typically an implicit widening CAST of a join key) looks
+        // "unbound" to the child even though every slot it uses is available there. That made
+        // runtime filters stop descending at the projection.
+        return (Expr expr) -> getSlotIds(descTbl).contains(ExprUtils.getUsedSlotIds(expr));
     }
 
     private RoaringBitmap cachedSlotIds = null;
@@ -897,7 +972,8 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         if (accept) {
             return true;
         }
-        if (isBound && addProbeInfo && description.canProbeUse(this, context)) {
+        if (isBound && addProbeInfo && canEvaluateRuntimeFilter()
+                && description.canProbeUse(this, context)) {
             // can not push down to children.
             // use runtime filter at this level.
             description.addProbeExpr(id.asInt(), probeExpr);

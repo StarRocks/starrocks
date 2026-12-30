@@ -1,8 +1,10 @@
 ---
+sidebar_position: 40
 displayed_sidebar: docs
 toc_max_heading_level: 4
 keywords: ['Broker Load']
 description: "How to load data from HDFS into StarRocks using INSERT+FILES(), Broker Load, or Spark Load."
+products: [oss, enterprise, anywhere]
 ---
 
 # Load data from HDFS
@@ -10,8 +12,6 @@ description: "How to load data from HDFS into StarRocks using INSERT+FILES(), Br
 import LoadMethodIntro from '../_assets/commonMarkdown/loadMethodIntro.mdx'
 
 import InsertPrivNote from '../_assets/commonMarkdown/insertPrivNote.mdx'
-
-import PipeAdvantages from '../_assets/commonMarkdown/pipeAdvantages.mdx'
 
 StarRocks provides the following options for loading data from HDFS:
 
@@ -442,8 +442,6 @@ Starting from v3.2, StarRocks provides the Pipe loading method, which currently 
 
 ### Advantages of Pipe
 
-<PipeAdvantages menu=" HDFS uses LastModifiedTime "/>
-
 Pipe is ideal for continuous data loading and large-scale data loading:
 
 - **Large-scale data loading in micro-batches helps reduce the cost of retries caused by data errors.**
@@ -461,6 +459,15 @@ The load status of each data file is recorded and saved to the `information_sche
 ### Data flow
 
 ![Pipe data flow](../_assets/pipe_data_flow.png)
+
+The diagram shows how a Pipe job moves data files from HDFS into StarRocks:
+
+1. You create a Pipe job that specifies a source path and a destination table.
+2. Pipe adds the data files in the source path to the job's file queue. It skips any file whose file name and digest it has already processed.
+3. Pipe takes files from the queue in batches. The `BATCH_FILES` and `BATCH_SIZE` properties limit the number of files and the amount of data in each batch.
+4. Pipe loads the batches one after another and commits the data in one or more transactions, so you can query committed data while the rest of the job is still running.
+5. Pipe records the load status of each file in the `information_schema.pipe_files` view.
+6. If `AUTO_INGEST` is set to `TRUE`, Pipe polls the source path at the interval set by `POLL_INTERVAL` and loads new or updated files as they appear. If `AUTO_INGEST` is set to `FALSE`, the job loads only the files that exist when you create it.
 
 ### Differences between Pipe and INSERT+FILES()
 

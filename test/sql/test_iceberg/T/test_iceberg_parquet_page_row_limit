@@ -1,0 +1,21 @@
+-- name: test_iceberg_parquet_page_row_limit
+
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg/test_iceberg_parquet_page_row_limit/${uuid0} > /dev/null
+
+function: create_catalog("ice_prl_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg/test_iceberg_parquet_page_row_limit/${uuid0}"})
+
+create database ice_prl_${uuid0}.db_${uuid0};
+
+create table ice_prl_${uuid0}.db_${uuid0}.t (
+    id int
+) properties (
+    "write.parquet.page-row-limit" = "2"
+);
+
+insert into ice_prl_${uuid0}.db_${uuid0}.t values (1), (2), (3), (4), (5);
+
+select * from ice_prl_${uuid0}.db_${uuid0}.t order by id;
+
+drop table ice_prl_${uuid0}.db_${uuid0}.t force;
+drop database ice_prl_${uuid0}.db_${uuid0};
+drop catalog ice_prl_${uuid0};

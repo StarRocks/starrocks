@@ -20,7 +20,6 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.HiveTable;
-import com.starrocks.catalog.TableName;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Version;
 import com.starrocks.common.profile.Timer;
@@ -28,7 +27,6 @@ import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.RemoteFileOperations;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.server.GlobalStateMgr;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.Path;
 import org.apache.logging.log4j.LogManager;
@@ -77,6 +75,8 @@ public class HiveCommitter {
 
     private final List<UpdateStatisticsTask> updateStatisticsTasks = new ArrayList<>();
     private final Path stagingDir;
+    // Set once the files and the metastore change are published: the cleanup after it may still fail
+    private boolean committed = false;
 
     public HiveCommitter(HiveMetastoreOperations hmsOps, RemoteFileOperations fileOps, Executor updateStatsExecutor,
                          HiveTable table, Path stagingDir) {
@@ -97,7 +97,7 @@ public class HiveCommitter {
         try {
             prepare(partitionUpdates);
             doCommit();
-            asyncRefreshOthersFeMetadataCache(partitionUpdates);
+            committed = true;
         } catch (Throwable t) {
             LOG.warn("Rolling back due to commit failure", t);
             try {
@@ -159,23 +159,18 @@ public class HiveCommitter {
         }
     }
 
-    public void asyncRefreshOthersFeMetadataCache(List<PartitionUpdate> partitionUpdates) {
-        String catalogName = table.getCatalogName();
-        String dbName = table.getCatalogDBName();
-        String tableName = table.getCatalogTableName();
-        List<String> partitionNames;
-        if (table.isUnPartitioned()) {
-            partitionNames = new ArrayList<>();
-        } else {
-            partitionNames = partitionUpdates.stream()
-                    .map(PartitionUpdate::getName)
-                    .collect(Collectors.toList());
-        }
+    public boolean isCommitted() {
+        return committed;
+    }
 
-        LOG.info("Submit async refresh others fe hive metadata cache on {}.{}.{}.{}",
-                catalogName, dbName, tableName, partitionNames);
-        GlobalStateMgr.getCurrentState().refreshOthersFeTableAsync(
-                new TableName(catalogName, dbName, tableName), partitionNames);
+    // The partitions the other FEs reload in the refresh dispatched after the commit; empty for the whole table
+    public List<String> getPartitionNamesToRefresh(List<PartitionUpdate> partitionUpdates) {
+        if (table.isUnPartitioned()) {
+            return new ArrayList<>();
+        }
+        return partitionUpdates.stream()
+                .map(PartitionUpdate::getName)
+                .collect(Collectors.toList());
     }
 
     private void prepareAppendTable(PartitionUpdate pu, HivePartitionStats updateStats) {

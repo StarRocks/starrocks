@@ -1,0 +1,148 @@
+-- name: test_iceberg_partition_expression_prune
+-- description: A predicate over a function of identity partition columns, e.g. CAST(concat(y, m, d) AS INT) = 20260901,
+-- cannot be converted into an Iceberg expression, so no file was pruned by it. StarRocks now evaluates such
+-- deterministic conjuncts against each file's partition values (an INT partition column bound as a number), with
+-- enable_iceberg_function_predicate_pruning on.
+
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+create database ice_cat_${uuid0}.ice_db_${uuid0} properties ("location" = "${storage_root}/test_iceberg_partition_expression_prune/${uuid0}/ice_db_${uuid0}");
+set catalog ice_cat_${uuid0};
+use ice_cat_${uuid0}.ice_db_${uuid0};
+
+create table t_ymd_${uuid0} (
+    c1 int,
+    y string,
+    m string,
+    d string,
+    p int
+) partition by (y, m, d, p);
+
+insert into t_ymd_${uuid0} values
+    (1, '2026', '08', '31', 1),
+    (2, '2026', '09', '01', 2),
+    (3, '2026', '09', '02', 3),
+    (4, '2026', '10', '01', 4),
+    (5, '2026', '10', '02', 5),
+    (6, '2026', '09', null, 6);
+
+-- CAST(concat(...) AS INT) on several string partition columns: the matching partition, and the one with a NULL day,
+-- which is kept (a NULL partition value is not bound)
+select c1, y, m, d, p from t_ymd_${uuid0} where cast(concat(y, m, d) as int) = 20260901 order by c1;
+function: assert_explain_verbose_contains("select c1 from t_ymd_${uuid0} where cast(concat(y, m, d) as int) = 20260901", "partitions=2/6")
+
+-- the same with || under PIPES_AS_CONCAT
+set sql_mode = 'PIPES_AS_CONCAT';
+select c1, y, m, d, p from t_ymd_${uuid0} where cast(y || m || d as int) = 20260901 order by c1;
+function: assert_explain_verbose_contains("select c1 from t_ymd_${uuid0} where cast(y || m || d as int) = 20260901", "partitions=2/6")
+set sql_mode = default;
+
+-- concat with separators and an IN list: the 2 matching partitions and the one with a NULL day
+select c1, y, m, d, p from t_ymd_${uuid0} where concat(y, '-', m, '-', d) in ('2026-09-01', '2026-10-01') order by c1;
+function: assert_explain_verbose_contains("select c1 from t_ymd_${uuid0} where concat(y, '-', m, '-', d) in ('2026-09-01', '2026-10-01')", "partitions=3/6")
+
+-- an INT partition column compares as a number
+select c1, y, m, d, p from t_ymd_${uuid0} where p % 2 = 0 order by c1;
+function: assert_explain_verbose_contains("select c1 from t_ymd_${uuid0} where p % 2 = 0", "partitions=3/6")
+select c1, y, m, d, p from t_ymd_${uuid0} where cast(concat(p, '0') as int) > 30 order by c1;
+function: assert_explain_verbose_contains("select c1 from t_ymd_${uuid0} where cast(concat(p, '0') as int) > 30", "partitions=3/6")
+
+-- mixed with a data column: only the partition part prunes
+select c1, y, m, d, p from t_ymd_${uuid0} where cast(concat(y, m, d) as int) >= 20260902 and c1 > 3 order by c1;
+
+-- control: switched off, every partition is read and the results are the same
+set enable_iceberg_function_predicate_pruning = false;
+select c1, y, m, d, p from t_ymd_${uuid0} where cast(concat(y, m, d) as int) = 20260901 order by c1;
+function: assert_explain_verbose_contains("select c1 from t_ymd_${uuid0} where cast(concat(y, m, d) as int) = 20260901", "partitions=6/6")
+select c1, y, m, d, p from t_ymd_${uuid0} where concat(y, '-', m, '-', d) in ('2026-09-01', '2026-10-01') order by c1;
+set enable_iceberg_function_predicate_pruning = true;
+
+-- partition values on which the frontend folding may disagree with the backend (casts that fail or overflow,
+-- multi-byte strings, negative numbers, date formats): the frontend folds what it can and keeps the file otherwise,
+-- so the results with the switch on and off are the same
+create table t_val_${uuid0} (c1 int, s string, i int, dd date) partition by (s, i, dd);
+insert into t_val_${uuid0} values
+    (1, '1', -7, '2026-09-01'), (2, ' 1', 0, '2026-12-31'), (3, '+1', 7, '1970-01-01'), (4, '01', 2147483647, '2026-09-01'),
+    (5, '1.5', -2147483648, '2026-12-31'), (6, 'abc', -1, '1970-01-01'), (7, '99999999999', 1, '2026-09-01'),
+    (8, '', 0, '1970-01-01'), (9, '中文ab', 7, '2026-09-01'), (10, 'AbC', -1, '2026-12-31'), (11, '2026-9-1', 1, '1970-01-01'),
+    (12, '20260901', -3, '2026-12-31'), (13, '1 ', 5, '2024-02-29'), (14, 'İ', -5, '2026-01-05');
+-- from_unixtime and str_to_date depend on the session (time zone, sql_mode): they do not prune
+set time_zone = '+08:00';
+set enable_iceberg_function_predicate_pruning = true;
+select 'cast_int', group_concat(c1 order by c1) from t_val_${uuid0} where cast(s as int) = 1
+union all select 'cast_int_null', group_concat(c1 order by c1) from t_val_${uuid0} where cast(s as int) is null
+union all select 'cast_tinyint', group_concat(c1 order by c1) from t_val_${uuid0} where cast(s as tinyint) = 1
+union all select 'cast_double', group_concat(c1 order by c1) from t_val_${uuid0} where cast(s as double) = 1.5
+union all select 'length', group_concat(c1 order by c1) from t_val_${uuid0} where length(s) = 2
+union all select 'substr', group_concat(c1 order by c1) from t_val_${uuid0} where substr(s, -2) = 'ab'
+union all select 'lower', group_concat(c1 order by c1) from t_val_${uuid0} where lower(s) in ('abc', 'i̇')
+union all select 'str_to_date', group_concat(c1 order by c1) from t_val_${uuid0} where str_to_date(s, '%Y-%m-%d') = '2026-09-01'
+union all select 'mod', group_concat(c1 order by c1) from t_val_${uuid0} where i % 3 = -1
+union all select 'int_divide', group_concat(c1 order by c1) from t_val_${uuid0} where i div 2 = -3
+union all select 'cast_int_tinyint', group_concat(c1 order by c1) from t_val_${uuid0} where cast(i as tinyint) is null
+union all select 'date_format', group_concat(c1 order by c1) from t_val_${uuid0} where date_format(dd, '%Y%m') = '202609'
+union all select 'week', group_concat(c1 order by c1) from t_val_${uuid0} where week(dd) = 0
+union all select 'from_unixtime', group_concat(c1 order by c1) from t_val_${uuid0} where from_unixtime(i) = '1970-01-01 08:00:07'
+order by 1;
+set enable_iceberg_function_predicate_pruning = false;
+select 'cast_int', group_concat(c1 order by c1) from t_val_${uuid0} where cast(s as int) = 1
+union all select 'cast_int_null', group_concat(c1 order by c1) from t_val_${uuid0} where cast(s as int) is null
+union all select 'cast_tinyint', group_concat(c1 order by c1) from t_val_${uuid0} where cast(s as tinyint) = 1
+union all select 'cast_double', group_concat(c1 order by c1) from t_val_${uuid0} where cast(s as double) = 1.5
+union all select 'length', group_concat(c1 order by c1) from t_val_${uuid0} where length(s) = 2
+union all select 'substr', group_concat(c1 order by c1) from t_val_${uuid0} where substr(s, -2) = 'ab'
+union all select 'lower', group_concat(c1 order by c1) from t_val_${uuid0} where lower(s) in ('abc', 'i̇')
+union all select 'str_to_date', group_concat(c1 order by c1) from t_val_${uuid0} where str_to_date(s, '%Y-%m-%d') = '2026-09-01'
+union all select 'mod', group_concat(c1 order by c1) from t_val_${uuid0} where i % 3 = -1
+union all select 'int_divide', group_concat(c1 order by c1) from t_val_${uuid0} where i div 2 = -3
+union all select 'cast_int_tinyint', group_concat(c1 order by c1) from t_val_${uuid0} where cast(i as tinyint) is null
+union all select 'date_format', group_concat(c1 order by c1) from t_val_${uuid0} where date_format(dd, '%Y%m') = '202609'
+union all select 'week', group_concat(c1 order by c1) from t_val_${uuid0} where week(dd) = 0
+union all select 'from_unixtime', group_concat(c1 order by c1) from t_val_${uuid0} where from_unixtime(i) = '1970-01-01 08:00:07'
+order by 1;
+set enable_iceberg_function_predicate_pruning = true;
+function: assert_explain_verbose_contains("select c1 from t_val_${uuid0} where substr(s, -2) = 'ab'", "partitions=1/14")
+function: assert_explain_verbose_contains("select c1 from t_val_${uuid0} where date_format(dd, '%Y%m') = '202609'", "partitions=4/14")
+function: assert_explain_verbose_contains("select c1 from t_val_${uuid0} where from_unixtime(i) = '1970-01-01 08:00:07'", "partitions=14/14")
+function: assert_explain_verbose_contains("select c1 from t_val_${uuid0} where str_to_date(s, '%Y-%m-%d') = '2026-09-01'", "partitions=14/14")
+set time_zone = default;
+
+-- partition evolution: each file is decoded with the spec it was written under, so the files whose own spec has an
+-- identity i partition value with i % 2 = 0 are pruned; the deleted rows stay deleted
+create table t_evo_${uuid0} (c1 int, s string, i int) partition by (s) properties ("format-version" = "2");
+insert into t_evo_${uuid0} values (1, 'a', 1), (2, 'b', 2), (3, 'c', 3);
+alter table t_evo_${uuid0} add partition column i;
+insert into t_evo_${uuid0} values (11, 'a', 1), (12, 'b', 2), (13, 'c', 3);
+alter table t_evo_${uuid0} drop partition column s;
+insert into t_evo_${uuid0} values (21, 'a', 1), (22, 'b', 2), (23, 'c', 3);
+delete from t_evo_${uuid0} where c1 in (2, 12, 22);
+select c1 from t_evo_${uuid0} where concat(s, i) in ('a1', 'b2') order by c1;
+select c1 from t_evo_${uuid0} where i % 2 = 0 order by c1;
+function: assert_explain_verbose_contains("select c1 from t_evo_${uuid0} where i % 2 = 0", "partitions=2/6")
+
+-- equality deletes: a delete file is pruned together with the data files of its partition
+function: create_catalog("hive_cat_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+create table t_eq_${uuid0} (id int, v string, s string, i int) partition by (s, i) properties ("format-version" = "2");
+insert into t_eq_${uuid0} values (1, 'a1', 'a', 1), (2, 'a2', 'a', 1), (1, 'b1', 'b', 2), (2, 'b2', 'b', 2), (3, 'c3', 'c', 3);
+create table hive_cat_${uuid0}.ice_db_${uuid0}.t_eq_del_${uuid0} (id int, s string, i int) partition by (s, i) properties ("location" = "${storage_root}/test_iceberg_partition_expression_prune/${uuid0}/t_eq_del");
+insert into hive_cat_${uuid0}.ice_db_${uuid0}.t_eq_del_${uuid0} values (1, 'a', 1), (2, 'b', 2);
+alter table t_eq_${uuid0} execute add_equality_delete_files(location="${storage_root}/test_iceberg_partition_expression_prune/${uuid0}/t_eq_del", file_format="parquet", equality_columns="id");
+select id, v from t_eq_${uuid0} where concat(s, i) = 'a1' order by id;
+select id, v from t_eq_${uuid0} where concat(s, i) in ('b2', 'c3') order by id;
+function: assert_explain_verbose_contains("select id, v from t_eq_${uuid0} where concat(s, i) = 'a1'", "partitions=0/3")
+set enable_iceberg_function_predicate_pruning = false;
+select id, v from t_eq_${uuid0} where concat(s, i) = 'a1' order by id;
+select id, v from t_eq_${uuid0} where concat(s, i) in ('b2', 'c3') order by id;
+set enable_iceberg_function_predicate_pruning = true;
+
+CLEANUP {
+drop table if exists hive_cat_${uuid0}.ice_db_${uuid0}.t_eq_del_${uuid0} force;
+drop catalog if exists hive_cat_${uuid0};
+drop table if exists ice_cat_${uuid0}.ice_db_${uuid0}.t_eq_${uuid0} force;
+drop table if exists ice_cat_${uuid0}.ice_db_${uuid0}.t_evo_${uuid0} force;
+drop table if exists ice_cat_${uuid0}.ice_db_${uuid0}.t_val_${uuid0} force;
+drop table if exists ice_cat_${uuid0}.ice_db_${uuid0}.t_ymd_${uuid0} force;
+drop database if exists ice_cat_${uuid0}.ice_db_${uuid0};
+set catalog default_catalog;
+drop catalog if exists ice_cat_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_partition_expression_prune/${uuid0}/ > /dev/null
+} END CLEANUP

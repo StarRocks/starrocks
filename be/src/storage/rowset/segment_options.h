@@ -25,10 +25,11 @@
 #include "compute_env/runtime_range_pruner.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
-#include "storage/primitive/disjunctive_predicates.h"
-#include "storage/primitive/predicate_tree/predicate_tree.hpp"
-#include "storage/runtime_filter_predicate.h"
 #include "storage/seek_range.h"
+#include "storage_primitive/disjunctive_predicates.h"
+#include "storage_primitive/predicate_tree/predicate_tree.hpp"
+#include "storage_primitive/range.h"
+#include "storage_primitive/runtime_filter_predicate.h"
 
 namespace starrocks {
 class ColumnAccessPath;
@@ -49,6 +50,16 @@ struct VectorSearchOption;
 using ShortKeyRangeOptionPtr = std::shared_ptr<ShortKeyRangeOption>;
 using VectorSearchOptionPtr = std::shared_ptr<VectorSearchOption>;
 
+struct SegmentReadStateCache {
+    // Optional prepared scan state owned by the caller. SegmentIterator only borrows
+    // these ranges while it is initialized, so the owner must outlive the iterator.
+    // The prepared scan_range already has every page filter (zonemap, bloom filter) folded in at
+    // the seed, so a reusing child just applies it and never re-runs a page filter on its sub-range.
+    SparseRangePtr scan_range = nullptr;
+    const std::vector<std::optional<Range<rowid_t>>>* seek_range_rowid_ranges = nullptr;
+    const std::optional<Range<rowid_t>>* tablet_rowid_range = nullptr;
+};
+
 class SegmentReadOptions {
 public:
     std::shared_ptr<FileSystem> fs;
@@ -58,6 +69,9 @@ public:
 
     // Use to filter the data by range distribution key
     std::optional<SeekRange> tablet_range;
+
+    // Independent AND of query ranges and physical tablet ownership.
+    std::optional<SeekRange> task_range;
 
     PredicateTree pred_tree;
     PredicateTree pred_tree_for_zone_map;
@@ -69,6 +83,10 @@ public:
     std::shared_ptr<DelvecLoader> delvec_loader;
     bool is_primary_keys = false;
     uint64_t tablet_id = 0;
+    // Per-segment vector index uid for this segment's .vi path (see SegmentMetadataPB.segment_vector_index_uid);
+    // filled by lake Rowset::read() for vector-indexed segments. -1 (lake::kLegacyVectorIndexUid) = no
+    // recorded uid: a segment written before the uid existed, whose .vi carries the pre-uid name.
+    int64_t segment_vector_index_uid = -1;
     // rowset base segment id
     uint32_t rowset_id = 0;
     uint32_t dynamic_rss_id_base = 0;
@@ -101,6 +119,7 @@ public:
     /// A segment may be divided into multiple split to scan concurrently.
     bool is_first_split_of_segment = true;
     SparseRangePtr rowid_range_option = nullptr;
+    SegmentReadStateCache read_state_cache;
     std::vector<ShortKeyRangeOptionPtr> short_key_ranges;
 
     RuntimeScanRangePruner runtime_range_pruner;
@@ -132,9 +151,14 @@ public:
     bool enable_join_runtime_filter_pushdown = false;
     bool enable_predicate_col_late_materialize = false;
 
-public:
-    Status convert_to(SegmentReadOptions* dst, const std::vector<LogicalType>& new_types, ObjectPool* obj_pool) const;
+    // True when a predicate for this scan is evaluated ABOVE the segment iterator
+    // (OlapChunkSource not_push_down_conjuncts / _non_pushdown_pred_tree). The iterator cannot fold
+    // such a predicate into the ANN candidate, so a segment-level k-limit can under-return; the
+    // vector filter resolver may route these queries to exact brute-force according to the top-k
+    // underfill fallback policy. See design doc §7.
+    bool has_predicate_above_iterator = false;
 
+public:
     // Only used for debugging
     std::string debug_string() const;
 };

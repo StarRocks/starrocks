@@ -17,9 +17,11 @@
 
 package com.starrocks.journal;
 
+import com.starrocks.common.Pair;
 import com.starrocks.common.io.DataOutputBuffer;
 
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 public interface Journal {
 
@@ -32,6 +34,25 @@ public interface Journal {
     // Get the newest journal id 
     long getMaxJournalId();
 
+    // Get the newest journal id that is committed on this node. getMaxJournalId() may count a journal that is still being
+    // written and can be aborted.
+    default long getLastCommittedJournalId() throws JournalException {
+        return getMaxJournalId();
+    }
+
+    // Whether this node, which is not the leader, has received every journal that it knew the leader had committed when this
+    // was called for the first time.
+    default boolean hasReceivedLeaderJournals() {
+        return true;
+    }
+
+    // Return (oldest journal id, newest journal id).
+    default Pair<Long, Long> getJournalIdRange() {
+        List<Long> databaseNames = getDatabaseNames();
+        long minJournalId = databaseNames == null || databaseNames.isEmpty() ? -1L : databaseNames.get(0);
+        return Pair.create(minJournalId, getMaxJournalId());
+    }
+
     // Close the environment
     void close();
 
@@ -42,6 +63,12 @@ public interface Journal {
 
     // Delete journals whose max id is less than deleteToJournalId
     void deleteJournals(long deleteJournalToId);
+
+    default long deleteJournalsAndGetMinJournalId(long deleteJournalToId) {
+        deleteJournals(deleteJournalToId);
+        List<Long> databaseNames = getDatabaseNames();
+        return databaseNames == null || databaseNames.isEmpty() ? -1L : databaseNames.get(0);
+    }
 
     // Current db's min journal id - 1
     long getFinalizedJournalId();
@@ -58,6 +85,10 @@ public interface Journal {
 
     // persist current batch
     void batchWriteCommit() throws InterruptedException, JournalException;
+
+    default void batchWriteCommit(BooleanSupplier shouldRetry) throws InterruptedException, JournalException {
+        batchWriteCommit();
+    }
 
     // abort current batch
     void batchWriteAbort() throws InterruptedException, JournalException;

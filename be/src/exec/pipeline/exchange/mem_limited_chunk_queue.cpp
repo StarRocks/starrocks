@@ -20,6 +20,7 @@
 #include "base/container/raw_container.h"
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
+#include "column/serde/column_array_serde.h"
 #include "common/logging.h"
 #include "common/runtime_profile.h"
 #include "compute_env/spill/block_manager.h"
@@ -36,8 +37,7 @@
 #include "fs/fs.h"
 #include "gen_cpp/InternalService_types.h"
 #include "runtime/current_thread.h"
-#include "serde/column_array_serde.h"
-#include "serde/protobuf_serde.h"
+#include "runtime/serde/protobuf_chunk_serde.h"
 
 namespace starrocks::pipeline {
 
@@ -131,6 +131,9 @@ Status MemLimitedChunkQueue::push(const ChunkPtr& chunk) {
 }
 
 bool MemLimitedChunkQueue::can_push() {
+    if (!_get_io_task_status().ok()) {
+        return true;
+    }
     std::shared_lock l(_mutex);
     size_t unconsumed_bytes = _total_accumulated_bytes - _fastest_accumulated_bytes;
     // if the fastest consumer still has a lot of data to consume, it will no longer accept new input.
@@ -171,6 +174,7 @@ StatusOr<ChunkPtr> MemLimitedChunkQueue::pop(int32_t consumer_index) {
     // if the block is flushed forcely between can_pop and pop,
     // we should return null and trigger load io task in next can_pop
     if (!iter->next().get_block()->in_mem) {
+        iter->next().get_block()->remove_pending_reader(consumer_index);
         return nullptr;
     }
     iter->move_to_next();
@@ -219,6 +223,9 @@ void MemLimitedChunkQueue::_evict_loaded_block() {
 
 bool MemLimitedChunkQueue::can_pop(int32_t consumer_index) {
     DCHECK(consumer_index < _consumer_number);
+    if (!_get_io_task_status().ok()) {
+        return true;
+    }
     std::shared_lock l(_mutex);
     DCHECK(_consumer_progress[consumer_index] != nullptr);
 
@@ -330,11 +337,15 @@ void MemLimitedChunkQueue::_close_consumer(int32_t consumer_index) {
     DCHECK(_consumer_progress[consumer_index] != nullptr);
     auto iter = _consumer_progress[consumer_index].get();
     if (iter->has_next()) {
+        iter->next().get_block()->remove_pending_reader(consumer_index);
         do {
             iter->move_to_next();
             Cell* cell = iter->get_cell();
             cell->used_count += 1;
         } while (iter->has_next());
+    }
+    for (auto* block : _loaded_blocks) {
+        block->remove_pending_reader(consumer_index);
     }
     _consumer_progress[consumer_index].reset();
     _update_progress();
@@ -471,10 +482,11 @@ Status MemLimitedChunkQueue::_flush() {
 
 Status MemLimitedChunkQueue::_submit_flush_task() {
     auto flush_task = [this, guard = RESOURCE_TLS_MEMTRACER_GUARD(_state)](auto& yield_ctx) {
-        SCOPED_SET_TRACE_INFO(0, _state->query_id(), _state->fragment_instance_id());
-        TEST_SYNC_POINT("MemLimitedChunkQueue::before_execute_flush_task");
+        auto pending = DeferOp([this]() { _pending_io_tasks.fetch_sub(1); });
         RETURN_IF(!guard.scoped_begin(), (void)0);
         DEFER_GUARD_END(guard);
+        SCOPED_SET_TRACE_INFO(0, _state->query_id(), _state->fragment_instance_id());
+        TEST_SYNC_POINT("MemLimitedChunkQueue::before_execute_flush_task");
         auto defer = DeferOp([&]() {
             TEST_SYNC_POINT("MemLimitedChunkQueue::after_execute_flush_task");
             _has_flush_io_task.store(false);
@@ -489,7 +501,12 @@ Status MemLimitedChunkQueue::_submit_flush_task() {
 
     auto io_task = workgroup::ScanTask(_state->fragment_runtime_state()->workgroup(), std::move(flush_task));
     io_task.set_query_type(_state->query_options().query_type);
-    RETURN_IF_ERROR(spill::IOTaskExecutor::submit(std::move(io_task)));
+    _pending_io_tasks.fetch_add(1);
+    auto status = spill::IOTaskExecutor::submit(std::move(io_task));
+    if (!status.ok()) {
+        _pending_io_tasks.fetch_sub(1);
+        return status;
+    }
     return Status::OK();
 }
 
@@ -517,7 +534,12 @@ Status MemLimitedChunkQueue::_load(Block* block) {
     VLOG_ROW << fmt::format("load block begin, block[{}], flushed_bytes[{}], flushed_chunks[{}]", (void*)block,
                             block_len, flush_chunks);
     buffer.resize(block_len);
-    RETURN_IF_ERROR(block_reader->read_fully(buffer.data(), block_len));
+    auto read_st = block_reader->read_fully(buffer.data(), block_len);
+    if (read_st.is_end_of_file()) {
+        return Status::IOError(
+                fmt::format("unexpected EOF when loading spilled block of {} bytes: {}", block_len, read_st.message()));
+    }
+    RETURN_IF_ERROR(read_st);
 
     // 2. deserialize data
     uint8_t* buf = reinterpret_cast<uint8_t*>(buffer.data());
@@ -554,10 +576,11 @@ Status MemLimitedChunkQueue::_load(Block* block) {
 
 Status MemLimitedChunkQueue::_submit_load_task(Block* block) {
     auto load_task = [this, block, guard = RESOURCE_TLS_MEMTRACER_GUARD(_state)](auto& yield_ctx) {
-        SCOPED_SET_TRACE_INFO(0, _state->query_id(), _state->fragment_instance_id());
-        TEST_SYNC_POINT_CALLBACK("MemLimitedChunkQueue::before_execute_load_task", block);
+        auto pending = DeferOp([this]() { _pending_io_tasks.fetch_sub(1); });
         RETURN_IF(!guard.scoped_begin(), (void)0);
         DEFER_GUARD_END(guard);
+        SCOPED_SET_TRACE_INFO(0, _state->query_id(), _state->fragment_instance_id());
+        TEST_SYNC_POINT_CALLBACK("MemLimitedChunkQueue::before_execute_load_task", block);
         auto status = _load(block);
         if (!status.ok()) {
             _update_io_task_status(status);
@@ -565,8 +588,30 @@ Status MemLimitedChunkQueue::_submit_load_task(Block* block) {
     };
     auto io_task = workgroup::ScanTask(_state->fragment_runtime_state()->workgroup(), std::move(load_task));
     io_task.set_query_type(_state->query_options().query_type);
-    RETURN_IF_ERROR(spill::IOTaskExecutor::submit(std::move(io_task)));
+    _pending_io_tasks.fetch_add(1);
+    auto status = spill::IOTaskExecutor::submit(std::move(io_task));
+    if (!status.ok()) {
+        _pending_io_tasks.fetch_sub(1);
+        return status;
+    }
     return Status::OK();
+}
+
+void MemLimitedChunkQueue::_update_io_task_status(const Status& status) {
+    if (status.ok() || _io_task_status.load(std::memory_order_acquire) != nullptr) {
+        return;
+    }
+    // pop() uses EndOfFile solely to signal clean producer completion; never store an
+    // unexpected EOF from an async IO task or MultiCastLocalExchangeSourceOperator will
+    // treat it as normal EOS and silently truncate remaining data.
+    Status normalized = status.is_end_of_file()
+                                ? Status::IOError(fmt::format("unexpected EOF in spill IO task: {}", status.message()))
+                                : status;
+    std::lock_guard<std::mutex> l(_io_task_status_mutex);
+    if (_io_task_status.load(std::memory_order_relaxed) == nullptr) {
+        _status = std::move(normalized);
+        _io_task_status.store(&_status, std::memory_order_release);
+    }
 }
 
 const size_t memory_limit_per_producer = 1L * 1024 * 1024;

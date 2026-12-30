@@ -62,6 +62,7 @@ set(SRC_FILES
     ${GEN_CPP_DIR}/Descriptors_constants.cpp
     ${GEN_CPP_DIR}/Descriptors_types.cpp
     ${GEN_CPP_DIR}/Exprs_types.cpp
+    ${GEN_CPP_DIR}/ExprsExt_types.cpp
     ${GEN_CPP_DIR}/MasterService_types.cpp
     ${GEN_CPP_DIR}/Metrics_types.cpp
     ${GEN_CPP_DIR}/MVMaintenance_types.cpp
@@ -81,6 +82,7 @@ set(SRC_FILES
     ${GEN_CPP_DIR}/data.pb.cc
     ${GEN_CPP_DIR}/descriptors.pb.cc
     ${GEN_CPP_DIR}/encryption.pb.cc
+    ${GEN_CPP_DIR}/failpoint.pb.cc
     ${GEN_CPP_DIR}/internal_service.pb.cc
     ${GEN_CPP_DIR}/types.pb.cc
     ${GEN_CPP_DIR}/snapshot.pb.cc

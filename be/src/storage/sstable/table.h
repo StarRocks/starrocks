@@ -47,17 +47,30 @@ public:
     // call one of the Seek methods on the iterator before using it).
     Iterator* NewIterator(const ReadOptions&) const;
 
+    // MultiGet times one key in this many for the multiget_t*_us trace counters and scales the result up.
+    static constexpr size_t kMultiGetTimingSampleInterval = 64;
+
     // Batch get keys within indexes iterator between begin to end.
     // If entry found, value of the corresponding index will be set.
     template <typename ForwardIt>
     Status MultiGet(const ReadOptions&, const Slice* keys, ForwardIt begin, ForwardIt end,
                     std::vector<std::string>* values);
 
+    // Resident bytes of the index block and of the filter block; memory_usage() is their sum.
+    size_t index_block_memory_usage() const;
+    size_t filter_memory_usage() const;
     size_t memory_usage() const;
 
     // Sample keys from the table for parallel compaction task splitting.
     // Loading the index block, one key is sampled for every sample_interval_bytes worth of data.
     Status sample_keys(std::vector<std::string>* keys, size_t sample_interval_bytes) const;
+
+    // Sample at most |max_samples| keys that fall in [seek_key, stop_key); an empty seek_key or
+    // stop_key means unbounded on that side. The samples are spread evenly over the index entries
+    // INSIDE that range rather than over the whole table, so a caller that owns only a slice of a
+    // shared table still receives the number of keys it asked for.
+    Status sample_keys_in_range(std::vector<std::string>* keys, const Slice& seek_key, const Slice& stop_key,
+                                size_t max_samples) const;
 
 private:
     struct Rep;

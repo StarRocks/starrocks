@@ -39,6 +39,7 @@
 #include "common/runtime_profile.h"
 #include "compute_env/data_stream/data_stream_mgr.h"
 #include "compute_env/data_stream/data_stream_recvr.h"
+#include "exec/exec_env.h"
 #include "exec/pipeline/chunk_accumulate_operator.h"
 #include "exec/pipeline/exchange/exchange_merge_sort_source_operator.h"
 #include "exec/pipeline/exchange/exchange_parallel_merge_source_operator.h"
@@ -49,7 +50,6 @@
 #include "exec/pipeline/pipeline_builder.h"
 #include "exec/pipeline/pipeline_builder_operators.h"
 #include "exec/pipeline/query_context.h"
-#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks {
@@ -59,7 +59,7 @@ ExchangeNode::ExchangeNode(ObjectPool* pool, const TPlanNode& tnode, const Descr
           _texchange_node(tnode.exchange_node),
 
           _stream_recvr(nullptr),
-          _input_row_desc(descs, tnode.exchange_node.input_row_tuples),
+          _input_record_desc(descs, tnode.exchange_node.input_row_tuples),
           _is_merging(tnode.exchange_node.__isset.sort_info),
           _is_parallel_merge(tnode.exchange_node.__isset.enable_parallel_merge &&
                              tnode.exchange_node.enable_parallel_merge),
@@ -86,11 +86,11 @@ Status ExchangeNode::prepare(RuntimeState* state) {
     _sub_plan_query_statistics_recvr = std::make_shared<QueryStatisticsRecvr>();
     auto* query_execution_services = state->query_execution_services();
     _stream_recvr = query_execution_services->runtime->stream_mgr->create_recvr(
-            state, _input_row_desc, state->fragment_instance_id(), _id, _num_senders,
+            state, _input_record_desc, state->fragment_instance_id(), _id, _num_senders,
             config::exchg_node_buffer_size_bytes, _is_merging, _sub_plan_query_statistics_recvr, false, 1, false);
     _stream_recvr->bind_profile(0, _runtime_profile);
     if (_is_merging) {
-        RETURN_IF_ERROR(_sort_exec_exprs.prepare(state, _row_descriptor, _row_descriptor));
+        RETURN_IF_ERROR(_sort_exec_exprs.prepare(state));
     }
     return Status::OK();
 }
@@ -247,6 +247,58 @@ void ExchangeNode::debug_string(int indentation_level, std::stringstream* out) c
     *out << ")";
 }
 
+namespace {
+
+// Whether a LIMIT that applies to `node` also lets its `child`-th input stop early: true for nodes that pass rows on
+// as they arrive and can finish once the LIMIT is met.
+bool passes_limit_to_child(const TPlanNode& node, int child) {
+    switch (node.node_type) {
+    case TPlanNodeType::PROJECT_NODE:
+    case TPlanNodeType::UNION_NODE:
+    case TPlanNodeType::DECODE_NODE:
+        return true;
+    case TPlanNodeType::AGGREGATION_NODE:
+        // DISTINCT / GROUP BY without aggregate functions finishes once it holds LIMIT keys -- its own LIMIT, so a
+        // LIMIT further up does not stop it. (SELECT_NODE is not listed: it holds small chunks until it has half a
+        // chunk or its input ends, so rows would not get past it any sooner.)
+        return node.limit != -1 && node.__isset.agg_node && node.agg_node.aggregate_functions.empty() &&
+               node.conjuncts.empty();
+    case TPlanNodeType::HASH_JOIN_NODE:
+    case TPlanNodeType::NESTLOOP_JOIN_NODE:
+        // Only the probe side; the build side is read completely before any row is produced.
+        return child == 0;
+    default:
+        return false;
+    }
+}
+
+// Visits the subtree rooted at nodes[idx] and returns the index just past it.
+size_t collect_exchanges_feeding_limit(const std::vector<TPlanNode>& nodes, size_t idx, bool limit_above,
+                                       std::unordered_set<TPlanNodeId>* exchange_ids) {
+    if (idx >= nodes.size()) {
+        return idx;
+    }
+    const TPlanNode& node = nodes[idx];
+    const bool limited = limit_above || node.limit != -1;
+    if (node.node_type == TPlanNodeType::EXCHANGE_NODE && limited) {
+        exchange_ids->insert(node.node_id);
+    }
+    size_t next = idx + 1;
+    for (int child = 0; child < node.num_children; ++child) {
+        next = collect_exchanges_feeding_limit(nodes, next, limited && passes_limit_to_child(node, child),
+                                               exchange_ids);
+    }
+    return next;
+}
+
+} // namespace
+
+std::unordered_set<TPlanNodeId> ExchangeNode::exchanges_feeding_limit(const std::vector<TPlanNode>& nodes) {
+    std::unordered_set<TPlanNodeId> exchange_ids;
+    collect_exchanges_feeding_limit(nodes, 0, false, &exchange_ids);
+    return exchange_ids;
+}
+
 StatusOr<pipeline::OpFactories> ExchangeNode::decompose_to_pipeline(pipeline::PipelineBuilderContext* context) {
     using namespace pipeline;
     auto exec_group = context->find_exec_group_by_plan_node_id(_id);
@@ -255,9 +307,10 @@ StatusOr<pipeline::OpFactories> ExchangeNode::decompose_to_pipeline(pipeline::Pi
     if (!_is_merging) {
         auto* query_ctx = context->runtime_state()->query_ctx();
         auto exchange_source_op = std::make_shared<ExchangeSourceOperatorFactory>(
-                context->next_operator_id(), id(), _texchange_node, _num_senders, _input_row_desc,
+                context->next_operator_id(), id(), _texchange_node, _num_senders, _input_record_desc,
                 query_ctx->enable_pipeline_level_shuffle());
         exchange_source_op->set_degree_of_parallelism(context->degree_of_parallelism());
+        exchange_source_op->set_deliver_eagerly(_feeds_limit);
         operators.emplace_back(exchange_source_op);
 
         if (_offset > 0) {
@@ -268,8 +321,8 @@ StatusOr<pipeline::OpFactories> ExchangeNode::decompose_to_pipeline(pipeline::Pi
         if ((_is_parallel_merge || _sort_exec_exprs.is_constant_lhs_ordering()) &&
             !_sort_exec_exprs.lhs_ordering_expr_ctxs().empty()) {
             auto exchange_merge_sort_source_operator = std::make_shared<ExchangeParallelMergeSourceOperatorFactory>(
-                    context->next_operator_id(), id(), _num_senders, _input_row_desc, &_sort_exec_exprs, _is_asc_order,
-                    _nulls_first, _offset, _limit);
+                    context->next_operator_id(), id(), _num_senders, _input_record_desc, &_sort_exec_exprs,
+                    _is_asc_order, _nulls_first, _offset, _limit);
             if (_texchange_node.__isset.parallel_merge_late_materialize_mode) {
                 exchange_merge_sort_source_operator->set_materialized_mode(
                         _texchange_node.parallel_merge_late_materialize_mode);
@@ -282,8 +335,8 @@ StatusOr<pipeline::OpFactories> ExchangeNode::decompose_to_pipeline(pipeline::Pi
                     context, runtime_state(), id(), operators);
         } else {
             auto exchange_merge_sort_source_operator = std::make_shared<ExchangeMergeSortSourceOperatorFactory>(
-                    context->next_operator_id(), id(), _num_senders, _input_row_desc, &_sort_exec_exprs, _is_asc_order,
-                    _nulls_first, _offset, _limit);
+                    context->next_operator_id(), id(), _num_senders, _input_record_desc, &_sort_exec_exprs,
+                    _is_asc_order, _nulls_first, _offset, _limit);
             exchange_merge_sort_source_operator->set_degree_of_parallelism(1);
             operators.emplace_back(std::move(exchange_merge_sort_source_operator));
         }

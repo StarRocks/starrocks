@@ -18,12 +18,11 @@
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/global_dict/parser.h"
 #include "exec/olap_scan_node.h"
-#include "exec/olap_scan_prepare.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/query_context.h"
 #include "exec/pipeline/scan/glm_manager.h"
-#include "exec/runtime_filter/runtime_filter_probe.h"
-#include "runtime/runtime_state_helper.h"
+#include "exec/runtime_compat/runtime_state_helper.h"
+#include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #ifdef STARROCKS_JIT_ENABLE
 #include "exprs/jit/expr_jit_pass.h"
 #endif
@@ -147,7 +146,12 @@ Status OlapScanContext::parse_conjuncts(RuntimeState* state, const std::vector<E
 
     // Get _conjunct_ctxs.
     _conjunct_ctxs = _scan_node->conjunct_ctxs();
-    _conjunct_ctxs.insert(_conjunct_ctxs.end(), runtime_in_filters.begin(), runtime_in_filters.end());
+    for (auto* filter : runtime_in_filters) {
+        // Filters on heavy-expression slots run in ChunkSource once those slots are materialized.
+        if (!_scan_node->uses_heavy_expr_slot(filter)) {
+            _conjunct_ctxs.push_back(filter);
+        }
+    }
 
     // eval_const_conjuncts.
     Status status;

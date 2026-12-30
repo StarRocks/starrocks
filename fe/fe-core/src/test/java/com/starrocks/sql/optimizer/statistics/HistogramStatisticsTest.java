@@ -22,6 +22,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -141,6 +142,46 @@ public class HistogramStatisticsTest {
         between(columnRefOperator, "GE", 1, "LE", 1000, statistics, 1000);
     }
 
+    @Test
+    public void testColumnToConstantExcludesNullFraction() {
+        ColumnRefOperator columnRefOperator = new ColumnRefOperator(0, IntegerType.BIGINT, "v1", true);
+
+        List<Bucket> bucketList = new ArrayList<>();
+        bucketList.add(new Bucket(1D, 10D, 100L, 20L));
+        bucketList.add(new Bucket(15D, 20D, 200L, 20L));
+        bucketList.add(new Bucket(21D, 36D, 300L, 20L));
+        bucketList.add(new Bucket(40D, 45D, 400L, 20L));
+        bucketList.add(new Bucket(46D, 46D, 500L, 100L));
+        bucketList.add(new Bucket(47D, 47D, 600L, 100L));
+        bucketList.add(new Bucket(48D, 60D, 700L, 20L));
+        bucketList.add(new Bucket(61D, 65D, 800L, 20L));
+        bucketList.add(new Bucket(66D, 99D, 900L, 20L));
+        bucketList.add(new Bucket(100D, 100D, 1000L, 100L));
+        Histogram histogram = new Histogram(bucketList, Maps.newHashMap());
+
+        double nullsFraction = 0.2;
+        Statistics.Builder builder = Statistics.builder();
+        builder.setOutputRowCount(1000);
+        builder.addColumnStatistic(columnRefOperator, ColumnStatistic.builder()
+                .setMinValue(1)
+                .setMaxValue(100)
+                .setNullsFraction(nullsFraction)
+                .setAverageRowSize(20)
+                .setDistinctValuesCount(20)
+                .setHistogram(histogram)
+                .build());
+        Statistics statistics = builder.build();
+
+        check(columnRefOperator, "GT", 10, statistics, 720);
+        check(columnRefOperator, "GT", 20, statistics, 640);
+        check(columnRefOperator, "GT", 99, statistics, 80);
+        check(columnRefOperator, "GE", 10, statistics, 736);
+        check(columnRefOperator, "LT", 10, statistics, 64);
+        check(columnRefOperator, "LT", 20, statistics, 144);
+        check(columnRefOperator, "LE", 10, statistics, 80);
+        check(columnRefOperator, "LE", 20, statistics, 160);
+    }
+
     void check(ColumnRefOperator columnRefOperator, String type, int constant, Statistics statistics, int rowCount) {
         BinaryPredicateOperator binaryPredicateOperator
                 = new BinaryPredicateOperator(BinaryType.valueOf(type),
@@ -241,6 +282,141 @@ public class HistogramStatisticsTest {
         Assertions.assertNotEquals(estimated.getColumnStatistic(leftColumnRefOperator).getHistogram(), leftHistogram);
         Assertions.assertNotEquals(estimated.getColumnStatistic(rightColumnRefOperator).getHistogram(), rightHistogram);
         Assertions.assertEquals(83576, estimated.getOutputRowCount(), 0.1);
+
+        // Histogram row counts exclude nulls, but the input cardinality still includes them.
+        double leftNullFraction = 0.2;
+        double rightNullFraction = 0.3;
+        Statistics statisticsWithNulls = Statistics.buildFrom(statistics)
+                .addColumnStatistic(leftColumnRefOperator,
+                        ColumnStatistic.buildFrom(statistics.getColumnStatistic(leftColumnRefOperator))
+                                .setNullsFraction(leftNullFraction)
+                                .build())
+                .addColumnStatistic(rightColumnRefOperator,
+                        ColumnStatistic.buildFrom(statistics.getColumnStatistic(rightColumnRefOperator))
+                                .setNullsFraction(rightNullFraction)
+                                .build())
+                .build();
+        Statistics estimatedWithNulls = PredicateStatisticsCalculator.statisticsCalculate(
+                binaryPredicateOperator, statisticsWithNulls);
+        Assertions.assertEquals(83576 * (1 - leftNullFraction) * (1 - rightNullFraction),
+                estimatedWithNulls.getOutputRowCount(), 0.1);
+    }
+
+    @Test
+    public void testStringPlaceholderBucketJoinFallsBackToNdv() {
+        ColumnRefOperator leftColumnRefOperator = new ColumnRefOperator(0, VarcharType.VARCHAR, "s1", true);
+        List<Bucket> leftBucketList = new ArrayList<>();
+        leftBucketList.add(new Bucket(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 153L, 0L));
+        HashMap<String, Long> leftMcv = new HashMap<>();
+        leftMcv.put("a", 100L);
+        leftMcv.put("b", 50L);
+        Histogram leftHistogram = new Histogram(leftBucketList, leftMcv);
+
+        ColumnRefOperator rightColumnRefOperator = new ColumnRefOperator(1, VarcharType.VARCHAR, "s2", true);
+        List<Bucket> rightBucketList = new ArrayList<>();
+        rightBucketList.add(new Bucket(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 200L, 0L));
+        HashMap<String, Long> rightMcv = new HashMap<>();
+        rightMcv.put("x", 80L);
+        rightMcv.put("y", 40L);
+        Histogram rightHistogram = new Histogram(rightBucketList, rightMcv);
+
+        Statistics.Builder builder = Statistics.builder();
+        builder.setOutputRowCount(2000 * 2000);
+        builder.addColumnStatistic(leftColumnRefOperator, ColumnStatistic.builder()
+                .setNullsFraction(0)
+                .setAverageRowSize(20)
+                .setDistinctValuesCount(10)
+                .setHistogram(leftHistogram)
+                .build());
+        builder.addColumnStatistic(rightColumnRefOperator, ColumnStatistic.builder()
+                .setNullsFraction(0)
+                .setAverageRowSize(20)
+                .setDistinctValuesCount(20)
+                .setHistogram(rightHistogram)
+                .build());
+        Statistics statistics = builder.build();
+        BinaryPredicateOperator binaryPredicateOperator = new BinaryPredicateOperator(BinaryType.EQ,
+                leftColumnRefOperator, rightColumnRefOperator);
+
+        ConnectContext connectContext = UtFrameUtils.createDefaultCtx();
+        connectContext.getSessionVariable().setCboEnableHistogramJoinEstimation(false);
+        Statistics off = PredicateStatisticsCalculator.statisticsCalculate(binaryPredicateOperator, statistics);
+        Assertions.assertEquals(200000, off.getOutputRowCount(), 0.1);
+
+        connectContext.getSessionVariable().setCboEnableHistogramJoinEstimation(true);
+        Statistics on = PredicateStatisticsCalculator.statisticsCalculate(binaryPredicateOperator, statistics);
+        Assertions.assertEquals(200000, on.getOutputRowCount(), 0.1);
+
+        // The bucket-based join estimator must decline for char-family placeholders.
+        Optional<Histogram> joined = BinaryPredicateStatisticCalculator.updateHistWithJoin(
+                builder.build().getColumnStatistic(leftColumnRefOperator), VarcharType.VARCHAR,
+                builder.build().getColumnStatistic(rightColumnRefOperator), VarcharType.VARCHAR);
+        Assertions.assertTrue(joined.isEmpty());
+    }
+
+    private static ColumnStatistic uniformInts(long rows) {
+        // ids 0..99, equally frequent, plus the value 7 as an MCV holding a hundredth of the rows
+        Histogram histogram = new Histogram(List.of(new Bucket(0, 99, rows - rows / 100, rows / 100)),
+                new HashMap<>(Map.of("7", rows / 100)));
+        return ColumnStatistic.builder().setMinValue(0).setMaxValue(99).setDistinctValuesCount(100)
+                .setNullsFraction(0).setHistogram(histogram).build();
+    }
+
+    @Test
+    public void testJoinHistogramDeclinesCountsWhoseProductOverflows() {
+        // 4e9 x 4e9 rows: a product of counts would pass Long.MAX_VALUE and turn the selectivity negative
+        Assertions.assertTrue(BinaryPredicateStatisticCalculator.updateHistWithJoin(uniformInts(4_000_000_000L),
+                IntegerType.BIGINT, uniformInts(4_000_000_000L), IntegerType.BIGINT).isEmpty());
+        // 1e8 x 1e8 rows stay within a long
+        Assertions.assertTrue(BinaryPredicateStatisticCalculator.updateHistWithJoin(uniformInts(100_000_000L),
+                IntegerType.BIGINT, uniformInts(100_000_000L), IntegerType.BIGINT).isPresent());
+    }
+
+    @Test
+    public void testStringPlaceholderBucketJoinWithOverlappingMcvFallsBackToNdv() {
+        ColumnRefOperator leftColumnRefOperator = new ColumnRefOperator(0, VarcharType.VARCHAR, "s1", true);
+        List<Bucket> leftBucketList = new ArrayList<>();
+        leftBucketList.add(new Bucket(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 1_000_000L, 0L));
+        HashMap<String, Long> leftMcv = new HashMap<>();
+        leftMcv.put("a", 100L);
+        leftMcv.put("b", 50L);
+        Histogram leftHistogram = new Histogram(leftBucketList, leftMcv);
+
+        ColumnRefOperator rightColumnRefOperator = new ColumnRefOperator(1, VarcharType.VARCHAR, "s2", true);
+        List<Bucket> rightBucketList = new ArrayList<>();
+        rightBucketList.add(new Bucket(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 1_000_000L, 0L));
+        HashMap<String, Long> rightMcv = new HashMap<>();
+        rightMcv.put("a", 80L);
+        rightMcv.put("y", 40L);
+        Histogram rightHistogram = new Histogram(rightBucketList, rightMcv);
+
+        Statistics.Builder builder = Statistics.builder();
+        builder.setOutputRowCount(2000 * 2000);
+        builder.addColumnStatistic(leftColumnRefOperator, ColumnStatistic.builder()
+                .setNullsFraction(0)
+                .setAverageRowSize(20)
+                .setDistinctValuesCount(10)
+                .setHistogram(leftHistogram)
+                .build());
+        builder.addColumnStatistic(rightColumnRefOperator, ColumnStatistic.builder()
+                .setNullsFraction(0)
+                .setAverageRowSize(20)
+                .setDistinctValuesCount(20)
+                .setHistogram(rightHistogram)
+                .build());
+        Statistics statistics = builder.build();
+        BinaryPredicateOperator binaryPredicateOperator = new BinaryPredicateOperator(BinaryType.EQ,
+                leftColumnRefOperator, rightColumnRefOperator);
+
+        ConnectContext connectContext = UtFrameUtils.createDefaultCtx();
+        connectContext.getSessionVariable().setCboEnableHistogramJoinEstimation(true);
+        Statistics on = PredicateStatisticsCalculator.statisticsCalculate(binaryPredicateOperator, statistics);
+        Assertions.assertEquals(200000, on.getOutputRowCount(), 0.1);
+
+        Optional<Histogram> joined = BinaryPredicateStatisticCalculator.updateHistWithJoin(
+                builder.build().getColumnStatistic(leftColumnRefOperator), VarcharType.VARCHAR,
+                builder.build().getColumnStatistic(rightColumnRefOperator), VarcharType.VARCHAR);
+        Assertions.assertTrue(joined.isEmpty());
     }
 
     @Test
@@ -338,7 +514,7 @@ public class HistogramStatisticsTest {
         Assertions.assertEquals(20, estimated.getOutputRowCount(), 0.001);
 
         // in second bucket
-        BinaryPredicateOperator eq15 = new BinaryPredicateOperator(
+        new BinaryPredicateOperator(
                 BinaryType.EQ,
                 columnRefOperator,
                 ConstantOperator.createBigint(15));
@@ -424,6 +600,30 @@ public class HistogramStatisticsTest {
         Assertions.assertEquals(3L, estimated.getOutputRowCount(), 0.001);
     }
 
+    @Test
+    public void testColumnNotEqualToConstantExcludesNullRows() {
+        Map<String, Long> mcv = Maps.newHashMap();
+        mcv.put("10", 236L);
+        Histogram histogram = new Histogram(new ArrayList<>(), mcv);
+        ColumnRefOperator columnRefOperator = new ColumnRefOperator(0, IntegerType.BIGINT, "v1", true);
+        ColumnStatistic columnStatistic = new ColumnStatistic(1, 1000, 0.2, 8, 62,
+                histogram, ColumnStatistic.StatisticType.ESTIMATE);
+
+        Statistics statistics = Statistics.builder()
+                .setOutputRowCount(1000)
+                .addColumnStatistic(columnRefOperator, columnStatistic)
+                .build();
+
+        BinaryPredicateOperator ne = new BinaryPredicateOperator(
+                BinaryType.NE, columnRefOperator, ConstantOperator.createBigint(10));
+        Statistics estimated = BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(
+                Optional.of(columnRefOperator), columnStatistic, ne,
+                Optional.of(ConstantOperator.createBigint(10)), statistics);
+
+        Assertions.assertEquals(564L, estimated.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(0.0, estimated.getColumnStatistic(columnRefOperator).getNullsFraction(), 0.001);
+    }
+
 
     @Test
     public void testUpdateHistWithJoin() {
@@ -456,21 +656,21 @@ public class HistogramStatisticsTest {
         mcvLeft = new HashMap<>();
         mcvLeft.put("10", 300L);
         mcvLeft.put("22", 100L);
-        histogramLeft = new Histogram(null, mcvLeft);
+        histogramLeft = new Histogram(List.of(), mcvLeft);
         columnStatisticLeft = new ColumnStatistic(1, 50, 0, 4, 500,
                 histogramLeft, ColumnStatistic.StatisticType.ESTIMATE);
 
         mcvRight = new HashMap<>();
         mcvRight.put("22", 80L);
         mcvRight.put("9", 50L);
-        histogramRight = new Histogram(null, mcvRight);
+        histogramRight = new Histogram(List.of(), mcvRight);
         columnStatisticRight = new ColumnStatistic(1, 50, 0, 4, 500,
                 histogramRight, ColumnStatistic.StatisticType.ESTIMATE);
 
         Optional<Histogram> exist = BinaryPredicateStatisticCalculator.updateHistWithJoin(
                 columnStatisticLeft, IntegerType.BIGINT, columnStatisticRight, IntegerType.BIGINT);
         Assertions.assertTrue(exist.isPresent());
-        Assertions.assertNull(exist.get().getBuckets());
+        Assertions.assertTrue(exist.get().getBuckets().isEmpty());
         Assertions.assertEquals(exist.get().getMCV().size(), 1);
         Assertions.assertEquals(exist.get().getMCV().get("22").longValue(), 100 * 80);
 
@@ -583,5 +783,132 @@ public class HistogramStatisticsTest {
         Assertions.assertEquals(joinBucket.getUpper(), 9D, 0.001);
         Assertions.assertEquals(joinBucket.getCount().longValue(), 833);
         Assertions.assertEquals(joinBucket.getUpperRepeats().longValue(), 20L * 14L);
+    }
+
+    @Test
+    public void testDefaultPlaceholderBucketRoundTripTotalRows() throws Exception {
+        String histogramJson =
+                "{\"buckets\":[[\"Infinity\",\"Infinity\",153,0]],\"mcv\":[[\"1\",\"100\"],[\"2\",\"50\"]]}";
+
+        List<Bucket> buckets = HistogramUtils.convertBuckets(histogramJson, VarcharType.VARCHAR);
+        Map<String, Long> mcv = HistogramUtils.convertMCV(histogramJson);
+        Histogram histogram = new Histogram(buckets, mcv);
+
+        Assertions.assertEquals(1, buckets.size());
+        Assertions.assertEquals(153L, buckets.get(0).getCount().longValue());
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, buckets.get(0).getLower());
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, buckets.get(0).getUpper());
+        Assertions.assertTrue(buckets.get(0).getRowCountInBucket(0D, 0L, 10D, false).isEmpty());
+        Assertions.assertTrue(buckets.get(0).getRowCountInBucket(42D, 0L, 10D, false).isEmpty());
+        Assertions.assertEquals(303L, histogram.getTotalRows());
+    }
+    // A skewed string column: 'whale' in the MCV with 6000 rows, 100 other values with 10 rows each behind the
+    // string placeholder bucket.
+    private static ColumnStatistic skewedStringColumn() {
+        List<Bucket> buckets = new ArrayList<>();
+        buckets.add(new Bucket(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 1000L, 0L));
+        Map<String, Long> mcv = new HashMap<>();
+        mcv.put("whale", 6000L);
+        return ColumnStatistic.builder()
+                .setNullsFraction(0)
+                .setAverageRowSize(8)
+                .setDistinctValuesCount(101)
+                .setHistogram(new Histogram(buckets, mcv))
+                .build();
+    }
+
+    @Test
+    public void testEqualToMcvValueLeavesOneDistinctValue() {
+        ColumnRefOperator tenant = new ColumnRefOperator(0, VarcharType.VARCHAR, "tenant", true);
+        ColumnStatistic columnStatistic = skewedStringColumn();
+        Statistics statistics = Statistics.builder().setOutputRowCount(7000)
+                .addColumnStatistic(tenant, columnStatistic).build();
+        ConstantOperator whale = ConstantOperator.createVarchar("whale");
+        Statistics filtered = BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(
+                Optional.of(tenant), columnStatistic, new BinaryPredicateOperator(BinaryType.EQ, tenant, whale),
+                Optional.of(whale), statistics);
+        Assertions.assertEquals(6000, filtered.getOutputRowCount(), 0.001);
+        ColumnStatistic filteredTenant = filtered.getColumnStatistic(tenant);
+        Assertions.assertEquals(1, filteredTenant.getDistinctValuesCount(), 0.001);
+        Assertions.assertEquals(Map.of("whale", 6000L), filteredTenant.getHistogram().getMCV());
+
+        // joined to one dimension row of the same tenant: every filtered row matches
+        ColumnRefOperator dimTenant = new ColumnRefOperator(1, VarcharType.VARCHAR, "dim_tenant", true);
+        ColumnStatistic dimStatistic = ColumnStatistic.builder().setNullsFraction(0).setAverageRowSize(8)
+                .setDistinctValuesCount(1).build();
+        Statistics crossJoin = Statistics.buildFrom(filtered).setOutputRowCount(6000)
+                .addColumnStatistic(dimTenant, dimStatistic).build();
+        Statistics joined = BinaryPredicateStatisticCalculator.estimateColumnEqualToColumn(
+                tenant, filteredTenant, dimTenant, dimStatistic, crossJoin, false);
+        Assertions.assertEquals(6000, joined.getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testEqualToValueOutsideHistogramKeepsOnlyThatValue() {
+        ColumnRefOperator tenant = new ColumnRefOperator(0, VarcharType.VARCHAR, "tenant", true);
+        ColumnStatistic columnStatistic = skewedStringColumn();
+        Statistics statistics = Statistics.builder().setOutputRowCount(7000)
+                .addColumnStatistic(tenant, columnStatistic).build();
+        ConstantOperator other = ConstantOperator.createVarchar("t042");
+        Statistics filtered = BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(
+                Optional.of(tenant), columnStatistic, new BinaryPredicateOperator(BinaryType.EQ, tenant, other),
+                Optional.of(other), statistics);
+        // the rows outside the MCV shared by the values outside it
+        Assertions.assertEquals(10, filtered.getOutputRowCount(), 0.001);
+        ColumnStatistic filteredTenant = filtered.getColumnStatistic(tenant);
+        Assertions.assertEquals(1, filteredTenant.getDistinctValuesCount(), 0.001);
+        // the input MCV ('whale') no longer describes the column: only the constant is left
+        Assertions.assertEquals(Map.of("t042", 10L), filteredTenant.getHistogram().getMCV());
+
+        // another value on top of it finds nothing (an OR estimates its branches' overlap this way)
+        ConstantOperator third = ConstantOperator.createVarchar("t043");
+        Statistics overlap = BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(
+                Optional.of(tenant), filteredTenant, new BinaryPredicateOperator(BinaryType.EQ, tenant, third),
+                Optional.of(third), filtered);
+        Assertions.assertTrue(overlap.getOutputRowCount() <= 1, overlap.getOutputRowCount() + "");
+        // the same value keeps every row
+        Statistics again = BinaryPredicateStatisticCalculator.estimateColumnToConstantComparison(
+                Optional.of(tenant), filteredTenant, new BinaryPredicateOperator(BinaryType.EQ, tenant, other),
+                Optional.of(other), filtered);
+        Assertions.assertEquals(10, again.getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testInStringValuesOutsideMcvShareNonMcvRows() {
+        ColumnRefOperator tenant = new ColumnRefOperator(0, VarcharType.VARCHAR, "tenant", true);
+        ColumnStatistic columnStatistic = skewedStringColumn();
+        Statistics statistics = Statistics.builder().setOutputRowCount(7000)
+                .addColumnStatistic(tenant, columnStatistic).build();
+        Statistics filtered = HistogramStatisticsUtils.estimateInPredicateWithHistogram(tenant, columnStatistic,
+                List.of(ConstantOperator.createVarchar("t001"), ConstantOperator.createVarchar("t002")),
+                false, statistics);
+        // 10 rows each, as col = 't001' estimates; 'whale' rows are not spread over the other values
+        Assertions.assertEquals(20, filtered.getOutputRowCount(), 0.001);
+
+        filtered = HistogramStatisticsUtils.estimateInPredicateWithHistogram(tenant, columnStatistic,
+                List.of(ConstantOperator.createVarchar("whale"), ConstantOperator.createVarchar("t001")),
+                false, statistics);
+        Assertions.assertEquals(6010, filtered.getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testInStringValuesOutsideMcvHoldAtMostNonMcvRows() {
+        // 'whale' 6000 rows in the MCV and one more value with 1000 rows behind the placeholder bucket
+        List<Bucket> buckets = new ArrayList<>();
+        buckets.add(new Bucket(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, 1000L, 0L));
+        ColumnStatistic columnStatistic = ColumnStatistic.builder().setNullsFraction(0).setAverageRowSize(8)
+                .setDistinctValuesCount(2).setHistogram(new Histogram(buckets, Map.of("whale", 6000L))).build();
+        ColumnRefOperator tenant = new ColumnRefOperator(0, VarcharType.VARCHAR, "tenant", true);
+        Statistics statistics = Statistics.builder().setOutputRowCount(7000)
+                .addColumnStatistic(tenant, columnStatistic).build();
+        // each value outside the MCV alone gets the 1000 rows outside it, together they still hold only those
+        Statistics filtered = HistogramStatisticsUtils.estimateInPredicateWithHistogram(tenant, columnStatistic,
+                List.of(ConstantOperator.createVarchar("t1"), ConstantOperator.createVarchar("t2"),
+                        ConstantOperator.createVarchar("t3")), false, statistics);
+        Assertions.assertEquals(1000, filtered.getOutputRowCount(), 0.001);
+        filtered = HistogramStatisticsUtils.estimateInPredicateWithHistogram(tenant, columnStatistic,
+                List.of(ConstantOperator.createVarchar("whale"), ConstantOperator.createVarchar("t1"),
+                        ConstantOperator.createVarchar("t2")), false, statistics);
+        Assertions.assertEquals(7000, filtered.getOutputRowCount(), 0.001);
     }
 }

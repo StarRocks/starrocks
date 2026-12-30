@@ -20,6 +20,9 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.io.Writable;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.proto.DictionaryPB;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -160,6 +163,11 @@ public class Dictionary implements Writable {
     public void updateNextSchedulableTime(long refreshInterval) {
         if (refreshInterval > 0) {
             nextSchedulableTime.set(System.currentTimeMillis() + refreshInterval);
+        } else {
+            // Auto refresh is disabled. Pin to Long.MAX_VALUE so that the dictionary is never
+            // picked by the regular schedule. This also heals a stale nextSchedulableTime
+            // persisted by older versions, which used to re-arm the schedule on every refresh.
+            nextSchedulableTime.set(Long.MAX_VALUE);
         }
     }
 
@@ -232,12 +240,22 @@ public class Dictionary implements Writable {
     }
 
     private void buildRefreshInterval(String value) throws DdlException {
+        // refreshInterval is stored as int milliseconds, so a value whose millisecond form
+        // does not fit an int must be rejected explicitly instead of wrapping silently.
+        long intervalSeconds;
         try {
-            refreshInterval = Integer.parseInt(value) * 1000;
-        } catch (Exception e) {
+            intervalSeconds = Long.parseLong(value);
+        } catch (NumberFormatException e) {
             throw new DdlException("parse dictionary_refresh_interval failed" +
                                    ", given parameter: " + value);
         }
+        if (intervalSeconds > Integer.MAX_VALUE / 1000 || intervalSeconds < Integer.MIN_VALUE / 1000) {
+            throw new DdlException("dictionary_refresh_interval is out of range" +
+                                   ", should be within [" + Integer.MIN_VALUE / 1000 +
+                                   ", " + Integer.MAX_VALUE / 1000 + "] seconds" +
+                                   ", given parameter: " + value);
+        }
+        refreshInterval = (int) (intervalSeconds * 1000);
     }
 
     private void buildReadLatest(String value) throws DdlException {
@@ -327,7 +345,11 @@ public class Dictionary implements Writable {
         this.stateBeforeRefresh = this.state;
         this.state = DictionaryState.REFRESHING;
         this.lastSuccessRefreshTime = ts;
-        this.nextSchedulableTime.set(ts + refreshInterval);
+        // Do not touch nextSchedulableTime when auto refresh is disabled (refreshInterval <= 0),
+        // otherwise a manual refresh or warm up would re-enable the regular schedule.
+        if (refreshInterval > 0) {
+            this.nextSchedulableTime.set(ts + refreshInterval);
+        }
         this.setErrorMsg("");
     }
 
@@ -429,5 +451,103 @@ public class Dictionary implements Writable {
         return info;
     }
 
+    public DictionaryPB toProto() {
+        DictionaryPB.Builder builder = DictionaryPB.newBuilder();
+        builder.setDictionaryId(dictionaryId);
+        if (dictionaryName != null) {
+            builder.setDictionaryName(dictionaryName);
+        }
+        if (catalogName != null) {
+            builder.setCatalogName(catalogName);
+        }
+        if (dbName != null) {
+            builder.setDbName(dbName);
+        }
+        if (queryableObject != null) {
+            builder.setQueryableObject(queryableObject);
+        }
+        if (dictionaryKeys != null) {
+            builder.setDictionaryKeys(ProtoLists.stringList(dictionaryKeys));
+        }
+        if (dictionaryValues != null) {
+            builder.setDictionaryValues(ProtoLists.stringList(dictionaryValues));
+        }
+        if (nextSchedulableTime != null) {
+            builder.setNextSchedulableTime(nextSchedulableTime.get());
+        }
+        builder.setLastSuccessRefreshTime(lastSuccessRefreshTime);
+        builder.setLastSuccessFinishedTime(lastSuccessFinishedTime);
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, DictionaryPB.State.class));
+        }
+        if (stateBeforeRefresh != null) {
+            builder.setStateBeforeRefresh(ProtoEnums.toProto(stateBeforeRefresh, DictionaryPB.State.class));
+        }
+        if (runtimeErrMsg != null) {
+            builder.setRuntimeErrMsg(runtimeErrMsg);
+        }
+        builder.setLastSuccessVersion(lastSuccessVersion);
+        builder.setMemoryLimit(memoryLimit);
+        builder.setRefreshInterval(refreshInterval);
+        builder.setReadLatest(readLatest);
+        builder.setIgnoreFailedRefresh(ignoreFailedRefresh);
+        return builder.build();
+    }
 
+    public static Dictionary fromProto(DictionaryPB pb) {
+        Dictionary result = new Dictionary();
+        result.dictionaryId = pb.getDictionaryId();
+        result.dictionaryName = pb.getDictionaryName();
+        if (pb.hasCatalogName()) {
+            result.catalogName = pb.getCatalogName();
+        }
+        if (pb.hasDbName()) {
+            result.dbName = pb.getDbName();
+        }
+        if (pb.hasQueryableObject()) {
+            result.queryableObject = pb.getQueryableObject();
+        }
+        if (pb.hasDictionaryKeys()) {
+            result.dictionaryKeys = new ArrayList<>(pb.getDictionaryKeys().getValuesList());
+        }
+        if (pb.hasDictionaryValues()) {
+            result.dictionaryValues = new ArrayList<>(pb.getDictionaryValues().getValuesList());
+        }
+        if (pb.hasNextSchedulableTime()) {
+            result.nextSchedulableTime.set(pb.getNextSchedulableTime());
+        }
+        if (pb.hasLastSuccessRefreshTime()) {
+            result.lastSuccessRefreshTime = pb.getLastSuccessRefreshTime();
+        }
+        if (pb.hasLastSuccessFinishedTime()) {
+            result.lastSuccessFinishedTime = pb.getLastSuccessFinishedTime();
+        }
+        if (pb.hasState()) {
+            result.state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(),
+                    DictionaryState.class, result.state);
+        }
+        if (pb.hasStateBeforeRefresh()) {
+            result.stateBeforeRefresh = ProtoEnums.fromProto(pb.getStateBeforeRefresh(), pb.getStateBeforeRefreshValue(),
+                    DictionaryState.class, result.stateBeforeRefresh);
+        }
+        if (pb.hasRuntimeErrMsg()) {
+            result.runtimeErrMsg = pb.getRuntimeErrMsg();
+        }
+        if (pb.hasLastSuccessVersion()) {
+            result.lastSuccessVersion = pb.getLastSuccessVersion();
+        }
+        if (pb.hasMemoryLimit()) {
+            result.memoryLimit = pb.getMemoryLimit();
+        }
+        if (pb.hasRefreshInterval()) {
+            result.refreshInterval = pb.getRefreshInterval();
+        }
+        if (pb.hasReadLatest()) {
+            result.readLatest = pb.getReadLatest();
+        }
+        if (pb.hasIgnoreFailedRefresh()) {
+            result.ignoreFailedRefresh = pb.getIgnoreFailedRefresh();
+        }
+        return result;
+    }
 }

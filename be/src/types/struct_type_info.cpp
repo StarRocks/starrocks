@@ -24,8 +24,6 @@ public:
 
     ~StructTypeInfo() override = default;
 
-    void shallow_copy(void* dest, const void* src) const override { CHECK(false); }
-
     void deep_copy(void* dest, const void* src, const TypeInfoAllocator* allocator) const override { CHECK(false); }
 
     void direct_copy(void* dest, const void* src) const override { CHECK(false); }
@@ -53,7 +51,7 @@ protected:
     }
 
 private:
-    std::vector<TypeInfoPtr> _field_types;
+    const std::vector<TypeInfoPtr> _field_types;
 };
 
 TypeInfoPtr get_struct_type_info(std::vector<TypeInfoPtr> field_types) {

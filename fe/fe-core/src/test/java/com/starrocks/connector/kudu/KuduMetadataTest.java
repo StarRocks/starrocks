@@ -17,6 +17,7 @@ package com.starrocks.connector.kudu;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.KuduTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.HdfsEnvironment;
@@ -113,6 +114,29 @@ public class KuduMetadataTest {
     }
 
     @Test
+    public void testGetTableFromHMSSetsMasterAddresses(@Mocked com.starrocks.connector.hive.IHiveMetastore hiveMetastore) {
+        KuduMetadata metadata = new KuduMetadata(KUDU_CATALOG, new HdfsEnvironment(), KUDU_MASTER, true,
+                SCHEMA_EMULATION_PREFIX, Optional.of(hiveMetastore));
+
+        // Create a KuduTable that would be returned from HMS
+        KuduTable hmsKuduTable = new KuduTable(null, KUDU_CATALOG, "db1", "tbl1",
+                "impala::db1.tbl1", Lists.newArrayList(), Lists.newArrayList());
+
+        new Expectations() {
+            {
+                hiveMetastore.getTable(anyString, anyString);
+                result = hmsKuduTable;
+            }
+        };
+
+        Table table = metadata.getTable(new ConnectContext(), "db1", "tbl1");
+        KuduTable kuduTable = (KuduTable) table;
+
+        // Verify that masterAddresses was set
+        Assertions.assertEquals(KUDU_MASTER, kuduTable.getMasterAddresses());
+    }
+
+    @Test
     public void testListTableNames() throws KuduException {
         KuduMetadata metadata = new KuduMetadata(KUDU_CATALOG, new HdfsEnvironment(), KUDU_MASTER,
                 true, SCHEMA_EMULATION_PREFIX, Optional.empty());
@@ -177,7 +201,8 @@ public class KuduMetadataTest {
         Statistics statistics = metadata.getTableStatistics(
                 null, kuduTable, Collections.emptyMap(), Collections.emptyList(), null, -1,
                 TvrTableSnapshot.empty());
-        Assertions.assertEquals(1D, statistics.getOutputRowCount(), 0.01);
+        Assertions.assertEquals((double) Config.default_statistics_output_row_count,
+                statistics.getOutputRowCount(), 0.01);
     }
 
     private RpcRemoteException createRpcRemoteException(String message) throws Exception {
@@ -191,3 +216,5 @@ public class KuduMetadataTest {
         return constructor.newInstance(status, errPb);
     }
 }
+
+

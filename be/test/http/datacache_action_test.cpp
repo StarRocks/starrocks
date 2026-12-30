@@ -19,12 +19,15 @@
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
+#include "base/testutil/assert.h"
 #include "cache/data_cache_hit_rate_counter.hpp"
 #include "cache/disk_cache/starcache_engine.h"
 #include "cache/disk_cache/test_cache_utils.h"
+#include "cache/mem_cache/lrucache_engine.h"
+#include "cache/mem_cache/page_cache.h"
 #include "common/brpc/brpc_stub_cache.h"
-#include "http/http_channel.h"
-#include "http/http_request.h"
+#include "platform/http/http_channel.h"
+#include "platform/http/http_request.h"
 
 namespace starrocks {
 
@@ -52,6 +55,8 @@ public:
         _cache = std::make_shared<StarCacheEngine>();
         ASSERT_OK(reinterpret_cast<StarCacheEngine*>(_cache.get())->init(options));
         _action = std::make_shared<DataCacheAction>(_cache.get(), nullptr);
+        // Resetting the global adders would leave earlier samples in the one-minute windows.
+        _action->_hit_rate_counter_for_test = &_counter;
     }
     void TearDown() override {
         if (_evhttp_req != nullptr) {
@@ -64,6 +69,7 @@ public:
 protected:
     evhttp_request* _evhttp_req = nullptr;
     std::shared_ptr<LocalDiskCacheEngine> _cache;
+    DataCacheHitRateCounter _counter;
     std::shared_ptr<DataCacheAction> _action;
 };
 
@@ -86,10 +92,47 @@ TEST_F(DataCacheActionTest, stat_success) {
     ASSERT_STREQ("NORMAL", doc["block_cache_status"].GetString());
 }
 
-TEST_F(DataCacheActionTest, app_stat_success) {
-    DataCacheHitRateCounter* counter = DataCacheHitRateCounter::instance();
-    counter->reset();
+TEST_F(DataCacheActionTest, stat_page_cache_kinds) {
+    LRUCacheEngine mem_cache;
+    ASSERT_OK(mem_cache.init(MemCacheOptions{.mem_space_size = 1024 * 1024}));
+    StoragePageCache page_cache(&mem_cache);
+    auto stat = [&] {
+        DataCacheAction action(_cache.get(), &mem_cache);
+        HttpRequest request(_evhttp_req);
+        request.set_method(HttpMethod::GET);
+        request.add_param("action", "stat");
+        request.set_handler(&action);
+        action.on_header(&request);
+        action.handle(&request);
+        rapidjson::Document doc;
+        doc.Parse(k_response_str.c_str());
+        return doc;
+    };
+    auto before = stat();
+    {
+        PageCacheHandle handle;
+        ASSERT_OK(page_cache.insert("data", new std::vector<uint8_t>(1024), MemCacheWriteOptions{}, &handle));
+        ASSERT_OK(page_cache.insert("index", new std::vector<uint8_t>(1024), MemCacheWriteOptions{}, &handle,
+                                    PageCacheKind::INDEX));
+        ASSERT_TRUE(page_cache.lookup("index", &handle, PageCacheKind::INDEX));
+    }
+    auto after = stat();
+    auto delta = [&](const char* name) { return after[name].GetInt64() - before[name].GetInt64(); };
+    ASSERT_EQ(2, delta("page_cache_insert_count"));
+    ASSERT_GT(delta("page_cache_data_bytes"), 0);
+    ASSERT_GT(delta("page_cache_index_bytes"), 0);
+    ASSERT_EQ(0, delta("page_cache_data_lookup_count"));
+    ASSERT_EQ(0, delta("page_cache_data_hit_count"));
+    ASSERT_EQ(1, delta("page_cache_index_lookup_count"));
+    ASSERT_EQ(1, delta("page_cache_index_hit_count"));
 
+    page_cache.set_capacity(0);
+    after = stat();
+    ASSERT_EQ(1, delta("page_cache_evict_unused_count"));
+    ASSERT_EQ(0, delta("page_cache_data_bytes"));
+}
+
+TEST_F(DataCacheActionTest, app_stat_success) {
     {
         auto request = create_request("app_stat");
         _action->on_header(request.get());
@@ -115,8 +158,8 @@ TEST_F(DataCacheActionTest, app_stat_success) {
         EXPECT_EQ(0, doc["page_cache_hit_rate_last_minute"].GetDouble());
     }
 
-    counter->update_block_cache_stat(3, 10);
-    counter->update_page_cache_stat(6, 10);
+    _counter.update_block_cache_stat(3, 10);
+    _counter.update_page_cache_stat(6, 10);
 
     {
         auto request = create_request("app_stat");

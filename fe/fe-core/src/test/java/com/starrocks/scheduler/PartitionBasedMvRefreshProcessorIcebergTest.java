@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.Partition;
@@ -27,17 +28,23 @@ import com.starrocks.clone.DynamicPartitionScheduler;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.RuntimeProfile;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.mv.pct.MVPCTRefreshProcessor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
+import com.starrocks.sql.ast.RefreshMaterializedViewStatement;
 import com.starrocks.sql.common.QueryDebugOptions;
 import com.starrocks.sql.optimizer.QueryMaterializationContext;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
+import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanTestBase;
+import com.starrocks.utframe.LockProbe;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -50,6 +57,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -76,7 +84,7 @@ public class PartitionBasedMvRefreshProcessorIcebergTest extends MVTestBase {
         List<List<String>> calls = Lists.newArrayList();
         List<Boolean> onlyCachedPartitions = Lists.newArrayList();
         Config.enable_materialized_view_external_table_precise_refresh = true;
-        try {
+        try (ConnectContext.ScopeGuard ignored = connectContext.bindScope()) {
             starRocksAssert.useDatabase("test")
                     .withMaterializedView("CREATE MATERIALIZED VIEW `test`.`" + mvName + "`\n" +
                             "PARTITION BY str2date(`date`, '%Y-%m-%d')\n" +
@@ -99,8 +107,35 @@ public class PartitionBasedMvRefreshProcessorIcebergTest extends MVTestBase {
                 }
             };
 
-            starRocksAssert.refreshMvPartition("refresh materialized view " + mvName + " partition " +
-                    "start('2020-01-01') end('2020-01-03')");
+            String sql = "refresh materialized view " + mvName + " partition start('2020-01-01') end('2020-01-03')";
+            RefreshMaterializedViewStatement stmt =
+                    (RefreshMaterializedViewStatement) UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
+            MaterializedView mv = getMv(stmt.getDbName(), stmt.getMvName());
+            Map<String, String> properties = new HashMap<>();
+            properties.put(TaskRun.PARTITION_START, stmt.getPartitionRangeDesc().getPartitionStart());
+            properties.put(TaskRun.PARTITION_END, stmt.getPartitionRangeDesc().getPartitionEnd());
+            properties.put(TaskRun.FORCE, "true");
+            properties.put(TaskRun.IS_TEST, "true");
+            Task task = TaskBuilder.rebuildMvTask(mv, stmt.getDbName(), properties, null);
+            TaskRun taskRun = TaskRunBuilder.newBuilder(task).properties(properties).build();
+
+            // IS_TEST hands the next batch back to us instead of scheduling it. The first context never advances.
+            for (int batch = 0; batch < 2; batch++) {
+                Assertions.assertNotNull(taskRun);
+                Assertions.assertEquals("true", taskRun.getProperties().get(TaskRun.IS_TEST));
+                Assertions.assertEquals("true", taskRun.getProperties().get(TaskRun.FORCE));
+                taskRun.initStatus(UUIDUtil.genUUID().toString(), System.currentTimeMillis());
+                Assertions.assertEquals(Constants.TaskRunState.SUCCESS, taskRun.executeTaskRun());
+                Assertions.assertEquals(batch + 1, mv.getPartitions().stream()
+                        .filter(p -> p.getDefaultPhysicalPartition().getVisibleVersion() > 1L).count());
+                MVPCTRefreshProcessor processor = getPartitionBasedRefreshProcessor(taskRun);
+                Assertions.assertEquals(batch == 0, processor.hasNextBatchRun());
+                taskRun = processor.getNextTaskRun();
+            }
+            Assertions.assertNull(taskRun);
+            Map<String, Long> versions = mv.getPartitions().stream().collect(Collectors.toMap(
+                    Partition::getName, p -> p.getDefaultPhysicalPartition().getVisibleVersion()));
+            Assertions.assertEquals(ImmutableMap.of("p20200101_20200102", 2L, "p20200102_20200103", 2L), versions);
             Assertions.assertFalse(calls.isEmpty());
             Assertions.assertTrue(calls.stream().allMatch(List::isEmpty));
             Assertions.assertTrue(onlyCachedPartitions.stream().allMatch(value -> !value));
@@ -708,5 +743,49 @@ public class PartitionBasedMvRefreshProcessorIcebergTest extends MVTestBase {
         }
 
         starRocksAssert.dropMaterializedView(mvName);
+    }
+
+    /**
+     * ALTER MATERIALIZED VIEW ... SET ("partition_retention_condition" = ...) runs under the MV's write lock,
+     * and analyzing the condition re-gets the external ref base table from its connector -- an HMS / REST
+     * round trip for iceberg. The lookups have to happen before the lock. A list-partitioned MV is used so
+     * that every lookup site is exercised (partition-expr adjust map, partition selector, retention analysis).
+     * Sampled where the real connector would be contacted, confined to the test thread: the async MV plan
+     * cache resolves the same table from its own executor.
+     */
+    @Test
+    public void testAlterMVRetentionConditionResolvesIcebergBaseTableOutsideTheLock() throws Exception {
+        String mvName = "iceberg_retention_lock_mv";
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW `test`.`" + mvName + "`\n" +
+                "PARTITION BY (id, data, date_trunc('day', ts))\n" +
+                "DISTRIBUTED BY HASH(`id`) BUCKETS 10\n" +
+                "REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES (\n" +
+                "\"replication_num\" = \"1\"\n" +
+                ")\n" +
+                "AS SELECT id, data, ts  FROM `iceberg0`.`partitioned_transforms_db`.`t0_multi_day_tz` as a;");
+        LockProbe probe = LockProbe.onCurrentThread();
+        new MockUp<MvUtils>() {
+            @Mock
+            public Optional<Table> getTable(Invocation invocation, BaseTableInfo baseTableInfo) {
+                probe.record("getTable");
+                return invocation.proceed(baseTableInfo);
+            }
+        };
+        try {
+            starRocksAssert.alterMvProperties(String.format("alter materialized view %s set (" +
+                    "\"partition_retention_condition\" = \"date_trunc('day', ts) >= current_date() - interval 1 year\")",
+                    mvName));
+
+            MaterializedView mv = (MaterializedView) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable("test", mvName);
+            Assertions.assertEquals("date_trunc('day', ts) >= current_date() - interval 1 year",
+                    mv.getTableProperty().getPartitionRetentionCondition());
+            Assertions.assertTrue(mv.getRetentionConditionExpr().isPresent());
+            probe.assertReachedOutsideTheLock("getTable",
+                    "ALTER MV SET partition_retention_condition re-got the iceberg base table under the MV's lock");
+        } finally {
+            starRocksAssert.dropMaterializedView(mvName);
+        }
     }
 }

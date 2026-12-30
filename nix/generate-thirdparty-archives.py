@@ -55,15 +55,29 @@ ARCHIVE_EXCLUDES = {
     "GCS_CONNECTOR",
     "JDK",
     "JINDOSDK",
+    # Prebuilt binary payloads; excluded from the source-based Nix build.
+    "LANCE",
+    "PAIMON_CPP",
     "PPROF",
     "STARCACHE",
     "TENANN",
+    # Dependencies of starlet only; the Nix build does not enable StarOS (USE_STAROS).
+    "CRC32C",
+    "GOOGLE_CLOUD_CPP",
+    "NLOHMANN_JSON",
+    "PROMETHEUS_CPP",
 }
 PACKAGE_EXCLUDES = {
     "aliyun_jindosdk",
+    "crc32c",
     "gcs_connector",
+    "google_cloud_cpp",
     "jdk",
+    "lance",
+    "nlohmann_json",
+    "paimon_cpp",
     "pprof",
+    "prometheus_cpp",
     "starcache",
     "tenann",
 }
