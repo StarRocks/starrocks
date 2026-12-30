@@ -181,4 +181,18 @@ public class SplitJoinOrToUnionAlignmentTest extends PlanTestBase {
             connectContext.getSessionVariable().setEnabledRewriteOrToUnionAllJoin(old);
         }
     }
+
+    @Test
+    public void branchesMergeIntoTheProjectAboveAMetaScan() throws Exception {
+        // MergeProjectWithChildRule keeps the project above a meta scan, so it is a child of the join
+        boolean old = connectContext.getSessionVariable().isEnabledRewriteOrToUnionAllJoin();
+        connectContext.getSessionVariable().setEnabledRewriteOrToUnionAllJoin(true);
+        try {
+            String plan = getFragmentPlan("select count(*) from (select t1a, t1b, t1c from test_all_type[_META_]) x "
+                    + "join [shuffle] t0 on x.t1b = t0.v1 or x.t1c = t0.v2");
+            assertContains(plan, "UNION");
+        } finally {
+            connectContext.getSessionVariable().setEnabledRewriteOrToUnionAllJoin(old);
+        }
+    }
 }

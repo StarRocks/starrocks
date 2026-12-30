@@ -333,13 +333,20 @@ public class SplitJoinORToUnionRule extends TransformationRule {
         return branch;
     }
 
-    // No LogicalProjectOperator may be left at this stage. Unlike MergeProjectWithChildRule, keep what the
+    // No new LogicalProjectOperator may be left at this stage. Unlike MergeProjectWithChildRule, keep what the
     // projection of the child already computes.
     private OptExpression mergeProjectIntoChild(OptExpression project) {
         OptExpression child = project.inputAt(0);
         LogicalOperator childOp = child.getOp().cast();
         Map<ColumnRefOperator, ScalarOperator> columnRefMap =
                 Maps.newHashMap(((LogicalProjectOperator) project.getOp()).getColumnRefMap());
+        // A project that MergeProjectWithChildRule does not merge, like the one above a meta scan
+        if (childOp instanceof LogicalProjectOperator childProject) {
+            ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(childProject.getColumnRefMap());
+            columnRefMap.replaceAll((k, v) -> rewriter.rewrite(v));
+            return OptExpression.create(new LogicalProjectOperator(columnRefMap, childProject.getLimit()),
+                    child.getInputs());
+        }
         if (childOp.getProjection() != null) {
             ReplaceColumnRefRewriter rewriter =
                     new ReplaceColumnRefRewriter(childOp.getProjection().getColumnRefMap());
