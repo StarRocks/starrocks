@@ -46,7 +46,7 @@
         <protobuf-java.version>3.25.5</protobuf-java.version>
         <nimbusds.version>9.37.2</nimbusds.version>
         <commons-io.version>2.14.0</commons-io.version>
-        <gcs.connector.version>3.0.13</gcs.connector.version>
+        <gcs.connector.version>3.0.25</gcs.connector.version>
         <slf4j.version>1.7.36</slf4j.version>
         <arrow.version>17.0.0</arrow.version>
         <jackson.version>2.21.8</jackson.version>
@@ -397,11 +397,19 @@
                 <version>${hadoop.version}</version>
             </dependency>
 
+            <!-- Upstream gcs-connector sets createDependencyReducedPom=false, so its POM still
+                 declares unshaded compile dependencies even when consuming the shaded jar. -->
             <dependency>
                 <groupId>com.google.cloud.bigdataoss</groupId>
                 <artifactId>gcs-connector</artifactId>
                 <version>${gcs.connector.version}</version>
                 <classifier>shaded</classifier>
+                <exclusions>
+                    <exclusion>
+                        <groupId>*</groupId>
+                        <artifactId>*</artifactId>
+                    </exclusion>
+                </exclusions>
             </dependency>
             <!-- hadoop -->
 
@@ -698,6 +706,8 @@
                                         <exclude>org.apache.commons:commons-lang3:[,3.18.0)</exclude>
                                         <!-- zstd-jni below 1.6.0-1 is affected by CVE-2026-124851 -->
                                         <exclude>com.github.luben:zstd-jni:[,1.6.0-1)</exclude>
+                                        <!-- gcs-connector below 3.0.25 embeds vulnerable Guava (CVE-2026-102554) and gRPC (CVE-2025-55163) -->
+                                        <exclude>com.google.cloud.bigdataoss:gcs-connector:[,3.0.25)</exclude>
                                         <!-- ships jquery 1.4.2 (CVE-2011-4969 etc.); only avro-mapred's
                                              unused tether feature references it -->
                                         <exclude>org.apache.avro:avro-ipc</exclude>
