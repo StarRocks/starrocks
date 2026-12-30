@@ -19,12 +19,16 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "base/testutil/assert.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
+#include "column/column_helper.h"
 #include "column/fixed_length_column.h"
+#include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_exec_fwd.h"
 #include "common/status.h"
@@ -280,15 +284,12 @@ TEST_F(IcebergRowDeltaSinkTest, update_without_routing_column_forwards_to_both_s
     EXPECT_EQ(data_mock->received_chunks[0].get(), chunk.get());
 }
 
-<<<<<<< HEAD
-=======
-// The data column (slot 2) as an identity partition, as the provider sets it when rows are shuffled by data file:
-// split_deletes is false for an Iceberg V3 table and true for a V2 one
-static void partition_by_data_column(IcebergRowDeltaSink* sink, bool split_deletes = false) {
+// The data column (slot 2) as an identity partition, as the provider sets it when rows are shuffled by data file
+static void partition_by_data_column(IcebergRowDeltaSink* sink) {
     std::vector<std::unique_ptr<ColumnEvaluator>> evaluators;
     evaluators.push_back(std::make_unique<ColumnSlotIdEvaluator>(2, TYPE_VARCHAR_DESC));
     ASSERT_OK(ColumnEvaluator::init(evaluators));
-    sink->set_data_partitioning(std::move(evaluators), {"identity"}, split_deletes);
+    sink->set_partitioning(std::move(evaluators), {"identity"});
 }
 
 // Each chunk the sub-sink gets has one partition value in the data column
@@ -316,83 +317,11 @@ static std::multiset<std::string> received_rows(const MockChunkSink* sub_sink_mo
     return rows;
 }
 
-// Iceberg V3: rows come shuffled by data file, so a MERGE chunk mixes partitions. The data rows reach the data
-// sub-sink one partition per chunk; the delete rows and the count are unchanged.
-TEST_F(IcebergRowDeltaSinkTest, v3_splits_data_rows_by_partition) {
+// Rows shuffled by data file mix partitions in a chunk. Both sub-sinks name a chunk's partition from its first row, so
+// both get one partition per chunk. Rows of one partition need not be adjacent.
+TEST_F(IcebergRowDeltaSinkTest, splits_delete_and_data_rows_by_partition) {
     auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks();
     partition_by_data_column(sink.get());
-
-    // UPDATE p1, UPDATE p2, INSERT p1, DELETE p3
-    auto rows = build_chunk({"f1.parquet", "f1.parquet", "", "f3.parquet"}, {0, 1, 0, 3}, {"p1", "p2", "p1", "p3"},
-                            {2, 2, 3, 1});
-    // The chunk's column order need not follow the sink tuple: op_code (slot 3) comes last, after a file shuffle
-    // column (slot 4) of all DELETEs. The sink finds op_code by slot id; read at its tuple position 3, every row
-    // would be a DELETE.
-    auto chunk = std::make_shared<Chunk>();
-    for (SlotId id : {0, 1, 2}) {
-        chunk->append_column(rows->get_column_by_slot_id(id), id);
-    }
-    const int8_t op_delete = IcebergRowDeltaSink::OP_DELETE;
-    auto shuffle_col = FixedLengthColumn<int8_t>::create();
-    shuffle_col->append_value_multiple_times(&op_delete, rows->num_rows());
-    chunk->append_column(std::move(shuffle_col), 4);
-    chunk->append_column(rows->get_column_by_slot_id(3), 3);
-    ASSERT_OK(sink->add(chunk));
-
-    ASSERT_EQ(data_mock->received_chunks.size(), 2u);
-    EXPECT_EQ(data_mock->total_rows, 3);
-    expect_single_partition_chunks(data_mock);
-    std::multiset<std::string> partitions;
-    for (const auto& data_chunk : data_mock->received_chunks) {
-        auto* column = down_cast<const BinaryColumn*>(data_chunk->get_column_by_index(2).get());
-        for (size_t i = 0; i < data_chunk->num_rows(); ++i) {
-            partitions.insert(column->get_slice(i).to_string());
-        }
-    }
-    EXPECT_EQ(partitions, (std::multiset<std::string>{"p1", "p1", "p2"}));
-
-    ASSERT_EQ(delete_mock->received_chunks.size(), 1u);
-    EXPECT_EQ(delete_mock->total_rows, 3);
-    EXPECT_EQ(_runtime_state->num_rows_load_sink(), 4);
-}
-
-// An UPDATE (no op_code) splits the same way, a chunk of one partition goes through unchanged, and a NULL partition
-// value is a different partition from the string "null".
-TEST_F(IcebergRowDeltaSinkTest, v3_update_splits_data_rows_by_partition) {
-    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/-1);
-    partition_by_data_column(sink.get());
-
-    ASSERT_OK(sink->add(build_update_chunk({"f1.parquet", "f1.parquet", "f2.parquet"}, {0, 1, 2}, {"p1", "p2", "p1"})));
-    ASSERT_EQ(data_mock->received_chunks.size(), 2u);
-    expect_single_partition_chunks(data_mock);
-
-    auto single = build_update_chunk({"f3.parquet", "f3.parquet"}, {0, 1}, {"p3", "p3"});
-    ASSERT_OK(sink->add(single));
-    ASSERT_EQ(data_mock->received_chunks.size(), 3u);
-    EXPECT_EQ(data_mock->received_chunks[2].get(), single.get());
-    // the delete sub-sink always gets the whole chunk
-    EXPECT_EQ(delete_mock->received_chunks.size(), 2u);
-    EXPECT_EQ(_runtime_state->num_rows_load_sink(), 5);
-
-    auto nulls_chunk = build_update_chunk({"f4.parquet", "f4.parquet"}, {0, 1}, {"null", ""});
-    auto values = BinaryColumn::create();
-    values->append("null");
-    values->append("");
-    auto nulls = NullColumn::create();
-    nulls->append(0);
-    nulls->append(1);
-    nulls_chunk->update_column(NullableColumn::create(std::move(values), std::move(nulls)), 2);
-    ASSERT_OK(sink->add(nulls_chunk));
-    ASSERT_EQ(data_mock->received_chunks.size(), 5u);
-    EXPECT_EQ(data_mock->received_chunks[3]->num_rows(), 1u);
-    EXPECT_EQ(data_mock->received_chunks[4]->num_rows(), 1u);
-}
-
-// Iceberg V2 shuffled by data file: the position-delete sub-sink names a chunk's partition from its first row too, so
-// both sub-sinks get one partition per chunk. Rows of one partition need not be adjacent.
-TEST_F(IcebergRowDeltaSinkTest, v2_splits_delete_and_data_rows_by_partition) {
-    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks();
-    partition_by_data_column(sink.get(), /*split_deletes=*/true);
 
     // UPDATE p1, UPDATE p1, UPDATE p2, INSERT p1, DELETE p3, NO_OP p2, INSERT p4
     ASSERT_OK(sink->add(build_chunk({"f1", "f1", "f2", "", "f3", "", ""}, {0, 1, 2, 0, 3, 0, 0},
@@ -412,7 +341,7 @@ TEST_F(IcebergRowDeltaSinkTest, v2_splits_delete_and_data_rows_by_partition) {
 // The chunks of a split hold their own rows only: with a partition per few rows, room for all rows in each is a lot more
 TEST_F(IcebergRowDeltaSinkTest, split_chunks_take_the_memory_of_their_rows) {
     auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/-1);
-    partition_by_data_column(sink.get(), /*split_deletes=*/true);
+    partition_by_data_column(sink.get());
 
     constexpr int kRows = 4096;
     std::vector<std::string> files(kRows, "f1");
@@ -435,9 +364,9 @@ TEST_F(IcebergRowDeltaSinkTest, split_chunks_take_the_memory_of_their_rows) {
 }
 
 // An UPDATE (no op_code) splits the same way, and a chunk of one partition reaches both sub-sinks uncopied
-TEST_F(IcebergRowDeltaSinkTest, v2_update_splits_delete_and_data_rows_by_partition) {
+TEST_F(IcebergRowDeltaSinkTest, update_splits_delete_and_data_rows_by_partition) {
     auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/-1);
-    partition_by_data_column(sink.get(), /*split_deletes=*/true);
+    partition_by_data_column(sink.get());
 
     ASSERT_OK(sink->add(build_update_chunk({"f1", "f2", "f1"}, {0, 1, 2}, {"p1", "p2", "p1"})));
     const std::multiset<std::string> expected{"p1:f1:0", "p2:f2:1", "p1:f1:2"};
@@ -464,7 +393,7 @@ TEST_F(IcebergRowDeltaSinkTest, splits_by_partition_next_to_a_constant_partition
         evaluators.push_back(std::make_unique<ColumnSlotIdEvaluator>(2, TYPE_VARCHAR_DESC));
         evaluators.push_back(std::make_unique<ColumnSlotIdEvaluator>(0, TYPE_VARCHAR_DESC));
         ASSERT_OK(ColumnEvaluator::init(evaluators));
-        sink->set_data_partitioning(std::move(evaluators), {"identity", "identity"}, /*split_deletes=*/true);
+        sink->set_partitioning(std::move(evaluators), {"identity", "identity"});
 
         auto chunk = build_update_chunk({"a", "b", "b", "b"}, {0, 1, 2, 3}, {"p", "p", "p", "p"});
         chunk->update_column(null_constant ? ColumnHelper::create_const_null_column(4)
@@ -479,7 +408,27 @@ TEST_F(IcebergRowDeltaSinkTest, splits_by_partition_next_to_a_constant_partition
     }
 }
 
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
+// A NULL partition value is a different partition from the string "null"
+TEST_F(IcebergRowDeltaSinkTest, splits_null_partition_from_the_string_null) {
+    auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks(/*op_code_slot_id=*/-1);
+    partition_by_data_column(sink.get());
+
+    auto chunk = build_update_chunk({"f4", "f4"}, {0, 1}, {"null", ""});
+    auto values = BinaryColumn::create();
+    values->append("null");
+    values->append("");
+    auto nulls = NullColumn::create();
+    nulls->append(0);
+    nulls->append(1);
+    chunk->update_column(NullableColumn::create(std::move(values), std::move(nulls)), 2);
+    ASSERT_OK(sink->add(chunk));
+    for (const auto* sub_sink_mock : {delete_mock, data_mock}) {
+        ASSERT_EQ(sub_sink_mock->received_chunks.size(), 2u);
+        EXPECT_EQ(sub_sink_mock->received_chunks[0]->num_rows(), 1u);
+        EXPECT_EQ(sub_sink_mock->received_chunks[1]->num_rows(), 1u);
+    }
+}
+
 // Test 3: Verify add() with an empty chunk returns OK without invoking sub-sinks
 TEST_F(IcebergRowDeltaSinkTest, add_empty_chunk) {
     auto [sink, delete_mock, data_mock] = create_row_delta_sink_with_mocks();

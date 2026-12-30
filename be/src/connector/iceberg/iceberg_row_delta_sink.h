@@ -14,8 +14,9 @@
 
 #pragma once
 
-#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "common/status.h"
 #include "connector/common/partitioned_connector_chunk_sink.h"
@@ -36,16 +37,12 @@ struct IcebergRowDeltaSinkContext : public ConnectorSinkContext {
     // Slot ID of the op_code column in the input chunk.
     // The default -1 means no extra op_code column (such as UPDATE operation),
     // every row goes to both delete and data sub-sinks.
-<<<<<<< HEAD
     // This is a slot_id (not a positional index) to ensure correct column access
     // when operators like DictDecodeOperator reorder columns in the chunk.
     int32_t op_code_slot_id = -1;
-=======
-    SlotId op_code_slot_id = -1;
 
-    // The rows are shuffled by data file, so a chunk can mix partitions: always for V3, optional for V2.
+    // The rows are shuffled by data file, not by partition, so a chunk can mix partitions.
     bool shuffled_by_file = false;
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 };
 
 // IcebergRowDeltaSinkProvider creates IcebergRowDeltaSink for Iceberg row-delta operations.
@@ -99,8 +96,14 @@ public:
     // Sub-sinks record async write errors on themselves, so the outer status alone never sees them.
     Status status() override;
 
-<<<<<<< HEAD
+    // For a partitioned table whose rows are shuffled by data file: add() splits each chunk by partition, since both
+    // sub-sinks write a chunk under the partition of its first row.
+    void set_partitioning(std::vector<std::unique_ptr<ColumnEvaluator>> partition_evaluators,
+                          std::vector<std::string> transform_exprs);
+
 private:
+    Status route_rows(const ChunkPtr& chunk);
+
     std::unique_ptr<ConnectorSink> _delete_sink;
     std::unique_ptr<ConnectorSink> _data_sink;
 
@@ -108,28 +111,10 @@ private:
     // Uses slot-based access instead of positional index to handle column reordering
     // by operators like DictDecodeOperator.
     int32_t _op_code_slot_id;
-=======
-    // Partitioned table whose rows are shuffled by data file: add() splits each chunk by current-spec partition, since
-    // the data sub-sink writes a chunk under the partition of its first row. So does the V2 position-delete sub-sink
-    // (split_deletes), but not the V3 deletion-vector one, which groups rows by data file only.
-    void set_data_partitioning(std::vector<std::unique_ptr<ColumnEvaluator>> partition_evaluators,
-                               std::vector<std::string> transform_exprs, bool split_deletes);
 
-private:
-    Status route_rows(const ChunkPtr& chunk);
-    Status add_data(const ChunkPtr& chunk);
-    // Calls add_partition with the rows of each partition of the chunk
-    Status split_by_partition(const ChunkPtr& chunk, const std::function<Status(const ChunkPtr&)>& add_partition);
-
-    std::unique_ptr<ConnectorSink> _delete_sink;
-    std::unique_ptr<ConnectorSink> _data_sink;
-
-    SlotId _op_code_slot_id;
-
-    std::vector<std::unique_ptr<ColumnEvaluator>> _data_partition_evaluators;
-    std::vector<std::string> _data_transform_exprs;
-    bool _split_deletes = false;
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
+    // Set only when add() has to split the chunks by partition
+    std::vector<std::unique_ptr<ColumnEvaluator>> _split_partition_evaluators;
+    std::vector<std::string> _split_transform_exprs;
 
     // Reused across add() calls to avoid per-chunk heap allocations
     std::vector<uint32_t> _delete_rows;
