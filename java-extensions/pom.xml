@@ -35,6 +35,8 @@
         <java-extensions.home>${basedir}</java-extensions.home>
         <aws-v2-sdk.version>2.42.1</aws-v2-sdk.version>
         <hadoop.version>3.4.3</hadoop.version>
+        <!-- hadoop-common 3.4.3 pulls org.apache.kerby 2.0.3 (CVE-2026-57914) -->
+        <kerby.version>2.1.2</kerby.version>
         <zookeeper.version>3.8.8</zookeeper.version>
         <iceberg.version>1.12.0</iceberg.version>
         <log4j2.version>2.23.1</log4j2.version>
@@ -320,6 +322,44 @@
                 <groupId>commons-beanutils</groupId>
                 <artifactId>commons-beanutils</artifactId>
                 <version>${commons-beanutils.version}</version>
+            </dependency>
+
+            <!-- hadoop-common 3.4.3 pulls org.apache.kerby 2.0.3 (CVE-2026-57914);
+                 pin all transitive Kerby modules together to keep them coherent -->
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerby-asn1</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerb-core</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerb-crypto</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerb-util</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerby-config</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerby-pkix</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerby-util</artifactId>
+                <version>${kerby.version}</version>
             </dependency>
 
             <dependency>
@@ -839,6 +879,8 @@
                                         <exclude>org.apache.commons:commons-lang3:[,3.18.0)</exclude>
                                         <!-- zstd-jni below 1.6.0-1 is affected by CVE-2026-124851 -->
                                         <exclude>com.github.luben:zstd-jni:[,1.6.0-1)</exclude>
+                                        <!-- kerby-asn1 below 2.1.2 is affected by CVE-2026-57914 -->
+                                        <exclude>org.apache.kerby:kerby-asn1:[,2.1.2)</exclude>
                                         <!-- ships jquery 1.4.2 (CVE-2011-4969 etc.); only avro-mapred's
                                              unused tether feature references it -->
                                         <exclude>org.apache.avro:avro-ipc</exclude>

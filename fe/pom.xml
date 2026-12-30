@@ -60,6 +60,8 @@ under the License.
         <zookeeper.version>3.9.7</zookeeper.version>
         <orc.version>1.9.1</orc.version>
         <hadoop.version>3.4.3</hadoop.version>
+        <!-- hadoop-common 3.4.3 pulls org.apache.kerby 2.0.3 (CVE-2026-57914) -->
+        <kerby.version>2.1.2</kerby.version>
         <gcs.connector.version>3.0.13</gcs.connector.version>
         <antlr.version>4.9.3</antlr.version>
         <skip.plugin>false</skip.plugin>
@@ -1038,6 +1040,44 @@ under the License.
                 <version>${commons-beanutils.version}</version>
             </dependency>
 
+            <!-- hadoop-common 3.4.3 pulls org.apache.kerby 2.0.3 (CVE-2026-57914);
+                 pin all transitive Kerby modules together to keep them coherent -->
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerby-asn1</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerb-core</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerb-crypto</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerb-util</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerby-config</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerby-pkix</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kerby</groupId>
+                <artifactId>kerby-util</artifactId>
+                <version>${kerby.version}</version>
+            </dependency>
+
             <dependency>
                 <groupId>org.apache.hadoop</groupId>
                 <artifactId>hadoop-hdfs</artifactId>
@@ -1918,6 +1958,8 @@ under the License.
                                         <exclude>org.apache.commons:commons-lang3:[,3.18.0)</exclude>
                                         <!-- zstd-jni below 1.6.0-1 is affected by CVE-2026-124851 -->
                                         <exclude>com.github.luben:zstd-jni:[,1.6.0-1)</exclude>
+                                        <!-- kerby-asn1 below 2.1.2 is affected by CVE-2026-57914 -->
+                                        <exclude>org.apache.kerby:kerby-asn1:[,2.1.2)</exclude>
                                         <!-- JSP engine, unused by FE; 9.0.93 carries CVE-2025-55754/CVE-2025-52434 -->
                                         <exclude>org.apache.tomcat:*</exclude>
                                         <exclude>org.apache.tomcat.embed:*</exclude>
