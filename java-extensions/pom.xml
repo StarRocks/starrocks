@@ -35,6 +35,7 @@
         <java-extensions.home>${basedir}</java-extensions.home>
         <aws-v2-sdk.version>2.42.1</aws-v2-sdk.version>
         <hadoop.version>3.4.3</hadoop.version>
+        <hadoop-thirdparty.version>1.6.0</hadoop-thirdparty.version>
         <zookeeper.version>3.8.8</zookeeper.version>
         <iceberg.version>1.12.0</iceberg.version>
         <log4j2.version>2.23.1</log4j2.version>
@@ -499,6 +500,19 @@
                 <version>${gcs.connector.version}</version>
                 <classifier>shaded</classifier>
             </dependency>
+
+            <!-- hadoop-shaded-guava 1.6.0 remediates CVE-2026-102554; keep both
+                 hadoop-thirdparty shaded artifacts aligned at 1.6.0 -->
+            <dependency>
+                <groupId>org.apache.hadoop.thirdparty</groupId>
+                <artifactId>hadoop-shaded-guava</artifactId>
+                <version>${hadoop-thirdparty.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.hadoop.thirdparty</groupId>
+                <artifactId>hadoop-shaded-protobuf_3_25</artifactId>
+                <version>${hadoop-thirdparty.version}</version>
+            </dependency>
             <!-- hadoop -->
 
             <!-- hive -->
@@ -855,6 +869,9 @@
                                         <exclude>org.eclipse.jetty:jetty-http</exclude>
                                         <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
+                                        <!-- hadoop-shaded-guava below 1.6.0 bundles Guava affected by CVE-2026-102554 -->
+                                        <exclude>org.apache.hadoop.thirdparty:hadoop-shaded-guava:[,1.6.0)</exclude>
+                                        <exclude>org.apache.hadoop.thirdparty:hadoop-shaded-protobuf_3_25:[,1.6.0)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
