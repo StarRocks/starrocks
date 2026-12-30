@@ -14,15 +14,18 @@
 
 package com.starrocks.sql.plan;
 
-import com.starrocks.authentication.PlainPasswordAuthenticationProvider;
+import com.starrocks.analysis.Expr;
+import com.starrocks.analysis.IntLiteral;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.Type;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.hive.MockedHiveMetadata;
 import com.starrocks.mysql.MysqlChannel;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectProcessor;
+import com.starrocks.qe.OriginStatement;
 import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SqlModeHelper;
@@ -32,14 +35,10 @@ import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ExecuteStmt;
-import com.starrocks.sql.ast.OriginStatement;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.StatementBase;
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TExplainLevel;
-import com.starrocks.type.IntegerType;
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
@@ -285,8 +284,6 @@ public class PreparedStatementNamesTest extends ConnectorPlanTestBase {
         };
         try {
             newQuery();
-            connectContext.getAccessControlContext().setAuthenticationProvider(
-                    new PlainPasswordAuthenticationProvider(new byte[0]));
             ConnectProcessor processor = new ConnectProcessor(connectContext);
             Deencapsulation.setField(processor, "packetBuf", ByteBuffer.wrap(
                     ("\3SET sql_mode = 'PIPES_AS_CONCAT'; PREPARE names_packet FROM " + query).getBytes(StandardCharsets.UTF_8)));
@@ -452,7 +449,7 @@ public class PreparedStatementNamesTest extends ConnectorPlanTestBase {
     }
 
     private static List<Expr> params(int value) {
-        return List.of(new IntLiteral(value, IntegerType.INT));
+        return List.of(new IntLiteral(value, Type.INT));
     }
 
     private static String explainOrError(Callable<ExecPlan> plan) throws Exception {
