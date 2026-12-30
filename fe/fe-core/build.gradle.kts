@@ -94,7 +94,14 @@ dependencies {
     implementation("com.github.luben:zstd-jni")
     implementation("com.github.oshi:oshi-core")
     implementation("com.github.seancfoley:ipaddress")
-    implementation("com.google.cloud.bigdataoss:gcs-connector")
+    // Upstream gcs-connector sets createDependencyReducedPom=false, so its POM still
+    // declares unshaded compile dependencies even when consuming the shaded jar.
+    implementation("com.google.cloud.bigdataoss:gcs-connector") {
+        artifact {
+            classifier = "shaded"
+        }
+        isTransitive = false
+    }
     implementation("com.google.code.findbugs:jsr305")
     implementation("com.google.code.gson:gson")
     implementation("com.google.guava:guava")
