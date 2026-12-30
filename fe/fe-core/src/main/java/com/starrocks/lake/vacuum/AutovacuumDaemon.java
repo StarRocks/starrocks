@@ -721,27 +721,9 @@ public class AutovacuumDaemon extends LeaderDaemon {
             // vacuumRequest.tabletIds is deprecated, use tabletInfos instead.
             vacuumRequest.tabletInfos = entry.getValue();
             vacuumRequest.minRetainVersion = minRetainVersion;
-<<<<<<< HEAD
-            vacuumRequest.graceTimestamp =
-                    startTime / MILLISECONDS_PER_SECOND - Config.lake_autovacuum_grace_period_minutes * 60;
-            if (vacuumImmediatelyPartition(partition)) {
-                // If the partition is in the ignore list, we set graceTimestamp to startTime.
-                // This means that the vacuum operation will not be delayed by graceTimestamp.
-                // So version will be vacuumed immediately.
-                vacuumRequest.graceTimestamp = startTime / MILLISECONDS_PER_SECOND;
-            }
-            vacuumRequest.graceTimestamp = Math.min(vacuumRequest.graceTimestamp,
-                    Math.max(clusterSnapshotMgr.getSafeDeletionTimeMs() / MILLISECONDS_PER_SECOND, 1));
+            vacuumRequest.graceTimestamp = graceTimestamp;
             vacuumRequest.retainVersions = clusterSnapshotMgr.getVacuumRetainVersions(
                                            db.getId(), table.getId(), partition.getParentId(), partition.getId());
-=======
-            vacuumRequest.graceTimestamp = graceTimestamp;
-            vacuumRequest.retainSnapshots = clusterSnapshotMgr.getVacuumRetainSnapshots(
-                    db.getId(), table.getId(), partition.getParentId(), partition.getId());
-            // Older BEs ignore retainSnapshots; keep their version protection during rolling upgrades.
-            vacuumRequest.retainVersions = vacuumRequest.retainSnapshots.stream()
-                    .map(snapshot -> snapshot.version).collect(Collectors.toList());
->>>>>>> fc6b6e3 ([BugFix] Hold vacuum until a tablet split or merge is past the grace period (#88996))
             vacuumRequest.minActiveTxnId = txnLogSweepWatermark;
             vacuumRequest.partitionId = partition.getId();
             vacuumRequest.deleteTxnLog = needDeleteTxnLog;
