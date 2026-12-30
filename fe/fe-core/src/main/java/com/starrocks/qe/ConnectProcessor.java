@@ -869,7 +869,8 @@ public class ConnectProcessor {
         ctx.setQueryId(UUIDUtil.genUUID());
         ctx.setExecutionId(UUIDUtil.toTUniqueId(ctx.getQueryId()));
         if (Config.enable_print_sql) {
-            LOG.info("Begin to execute sql, type: query, query id:{}, sql:{}", ctx.getQueryId(), originStmt);
+            LOG.info("Begin to execute sql, type: query, query id:{}, sql:{}", ctx.getQueryId(),
+                    SqlCredentialRedactor.redact(originStmt));
         }
 
         for (int i = 0; i < stmts.size(); ++i) {
