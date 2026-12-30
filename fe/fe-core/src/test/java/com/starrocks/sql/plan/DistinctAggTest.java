@@ -15,7 +15,10 @@
 package com.starrocks.sql.plan;
 
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.Function;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.common.FeConstants;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -26,6 +29,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.util.List;
 import java.util.stream.Stream;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class DistinctAggTest extends PlanTestBase {
@@ -153,6 +157,17 @@ public class DistinctAggTest extends PlanTestBase {
         String plan = getFragmentPlan(sql);
         assertContains(plan, "output: array_agg(DISTINCT 'xxxx'), array_agg(DISTINCT 'xxx')");
         assertNotContains(plan, "array_agg_distinct");
+    }
+
+    @Test
+    void testNoTimeOverloadOfArrayAggDistinctOrMapAgg() throws Exception {
+        // The BE implements neither array_agg_distinct nor map_agg for TIME, so the FE must not register either.
+        for (Function fn : GlobalStateMgr.getCurrentState().getBuiltinFunctions()) {
+            String name = fn.functionName();
+            if (FunctionSet.ARRAY_AGG_DISTINCT.equals(name) || FunctionSet.MAP_AGG.equals(name)) {
+                assertFalse(fn.getArgs()[0].isTime(), fn.toString());
+            }
+        }
     }
 
     @Test
