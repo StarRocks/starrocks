@@ -99,9 +99,11 @@ public class TransactionLoadMetadataImageV3Test {
         TransactionState dictionary = TransactionStateProtoTest.transaction(7, 602, TransactionStatus.PREPARED, -1, -1);
         dictionary.setComputeResource(new WarehouseComputeResource(18));
         PartitionCommitInfo partition = new PartitionCommitInfo(301, 400, 500,
-                List.of(ColumnId.create("invalid")), List.of(ColumnId.create("first"), ColumnId.create("second")),
-                List.of(31L, 32L));
-        List<Long> identities = List.of(Long.MIN_VALUE + 1, 0x1234_5678_9abc_def0L);
+                List.of(ColumnId.create("invalid")),
+                List.of(ColumnId.create("zero"), ColumnId.create("missing"),
+                        ColumnId.create("first"), ColumnId.create("second")),
+                List.of(30L, 31L, 32L, 33L));
+        List<Long> identities = Arrays.asList(0L, null, Long.MIN_VALUE + 1, 0x1234_5678_9abc_def0L);
         partition.setDictContentIdentities(identities);
         partition.setIsDoubleWrite(true);
         TableCommitInfo table = new TableCommitInfo(101);

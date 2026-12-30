@@ -41,7 +41,7 @@ message PartitionCommitInfoPB {
   StringListPB valid_dict_cache_columns = 7;
   Int64ListPB dict_collected_versions = 8;
   QuantilesPB compaction_score = 9;
-  Int64ListPB dict_content_identities = 10;
+  NullableInt64ListPB dict_content_identities = 10;
   optional bool is_double_write = 11;
 }
 

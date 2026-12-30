@@ -355,7 +355,7 @@ public class PartitionCommitInfo implements Writable {
             builder.setDictCollectedVersions(ProtoLists.int64List(dictCollectedVersions));
         }
         if (dictContentIdentities != null) {
-            builder.setDictContentIdentities(ProtoLists.int64List(dictContentIdentities));
+            builder.setDictContentIdentities(ProtoLists.nullableInt64List(dictContentIdentities));
         }
         if (compactionScore != null) {
             builder.setCompactionScore(compactionScore.toProto());
@@ -397,7 +397,7 @@ public class PartitionCommitInfo implements Writable {
             value.compactionScore = Quantiles.fromProto(pb.getCompactionScore());
         }
         if (pb.hasDictContentIdentities()) {
-            value.dictContentIdentities = new ArrayList<>(pb.getDictContentIdentities().getValuesList());
+            value.dictContentIdentities = ProtoLists.toNullableLongs(pb.getDictContentIdentities());
         }
         return value;
     }

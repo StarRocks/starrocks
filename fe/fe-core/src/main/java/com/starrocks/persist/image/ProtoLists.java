@@ -17,6 +17,8 @@ package com.starrocks.persist.image;
 import com.google.common.collect.Iterables;
 import com.starrocks.persist.proto.Int32ListPB;
 import com.starrocks.persist.proto.Int64ListPB;
+import com.starrocks.persist.proto.NullableInt64ListPB;
+import com.starrocks.persist.proto.NullableInt64PB;
 import com.starrocks.persist.proto.StringListPB;
 
 import java.util.ArrayList;
@@ -44,6 +46,28 @@ public final class ProtoLists {
 
     public static List<Long> toLongs(Int64ListPB pb) {
         return new ArrayList<>(pb.getValuesList());
+    }
+
+    public static NullableInt64ListPB nullableInt64List(Collection<Long> values) {
+        NullableInt64ListPB.Builder builder = NullableInt64ListPB.newBuilder();
+        if (values != null) {
+            for (Long value : values) {
+                NullableInt64PB.Builder item = NullableInt64PB.newBuilder();
+                if (value != null) {
+                    item.setValue(value);
+                }
+                builder.addValues(item);
+            }
+        }
+        return builder.build();
+    }
+
+    public static List<Long> toNullableLongs(NullableInt64ListPB pb) {
+        List<Long> values = new ArrayList<>(pb.getValuesCount());
+        for (NullableInt64PB item : pb.getValuesList()) {
+            values.add(item.hasValue() ? item.getValue() : null);
+        }
+        return values;
     }
 
     public static StringListPB stringList(Collection<String> values) {
