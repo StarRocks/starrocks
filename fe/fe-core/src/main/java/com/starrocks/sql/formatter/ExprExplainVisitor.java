@@ -318,7 +318,7 @@ public class ExprExplainVisitor implements AstVisitorExtendInterface<String, Voi
         if (node.getFnParams().isStar()) {
             sb.append("*");
         }
-        if (node.isDistinct()) {
+        if (node.shouldPrintDistinct()) {
             sb.append("DISTINCT ");
         }
 
