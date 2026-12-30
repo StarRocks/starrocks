@@ -307,7 +307,7 @@ public class CreateTableAnalyzer {
                 if (allowNativeGeo && columnDef.getType() instanceof GeoType) {
                     ColumnDefAnalyzer.validateNativeGeoColumn(columnDef, statement.isOlapEngine()
                             && !statement.isExternal() && CatalogMgr.isInternalCatalog(catalogName),
-                            keysDesc == null ? null : keysDesc.getKeysType());
+                            keysDesc == null ? null : keysDesc.getKeysType(), !fromCtas);
                 }
                 ColumnDefAnalyzer.analyze(columnDef, statement.isOlapEngine(), allowNativeGeo);
             } catch (AnalysisException e) {
