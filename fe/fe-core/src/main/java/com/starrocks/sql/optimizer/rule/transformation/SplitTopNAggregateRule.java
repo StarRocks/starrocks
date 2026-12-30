@@ -151,6 +151,10 @@ public class SplitTopNAggregateRule extends TransformationRule {
         }
 
         ScalarOperator predicate = scan.getPredicate();
+        // both scans evaluate the predicate, and they must keep the same rows
+        if (predicate != null && Utils.hasNonDeterministicFunc(predicate)) {
+            return false;
+        }
         List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
         List<ScalarOperator> disconjuncts = Utils.extractDisjunctive(predicate);
 
