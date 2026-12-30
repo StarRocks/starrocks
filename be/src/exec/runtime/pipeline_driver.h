@@ -313,9 +313,8 @@ public:
             // to avoid call mark_precondition_ready() and check_short_circuit() multiple times.
         }
 
-        // An operator between source and sink finished: process() finishes the operators before it and lets the
-        // ones after it flush.
-        if (_has_finished_middle_operator()) {
+        // An operator between source and sink finished, or got output from other drivers: process() acts on both.
+        if (_has_middle_operator_to_run()) {
             return true;
         }
 
@@ -355,9 +354,8 @@ public:
             return true;
         }
 
-        // An operator between source and sink finished: process() finishes the operators before it and lets the
-        // ones after it flush.
-        if (_has_finished_middle_operator()) {
+        // An operator between source and sink finished, or got output from other drivers: process() acts on both.
+        if (_has_middle_operator_to_run()) {
             return true;
         }
 
@@ -376,12 +374,13 @@ public:
         return true;
     }
 
-    // Whether an operator between the source and the sink has finished while the driver was blocked. That happens
-    // only through state shared with other drivers (a LIMIT all drivers of a pipeline count against): within one
-    // run, process() already acts on every operator that finishes.
-    bool _has_finished_middle_operator() const {
+    // Whether an operator between the source and the sink has finished, or has output released, while the driver
+    // was blocked. That happens only through state shared with other drivers (a LIMIT all drivers of a pipeline
+    // count against, a RowDemand): within one run, process() already acts on both.
+    bool _has_middle_operator_to_run() const {
         for (size_t i = std::max<size_t>(_first_unfinished, 1); i + 1 < _operators.size(); ++i) {
-            if (_operators[i]->is_finished()) {
+            if (_operators[i]->is_finished() ||
+                (_operators[i]->has_output_released_by_others() && _operators[i + 1]->need_input())) {
                 return true;
             }
         }

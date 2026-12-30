@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "exec/chunk_buffer_memory_manager.h"
+#include "exec/pipeline/row_demand.h"
 #include "exec_primitive/pipeline/source_operator.h"
 
 namespace starrocks::pipeline {
@@ -95,6 +96,8 @@ public:
 
     Status add_chunk(const std::vector<std::optional<std::string>>& partition_key,
                      const std::vector<std::pair<TypeDescriptor, ColumnPtr>>& partition_datum, ChunkUniquePtr chunk);
+
+    Status prepare(RuntimeState* state) override;
 
     bool has_output() const override;
 
@@ -175,6 +178,12 @@ public:
     }
 
     void set_exchanger(LocalExchanger* exchanger) { _exchanger = exchanger; }
+
+    // The rows the consumer of this exchange still needs, when that is only a few (see RowDemand): shuffled rows are
+    // then released as soon as they could meet it instead of once a source buffers a full chunk.
+    void set_row_demand(std::shared_ptr<RowDemand> row_demand) { _row_demand = std::move(row_demand); }
+    RowDemand* row_demand() const { return _row_demand.get(); }
+
     LocalExchanger* exchanger() { return _exchanger; }
 
     ChunkBufferMemoryManager* memory_manager() { return _memory_manager.get(); }
@@ -193,6 +202,7 @@ private:
     LocalExchanger* _exchanger = nullptr;
     std::shared_ptr<ChunkBufferMemoryManager> _memory_manager;
     std::vector<LocalExchangeSourceOperator*> _sources;
+    std::shared_ptr<RowDemand> _row_demand;
 };
 
 } // namespace starrocks::pipeline

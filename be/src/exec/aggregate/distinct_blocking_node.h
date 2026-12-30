@@ -20,6 +20,9 @@
 // Distinct means this node handle distinct or group by no aggregate function query.
 // Blocking means this node will consume all input and build hash set in open phase.
 namespace starrocks {
+namespace pipeline {
+class RowDemand;
+}
 class DistinctBlockingNode final : public AggregateBaseNode {
 public:
     DistinctBlockingNode(ObjectPool* pool, const TPlanNode& tnode, const DescriptorTbl& descs)
@@ -32,5 +35,9 @@ private:
     StatusOr<pipeline::OpFactories> _decompose_to_pipeline(pipeline::OpFactories& ops_with_sink,
                                                            pipeline::PipelineBuilderContext* context,
                                                            bool per_bucket_optimize);
+
+    // Without HAVING, the sinks finish once they share LIMIT keys: the rows they still need, for the operators that
+    // batch rows below. Null when this node needs all of its input.
+    std::shared_ptr<pipeline::RowDemand> _row_demand;
 };
 } // namespace starrocks

@@ -15,6 +15,7 @@
 #pragma once
 
 #include <list>
+#include <memory>
 #include <unordered_map>
 
 #include "common/logging.h"
@@ -24,6 +25,7 @@
 
 namespace starrocks {
 namespace pipeline {
+class RowDemand;
 
 class PipelineBuilderContext {
 public:
@@ -46,6 +48,24 @@ public:
     uint32_t next_pipe_id() { return _next_pipeline_id++; }
 
     uint32_t next_operator_id() { return _next_operator_id++; }
+
+    // The demand (see RowDemand) of an operator above the plan node `plan_node_id` that finishes after a few rows,
+    // for the operators that node plans; null if there is none. The node with the demand sets it for its child
+    // before building the child. A node passes the demand it got on to its children (pass_row_demand) only if every
+    // row a child gives it becomes at most one row of its own output, and it does not need all of its input:
+    // otherwise the demand says nothing about the rows below it.
+    std::shared_ptr<RowDemand> row_demand(int32_t plan_node_id) const {
+        auto it = _row_demands.find(plan_node_id);
+        return it == _row_demands.end() ? nullptr : it->second;
+    }
+    void set_row_demand(int32_t plan_node_id, std::shared_ptr<RowDemand> row_demand) {
+        if (row_demand != nullptr) {
+            _row_demands[plan_node_id] = std::move(row_demand);
+        }
+    }
+    void pass_row_demand(int32_t plan_node_id, int32_t child_plan_node_id) {
+        set_row_demand(child_plan_node_id, row_demand(plan_node_id));
+    }
 
     size_t degree_of_parallelism() const { return _degree_of_parallelism; }
     size_t data_sink_dop() const { return _data_sink_dop; }
@@ -145,6 +165,7 @@ private:
 
     uint32_t _next_pipeline_id = 0;
     uint32_t _next_operator_id = 0;
+    std::unordered_map<int32_t, std::shared_ptr<RowDemand>> _row_demands;
 
     const size_t _degree_of_parallelism;
     const size_t _data_sink_dop;

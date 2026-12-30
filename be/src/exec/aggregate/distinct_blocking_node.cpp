@@ -33,6 +33,7 @@
 #include "exec/pipeline/limit_operator.h"
 #include "exec/pipeline/pipeline_builder.h"
 #include "exec/pipeline/pipeline_builder_operators.h"
+#include "exec/pipeline/row_demand.h"
 #include "exec_primitive/pipeline/operator.h"
 #include "exprs/chunk_predicate_evaluator.h"
 #include "exprs/expr_factory.h"
@@ -74,6 +75,18 @@ StatusOr<pipeline::OpFactories> DistinctBlockingNode::_decompose_to_pipeline(pip
         }
         auto source_operator = std::make_shared<SourceFactoryT>(context->next_operator_id(), id(), aggregator_factory);
         context->inherit_upstream_source_properties(source_operator.get(), upstream_source_op);
+        // Only a sink that counts its keys against the shared LIMIT can tell the rows below how many it still
+        // needs. The spillable sinks keep reading after the LIMIT once they have spilled, and the query cache needs
+        // every key of a tablet, so with either the demand stays unbound and changes nothing.
+        if constexpr (std::is_same_v<SinkFactoryT, AggregateDistinctBlockingSinkOperatorFactory>) {
+            if (_row_demand != nullptr && !_row_demand->bound() && !should_cache) {
+                _row_demand->bind(&aggregator_factory->get_shared_limit_countdown(),
+                                  &aggregator_factory->shared_limit_progress_observable());
+                if (auto* local_shuffle = dynamic_cast<LocalExchangeSourceOperatorFactory*>(upstream_source_op)) {
+                    local_shuffle->set_row_demand(_row_demand);
+                }
+            }
+        }
         return std::tuple<OpFactoryPtr, SourceOperatorFactoryPtr>{sink_operator, source_operator};
     };
 
@@ -131,8 +144,17 @@ StatusOr<pipeline::OpFactories> DistinctBlockingNode::_decompose_to_pipeline(pip
 StatusOr<pipeline::OpFactories> DistinctBlockingNode::decompose_to_pipeline(pipeline::PipelineBuilderContext* context) {
     using namespace pipeline;
 
-    ASSIGN_OR_RETURN(auto ops_with_sink, _children[0]->decompose_to_pipeline(context));
     bool sorted_streaming_aggregate = _tnode.agg_node.__isset.use_sort_agg && _tnode.agg_node.use_sort_agg;
+    // The sinks count the keys they share against the LIMIT and finish once it is filled (see
+    // AggregateDistinctBlockingSinkOperator::push_chunk); a HAVING predicate needs all keys. Only sinks that update
+    // the shared countdown bind the demand, otherwise it stays unbound and changes nothing.
+    const bool share_limit =
+            _tnode.agg_node.__isset.enable_pipeline_share_limit && _tnode.agg_node.enable_pipeline_share_limit;
+    _row_demand = limit() != -1 && _tnode.conjuncts.empty() && share_limit && !sorted_streaming_aggregate
+                          ? std::make_shared<RowDemand>()
+                          : nullptr;
+    context->set_row_demand(_children[0]->id(), _row_demand);
+    ASSIGN_OR_RETURN(auto ops_with_sink, _children[0]->decompose_to_pipeline(context));
     bool use_per_bucket_optimize =
             _tnode.agg_node.__isset.use_per_bucket_optimize && _tnode.agg_node.use_per_bucket_optimize;
     bool could_local_shuffle = context->could_local_shuffle(ops_with_sink);

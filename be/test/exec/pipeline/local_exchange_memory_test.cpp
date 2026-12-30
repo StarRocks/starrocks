@@ -33,6 +33,7 @@
 #include "exec/pipeline/exchange/local_exchange.h"
 #include "exec/pipeline/exchange/local_exchange_source_operator.h"
 #include "exec/pipeline/query_context.h"
+#include "exec/pipeline/row_demand.h"
 #include "exec_primitive/pipeline/primitives/pipeline_observer.h"
 #include "exprs/expr_executor.h"
 #include "exprs/expr_factory.h"
@@ -189,6 +190,42 @@ TEST_F(LocalExchangeMemoryTest, partition_fanout_accounts_chunk_once) {
     // Drop the local reference; sources still hold the entry, so the record stays.
     entry.reset();
     EXPECT_EQ(mem, _memory_manager->get_memory_usage());
+}
+
+// A shuffle source holds the rows of its partition until it has a chunk of them, or until its input ends. Below a
+// DISTINCT ... LIMIT that needs only a few more keys, those rows may be all it waits for: every source releases what
+// it holds once the rows all of them hold could meet the demand.
+TEST_F(LocalExchangeMemoryTest, shuffled_rows_are_released_once_they_could_meet_the_row_demand) {
+    std::atomic<int64_t> remaining{3};
+    Observable changed;
+    auto demand = std::make_shared<RowDemand>();
+    demand->bind(&remaining, &changed);
+    _source_op_factory->set_row_demand(demand);
+
+    auto chunk = _make_int_chunk(3);
+    auto entry = std::make_shared<ChunkBufferMemoryEntry>(_memory_manager.get(), chunk->memory_usage(), 3);
+    auto indexes = std::make_shared<std::vector<uint32_t>>(3);
+    std::iota(indexes->begin(), indexes->end(), 0);
+
+    ASSERT_OK(_source(0)->add_chunk(chunk, indexes, 0, 2, entry));
+    EXPECT_FALSE(_source(0)->has_output()) << "2 rows of the 3 still needed";
+    ASSERT_OK(_source(1)->add_chunk(chunk, indexes, 2, 1, entry));
+    EXPECT_TRUE(_source(0)->has_output());
+    EXPECT_TRUE(_source(1)->has_output());
+    EXPECT_FALSE(_source(2)->has_output()) << "it holds nothing";
+
+    auto pulled = _source(0)->pull_chunk(_runtime_state.get());
+    ASSERT_OK(pulled);
+    ASSERT_TRUE(pulled.value() != nullptr);
+    EXPECT_EQ(2, pulled.value()->num_rows());
+    EXPECT_TRUE(_source(1)->has_output()) << "the consumer has not counted the rows released yet";
+
+    // Once the consumer needs fewer rows, only the rows held count again.
+    remaining = 2;
+    EXPECT_FALSE(_source(1)->has_output());
+    ASSERT_OK(_source(2)->add_chunk(chunk, indexes, 0, 1, entry));
+    EXPECT_TRUE(_source(1)->has_output());
+    EXPECT_TRUE(_source(2)->has_output());
 }
 
 // The manager record for a fanned-out chunk must persist until the LAST source shard

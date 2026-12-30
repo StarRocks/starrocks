@@ -31,7 +31,9 @@ void init_runtime_filter_for_operator(
 }
 
 void may_add_chunk_accumulate_operator(OpFactories& ops, PipelineBuilderContext* context, int id) {
-    ops.emplace_back(std::make_shared<ChunkAccumulateOperatorFactory>(context->next_operator_id(), id));
+    auto accumulate = std::make_shared<ChunkAccumulateOperatorFactory>(context->next_operator_id(), id);
+    accumulate->set_row_demand(context->row_demand(id));
+    ops.emplace_back(std::move(accumulate));
 }
 
 } // namespace starrocks::pipeline
