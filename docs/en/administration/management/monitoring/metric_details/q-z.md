@@ -541,6 +541,7 @@ All transaction metrics share the following labels:
 - Unit: Count
 - Description: The number of times blacklisted SQL has been intercepted.
 
+<<<<<<< HEAD:docs/en/administration/management/monitoring/metric_details/q-z.md
 ## `starrocks_fe_sync_stats_load_budget_exhausted_total`
 
 - Unit: Count
@@ -548,6 +549,8 @@ All transaction metrics share the following labels:
 - Labels: None
 - Description: Total number of scoped synchronous statistics waits that could not continue because the per-query stats wait budget was exhausted, or because a scoped wait reached its remaining budget timeout. Per-call waits that run without a per-query budget scope are not counted.
 
+=======
+>>>>>>> afd8d66 ([Enhancement] Expose statistics cache stats via metrics (if enabled) (#76044)):docs/en/administration/management/monitoring/metric_details/s.md
 ## `starrocks_fe_statistics_cache_entries`
 
 - Unit: Count

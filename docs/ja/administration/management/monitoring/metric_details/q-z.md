@@ -543,6 +543,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: カウント
 - 説明: ブラックリストに登録されたSQLがインターセプトされた回数。
 
+<<<<<<< HEAD:docs/ja/administration/management/monitoring/metric_details/q-z.md
 ## `starrocks_fe_sync_stats_load_budget_exhausted_total`
 
 - 単位: カウント
@@ -550,6 +551,8 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - ラベル: なし
 - 説明: スコープ付きの同期統計情報待機が、クエリ単位の統計情報待機予算を使い切ったため継続できなかった回数、または残り予算のタイムアウトに達した回数の合計。クエリ単位の予算スコープなしで実行される単発の待機は、このメトリックには含まれません。
 
+=======
+>>>>>>> afd8d66 ([Enhancement] Expose statistics cache stats via metrics (if enabled) (#76044)):docs/ja/administration/management/monitoring/metric_details/s.md
 ## `starrocks_fe_statistics_cache_entries`
 
 - 単位: カウント
