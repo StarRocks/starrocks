@@ -15,9 +15,13 @@
 #include "exec/aggregate/agg_hash_map.h"
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <any>
+#include <atomic>
+#include <bit>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -31,7 +35,9 @@
 #include "exec/aggregate/agg_hash_set.h"
 #include "exec/aggregate/agg_hash_variant.h"
 #include "exec/aggregate/serialized_key_buffer.h"
+#include "exec/aggregator.h"
 #include "exec/partition/partition_hash_map.h"
+#include "gen_cpp/PlanNodes_types.h"
 #include "runtime/mem_pool.h"
 #include "runtime/runtime_state.h"
 #include "types/datum.h"
@@ -1027,12 +1033,20 @@ TEST(SliceWithHash32Test, EscapedKeyEqualsPlainKey) {
     EXPECT_EQ(Slice(value), persisted.slice());
     EXPECT_TRUE(SliceWithHash32Equal<PhmapSeed1>()(plain, persisted));
 
+    static_assert(sizeof(SliceAggHashSet<PhmapSeed1>::key_type) == sizeof(Slice));
+    static_assert(sizeof(SliceAggTwoLevelHashSet<PhmapSeed2>::key_type) == sizeof(Slice));
+
     SliceAggHashMap<PhmapSeed1> map;
     int64_t state = 7;
     map.emplace(persisted, reinterpret_cast<AggDataPtr>(&state));
     auto it = map.find(plain);
     ASSERT_TRUE(it != map.end());
     EXPECT_EQ(&state, reinterpret_cast<int64_t*>(it->second));
+
+    SliceAggHashSet<PhmapSeed1> set;
+    set.emplace(persisted);
+    EXPECT_TRUE(set.contains(plain));
+    EXPECT_TRUE(set.contains(escaped));
 
     // A plain key is never copied into the scratch pool.
     MemPool scratch;
@@ -1430,6 +1444,789 @@ TEST(SliceWithHash32Test, BuildContinuesAfterTwoLevelConversion) {
         using MapType = std::remove_reference_t<decltype(*hash_map_with_key)>;
         EXPECT_TRUE((std::is_same_v<MapType, TwoLevel>));
     });
+}
+
+namespace {
+
+Columns make_slice_test_column(int begin, int n, bool nullable, bool with_nulls = false,
+                               const std::string& prefix = "key-") {
+    auto data = BinaryColumn::create();
+    auto nulls = NullColumn::create();
+    for (int i = 0; i < n; ++i) {
+        const bool is_null = nullable && with_nulls && (i % 8 == 0);
+        data->append(is_null ? std::string() : (prefix + std::to_string(begin + i)));
+        if (nullable) {
+            nulls->append(is_null ? 1 : 0);
+        }
+    }
+    if (nullable) {
+        return Columns{NullableColumn::create(std::move(data), std::move(nulls))};
+    }
+    return Columns{std::move(data)};
+}
+
+struct CountingSliceWithHash32Hash {
+    static inline size_t call_count = 0;
+    size_t operator()(const SliceWithHash32<PhmapSeed1>& s) const {
+        ++call_count;
+        return SliceWithHash32Hash<PhmapSeed1>()(s);
+    }
+};
+
+struct RecordingSliceHashSet : public phmap::flat_hash_set<SliceWithHash32<PhmapSeed1>, CountingSliceWithHash32Hash,
+                                                           SliceWithHash32Equal<PhmapSeed1>> {
+    using Base = phmap::flat_hash_set<SliceWithHash32<PhmapSeed1>, CountingSliceWithHash32Hash,
+                                      SliceWithHash32Equal<PhmapSeed1>>;
+    using Base::Base;
+
+    std::vector<size_t> prefetched_hashes;
+
+    void prefetch_hash(size_t hashval) const {
+        const_cast<RecordingSliceHashSet*>(this)->prefetched_hashes.push_back(hashval);
+        Base::prefetch_hash(hashval);
+    }
+};
+
+template <typename SetWithKey>
+void verify_slice_set_rehash_and_selection(bool nullable) {
+    constexpr int kGroups = 65536;
+    constexpr int kChunkSize = 4096;
+    RuntimeProfile profile("verify_slice_set_rehash_and_selection");
+    AggStatistics statistics(&profile);
+    SetWithKey set(kChunkSize, &statistics);
+    MemPool pool;
+
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int begin = 0; begin < kGroups; begin += kChunkSize) {
+            const int n = std::min(kChunkSize, kGroups - begin);
+            Filter new_keys;
+            set.build_hash_set_with_new_keys(n, make_slice_test_column(begin, n, nullable), &pool, &new_keys);
+            ASSERT_EQ(static_cast<size_t>(n), new_keys.size());
+            for (int i = 0; i < n; ++i) {
+                ASSERT_EQ(pass == 0 ? 1 : 0, new_keys[i]) << "pass=" << pass << " group=" << begin + i;
+            }
+        }
+        ASSERT_EQ(static_cast<size_t>(kGroups), set.hash_set.size());
+    }
+
+    Filter not_founds;
+    set.build_hash_set_with_selection(128, make_slice_test_column(0, 128, nullable), &pool, &not_founds);
+    for (int i = 0; i < 128; ++i) {
+        EXPECT_EQ(0, not_founds[i]);
+    }
+    set.build_hash_set_with_selection(128, make_slice_test_column(kGroups, 128, nullable), &pool, &not_founds);
+    for (int i = 0; i < 128; ++i) {
+        EXPECT_EQ(1, not_founds[i]);
+    }
+}
+
+} // namespace
+
+TEST(SliceWithHash32Test, SliceSetGroupsSurviveRehashSelectionAndNewKeys) {
+    verify_slice_set_rehash_and_selection<OneStringAggHashSet<PhmapSeed1>>(false);
+    verify_slice_set_rehash_and_selection<OneStringTwoLevelAggHashSet<PhmapSeed2>>(false);
+    verify_slice_set_rehash_and_selection<NullOneStringAggHashSet<PhmapSeed1>>(true);
+    verify_slice_set_rehash_and_selection<NullOneStringTwoLevelAggHashSet<PhmapSeed2>>(true);
+
+    // Verify nullable mark_new handles first NULL vs repeat NULL across noprefetch & only_null paths.
+    RuntimeProfile profile("nullable_new_keys");
+    AggStatistics statistics(&profile);
+    MemPool pool;
+    NullOneStringAggHashSet<PhmapSeed1> set(64, &statistics);
+    Filter new_keys;
+    set.build_hash_set_with_new_keys(16, make_slice_test_column(0, 16, true, true), &pool, &new_keys);
+    EXPECT_TRUE(set.has_null_key);
+    EXPECT_EQ(14u, set.hash_set.size());
+    EXPECT_EQ(1, new_keys[0]); // first NULL row is new
+    EXPECT_EQ(0, new_keys[8]); // second NULL row hits existing null key
+    EXPECT_EQ(1, new_keys[1]); // first non-null row is new
+
+    // Repeat identical chunk: nothing is new.
+    set.build_hash_set_with_new_keys(16, make_slice_test_column(0, 16, true, true), &pool, &new_keys);
+    for (size_t i = 0; i < new_keys.size(); ++i) {
+        EXPECT_EQ(0, new_keys[i]) << "row=" << i;
+    }
+}
+
+TEST(SliceWithHash32Test, EmptyAllNullLargeOffsetAndSizeShortCircuit) {
+    constexpr int kRows = 64;
+    RuntimeProfile profile("edge_cases");
+    AggStatistics statistics(&profile);
+    MemPool pool;
+
+    // 1. Empty string keys group together distinctly from non-empty keys in both map and set.
+    {
+        auto col = BinaryColumn::create();
+        for (int i = 0; i < kRows; ++i) {
+            col->append(i % 2 == 0 ? std::string() : std::string("non-empty"));
+        }
+        Columns cols{std::move(col)};
+        using Map = OneStringAggHashMap<PhmapSeed1>;
+        Map map(kRows, &statistics);
+        Buffer<AggDataPtr> states(kRows);
+        map.build_hash_map(kRows, cols, &pool, KeyPrefixAlloc<Map>{&pool}, &states);
+        EXPECT_EQ(2u, map.hash_map.size());
+        EXPECT_NE(states[0], states[1]);
+        EXPECT_EQ(states[0], states[2]);
+
+        OneStringAggHashSet<PhmapSeed1> set(kRows, &statistics);
+        set.build_hash_set(kRows, cols, &pool);
+        EXPECT_EQ(2u, set.hash_set.size());
+    }
+
+    // 2. All-null column only creates null group.
+    {
+        auto data = BinaryColumn::create();
+        auto nulls = NullColumn::create();
+        for (int i = 0; i < kRows; ++i) {
+            data->append(std::string());
+            nulls->append(1);
+        }
+        Columns cols{NullableColumn::create(std::move(data), std::move(nulls))};
+        NullOneStringAggHashSet<PhmapSeed1> set(kRows, &statistics);
+        set.build_hash_set(kRows, cols, &pool);
+        EXPECT_TRUE(set.has_null_key);
+        EXPECT_EQ(0u, set.hash_set.size());
+    }
+
+    // 3. Large-offset BinaryColumn exercises the 64-bit visit_storage branch across map & set.
+    {
+        auto make_large_bin = [&]() {
+            auto col = BinaryColumn::create();
+            for (int i = 0; i < kRows; ++i) {
+                col->append("large-offset-key-" + std::to_string(i));
+            }
+            col->get_offset().ensure_width_for_value(static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1);
+            EXPECT_TRUE(col->get_offset().is_large());
+            return col;
+        };
+        Columns non_null_cols{make_large_bin()};
+        auto nulls = NullColumn::create(kRows, 0);
+        nulls->get_data()[0] = 1;
+        Columns nullable_cols{NullableColumn::create(make_large_bin(), std::move(nulls))};
+
+        using Map = OneStringAggHashMap<PhmapSeed1>;
+        Map map(kRows, &statistics);
+        Buffer<AggDataPtr> states(kRows);
+        map.build_hash_map(kRows, non_null_cols, &pool, KeyPrefixAlloc<Map>{&pool}, &states);
+        EXPECT_EQ(static_cast<size_t>(kRows), map.hash_map.size());
+
+        OneStringAggHashSet<PhmapSeed1> set(kRows, &statistics);
+        set.build_set_prefetch<true>(kRows, non_null_cols, &pool, nullptr);
+        EXPECT_EQ(static_cast<size_t>(kRows), set.hash_set.size());
+
+        NullOneStringAggHashSet<PhmapSeed1> null_set(kRows, &statistics);
+        null_set.build_set_noprefetch<true>(kRows, nullable_cols, &pool, nullptr);
+        EXPECT_TRUE(null_set.has_null_key);
+        EXPECT_EQ(static_cast<size_t>(kRows - 1), null_set.hash_set.size());
+    }
+
+    // 4. SliceWithHash32Equal short-circuits on size mismatch before touching payload pointers.
+    {
+        using Key = SliceWithHash32<PhmapSeed1>;
+        SliceWithHash32Equal<PhmapSeed1> equal;
+        Key k12(nullptr, 12, 0xCAFEBABEU);
+        Key k16(nullptr, 16, 0xCAFEBABEU);
+        uint64_t escaped_header = 24;
+        Key k_escaped(reinterpret_cast<const char*>(&escaped_header) + Key::kEscapeHeader, Key::kEscape, 0xCAFEBABEU);
+        EXPECT_FALSE(equal(k12, k16));
+        EXPECT_FALSE(equal(k16, k12));
+        EXPECT_FALSE(equal(k12, k_escaped));
+        EXPECT_FALSE(equal(k_escaped, k12));
+    }
+}
+
+TEST(SliceWithHash32Test, UnpaddedProbeKeyAtPageBoundary) {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto alloc_guarded_page = [&]() -> char* {
+        void* mem = mmap(nullptr, page_size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) {
+            return nullptr;
+        }
+        if (mprotect(static_cast<char*>(mem) + page_size, page_size, PROT_NONE) != 0) {
+            munmap(mem, page_size * 2);
+            return nullptr;
+        }
+        return static_cast<char*>(mem);
+    };
+
+    char* page_a = alloc_guarded_page();
+    char* page_b = alloc_guarded_page();
+    ASSERT_NE(nullptr, page_a);
+    ASSERT_NE(nullptr, page_b);
+    DeferOp unmap_pages([&]() {
+        munmap(page_a, page_size * 2);
+        munmap(page_b, page_size * 2);
+    });
+
+    SliceWithHash32Equal<PhmapSeed1> equal;
+    for (size_t len = 0; len <= 48; ++len) {
+        char* buf_a = page_a + page_size - len;
+        char* buf_b = page_b + page_size - len;
+        for (size_t i = 0; i < len; ++i) {
+            const char c = static_cast<char>('a' + (i % 26));
+            buf_a[i] = c;
+            buf_b[i] = c;
+        }
+        SliceWithHash32<PhmapSeed1> key_a(Slice(buf_a, len));
+        SliceWithHash32<PhmapSeed1> key_b(Slice(buf_b, len));
+        EXPECT_TRUE(equal(key_a, key_b));
+
+        SliceAggHashSet<PhmapSeed1> hash_set;
+        hash_set.emplace(key_a);
+        EXPECT_TRUE(hash_set.contains(key_b));
+
+        if (len > 0) {
+            for (size_t diff_pos : {size_t(0), len / 2, len - 1}) {
+                buf_b[diff_pos] = static_cast<char>(buf_a[diff_pos] ^ 0x01);
+                SliceWithHash32<PhmapSeed1> key_diff(Slice(buf_b, len));
+                key_diff.hash = key_a.hash; // force byte comparison right up to PROT_NONE guard page
+                EXPECT_FALSE(equal(key_a, key_diff));
+                EXPECT_EQ(hash_set.end(), hash_set.find(key_diff));
+                buf_b[diff_pos] = buf_a[diff_pos];
+            }
+        }
+    }
+}
+
+TEST(SliceWithHash32Test, PrefetchRingBoundariesAndCacheResize) {
+    using Key = SliceWithHash32<PhmapSeed1>;
+    using SetWrapper = AggHashSetOfOneStringKey<RecordingSliceHashSet>;
+
+    const double saved_ratio = config::agg_prefetch_l2_ratio;
+    const int32_t saved_dist = config::agg_hash_map_prefetch_dist;
+    DeferOp restore([&]() {
+        config::agg_prefetch_l2_ratio = saved_ratio;
+        config::agg_hash_map_prefetch_dist = saved_dist;
+    });
+
+    RuntimeProfile profile("prefetch_ring");
+    AggStatistics statistics(&profile);
+    MemPool pool;
+
+    // 1. Exact prefetch ring distances (stack ring < 64 vs heap ring >= 64) and chunk sizes
+    for (int32_t dist : {0, 1, 16, 63, 64, 128}) {
+        config::agg_hash_map_prefetch_dist = dist;
+        const size_t udist = static_cast<size_t>(dist);
+        for (size_t chunk_size : {size_t(0), size_t(1), size_t(16), size_t(64), size_t(128)}) {
+            SetWrapper wrapper(chunk_size, &statistics);
+            wrapper.hash_set.reserve(chunk_size * 2);
+            std::vector<std::string> raw_keys(chunk_size);
+            std::vector<Key> cache(chunk_size);
+            for (size_t i = 0; i < chunk_size; ++i) {
+                raw_keys[i] = "url_dist_" + std::to_string(dist) + "_" + std::to_string(i);
+                cache[i] = Key(Slice(raw_keys[i]));
+            }
+            const size_t expected_prefetches = (udist > 0 && chunk_size > udist) ? (chunk_size - udist) : 0;
+
+            CountingSliceWithHash32Hash::call_count = 0;
+            wrapper.hash_set.prefetched_hashes.clear();
+            Filter new_keys(chunk_size, 0);
+            wrapper.probe_slice_cache_prefetch<true, true>(chunk_size, cache.data(), &pool, &new_keys);
+            EXPECT_EQ(chunk_size, CountingSliceWithHash32Hash::call_count);
+            EXPECT_EQ(chunk_size, wrapper.hash_set.size());
+            EXPECT_EQ(expected_prefetches, wrapper.hash_set.prefetched_hashes.size());
+            for (size_t i = 0; i < chunk_size; ++i) {
+                EXPECT_EQ(1, new_keys[i]);
+            }
+            const size_t preload = std::min(udist, chunk_size);
+            if (preload < 64) {
+                EXPECT_TRUE(wrapper._prefetch_hash_ring.empty());
+            } else {
+                EXPECT_EQ(std::bit_ceil(preload + 1), wrapper._prefetch_hash_ring.size());
+            }
+
+            Filter not_founds(chunk_size, 1);
+            wrapper.probe_slice_cache_prefetch<false>(chunk_size, cache.data(), &pool, &not_founds);
+            for (size_t i = 0; i < chunk_size; ++i) {
+                EXPECT_EQ(0, not_founds[i]);
+            }
+        }
+    }
+
+    // 2. Varying chunk sizes resize prefetch cache cleanly across string, nullable, and serialized sets
+    config::agg_prefetch_l2_ratio = 0.0;
+    config::agg_hash_map_prefetch_dist = 16;
+    AggHashSetOfOneStringKey<SliceAggTwoLevelHashSet<PhmapSeed1>> str_set(32, &statistics);
+    AggHashSetOfOneNullableStringKey<SliceAggTwoLevelHashSet<PhmapSeed1>> null_str_set(32, &statistics);
+    AggHashSetOfSerializedKey<SliceAggTwoLevelHashSet<PhmapSeed1>> ser_set(32, &statistics);
+
+    size_t expected_total = 0;
+    for (int sz : {16, 128, 32, 256}) {
+        auto cols = make_slice_test_column(static_cast<int>(expected_total), sz, false, false, "var-");
+        auto ncols = make_slice_test_column(static_cast<int>(expected_total), sz, true, false, "var-");
+        str_set.build_hash_set(sz, cols, &pool);
+        null_str_set.build_hash_set(sz, ncols, &pool);
+        ser_set.build_hash_set(sz, cols, &pool);
+        expected_total += static_cast<size_t>(sz);
+    }
+    EXPECT_EQ(expected_total, str_set.hash_set.size());
+    EXPECT_EQ(expected_total, null_str_set.hash_set.size());
+    EXPECT_EQ(expected_total, ser_set.hash_set.size());
+}
+
+namespace {
+
+AggregatorPtr make_slice_test_aggregator(RuntimeState* state, RuntimeProfile* profile, AggStatistics* stats,
+                                         size_t chunk_size) {
+    state->set_chunk_size(static_cast<int>(chunk_size));
+    TPlanNode tnode;
+    tnode.__set_node_id(1);
+    tnode.__set_node_type(TPlanNodeType::AGGREGATION_NODE);
+    tnode.__set_num_children(1);
+    tnode.__set_limit(-1);
+    TAggregationNode agg_node;
+    agg_node.__set_use_streaming_preaggregation(true);
+    tnode.__set_agg_node(agg_node);
+
+    auto factory = std::make_shared<AggregatorFactory>(tnode);
+    auto agg = factory->get_or_create(0);
+    agg->_state = state;
+    agg->_agg_stat = stats;
+    agg->_runtime_profile = profile;
+    agg->_mem_pool = std::make_unique<MemPool>();
+    agg->_state_allocator.aggregate_key_size = sizeof(Slice) + 8;
+    agg->_state_allocator.pool = agg->_mem_pool.get();
+    agg->_tmp_agg_states.resize(chunk_size);
+    agg->_is_closed = true;
+    return agg;
+}
+
+ColumnPtr make_binary_col(int begin, int n, bool large_offsets, const std::string& prefix = "agg-key-") {
+    auto col = BinaryColumn::create();
+    for (int i = 0; i < n; ++i) {
+        col->append(prefix + std::to_string(begin + i));
+    }
+    if (large_offsets) {
+        col->get_offset().ensure_width_for_value(static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1);
+    }
+    return col;
+}
+
+ColumnPtr make_nullable_binary_col(int begin, int n, bool with_nulls, bool large_offsets,
+                                   const std::string& prefix = "agg-null-") {
+    auto data = BinaryColumn::create();
+    auto nulls = NullColumn::create();
+    for (int i = 0; i < n; ++i) {
+        const bool is_null = with_nulls && (i % 4 == 0);
+        data->append(is_null ? std::string() : (prefix + std::to_string(begin + i)));
+        nulls->append(is_null ? 1 : 0);
+    }
+    if (large_offsets) {
+        data->get_offset().ensure_width_for_value(static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1);
+    }
+    return NullableColumn::create(std::move(data), std::move(nulls));
+}
+
+struct SmallEscapeKey {
+    static constexpr uint32_t kEscape = 16;
+    static constexpr size_t kEscapeHeader = sizeof(uint64_t);
+
+    const char* data;
+    uint32_t size;
+    uint32_t hash;
+
+    SmallEscapeKey(const char* d = nullptr, uint32_t s = 0, uint32_t h = 0) : data(d), size(s), hash(h) {}
+    explicit SmallEscapeKey(const Slice& s) : SmallEscapeKey(s.data, static_cast<uint32_t>(s.size), hash_of(s)) {}
+
+    static uint32_t hash_of(const Slice& s) { return SliceWithHash32<PhmapSeed1>::hash_of(s); }
+
+    size_t real_size() const { return size != kEscape ? size : unaligned_load<uint64_t>(data - kEscapeHeader); }
+    Slice slice() const { return {data, real_size()}; }
+    operator Slice() const { return slice(); }
+};
+
+} // namespace
+
+// Exercises OneString, NullableOneString, and SerializedKey hash sets through Aggregator::build_hash_set*
+// across noprefetch, prefetch (stack & heap ring), selection, new_keys, large offsets, escaped-key probing,
+// escape-pool reset, per-row fallback, and two-level conversion.
+TEST(SliceWithHash32Test, AggregatorStringHashSetPrefetchNoPrefetchAndSelection) {
+    constexpr size_t kChunkSize = 256;
+    const double saved_ratio = config::agg_prefetch_l2_ratio;
+    const int32_t saved_dist = config::agg_hash_map_prefetch_dist;
+    DeferOp restore([&]() {
+        config::agg_prefetch_l2_ratio = saved_ratio;
+        config::agg_hash_map_prefetch_dist = saved_dist;
+    });
+
+    RuntimeState state;
+    RuntimeProfile profile("AggregatorStringHashSetPrefetchNoPrefetchAndSelection");
+    AggStatistics stats(&profile);
+
+    // 1. OneStringAggHashSet (phase2_string -> phase2_string_two_level) + phase1_string_two_level for new_keys.
+    {
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_set_variant.init(&state, AggHashSetVariant::Type::phase2_string, &stats);
+
+        // Noprefetch path: build_hash_set, build_hash_set_with_selection, large-offset column,
+        // escape-pool cleanup, and escaped-vs-plain equality probe.
+        config::agg_prefetch_l2_ratio = 1e9;
+        agg->_group_by_columns = {make_binary_col(0, 64, false)};
+        auto& one_str_set =
+                *std::get<std::unique_ptr<OneStringAggHashSet<PhmapSeed2>>>(agg->_hash_set_variant.hash_set_with_key);
+        (void)one_str_set._escape_pool.allocate(16);
+        ASSERT_GT(one_str_set._escape_pool.total_reserved_bytes(), 0);
+        agg->build_hash_set(64);
+        EXPECT_EQ(0, one_str_set._escape_pool.total_reserved_bytes());
+        EXPECT_EQ(64u, agg->_hash_set_variant.size());
+
+        // Pre-insert an escaped SliceWithHash32 key and probe it with a plain Slice via Aggregator.
+        using Key2 = SliceWithHash32<PhmapSeed2>;
+        const std::string esc_val = "escaped-probe-key";
+        std::vector<uint8_t> esc_buf(Key2::kEscapeHeader + esc_val.size() + SLICE_MEMEQUAL_OVERFLOW_PADDING, 0);
+        const uint64_t esc_len = esc_val.size();
+        memcpy(esc_buf.data(), &esc_len, sizeof(esc_len));
+        memcpy(esc_buf.data() + Key2::kEscapeHeader, esc_val.data(), esc_val.size());
+        Key2 escaped(reinterpret_cast<const char*>(esc_buf.data() + Key2::kEscapeHeader), Key2::kEscape,
+                     Key2::hash_of(Slice(esc_val)));
+        one_str_set.hash_set.emplace(persist_agg_slice_key(escaped, agg->_mem_pool.get()));
+        auto probe_col = BinaryColumn::create();
+        probe_col->append(esc_val);
+        probe_col->append("definitely-missing-key");
+        agg->_group_by_columns = {std::move(probe_col)};
+        agg->build_hash_set_with_selection(2);
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[1]);
+
+        // Large-offset noprefetch.
+        agg->_group_by_columns = {make_binary_col(32, 64, true)};
+        agg->build_hash_set(64);
+        EXPECT_EQ(97u, agg->_hash_set_variant.size());
+
+        // Prefetch path: dist=16 (stack ring), dist=64 with chunk=80 (heap ring), dist=0,
+        // and large-offset column across build_hash_set and build_hash_set_with_selection.
+        config::agg_prefetch_l2_ratio = 0.0;
+        config::agg_hash_map_prefetch_dist = 16;
+        agg->_group_by_columns = {make_binary_col(96, 64, false)};
+        agg->build_hash_set(64);
+        EXPECT_EQ(161u, agg->_hash_set_variant.size());
+
+        config::agg_hash_map_prefetch_dist = 64;
+        agg->_group_by_columns = {make_binary_col(128, 80, true)};
+        agg->build_hash_set(80);
+        EXPECT_EQ(209u, agg->_hash_set_variant.size());
+
+        config::agg_hash_map_prefetch_dist = 0;
+        agg->_group_by_columns = {make_binary_col(0, 256, false)};
+        agg->build_hash_set_with_selection(256);
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[255]);
+
+        // Probe extra missing keys to exercise hash-mismatch short-circuit inside SliceWithHash32Equal.
+        agg->_group_by_columns = {make_binary_col(10000, 256, false, "miss-")};
+        agg->build_hash_set_with_selection(256);
+        for (size_t i = 0; i < 256; ++i) {
+            EXPECT_EQ(1, agg->_streaming_selection[i]);
+        }
+
+        // Convert to two-level and continue building with prefetch.
+        config::agg_hash_map_prefetch_dist = 16;
+        agg->_hash_set_variant.convert_to_two_level(&state);
+        EXPECT_STREQ("phase2_string_two_level", agg->_hash_set_variant.type_name());
+        agg->_group_by_columns = {make_binary_col(180, 48, false)};
+        agg->build_hash_set(48);
+        EXPECT_EQ(229u, agg->_hash_set_variant.size());
+    }
+    {
+        // Two-level phase1_string_two_level: exercise build_hash_set_with_new_keys & with_selection
+        // across both noprefetch and prefetch (including heap ring).
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_set_variant.init(&state, AggHashSetVariant::Type::phase1_string_two_level, &stats);
+
+        config::agg_prefetch_l2_ratio = 1e9;
+        agg->_group_by_columns = {make_binary_col(0, 64, false)};
+        agg->build_hash_set_with_new_keys(64);
+        EXPECT_EQ(64u, agg->_hash_set_variant.size());
+        EXPECT_EQ(1, agg->_streaming_selection[0]);
+
+        config::agg_prefetch_l2_ratio = 0.0;
+        config::agg_hash_map_prefetch_dist = 64;
+        agg->_group_by_columns = {make_binary_col(32, 80, true)};
+        agg->build_hash_set_with_new_keys(80);
+        EXPECT_EQ(112u, agg->_hash_set_variant.size());
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[32]);
+
+        agg->_group_by_columns = {make_binary_col(64, 80, false)};
+        agg->build_hash_set_with_selection(80);
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[79]);
+    }
+
+    // 2. NullOneStringAggHashSet (phase2_null_string -> phase2_null_string_two_level) + phase1_null_string_two_level.
+    {
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_set_variant.init(&state, AggHashSetVariant::Type::phase2_null_string, &stats);
+
+        // Noprefetch with nulls (has_null() == true) and without nulls (has_null() == false).
+        config::agg_prefetch_l2_ratio = 1e9;
+        agg->_group_by_columns = {make_nullable_binary_col(0, 32, true, false)};
+        agg->build_hash_set(32);
+        EXPECT_EQ(25u, agg->_hash_set_variant.size());
+
+        agg->_group_by_columns = {make_nullable_binary_col(0, 32, true, true)};
+        agg->build_hash_set_with_selection(32);
+        EXPECT_EQ(0, agg->_streaming_selection[1]);
+
+        agg->_group_by_columns = {make_nullable_binary_col(32, 32, false, false)};
+        agg->build_hash_set(32);
+        EXPECT_EQ(57u, agg->_hash_set_variant.size());
+
+        agg->_group_by_columns = {make_nullable_binary_col(48, 32, false, true)};
+        agg->build_hash_set_with_selection(32);
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[16]);
+
+        // Prefetch path (requires !has_null() and agg_should_prefetch_table == true).
+        config::agg_prefetch_l2_ratio = 0.0;
+        config::agg_hash_map_prefetch_dist = 16;
+        agg->_group_by_columns = {make_nullable_binary_col(64, 64, false, false)};
+        agg->build_hash_set(64);
+        EXPECT_EQ(121u, agg->_hash_set_variant.size());
+
+        agg->_group_by_columns = {make_nullable_binary_col(96, 64, false, true)};
+        agg->build_hash_set(64);
+        EXPECT_EQ(153u, agg->_hash_set_variant.size());
+
+        agg->_group_by_columns = {make_nullable_binary_col(128, 64, false, false)};
+        agg->build_hash_set_with_selection(64);
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[32]);
+
+        agg->_hash_set_variant.convert_to_two_level(&state);
+        EXPECT_STREQ("phase2_null_string_two_level", agg->_hash_set_variant.type_name());
+        agg->_group_by_columns = {make_nullable_binary_col(160, 32, false, false)};
+        agg->build_hash_set(32);
+        EXPECT_EQ(185u, agg->_hash_set_variant.size());
+    }
+    {
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_set_variant.init(&state, AggHashSetVariant::Type::phase1_null_string_two_level, &stats);
+
+        config::agg_prefetch_l2_ratio = 1e9;
+        agg->_group_by_columns = {make_nullable_binary_col(0, 32, true, false)};
+        agg->build_hash_set_with_new_keys(32);
+        EXPECT_EQ(1, agg->_streaming_selection[0]); // first NULL
+        EXPECT_EQ(0, agg->_streaming_selection[4]); // duplicate NULL
+        EXPECT_EQ(1, agg->_streaming_selection[1]); // first non-null
+        EXPECT_EQ(25u, agg->_hash_set_variant.size());
+
+        agg->_group_by_columns = {make_nullable_binary_col(32, 32, false, false)};
+        agg->build_hash_set_with_new_keys(32);
+        EXPECT_EQ(57u, agg->_hash_set_variant.size());
+
+        config::agg_prefetch_l2_ratio = 0.0;
+        config::agg_hash_map_prefetch_dist = 16;
+        agg->_group_by_columns = {make_nullable_binary_col(48, 48, false, true)};
+        agg->build_hash_set_with_new_keys(48);
+        EXPECT_EQ(89u, agg->_hash_set_variant.size());
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[16]);
+    }
+
+    // 3. SerializedKeyAggHashSet (phase2_slice -> phase2_slice_two_level) + phase1_slice_two_level:
+    //    noprefetch batch, per-row fallback (build_set_by_rows), and prefetch batch.
+    {
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_set_variant.init(&state, AggHashSetVariant::Type::phase2_slice, &stats);
+
+        auto make_pair_cols = [](int begin, int n) {
+            Columns cols;
+            make_string_int_rows(id_range(begin, begin + n), &cols);
+            return cols;
+        };
+
+        config::agg_prefetch_l2_ratio = 1e9;
+        agg->_group_by_columns = make_pair_cols(0, 32);
+        agg->build_hash_set(32);
+        EXPECT_EQ(32u, agg->_hash_set_variant.size());
+
+        // Force per-row fallback (build_set_by_rows).
+        auto& ser_set = *std::get<std::unique_ptr<SerializedKeyAggHashSet<PhmapSeed2>>>(
+                agg->_hash_set_variant.hash_set_with_key);
+        ser_set._key_buffer.set_max_batch_bytes_for_test(16);
+        agg->_group_by_columns = make_pair_cols(16, 32);
+        agg->build_hash_set(32);
+        EXPECT_FALSE(ser_set._key_buffer.batched());
+        EXPECT_EQ(48u, agg->_hash_set_variant.size());
+
+        // Restore batch limit and exercise prefetch batch path.
+        ser_set._key_buffer.set_max_batch_bytes_for_test(1024 * 1024);
+        config::agg_prefetch_l2_ratio = 0.0;
+        config::agg_hash_map_prefetch_dist = 16;
+        agg->_group_by_columns = make_pair_cols(32, 64);
+        agg->build_hash_set(64);
+        EXPECT_TRUE(ser_set._key_buffer.batched());
+        EXPECT_EQ(96u, agg->_hash_set_variant.size());
+
+        agg->_group_by_columns = make_pair_cols(64, 64);
+        agg->build_hash_set_with_selection(64);
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[32]);
+
+        agg->_hash_set_variant.convert_to_two_level(&state);
+        EXPECT_STREQ("phase2_slice_two_level", agg->_hash_set_variant.type_name());
+        agg->_group_by_columns = make_pair_cols(96, 32);
+        agg->build_hash_set(32);
+        EXPECT_EQ(128u, agg->_hash_set_variant.size());
+    }
+    {
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_set_variant.init(&state, AggHashSetVariant::Type::phase1_slice_two_level, &stats);
+        auto make_pair_cols = [](int begin, int n) {
+            Columns cols;
+            make_string_int_rows(id_range(begin, begin + n), &cols);
+            return cols;
+        };
+        config::agg_prefetch_l2_ratio = 1e9;
+        agg->_group_by_columns = make_pair_cols(0, 32);
+        agg->build_hash_set_with_new_keys(32);
+        EXPECT_EQ(32u, agg->_hash_set_variant.size());
+
+        config::agg_prefetch_l2_ratio = 0.0;
+        config::agg_hash_map_prefetch_dist = 16;
+        agg->_group_by_columns = make_pair_cols(16, 48);
+        agg->build_hash_set_with_new_keys(48);
+        EXPECT_EQ(64u, agg->_hash_set_variant.size());
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[16]);
+    }
+}
+
+// Exercises AggHashMapWithOneStringKey, AggHashMapWithOneNullableStringKey (compute_agg_through_null_data
+// with mark_null_key, process_limit, fill_not_found, and allocate), and AggHashMapWithSerializedKey
+// per-row fallback through Aggregator::build_hash_map*.
+TEST(SliceWithHash32Test, AggregatorStringHashMapNullLimitSelectionAndByRows) {
+    constexpr size_t kChunkSize = 128;
+    const double saved_ratio = config::agg_prefetch_l2_ratio;
+    DeferOp restore([&]() { config::agg_prefetch_l2_ratio = saved_ratio; });
+
+    RuntimeState state;
+    RuntimeProfile profile("AggregatorStringHashMapNullLimitSelectionAndByRows");
+    AggStatistics stats(&profile);
+
+    // 1. OneStringAggHashMap: prefetch + noprefetch across build, selection, selection+alloc, and shared limit.
+    {
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_map_variant.init(&state, AggHashMapVariant::Type::phase1_string, &stats);
+
+        config::agg_prefetch_l2_ratio = 0.0;
+        agg->_group_by_columns = {make_binary_col(0, 32, false)};
+        agg->build_hash_map(32);
+        EXPECT_EQ(32u, agg->_hash_map_variant.size());
+
+        agg->_group_by_columns = {make_binary_col(16, 32, true)};
+        agg->build_hash_map(32);
+        EXPECT_EQ(48u, agg->_hash_map_variant.size());
+
+        config::agg_prefetch_l2_ratio = 1e9;
+        agg->_group_by_columns = {make_binary_col(32, 32, false)};
+        agg->build_hash_map_with_selection(32);
+        EXPECT_EQ(0, agg->_streaming_selection[0]);
+        EXPECT_EQ(1, agg->_streaming_selection[16]);
+
+        agg->_group_by_columns = {make_binary_col(40, 24, false)};
+        agg->build_hash_map_with_selection_and_allocation(24);
+        EXPECT_EQ(64u, agg->_hash_map_variant.size());
+
+        agg->_limit = 68;
+        std::atomic<int64_t> countdown{10};
+        agg->_group_by_columns = {make_binary_col(60, 16, true)};
+        agg->_build_hash_map_with_shared_limit(16, countdown);
+        EXPECT_EQ(68u, agg->_hash_map_variant.size());
+        EXPECT_EQ(0, agg->_streaming_selection[0]);  // existing key 60
+        EXPECT_EQ(0, agg->_streaming_selection[4]);  // newly admitted key 64
+        EXPECT_EQ(1, agg->_streaming_selection[15]); // past limit
+    }
+
+    // 2. NullOneStringAggHashMap with NULLs (compute_agg_through_null_data):
+    //    (a) marking_new_groups (HTBuildOp::mark_null_key = true)
+    {
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_map_variant.init(&state, AggHashMapVariant::Type::phase1_null_string, &stats);
+        agg->_num_first_value_only_funcs = 1;
+        agg->_group_by_columns = {make_nullable_binary_col(0, 16, true, false)};
+        agg->build_hash_map(16);
+        EXPECT_TRUE(agg->_new_group_selection_ready);
+        // Aggregator flips mark=1 -> selection=0 (selected for first-value-only functions).
+        EXPECT_EQ(0, agg->_new_group_selection[0]); // first NULL created null group
+        EXPECT_EQ(1, agg->_new_group_selection[4]); // repeat NULL did not create new group
+        EXPECT_EQ(0, agg->_new_group_selection[1]); // first non-null created group
+        EXPECT_EQ(13u, agg->_hash_map_variant.size());
+    }
+
+    //    (b) process_limit + fill_not_found + allocate through compute_agg_through_null_data
+    {
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_map_variant.init(&state, AggHashMapVariant::Type::phase1_null_string, &stats);
+        agg->_limit = 4;
+        std::atomic<int64_t> countdown{10};
+        // Rows: 0=NULL, 1=k1, 2=k2, 3=k3, 4=NULL, 5=k5, 6=k6, 7=k7 (6 distinct non-nulls, limit=4)
+        agg->_group_by_columns = {make_nullable_binary_col(0, 12, true, false)};
+        agg->_build_hash_map_with_shared_limit(12, countdown);
+        EXPECT_EQ(5u, agg->_hash_map_variant.size());
+        EXPECT_EQ(0, agg->_streaming_selection[0]);  // NULL handled via null_key_data
+        EXPECT_EQ(0, agg->_streaming_selection[1]);  // inserted within limit
+        EXPECT_EQ(1, agg->_streaming_selection[11]); // past limit -> not found
+
+        // Selection-only probe on nullable column with NULLs (covers fill_not_found branch).
+        agg->_group_by_columns = {make_nullable_binary_col(0, 12, true, true)};
+        agg->build_hash_map_with_selection(12);
+        EXPECT_EQ(0, agg->_streaming_selection[0]);  // NULL
+        EXPECT_EQ(0, agg->_streaming_selection[1]);  // found
+        EXPECT_EQ(1, agg->_streaming_selection[11]); // not found
+
+        // Selection + allocation on nullable column with NULLs.
+        agg->_group_by_columns = {make_nullable_binary_col(0, 12, true, false)};
+        agg->build_hash_map_with_selection_and_allocation(12);
+        EXPECT_EQ(10u, agg->_hash_map_variant.size());
+    }
+
+    // 3. SerializedKeyAggHashMap per-row fallback via Aggregator (exercises 4-arg make_agg_slice_key).
+    {
+        auto agg = make_slice_test_aggregator(&state, &profile, &stats, kChunkSize);
+        agg->_hash_map_variant.init(&state, AggHashMapVariant::Type::phase1_slice, &stats);
+        auto& ser_map = *std::get<std::unique_ptr<SerializedKeyAggHashMap<PhmapSeed1>>>(
+                agg->_hash_map_variant.hash_map_with_key);
+        ser_map.key_buffer.set_max_batch_bytes_for_test(16);
+        Columns cols;
+        make_string_int_rows(id_range(0, 16), &cols);
+        agg->_group_by_columns = std::move(cols);
+        agg->build_hash_map(16);
+        EXPECT_FALSE(ser_map.key_buffer.batched());
+        EXPECT_EQ(16u, agg->_hash_map_variant.size());
+    }
+}
+
+// Verifies make_agg_slice_key's escaped materialization (length header + payload copy) and reset_agg_escape_pool
+// using a small kEscape threshold without allocating 4 GiB.
+TEST(SliceWithHash32Test, MakeAggSliceKeyEscapePathAndResetPool) {
+    MemPool scratch;
+    const std::string short_val = "short";
+    const SmallEscapeKey short_key = make_agg_slice_key<SmallEscapeKey>(Slice(short_val), &scratch);
+    EXPECT_EQ(short_val.data(), short_key.data);
+    EXPECT_EQ(short_val.size(), short_key.size);
+    EXPECT_EQ(0, scratch.total_reserved_bytes());
+
+    const std::string long_val = "0123456789abcdef_escaped_payload";
+    ASSERT_GE(long_val.size(), SmallEscapeKey::kEscape);
+    const SmallEscapeKey escaped = make_agg_slice_key<SmallEscapeKey>(Slice(long_val), &scratch);
+    EXPECT_EQ(SmallEscapeKey::kEscape, escaped.size);
+    EXPECT_NE(long_val.data(), escaped.data);
+    EXPECT_EQ(long_val.size(), escaped.real_size());
+    EXPECT_EQ(Slice(long_val), escaped.slice());
+    EXPECT_EQ(SmallEscapeKey::hash_of(Slice(long_val)), escaped.hash);
+    EXPECT_GT(scratch.total_reserved_bytes(), 0);
+
+    // Direct 4-arg call for both non-escaped and escaped sizes.
+    const SmallEscapeKey direct_short =
+            make_agg_slice_key<SmallEscapeKey>(short_val.data(), short_val.size(), short_key.hash, &scratch);
+    EXPECT_EQ(short_val.data(), direct_short.data);
+    EXPECT_EQ(short_val.size(), direct_short.size);
+
+    reset_agg_escape_pool(&scratch);
+    EXPECT_EQ(0, scratch.total_reserved_bytes());
 }
 
 } // namespace starrocks
