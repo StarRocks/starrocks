@@ -231,11 +231,7 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.thrift.TFileScanType;
-<<<<<<< HEAD
-=======
 import com.starrocks.thrift.TFunctionBinaryType;
-import com.starrocks.thrift.TKeyRange;
->>>>>>> b9c36f5 ([BugFix] Reject column_size and column_compressed_size without the [_META_] hint (#88682))
 import com.starrocks.thrift.TPartitionType;
 import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.type.Type;
