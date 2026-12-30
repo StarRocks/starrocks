@@ -125,8 +125,8 @@ TEST_F(AggregateDistinctLimitTest, PreCacheSinksKeepEveryKeyOfTheirTablet) {
             const bool pre_cache = mode == AM_BLOCKING_PRE_CACHE;
             SCOPED_TRACE(pre_cache ? "pre-cache" : "post-cache");
             auto factory = blocking_sink_factory(/*limit=*/2, share_limit);
-            auto aggregators =
-                    std::static_pointer_cast<AggregateDistinctBlockingSinkOperatorFactory>(factory)->aggregator_factory();
+            auto aggregators = std::static_pointer_cast<AggregateDistinctBlockingSinkOperatorFactory>(factory)
+                                       ->aggregator_factory();
             aggregators->set_aggr_mode(mode);
             auto first = prepared(factory->create(/*dop=*/2, /*driver_sequence=*/0));
             auto second = prepared(factory->create(/*dop=*/2, /*driver_sequence=*/1));
@@ -141,7 +141,8 @@ TEST_F(AggregateDistinctLimitTest, PreCacheSinksKeepEveryKeyOfTheirTablet) {
 
             ASSERT_OK(second->push_chunk(_state, chunk_of(1, 10)));
             EXPECT_EQ(!pre_cache && share_limit, second->is_finished());
-            EXPECT_EQ(size_t(pre_cache || !share_limit ? 1 : 0), aggregators->get_or_create(1)->hash_set_variant().size());
+            EXPECT_EQ(size_t(pre_cache || !share_limit ? 1 : 0),
+                      aggregators->get_or_create(1)->hash_set_variant().size());
         }
     }
 }
