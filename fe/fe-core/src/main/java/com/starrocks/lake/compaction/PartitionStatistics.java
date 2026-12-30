@@ -17,6 +17,8 @@ package com.starrocks.lake.compaction;
 
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.PartitionStatisticsPB;
 
 import javax.annotation.Nullable;
 
@@ -57,7 +59,7 @@ public class PartitionStatistics {
 
     public PartitionStatistics(PartitionIdentifier partition) {
         this.partition = partition;
-        this.compactionVersion = new PartitionVersion(0 /* version */, System.currentTimeMillis() /* createTime */);
+        this.compactionVersion = new PartitionVersion(PartitionVersion.INITIAL_VERSION, System.currentTimeMillis());
         this.nextCompactionTime = 0;
         this.punishFactor = 1;
     }
@@ -162,5 +164,48 @@ public class PartitionStatistics {
     @Override
     public String toString() {
         return new Gson().toJson(this);
+    }
+
+    public PartitionStatisticsPB toProto() {
+        PartitionStatisticsPB.Builder builder = PartitionStatisticsPB.newBuilder();
+        if (partition != null) {
+            builder.setPartition(partition.toProto());
+        }
+        if (compactionVersion != null) {
+            builder.setCompactionVersion(compactionVersion.toProto());
+        }
+        if (currentVersion != null) {
+            builder.setCurrentVersion(currentVersion.toProto());
+        }
+        builder.setNextCompactionTime(nextCompactionTime);
+        if (compactionScore != null) {
+            builder.setCompactionScore(compactionScore.toProto());
+        }
+        if (priority != null) {
+            builder.setPriority(ProtoEnums.toProto(priority, PartitionStatisticsPB.Priority.class));
+        }
+        return builder.build();
+    }
+
+    public static PartitionStatistics fromProto(PartitionStatisticsPB pb) {
+        PartitionStatistics result = new PartitionStatistics(
+                pb.hasPartition() ? PartitionIdentifier.fromProto(pb.getPartition()) : null);
+        if (pb.hasCompactionVersion()) {
+            result.compactionVersion = PartitionVersion.fromProto(pb.getCompactionVersion());
+        }
+        if (pb.hasCurrentVersion()) {
+            result.currentVersion = PartitionVersion.fromProto(pb.getCurrentVersion());
+        }
+        if (pb.hasNextCompactionTime()) {
+            result.nextCompactionTime = pb.getNextCompactionTime();
+        }
+        if (pb.hasCompactionScore()) {
+            result.compactionScore = Quantiles.fromProto(pb.getCompactionScore());
+        }
+        if (pb.hasPriority()) {
+            result.priority = ProtoEnums.fromProto(pb.getPriority(), pb.getPriorityValue(),
+                    CompactionPriority.class, result.priority);
+        }
+        return result;
     }
 }

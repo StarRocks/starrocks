@@ -14,10 +14,15 @@
 
 package com.starrocks.load.loadv2;
 
+import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.persist.proto.BaseTableInfoTvrVersionRangePB;
+import com.starrocks.persist.proto.IVMCommittedTvrMapPB;
+import com.starrocks.persist.proto.IVMRefreshCommitInfoPB;
 
+import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -41,5 +46,33 @@ public class IVMRefreshCommitInfo {
 
     public Map<BaseTableInfo, TvrVersionRange> getCommittedTvrMap() {
         return committedTvrMap;
+    }
+
+    public IVMRefreshCommitInfoPB toProto() {
+        IVMRefreshCommitInfoPB.Builder builder = IVMRefreshCommitInfoPB.newBuilder();
+        if (committedTvrMap != null) {
+            IVMCommittedTvrMapPB.Builder map = IVMCommittedTvrMapPB.newBuilder();
+            // This map describes one committed refresh window. Dropping a single base would promote a partial window.
+            committedTvrMap.forEach((table, range) -> {
+                Preconditions.checkArgument(table != null && range != null, "missing base table or range for IVM refresh");
+                map.addValues(BaseTableInfoTvrVersionRangePB.newBuilder()
+                        .setBaseTable(table.toProto()).setRange(range.toProto()));
+            });
+            builder.setCommittedTvrMap(map);
+        }
+        return builder.build();
+    }
+
+    public static IVMRefreshCommitInfo fromProto(IVMRefreshCommitInfoPB pb) {
+        Map<BaseTableInfo, TvrVersionRange> map = null;
+        if (pb.hasCommittedTvrMap()) {
+            map = new HashMap<>();
+            for (BaseTableInfoTvrVersionRangePB entry : pb.getCommittedTvrMap().getValuesList()) {
+                Preconditions.checkArgument(entry.hasBaseTable() && entry.hasRange(),
+                        "missing base table or range for an IVM refresh window");
+                map.put(BaseTableInfo.fromProto(entry.getBaseTable()), TvrVersionRange.fromProto(entry.getRange()));
+            }
+        }
+        return new IVMRefreshCommitInfo(map);
     }
 }
