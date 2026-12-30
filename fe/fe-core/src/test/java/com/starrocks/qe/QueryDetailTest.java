@@ -459,8 +459,10 @@ public class QueryDetailTest {
         new StmtExecutor(connectContext, SqlParser.parse("SET enable_recursive_cte = true, enable_sql_digest = true",
                 sessionVariable).get(0)).execute();
         // The hint is no longer in effect when the statement is audited.
+        // cbo_use_lock_db: PlannerMetaLocker does not find temporary tables, so the default, planning off a copy of the
+        // tables, copies those of the CTE without their lock.
         String sql = "WITH RECURSIVE c AS (SELECT v FROM %s UNION ALL SELECT v + 1 FROM c WHERE v < 3) " +
-                "SELECT /*+ SET_VAR(enable_sql_digest = false) */ * FROM c";
+                "SELECT /*+ SET_VAR(enable_sql_digest = false, cbo_use_lock_db = true) */ * FROM c";
         StatementBase analyzed = SqlParser.parse(String.format(sql, "t"), sessionVariable).get(0);
         Analyzer.analyze(analyzed, connectContext);
         String digest = ConnectProcessor.computeStatementDigest(analyzed);
