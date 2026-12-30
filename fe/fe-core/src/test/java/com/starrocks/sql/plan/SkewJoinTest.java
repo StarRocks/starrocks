@@ -122,6 +122,32 @@ public class SkewJoinTest extends PlanTestBase {
     }
 
     @Test
+    public void testSkewJoinKeepsJoinWhenSaltTableElementTypeCannotBeUnnested() throws Exception {
+        // The salt table unnests ARRAY<skew value type>; for these types the join is kept as it is
+        starRocksAssert.withTable("create table skew_wide_tbl(k int, vb varbinary, d256 decimal(50, 5)) " +
+                "duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1');");
+        try {
+            String sqlPlan = getFragmentPlan("select count(*) from skew_wide_tbl a " +
+                    "join [skew|a.vb(X'01')] skew_wide_tbl b on a.vb = b.vb");
+            assertNotContains(sqlPlan, "rand_col");
+            assertNotContains(sqlPlan, "unnest");
+            assertCContains(sqlPlan, "equal join conjunct: 2: vb = 5: vb");
+
+            sqlPlan = getFragmentPlan("select count(*) from skew_wide_tbl a " +
+                    "join [skew|a.d256(1.5)] skew_wide_tbl b on a.d256 = b.d256");
+            assertNotContains(sqlPlan, "rand_col");
+            assertNotContains(sqlPlan, "unnest");
+            assertCContains(sqlPlan, "equal join conjunct: 3: d256 = 6: d256");
+
+            sqlPlan = getFragmentPlan("select count(*) from skew_wide_tbl a " +
+                    "join [skew|a.k(1)] skew_wide_tbl b on a.k = b.k");
+            assertCContains(sqlPlan, "rand_col");
+        } finally {
+            starRocksAssert.dropTable("skew_wide_tbl");
+        }
+    }
+
+    @Test
     public void testSkewJoin() throws Exception {
         String sql = "select v2, v5 from t0 join[skew|t0.v1(1,2)] t1 on v1 = v4 ";
         String sqlPlan = getFragmentPlan(sql);
