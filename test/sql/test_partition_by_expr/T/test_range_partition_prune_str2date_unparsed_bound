@@ -1,0 +1,23 @@
+-- name: test_range_partition_prune_str2date_unparsed_bound
+-- A bound that str2date() does not parse, such as one with a time part, is not mapped to a partition value. It
+-- compares as a string: '2024-01-02' sorts below '2024-01-02 00:00:00', so its partition must not be pruned, and the
+-- bound must not break planning next to a bound that is mapped.
+CREATE TABLE t_s2d_unparsed (
+        k1 int NOT NULL,
+        ds varchar(20) NULL
+)
+DUPLICATE KEY(k1)
+PARTITION BY RANGE(str2date(ds, '%Y-%m-%d'))
+(START ("2024-01-01") END ("2024-01-05") EVERY (INTERVAL 1 DAY))
+DISTRIBUTED BY HASH(k1) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+insert into t_s2d_unparsed values (1, '2024-01-01'), (2, '2024-01-02'), (3, '2024-01-03');
+select k1 from t_s2d_unparsed where ds < '2024-01-02 00:00:00' order by k1;
+select k1 from t_s2d_unparsed where ds <= '2024-01-02 00:00:00' order by k1;
+select k1 from t_s2d_unparsed where ds > '2024-01-02 00:00:00' order by k1;
+select k1 from t_s2d_unparsed where ds < '2024-01-03' and ds < '2024-01-02 00:00:00' order by k1;
+select k1 from t_s2d_unparsed where ds < '2024-01-03' and ds = '2024-01-02 00:00:00' order by k1;
+select k1 from t_s2d_unparsed where ds > '2024-01-01 00:00:00' and ds <= '2024-01-03' order by k1;
+-- a bound that str2date() parses still prunes
+select k1 from t_s2d_unparsed where ds < '2024-01-02' order by k1;
+function: assert_explain_contains("select k1 from t_s2d_unparsed where ds < '2024-01-02'", "partitions=1/4")
