@@ -41,6 +41,7 @@ subprojects {
         // var sync start
         set("antlr.version", "4.9.3")
         set("arrow.version", "18.0.0")
+        set("assertj.version", "3.27.7")
         set("async-profiler.version", "4.0")
         set("avro.version", "1.12.0")
         set("aws-v2-sdk.version", "2.42.1")
@@ -255,6 +256,7 @@ subprojects {
             implementation("org.apache.spark:spark-sql_2.12:${project.ext["spark.version"]}")
             implementation("org.apache.thrift:libthrift:${project.ext["thrift.version"]}")
             implementation("org.apache.velocity:velocity-engine-core:2.4.1")
+            implementation("org.assertj:assertj-core:${project.ext["assertj.version"]}")
             implementation("org.bouncycastle:bcpkix-jdk18on:${project.ext["bouncycastle.version"]}")
             implementation("org.bouncycastle:bcprov-jdk18on:${project.ext["bouncycastle.version"]}")
             implementation("org.bouncycastle:bcutil-jdk18on:${project.ext["bouncycastle.version"]}")
