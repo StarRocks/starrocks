@@ -140,6 +140,17 @@ public class LargeInPredicateToJoinRule extends TransformationRule {
                     analysis.largeInPredicates.size());
         }
 
+        // The rewrite replaces the IN by a semi / anti join, so it must be a conjunct of the filter (inside
+        // IS NULL, CASE, CAST, ... it cannot be stripped and the rule would fire on its own output again), and
+        // its left side becomes the join key, so it must read a column.
+        ScalarOperator largeIn = analysis.largeInPredicates.get(0);
+        if (!Utils.extractConjuncts(predicate).contains(largeIn)) {
+            throw new LargeInPredicateException("LargeInPredicate is only supported as a conjunct of a filter");
+        }
+        if (largeIn.getChild(0).getUsedColumns().isEmpty()) {
+            throw new LargeInPredicateException("LargeInPredicate does not support a constant on its left side");
+        }
+
         return true;
     }
 
