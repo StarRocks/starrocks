@@ -75,7 +75,19 @@ OpFactories maybe_interpolate_local_passthrough_exchange_impl(PipelineBuilderCon
     // streams and produce one output stream piping into the sort operator.
     DCHECK(!pred_operators.empty() && pred_operators[0]->is_source());
     auto* source_op = context->source_operator(pred_operators);
-    if (!force && source_op->degree_of_parallelism() == num_receivers && !source_op->is_skewed()) {
+    // SCALE_ONCE keeps a source driver on one writer, so it needs as many source drivers as writers, and no skew. Without
+    // them some writers would stay idle: scale as SCALE does.
+    const bool scale_once = pass_through_type == LocalExchanger::PassThroughType::SCALE_ONCE &&
+                            source_op->degree_of_parallelism() == num_receivers && !source_op->is_skewed();
+    const bool enable_writer_scaling = (pass_through_type == LocalExchanger::PassThroughType::SCALE ||
+                                        pass_through_type == LocalExchanger::PassThroughType::SCALE_ONCE) &&
+                                       state->query_options().__isset.enable_connector_sink_writer_scaling &&
+                                       state->query_options().enable_connector_sink_writer_scaling;
+    // Writer scaling starts with one writer and adds more as data comes in, so it needs the exchange even when the DOP
+    // is the same on both sides.
+    const bool need_writer_scaling = enable_writer_scaling && num_receivers > 1;
+    if (!force && !need_writer_scaling && source_op->degree_of_parallelism() == num_receivers &&
+        !source_op->is_skewed()) {
         return pred_operators;
     }
 
@@ -96,10 +108,9 @@ OpFactories maybe_interpolate_local_passthrough_exchange_impl(PipelineBuilderCon
         local_exchange = std::make_shared<AdaptivePassthroughExchanger>(mem_mgr, local_exchange_source.get());
     } else if (pass_through_type == LocalExchanger::PassThroughType::RANDOM) {
         local_exchange = std::make_shared<RandomPassthroughExchanger>(mem_mgr, local_exchange_source.get());
-    } else if (state->query_options().__isset.enable_connector_sink_writer_scaling &&
-               state->query_options().enable_connector_sink_writer_scaling &&
-               pass_through_type == LocalExchanger::PassThroughType::SCALE) {
-        local_exchange = std::make_shared<ConnectorSinkPassthroughExchanger>(mem_mgr, local_exchange_source.get());
+    } else if (enable_writer_scaling) {
+        local_exchange =
+                std::make_shared<ConnectorSinkPassthroughExchanger>(mem_mgr, local_exchange_source.get(), scale_once);
     } else {
         local_exchange = std::make_shared<PassthroughExchanger>(mem_mgr, local_exchange_source.get());
     }
