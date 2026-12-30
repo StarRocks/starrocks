@@ -231,6 +231,7 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.thrift.TFileScanType;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.thrift.TPartitionType;
 import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.type.Type;
@@ -250,6 +251,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -271,6 +273,10 @@ import static com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.isColum
  */
 public class PlanFragmentBuilder {
     private static final Logger LOG = LogManager.getLogger(PlanFragmentBuilder.class);
+
+    // Aggregate functions that only a meta scan can answer.
+    private static final Set<String> META_SCAN_ONLY_FUNCTIONS = Set.of(
+            FunctionSet.FLAT_JSON_META, FunctionSet.COLUMN_SIZE, FunctionSet.COLUMN_COMPRESSED_SIZE);
 
     private static final Set<String> TABLES_USING_EXACT_DB_MATCH = Set.of(
             LoadsSystemTable.NAME,
@@ -2430,24 +2436,26 @@ public class PlanFragmentBuilder {
             }
 
             Map<ColumnRefOperator, CallOperator> aggregations = node.getAggregations();
-            // flat_json_meta has no backend implementation. It is a marker that
-            // PushDownFlatJsonMetaToMetaScanRule consumes, turning it into a meta-scan read; the rule only
-            // matches over a meta scan, which exists only when the queried table carries the [_META_] hint.
+            // These functions have no backend implementation. They are markers that PushDownFlatJsonMetaToMetaScanRule
+            // and PushDownAggToMetaScanRule consume, turning them into a meta-scan read; the rules only match over a
+            // meta scan, which exists only when the queried table carries the [_META_] hint.
             // A call still sitting here means the rewrite never fired, and letting it through buys nothing
             // but the same failure from a backend, reported as "Invalid agg function plan: flat_json_meta
             // with (arg type JSON, ...) backend [id=N]".
             for (CallOperator aggCall : aggregations.values()) {
-                if (FunctionSet.FLAT_JSON_META.equalsIgnoreCase(aggCall.getFnName())) {
-                    // The rule matches AGGR -> PROJECT -> META_SCAN and nothing else, so it also fails to
+                String fnName = aggCall.getFnName().toLowerCase(Locale.ROOT);
+                // A user-defined aggregate function can have the same name.
+                if (META_SCAN_ONLY_FUNCTIONS.contains(fnName)
+                        && aggCall.getFunction().getBinaryType() == TFunctionBinaryType.BUILTIN) {
+                    String example = "SELECT " + fnName + "(<" + (fnName.equals(FunctionSet.FLAT_JSON_META) ? "json " : "")
+                            + "column>) FROM <table>[_META_]";
+                    // The rules match AGGR -> PROJECT -> META_SCAN and nothing else, so they also fail to
                     // fire for a query that does carry the hint but wraps the meta scan in a shape the
-                    // rule cannot see through -- a join, for one. Telling that user to add a hint they
+                    // rules cannot see through -- a join, for one. Telling that user to add a hint they
                     // already wrote sends them looking in the wrong place.
                     throw new SemanticException(containsMetaScan(optExpr)
-                            ? "flat_json_meta is only supported directly over the meta scan of a single"
-                                    + " table, as in: SELECT flat_json_meta(<json column>) FROM"
-                                    + " <table>[_META_]"
-                            : "flat_json_meta requires the [_META_] hint on the queried table, for example:"
-                                    + " SELECT flat_json_meta(<json column>) FROM <table>[_META_]");
+                            ? fnName + " is only supported directly over the meta scan of a single table, as in: " + example
+                            : fnName + " requires the [_META_] hint on the queried table, for example: " + example);
                 }
             }
             List<ColumnRefOperator> groupBys = node.getGroupBys();
