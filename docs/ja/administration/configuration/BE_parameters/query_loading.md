@@ -229,6 +229,36 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: DISTINCT 集計の最終フェーズで、すべての入力が届いた後にハッシュセット全体を出力する代わりに、キーがハッシュセットに初めて挿入された時点でそのキーを出力するかどうか。集計に LIMIT や HAVING 述語がなく、Spill、Query Cache、バケット単位の処理を使用しない場合にのみ適用されます。実行中のクエリは開始時に読み取った値を使用します。有効な場合、その集計のクエリプロファイルに `OutputNewKeys: true` が表示されます。
 - 導入バージョン: -
 
+<<<<<<< StarRocks
+=======
+### streaming_agg_auto_grow_max_bytes
+
+- デフォルト: 67108864
+- タイプ: Long
+- 単位: Bytes
+- 変更可能: はい
+- 説明: ストリーミング事前集計の `auto` モードで、すべてのグループを格納するハッシュテーブルの推定サイズがこの値を下回る間、ハッシュテーブルは拡張を続けます。この制限は各 Pipeline Driver に適用されます。Chunk ごとに確認する推定値に対する制限であり、ハッシュテーブルのメモリのハードリミットではありません。状態のサイズが固定の集計関数（数値型の SUM など）にのみ適用されます。`67108864`（64 MB）より大きい値は `67108864` と同じ効果になります。`0` はこの拡張を無効にします。
+- 導入バージョン: -
+
+### enable_glm_lookup_http_fallback
+
+- デフォルト: true
+- タイプ: ブール
+- 単位: -
+- 変更可能: はい
+- 説明: GLM lookup 応答で HTTP fallback RPC を有効にするかどうかを制御します。ローリングアップグレードまたはダウングレード中は、すべての BE と CN ノードが `lookup_via_http` をサポートするまで無効のままにしてください。無効な場合、GLM lookup fetch は通常の `lookup` RPC を使用します。
+- 導入バージョン: -
+
+### enable_segment_replication_http_fallback
+
+- デフォルト: true
+- タイプ: ブール
+- 単位: -
+- 変更可能: はい
+- 説明: Segment Replication で HTTP fallback RPC を有効にするかどうかを制御します。ローリングアップグレードまたはダウングレード中は、参加するすべての BE ノードが `tablet_writer_add_segment_via_http` をサポートするまで無効のままにしてください。無効な場合、Segment Replication は通常の `tablet_writer_add_segment` RPC を使用します。
+- 導入バージョン: -
+
+>>>>>>> celerdata-enterprise
 ### enable_bitmap_index_memory_page_cache
 
 - デフォルト: true

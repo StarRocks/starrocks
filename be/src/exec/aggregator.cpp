@@ -162,6 +162,11 @@ bool AggrAutoContext::is_low_reduction(const size_t agg_count, const size_t chun
     return agg_count <= LowReduction * chunk_size;
 }
 
+bool AggrAutoContext::can_hold_all_groups(const size_t agg_count, const size_t chunk_size, const size_t ht_bytes,
+                                          const size_t max_ht_bytes) {
+    return ht_bytes * chunk_size < max_ht_bytes * agg_count;
+}
+
 Status init_udaf_context(const TFunction& fn, FunctionContext* context, bool use_cache = false,
                          bool* cache_hit_out = nullptr);
 
@@ -2140,15 +2145,17 @@ void Aggregator::convert_hash_set_to_chunk(int32_t chunk_size, ChunkPtr* chunk) 
     });
 }
 
+bool Aggregator::has_only_pod_states() const {
+    return std::all_of(_agg_functions.begin(), _agg_functions.end(), [](auto* func) { return func->is_pod_state(); });
+}
+
 void Aggregator::_release_agg_memory() {
     // If all function states are of POD type,
     // then we don't have to traverse the hash table to call destroy method.
     //
     SCOPED_THREAD_LOCAL_STATE_ALLOCATOR_SETTER(_allocator.get());
     _hash_map_variant.visit([&](auto& hash_map_with_key) {
-        bool skip_destroy = std::all_of(_agg_functions.begin(), _agg_functions.end(),
-                                        [](auto* func) { return func->is_pod_state(); });
-        if (hash_map_with_key != nullptr && !skip_destroy) {
+        if (hash_map_with_key != nullptr && !has_only_pod_states()) {
             auto null_data_ptr = hash_map_with_key->get_null_key_data();
             if (null_data_ptr != nullptr) {
                 for (int i = 0; i < _agg_functions.size(); i++) {

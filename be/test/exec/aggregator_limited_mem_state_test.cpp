@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <optional>
+#include <random>
 
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
@@ -27,6 +28,7 @@
 #include "exec/pipeline/aggregate/aggregate_distinct_streaming_sink_operator.h"
 #include "exec/pipeline/aggregate/aggregate_streaming_sink_operator.h"
 #include "exec/sorted_streaming_aggregator.h"
+#include "exprs/agg/aggregate_factory.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
@@ -652,4 +654,355 @@ TEST_F(ForcePreaggReductionHandoffTest, distinct_sink_hands_off_only_on_poor_red
     EXPECT_EQ(1, sink->_hash_table_hand_off_counter->value());
 }
 
+<<<<<<< HEAD
+=======
+TEST_F(StreamingAggSinkExecuteModeTest,
+       selective_preaggregation_reuses_precomputed_zero_count_and_dispatches_all_branches) {
+    auto aggregator_factory = std::make_shared<AggregatorFactory>(_tnode);
+    AggregateStreamingSinkOperatorFactory factory(1, 1, aggregator_factory, _no_runtime_filters);
+    auto op = factory.create(1, 0);
+    auto* sink = static_cast<AggregateStreamingSinkOperator*>(op.get());
+    auto aggregator = aggregator_factory->get_or_create(0);
+
+    aggregator->_agg_stat = &_agg_stat;
+    aggregator->_hash_map_variant.init(&_state, AggHashMapVariant::Type::phase1_int32, &_agg_stat);
+    aggregator->_limited_buffer =
+            std::make_unique<LimitedPipelineChunkBuffer<AggStatistics>>(&_agg_stat, 1, 64 * 1024 * 1024, 4096 * 4);
+
+    SlotDescriptor slot_desc(1, "k", TypeDescriptor(TYPE_INT));
+    TTupleDescriptor ttuple;
+    ttuple.__set_id(1);
+    TupleDescriptor tuple_desc(ttuple);
+    tuple_desc.add_slot(&slot_desc);
+    aggregator->_intermediate_tuple_desc = &tuple_desc;
+    aggregator->_group_by_types = {{TypeDescriptor(TYPE_INT), false}};
+
+    auto make_chunk = [&]() {
+        auto col = Int32Column::create();
+        col->append(10);
+        col->append(20);
+        col->append(30);
+        col->append(40);
+        aggregator->_group_by_columns = {col};
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(col, 1);
+        return chunk;
+    };
+
+    // 1. All misses (_streaming_selection = {1, 1, 1, 1}, precomputed = 0u)
+    aggregator->_streaming_selection.assign({1, 1, 1, 1});
+    ASSERT_TRUE(sink->_push_chunk_by_selective_preaggregation(make_chunk(), 4, false, 0u).ok());
+    ASSERT_FALSE(aggregator->is_chunk_buffer_empty());
+    auto out_all_miss = aggregator->poll_chunk_buffer();
+    ASSERT_NE(nullptr, out_all_miss);
+    EXPECT_EQ(4u, out_all_miss->num_rows());
+    EXPECT_TRUE(aggregator->is_chunk_buffer_empty());
+
+    // 2. All hits (_streaming_selection = {0, 0, 0, 0}, precomputed = 4u)
+    aggregator->_streaming_selection.assign({0, 0, 0, 0});
+    ASSERT_TRUE(sink->_push_chunk_by_selective_preaggregation(make_chunk(), 4, false, 4u).ok());
+    EXPECT_TRUE(aggregator->is_chunk_buffer_empty());
+
+    // 3. Mixed hits/misses (_streaming_selection = {0, 1, 0, 1}, precomputed = 2u and default std::nullopt)
+    for (std::optional<size_t> precomputed : {std::optional<size_t>(2u), std::optional<size_t>(std::nullopt)}) {
+        aggregator->_streaming_selection.assign({0, 1, 0, 1});
+        ASSERT_TRUE(sink->_push_chunk_by_selective_preaggregation(make_chunk(), 4, false, precomputed).ok());
+        ASSERT_FALSE(aggregator->is_chunk_buffer_empty());
+        auto out_mixed = aggregator->poll_chunk_buffer();
+        ASSERT_NE(nullptr, out_mixed);
+        ASSERT_EQ(2u, out_mixed->num_rows());
+        const auto* out_col = down_cast<const Int32Column*>(out_mixed->get_column_by_slot_id(1).get());
+        EXPECT_EQ(20, out_col->get_data()[0]);
+        EXPECT_EQ(40, out_col->get_data()[1]);
+    }
+}
+
+TEST_F(StreamingAggSinkExecuteModeTest,
+       sorted_streaming_build_group_by_columns_precomputes_selected_and_short_circuits_empty) {
+    SortedStreamingAggregator aggregator(convert_to_aggregator_params(_tnode));
+    aggregator._agg_stat = &_agg_stat;
+    aggregator._cmp_vector = {0, 0, 0, 0};
+
+    auto col0 = Int32Column::create();
+    col0->append(10);
+    col0->append(20);
+    col0->append(30);
+    col0->append(40);
+
+    auto col1_data = Int64Column::create();
+    col1_data->append(100);
+    col1_data->append(200);
+    col1_data->append(300);
+    col1_data->append(400);
+    auto col1_null = NullColumn::create();
+    col1_null->append(0);
+    col1_null->append(1);
+    col1_null->append(1);
+    col1_null->append(0);
+    auto col1 = NullableColumn::create(std::move(col1_data), std::move(col1_null));
+
+    aggregator._group_by_columns = {col0, col1};
+
+    // Mixed selection (selector[i] == 0 means selected under PositiveSelect = false)
+    Filter mixed_selector = {0, 1, 0, 1};
+    MutableColumns out_cols;
+    out_cols.emplace_back(Int32Column::create());
+    out_cols.emplace_back(NullableColumn::create(Int64Column::create(), NullColumn::create()));
+
+    ASSERT_TRUE(aggregator._build_group_by_columns(4, mixed_selector, out_cols).ok());
+    ASSERT_EQ(2u, out_cols[0]->size());
+    ASSERT_EQ(2u, out_cols[1]->size());
+    const auto* out_col0 = down_cast<const Int32Column*>(out_cols[0].get());
+    EXPECT_EQ(10, out_col0->get_data()[0]);
+    EXPECT_EQ(30, out_col0->get_data()[1]);
+    const auto* out_col1 = down_cast<const NullableColumn*>(out_cols[1].get());
+    const auto* out_col1_data = down_cast<const Int64Column*>(out_col1->data_column().get());
+    EXPECT_EQ(100, out_col1_data->get_data()[0]);
+    EXPECT_EQ(300, out_col1_data->get_data()[1]);
+    EXPECT_FALSE(out_col1->is_null(0));
+    EXPECT_TRUE(out_col1->is_null(1));
+
+    // Empty selection (selector = {1, 1, 1, 1} -> selected_count == 0 under PositiveSelect = false).
+    // Place a nullptr sentinel in _group_by_columns to verify that _build_group_by_columns short-circuits
+    // before entering the per-column loop when selected_count == 0.
+    Filter none_selector = {1, 1, 1, 1};
+    aggregator._group_by_columns = {nullptr, nullptr};
+    ASSERT_TRUE(aggregator._build_group_by_columns(4, none_selector, out_cols).ok());
+    EXPECT_EQ(2u, out_cols[0]->size());
+    EXPECT_EQ(2u, out_cols[1]->size());
+}
+
+// Drives the AUTO mode with generated keys and checks how many rows it sends downstream unaggregated, and how large the
+// hash table gets.
+class AutoPreaggTest : public StreamingAggSinkExecuteModeTest {
+protected:
+    static constexpr size_t kChunkSize = 4096;
+    static constexpr int64_t kMaxHtSize = AggrAutoContext::MaxHtSize;
+
+    struct Result {
+        double passed_ratio;
+        size_t groups;
+        int64_t ht_bytes;
+        // Under a memory budget: how many tables were handed to the source, and the rows sent downstream in all.
+        size_t hand_offs;
+        double output_ratio;
+        int64_t grow_chunks;
+    };
+
+    // `state_bytes`: the size of a group's key and states in the table. `func`: only its kind of state matters, it is not
+    // computed. `budget`: if not 0, runs in LIMITED_MEM mode with this many bytes.
+    template <typename NextKey>
+    Result run(size_t num_chunks, NextKey&& next_key, size_t state_bytes = 64, const AggregateFunction* func = nullptr,
+               size_t budget = 0) {
+        auto aggregator_factory = std::make_shared<AggregatorFactory>(_tnode);
+        AggregateStreamingSinkOperatorFactory factory(1, 1, aggregator_factory, _no_runtime_filters);
+        auto op = factory.create(1, 0);
+        auto aggregator = aggregator_factory->get_or_create(0);
+        auto* sink = static_cast<AggregateStreamingSinkOperator*>(op.get());
+
+        // The aggregator is not prepared (see the base class), so set what the hash map and the streaming output read.
+        aggregator->_state = &_state;
+        aggregator->_agg_stat = &_agg_stat;
+        aggregator->_mem_pool = std::make_unique<MemPool>();
+        aggregator->_tmp_agg_states.resize(kChunkSize);
+        // The default is the key and a few decimal sums. The states are most of the table's memory, which the reduction
+        // checks look at.
+        aggregator->_agg_states_total_size = state_bytes;
+        aggregator->_state_allocator.aggregate_key_size = aggregator->_agg_states_total_size;
+        aggregator->_state_allocator.pool = aggregator->_mem_pool.get();
+        aggregator->_hash_map_variant.init(&_state, AggHashMapVariant::Type::phase1_int32, &_agg_stat);
+        aggregator->_limited_buffer =
+                std::make_unique<LimitedPipelineChunkBuffer<AggStatistics>>(&_agg_stat, 1, 64 * 1024 * 1024, 4096 * 4);
+        SlotDescriptor slot_desc(1, "k", TypeDescriptor(TYPE_INT));
+        TTupleDescriptor ttuple;
+        ttuple.__set_id(1);
+        TupleDescriptor tuple_desc(ttuple);
+        tuple_desc.add_slot(&slot_desc);
+        aggregator->_intermediate_tuple_desc = &tuple_desc;
+        aggregator->_group_by_types = {{TypeDescriptor(TYPE_INT), false}};
+        aggregator->_group_by_expr_ctxs.push_back(nullptr);
+        if (func != nullptr) {
+            aggregator->_agg_functions.push_back(func);
+        }
+        DeferOp clear_exprs([&] {
+            aggregator->_group_by_expr_ctxs.clear();
+            aggregator->_agg_functions.clear();
+        });
+
+        sink->_auto_grow_chunk_counter = ADD_COUNTER(&_profile, "AutoGrowChunkCount", TUnit::UNIT);
+        COUNTER_SET(sink->_auto_grow_chunk_counter, static_cast<int64_t>(0));
+        if (budget > 0) {
+            aggregator->streaming_preaggregation_mode() = TStreamingPreaggregationMode::LIMITED_MEM;
+            sink->_limited_mem_state.limited_memory_size = budget;
+        }
+
+        size_t passed_rows = 0;
+        size_t hand_offs = 0;
+        size_t handed_off_groups = 0;
+        for (size_t i = 0; i < num_chunks; ++i) {
+            auto col = Int32Column::create();
+            for (size_t j = 0; j < kChunkSize; ++j) {
+                col->append(next_key());
+            }
+            aggregator->_group_by_columns = {col};
+            auto chunk = std::make_shared<Chunk>();
+            chunk->append_column(std::move(col), 1);
+            aggregator->update_num_input_rows(kChunkSize);
+            if (budget > 0) {
+                CHECK_OK(sink->_push_chunk_by_limited_memory(&_state, chunk, kChunkSize));
+            } else {
+                CHECK_OK(sink->_push_chunk_by_auto(&_state, chunk, kChunkSize));
+            }
+            while (!aggregator->is_chunk_buffer_empty()) {
+                passed_rows += aggregator->poll_chunk_buffer()->num_rows();
+            }
+            if (aggregator->is_streaming_all_states()) {
+                // The source sends all the groups downstream and starts a new table, see Aggregator::reset_state().
+                hand_offs++;
+                handed_off_groups += aggregator->hash_map_variant().size();
+                aggregator->_hash_map_variant.init(&_state, AggHashMapVariant::Type::phase1_int32, &_agg_stat);
+                aggregator->_mem_pool->free_all();
+                aggregator->_state_allocator.reset();
+                aggregator->_num_input_rows = 0;
+                aggregator->_num_rows_returned = 0;
+                aggregator->set_streaming_all_states(false);
+            }
+        }
+        // Without a hand-off the final size of the table is also its largest.
+        const size_t groups = aggregator->hash_map_variant().size();
+        const double input_rows = num_chunks * kChunkSize;
+        return {passed_rows / input_rows,
+                groups,
+                aggregator->memory_usage(),
+                hand_offs,
+                (passed_rows + handed_off_groups + groups) / input_rows,
+                COUNTER_VALUE(sink->_auto_grow_chunk_counter)};
+    }
+
+    std::mt19937 _rand{42};
+};
+
+// All the groups fit in the table, but its size reaches the first reduction checks while most rows are still new groups.
+// AUTO must not give up on them.
+TEST_F(AutoPreaggTest, keeps_growing_while_all_groups_fit) {
+    constexpr int32_t kGroups = 400000;
+    auto r = run(2000, [&] { return static_cast<int32_t>(_rand() % kGroups); });
+    EXPECT_LT(r.passed_ratio, 0.1);
+    EXPECT_EQ(kGroups, r.groups);
+    EXPECT_LT(r.ht_bytes, kMaxHtSize);
+    EXPECT_GT(r.grow_chunks, 0);
+}
+
+// The groups fit in the table, but a state that allocates outside of it can hold any amount of memory, and may not even
+// reduce the data (array_agg), so the size of the table tells nothing.
+TEST_F(AutoPreaggTest, does_not_grow_for_states_outside_the_table) {
+    const auto* max_varchar = get_aggregate_function("max", TYPE_VARCHAR, TYPE_VARCHAR, false);
+    ASSERT_FALSE(max_varchar->is_pod_state());
+    auto r = run(
+            400, [&] { return static_cast<int32_t>(_rand() % 400000); }, 64, max_varchar);
+    EXPECT_GT(r.passed_ratio, 0.9);
+    EXPECT_LT(r.ht_bytes, kMaxHtSize / 8);
+}
+
+// With wide states a few chunks of new groups fill the limit, so the estimate must be checked again for every chunk: the
+// second chunk hits half of the groups, all the later ones bring only new groups.
+TEST_F(AutoPreaggTest, checks_every_chunk_while_growing) {
+    constexpr int32_t kRows = kChunkSize;
+    int32_t next = 0;
+    auto r = run(
+            50,
+            [&] {
+                const int32_t row = next++;
+                return row / kRows == 1 && row % 2 == 0 ? row - kRows : row;
+            },
+            4096);
+    EXPECT_GT(r.passed_ratio, 0.9);
+    EXPECT_LT(r.ht_bytes, kMaxHtSize / 2);
+}
+
+// Aggregation cannot reduce unique keys: pass them through and keep the table small.
+TEST_F(AutoPreaggTest, passes_unique_keys_through) {
+    int32_t next = 0;
+    auto r = run(400, [&] { return next++; });
+    EXPECT_GT(r.passed_ratio, 0.9);
+    EXPECT_LT(r.ht_bytes, kMaxHtSize / 8);
+}
+
+// Too many groups for the table: growing it would cost memory and still miss most rows.
+TEST_F(AutoPreaggTest, does_not_grow_for_groups_that_cannot_fit) {
+    auto r = run(400, [&] { return static_cast<int32_t>(_rand() % 20000000); });
+    EXPECT_GT(r.passed_ratio, 0.9);
+    EXPECT_LT(r.ht_bytes, kMaxHtSize / 8);
+}
+
+// A few hot keys among unique ones: the hit rate does not rise as the table grows, so it must stop well below the limit,
+// while the hot keys are still aggregated.
+TEST_F(AutoPreaggTest, stops_growing_when_hit_rate_does_not_rise) {
+    int32_t next = 1000;
+    auto r = run(600, [&] { return _rand() % 10 < 3 ? static_cast<int32_t>(_rand() % 1000) : next++; });
+    EXPECT_LT(r.passed_ratio, 0.75);
+    EXPECT_LT(r.ht_bytes, kMaxHtSize / 2);
+}
+
+// In LIMITED_MEM mode the table is handed to the source at the budget. A table with all the groups is larger than that
+// here, so it must not grow towards it: keep a small table that aggregates a part of the rows.
+TEST_F(AutoPreaggTest, does_not_grow_for_groups_over_the_budget) {
+    auto r = run(
+            1000, [&] { return static_cast<int32_t>(_rand() % 100000); }, 64, nullptr, 4 * 1024 * 1024);
+    EXPECT_EQ(0, r.hand_offs);
+    EXPECT_LT(r.output_ratio, 0.8);
+}
+
+// With a budget that all the groups fit in, LIMITED_MEM grows the table like AUTO.
+TEST_F(AutoPreaggTest, keeps_growing_while_all_groups_fit_in_the_budget) {
+    auto r = run(
+            1000, [&] { return static_cast<int32_t>(_rand() % 100000); }, 64, nullptr, 16 * 1024 * 1024);
+    EXPECT_EQ(0, r.hand_offs);
+    EXPECT_LT(r.output_ratio, 0.1);
+}
+
+// The groups fit in 64 MB but not in the configured size, or the growth is off: pass the rows through.
+TEST_F(AutoPreaggTest, config_limits_the_growth) {
+    const auto old = config::streaming_agg_auto_grow_max_bytes;
+    DeferOp restore([&] { config::streaming_agg_auto_grow_max_bytes = old; });
+    for (int64_t max_bytes : {int64_t{16 * 1024 * 1024}, int64_t{0}, int64_t{-1}}) {
+        SCOPED_TRACE(max_bytes);
+        config::streaming_agg_auto_grow_max_bytes = max_bytes;
+        auto r = run(400, [&] { return static_cast<int32_t>(_rand() % 400000); });
+        EXPECT_GT(r.passed_ratio, 0.9);
+        EXPECT_LT(r.ht_bytes, kMaxHtSize / 8);
+        if (max_bytes <= 0) {
+            EXPECT_EQ(0, r.grow_chunks);
+        }
+    }
+}
+
+// The keys repeat after the table grew, which leads to PREAGG, and then turn unique. PREAGG checks neither the hit rate
+// nor the size, so the table grows until PREAGG ends, but no longer.
+TEST_F(AutoPreaggTest, stops_growing_after_preagg_when_keys_turn_unique) {
+    constexpr size_t kChunks = 150;
+    // Chunk 0 fills the table, half of the rows of chunk 1 are new groups, chunks 2 to 6 repeat chunk 1.
+    auto make_keys = [] {
+        return [row = int32_t{0}]() mutable {
+            const int32_t chunk = row / kChunkSize;
+            const int32_t pos = row % kChunkSize;
+            row++;
+            return chunk >= 1 && chunk <= 6 ? static_cast<int32_t>(kChunkSize / 2) + pos : chunk * 10000 + pos;
+        };
+    };
+    constexpr size_t kGroupsBefore = kChunkSize + kChunkSize / 2;
+    auto r = run(kChunks, make_keys(), 256);
+    EXPECT_EQ(1, r.grow_chunks);
+    EXPECT_EQ(kGroupsBefore + (AggrAutoContext::PreaggLimit + 1) * kChunkSize, r.groups);
+
+    // Without the growth the hit rate stays at a half, and the unique keys do not get into the table.
+    const auto old = config::streaming_agg_auto_grow_max_bytes;
+    DeferOp restore([&] { config::streaming_agg_auto_grow_max_bytes = old; });
+    config::streaming_agg_auto_grow_max_bytes = 0;
+    r = run(kChunks, make_keys(), 256);
+    EXPECT_EQ(0, r.grow_chunks);
+    EXPECT_EQ(kChunkSize, r.groups);
+}
+
+>>>>>>> a1429681de9 ([Enhancement][RB-3329] Keep growing the auto pre-aggregation table while all groups fit (#75855))
 } // namespace starrocks::pipeline
