@@ -80,7 +80,7 @@ import Beta from '../../_assets/commonMarkdown/_beta.mdx'
 
 ## Experimental native GEO value columns
 
-On test clusters with `enable_experimental_geo_table` enabled, nullable `GEOGRAPHY` and `GEOMETRY` value columns support `REPLACE` and `REPLACE_IF_NOT_NULL`. `REPLACE` takes the latest value, including SQL NULL. `REPLACE_IF_NOT_NULL` takes the latest non-NULL value. A spatial EMPTY value is non-NULL. See [CREATE TABLE](../../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#experimental-native-geo-columns) for supported column definitions.
+On test clusters with `enable_experimental_geo_table` enabled, `GEOGRAPHY` and `GEOMETRY` value columns support `REPLACE` and `REPLACE_IF_NOT_NULL` in `CREATE TABLE`. `REPLACE` takes the latest value, including SQL NULL on nullable columns, and supports `NOT NULL`. `REPLACE_IF_NOT_NULL` takes the latest non-NULL value and makes the column nullable. A spatial EMPTY value is non-NULL. See [CREATE TABLE](../../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#experimental-native-geo-columns) for supported column definitions.
 
 ## Generic aggregate function states
 

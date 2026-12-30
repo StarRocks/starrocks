@@ -81,7 +81,7 @@ import Beta from '../../_assets/commonMarkdown/_beta.mdx'
 
 ## 实验性原生 GEO 值列
 
-在启用 `enable_experimental_geo_table` 的测试集群中，可空的 `GEOGRAPHY` 和 `GEOMETRY` 值列支持 `REPLACE` 和 `REPLACE_IF_NOT_NULL`。`REPLACE` 取最新值，包括 SQL NULL。`REPLACE_IF_NOT_NULL` 取最新的非 NULL 值。空间 EMPTY 值属于非 NULL 值。有关支持的列定义，请参见 [CREATE TABLE](../../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#实验性原生-geo-列)。
+在启用 `enable_experimental_geo_table` 的测试集群中，可以在 `CREATE TABLE` 中为 `GEOGRAPHY` 和 `GEOMETRY` 值列指定 `REPLACE` 或 `REPLACE_IF_NOT_NULL`。`REPLACE` 取最新值（可空列包括 SQL NULL），并支持 `NOT NULL`。`REPLACE_IF_NOT_NULL` 取最新的非 NULL 值，并将列设为可空。空间 EMPTY 值属于非 NULL 值。有关支持的列定义，请参见 [CREATE TABLE](../../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#实验性原生-geo-列)。
 
 ## 通用聚合函数状态
 

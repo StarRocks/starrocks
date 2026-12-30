@@ -135,6 +135,44 @@ class CreateTableGeoColumnTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"GEOGRAPHY", "GEOMETRY('EPSG:03857')"})
+    void nativeGeoAggregateNullabilityMatchesOrdinaryColumns(String type) throws Exception {
+        boolean geography = type.equals("GEOGRAPHY");
+        String name = geography ? "agg_nullability_geog" : "agg_nullability_geom";
+        String ddl = ("CREATE TABLE %s (id BIGINT NOT NULL, required_geo %s REPLACE NOT NULL,"
+                + " implicit_geo %s REPLACE, explicit_geo %s REPLACE NULL, default_geo %s REPLACE NULL DEFAULT NULL,"
+                + " keep_implicit %s REPLACE_IF_NOT_NULL, keep_explicit %s REPLACE_IF_NOT_NULL NULL,"
+                + " keep_default %s REPLACE_IF_NOT_NULL DEFAULT NULL, keep_required %s REPLACE_IF_NOT_NULL NOT NULL,"
+                + " ordinary BIGINT REPLACE_IF_NOT_NULL NOT NULL)")
+                .formatted(name, type, type, type, type, type, type, type, type)
+                + (geography ? AGGREGATE : "") + HASH + REPLICATION;
+        GeoTypeDescriptor descriptor = geography
+                ? new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326)
+                : new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857);
+
+        CreateTableStmt stmt = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(ddl, context);
+        assertEquals(!geography, stmt.getKeysDesc().isKeysColumnsDerived());
+        assertFalse(stmt.getColumnDefs().get(1).isAllowNull());
+        assertTrue(stmt.getColumnDefs().get(8).isAllowNull());
+        assertEquals(stmt.getColumnDefs().get(9).isAllowNull(), stmt.getColumnDefs().get(8).isAllowNull());
+
+        sql.withTable(ddl);
+        String shown = show("SHOW CREATE TABLE " + name).get(0).get(1);
+        assertTrue(shown.contains("REPLACE NOT NULL"), shown);
+        String copy = name + "_copy";
+        sql.withTable(shown.replaceFirst("^CREATE TABLE `" + name + "`", "CREATE TABLE `" + copy + "`"));
+        for (String tab : List.of(name, copy)) {
+            Table created = table(tab);
+            checkColumn(created.getColumn("required_geo"), descriptor, false);
+            for (String nullable : List.of("implicit_geo", "explicit_geo", "default_geo",
+                    "keep_implicit", "keep_explicit", "keep_default", "keep_required")) {
+                checkColumn(created.getColumn(nullable), descriptor, true);
+            }
+            assertEquals(created.getColumn("ordinary").isAllowNull(), created.getColumn("keep_required").isAllowNull());
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
             "agg_geog_replace | GEOGRAPHY | REPLACE | NULL | true",
             "agg_geog_rinn | GEOGRAPHY | REPLACE_IF_NOT_NULL | DEFAULT NULL | false",
@@ -256,15 +294,21 @@ class CreateTableGeoColumnTest {
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
             "GEOGRAPHY | should specify aggregate type",
-            "GEOGRAPHY SUM | require REPLACE or REPLACE_IF_NOT_NULL",
-            "GEOGRAPHY MIN | require REPLACE or REPLACE_IF_NOT_NULL",
-            "GEOGRAPHY MAX | require REPLACE or REPLACE_IF_NOT_NULL",
-            "GEOGRAPHY HLL_UNION | require REPLACE or REPLACE_IF_NOT_NULL",
-            "GEOGRAPHY BITMAP_UNION | require REPLACE or REPLACE_IF_NOT_NULL",
-            "GEOGRAPHY PERCENTILE_UNION | require REPLACE or REPLACE_IF_NOT_NULL",
-            "GEOGRAPHY avg(INT) | require REPLACE or REPLACE_IF_NOT_NULL",
-            "GEOGRAPHY REPLACE NOT NULL | must be nullable",
-            "GEOMETRY('EPSG:3857') REPLACE_IF_NOT_NULL NOT NULL | must be nullable",
+            "GEOGRAPHY SUM | Invalid aggregate function 'SUM' for 'g'",
+            "GEOGRAPHY MIN | Invalid aggregate function 'MIN' for 'g'",
+            "GEOGRAPHY MAX | Invalid aggregate function 'MAX' for 'g'",
+            "GEOGRAPHY HLL_UNION | Invalid aggregate function 'HLL_UNION' for 'g'",
+            "GEOGRAPHY BITMAP_UNION | Invalid aggregate function 'BITMAP_UNION' for 'g'",
+            "GEOGRAPHY PERCENTILE_UNION | Invalid aggregate function 'PERCENTILE_UNION' for 'g'",
+            "GEOGRAPHY avg(INT) | return type is not compatible",
+            "GEOGRAPHY REPLACE NOT NULL DEFAULT NULL | Invalid default value for 'g'",
+            "GEOMETRY('EPSG:3857') REPLACE NOT NULL DEFAULT NULL | Invalid default value for 'g'",
+            "GEOGRAPHY REPLACE_IF_NOT_NULL NOT NULL DEFAULT NULL | Invalid default value for 'g'",
+            "GEOMETRY('EPSG:3857') REPLACE_IF_NOT_NULL NOT NULL DEFAULT NULL | Invalid default value for 'g'",
+            "BIGINT REPLACE_IF_NOT_NULL NOT NULL DEFAULT NULL | Invalid default value for 'g'",
+            "GEOMETRY('EPSG:3857') REPLACE DEFAULT 'x' | only support DEFAULT NULL",
+            "GEOGRAPHY REPLACE_IF_NOT_NULL DEFAULT 'x' | only support DEFAULT NULL",
+            "GEOMETRY('EPSG:3857') REPLACE_IF_NOT_NULL DEFAULT 'x' | only support DEFAULT NULL",
             "GEOGRAPHY REPLACE DEFAULT 'x' | only support DEFAULT NULL",
             "GEOGRAPHY REPLACE AS ST_GeogFromText('POINT (1 2)') | Generated columns cannot",
             "ARRAY<GEOGRAPHY> REPLACE | Nested GEO columns"
@@ -295,10 +339,14 @@ class CreateTableGeoColumnTest {
             setRunMode(mode);
             CreateTemporaryTableStmt stmt = assertInstanceOf(CreateTemporaryTableStmt.class,
                     UtFrameUtils.parseStmtWithNewParser("CREATE TEMPORARY TABLE temp_agg"
-                            + " (id BIGINT, g GEOGRAPHY REPLACE)" + AGGREGATE + HASH + REPLICATION, context));
+                            + " (id BIGINT, g GEOGRAPHY REPLACE NOT NULL,"
+                            + " m GEOMETRY('EPSG:3857') REPLACE_IF_NOT_NULL NOT NULL)"
+                            + AGGREGATE + HASH + REPLICATION, context));
             assertEquals(context.getSessionId(), stmt.getSessionId());
             assertEquals(KeysType.AGG_KEYS, stmt.getKeysDesc().getKeysType());
             assertEquals(AggregateType.REPLACE, stmt.getColumns().get(1).getAggregationType());
+            assertFalse(stmt.getColumns().get(1).isAllowNull());
+            assertTrue(stmt.getColumns().get(2).isAllowNull());
         }
     }
 

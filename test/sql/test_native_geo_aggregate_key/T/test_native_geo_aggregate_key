@@ -17,6 +17,34 @@ INSERT INTO default_catalog.geo_agg_${uuid0}.places (id, n, gr, mr) VALUES (1, 4
 INSERT INTO default_catalog.geo_agg_${uuid0}.places (id, n) VALUES (1, 8), (3, 1);
 [ORDER]SELECT id, n, HEX(ST_AsBinary(gr)), HEX(ST_AsBinary(gi)), HEX(ST_AsBinary(mr)), HEX(ST_AsBinary(mi))
     FROM default_catalog.geo_agg_${uuid0}.places ORDER BY id;
+
+CREATE TABLE default_catalog.geo_agg_${uuid0}.required_places (
+    id INT NOT NULL, n INT SUM, g GEOGRAPHY REPLACE NOT NULL,
+    m GEOMETRY('EPSG:3857') REPLACE NOT NULL, keep GEOGRAPHY REPLACE_IF_NOT_NULL NOT NULL
+) AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+function: assert_query_contains("SHOW CREATE TABLE default_catalog.geo_agg_${uuid0}.required_places", "GEOGRAPHY REPLACE NOT NULL", "GEOMETRY('EPSG:3857') REPLACE NOT NULL", "GEOGRAPHY REPLACE_IF_NOT_NULL NULL")
+[ORDER]SELECT column_name, column_type, is_nullable FROM default_catalog.information_schema.columns
+    WHERE table_schema = 'geo_agg_${uuid0}' AND table_name = 'required_places' ORDER BY ordinal_position;
+INSERT INTO default_catalog.geo_agg_${uuid0}.required_places VALUES
+    (1, 1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (1 2)', 'EPSG:3857'), ST_GeogFromText('POINT (1 2)'));
+INSERT INTO default_catalog.geo_agg_${uuid0}.required_places (id, n, g, m)
+    SELECT id, 2, gi, mi FROM default_catalog.geo_agg_${uuid0}.places WHERE id = 1;
+SET enable_insert_strict = true;
+SET insert_max_filter_ratio = 0;
+function: assert_query_error_contains("INSERT INTO default_catalog.geo_agg_${uuid0}.required_places (id,n,g,m) VALUES (1,4,NULL,ST_GeomFromText('POINT (5 6)','EPSG:3857'))", "Insert has filtered data")
+function: assert_query_error_contains("INSERT INTO default_catalog.geo_agg_${uuid0}.required_places (id,n,g) VALUES (1,4,ST_GeogFromText('POINT (5 6)'))", "must be explicitly mentioned")
+function: assert_query_error_contains("INSERT INTO default_catalog.geo_agg_${uuid0}.required_places (id,n,g,m) SELECT 1,4,gi,CAST(NULL AS GEOMETRY('EPSG:3857')) FROM default_catalog.geo_agg_${uuid0}.places WHERE id=1", "Insert has filtered data")
+function: assert_query_error_contains("INSERT INTO default_catalog.geo_agg_${uuid0}.required_places (id,n,g,m) SELECT 1,4,gi,mi FROM default_catalog.geo_agg_${uuid0}.places WHERE id IN (2,3)", "Insert has filtered data")
+SELECT n, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(m)), HEX(ST_AsBinary(keep))
+    FROM default_catalog.geo_agg_${uuid0}.required_places WHERE id = 1;
+SET enable_insert_strict = false;
+SET insert_max_filter_ratio = 0.5;
+INSERT INTO default_catalog.geo_agg_${uuid0}.required_places (id, n, g, m)
+    SELECT 1, 8, gi, mi FROM default_catalog.geo_agg_${uuid0}.places WHERE id IN (2,3);
+SELECT n, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(m)), HEX(ST_AsBinary(keep))
+    FROM default_catalog.geo_agg_${uuid0}.required_places WHERE id = 1;
+SET insert_max_filter_ratio = DEFAULT;
+SET enable_insert_strict = DEFAULT;
 CLEANUP {
     DROP DATABASE IF EXISTS default_catalog.geo_agg_${uuid0} FORCE;
 } END CLEANUP
