@@ -51,6 +51,12 @@ public class MaterializedViewRollupDistinctTest extends MaterializedViewTestBase
                 assertNotContains(plan, "count(split_part(");
             }
         }
+        // the projection does not keep the columns of the mv that are not used
+        String scan = getFragmentPlan(sqls[0]).split("0:OlapScanNode")[0];
+        scan = scan.substring(scan.lastIndexOf(":Project"));
+        assertContains(scan, " : split_part(");
+        assertNotContains(scan, ": sv");
+        assertNotContains(scan, ": g\n");
         // an argument that is a column already is used as it is
         assertContains(getFragmentPlan("select count(distinct s) from rd_t"), "rd_mv");
     }

@@ -795,7 +795,9 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
     private Map<ColumnRefOperator, CallOperator> projectDistinctArguments(
             RewriteContext rewriteContext,
             Map<ColumnRefOperator, CallOperator> aggregations,
-            OptExpression mvOptExpr) {
+            Map<ColumnRefOperator, ScalarOperator> queryColumnRefToScalarMap,
+            OptExpression mvOptExpr,
+            Map<ColumnRefOperator, ScalarOperator> newProjection) {
         Map<ScalarOperator, ColumnRefOperator> argumentColumns = Maps.newHashMap();
         Map<ColumnRefOperator, CallOperator> result = Maps.newHashMap();
         for (Map.Entry<ColumnRefOperator, CallOperator> entry : aggregations.entrySet()) {
@@ -815,8 +817,10 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
             return aggregations;
         }
 
-        Map<ColumnRefOperator, ScalarOperator> projection = Maps.newHashMap(mvOptExpr.getRowOutputInfo().getColumnRefMap());
-        ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(Maps.newHashMap(projection));
+        // keep only the columns that are still used, so that the others can be pruned from the scan of the mv
+        Map<ColumnRefOperator, ScalarOperator> projection =
+                getRequiredScanColumns(mvOptExpr, result, queryColumnRefToScalarMap, newProjection);
+        ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(mvOptExpr.getRowOutputInfo().getColumnRefMap());
         argumentColumns.forEach((argument, column) -> projection.put(column, rewriter.rewrite(argument)));
         mvOptExpr.getOp().setProjection(new Projection(projection));
         return result;
@@ -829,7 +833,8 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
             Map<ColumnRefOperator, ScalarOperator> queryColumnRefToScalarMap,
             OptExpression mvOptExpr,
             Map<ColumnRefOperator, ScalarOperator> newProjection) {
-        newAggregations = projectDistinctArguments(rewriteContext, newAggregations, mvOptExpr);
+        newAggregations = projectDistinctArguments(
+                rewriteContext, newAggregations, queryColumnRefToScalarMap, mvOptExpr, newProjection);
 
         // newGroupKeys may have duplicate because of EquivalenceClasses
         // remove duplicate here as new grouping keys
