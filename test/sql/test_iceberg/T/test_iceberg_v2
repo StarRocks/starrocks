@@ -84,10 +84,8 @@ with cte1 as (
     )
 select cte1.k1, cte2.k1, cte1.l_k2, cte2.r_k2 from cte1 left join cte2 on cte1.k1 = cte2.k1 order by cte1.k1 desc;
 
--- every reference of an inlined CTE must read all the files. Keep the identical copies apart, so that each
--- reference has its own scans
+-- every reference of an inlined CTE must read all the files
 set cbo_cte_reuse = false;
-set cbo_extract_common_plan = false;
 
 with m as (select k1 from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2_parquet_unpartitioned_table)
 select 'ref1' as k, count(k1) as n from m
@@ -100,7 +98,6 @@ with m as (select k1, k2 from iceberg_sql_test_${uuid0}.iceberg_ci_db.iceberg_v2
 select a.k1, a.k2, b.k2 from m a join m b on a.k1 <=> b.k1 order by a.k1;
 
 set cbo_cte_reuse = true;
-set cbo_extract_common_plan = true;
 
 -- partitioned table with parquet (eq-delete && pos-delete)
 /*
