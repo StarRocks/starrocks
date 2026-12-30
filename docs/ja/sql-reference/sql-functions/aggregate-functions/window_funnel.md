@@ -19,7 +19,7 @@ products: [oss, enterprise, cloud, anywhere]
 ## 構文
 
 ```Plain
-BIGINT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, array[cond1, cond2, ..., condN])
+INT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, array[cond1, cond2, ..., condN])
 ```
 
 ## パラメータ
@@ -38,7 +38,7 @@ BIGINT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, arr
 
 ## 戻り値
 
-BIGINT 型の値を返します。
+INT 型の値を返します。
 
 ## 例
 
