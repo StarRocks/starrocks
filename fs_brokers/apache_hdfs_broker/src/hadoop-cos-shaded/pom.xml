@@ -70,7 +70,7 @@ under the License.
         <dependency>
             <groupId>org.json</groupId>
             <artifactId>json</artifactId>
-            <version>20231013</version>
+            <version>20261213</version>
         </dependency>
 
         <!-- https://mvnrepository.com/artifact/com.qcloud/chdfs_hadoop_plugin_network -->
