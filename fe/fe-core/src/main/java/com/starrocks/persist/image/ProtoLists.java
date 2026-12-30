@@ -19,8 +19,10 @@ import com.starrocks.persist.proto.Int32ListPB;
 import com.starrocks.persist.proto.Int64ListPB;
 import com.starrocks.persist.proto.StringListPB;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 
 /** Helpers for nullable image lists. A present wrapper preserves an explicitly empty collection. */
@@ -38,6 +40,10 @@ public final class ProtoLists {
 
     public static Int64ListPB int64List(Collection<Long> values) {
         return Int64ListPB.newBuilder().addAllValues(nonNullValues(values)).build();
+    }
+
+    public static List<Long> toLongs(Int64ListPB pb) {
+        return new ArrayList<>(pb.getValuesList());
     }
 
     public static StringListPB stringList(Collection<String> values) {

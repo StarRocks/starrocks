@@ -53,6 +53,11 @@ message Int64ListPB {
   repeated int64 values = 1;
 }
 
+// A Java map from long to long that is a map value or can be null.
+message Int64MapPB {
+  map<int64, int64> values = 1;
+}
+
 message TableNamePB {
   optional string tbl = 1;
   optional string db = 2;
