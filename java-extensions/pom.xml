@@ -69,6 +69,7 @@
         <httpcore5.version>5.4.3</httpcore5.version>
         <bouncycastle.version>1.86</bouncycastle.version>
         <thrift.version>0.24.0</thrift.version>
+        <flink-shaded-jackson.version>2.18.12-20.1</flink-shaded-jackson.version>
 
         <!-- Empty unless the jdk-allow-security-manager profile below activates it. -->
         <security.manager.arg></security.manager.arg>
@@ -769,6 +770,12 @@
                 <version>${httpcore5.version}</version>
             </dependency>
 
+            <dependency>
+                <groupId>org.apache.flink</groupId>
+                <artifactId>flink-shaded-jackson</artifactId>
+                <version>${flink-shaded-jackson.version}</version>
+            </dependency>
+
         </dependencies>
     </dependencyManagement>
 
@@ -855,6 +862,8 @@
                                         <exclude>org.eclipse.jetty:jetty-http</exclude>
                                         <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
+                                        <!-- flink-shaded-jackson below 2.18.12-20.1 bundles Jackson affected by CVE-2025-52999 and CVE-2026-89407/89425/91776/91777 -->
+                                        <exclude>org.apache.flink:flink-shaded-jackson:[,2.18.12-20.1)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
