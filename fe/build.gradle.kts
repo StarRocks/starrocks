@@ -53,6 +53,7 @@ subprojects {
         set("dlf-metastore-client.version", "0.2.14")
         set("dnsjava.version", "3.6.3")
         set("fastutil.version", "8.5.15")
+        set("flink-shaded-jackson.version", "2.18.12-20.1")
         set("fluss.version", "1.0.0")
         set("gcs.connector.version", "hadoop3-2.2.26")
         set("grpc.version", "1.76.0")
@@ -201,6 +202,7 @@ subprojects {
             implementation("org.apache.commons:commons-pool2:2.3")
             // Required by fluss-flink-common, which declares flink-core with provided scope.
             implementation("org.apache.flink:flink-core:1.20.1")
+            implementation("org.apache.flink:flink-shaded-jackson:${project.ext["flink-shaded-jackson.version"]}")
             implementation("org.apache.fluss:fluss-client:${project.ext["fluss.version"]}")
             implementation("org.apache.fluss:fluss-common:${project.ext["fluss.version"]}")
             implementation("org.apache.fluss:fluss-flink-common:${project.ext["fluss.version"]}")

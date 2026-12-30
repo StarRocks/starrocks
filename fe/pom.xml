@@ -85,6 +85,7 @@ under the License.
         <protobuf-java.version>3.25.9</protobuf-java.version>
         <paimon.version>2.0.0</paimon.version>
         <fluss.version>1.0.0</fluss.version>
+        <flink-shaded-jackson.version>2.18.12-20.1</flink-shaded-jackson.version>
         <delta-kernel.version>4.5.0</delta-kernel.version>
         <iceberg.version>1.12.0</iceberg.version>
         <staros.version>4.3-rc3</staros.version>
@@ -1630,6 +1631,11 @@ under the License.
                 <artifactId>flink-core</artifactId>
                 <version>1.20.1</version>
             </dependency>
+            <dependency>
+                <groupId>org.apache.flink</groupId>
+                <artifactId>flink-shaded-jackson</artifactId>
+                <version>${flink-shaded-jackson.version}</version>
+            </dependency>
 
             <dependency>
                 <groupId>io.delta</groupId>
@@ -1954,6 +1960,8 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- flink-shaded-jackson below 2.18.12-20.1 bundles Jackson affected by CVE-2025-52999 and CVE-2026-89407/89425/91776/91777 -->
+                                        <exclude>org.apache.flink:flink-shaded-jackson:[,2.18.12-20.1)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
