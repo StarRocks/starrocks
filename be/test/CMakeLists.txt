@@ -84,7 +84,11 @@ set(EXEC_FILES
         ./exec/repeat_node_test.cpp
         ./exec/set_hash_set_test.cpp
         ./exec/sorting_test.cpp
+<<<<<<< HEAD
         ./exec/topn_runtime_filter_test.cpp
+=======
+        ./exec/merge_path_cascade_merger_test.cpp
+>>>>>>> 966e2ed9606 ([BugFix][RB-2951] Take no order-by column from the ordinal chunks of a late-materialized merge (#74859))
         ./exec/table_function_node_test.cpp
         ./exec/olap_scan_prepare_test.cpp
         ./exec/olap_scan_keys_test.cpp
