@@ -24,7 +24,9 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.JoinOperator;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.ExpressionContext;
+import com.starrocks.sql.optimizer.JoinHelper;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -41,6 +43,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalUnionOperator;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -65,7 +68,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient.HIGH_CARDINALITY_PUSH_DOWN_MIN_REDUCTION;
 import static com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient.LOWER_AGGREGATE_EFFECT_COEFFICIENT;
+import static com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient.MEDIUM_AGGREGATE_EFFECT_COEFFICIENT;
+import static com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient.PUSH_DOWN_REFUSAL_MAX_ROWS_MULTIPLIED;
 import static com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient.SMALL_BROADCAST_JOIN_MAX_COMBINED_NDV_LIMIT;
 import static com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient.SMALL_BROADCAST_JOIN_MAX_NDV_LIMIT;
 
@@ -328,8 +334,11 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
         context = new AggregatePushDownContext(context.rootToLeafPathIndex);
         context.setAggregator(aggregate);
         Statistics inputStatistics = optExpression.inputAt(0).getStatistics();
+        ColumnRefSet groupingKeys = new ColumnRefSet(aggregate.getGroupingKeys());
         context.origAggReducedLocally = inputStatistics != null &&
-                isReducedLocally(new ColumnRefSet(aggregate.getGroupingKeys()), inputStatistics, true);
+                isReducedLocally(groupingKeys, inputStatistics, true, MEDIUM_AGGREGATE_EFFECT_COEFFICIENT);
+        context.origAggReducesSomewhat = inputStatistics != null &&
+                isReducedLocally(groupingKeys, inputStatistics, true, HIGH_CARDINALITY_PUSH_DOWN_MIN_REDUCTION);
         return processChild(optExpression, context);
     }
 
@@ -438,6 +447,9 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
         childContext.origAggregator = context.origAggregator;
         childContext.origAggReducedLocally = context.origAggReducedLocally;
         childContext.belowBroadcastableJoinProbe = child == 0 && canBroadcastBuildSide(optExpression);
+        childContext.origAggReducesSomewhat = context.origAggReducesSomewhat;
+        childContext.maxRowsMultiplied = childContext.belowBroadcastableJoinProbe ?
+                context.maxRowsMultiplied * maxRowsPerProbeRow(optExpression) : Double.POSITIVE_INFINITY;
         childContext.pushPaths.addAll(context.pushPaths);
         childContext.pushPaths.add(child);
         return childContext;
@@ -463,6 +475,8 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
             AggregatePushDownContext childContext = new AggregatePushDownContext(nextRootToLeafPathIndex.getAndIncrement());
             childContext.origAggregator = context.origAggregator;
             childContext.origAggReducedLocally = context.origAggReducedLocally;
+            // origAggReducesSomewhat stays false: the joins above a union need not treat its children alike, and one refused
+            // child stops the push down to all of them.
             childContext.aggregations.putAll(context.aggregations);
             childContext.aggregations.replaceAll((k, v) -> (CallOperator) rewriter.rewrite(v));
 
@@ -779,18 +793,21 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
             pathToContexts.values().forEach(contexts -> {
                 // The order of rewriteContextCandidates.contexts is from top to bottom,
                 // and here we choose the first position that can be pushed down from bottom to top.
+                boolean scanRefused = false;
                 for (int i = contexts.size() - 1; i >= 0; i--) {
                     AggregatePushDownContext context = contexts.get(i);
-                    if (canPushDown(context.targetPosition, context)) {
+                    if (canPushDown(context.targetPosition, context, scanRefused)) {
                         addFinalContext(origAggregator, context);
                         break;
                     }
+                    scanRefused |= context.moreGroupsThanRows;
                 }
             });
         });
     }
 
-    private boolean canPushDown(OptExpression optExpression, AggregatePushDownContext context) {
+    // scanRefused: whether the scan below optExpression was refused with moreGroupsThanRows
+    private boolean canPushDown(OptExpression optExpression, AggregatePushDownContext context, boolean scanRefused) {
         // least cross join/union/cte
         if (context.isEmpty() || context.pushPaths.isEmpty()) {
             return false;
@@ -838,14 +855,36 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
         // of a join that can broadcast its build side. Below a shuffle join the rows move anyway, and a pushed
         // aggregation that saves the join probe is kept. Only in `global` mode: `local`/`auto` may push a local-only
         // aggregation, which shuffles nothing.
-        if (sessionVariable.getCboPushDownAggregateMode() == PUSH_DOWN_AGG_AUTO
+        boolean checkReduction = sessionVariable.getCboPushDownAggregateMode() == PUSH_DOWN_AGG_AUTO
                 && sessionVariable.isCboPushDownAggregateCheckReduction()
                 && "global".equalsIgnoreCase(sessionVariable.getCboPushDownAggregate())
+<<<<<<< HEAD
                 && optExpression.getOp() instanceof LogicalScanOperator
+=======
+>>>>>>> ddc60d9b224 ([Enhancement][RB-3330] Do not push an aggregation down when an instance has fewer rows than groups (#75857))
                 && context.belowBroadcastableJoinProbe
+                && !isGroupedByDistribution(input, allGroupByColumns);
+        boolean isScan = input.getOp() instanceof LogicalScanOperator;
+        if (checkReduction
+                && isScan
                 && context.origAggReducedLocally
+<<<<<<< HEAD
                 && !isGroupedByDistribution(optExpression, allGroupByColumns)
                 && !isReducedLocally(allGroupByColumns, expressionContext.getStatistics(), false)) {
+=======
+                && !isReducedLocally(allGroupByColumns, statistics, false, MEDIUM_AGGREGATE_EFFECT_COEFFICIENT)) {
+            return false;
+        }
+
+        // This also judges the join candidate that a push down lands on when it refused the scan: it can still group by
+        // the columns that do not reduce. That scan is not grouped by its distribution, so neither is the join.
+        if (checkReduction
+                && (isScan || scanRefused)
+                && context.origAggReducesSomewhat
+                && context.maxRowsMultiplied <= PUSH_DOWN_REFUSAL_MAX_ROWS_MULTIPLIED
+                && hasMoreGroupsThanInstanceRows(allGroupByColumns, statistics)) {
+            context.moreGroupsThanRows = true;
+>>>>>>> ddc60d9b224 ([Enhancement][RB-3330] Do not push an aggregation down when an instance has fewer rows than groups (#75857))
             return false;
         }
 
@@ -887,15 +926,17 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
      * the rows are not MEDIUM_AGGREGATE_EFFECT_COEFFICIENT times its groups, while 1M groups made it pass all 600M
      * rows through, though on paper 25M rows per instance held only 1M groups.
      */
-    private boolean isReducedLocally(ColumnRefSet groupBys, Statistics statistics, boolean certain) {
-        ConnectContext connectContext = ConnectContext.get();
-        if (connectContext == null || groupBys.isEmpty()) {
+    private boolean isReducedLocally(ColumnRefSet groupBys, Statistics statistics, boolean certain, double minReduction) {
+        if (ConnectContext.get() == null || groupBys.isEmpty()) {
             return !certain;
         }
+<<<<<<< HEAD
         int execNodes = connectContext.getAliveBackendNumber() +
                 connectContext.getGlobalStateMgr().getNodeMgr().getClusterInfo().getAliveComputeNodeNumber();
         int instances = Math.max(1, execNodes) *
                 Math.max(1, sessionVariable.getDegreeOfParallelism(connectContext.getCurrentWarehouseId()));
+=======
+>>>>>>> ddc60d9b224 ([Enhancement][RB-3330] Do not push an aggregation down when an instance has fewer rows than groups (#75857))
         double rows = statistics.getOutputRowCount();
 
         double groups = 1;
@@ -907,8 +948,84 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
             double ndv = Math.max(1, stat.getDistinctValuesCount());
             groups = certain ? Math.min(rows, groups * ndv) : Math.max(groups, ndv);
         }
-        boolean reducedPerRows = groups * StatisticsEstimateCoefficient.MEDIUM_AGGREGATE_EFFECT_COEFFICIENT <= rows / instances;
+        boolean reducedPerRows = groups * minReduction <= rowsPerInstance(statistics);
         return certain ? reducedPerRows : reducedPerRows || groups <= SMALL_BROADCAST_JOIN_MAX_NDV_LIMIT;
+    }
+
+    /**
+     * Whether the local phase of a pushed aggregation has more groups than rows, so it cannot reduce them at all. The
+     * largest NDV, which isReducedLocally uses, misses this for independent columns: store_sales of TPC-DS 10T by
+     * (ss_item_sk, ss_sold_date_sk) has 400K items, but an estimate of 400M groups for the 172M rows of each of 160
+     * instances. This is worse than what isReducedLocally refuses, so the original aggregation need not reduce as much.
+     * <p>
+     * The estimate is only used when the rows can fill all combinations of the columns. By (ss_customer_sk,
+     * ss_sold_date_sk) they cannot: the columns are correlated, a customer buys about 12 items on one day. Without
+     * multi-column statistics it can still take correlated columns as independent and refuse a push down that reduces.
+     * That is cheap only while the plan without the push down neither shuffles nor multiplies the rows, see
+     * AggregatePushDownContext.maxRowsMultiplied.
+     */
+    private boolean hasMoreGroupsThanInstanceRows(ColumnRefSet groupBys, Statistics statistics) {
+        double ndvProduct = 1;
+        for (int colId : groupBys.getColumnIds()) {
+            ColumnStatistic stat = ExpressionStatisticCalculator.calculate(factory.getColumnRef(colId), statistics);
+            if (stat.isUnknown()) {
+                return false;
+            }
+            ndvProduct *= Math.max(1, stat.getDistinctValuesCount());
+        }
+        if (ndvProduct > statistics.getOutputRowCount()) {
+            return false;
+        }
+        List<ColumnRefOperator> columns = groupBys.getStream().map(factory::getColumnRef).collect(Collectors.toList());
+        double groups = StatisticsCalculator.computeGroupByStatistics(columns, statistics, Maps.newHashMap());
+        return groups > SMALL_BROADCAST_JOIN_MAX_NDV_LIMIT && groups > rowsPerInstance(statistics);
+    }
+
+    // How many rows the join returns for a row of its probe side: the average rows per key of the build side. Other join
+    // conditions only lower it. Infinity if the statistics cannot tell.
+    private static double maxRowsPerProbeRow(OptExpression join) {
+        if (((LogicalJoinOperator) join.getOp()).getJoinType().isSemiAntiJoin()) {
+            return 1;
+        }
+        // The filter of a scan caps the NDV at the rows it keeps, which hides that a key has many rows. So look at the keys
+        // before the filter too. A join below can repeat a key as well, so only a plain scan can tell.
+        OptExpression build = join.inputAt(1);
+        while (build.getOp() instanceof LogicalProjectOperator || build.getOp() instanceof LogicalFilterOperator) {
+            build = build.inputAt(0);
+        }
+        Statistics statistics = build.getStatistics();
+        List<BinaryPredicateOperator> equalPredicates = JoinHelper.separateEqualPredicatesFromOthers(join).first;
+        if (!(build.getOp() instanceof LogicalScanOperator) || statistics == null || equalPredicates.isEmpty()) {
+            return Double.POSITIVE_INFINITY;
+        }
+        // The keys may be correlated. Without multi-column statistics only the largest NDV is a certain lower bound.
+        Set<ScalarOperator> keys = equalPredicates.stream().map(p -> p.getChild(1)).collect(Collectors.toSet());
+        MultiColumnCombinedStats combinedStats = statistics.getMultiColumnCombinedStats().get(keys);
+        double keyNdv = combinedStats == null ? 1 : combinedStats.getNdv();
+        double filteredKeyNdv = keyNdv;
+        for (BinaryPredicateOperator predicate : equalPredicates) {
+            ColumnStatistic stat = statistics.getColumnStatisticsBeforePredicate().get(predicate.getChild(1));
+            // the NDV leaves out the NULLs, which <=> matches
+            if (stat == null || stat.isUnknown() ||
+                    predicate.getBinaryType() == BinaryType.EQ_FOR_NULL && stat.getNullsFraction() > 0) {
+                return Double.POSITIVE_INFINITY;
+            }
+            keyNdv = Math.max(keyNdv, stat.getDistinctValuesCount());
+            filteredKeyNdv = Math.max(filteredKeyNdv, statistics.getColumnStatistics()
+                    .getOrDefault((ColumnRefOperator) predicate.getChild(1), stat).getDistinctValuesCount());
+        }
+        return Math.max(1, Math.max(statistics.getOutputRowCountBeforePredicate() / keyNdv,
+                statistics.getOutputRowCount() / filteredKeyNdv));
+    }
+
+    private double rowsPerInstance(Statistics statistics) {
+        ConnectContext connectContext = ConnectContext.get();
+        int execNodes = connectContext.isUseWarehouseExecNodes() ? connectContext.getQueryExecNodeNumber() :
+                connectContext.getAliveBackendNumber() +
+                        connectContext.getGlobalStateMgr().getNodeMgr().getClusterInfo().getAliveComputeNodeNumber();
+        int instances = Math.max(1, execNodes) *
+                Math.max(1, sessionVariable.getDegreeOfParallelism(connectContext.getCurrentWarehouseId()));
+        return statistics.getOutputRowCount() / instances;
     }
 
 }
