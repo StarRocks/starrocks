@@ -60,6 +60,7 @@ under the License.
         <zookeeper.version>3.9.7</zookeeper.version>
         <orc.version>1.9.1</orc.version>
         <hadoop.version>3.4.3</hadoop.version>
+        <hadoop-thirdparty.version>1.6.0</hadoop-thirdparty.version>
         <gcs.connector.version>3.0.13</gcs.connector.version>
         <antlr.version>4.9.3</antlr.version>
         <skip.plugin>false</skip.plugin>
@@ -1052,6 +1053,19 @@ under the License.
                 <version>${hadoop.version}</version>
             </dependency>
 
+            <!-- hadoop-shaded-guava 1.6.0 remediates CVE-2026-102554; keep both
+                 hadoop-thirdparty shaded artifacts aligned at 1.6.0 -->
+            <dependency>
+                <groupId>org.apache.hadoop.thirdparty</groupId>
+                <artifactId>hadoop-shaded-guava</artifactId>
+                <version>${hadoop-thirdparty.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.hadoop.thirdparty</groupId>
+                <artifactId>hadoop-shaded-protobuf_3_25</artifactId>
+                <version>${hadoop-thirdparty.version}</version>
+            </dependency>
+
             <!-- https://mvnrepository.com/artifact/org.apache.parquet/parquet-hadoop -->
             <dependency>
                 <groupId>org.apache.parquet</groupId>
@@ -1954,6 +1968,9 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- hadoop-shaded-guava below 1.6.0 bundles Guava affected by CVE-2026-102554 -->
+                                        <exclude>org.apache.hadoop.thirdparty:hadoop-shaded-guava:[,1.6.0)</exclude>
+                                        <exclude>org.apache.hadoop.thirdparty:hadoop-shaded-protobuf_3_25:[,1.6.0)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
