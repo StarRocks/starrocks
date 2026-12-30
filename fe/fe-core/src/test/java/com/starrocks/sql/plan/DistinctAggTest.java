@@ -15,8 +15,23 @@
 package com.starrocks.sql.plan;
 
 import com.google.common.collect.Lists;
+<<<<<<< HEAD
 import com.starrocks.common.FeConstants;
 import com.starrocks.sql.common.StarRocksPlannerException;
+=======
+import com.starrocks.catalog.AggregateFunction;
+import com.starrocks.catalog.Function;
+import com.starrocks.catalog.FunctionSet;
+import com.starrocks.common.FeConstants;
+import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.StructType;
+import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
+>>>>>>> 0353fd3 ([BugFix] Drop the array_agg_distinct and map_agg TIME overloads the BE never implemented (#88940))
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -153,6 +168,23 @@ public class DistinctAggTest extends PlanTestBase {
         String plan = getFragmentPlan(sql);
         assertContains(plan, "output: array_agg(DISTINCT 'xxxx'), array_agg(DISTINCT 'xxx')");
         assertNotContains(plan, "array_agg_distinct");
+    }
+
+    @Test
+    void testNoTimeOverloadOfArrayAggDistinctOrMapAgg() throws Exception {
+        // The BE implements neither array_agg_distinct nor map_agg for TIME, so the FE must not register either.
+        for (Function fn : GlobalStateMgr.getCurrentState().getBuiltinFunctions()) {
+            String name = fn.functionName();
+            if (FunctionSet.ARRAY_AGG_DISTINCT.equals(name) || FunctionSet.MAP_AGG.equals(name)) {
+                assertFalse(fn.getArgs()[0].isTime(), fn.toString());
+            }
+        }
+        // A TIME array_agg_distinct reused through a CTE stays the native distinct array_agg of ARRAY<TIME>.
+        String sub = "select array_agg_distinct(sec_to_time(v1)) from t0";
+        String plan = getVerboseExplain("select c1 from (" + sub + ") s(c1) where c1 is null union all " +
+                "select c1 from (" + sub + ") s(c1) where not (c1 is null)");
+        assertContains(plan, "args: TIME; result: ARRAY<TIME>");
+        assertFalse(plan.contains("array_agg_distinct"), plan);
     }
 
     @Test
