@@ -16,7 +16,12 @@ package com.starrocks.sql;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.Function;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.common.Pair;
+import com.starrocks.connector.iceberg.IcebergFileShuffleKey;
 import com.starrocks.connector.iceberg.IcebergMORParams;
 import com.starrocks.connector.iceberg.IcebergMetadata;
 import com.starrocks.connector.iceberg.IcebergRowDeltaSalt;
@@ -31,9 +36,8 @@ import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.SlotRef;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -41,13 +45,11 @@ import com.starrocks.sql.optimizer.OptimizerOptions;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 import com.starrocks.sql.optimizer.base.DistributionProperty;
 import com.starrocks.sql.optimizer.base.DistributionSpec;
 import com.starrocks.sql.optimizer.base.HashDistributionDesc;
+import com.starrocks.sql.optimizer.base.IcebergSinkShuffleSpec;
 import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.optimizer.operator.logical.LogicalApplyOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
@@ -56,12 +58,10 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-<<<<<<< HEAD
-import com.starrocks.sql.plan.ExecPlan;
-=======
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.sql.optimizer.transformer.RelationTransformer;
@@ -71,18 +71,15 @@ import com.starrocks.type.FloatType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 import org.apache.iceberg.PartitionSpec;
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
-<<<<<<< HEAD
-import java.util.List;
-=======
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
 import java.util.stream.Collectors;
 
 /**
@@ -150,8 +147,6 @@ public class IcebergPlannerUtils {
         return new PhysicalPropertySet(distributionProperty);
     }
 
-<<<<<<< HEAD
-=======
     // sinkColumns: [_file, _pos, data..., file shuffle..., op_code]; the BE hashes the file shuffle columns in its
     // local exchange and does not write them. partitionSpread: the shuffle can send the rows of one partition to all
     // sink drivers. A salt of _file does not count, since its buckets bound the drivers of a partition.
@@ -176,14 +171,13 @@ public class IcebergPlannerUtils {
     }
 
     /**
-     * Shuffles an Iceberg UPDATE / MERGE INTO by data file, so the deletes of a file, or of a segment of a V2 one, reach
-     * one sink driver (V3 allows one deletion vector per file) and a salt can spread a partition over several: takes the
-     * file shuffle key out of the data part of the sink output and hands the hash columns to the sink as file shuffle
-     * columns, so the BE shuffles by the same between its drivers. Hash key: the file shuffle key plus an optional salt
-     * of {@code _file} and the segment; a MERGE insert row (NULL {@code _file}) takes the insert side's partition values
-     * and, on a V2 table, a salt of their source columns, a no-op one a random salt. A table whose key has no partition
-     * value hashes {@code _file}, plus a random number for NULL-_file rows. A V2 table the planner decides not to salt
-     * drops the key and shuffles by partition.
+     * Shuffles an Iceberg UPDATE / MERGE INTO by data file, so the deletes of a file, or of a segment of it, reach one sink
+     * driver and a salt can spread a partition over several: takes the file shuffle key out of the data part of the sink
+     * output and hands the hash columns to the sink as file shuffle columns, so the BE hashes the same between its
+     * drivers. Hash key: the file shuffle key plus a salt of {@code _file} and the segment; a MERGE insert row (NULL
+     * {@code _file}) takes the insert side's partition values and a salt of their source columns, a no-op one a random
+     * salt. A table whose key has no partition value hashes {@code _file}, plus a random number for NULL-_file rows. A
+     * table the planner decides not to salt drops the key and shuffles by partition.
      *
      * @param outputColumnNames matched by name, since MERGE data columns are CASE expressions
      * @param nullFileRows      NONE for UPDATE; a MERGE INTO, whose output ends with op_code, has NO_OP or INSERT
@@ -229,13 +223,12 @@ public class IcebergPlannerUtils {
                 "the output of an Iceberg row delta misses _file, _pos or the file shuffle key: %s", outputColumnNames);
 
         SessionVariable sessionVariable = session.getSessionVariable();
-        boolean isV3 = icebergTable.getFormatVersion() >= 3;
         boolean withInsertRows = nullFileRows == NullFileRows.INSERT;
         boolean spreadInsertRows = withInsertRows && sessionVariable.isEnableIcebergMergeInsertSpread();
         boolean partitionSpread = partitionValueRefs.isEmpty() || spreadInsertRows;
         int saltBuckets = sessionVariable.getIcebergRowDeltaSaltBuckets();
         long segmentRows = 0;
-        if (saltBuckets == 0 && !isV3) {
+        if (saltBuckets == 0) {
             TargetFilter filter = new TargetFilter();
             collectTargetFilter(root, fileRef, filter);
             if (nullFileRows != NullFileRows.NONE) {
@@ -263,12 +256,11 @@ public class IcebergPlannerUtils {
             }
         }
 
-        // The planner decides on a salt only without them, and a V3 scan lists the files it reads.
-        boolean olderSpecFiles = !isV3 && sessionVariable.getIcebergRowDeltaSaltBuckets() > 1
+        // The planner decides on a salt only without them.
+        boolean olderSpecFiles = sessionVariable.getIcebergRowDeltaSaltBuckets() > 1
                 && readsOlderSpecFiles(icebergTable, root, fileRef);
 
-        // a V3 data file has a single deletion vector, which one driver has to write
-        if (sessionVariable.getIcebergRowDeltaSegmentRows() > 0 && !isV3) {
+        if (sessionVariable.getIcebergRowDeltaSegmentRows() > 0) {
             segmentRows = sessionVariable.getIcebergRowDeltaSegmentRows();
         }
 
@@ -327,8 +319,6 @@ public class IcebergPlannerUtils {
                 } else if (insertSpread) {
                     // rand() per row, as for an unpartitioned table
                     shuffleExprs.add(ifInsertRow(fileRef, randCall(), fileSalt));
-                } else if (isV3) {
-                    shuffleExprs.add(ifInsertRow(fileRef, ConstantOperator.createBigint(0), fileSalt));
                 } else {
                     // The partition shuffle hashes the source columns of a partition between the nodes. As many salts
                     // of them give the inserted rows of a partition no more writers, so no more new files, than that.
@@ -587,7 +577,6 @@ public class IcebergPlannerUtils {
         return new CallOperator(name, fn.getReturnType(), Lists.newArrayList(args), fn);
     }
 
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
     /**
      * Extracts the base snapshot id frozen at plan time from the IcebergScanNode that
      * scans {@code targetTable}. The plan may contain scans for other Iceberg tables
@@ -740,21 +729,19 @@ public class IcebergPlannerUtils {
     }
 
     /**
-     * If a salt spreads a V2 table, a few senders and a few receivers of the local exchange below the sink would hold
-     * back the drivers of the sink. If the fragment only receives the rows, it gets a driver per core as well, up to
+     * With file shuffle columns, a few senders and a few receivers of the local exchange below the sink would hold back
+     * the drivers of the sink. If the fragment only receives the rows, it gets a driver per core as well, up to
      * {@link #MAX_FILE_SHUFFLE_FRAGMENT_DOP}. The variables that set a DOP win. Not with partitionSpread: the sink then
      * has the DOP of the fragment, and more drivers write more small files.
      */
     public static void configureRowDeltaSinkPipeline(ExecPlan execPlan, ConnectContext session, boolean canUsePipeline,
-                                                     IcebergTable icebergTable, int fileShuffleColumnCount,
-                                                     boolean partitionSpread) {
+                                                     int fileShuffleColumnCount, boolean partitionSpread) {
         configureIcebergSinkPipeline(execPlan, session, canUsePipeline);
         PlanFragment sinkFragment = execPlan.getFragments().get(0);
         SessionVariable sv = session.getSessionVariable();
-        // a V3 table has the columns without a salt too
-        if (!canUsePipeline || fileShuffleColumnCount == 0 || icebergTable.getFormatVersion() >= 3 || partitionSpread
-                || !(sinkFragment.getPlanRoot() instanceof ExchangeNode) || !sv.getEnableAdaptiveSinkDop()
-                || sv.getPipelineDop() > 0 || sv.getPipelineSinkDop() > 0) {
+        if (!canUsePipeline || fileShuffleColumnCount == 0 || partitionSpread
+                || !(sinkFragment.getPlanRoot() instanceof ExchangeNode)
+                || !sv.getEnableAdaptiveSinkDop() || sv.getPipelineDop() > 0 || sv.getPipelineSinkDop() > 0) {
             return;
         }
         int dop = Math.max(1, Math.min(MAX_FILE_SHUFFLE_FRAGMENT_DOP, BackendResourceStat.getInstance()

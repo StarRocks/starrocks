@@ -72,7 +72,7 @@ import java.util.Queue;
 
 public class MergeIntoPlanner {
 
-    private static final String OP_CODE_COLUMN_NAME = "op_code";
+    static final String OP_CODE_COLUMN_NAME = "op_code";
 
     /**
      * Append the analyzer-prepared routing Expr to the SELECT list as a sink-private
@@ -140,9 +140,7 @@ public class MergeIntoPlanner {
         // of one target row. (The 3-arg overload matches partition columns by the
         // saved output names — MERGE wraps data columns in CASE exprs, so
         // ColumnRefOperator names degrade to "case".)
-<<<<<<< HEAD
-=======
-        // An Iceberg V3 target, or a V2 one with salt buckets, instead shuffles by data file.
+        // A target with salt buckets instead shuffles by data file.
         if (IcebergPlannerUtils.hasFileShuffleKey(icebergTable, colNames)) {
             // The LEFT JOIN emits a source row no clause matches with NULL _file; without NOT MATCHED it is a no-op
             IcebergPlannerUtils.NullFileRows nullFileRows =
@@ -156,17 +154,18 @@ public class MergeIntoPlanner {
                     fileShuffle.partitionSpread(), fileShuffle.requiredColumns(), icebergTable,
                     fileShuffle.requiredProperty());
         }
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
         PhysicalPropertySet requiredProperty =
                 IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns, colNames);
 
         return createMergePlan(mergeIntoStmt, session, logicalPlan.getRootBuilder().getRoot(),
-                columnRefFactory, outputColumns, colNames, icebergTable, requiredProperty);
+                columnRefFactory, outputColumns, colNames, 0, false, new ColumnRefSet(outputColumns), icebergTable,
+                requiredProperty);
     }
 
     private ExecPlan createMergePlan(MergeIntoStmt mergeIntoStmt, ConnectContext session,
                                      OptExpression logicalRoot, ColumnRefFactory columnRefFactory,
                                      List<ColumnRefOperator> outputColumns, List<String> colNames,
+                                     int fileShuffleColumnCount, boolean partitionSpread, ColumnRefSet requiredColumns,
                                      IcebergTable icebergTable, PhysicalPropertySet requiredProperty) {
         // Before planning, so the optimizer and the fragments see spill on.
         IcebergPlannerUtils.enableConnectorSinkSpill(session);
@@ -190,8 +189,7 @@ public class MergeIntoPlanner {
                         .add(new MergeBroadcastSourceRule(outputColumns.get(0)));
             }
             Optimizer optimizer = OptimizerFactory.create(optimizerContext);
-            OptExpression optimizedPlan = optimizer.optimize(
-                    logicalRoot, requiredProperty, new ColumnRefSet(outputColumns));
+            OptExpression optimizedPlan = optimizer.optimize(logicalRoot, requiredProperty, requiredColumns);
 
             // Build physical plan
             ExecPlan execPlan = PlanFragmentBuilder.createPhysicalPlan(optimizedPlan, session,
@@ -199,15 +197,10 @@ public class MergeIntoPlanner {
 
             // Setup Iceberg sink and configure pipeline. plan() already rejected
             // non-pipeline sessions, so the sink always runs on the pipeline engine.
-<<<<<<< HEAD
-            setupIcebergMergeSink(execPlan, mergeIntoStmt, colNames, icebergTable, session);
-            IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, true);
-=======
-            setupIcebergMergeSink(execPlan, mergeIntoStmt, colNames, fileShuffleColumnCount, partitionSpread,
-                    icebergTable, session);
-            IcebergPlannerUtils.configureRowDeltaSinkPipeline(execPlan, session, true, icebergTable,
-                    fileShuffleColumnCount, partitionSpread);
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
+            setupIcebergMergeSink(execPlan, mergeIntoStmt, colNames, fileShuffleColumnCount, partitionSpread, icebergTable,
+                    session);
+            IcebergPlannerUtils.configureRowDeltaSinkPipeline(execPlan, session, true, fileShuffleColumnCount,
+                    partitionSpread);
 
             return execPlan;
         } finally {
@@ -223,7 +216,8 @@ public class MergeIntoPlanner {
     }
 
     private void setupIcebergMergeSink(ExecPlan execPlan, MergeIntoStmt mergeIntoStmt, List<String> colNames,
-                                       IcebergTable icebergTable, ConnectContext session) {
+                                       int fileShuffleColumnCount, boolean partitionSpread, IcebergTable icebergTable,
+                                       ConnectContext session) {
         DescriptorTable descriptorTable = execPlan.getDescTbl();
         TupleDescriptor rowDeltaTuple = descriptorTable.createTupleDescriptor();
 
@@ -244,6 +238,8 @@ public class MergeIntoPlanner {
                 icebergTable, rowDeltaTuple, session.getSessionVariable(), TIcebergWriteMode.ROW_DELTA_MIXED);
         dataSink.init();
         dataSink.setTargetBranch(mergeIntoStmt.getTargetBranch());
+        dataSink.setFileShuffleColumnCount(fileShuffleColumnCount);
+        dataSink.setPartitionSpread(partitionSpread);
 
         IcebergMetadata.IcebergSinkExtra icebergSinkExtra = new IcebergMetadata.IcebergSinkExtra();
         // The BE partitions the output by the spec of the table descriptor built now.

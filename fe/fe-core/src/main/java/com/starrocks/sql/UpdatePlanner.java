@@ -98,8 +98,6 @@ public class UpdatePlanner {
         PhysicalPropertySet requiredProperty;
 
         if (targetTable instanceof IcebergTable icebergTable) {
-<<<<<<< HEAD
-=======
             if (IcebergPlannerUtils.hasFileShuffleKey(icebergTable, colNames)) {
                 IcebergPlannerUtils.FileShufflePlan fileShuffle = IcebergPlannerUtils.prepareFileShuffle(icebergTable,
                         optExprBuilder.getRoot(), outputColumns, colNames, IcebergPlannerUtils.NullFileRows.NONE,
@@ -109,7 +107,6 @@ public class UpdatePlanner {
                         fileShuffle.partitionSpread(), fileShuffle.requiredColumns(), targetTable,
                         fileShuffle.requiredProperty());
             }
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
             requiredProperty = IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns);
         } else if (targetTable instanceof PaimonTable paimonTable) {
             PaimonUtils.validateWriteTarget(paimonTable);
@@ -122,7 +119,7 @@ public class UpdatePlanner {
         }
 
         return createUpdatePlan(updateStmt, session, optExprBuilder.getRoot(), columnRefFactory,
-                outputColumns, colNames, targetTable, requiredProperty);
+                outputColumns, colNames, 0, false, new ColumnRefSet(outputColumns), targetTable, requiredProperty);
     }
 
     /**
@@ -131,7 +128,9 @@ public class UpdatePlanner {
     private ExecPlan createUpdatePlan(UpdateStmt updateStmt, ConnectContext session,
                                       OptExpression logicalRoot, ColumnRefFactory columnRefFactory,
                                       List<ColumnRefOperator> outputColumns, List<String> colNames,
-                                      Table targetTable, PhysicalPropertySet requiredProperty) {
+                                      int fileShuffleColumnCount, boolean partitionSpread,
+                                      ColumnRefSet requiredColumns, Table targetTable,
+                                      PhysicalPropertySet requiredProperty) {
         boolean isEnablePipeline = session.getSessionVariable().isEnablePipelineEngine();
         boolean canUsePipeline = isEnablePipeline && DataSink.canTableSinkUsePipeline(targetTable);
         if (targetTable instanceof PaimonTable && !canUsePipeline) {
@@ -155,8 +154,7 @@ public class UpdatePlanner {
                 optimizerContext.setUpdateTableId(targetTable.getId());
             }
             Optimizer optimizer = OptimizerFactory.create(optimizerContext);
-            OptExpression optimizedPlan = optimizer.optimize(
-                    logicalRoot, requiredProperty, new ColumnRefSet(outputColumns));
+            OptExpression optimizedPlan = optimizer.optimize(logicalRoot, requiredProperty, requiredColumns);
 
             // Build physical plan
             ExecPlan execPlan = PlanFragmentBuilder.createPhysicalPlan(optimizedPlan, session,
@@ -164,15 +162,10 @@ public class UpdatePlanner {
 
             // Setup sink and configure pipeline based on table type
             if (targetTable instanceof IcebergTable icebergTable) {
-<<<<<<< HEAD
-                setupIcebergRowDeltaSink(execPlan, colNames, icebergTable, updateStmt.getTargetBranch(), session);
-                IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, canUsePipeline);
-=======
                 setupIcebergRowDeltaSink(execPlan, colNames, fileShuffleColumnCount, partitionSpread, icebergTable,
                         updateStmt.getTargetBranch(), session);
-                IcebergPlannerUtils.configureRowDeltaSinkPipeline(execPlan, session, canUsePipeline, icebergTable,
+                IcebergPlannerUtils.configureRowDeltaSinkPipeline(execPlan, session, canUsePipeline,
                         fileShuffleColumnCount, partitionSpread);
->>>>>>> f6c998e35f7 ([Enhancement][RB-3341] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#75929))
             } else if (targetTable instanceof PaimonTable paimonTable) {
                 PaimonPlannerUtils.setupPaimonDmlSink(execPlan, paimonTable, TPaimonDmlType.UPDATE, session);
                 PaimonPlannerUtils.configurePaimonSinkPipeline(execPlan, session, canUsePipeline);
@@ -301,8 +294,9 @@ public class UpdatePlanner {
                 PlanFragment::setHasOlapTableSink, true);
     }
 
-    private void setupIcebergRowDeltaSink(ExecPlan execPlan, List<String> colNames,
-                                          IcebergTable icebergTable, String targetBranch, ConnectContext session) {
+    private void setupIcebergRowDeltaSink(ExecPlan execPlan, List<String> colNames, int fileShuffleColumnCount,
+                                          boolean partitionSpread, IcebergTable icebergTable, String targetBranch,
+                                          ConnectContext session) {
         DescriptorTable descriptorTable = execPlan.getDescTbl();
         TupleDescriptor rowDeltaTuple = descriptorTable.createTupleDescriptor();
 
@@ -323,6 +317,8 @@ public class UpdatePlanner {
                 icebergTable, rowDeltaTuple, session.getSessionVariable(), TIcebergWriteMode.ROW_DELTA_UPDATE);
         dataSink.init();
         dataSink.setTargetBranch(targetBranch);
+        dataSink.setFileShuffleColumnCount(fileShuffleColumnCount);
+        dataSink.setPartitionSpread(partitionSpread);
 
         IcebergMetadata.IcebergSinkExtra icebergSinkExtra = new IcebergMetadata.IcebergSinkExtra();
         // The BE partitions the output by the spec of the table descriptor built now.
