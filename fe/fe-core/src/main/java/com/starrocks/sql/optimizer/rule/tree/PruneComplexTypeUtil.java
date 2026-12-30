@@ -67,6 +67,8 @@ public class PruneComplexTypeUtil {
         private final Map<ColumnRefOperator, ComplexTypeAccessGroup> accessGroups;
         private final Map<ColumnRefOperator, ColumnRefOperator> unnestColRefMap;
         private final List<ColumnRefOperator> scanRefs;
+        // The scanRefs whose nested element types BE prunes by the declared type, not by ColumnAccessPath.
+        private final Set<ColumnRefOperator> elementPrunableScanRefs = new HashSet<>();
         // Every scan output column in the plan, collected before the top-down walk reaches the scans.
         private final Set<ColumnRefOperator> scanOutputs = new HashSet<>();
         private boolean enablePruneComplexTypesInUnnest;
@@ -116,6 +118,14 @@ public class PruneComplexTypeUtil {
 
         public List<ColumnRefOperator> getScanRefs() {
             return scanRefs;
+        }
+
+        public void addElementPrunableScan(ColumnRefOperator columnRefOperator) {
+            elementPrunableScanRefs.add(columnRefOperator);
+        }
+
+        public boolean isElementPrunableScan(ColumnRefOperator columnRefOperator) {
+            return elementPrunableScanRefs.contains(columnRefOperator);
         }
 
         public void addScanOutput(ColumnRefOperator columnRefOperator) {

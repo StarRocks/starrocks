@@ -18,6 +18,7 @@ namespace starrocks::formats {
 
 void AsyncFlushStreamPoller::enqueue(std::shared_ptr<Stream> stream) {
     auto async_status = stream->io_status();
+    std::lock_guard lock(_mutex);
     _queue.push_back({
             .stream = std::move(stream),
             .async_status = std::move(async_status),
@@ -26,6 +27,7 @@ void AsyncFlushStreamPoller::enqueue(std::shared_ptr<Stream> stream) {
 
 std::pair<Status, bool> AsyncFlushStreamPoller::poll() {
     Status status;
+    std::lock_guard lock(_mutex);
     while (!_queue.empty()) {
         auto& f = _queue.front();
         if (!is_ready(f.async_status)) {
@@ -41,6 +43,7 @@ std::pair<Status, bool> AsyncFlushStreamPoller::poll() {
 
 int64_t AsyncFlushStreamPoller::releasable_memory() {
     int64_t releasable_memory = 0;
+    std::lock_guard lock(_mutex);
     for (auto& ss : _queue) {
         releasable_memory += ss.stream->releasable_memory();
     }

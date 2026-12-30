@@ -16,6 +16,7 @@ package com.starrocks.transaction;
 
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.persist.proto.PartitionCommitInfoPB;
 import com.starrocks.thrift.TCommitRemoteTxnRequest;
 import com.starrocks.thrift.TTabletCommitInfo;
 import org.apache.thrift.TDeserializer;
@@ -128,11 +129,14 @@ public class DictContentIdentityTest {
     }
 
     @Test
-    public void testPartitionLogPreservesNullIdentityElement() {
+    public void testPartitionLogPreservesNullIdentityElement() throws Exception {
         PartitionCommitInfo info = new PartitionCommitInfo(1, 2, 3);
         List<Long> identities = Arrays.asList(0L, null, -7L);
         info.setDictContentIdentities(identities);
         Assertions.assertEquals(identities, roundTrip(info).getDictContentIdentities());
+        PartitionCommitInfo v3 = PartitionCommitInfo.fromProto(
+                PartitionCommitInfoPB.parseFrom(info.toProto().toByteArray()));
+        Assertions.assertEquals(identities, v3.getDictContentIdentities());
     }
 
     private static PartitionCommitInfo roundTrip(PartitionCommitInfo info) {

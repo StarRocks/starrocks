@@ -1008,9 +1008,9 @@ Status project_dcgs(MergePlan* plan, const std::vector<std::map<uint32_t, uint32
     return Status::OK();
 }
 
-// IDG entries move to their segment's new RSSID. An entry on a segment its source no longer has is left out: its file
-// stays in the source's metadata, which the merge marks shared, so the shared-file cleanup reclaims it once the
-// source is dropped. An entry whose keys are all dropped is not installed, and its file is handed
+// IDG entries move to their segment's new RSSID. An entry on a segment its source no longer has is left out, and
+// the merge does not hand its file to vacuum. Compaction removes the entries of the segments it retires, so a source is not
+// expected to have one. An entry whose keys are all dropped is not installed, and its file is handed
 // to vacuum through orphan_files: vacuum deletes an orphan without looking at live entries, so a file may be
 // referenced by one live entry at most.
 Status project_idgs(MergePlan* plan, const std::vector<std::map<uint32_t, uint32_t>>& source_to_target,
@@ -1437,6 +1437,27 @@ Status pin_copied_pages(MergePlan* plan, const std::vector<ClassifiedSource>& cl
     return Status::OK();
 }
 
+// Records the delete-vector files of the sources as orphans of the merged tablet. The merge copies the pages it keeps
+// into a new file, so the merged tablet reads none of the old ones, and dropping the sources does not delete them. A
+// file a split left shared stays marked so: a sibling may still list it. The version is the one the file was created
+// at, so a retained older version keeps it.
+void record_source_delvec_orphans(MergePlan* plan) {
+    std::map<std::string, FileMetaPB> files;
+    for (const auto& source : plan->sources) {
+        for (const auto& [version, file] : source->delvec_meta().version_to_file()) {
+            if (file.name().empty()) continue;
+            auto [it, inserted] = files.try_emplace(file.name(), file);
+            auto& orphan = it->second;
+            orphan.set_version(inserted ? version : std::min(orphan.version(), version));
+            if (file.shared()) orphan.set_shared(true);
+        }
+    }
+    for (auto& [name, file] : files) {
+        (void)name;
+        plan->target->add_orphan_files()->Swap(&file);
+    }
+}
+
 // Everything the merge decides from metadata alone. A failure here is a refusal: nothing has been written.
 StatusOr<MergePlan> plan_merge(const std::vector<TabletMetadataPtr>& requested, const MergingTabletInfoPB& merging,
                                int64_t new_version, const TxnInfoPB& txn_info) {
@@ -1491,6 +1512,7 @@ StatusOr<MergePlan> plan_merge(const std::vector<TabletMetadataPtr>& requested, 
     ASSIGN_OR_RETURN(auto order, order_rowsets(plan.sources, nodes));
     RETURN_IF_ERROR(materialize_rowsets(&plan, nodes, order));
     merge_schemas(&plan);
+    record_source_delvec_orphans(&plan);
 
     if (uses_cloud_native_pk_index(*target)) {
         std::vector<ClassifiedSource> classified(plan.sources.size());

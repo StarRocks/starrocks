@@ -17,7 +17,6 @@ package com.starrocks.sql.optimizer.rule.tree;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnAccessPath;
 import com.starrocks.catalog.ComplexTypeAccessGroup;
-import com.starrocks.catalog.ComplexTypeAccessPaths;
 import com.starrocks.common.FeConstants;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
@@ -31,9 +30,14 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTableFunctionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CollectionElementOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.task.TaskContext;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.MapType;
+import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 
 import java.util.List;
@@ -160,13 +164,16 @@ public class PruneSubfieldsForComplexType implements TreeRewriteRule {
                     .entrySet()) {
                 if (isPruneBoundary(physicalScanOperator, entry.getKey(), entry.getValue())) {
                     context.addScan(entry.getKey());
+                    if (!isPrunedByAccessPath(physicalScanOperator)) {
+                        context.addElementPrunableScan(entry.getKey());
+                    }
                 }
             }
             return visit(optExpression, context);
         }
 
         // A scan column is only a prune boundary if BE really materializes just the subfields we keep:
-        // pruneForComplexType() narrows such a column's declared type and canSafelyPruneUnnestOutput()
+        // pruneForComplexType() narrows such a column's declared type and resolvePrunedType()
         // narrows an UNNEST output down to it, and both end up in the descriptor the receiving side of
         // an exchange decodes with.
         //
@@ -187,8 +194,7 @@ public class PruneSubfieldsForComplexType implements TreeRewriteRule {
         // will reject the result rather than letting it reach the BE.
         private static boolean isPruneBoundary(PhysicalScanOperator scanOperator, ColumnRefOperator ref,
                                                Column column) {
-            if (!ref.getType().isComplexType() ||
-                    !OperatorType.PHYSICAL_OLAP_SCAN.equals(scanOperator.getOpType())) {
+            if (!ref.getType().isComplexType() || !isPrunedByAccessPath(scanOperator)) {
                 return true;
             }
             for (ColumnAccessPath path : scanOperator.getColumnAccessPaths()) {
@@ -206,6 +212,11 @@ public class PruneSubfieldsForComplexType implements TreeRewriteRule {
                 }
             }
             return false;
+        }
+
+        // True if BE prunes the scan's complex columns by ColumnAccessPath and ignores the declared type.
+        private static boolean isPrunedByAccessPath(PhysicalScanOperator scanOperator) {
+            return scanOperator.getOpType() == OperatorType.PHYSICAL_OLAP_SCAN;
         }
     }
 
@@ -251,72 +262,76 @@ public class PruneSubfieldsForComplexType implements TreeRewriteRule {
                 ColumnRefOperator output = operator.getFnResultColRefs().get(i);
                 ColumnRefOperator input = paramColRefs.get(i);
                 if (output.getType().isComplexType() && context.hasUnnestColRefMapKey(output)) {
-                    // Only prune the UNNEST output when its input array is a real prune boundary that
-                    // will actually be pruned to matching subfields: a scan column that is not also
-                    // fully materialized elsewhere. For a derived input (e.g. a struct subfield kept
-                    // full via SELECT t.*) or a fully-materialized scan column, the input array keeps
-                    // every subfield, so the output must stay full too. Pruning it would make FE
-                    // declare a narrower struct than BE materializes for that input, producing
-                    // "encode size does not equal when decoding" on shuffle deserialization.
-                    if (!canSafelyPruneUnnestOutput(input, context, optExpression)) {
+                    // The output must declare exactly the element BE materializes for the input array. A
+                    // narrower or wider struct makes the receiver of an exchange decode the wrong columns
+                    // ("encode size does not equal when decoding", wrong values, or a crash).
+                    Type inputType = resolvePrunedType(input, context, optExpression);
+                    if (inputType == null || !inputType.isArrayType()) {
                         continue;
                     }
-                    // Prune the output to the INPUT array column's access group (not the output's own
-                    // group), so the output struct equals exactly the element type the input/scan
-                    // column is pruned to. The input's group is the union of every access to that array
-                    // (multiple UNNESTs of the same array, or the array also read directly), which is
-                    // what BE materializes - the output's own group can be a strict subset of it.
-                    pruneUnnestOutputToInputGroup(output, input, context);
+                    output.setType(((ArrayType) inputType).getItemType());
                     operator.getFn().getTableFnReturnTypes().set(i, output.getType());
                 }
             }
             return visit(optExpression, context);
         }
 
-        // The UNNEST output may be pruned only when its input array element is itself pruned to a
-        // narrower type. That holds when the input has a non-empty, non-"select all" access group AND
-        // is a real prune boundary:
-        //   - a scan column, or
-        //   - another UNNEST output whose input is (recursively) prunable (stacked UNNEST), or
-        //   - a derived struct-subfield column (unnest(c3.c3_sub1)) whose BASE scan column is
-        //     (recursively) prunable - following the parameter expression back to its source instead
-        //     of blanket-treating every non-scan input as unsafe.
-        // If the input (or a derived input's base column) is fully materialized (empty / "select all"
-        // access path, e.g. via SELECT t.*), the element stays full, so the output must stay full to
-        // match what BE materializes.
-        private static boolean canSafelyPruneUnnestOutput(ColumnRefOperator input,
-                                                          PruneComplexTypeUtil.Context context,
-                                                          OptExpression optExpression) {
-            ComplexTypeAccessGroup inputGroup = context.getVisitedAccessGroup(input);
-            if (inputGroup == null) {
-                return false;
-            }
-            for (ComplexTypeAccessPaths paths : inputGroup.getAccessGroup()) {
-                if (paths.isEmpty()) {
-                    return false;
+        // The type BE materializes for a column, or null if it is not known to be narrower than declared:
+        //   - a scan column that BE prunes by its declared type has the type pruneForComplexType() gives it,
+        //     which covers every access to the column. A scan pruned by ColumnAccessPath does not qualify:
+        //     UNNEST reads its input array whole, so the path ends at the array (/s/items, never /s/items/b)
+        //     and BE materializes the full element;
+        //   - an UNNEST output (stacked UNNEST) has the element type of its own input;
+        //   - a column computed by a child Project, e.g. unnest(c3.c3_sub1), has the type of its definition,
+        //     and is narrowed to it here.
+        private static Type resolvePrunedType(ColumnRefOperator column, PruneComplexTypeUtil.Context context,
+                                              OptExpression optExpression) {
+            if (context.getScanRefs().contains(column)) {
+                ComplexTypeAccessGroup accessGroup = context.getVisitedAccessGroup(column);
+                if (accessGroup == null || !column.getType().isComplexType() ||
+                        !context.isElementPrunableScan(column)) {
+                    return null;
                 }
+                return pruneType(column.getType(), accessGroup);
             }
-            if (context.getScanRefs().contains(input)) {
-                return true;
+            ColumnRefOperator unnestInput = context.getUnnestInput(column);
+            if (unnestInput != null) {
+                Type inputType = resolvePrunedType(unnestInput, context, optExpression);
+                return inputType != null && inputType.isArrayType() ? ((ArrayType) inputType).getItemType() : null;
             }
-            ColumnRefOperator innerInput = context.getUnnestInput(input);
-            if (innerInput != null) {
-                // Stacked UNNEST: the input is itself an UNNEST output, pruned here iff its own input
-                // is safely prunable. Recurse so we only prune when the whole chain ends at a pruned
-                // scan column, and keep the output full otherwise.
-                return canSafelyPruneUnnestOutput(innerInput, context, optExpression);
+            ScalarOperator definition = findDefiningExpr(column, optExpression);
+            if (definition == null) {
+                return null;
             }
-            // Derived input (e.g. unnest(c3.c3_sub1)): a synthesized column from a child Project, not a
-            // scan ref. Follow it to its base column and gate on THAT column, so a base kept full via
-            // SELECT t.* keeps the output full while a base pruned narrow prunes the output in lockstep.
-            ScalarOperator definition = findDefiningExpr(input, optExpression);
-            if (definition != null) {
-                List<ColumnRefOperator> baseColumns = definition.getColumnRefs();
-                if (baseColumns.size() == 1 && !baseColumns.get(0).equals(input)) {
-                    return canSafelyPruneUnnestOutput(baseColumns.get(0), context, optExpression);
+            Type type = resolvePrunedType(definition, context, optExpression);
+            if (type != null) {
+                // The column itself may cross an exchange below the UNNEST, so it has to declare that type too.
+                column.setType(type);
+            }
+            return type;
+        }
+
+        // Only expressions that select a nested part of a column follow the column's type. Any other one, such
+        // as array_map or array_distinct, builds its own value, whose type is the declared one.
+        private static Type resolvePrunedType(ScalarOperator operator, PruneComplexTypeUtil.Context context,
+                                              OptExpression optExpression) {
+            if (operator instanceof ColumnRefOperator column) {
+                return resolvePrunedType(column, context, optExpression);
+            }
+            if (!(operator instanceof SubfieldOperator) && !(operator instanceof CollectionElementOperator)) {
+                return null;
+            }
+            Type type = resolvePrunedType(operator.getChild(0), context, optExpression);
+            if (type == null) {
+                return null;
+            }
+            if (operator instanceof SubfieldOperator subfield) {
+                for (String fieldName : subfield.getFieldNames()) {
+                    type = ((StructType) type).getField(fieldName).getType();
                 }
+                return type;
             }
-            return false;
+            return type.isMapType() ? ((MapType) type).getValueType() : ((ArrayType) type).getItemType();
         }
 
         // Find the scalar expression that defines a (derived) column by searching projections in the
@@ -324,29 +339,17 @@ public class PruneSubfieldsForComplexType implements TreeRewriteRule {
         private static ScalarOperator findDefiningExpr(ColumnRefOperator col, OptExpression optExpression) {
             for (OptExpression child : optExpression.getInputs()) {
                 Projection projection = child.getOp().getProjection();
-                if (projection != null && projection.getColumnRefMap().get(col) != null) {
-                    return projection.getColumnRefMap().get(col);
+                ScalarOperator definition = projection == null ? null : projection.getColumnRefMap().get(col);
+                if (definition != null && !definition.equals(col)) {
+                    return definition;
                 }
-                ScalarOperator definition = findDefiningExpr(col, child);
+                // Not in this projection, or only passed through it: look further down.
+                definition = findDefiningExpr(col, child);
                 if (definition != null) {
                     return definition;
                 }
             }
             return null;
-        }
-
-        private static void pruneUnnestOutputToInputGroup(ColumnRefOperator output, ColumnRefOperator input,
-                                                          PruneComplexTypeUtil.Context context) {
-            ComplexTypeAccessGroup inputGroup = context.getVisitedAccessGroup(input);
-            if (inputGroup == null) {
-                return;
-            }
-            // The input array's access paths are relative to its element, so applying them to the
-            // output struct selects the same subfields the input/scan column retains.
-            Type cloneType = output.getType().clone();
-            PruneComplexTypeUtil.setAccessGroup(cloneType, inputGroup);
-            cloneType.pruneUnusedSubfields();
-            output.setType(cloneType);
         }
 
         private static void pruneForColumnRefMap(Map<ColumnRefOperator, ScalarOperator> map,
@@ -365,11 +368,15 @@ public class PruneSubfieldsForComplexType implements TreeRewriteRule {
             if (accessGroup == null || !context.getScanRefs().contains(columnRefOperator)) {
                 return;
             }
+            columnRefOperator.setType(pruneType(columnRefOperator.getType(), accessGroup));
+        }
+
+        private static Type pruneType(Type type, ComplexTypeAccessGroup accessGroup) {
             // Clone a new type for prune
-            Type cloneType = columnRefOperator.getType().clone();
+            Type cloneType = type.clone();
             PruneComplexTypeUtil.setAccessGroup(cloneType, accessGroup);
             cloneType.pruneUnusedSubfields();
-            columnRefOperator.setType(cloneType);
+            return cloneType;
         }
     }
 }

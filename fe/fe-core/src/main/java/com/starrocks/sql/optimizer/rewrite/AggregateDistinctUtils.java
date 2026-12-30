@@ -158,8 +158,8 @@ public final class AggregateDistinctUtils {
             function = DecimalV3FunctionAnalyzer.rectifyAggregationFunction(function, argument,
                     source.getFunction().getReturnType());
         }
-        // A catalog match alone is insufficient: e.g. TIME is registered with ARRAY<DATETIME> but has
-        // no dedicated BE kernel. Do not overwrite nondecimal return types before checking compatibility.
+        // A catalog match alone is insufficient: the matched overload may return another array type.
+        // Do not overwrite nondecimal return types before checking compatibility.
         if (!function.getReturnType().matchesType(source.getType())) {
             return null;
         }
