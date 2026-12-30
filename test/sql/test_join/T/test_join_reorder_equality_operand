@@ -15,3 +15,5 @@ select /*+SET_VAR(cbo_max_reorder_node_use_exhaustive=1)*/ count(*), sum(a.k + b
 select /*+SET_VAR(disable_join_reorder=true)*/ count(*), sum(a.k + b.k + c.k) from ta a join tb b on a.k = b.a join tc c on a.g + c.k = b.g;
 select /*+SET_VAR(broadcast_row_limit=0)*/ count(*), sum(a.k + b.k + c.k) from ta a cross join tb b join tc c on a.g + c.k = b.g;
 select /*+SET_VAR(disable_join_reorder=true)*/ count(*), sum(a.k + b.k + c.k) from ta a cross join tb b join tc c on a.g + c.k = b.g;
+select /*+SET_VAR(cbo_max_reorder_node_use_exhaustive=1)*/ count(*), sum(a.k + b.k + c.k) from ta a join (select * from tb order by k limit 3, 5) b on a.k < b.a + 20 join tc c on a.g + c.k = b.g;
+select /*+SET_VAR(disable_join_reorder=true)*/ count(*), sum(a.k + b.k + c.k) from ta a join (select * from tb order by k limit 3, 5) b on a.k < b.a + 20 join tc c on a.g + c.k = b.g;

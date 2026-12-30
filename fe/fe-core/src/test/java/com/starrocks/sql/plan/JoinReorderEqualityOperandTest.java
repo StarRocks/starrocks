@@ -105,4 +105,17 @@ public class JoinReorderEqualityOperandTest extends PlanTestBase {
         assertContains(plan, "CAST(5: x AS BIGINT)");
         assertNotContains(plan, "HASH_PARTITIONED: 5: x");
     }
+
+    // the projection of an operand is added to the subquery, which must keep its limit
+    @Test
+    public void testLimitOfSubqueryIsKept() throws Exception {
+        connectContext.getSessionVariable().setMaxTransformReorderJoins(1);
+        connectContext.getSessionVariable().setCboJoinReorderWithUnknownStats(true);
+        for (String condition : CONDITIONS) {
+            String plan = getFragmentPlan("select count(*) from eq_a a join (select k, x, y from eq_b order by k " +
+                    "limit 3, 5) b on a.k < b.y join eq_c c on " + condition);
+            assertContains(plan, "offset: 3\n     limit: 5");
+            assertContains(plan, "offset: 0\n  |  limit: 8");
+        }
+    }
 }
