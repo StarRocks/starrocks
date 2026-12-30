@@ -1197,7 +1197,7 @@ public class AstToStringBuilder {
             if (fnParams.isStar()) {
                 sb.append("*");
             }
-            if (fnParams.isDistinct()) {
+            if (node.shouldPrintDistinct()) {
                 sb.append("DISTINCT ");
             }
 

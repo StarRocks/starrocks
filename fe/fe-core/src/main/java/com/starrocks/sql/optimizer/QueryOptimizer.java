@@ -115,6 +115,7 @@ import com.starrocks.sql.optimizer.rule.tree.PruneShuffleColumnRule;
 import com.starrocks.sql.optimizer.rule.tree.PruneSubfieldsForComplexType;
 import com.starrocks.sql.optimizer.rule.tree.PushDownAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownDistinctAggregateRule;
+import com.starrocks.sql.optimizer.rule.tree.RewriteDistinctAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.ScalarOperatorsReuseRule;
 import com.starrocks.sql.optimizer.rule.tree.SimplifyCaseWhenPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SkewShuffleJoinEliminationRule;
@@ -297,6 +298,11 @@ public class QueryOptimizer extends Optimizer {
         try (Timer ignored = Tracers.watchScope("DynamicRewrite")) {
             finalPlan = dynamicRewrite(connectContext, rootTaskContext, finalPlan);
             OptimizerTraceUtil.logOptExpression("final plan after dynamic rewrite:\n%s", finalPlan);
+        }
+
+        try (Timer ignored = Tracers.watchScope("DistinctAggregateLowering")) {
+            finalPlan = new RewriteDistinctAggregateRule().rewrite(finalPlan, rootTaskContext);
+            OptimizerTraceUtil.logOptExpression("final plan after DISTINCT lowering:\n%s", finalPlan);
         }
 
         // collect all mv scan operator
