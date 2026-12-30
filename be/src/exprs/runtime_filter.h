@@ -1127,8 +1127,8 @@ private:
             // for json vaue, cpp type is JsonValue*
             // but min/max value type is JsonValue
             // and JsonValue needs special serialization handling.
-            _max = RunTimeTypeLimits<Type>::min_value();
-            _min = RunTimeTypeLimits<Type>::max_value();
+            _max = RunTimeTypeLimits<Type>::max_value();
+            _min = RunTimeTypeLimits<Type>::min_value();
         }
     }
 
