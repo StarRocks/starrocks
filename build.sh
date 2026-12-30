@@ -873,15 +873,34 @@ if [ ${BUILD_BE} -eq 1 ]; then
         mv ${STARROCKS_OUTPUT}/be/lib/libmockjvm.so ${STARROCKS_OUTPUT}/be/lib/libjvm.so
     fi
     if [ "${WITH_PAIMON_CPP}" == "ON" ]; then
-        # All paimon-cpp libraries live in be/lib/paimon-cpp-lib
+        # All paimon-cpp libraries live in be/lib/paimon-cpp-lib.
+        # Rocky9/Ubuntu packages include Lumina (libpaimon_lumina_index.so + liblumina.so);
+        # CentOS7 packages omit Lumina.
         paimon_cpp_dir="${STARROCKS_THIRDPARTY}/installed/paimon-cpp"
-        for library in libpaimon.so libpaimon_lumina_index.so liblumina.so; do
+        paimon_required_libs=(
+            libpaimon.so
+            libpaimon_parquet_file_format.so
+            libpaimon_orc_file_format.so
+            libpaimon_avro_file_format.so
+            libpaimon_blob_file_format.so
+            libpaimon_file_index.so
+            libpaimon_global_index.so
+            libpaimon_local_file_system.so
+        )
+        for library in "${paimon_required_libs[@]}"; do
             if [[ ! -f "${paimon_cpp_dir}/lib/${library}" ]]; then
                 echo "Error: WITH_PAIMON_CPP=ON but ${library} is missing under ${paimon_cpp_dir}/lib, run thirdparty/build-thirdparty.sh paimon_cpp first" >&2
                 exit 1
             fi
         done
-        paimon_cpp_libs=("${paimon_cpp_dir}"/lib/libpaimon*.so* "${paimon_cpp_dir}"/lib/liblumina.so*)
+        has_lumina=0
+        if [[ -f "${paimon_cpp_dir}/lib/libpaimon_lumina_index.so" && -f "${paimon_cpp_dir}/lib/liblumina.so" ]]; then
+            has_lumina=1
+        fi
+        paimon_cpp_libs=("${paimon_cpp_dir}"/lib/libpaimon*.so*)
+        if [[ "${has_lumina}" -eq 1 ]]; then
+            paimon_cpp_libs+=("${paimon_cpp_dir}"/lib/liblumina.so*)
+        fi
         mkdir -p "${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib"
         cp -r -p ${STARROCKS_HOME}/be/output/lib/paimon-cpp-lib/. ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib/
         cp -r -p "${paimon_cpp_libs[@]}" ${STARROCKS_OUTPUT}/be/lib/paimon-cpp-lib/
