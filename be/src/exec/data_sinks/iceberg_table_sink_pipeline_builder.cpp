@@ -171,9 +171,14 @@ Status IcebergTableSinkPipelineBuilder::decompose_to_pipeline(pipeline::OpFactor
     size_t sink_dop = context->data_sink_dop();
 
     if (iceberg_table_desc->is_unpartitioned_table() || t_iceberg_sink.is_static_partition_sink) {
+        // A V2 delete sink writes one delete file per data file it gets rows of. SCALE feeds the writers in turn, so an
+        // UPDATE, DELETE or MERGE would get up to one delete file per data file and writer.
+        const auto pass_through_type = thrift_sink.type == TDataSinkType::ICEBERG_TABLE_SINK
+                                               ? pipeline::LocalExchanger::PassThroughType::SCALE
+                                               : pipeline::LocalExchanger::PassThroughType::SCALE_ONCE;
         auto ops = ::starrocks::pipeline::builder::maybe_interpolate_local_passthrough_exchange(
                 context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
-                sink_dop, pipeline::LocalExchanger::PassThroughType::SCALE);
+                sink_dop, pass_through_type);
         ops.emplace_back(std::move(op));
         context->add_pipeline(ops);
     } else {
