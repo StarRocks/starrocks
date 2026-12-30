@@ -15,7 +15,7 @@
 #pragma once
 
 #include "storage/tablet_schema.h"
-#include "types/json_value.h"
+#include "util/json.h"
 
 namespace starrocks {
 // Whether reading `value` as `type` gives NULL, as reading a stored JSON value does: casting it with cast_vpjson_to(),

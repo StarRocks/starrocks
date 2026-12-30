@@ -1157,10 +1157,6 @@ TEST(TabletRangeHelperTest, test_create_seek_range_projection_null_default) {
     EXPECT_TRUE(sr.inclusive_upper());
 }
 
-<<<<<<< HEAD
-// Projecting a wider bound requires the current schema; without it the helper fails loudly rather than
-// silently dropping the trailing values.
-=======
 // A string trailing key declared `DEFAULT 'NULL'`: the projection must route an old row by the value the segment
 // scan reads for it (TabletColumn::old_rows_read_default()), or the range and the rows it covers disagree. A NOT
 // NULL key reads the string "NULL", a nullable key keeps reading SQL NULL.
@@ -1234,7 +1230,6 @@ TEST(TabletRangeHelperTest, test_create_seek_range_projection_string_null_text_d
 
 // Projecting a wider bound requires the current schema; without it the helper must fail loudly rather than
 // silently drop the trailing values (which would misroute boundary-prefix rows).
->>>>>>> cd75b7d ([BugFix] Keep a string default of 'NULL' a string when BE fills defaults (#88752))
 TEST(TabletRangeHelperTest, test_create_seek_range_wider_bound_requires_current_schema) {
     auto seg = make_dup_key_schema(102, 1, false, false, "");
     TabletRangePB r;

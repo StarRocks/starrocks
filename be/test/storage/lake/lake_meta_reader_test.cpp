@@ -24,23 +24,15 @@
 #include <vector>
 
 #include "column/chunk.h"
-<<<<<<< HEAD
-=======
-#include "column/chunk_factory.h"
 #include "column/column_viewer.h"
->>>>>>> cd75b7d ([BugFix] Keep a string default of 'NULL' a string when BE fills defaults (#88752))
 #include "column/fixed_length_column.h"
 #include "column/runtime_type_traits.h"
 #include "column/schema.h"
 #include "column/vectorized_fwd.h"
 #include "common/logging.h"
-<<<<<<< HEAD
-=======
 #include "common/object_pool.h"
 #include "exprs/cast_expr.h"
 #include "exprs/column_ref.h"
-#include "fs/fs.h"
->>>>>>> cd75b7d ([BugFix] Keep a string default of 'NULL' a string when BE fills defaults (#88752))
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/mem_tracker.h"
@@ -54,14 +46,11 @@
 #include "storage/rowset/rowset_options.h"
 #include "storage/tablet_schema.h"
 #include "test_util.h"
-<<<<<<< HEAD
 #include "testutil/assert.h"
 #include "testutil/id_generator.h"
 #include "util/defer_op.h"
-=======
-#include "types/json_value.h"
 #include "types/logical_type.h"
->>>>>>> cd75b7d ([BugFix] Keep a string default of 'NULL' a string when BE fills defaults (#88752))
+#include "util/json.h"
 
 namespace starrocks::lake {
 
@@ -373,8 +362,6 @@ TEST_F(LakeMetaReaderTest, test_extended_json_subfield_without_root_default_valu
     EXPECT_FALSE(schema->column(static_cast<size_t>(cid)).has_default_value());
 }
 
-<<<<<<< HEAD
-=======
 // The subfield default inherited from the root JSON column for each subfield type. A value that casting a
 // stored JSON value to the subfield's type turns into NULL, such as the string "NULL" as BIGINT or DATE, gets no
 // default, so the subfield reads NULL as it does on rows that store the same JSON; DefaultValueColumnIterator
@@ -412,7 +399,6 @@ TEST_F(LakeMetaReaderTest, test_extended_json_subfield_string_default_by_subfiel
 
         std::map<int32_t, std::string> id_to_names;
         LakeMetaReaderParams params;
-        params.tablet_manager = _tablet_mgr.get();
         params.tablet_id = metadata->id();
         params.version = Version(0, 1);
         params.id_to_names = &id_to_names;
@@ -524,77 +510,4 @@ TEST(JsonValueCastsToNullTest, test_date_default_matches_flat_sub_column) {
     expect_default_matches_flat_sub_column<TYPE_DOUBLE, TYPE_DATETIME>("-1.5", -1.5);
 }
 
-// After a split, tablets share a segment and each one owns only a key range of it.
-TEST_F(LakeMetaReaderTest, test_count_rows_owned_by_tablet) {
-    // One segment with keys 1 to 5.
-    ASSIGN_OR_ABORT(auto tablet_id, create_tablet_with_data(DUP_KEYS));
-    ASSIGN_OR_ABORT(auto published, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
-    auto metadata = *published;
-    metadata.set_version(3);
-    // Applies to a shared segment whose rowset has no range.
-    *metadata.mutable_range() = make_range({2}, {});
-    const auto rowset = metadata.rowsets(0);
-    metadata.clear_rowsets();
-    auto add_rowset = [&](bool shared, const TabletRangePB* range) {
-        auto* added = metadata.add_rowsets();
-        *added = rowset;
-        added->set_id(rowset.id() + metadata.rowsets_size());
-        added->mutable_segment_metas(0)->set_shared(shared);
-        if (range != nullptr) {
-            *added->mutable_range() = *range;
-        }
-        return added;
-    };
-    const auto left = make_range({}, {3});
-    const auto right = make_range({3}, {});
-    const auto disjoint = make_range({8}, {});
-    add_rowset(true, &left);
-    add_rowset(true, &right);
-    add_rowset(true, nullptr);
-    add_rowset(false, nullptr); // written by the tablet itself, for example by compaction
-    add_rowset(true, &disjoint);
-    ASSIGN_OR_ABORT(auto empty_segment, write_empty_segment(metadata));
-    add_rowset(true, &left)->mutable_segment_metas(0)->set_filename(empty_segment);
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-
-    ASSIGN_OR_ABORT(auto rows, count_segment_rows(metadata));
-    EXPECT_EQ((std::vector<int64_t>{2, 3, 4, 5, 0, 0}), rows);
-    ASSIGN_OR_ABORT(auto scanned, scan_rows(metadata));
-    EXPECT_EQ(14, scanned);
-}
-
-// The range has more sort key columns than the segment, which was written before the last one was added.
-TEST_F(LakeMetaReaderTest, test_count_rows_owned_by_tablet_with_added_sort_key) {
-    ASSIGN_OR_ABORT(auto tablet_id, create_tablet_with_data(DUP_KEYS));
-    ASSIGN_OR_ABORT(auto published, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
-    auto metadata = *published;
-    metadata.set_version(3);
-    auto* rowset = metadata.mutable_rowsets(0);
-    rowset->mutable_segment_metas(0)->set_shared(true);
-    *rowset->mutable_range() = make_range({2, 5}, {4, -5});
-    auto* schema = metadata.mutable_schema();
-    (*metadata.mutable_historical_schemas())[schema->id()] = *schema;
-    (*metadata.mutable_rowset_to_schema())[rowset->id()] = schema->id();
-    schema->set_id(next_id());
-    auto* added = schema->add_column();
-    added->set_unique_id(next_id());
-    added->set_name("added");
-    added->set_type("INT");
-    added->set_is_key(true);
-    added->set_is_nullable(false);
-    added->set_default_value("0");
-    schema->mutable_column()->SwapElements(1, 2);
-    schema->clear_sort_key_idxes();
-    schema->add_sort_key_idxes(0);
-    schema->add_sort_key_idxes(1);
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-
-    // Old rows read 0 for the added column, so only (3, 0) is in [(2, 5), (4, -5)).
-    ASSIGN_OR_ABORT(auto rows, count_segment_rows(metadata));
-    EXPECT_EQ((std::vector<int64_t>{1}), rows);
-    ASSIGN_OR_ABORT(auto scanned, scan_rows(metadata));
-    EXPECT_EQ(1, scanned);
-}
-
->>>>>>> cd75b7d ([BugFix] Keep a string default of 'NULL' a string when BE fills defaults (#88752))
 } // namespace starrocks::lake

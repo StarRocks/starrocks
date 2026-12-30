@@ -14,25 +14,19 @@
 
 #include "storage/extends_column_utils.h"
 
-<<<<<<< HEAD
 #include <algorithm>
-
-#include "exprs/jsonpath.h"
-#include "util/json.h"
-#include "util/string_parser.hpp"
-=======
 #include <limits>
 
 #include "column/column_builder.h"
+#include "column/datum.h"
 #include "column/datum_convert.h"
-#include "column/json_converter.h"
 #include "exprs/jsonpath.h"
 #include "storage/types.h"
 #include "types/date_value.h"
-#include "types/datum.h"
-#include "types/json_value.h"
 #include "types/timestamp_value.h"
->>>>>>> cd75b7d ([BugFix] Keep a string default of 'NULL' a string when BE fills defaults (#88752))
+#include "util/json.h"
+#include "util/json_converter.h"
+#include "util/string_parser.hpp"
 
 namespace starrocks {
 
