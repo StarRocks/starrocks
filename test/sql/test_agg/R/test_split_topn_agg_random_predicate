@@ -1,0 +1,12 @@
+-- name: test_split_topn_agg_random_predicate
+CREATE TABLE split_random (g INT, x INT, y INT)
+DUPLICATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 4 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO split_random SELECT generate_series % 1000, 1, 1 FROM TABLE(generate_series(1, 100000));
+-- result:
+-- !result
+SELECT count(*) FROM (SELECT g, count(x) c, sum(y) s FROM split_random WHERE rand() < 0.5 GROUP BY g ORDER BY c DESC LIMIT 10) t WHERE c = s;
+-- result:
+10
+-- !result
