@@ -289,6 +289,157 @@ TEST_F(SpillBlockManagerTest, starlet_file_block_is_opened_as_its_spiller) {
     EXPECT_EQ(load.flow_id, opened.flow_id);
 }
 
+<<<<<<< HEAD
+=======
+namespace {
+// Stands in for S3: a file needs no parent directory, and every directory call is a request that is recorded.
+class S3LikeFileSystem final : public MemoryFileSystem {
+public:
+    Type type() const override { return S3; }
+
+    StatusOr<std::unique_ptr<WritableFile>> new_writable_file(const WritableFileOptions& opts,
+                                                              const std::string& url) override {
+        RETURN_IF_ERROR(MemoryFileSystem::create_dir_recursive(url.substr(0, url.rfind('/'))));
+        return MemoryFileSystem::new_writable_file(opts, url);
+    }
+
+    Status create_dir_if_missing(const std::string& dirname, bool* created) override {
+        dir_requests.push_back("create " + dirname);
+        return MemoryFileSystem::create_dir_if_missing(dirname, created);
+    }
+
+    Status delete_dir(const std::string& dirname) override {
+        dir_requests.push_back("delete " + dirname);
+        return MemoryFileSystem::delete_dir(dirname);
+    }
+
+    std::vector<std::string> dir_requests;
+};
+} // namespace
+
+// A query spilling to S3 sends no request for its directory: a marker object PUT there could outlive the query.
+TEST_F(SpillBlockManagerTest, s3_file_block_creates_no_dir_marker) {
+    S3LikeFileSystem s3_fs;
+    std::shared_ptr<FileSystem> s3_fs_handle(&s3_fs, [](FileSystem*) {});
+    ASSERT_OK(s3_fs.create_dir_recursive(remote_path));
+    auto s3_dir = std::make_shared<spill::RemoteDir>(remote_path, s3_fs_handle, nullptr, INT64_MAX);
+    auto s3_dir_mgr = create_spill_dir_manager({s3_dir});
+    spill::FileBlockManager block_mgr(dummy_query_id, s3_dir_mgr.get());
+    ASSERT_OK(block_mgr.open());
+    spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                    .fragment_instance_id = dummy_query_id,
+                                    .plan_node_id = 1,
+                                    .name = "node1",
+                                    .block_size = 4};
+    std::string file =
+            fmt::format("{}/{}/{}-node1-1-0", remote_path, print_id(dummy_query_id), print_id(dummy_query_id));
+    {
+        ASSIGN_OR_ABORT(auto block, block_mgr.acquire_block(opts));
+        ASSERT_OK(block->append({Slice("abcd")}));
+        ASSERT_OK(block_mgr.release_block(block));
+        ASSERT_OK(s3_fs.path_exists(file));
+    }
+    EXPECT_TRUE(s3_fs.path_exists(file).is_not_found());
+    EXPECT_TRUE(s3_fs.dir_requests.empty()) << s3_fs.dir_requests[0];
+}
+
+// Where directories are real, the query's directory is created for its first file and removed with its last one.
+TEST_F(SpillBlockManagerTest, file_block_dir_lives_as_long_as_its_files) {
+    spill::FileBlockManager block_mgr(dummy_query_id, remote_dir_mgr.get());
+    ASSERT_OK(block_mgr.open());
+    spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                    .fragment_instance_id = dummy_query_id,
+                                    .plan_node_id = 1,
+                                    .name = "node1",
+                                    .block_size = 4};
+    std::string query_dir = fmt::format("{}/{}", remote_path, print_id(dummy_query_id));
+    ASSIGN_OR_ABORT(auto first, block_mgr.acquire_block(opts));
+    ASSIGN_OR_ABORT(auto second, block_mgr.acquire_block(opts));
+    first.reset();
+    ASSERT_OK(fs.path_exists(query_dir));
+    second.reset();
+    EXPECT_TRUE(fs.path_exists(query_dir).is_not_found());
+}
+
+// spill_block_read_eof_early stops the block read loop as if the file had ended: the first read of a block comes
+// back as EndOfFile although the block holds data. Disarmed, the same block reads back in full.
+TEST_F(SpillBlockManagerTest, spill_block_read_eof_early_failpoint) {
+    auto block_mgr = std::make_shared<spill::FileBlockManager>(dummy_query_id, local_dir_mgr.get());
+    ASSERT_OK(block_mgr->open());
+    spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                    .fragment_instance_id = dummy_query_id,
+                                    .plan_node_id = 1,
+                                    .name = "node1",
+                                    .block_size = 8};
+    ASSIGN_OR_ABORT(auto block, block_mgr->acquire_block(opts));
+    ASSERT_TRUE(block->try_acquire_sizes(8));
+    ASSERT_OK(block->append({Slice("abcdefgh")}));
+    ASSERT_OK(block->flush());
+    ASSERT_OK(block_mgr->release_block(block));
+    ASSERT_EQ(8u, block->size());
+
+    RuntimeProfile::Counter timer(TUnit::TIME_NS), count(TUnit::UNIT), bytes(TUnit::BYTES);
+    spill::BlockReaderOptions options{.read_io_timer = &timer, .read_io_count = &count, .read_io_bytes = &bytes};
+    char buf[8];
+    {
+        ScopedFailPointArm arm("spill_block_read_eof_early");
+        auto reader = block->get_reader(options);
+        auto st = reader->read_fully(buf, sizeof(buf));
+        EXPECT_TRUE(st.is_end_of_file()) << st;
+    }
+    auto reader = block->get_reader(options);
+    ASSERT_OK(reader->read_fully(buf, sizeof(buf)));
+    EXPECT_EQ("abcdefgh", std::string(buf, sizeof(buf)));
+}
+
+// spill_block_write_eio fails the write of a spill block with the IOError a disk EIO gives, in both container
+// kinds; spill_block_read_eio fails the read of a written block the same way. Disarmed, the block is written and
+// read back. The good file block is acquired before the failing one and kept: a query's last container removes the
+// query's spill directory when it goes away.
+TEST_F(SpillBlockManagerTest, block_write_and_read_eio_failpoints) {
+    spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                    .fragment_instance_id = dummy_query_id,
+                                    .plan_node_id = 1,
+                                    .name = "node_eio",
+                                    .block_size = 4};
+    auto log_block_mgr = std::make_shared<spill::LogBlockManager>(dummy_query_id, local_dir_mgr.get());
+    ASSERT_OK(log_block_mgr->open());
+    {
+        ASSIGN_OR_ABORT(auto block, log_block_mgr->acquire_block(opts));
+        ScopedFailPointArm arm("spill_block_write_eio");
+        auto st = block->append({Slice("abcd")});
+        ASSERT_TRUE(st.is_io_error()) << st;
+        EXPECT_NE(std::string::npos, st.message().find("Input/output error")) << st;
+    }
+    spill::FileBlockManager file_block_mgr(dummy_query_id, remote_dir_mgr.get());
+    ASSERT_OK(file_block_mgr.open());
+    ASSIGN_OR_ABORT(auto block, file_block_mgr.acquire_block(opts));
+    {
+        ASSIGN_OR_ABORT(auto failing, file_block_mgr.acquire_block(opts));
+        ScopedFailPointArm arm("spill_block_write_eio");
+        auto st = failing->append({Slice("abcd")});
+        ASSERT_TRUE(st.is_io_error()) << st;
+    }
+    ASSERT_OK(block->append({Slice("abcd")}));
+    ASSERT_OK(block->flush());
+    ASSERT_OK(file_block_mgr.release_block(block));
+    // Spilled data is read back through a BlockReader (try_to_read_from_file), where the point sits.
+    RuntimeProfile::Counter timer(TUnit::TIME_NS), count(TUnit::UNIT), bytes(TUnit::BYTES);
+    spill::BlockReaderOptions options{.read_io_timer = &timer, .read_io_count = &count, .read_io_bytes = &bytes};
+    char buf[4];
+    {
+        auto reader = block->get_reader(options);
+        ScopedFailPointArm arm("spill_block_read_eio");
+        auto st = reader->read_fully(buf, sizeof(buf));
+        ASSERT_TRUE(st.is_io_error()) << st;
+        EXPECT_NE(std::string::npos, st.message().find("Input/output error")) << st;
+    }
+    auto reader = block->get_reader(options);
+    ASSERT_OK(reader->read_fully(buf, sizeof(buf)));
+    ASSERT_EQ("abcd", std::string(buf, sizeof(buf)));
+}
+
+>>>>>>> fedc8202efe ([BugFix][RB-3034] Create no directory marker for a query's remote spill on S3 (#75815))
 TEST_F(SpillBlockManagerTest, hybird_block_allocation_test) {
     std::shared_ptr<spill::HyBirdBlockManager> hybird_block_mgr;
     {
