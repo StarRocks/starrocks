@@ -85,7 +85,10 @@ Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, co
         // A HAVING predicate (the aggregator's conjuncts) is only evaluated when the result is read, so the keys
         // collected first may all be filtered out there: stopping after LIMIT keys is only right without one,
         // as AggregateBlockingSinkOperator already checks
-        bool limit_with_no_agg = _aggregator->limit() != -1 && _aggregator->conjunct_ctxs().empty();
+        // A pre-cache aggregator must keep every key of its tablet: the cache stores its output as complete.
+        // It must neither stop at the LIMIT nor consume the countdown shared with the other tablet lanes.
+        const bool limit_with_no_agg =
+                _aggregator->limit() != -1 && _aggregator->conjunct_ctxs().empty() && !_aggregator->is_pre_cache();
         auto size = _aggregator->hash_set_variant().size();
         if (limit_with_no_agg) {
             if (size >= _aggregator->limit() || (_aggregator->params()->enable_pipeline_share_limit &&
