@@ -94,6 +94,8 @@ public class TabletReshardJobMgrTest {
 
         private long tableId = reshardTable.getId();
         private long transactionId;
+        private long endTransactionId;
+        private Map<Long, ReshardingPhysicalPartition> reshardingPhysicalPartitions = Map.of();
 
         public TestNormalTabletReshardJob(long jobId, TabletReshardJob.JobType jobType) {
             super(jobId, jobType);
@@ -106,6 +108,14 @@ public class TabletReshardJobMgrTest {
         public void markFinished(long finishedTimeMs) {
             this.jobState = JobState.FINISHED;
             this.finishedTimeMs = finishedTimeMs;
+        }
+
+        public void setEndTransactionId(long endTransactionId) {
+            this.endTransactionId = endTransactionId;
+        }
+
+        public void setReshardingPhysicalPartitions(Map<Long, ReshardingPhysicalPartition> partitions) {
+            this.reshardingPhysicalPartitions = partitions;
         }
 
         @Override
@@ -124,8 +134,13 @@ public class TabletReshardJobMgrTest {
         }
 
         @Override
+        public long getEndTransactionId() {
+            return endTransactionId;
+        }
+
+        @Override
         public Map<Long, ReshardingPhysicalPartition> getReshardingPhysicalPartitions() {
-            return Map.of();
+            return reshardingPhysicalPartitions;
         }
 
         @Override
@@ -562,6 +577,95 @@ public class TabletReshardJobMgrTest {
         boundary[0] = 2000L;
         jobMgr.runAfterCatalogReadyForTest();
         Assertions.assertTrue(jobMgr.getTabletReshardJobs().isEmpty());
+    }
+
+    @Test
+    public void testGetVacuumHoldVersion() {
+        TabletReshardJobMgr jobMgr = new TabletReshardJobMgr();
+        ReshardingPhysicalPartition reshardingPartition = mock(ReshardingPhysicalPartition.class);
+        when(reshardingPartition.getCommitVersion()).thenReturn(30L);
+        TestNormalTabletReshardJob job = new TestNormalTabletReshardJob(1, TabletReshardJob.JobType.MERGE_TABLET);
+        job.setTableId(100L);
+        job.setReshardingPhysicalPartitions(Map.of(7L, reshardingPartition));
+        jobMgr.tabletReshardJobs.put(job.getJobId(), job);
+        long none = Long.MAX_VALUE;
+
+        // Not installed yet.
+        job.jobState = TabletReshardJob.JobState.RUNNING;
+        Assertions.assertEquals(none, jobMgr.getVacuumHoldVersion(100L, 7L, 0L));
+
+        // Installed and cleaning: held whatever the grace timestamp.
+        job.setEndTransactionId(50L);
+        job.jobState = TabletReshardJob.JobState.CLEANING;
+        Assertions.assertEquals(30L, jobMgr.getVacuumHoldVersion(100L, 7L, Long.MAX_VALUE));
+        Assertions.assertEquals(none, jobMgr.getVacuumHoldVersion(100L, 8L, 0L), "another partition");
+        Assertions.assertEquals(none, jobMgr.getVacuumHoldVersion(101L, 7L, 0L), "another table");
+        job.jobState = TabletReshardJob.JobState.ABORTING;
+        Assertions.assertEquals(30L, jobMgr.getVacuumHoldVersion(100L, 7L, Long.MAX_VALUE));
+
+        // Done: held while it finished at or after the grace timestamp.
+        job.markFinished(10_000L);
+        Assertions.assertEquals(30L, jobMgr.getVacuumHoldVersion(100L, 7L, 10L));
+        Assertions.assertEquals(none, jobMgr.getVacuumHoldVersion(100L, 7L, 11L));
+        job.jobState = TabletReshardJob.JobState.ABORTED;
+        Assertions.assertEquals(30L, jobMgr.getVacuumHoldVersion(100L, 7L, 10L));
+
+        // A later job of the same partition: the lowest version held counts.
+        ReshardingPhysicalPartition laterPartition = mock(ReshardingPhysicalPartition.class);
+        when(laterPartition.getCommitVersion()).thenReturn(50L);
+        TestNormalTabletReshardJob later = new TestNormalTabletReshardJob(2, TabletReshardJob.JobType.SPLIT_TABLET);
+        later.setTableId(100L);
+        later.setReshardingPhysicalPartitions(Map.of(7L, laterPartition));
+        later.setEndTransactionId(60L);
+        later.jobState = TabletReshardJob.JobState.CLEANING;
+        jobMgr.tabletReshardJobs.put(later.getJobId(), later);
+        Assertions.assertEquals(30L, jobMgr.getVacuumHoldVersion(100L, 7L, 10L));
+        Assertions.assertEquals(50L, jobMgr.getVacuumHoldVersion(100L, 7L, 11L));
+
+        // A job that never reserved a version for the partition, which was dropped before, neither holds it nor masks
+        // another job's hold.
+        TestNormalTabletReshardJob unreserved = new TestNormalTabletReshardJob(3, TabletReshardJob.JobType.SPLIT_TABLET);
+        unreserved.setTableId(100L);
+        unreserved.setReshardingPhysicalPartitions(Map.of(7L, mock(ReshardingPhysicalPartition.class)));
+        unreserved.setEndTransactionId(70L);
+        unreserved.jobState = TabletReshardJob.JobState.CLEANING;
+        jobMgr.tabletReshardJobs.put(unreserved.getJobId(), unreserved);
+        Assertions.assertEquals(50L, jobMgr.getVacuumHoldVersion(100L, 7L, 11L));
+        jobMgr.tabletReshardJobs.remove(later.getJobId());
+        Assertions.assertEquals(none, jobMgr.getVacuumHoldVersion(100L, 7L, 11L));
+
+        // Aborted before the install.
+        jobMgr.tabletReshardJobs.remove(unreserved.getJobId());
+        job.setEndTransactionId(0L);
+        Assertions.assertEquals(none, jobMgr.getVacuumHoldVersion(100L, 7L, 0L));
+    }
+
+    @Test
+    public void testDoneJobIsKeptForTheVacuumGracePeriods() {
+        long oldKeepMaxMs = Config.tablet_reshard_history_job_keep_max_ms;
+        long oldGraceMinutes = Config.lake_autovacuum_grace_period_minutes;
+        long oldFullVacuumExpiredSeconds = Config.lake_fullvacuum_meta_expired_seconds;
+        TestNormalTabletReshardJob job = new TestNormalTabletReshardJob(1, TabletReshardJob.JobType.MERGE_TABLET);
+        try {
+            Config.tablet_reshard_history_job_keep_max_ms = 1L;
+            Config.lake_autovacuum_grace_period_minutes = 30L;
+            Config.lake_fullvacuum_meta_expired_seconds = 2 * 24 * 3600L;
+            long now = System.currentTimeMillis();
+            job.markFinished(now - 3600 * 1000L);
+            Assertions.assertFalse(job.isExpired(), "kept for the full vacuum expiry");
+            job.markFinished(now - (2 * 24 * 3600L + 60) * 1000L);
+            Assertions.assertTrue(job.isExpired());
+
+            Config.lake_fullvacuum_meta_expired_seconds = 60L;
+            job.markFinished(now - 10 * 60 * 1000L);
+            Assertions.assertFalse(job.isExpired(), "kept for the autovacuum grace period");
+            job.markFinished(now - 31 * 60 * 1000L);
+            Assertions.assertTrue(job.isExpired());
+        } finally {
+            Config.tablet_reshard_history_job_keep_max_ms = oldKeepMaxMs;
+            Config.lake_autovacuum_grace_period_minutes = oldGraceMinutes;
+            Config.lake_fullvacuum_meta_expired_seconds = oldFullVacuumExpiredSeconds;
+        }
     }
 
     private void mockLeaderAdmissionOpen() {

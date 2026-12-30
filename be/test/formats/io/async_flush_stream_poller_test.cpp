@@ -16,7 +16,9 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -75,6 +77,43 @@ TEST_F(AsyncFlushStreamPollerTest, poll_until_async_status_ready) {
             break;
         }
         std::this_thread::sleep_for(10ms);
+    }
+}
+
+// Sinks open and close files in background threads while the operator polls.
+TEST_F(AsyncFlushStreamPollerTest, enqueue_while_polling) {
+    constexpr int kThreads = 4;
+    constexpr int kStreamsPerThread = 500;
+    std::vector<std::shared_ptr<Stream>> streams;
+    for (int i = 0; i < kThreads * kStreamsPerThread; ++i) {
+        auto file = _fs.new_writable_file("/test.out." + std::to_string(i)).value();
+        streams.push_back(std::make_shared<Stream>(std::move(file), _io_executor, _runtime_state));
+    }
+
+    AsyncFlushStreamPoller poller;
+    std::atomic<int> running = kThreads;
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kThreads; ++t) {
+        writers.emplace_back([&, t] {
+            for (int i = 0; i < kStreamsPerThread; ++i) {
+                auto stream = std::move(streams[t * kStreamsPerThread + i]);
+                poller.enqueue(stream);
+                EXPECT_OK(stream->close());
+            }
+            running.fetch_sub(1);
+        });
+    }
+
+    bool finished = false;
+    while (!finished) {
+        const bool no_more_streams = running.load() == 0;
+        EXPECT_EQ(poller.releasable_memory(), 0);
+        auto [status, all_ready] = poller.poll();
+        EXPECT_OK(status);
+        finished = no_more_streams && all_ready;
+    }
+    for (auto& writer : writers) {
+        writer.join();
     }
 }
 

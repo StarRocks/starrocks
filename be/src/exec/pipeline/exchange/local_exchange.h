@@ -121,7 +121,9 @@ public:
 
     virtual ~LocalExchanger() = default;
 
-    enum class PassThroughType { CHUNK = 0, RANDOM = 1, ADPATIVE = 2, SCALE = 3, DIRECT = 4 };
+    // SCALE adds writers one by one and feeds them in turn. SCALE_ONCE goes from one writer to all of them in one step,
+    // and then keeps the chunks of a sink driver on one writer.
+    enum class PassThroughType { CHUNK = 0, RANDOM = 1, ADPATIVE = 2, SCALE = 3, DIRECT = 4, SCALE_ONCE = 5 };
 
     virtual Status prepare(RuntimeState* state) { return Status::OK(); }
     virtual void close(RuntimeState* state) {}
@@ -304,14 +306,15 @@ public:
 class ConnectorSinkPassthroughExchanger final : public LocalExchanger {
 public:
     ConnectorSinkPassthroughExchanger(const std::shared_ptr<ChunkBufferMemoryManager>& memory_manager,
-                                      LocalExchangeSourceOperatorFactory* source)
-            : LocalExchanger("ConnectorSinkPassthrough", memory_manager, source) {}
+                                      LocalExchangeSourceOperatorFactory* source, bool scale_once = false)
+            : LocalExchanger("ConnectorSinkPassthrough", memory_manager, source), _scale_once(scale_once) {}
 
     ~ConnectorSinkPassthroughExchanger() override = default;
 
     Status accept(const ChunkPtr& chunk, int32_t sink_driver_sequence) override;
 
 private:
+    const bool _scale_once;
     std::atomic<size_t> _next_accept_source = 0;
     std::atomic<size_t> _writer_count = 1;
     std::atomic<size_t> _data_processed = 0;

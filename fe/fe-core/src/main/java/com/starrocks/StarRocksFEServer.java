@@ -41,11 +41,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Log4jConfig;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.Version;
-<<<<<<< HEAD
-=======
 import com.starrocks.common.netty.NettyOomPolicy;
-import com.starrocks.epack.system.LicenseToggle;
->>>>>>> 1947166766e ([BugFix][RB-2936] Keep netty event loops running after an OutOfMemoryError (#74992))
 import com.starrocks.extension.ExtensionManager;
 import com.starrocks.failpoint.FailPoint;
 import com.starrocks.ha.FrontendNodeType;
