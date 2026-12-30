@@ -190,14 +190,15 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
             ctx.getState().setError("StarRocks process failed");
             ctx.getState().setErrType(QueryState.ErrType.IO_ERR);
         } catch (StarRocksException e) {
-            LOG.warn("Process one query failed. SQL: {}, because ", LogUtil.desensitizeText(originStmt), LogUtil.desensitize(e));
+            LOG.warn("Process one query failed. SQL: {}, because ", LogUtil.redactSqlForLog(originStmt, null),
+                    LogUtil.desensitize(e));
             ctx.getState().setError(e.getMessage());
             // set is as ANALYSIS_ERR so that it won't be treated as a query failure.
             ctx.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
         } catch (Throwable e) {
             // Catch all throwable.
             // If reach here, maybe StarRocks bug.
-            LOG.warn("Process one query failed. SQL: {}, because unknown reason: ", LogUtil.desensitizeText(originStmt),
+            LOG.warn("Process one query failed. SQL: {}, because unknown reason: ", LogUtil.redactSqlForLog(originStmt, null),
                     LogUtil.desensitize(e));
             ctx.getState().setError("Unexpected exception: " + e.getMessage());
             if (parsedStmt instanceof KillStmt) {
@@ -255,8 +256,8 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
             notifyForwardDeploymentFinished(requestFE, backendResult);
             return executor;
         } catch (Exception e) {
-            LOG.warn("Process one query failed. SQL: {}", LogUtil.desensitizeText(originStmt), LogUtil.desensitize(e));
-            ctx.kill(true, "Proxy execute one query failed. SQL: " + LogUtil.desensitizeText(originStmt)
+            LOG.warn("Process one query failed. SQL: {}", LogUtil.redactSqlForLog(originStmt, null), LogUtil.desensitize(e));
+            ctx.kill(true, "Proxy execute one query failed. SQL: " + LogUtil.redactSqlForLog(originStmt, null)
                     + ", error: " + LogUtil.desensitizeMessage(e));
             throw e;
         } finally {
