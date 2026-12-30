@@ -14,23 +14,34 @@
 
 package com.starrocks.catalog;
 
+import com.starrocks.common.FeConstants;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.persist.gson.SubtypeNotFoundException;
 import com.starrocks.persist.proto.AsyncRefreshContextPB;
 import com.starrocks.persist.proto.BasePartitionInfoPB;
 import com.starrocks.persist.proto.BaseTableInfoPB;
+import com.starrocks.persist.proto.DatabasePB;
 import com.starrocks.persist.proto.DistributionInfoPB;
 import com.starrocks.persist.proto.ExternalTableInfoPB;
+import com.starrocks.persist.proto.LocalTabletPB;
 import com.starrocks.persist.proto.MaterializedIndexMetaPB;
+import com.starrocks.persist.proto.MaterializedIndexPB;
 import com.starrocks.persist.proto.MaterializedViewCorePB;
 import com.starrocks.persist.proto.MetaObjectPB;
 import com.starrocks.persist.proto.MvRefreshSchemePB;
 import com.starrocks.persist.proto.OlapTableCorePB;
 import com.starrocks.persist.proto.PartitionInfoPB;
+import com.starrocks.persist.proto.PhysicalPartitionPB;
+import com.starrocks.persist.proto.RecycleDatabaseInfoPB;
+import com.starrocks.persist.proto.RecyclePartitionInfoPB;
+import com.starrocks.persist.proto.RecycleTableInfoPB;
+import com.starrocks.persist.proto.ReplicaPB;
 import com.starrocks.persist.proto.TableNamePB;
 import com.starrocks.persist.proto.TablePB;
 import com.starrocks.persist.proto.TablePropertyPB;
+import com.starrocks.persist.proto.TabletPB;
 import com.starrocks.persist.proto.TvrVersionRangePB;
+import com.starrocks.persist.proto.VariantPB;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -155,6 +166,68 @@ class CatalogImageFieldDefaultsTest {
     }
 
     @Test
+    void databaseAndMetaObjectKeepConstructorQuotasAndSentinels() {
+        Database defaults = Database.fromProto(DatabasePB.newBuilder().setFullQualifiedName("db")
+                .setMeta(MetaObjectPB.getDefaultInstance()).build());
+        assertEquals(FeConstants.DEFAULT_DB_DATA_QUOTA_BYTES, defaults.getDataQuota());
+        assertEquals(FeConstants.DEFAULT_DB_REPLICA_QUOTA_SIZE, defaults.getReplicaQuota());
+        assertEquals(-1, defaults.toProto().getMeta().getSignature());
+        assertEquals(-1, defaults.getLastCheckTime());
+        Database explicit = Database.fromProto(DatabasePB.newBuilder().setFullQualifiedName("db")
+                .setDataQuotaBytes(0).setReplicaQuotaSize(0)
+                .setMeta(MetaObjectPB.newBuilder().setSignature(0).setLastCheckTime(0)).build());
+        assertEquals(0, explicit.getDataQuota());
+        assertEquals(0, explicit.getReplicaQuota());
+        assertEquals(0, explicit.toProto().getMeta().getSignature());
+        assertEquals(0, explicit.getLastCheckTime());
+        assertTrue(explicit.toProto().hasDataQuotaBytes());
+    }
+
+    @Test
+    void partitionsAndTabletsKeepUnknownVersionsAndConsistencyDefaults() {
+        PhysicalPartitionPB physical = PhysicalPartition.fromProto(PhysicalPartitionPB.getDefaultInstance()).toProto();
+        assertEquals(PhysicalPartition.INVALID_SHARD_GROUP_ID, physical.getShardGroupId());
+        assertEquals(-1, physical.getBaseIndexMetaId());
+        assertEquals(0, PhysicalPartition.fromProto(physical.toBuilder().setShardGroupId(0)
+                .setBaseIndexMetaId(0).build()).toProto().getBaseIndexMetaId());
+        MaterializedIndex index = MaterializedIndex.fromProto(MaterializedIndexPB.newBuilder().setStateValue(999).build());
+        assertEquals(MaterializedIndex.IndexState.NORMAL, index.getState());
+        assertEquals(PhysicalPartition.INVALID_SHARD_GROUP_ID, index.getShardGroupId());
+        Replica replica = Replica.fromProto(ReplicaPB.getDefaultInstance());
+        assertEquals(-1, replica.getLastFailedVersion());
+        assertEquals(-1, replica.getLastSuccessVersion());
+        replica = Replica.fromProto(replica.toProto().toBuilder().setLastFailedVersion(0).setLastSuccessVersion(0).build());
+        assertEquals(0, replica.getLastFailedVersion());
+        assertEquals(0, replica.getLastSuccessVersion());
+        LocalTablet local = new LocalTablet();
+        local.fillFromVariantProto(LocalTabletPB.getDefaultInstance());
+        assertEquals(-1, local.getCheckedVersion());
+        assertTrue(local.isConsistent());
+        local.fillFromVariantProto(LocalTabletPB.newBuilder().setCheckedVersion(0).setIsConsistent(false).build());
+        assertEquals(0, local.getCheckedVersion());
+        assertFalse(local.isConsistent());
+        assertTrue(local.toProto().getLocal().hasIsConsistent());
+    }
+
+    @Test
+    void recycledObjectsRemainRecoverableUnlessExplicitlyDisabled() throws Exception {
+        var db = RecycleDatabaseInfoPB.newBuilder().setDatabase(new Database(1, "db").toProto());
+        assertTrue(CatalogRecycleBin.RecycleDatabaseInfo.fromProto(db.build()).isRecoverable());
+        assertFalse(CatalogRecycleBin.RecycleDatabaseInfo.fromProto(db.setRecoverable(false).build()).isRecoverable());
+
+        var table = RecycleTableInfoPB.newBuilder().setDbId(1).setTable(new View(2, "v", List.of()).toProto());
+        assertTrue(CatalogRecycleBin.RecycleTableInfo.fromProto(table.build()).isRecoverable());
+        assertFalse(CatalogRecycleBin.RecycleTableInfo.fromProto(table.setRecoverable(false).build()).isRecoverable());
+
+        Partition part = new Partition(3, "p", new RandomDistributionInfo(1));
+        var range = new RecycleRangePartitionInfo(1, 2, part, null, null, (short) 1, null).toProto().toBuilder();
+        range.getCoreBuilder().clearRecoverable();
+        assertTrue(RecyclePartitionInfo.fromProto(range.build()).isRecoverable());
+        range.getCoreBuilder().setRecoverable(false);
+        assertFalse(RecyclePartitionInfo.fromProto(range.build()).isRecoverable());
+    }
+
+    @Test
     void absentAndUnknownDiscriminatorsIdentifyTheMissingSubtype() {
         for (int number : List.of(0, 999)) {
             assertThrows(SubtypeNotFoundException.class, () ->
@@ -165,6 +238,12 @@ class CatalogImageFieldDefaultsTest {
                     DistributionInfo.fromProto(DistributionInfoPB.newBuilder().setKindValue(number).build()));
             assertThrows(SubtypeNotFoundException.class, () ->
                     TvrVersionRange.fromProto(TvrVersionRangePB.newBuilder().setKindValue(number).build()));
+            assertThrows(SubtypeNotFoundException.class, () ->
+                    Tablet.fromProto(TabletPB.newBuilder().setKindValue(number).build()));
+            assertThrows(SubtypeNotFoundException.class, () ->
+                    TabletRangeProtoConverter.fromProto(VariantPB.newBuilder().setKindValue(number).build()));
+            assertThrows(SubtypeNotFoundException.class, () ->
+                    RecyclePartitionInfo.fromProto(RecyclePartitionInfoPB.newBuilder().setKindValue(number).build()));
         }
     }
 }
