@@ -54,7 +54,7 @@ under the License.
         <jackson.version>2.21.8</jackson.version>
         <!-- jackson-annotations doesn't have 2.21.8 version released -->
         <jackson-annotations.version>2.21</jackson-annotations.version>
-        <spark.version>3.5.7</spark.version>
+        <spark.version>3.5.10</spark.version>
         <parquet.version>1.18.1</parquet.version>
         <ranger.version>2.9.0</ranger.version>
         <zookeeper.version>3.9.7</zookeeper.version>
@@ -1954,6 +1954,12 @@ under the License.
                                         <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
                                         <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
                                         <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- spark-core_2.12 below 3.5.8 is affected by CVE-2026-32773.
+                                             Restricted to compile/runtime: spark-dpp declares it at
+                                             provided scope (never packaged) and supports legacy
+                                             -Pspark2/-Pspark3 profiles. -->
+                                        <exclude>org.apache.spark:spark-core_2.12:[,3.5.8):jar:compile</exclude>
+                                        <exclude>org.apache.spark:spark-core_2.12:[,3.5.8):jar:runtime</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>
