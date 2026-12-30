@@ -1,5 +1,5 @@
 -- name: test_lambda_in_grouping_sets_aggregate
-create table t (k int not null, a array<int>) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
-insert into t values (1, [1, null, 3]), (2, [null]), (3, null), (4, []), (5, [5, 6]);
-select k, sum(array_sum(array_map(x -> x + k, a))) from t group by rollup(k) order by k;
-select k, sum(array_length(array_filter(x -> x is null, a))) from t group by cube(k) order by k;
+create table t_${uuid0} (k int not null, a array<int>) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+insert into t_${uuid0} values (1, [1, null, 3]), (2, [null]), (3, null), (4, []), (5, [5, 6]);
+select k, sum(array_sum(array_map(x -> x + k, a))) from t_${uuid0} group by rollup(k) order by k;
+select k, sum(array_length(array_filter(x -> x is null, a))) from t_${uuid0} group by cube(k) order by k;
