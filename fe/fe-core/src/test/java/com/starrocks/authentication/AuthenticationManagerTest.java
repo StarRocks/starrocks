@@ -702,6 +702,59 @@ public class AuthenticationManagerTest {
                 "'sort_user'@'10.1.1.1'", "'sort_user'@'10.1.1.2'", "'sort_user'@['host01']", "'sort_user'@'%'"), l);
     }
 
+    private static void checkMostSpecificHost(AuthenticationMgr manager) {
+        Map<String, String> remoteToHost = Map.of(
+                "10.1.1.1", "10.1.1.1",
+                "10.1.1.2", "10.1.1._",
+                "10.1.1.20", "10.1.1.%",
+                "10.1.2.1", "10.1.%",
+                "10.2.1.9", "10.%.9",
+                "10.2.1.1", "10.%",
+                "11.1.1.1", "%");
+        remoteToHost.forEach((remote, host) -> Assertions.assertEquals(new UserIdentity("spec", host),
+                manager.getBestMatchedUserIdentity("spec", remote).getKey(), remote));
+    }
+
+    @Test
+    public void testMostSpecificHostFirst() throws Exception {
+        AuthenticationMgr manager = new AuthenticationMgr();
+        List<String> hosts = List.of("%", "10.%", "10.%.9", "10.1.%", "10.1.1.%", "10.1.1._", "10.1.1.1");
+        for (String host : hosts) {
+            manager.createUser((CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "create user 'spec'@'" + host + "'", ctx));
+        }
+        // every host stays a separate user
+        for (String host : hosts) {
+            Assertions.assertTrue(manager.doesUserExist(new UserIdentity("spec", host)), host);
+        }
+        checkMostSpecificHost(manager);
+
+        // the order also holds for users loaded from an image
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        manager.saveV2(image.getImageWriter());
+        AuthenticationMgr loaded = new AuthenticationMgr();
+        loaded.loadV2(image.getMetaBlockReader());
+        checkMostSpecificHost(loaded);
+    }
+
+    @Test
+    public void testIpPatternBeforeDomain() throws Exception {
+        AuthenticationMgr manager = new AuthenticationMgr();
+        for (String host : List.of("'%'", "['host01']", "'10.%'", "'10.1.1.1'")) {
+            manager.createUser((CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "create user 'kind'@" + host, ctx));
+        }
+        manager.setHostnameToIpSet(Map.of("host01", Set.of("10.1.1.1", "10.1.1.2", "11.1.1.1")));
+        Assertions.assertEquals(new UserIdentity("kind", "10.1.1.1"),
+                manager.getBestMatchedUserIdentity("kind", "10.1.1.1").getKey());
+        Assertions.assertEquals(new UserIdentity("kind", "10.%"),
+                manager.getBestMatchedUserIdentity("kind", "10.1.1.2").getKey());
+        Assertions.assertEquals(new UserIdentity("kind", "host01", true),
+                manager.getBestMatchedUserIdentity("kind", "11.1.1.1").getKey());
+        Assertions.assertEquals(new UserIdentity("kind", "%"),
+                manager.getBestMatchedUserIdentity("kind", "12.1.1.1").getKey());
+    }
+
     @Test
     public void testIsRoleInSession() throws Exception {
         AuthenticationMgr masterManager = ctx.getGlobalStateMgr().getAuthenticationMgr();

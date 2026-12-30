@@ -120,15 +120,22 @@ public class AuthenticationMgr {
     }
 
     private static class UserAuthInfoTreeMap extends TreeMap<UserIdentity, UserAuthenticationInfo> {
+        private static final int IP = 1;
+        private static final int IP_PATTERN = 2;
+        private static final int DOMAIN = 3;
+        private static final int ANY = 4;
+
         public UserAuthInfoTreeMap() {
             super((o1, o2) -> {
-                // make sure that ip > domain > %
-                int compareHostScore = scoreUserIdentityHost(o1).compareTo(scoreUserIdentityHost(o2));
+                // make sure that ip > ip pattern > domain > %
+                int score = scoreUserIdentityHost(o1);
+                int compareHostScore = Integer.compare(score, scoreUserIdentityHost(o2));
                 if (compareHostScore != 0) {
                     return compareHostScore;
                 }
                 // host type is the same, compare host
-                int compareByHost = o1.getHost().compareTo(o2.getHost());
+                int compareByHost = score == IP_PATTERN ? comparePattern(o1.getHost(), o2.getHost())
+                        : o1.getHost().compareTo(o2.getHost());
                 if (compareByHost != 0) {
                     return compareByHost;
                 }
@@ -141,19 +148,49 @@ public class AuthenticationMgr {
          * If someone log in from 10.1.1.1 with name "test_user", the matching UserIdentity
          * can be sorted in the below order,
          * 1. test_user@10.1.1.1
-         * 2. test_user@["hostname"], in which "hostname" can be resolved to 10.1.1.1.
+         * 2. test_user@10.1.%, then test_user@10.%, see {@link #comparePattern(String, String)}.
+         * 3. test_user@["hostname"], in which "hostname" can be resolved to 10.1.1.1.
          * If multiple hostnames match the login ip, just return one randomly.
-         * 3. test_user@%, as a fallback.
+         * 4. test_user@%, as a fallback.
          */
-        private static Integer scoreUserIdentityHost(UserIdentity userIdentity) {
-            // ip(1) > hostname(2) > %(3)
+        private static int scoreUserIdentityHost(UserIdentity userIdentity) {
             if (userIdentity.isDomain()) {
-                return 2;
+                return DOMAIN;
             }
-            if (userIdentity.getHost().equals(UserAuthenticationInfo.ANY_HOST)) {
-                return 3;
+            String host = userIdentity.getHost();
+            if (host.equals(UserAuthenticationInfo.ANY_HOST)) {
+                return ANY;
             }
-            return 1;
+            return literalPrefixLength(host) == host.length() ? IP : IP_PATTERN;
+        }
+
+        /**
+         * Put the more specific pattern first. A pattern that matches only a subset of what another one
+         * matches has neither a shorter literal prefix nor a shorter minimum match, so compare those two.
+         * On a tie, the pattern with fewer '%' is the more specific one.
+         */
+        private static int comparePattern(String host1, String host2) {
+            int result = Integer.compare(literalPrefixLength(host2), literalPrefixLength(host1));
+            if (result == 0) {
+                result = Integer.compare(minMatchLength(host2), minMatchLength(host1));
+            }
+            if (result == 0) {
+                // the minimum match is the same, so the longer pattern has more '%'
+                result = Integer.compare(host1.length(), host2.length());
+            }
+            return result != 0 ? result : host1.compareTo(host2);
+        }
+
+        private static int literalPrefixLength(String host) {
+            int i = 0;
+            while (i < host.length() && host.charAt(i) != '%' && host.charAt(i) != '_') {
+                i++;
+            }
+            return i;
+        }
+
+        private static int minMatchLength(String host) {
+            return (int) host.chars().filter(c -> c != '%').count();
         }
     }
 
