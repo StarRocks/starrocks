@@ -433,6 +433,12 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
     }
 
     @Override
+    protected void onComputeResourceUnavailable() {
+        super.onComputeResourceUnavailable();
+        cancelIfTaskNodeDropped(rollupBatchTask);
+    }
+
+    @Override
     protected void runRunningJob() throws AlterCancelException {
         Preconditions.checkState(jobState == JobState.RUNNING, jobState);
 
@@ -450,9 +456,9 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
             if (task != null) {
                 throw new AlterCancelException(
                         "rollup task failed after try three times: " + task.getErrorMsg());
-            } else {
-                return;
             }
+            checkTaskNodesNotDropped(rollupBatchTask);
+            return;
         }
 
         try (AutoCloseableLock ignore = new AutoCloseableLock(dbId, List.of(tableId), LockType.WRITE)) {

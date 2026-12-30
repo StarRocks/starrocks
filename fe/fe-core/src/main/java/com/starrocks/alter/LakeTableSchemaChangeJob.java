@@ -530,6 +530,7 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
     @Override
     protected void onComputeResourceUnavailable() {
         super.onComputeResourceUnavailable();
+        cancelIfTaskNodeDropped(schemaChangeBatchTask);
         if (jobState != JobState.PENDING || createReplicaLatch == null) {
             return;
         }
@@ -922,9 +923,9 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
             if (task != null) {
                 throw new AlterCancelException(
                         "schema change task failed after try three times: " + task.getErrorMsg());
-            } else {
-                return;
             }
+            checkTaskNodesNotDropped(getOrCreateSchemaChangeBatchTask());
+            return;
         }
 
         try (AutoCloseableLock ignore = new AutoCloseableLock(dbId, List.of(tableId), LockType.WRITE)) {

@@ -55,6 +55,11 @@ import com.starrocks.persist.ReleaseAlterJobHistorySchemaLog;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.system.SystemInfoService;
+import com.starrocks.task.AgentBatchTask;
+import com.starrocks.task.AgentTask;
+import com.starrocks.task.AgentTaskQueue;
+import com.starrocks.thrift.TTaskType;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.warehouse.WarehouseIdleChecker;
 import com.starrocks.warehouse.cngroup.CRAcquireContext;
@@ -527,6 +532,49 @@ public abstract class AlterJobV2 implements Writable {
      * alter_table_timeout_second. Default: nothing to do.
      */
     protected void onComputeResourceUnavailable() {
+    }
+
+    /**
+     * Throws to cancel the job when an unfinished task of {@code batchTask} was sent to a node that has since been
+     * dropped. An ALTER task is resent only when its own node reports its tasks (ReportHandler#taskReport), and the
+     * finish report of a node that is no longer in the cluster is refused (LeaderImpl#finishTask). Such a task can
+     * therefore neither finish nor fail, and only the day-long alter_table_timeout_second would end the job.
+     *
+     * <p>A node that is down or restarting is still in the cluster, so it does not count here: it gets its lost
+     * tasks again with its next task report. A node dropped and added back has a new id, so it does count.
+     *
+     * <p>The tasks are not moved to another node, because the dropped process may still be running them. It would
+     * then overwrite the txn log of the new run, possibly between two publish attempts. The retried ALTER has its own
+     * txn id, so nothing the old process still writes can reach it.
+     *
+     * <p>AgentTaskQueue holds a task until its success report is accepted. The task is marked finished only later, by
+     * a worker that waits for the table lock, so an unfinished task that has left the queue is not lost.
+     */
+    protected static void checkTaskNodesNotDropped(AgentBatchTask batchTask) throws AlterCancelException {
+        SystemInfoService clusterInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        for (AgentTask task : batchTask.getAllTasks()) {
+            long nodeId = task.getBackendId();
+            if (!task.isFinished() && clusterInfo.getBackendOrComputeNode(nodeId) == null
+                    && AgentTaskQueue.getTask(nodeId, TTaskType.ALTER, task.getSignature()) == task) {
+                throw new AlterCancelException("node " + nodeId + " was dropped before it finished its alter tasks, "
+                        + "e.g. tablet " + task.getTabletId() + ". Please retry the ALTER");
+            }
+        }
+    }
+
+    /**
+     * {@link #checkTaskNodesNotDropped} for {@link #onComputeResourceUnavailable()}: dropping the last node of a
+     * warehouse also leaves the job without a compute resource, so it never reaches runRunningJob().
+     */
+    protected void cancelIfTaskNodeDropped(AgentBatchTask batchTask) {
+        if (jobState != JobState.RUNNING || batchTask == null) {
+            return;
+        }
+        try {
+            checkTaskNodesNotDropped(batchTask);
+        } catch (AlterCancelException e) {
+            cancelInternal(e.getMessage());
+        }
     }
 
     protected boolean cancelInternal(String errMsg) {

@@ -328,6 +328,7 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
     @Override
     protected void onComputeResourceUnavailable() {
         LakeAlterWaitGuard.checkWithoutComputeResource(this);
+        cancelIfTaskNodeDropped(batchTask);
     }
 
     @Override
@@ -376,6 +377,7 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
                 throw new AlterCancelException(
                         "fast-path index alter task failed after retries: " + failed.getErrorMsg());
             }
+            checkTaskNodesNotDropped(batchTask);
             checkDispatchedNodesKeepFastPath();
             if (isTimeout()) {
                 throw new AlterCancelException("alter timeout after "
@@ -666,7 +668,8 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
      * left AgentTaskQueue. A cancel removes every task from the queue, but a node may still be running or queueing
      * some of them: such a node writes the task's txn log and files after the abort sent at the cancel looked for
      * them, so the report is when they can be reclaimed. The abort goes to the node that sent the report, which needs
-     * no lookup and has just shown it is up, whatever its heartbeat state says.
+     * no lookup and has just shown it is up, whatever its heartbeat state says. If that node has been dropped, the
+     * abort goes to the node the tablet is assigned to now.
      */
     public void handleFinishReportOfRemovedTask(long tabletId, long backendId) {
         // Most of these reports belong to a job that is not cancelled: after a leader change, every task the previous
@@ -689,8 +692,9 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
             ComputeNode node = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
                     .getBackendOrComputeNode(backendId);
             if (node == null) {
-                LOG.warn("index fast-path job {} cannot abort txn {} on tablet {}: node {} is gone", jobId,
-                        watershedTxnId, tabletId, backendId);
+                LOG.info("index fast-path job {} aborts txn {} on tablet {} reported by a dropped node", jobId,
+                        watershedTxnId, tabletId);
+                Utils.abortTxnWithCleanup(List.of(tabletId), Map.of(), txnInfo, computeResource);
                 return;
             }
             LOG.info("index fast-path job {} aborts txn {} on tablet {} reported by node {}", jobId, watershedTxnId,
