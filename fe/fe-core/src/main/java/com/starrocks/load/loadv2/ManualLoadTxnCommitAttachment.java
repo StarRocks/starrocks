@@ -16,6 +16,8 @@
 package com.starrocks.load.loadv2;
 
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.proto.ManualLoadTxnCommitAttachmentPB;
+import com.starrocks.persist.proto.TxnCommitAttachmentPB;
 import com.starrocks.thrift.TManualLoadTxnCommitAttachment;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TxnCommitAttachment;
@@ -102,4 +104,53 @@ public class ManualLoadTxnCommitAttachment extends TxnCommitAttachment {
 
 
 
+
+    @Override
+    protected void fillProtoVariant(TxnCommitAttachmentPB.Builder parent) {
+        ManualLoadTxnCommitAttachmentPB.Builder builder = ManualLoadTxnCommitAttachmentPB.newBuilder();
+        builder.setLoadedRows(loadedRows);
+        builder.setFilteredRows(filteredRows);
+        builder.setUnselectedRows(unselectedRows);
+        builder.setReceivedBytes(receivedBytes);
+        builder.setLoadedBytes(loadedBytes);
+        builder.setBeginTxnTime(beginTxnTime);
+        builder.setPlanTime(planTime);
+        builder.setReceiveDataTime(receiveDataTime);
+        if (errorLogUrl != null) {
+            builder.setErrorLogUrl(errorLogUrl);
+        }
+        parent.setKind(TxnCommitAttachmentPB.Kind.MANUAL_LOAD).setManualLoad(builder);
+    }
+
+    @Override
+    protected void fillFromVariantProto(TxnCommitAttachmentPB parent) {
+        ManualLoadTxnCommitAttachmentPB pb = parent.getManualLoad();
+        if (pb.hasLoadedRows()) {
+            loadedRows = pb.getLoadedRows();
+        }
+        if (pb.hasFilteredRows()) {
+            filteredRows = pb.getFilteredRows();
+        }
+        if (pb.hasUnselectedRows()) {
+            unselectedRows = pb.getUnselectedRows();
+        }
+        if (pb.hasReceivedBytes()) {
+            receivedBytes = pb.getReceivedBytes();
+        }
+        if (pb.hasLoadedBytes()) {
+            loadedBytes = pb.getLoadedBytes();
+        }
+        if (pb.hasBeginTxnTime()) {
+            beginTxnTime = pb.getBeginTxnTime();
+        }
+        if (pb.hasPlanTime()) {
+            planTime = pb.getPlanTime();
+        }
+        if (pb.hasReceiveDataTime()) {
+            receiveDataTime = pb.getReceiveDataTime();
+        }
+        if (pb.hasErrorLogUrl()) {
+            errorLogUrl = pb.getErrorLogUrl();
+        }
+    }
 }
