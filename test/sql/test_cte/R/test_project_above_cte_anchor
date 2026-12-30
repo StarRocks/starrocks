@@ -1,27 +1,27 @@
 -- name: test_project_above_cte_anchor
-create table t (k int not null, g int, s varchar(20)) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+create table t_${uuid0} (k int not null, g int, s varchar(20)) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
 -- result:
 -- !result
-insert into t select generate_series, generate_series % 3, concat('s', generate_series % 4) from table(generate_series(1, 20));
+insert into t_${uuid0} select generate_series, generate_series % 3, concat('s', generate_series % 4) from table(generate_series(1, 20));
 -- result:
 -- !result
-select 'a' x from (select distinct 5 y from (with w as (select k, g from t) select 1 z from w join w w2) a) b union all select 'b' where false;
+select 'a' x from (select distinct 5 y from (with w as (select k, g from t_${uuid0}) select 1 z from w join w w2) a) b union all select 'b' where false;
 -- result:
 a
 -- !result
-select 'a' x, y + 1 from (select 5 y from (with w as (select k, g from t) select w.k z from w join w w2 on w.k = w2.k) a limit 2) b union all select 'b', 1 where false;
+select 'a' x, y + 1 from (select 5 y from (with w as (select k, g from t_${uuid0}) select w.k z from w join w w2 on w.k = w2.k) a limit 2) b union all select 'b', 1 where false;
 -- result:
 a	6
 a	6
 -- !result
-select x + 1, y from (select z x, u y from (with w as (select k, g from t) select w.k z, w2.g u from w join w w2 on w.k = w2.k and w.k = 7) a limit 3) b union all select 1, 2 where false;
+select x + 1, y from (select z x, u y from (with w as (select k, g from t_${uuid0}) select w.k z, w2.g u from w join w w2 on w.k = w2.k and w.k = 7) a limit 3) b union all select 1, 2 where false;
 -- result:
 8	1
 -- !result
-select s from (select s, sum(k) q from t group by s) a join (with w as (select k, g from t) select true from w join w w2 where bitand(4, null)) b union select s from (select s, sum(k) q from t group by s) a join (with w as (select k, g c from t group by k, g) select true from w join w w2 where bitand(w.c, null)) b;
+select s from (select s, sum(k) q from t_${uuid0} group by s) a join (with w as (select k, g from t_${uuid0}) select true from w join w w2 where bitand(4, null)) b union select s from (select s, sum(k) q from t_${uuid0} group by s) a join (with w as (select k, g c from t_${uuid0} group by k, g) select true from w join w w2 where bitand(w.c, null)) b;
 -- result:
 -- !result
-select /*+SET_VAR(cbo_cte_reuse=false)*/ 'a' x from (select distinct 5 y from (with w as (select k, g from t) select 1 z from w join w w2) a) b union all select 'b' where false;
+select /*+SET_VAR(cbo_cte_reuse=false)*/ 'a' x from (select distinct 5 y from (with w as (select k, g from t_${uuid0}) select 1 z from w join w w2) a) b union all select 'b' where false;
 -- result:
 a
 -- !result
