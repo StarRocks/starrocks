@@ -23,6 +23,9 @@ namespace starrocks::spill {
 // try to read `expected_length` bytes from file, return the actual length read or an error.
 // if at_least_length is set and the actual length read is less than it, an error will be returned.
 // if at_least_length is not set and the actual length read is not equal to expected_length, an error will be returned.
+// The caller has checked that the range is inside the block, so a file that ends early, even before the first byte, is
+// a broken block. It must not be reported as EndOfFile: the input streams take that as the normal end of the block and
+// drop the rest of its rows.
 StatusOr<int64_t> try_to_read_from_file(io::InputStreamWrapper* readable, void* dst, int64_t expected_length,
                                         int64_t at_least_length = 0) {
     char* ptr = static_cast<char*>(dst);
@@ -39,7 +42,6 @@ StatusOr<int64_t> try_to_read_from_file(io::InputStreamWrapper* readable, void* 
         left -= read_len;
     }
 
-    RETURN_IF(total_read == 0, Status::EndOfFile("no more data to read"));
     if (at_least_length > 0) {
         RETURN_IF(total_read < at_least_length,
                   Status::InternalError(fmt::format("block's length is mismatched, actual[{}], at least[{}]",
