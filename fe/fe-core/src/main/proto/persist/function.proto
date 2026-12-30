@@ -58,6 +58,7 @@ message FunctionCorePB {
     SRJAR = 5;
     PYTHON = 6;
     AI = 7;
+    WASM = 8;
   }
   int64 fid = 1;
   FunctionNamePB name = 2;
