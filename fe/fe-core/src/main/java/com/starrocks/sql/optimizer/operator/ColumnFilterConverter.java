@@ -223,9 +223,6 @@ public class ColumnFilterConverter {
 
         Optional<List<Expr>> optPartitionExprs = getPartitionExprs(table);
         if (optPartitionExprs.isPresent()) {
-<<<<<<< HEAD
-            predicate = convertPredicate(predicate, optPartitionExprs.get());
-=======
             ScalarOperator mapped = convertPredicate(predicate, optPartitionExprs.get());
             if (mapped == predicate && optPartitionExprs.get().size() == 1
                     && predicate instanceof BinaryPredicateOperator
@@ -239,14 +236,7 @@ public class ColumnFilterConverter {
                 // literals would not even compare. Such a bound does not prune.
                 return;
             }
-            if (mapped != predicate && optPartitionExprs.get().size() == 1
-                    && predicate.getChild(0) instanceof ColumnRefOperator columnRef
-                    && predicate.getChild(1) instanceof ConstantOperator) {
-                plateaus = plateausAt(optPartitionExprs.get().get(0), columnRef,
-                        (ConstantOperator) predicate.getChild(1));
-            }
             predicate = mapped;
->>>>>>> a8087d1 ([BugFix] Do not prune by a bound that a str2date partition expression does not parse (#88945))
         }
 
         if (!checkColumnRefCanPartition(predicate.getChild(0), table)) {
