@@ -103,16 +103,9 @@ public:
     std::string get_name() const override;
 
 private:
-<<<<<<< HEAD
-=======
-    size_t _target_chunk_size() const;
-
     // Called under _chunk_lock before a chunk is buffered.
     void _notify_chunk_buffered();
 
-    bool _is_memory_pressure_high() const;
-
->>>>>>> e395fe0 ([Enhancement] Avoid entering low-memory mode too early when spill is enabled (#89001))
     ChunkPtr _pull_passthrough_chunk(RuntimeState* state);
 
     ChunkPtr _pull_shuffle_chunk(RuntimeState* state);

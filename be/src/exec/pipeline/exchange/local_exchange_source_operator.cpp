@@ -21,33 +21,6 @@
 
 namespace starrocks::pipeline {
 
-<<<<<<< HEAD
-=======
-size_t LocalExchangeSourceOperator::_target_chunk_size() const {
-    return (_factory != nullptr && _factory->runtime_state() != nullptr) ? _factory->runtime_state()->chunk_size()
-                                                                         : DEFAULT_CHUNK_SIZE;
-}
-
-bool LocalExchangeSourceOperator::_is_memory_pressure_high() const {
-    if (_factory != nullptr) {
-        return down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->is_memory_pressure_high();
-    }
-    return _memory_manager->is_half_full() || _memory_manager->is_full();
-}
-
-bool LocalExchangeSourceOperatorFactory::is_memory_pressure_high() const {
-    if (_memory_manager->is_half_full() || _memory_manager->is_full()) {
-        return true;
-    }
-    if (const RuntimeState* state = runtime_state(); state != nullptr) {
-        const auto& query_tracker = state->query_mem_tracker_ptr();
-        if (query_tracker != nullptr && query_tracker->limit_exceeded_by_ratio(50)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void LocalExchangeSourceOperator::_notify_chunk_buffered() {
     if (_first_chunk_buffered_callback != nullptr) {
         _first_chunk_buffered_callback();
@@ -55,7 +28,6 @@ void LocalExchangeSourceOperator::_notify_chunk_buffered() {
     }
 }
 
->>>>>>> e395fe0 ([Enhancement] Avoid entering low-memory mode too early when spill is enabled (#89001))
 // Used for PassthroughExchanger.
 // The input chunk is most likely full, so we don't merge it to avoid copying chunk data.
 void LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk) {
