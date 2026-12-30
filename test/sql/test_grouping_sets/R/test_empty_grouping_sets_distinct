@@ -1,21 +1,21 @@
 -- name: test_empty_grouping_sets_distinct
-create table t (k int not null, a int, s varchar(20)) duplicate key(k) partition by (k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+create table t_${uuid0} (k int not null, a int, s varchar(20)) duplicate key(k) partition by (k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
 -- result:
 -- !result
-insert into t values (1, 1, 'a'), (1, 2, 'b'), (2, 1, null);
+insert into t_${uuid0} values (1, 1, 'a'), (1, 2, 'b'), (2, 1, null);
 -- result:
 -- !result
-select a, count(distinct s), count(distinct k, s) from t where k = 99 group by rollup(a) order by a;
+select a, count(distinct s), count(distinct k, s) from t_${uuid0} where k = 99 group by rollup(a) order by a;
 -- result:
 -- !result
-select a, concat('b', s), count(distinct s), count(distinct k, s) from t where k = 99 group by cube(a, concat('b', s)) order by 1, 2;
+select a, concat('b', s), count(distinct s), count(distinct k, s) from t_${uuid0} where k = 99 group by cube(a, concat('b', s)) order by 1, 2;
 -- result:
 -- !result
-select count(*) from (select a, count(distinct s) x, count(distinct k, s) y from t where k = 99 group by grouping sets((a), ())) v;
+select count(*) from (select a, count(distinct s) x, count(distinct k, s) y from t_${uuid0} where k = 99 group by grouping sets((a), ())) v;
 -- result:
 0
 -- !result
-select a, count(distinct s), count(distinct k, s) from t where k = 1 group by rollup(a) order by a;
+select a, count(distinct s), count(distinct k, s) from t_${uuid0} where k = 1 group by rollup(a) order by a;
 -- result:
 None	2	2
 1	1	1
