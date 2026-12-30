@@ -55,10 +55,16 @@ public:
         _update();
     }
 
+    void reschedule_trigger() override {
+        _active_event(RESCHEDULE_EVENT);
+        _update();
+    }
+
     void runtime_filter_timeout_trigger() override;
     std::string debug_string() const override;
 
 private:
+    static constexpr inline int32_t RESCHEDULE_EVENT = 1 << 3;
     static constexpr inline int32_t CANCEL_EVENT = 1 << 2;
     static constexpr inline int32_t SINK_CHANGE_EVENT = 1 << 1;
     static constexpr inline int32_t SOURCE_CHANGE_EVENT = 1;
@@ -71,6 +77,7 @@ private:
     bool _is_sink_changed(int event) { return event & SINK_CHANGE_EVENT; }
     bool _is_source_changed(int event) { return event & SOURCE_CHANGE_EVENT; }
     bool _is_cancel_changed(int event) { return event & CANCEL_EVENT; }
+    bool _is_reschedule(int event) { return event & RESCHEDULE_EVENT; }
     bool _is_all_changed(int event) { return _is_source_changed(event) && _is_sink_changed(event); }
 
     void _active_event(int event) { _events.fetch_or(event, std::memory_order_acq_rel); }
