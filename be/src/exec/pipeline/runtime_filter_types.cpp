@@ -236,20 +236,20 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
 
     const auto& num_bloom_filters = _bloom_filter_descriptors.size();
 
-    // remove empty params that generated in two cases:
+    // empty params are generated in two cases:
     // 1. the corresponding HashJoinProbeOperator is finished in short-circuit style because HashJoinBuildOperator
     // above this operator has constructed an empty hash table.
     // 2. the HashJoinBuildOperator is finished in advance because the fragment instance is canceled
-    _partial_bloom_filter_build_params.erase(
-            std::remove_if(_partial_bloom_filter_build_params.begin(), _partial_bloom_filter_build_params.end(),
-                           [](auto& opt_params) { return opt_params.empty(); }),
-            _partial_bloom_filter_build_params.end());
-
-    // there is no non-empty params, set all runtime filter to nullptr
-    if (_partial_bloom_filter_build_params.empty()) {
+    // A probe finds the partition of a row by the position of its build driver, so the filter can not leave out the
+    // partition of a driver: that would shift the partitions after it. Set all runtime filters to nullptr instead.
+    const bool misses_partition = std::ranges::any_of(_partial_bloom_filter_build_params,
+                                                      [](auto& opt_params) { return opt_params.empty(); });
+    if (misses_partition) {
         for (auto& desc : _bloom_filter_descriptors) {
             desc->set_runtime_filter(nullptr);
         }
+        // The partial bloom filters are as large as the build, and would live as long as this merger.
+        _partial_bloom_filter_build_params.clear();
         return Status::OK();
     }
 
