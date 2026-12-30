@@ -1,25 +1,17 @@
 -- name: test_not_in_constant_correlated
-create table l (k int not null, a int, b int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+create table l_${uuid0} (k int not null, a int, b int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
 -- result:
 -- !result
-create table r (k int not null, a int, b int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+create table r_${uuid0} (k int not null, a int, b int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
 -- result:
 -- !result
-insert into l values (1, 1, 2), (2, 1, null), (3, 2, 2), (4, 2, 3), (5, 3, 2), (6, 3, null), (7, 4, 2), (8, null, 2), (9, null, null);
+insert into l_${uuid0} values (1, 1, 2), (2, 1, null), (3, 2, 2), (4, 2, 3), (5, 3, 2), (6, 3, null), (7, 4, 2), (8, null, 2), (9, null, null);
 -- result:
 -- !result
-insert into r values (1, 1, 2), (2, 1, 5), (3, 2, null), (4, 3, 5), (5, null, 2);
+insert into r_${uuid0} values (1, 1, 2), (2, 1, 5), (3, 2, null), (4, 3, 5), (5, null, 2);
 -- result:
 -- !result
-select k from l where 2 not in (select b from r where r.a = l.a) order by k;
--- result:
-5
-6
-7
-8
-9
--- !result
-select l.k from l left anti join r on r.a = l.a and (r.b = 2 or r.b is null) order by k;
+select k from l_${uuid0} where 2 not in (select b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
 -- result:
 5
 6
@@ -27,7 +19,15 @@ select l.k from l left anti join r on r.a = l.a and (r.b = 2 or r.b is null) ord
 8
 9
 -- !result
-select k from l where 2 not in (select b from r where r.a = l.a and r.k > l.k) order by k;
+select l_${uuid0}.k from l_${uuid0} left anti join r_${uuid0} on r_${uuid0}.a = l_${uuid0}.a and (r_${uuid0}.b = 2 or r_${uuid0}.b is null) order by k;
+-- result:
+5
+6
+7
+8
+9
+-- !result
+select k from l_${uuid0} where 2 not in (select b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a and r_${uuid0}.k > l_${uuid0}.k) order by k;
 -- result:
 1
 2
@@ -39,7 +39,7 @@ select k from l where 2 not in (select b from r where r.a = l.a and r.k > l.k) o
 8
 9
 -- !result
-select k from (select 2 c, a, k from l) t where c not in (select b from r where r.a = t.a) order by k;
+select k from (select 2 c, a, k from l_${uuid0}) t where c not in (select b from r_${uuid0} where r_${uuid0}.a = t.a) order by k;
 -- result:
 5
 6
@@ -47,39 +47,39 @@ select k from (select 2 c, a, k from l) t where c not in (select b from r where 
 8
 9
 -- !result
-select k from l where b not in (select 2 from r where r.a = l.a) order by k;
+select k from l_${uuid0} where b not in (select 2 from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
 -- result:
 4
 7
 8
 9
 -- !result
-select l.k from l left anti join r on r.a = l.a and (l.b = 2 or l.b is null) order by k;
+select l_${uuid0}.k from l_${uuid0} left anti join r_${uuid0} on r_${uuid0}.a = l_${uuid0}.a and (l_${uuid0}.b = 2 or l_${uuid0}.b is null) order by k;
 -- result:
 4
 7
 8
 9
 -- !result
-select k from l where null not in (select b from r where r.a = l.a) order by k;
+select k from l_${uuid0} where null not in (select b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
 -- result:
 7
 8
 9
 -- !result
-select k from l where b not in (select null from r where r.a = l.a) order by k;
+select k from l_${uuid0} where b not in (select null from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
 -- result:
 7
 8
 9
 -- !result
-select k from l where 2 not in (select 2 from r where r.a = l.a) order by k;
+select k from l_${uuid0} where 2 not in (select 2 from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
 -- result:
 7
 8
 9
 -- !result
-select k from l where 2 not in (select 3 from r where r.a = l.a) order by k;
+select k from l_${uuid0} where 2 not in (select 3 from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
 -- result:
 1
 2
@@ -91,7 +91,7 @@ select k from l where 2 not in (select 3 from r where r.a = l.a) order by k;
 8
 9
 -- !result
-select k from l where (2, 2) not in (select b, a from r where r.a = l.a) order by k;
+select k from l_${uuid0} where (2, 2) not in (select b, a from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
 -- result:
 1
 2
@@ -101,7 +101,7 @@ select k from l where (2, 2) not in (select b, a from r where r.a = l.a) order b
 8
 9
 -- !result
-select k from l where (k, 2) not in (select k, b from r where r.a = l.a) order by k;
+select k from l_${uuid0} where (k, 2) not in (select k, b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
 -- result:
 2
 4
@@ -111,7 +111,7 @@ select k from l where (k, 2) not in (select k, b from r where r.a = l.a) order b
 8
 9
 -- !result
-select l.k from l left anti join r on r.a = l.a and l.k = r.k and (r.b = 2 or r.b is null) order by k;
+select l_${uuid0}.k from l_${uuid0} left anti join r_${uuid0} on r_${uuid0}.a = l_${uuid0}.a and l_${uuid0}.k = r_${uuid0}.k and (r_${uuid0}.b = 2 or r_${uuid0}.b is null) order by k;
 -- result:
 2
 4
@@ -121,8 +121,31 @@ select l.k from l left anti join r on r.a = l.a and l.k = r.k and (r.b = 2 or r.
 8
 9
 -- !result
-select k from l where 2 in (select b from r where r.a = l.a) order by k;
+select k from l_${uuid0} where 2 in (select b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
 -- result:
 1
 2
+-- !result
+select k from l_${uuid0} where true not in (select r_${uuid0}.a = 1 and r_${uuid0}.b = 2 from r_${uuid0} where r_${uuid0}.k = l_${uuid0}.k) order by k;
+-- result:
+2
+3
+4
+6
+7
+8
+9
+-- !result
+select l_${uuid0}.k from l_${uuid0} left anti join r_${uuid0} on r_${uuid0}.k = l_${uuid0}.k and (r_${uuid0}.a = 1 or r_${uuid0}.a is null) and (r_${uuid0}.b = 2 or r_${uuid0}.b is null) order by k;
+-- result:
+2
+3
+4
+6
+7
+8
+9
+-- !result
+select k from l_${uuid0} where true not in (select r_${uuid0}.a = 1 and r_${uuid0}.b = 2 from r_${uuid0} where r_${uuid0}.k > 2) order by k;
+-- result:
 -- !result
