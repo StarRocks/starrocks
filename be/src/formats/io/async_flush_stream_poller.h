@@ -16,6 +16,7 @@
 
 #include <deque>
 #include <future>
+#include <mutex>
 
 #include "common/status.h"
 #include "formats/io/async_flush_output_stream.h"
@@ -26,6 +27,7 @@ namespace starrocks::formats {
 /// own a FIFO queue of `AsyncFlushOutputStream`
 /// client periodically poll the state of async io operations via `poll()`
 /// each `AsyncFlushOutputStream` will be destroyed once its async status is ready and fetched
+/// thread-safe, because a sink may open files in a background thread while the operator polls
 class AsyncFlushStreamPoller {
 public:
     using Stream = AsyncFlushOutputStream;
@@ -49,6 +51,7 @@ private:
         std::future<Status> async_status;
     };
 
+    std::mutex _mutex;
     std::deque<StreamWithStatus> _queue;
 };
 
