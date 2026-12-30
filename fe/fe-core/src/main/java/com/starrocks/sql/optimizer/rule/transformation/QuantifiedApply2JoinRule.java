@@ -69,6 +69,7 @@ public class QuantifiedApply2JoinRule extends TransformationRule {
                 ScalarOperator normalizedConjunct =
                         rewriter.rewrite(new BinaryPredicateOperator(BinaryType.EQ,
                                 left, right), ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
+                normalizedConjunct.setJoinDerived(true);
                 conjuncts.add(normalizedConjunct);
             }
             simplifiedPredicate = Utils.compoundAnd(conjuncts);
