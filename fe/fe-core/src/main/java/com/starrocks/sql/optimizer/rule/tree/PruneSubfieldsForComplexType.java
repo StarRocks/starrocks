@@ -14,14 +14,13 @@
 
 package com.starrocks.sql.optimizer.rule.tree;
 
+import com.starrocks.catalog.ArrayType;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnAccessPath;
 import com.starrocks.catalog.ComplexTypeAccessGroup;
-<<<<<<< HEAD
-import com.starrocks.catalog.ComplexTypeAccessPaths;
+import com.starrocks.catalog.MapType;
+import com.starrocks.catalog.StructType;
 import com.starrocks.catalog.Type;
-=======
->>>>>>> dbea0bc ([BugFix] Fix wrong results and BE crash when UNNEST output type differs from its input array (#89023))
 import com.starrocks.common.FeConstants;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
@@ -40,13 +39,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.task.TaskContext;
-<<<<<<< HEAD
-=======
-import com.starrocks.type.ArrayType;
-import com.starrocks.type.MapType;
-import com.starrocks.type.StructType;
-import com.starrocks.type.Type;
->>>>>>> dbea0bc ([BugFix] Fix wrong results and BE crash when UNNEST output type differs from its input array (#89023))
 
 import java.util.List;
 import java.util.Map;

@@ -371,13 +371,8 @@ public class ComplexTypePrunePlanTest extends PlanTestBase {
 
         // Nested case: unnest over an array nested inside a struct.
         sql = "select c3_struct.c3_sub1_sub1 from array_struct_nest, unnest(c3.c3_sub1) as t(c3_struct);";
-<<<<<<< HEAD
         assertVerbosePlanContains(sql, "[struct<c3_sub1 array<struct<c3_sub1_sub1 int(11)>>>]");
-        assertVerbosePlanContains(sql, "returnTypes: [struct<c3_sub1_sub1 int(11)>]");
-=======
-        assertVerbosePlanContains(sql, "[struct<`c3_sub1` array<struct<`c3_sub1_sub1` int(11)>>>]");
-        assertVerbosePlanContains(sql, "returnTypes: [struct<`c3_sub1_sub1` int(11), `c3_sub1_sub2` int(11)>]");
->>>>>>> dbea0bc ([BugFix] Fix wrong results and BE crash when UNNEST output type differs from its input array (#89023))
+        assertVerbosePlanContains(sql, "returnTypes: [struct<c3_sub1_sub1 int(11), c3_sub1_sub2 int(11)>]");
 
         // All subfields used: nothing to prune, output keeps full width (still consistent).
         sql = "select c2_struct.c2_sub1, c2_struct.c2_sub2 from array_struct_nest, unnest(c2) as t(c2_struct);";
@@ -429,28 +424,10 @@ public class ComplexTypePrunePlanTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
-    public void testUnnestDerivedInputOutputWidthRegression() throws Exception {
-        // Regression guard: for a derived UNNEST input c3.c3_sub1 (a synthesized ColumnRef, not a
-        // scan ref) only c3_sub1_sub1 is used, so the scan is pruned to struct<c3_sub1_sub1>. The
-        // UNNEST output type must EQUAL that pruned input element, not stay full struct<c3_sub1_sub1,
-        // c3_sub1_sub2>. Before this fix canSafelyPruneUnnestOutput() treated every non-scan input as
-        // unsafe and left the output wider than its input element, mismatching shuffle decode /
-        // StructColumn::append on non-OLAP scans.
-        FeConstants.runningUnitTest = true;
-        String sql = "select c3_struct.c3_sub1_sub1 from array_struct_nest, unnest(c3.c3_sub1) as t(c3_struct);";
-        String plan = getVerboseExplain(sql);
-        // scan side is pruned to a single-field element:
-        assertContains(plan, "[struct<c3_sub1 array<struct<c3_sub1_sub1 int(11)>>>]");
-        // therefore the UNNEST output MUST also be the single-field element - not the full 2-field struct:
-        assertContains(plan, "returnTypes: [struct<c3_sub1_sub1 int(11)>]");
-        assertNotContains(plan, "returnTypes: [struct<c3_sub1_sub1 int(11), c3_sub1_sub2 int(11)>]");
-        FeConstants.runningUnitTest = false;
-=======
     public void testUnnestDerivedInputKeepsFullOutputOnOlapScan() throws Exception {
         // An OLAP scan is pruned by ColumnAccessPath only. UNNEST reads c3.c3_sub1 whole, so the path stops at
         // the array and BE materializes both element fields: the UNNEST output has to declare both as well.
-        String fullOutput = "returnTypes: [struct<`c3_sub1_sub1` int(11), `c3_sub1_sub2` int(11)>]";
+        String fullOutput = "returnTypes: [struct<c3_sub1_sub1 int(11), c3_sub1_sub2 int(11)>]";
         String sql = "select c3_struct.c3_sub1_sub2 from array_struct_nest, unnest(c3.c3_sub1) as t(c3_struct) " +
                 "order by c1 limit 1";
         assertVerbosePlanContains(sql, "ColumnAccessPath: [/c3/c3_sub1]", fullOutput);
@@ -458,6 +435,5 @@ public class ComplexTypePrunePlanTest extends PlanTestBase {
         sql = "select c3_struct.c3_sub1_sub2, c3.c3_sub2 from array_struct_nest, unnest(c3.c3_sub1) as t(c3_struct) " +
                 "order by c1 limit 1";
         assertVerbosePlanContains(sql, "ColumnAccessPath: [/c3/c3_sub1, /c3/c3_sub2]", fullOutput);
->>>>>>> dbea0bc ([BugFix] Fix wrong results and BE crash when UNNEST output type differs from its input array (#89023))
     }
 }
