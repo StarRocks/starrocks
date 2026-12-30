@@ -25,6 +25,14 @@
 #include "util/uid_util.h"
 
 namespace starrocks::spill {
+// Whether files of a query need the directory <dir>/<query_id>/ to exist. S3 has no directories: creating one PUTs an
+// empty marker object, which files do not need, and removing it takes a LIST per container. That LIST also misses the
+// marker when the storage volume location ends with '/', because the SDK collapses the resulting "//" in object keys but
+// not in LIST prefixes.
+static bool need_query_dir(const Dir& dir) {
+    return dir.fs()->type() != FileSystem::S3;
+}
+
 class FileBlockContainer {
 public:
     FileBlockContainer(DirPtr dir, const TUniqueId& query_id, const TUniqueId& fragment_instance_id,
@@ -71,7 +79,7 @@ public:
             TRACE_SPILL_LOG << "skip spill container file deletion (deferred to vacuum): " << path();
         }
         _dir->dec_size(_acquired_data_size);
-        if (!_skip_parent_path_deletion) {
+        if (!_skip_parent_path_deletion && need_query_dir(*_dir)) {
             // try to delete related dir, only the last one can success, we ignore the error
             (void)(_dir->fs()->delete_dir(parent_path()));
         }
@@ -302,7 +310,7 @@ StatusOr<FileBlockContainerPtr> FileBlockManager::get_or_create_container(
                     << ", skip parent path deletion: " << skip_parent_path_deletion
                     << ", skip file deletion: " << skip_file_deletion << ", flat layout: " << flat_layout;
     uint64_t id = _next_container_id++;
-    if (!flat_layout) {
+    if (!flat_layout && need_query_dir(*dir)) {
         // Legacy layout: ensure the per-query subdirectory <dir>/<query_id>/ exists once.
         std::string container_dir = dir->dir() + "/" + print_id(_query_id);
         if (_last_created_container_dir != container_dir) {
