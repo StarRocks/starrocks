@@ -733,7 +733,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Second
 - Is mutable: Yes
-- Description: The quiet period after the previous tablet reshard job on a table finishes, before automatic splitting may trigger again, for tables whose split drags a full UNSHARE rewrite behind it. It gives size-tiered compaction a window to drain the small files that accumulated while the partition's compaction slot was held. Values less than or equal to `0` disable the wait. Note that the interval can only be enforced while the previous job is still retained, that is, up to `tablet_reshard_history_job_keep_max_ms`.
+- Description: The quiet period after the previous tablet reshard job on a table finishes, before automatic splitting may trigger again, for tables whose split drags a full UNSHARE rewrite behind it. It gives size-tiered compaction a window to drain the small files that accumulated while the partition's compaction slot was held. Values less than or equal to `0` disable the wait. Note that the interval can only be enforced while the previous job is still retained (see `tablet_reshard_history_job_keep_max_ms`).
 - Introduced in: v4.2.0
 
 ### `tablet_reshard_min_split_size`
@@ -751,7 +751,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: The maximum retention time of historical tablet SPLIT/MERGE jobs.
+- Description: How long a finished tablet SPLIT/MERGE job is kept. Vacuum reads recently finished jobs to decide which versions it must keep, so a finished job is kept for at least `lake_autovacuum_grace_period_minutes`, and no shorter than the metadata expiry of full vacuum (two days by default), even when this value is smaller.
 - Introduced in: v4.1.0
 
 ### `tablet_reshard_colocate_checker_membership_batch_size`

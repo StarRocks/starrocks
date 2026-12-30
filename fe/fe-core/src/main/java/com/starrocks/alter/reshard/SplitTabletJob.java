@@ -137,6 +137,11 @@ public class SplitTabletJob extends TabletReshardJob {
     }
 
     @Override
+    public long getEndTransactionId() {
+        return endTransactionId;
+    }
+
+    @Override
     public long getTransactionId() {
         return transactionId;
     }

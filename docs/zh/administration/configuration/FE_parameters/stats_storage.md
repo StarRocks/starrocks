@@ -733,7 +733,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: Yes
-- 描述: 对于分裂会附带完整 UNSHARE 重写的表，上一个 Tablet Reshard 任务完成后，自动分裂再次触发前的静默期。用于给 Size-tiered Compaction 留出窗口，清理占用 Compaction 槽位期间累积的小文件。取值小于或等于 `0` 时禁用等待。注意该间隔仅在上一个任务仍被保留期间生效，即最长不超过 `tablet_reshard_history_job_keep_max_ms`。
+- 描述: 对于分裂会附带完整 UNSHARE 重写的表，上一个 Tablet Reshard 任务完成后，自动分裂再次触发前的静默期。用于给 Size-tiered Compaction 留出窗口，清理占用 Compaction 槽位期间累积的小文件。取值小于或等于 `0` 时禁用等待。注意该间隔仅在上一个任务仍被保留期间生效（保留时间见 `tablet_reshard_history_job_keep_max_ms`）。
 - 引入版本: v4.2.0
 
 ### `tablet_reshard_min_split_size`
@@ -751,7 +751,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: Milliseconds
 - 是否可变: Yes
-- 描述: SPLIT/MERGE 批处理作业历史的最大保留时间。
+- 描述: 已完成的 SPLIT/MERGE 作业的保留时间。vacuum 要依据近期完成的作业判断哪些版本不能删，所以即使该值更小，已完成的作业也至少保留 `lake_autovacuum_grace_period_minutes`，并且不短于 full vacuum 的元数据过期时间（默认两天）。
 - 引入版本: v4.1.0
 
 ### `tablet_reshard_colocate_checker_membership_batch_size`
