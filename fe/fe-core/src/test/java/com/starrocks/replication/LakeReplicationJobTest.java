@@ -427,7 +427,7 @@ public class LakeReplicationJobTest {
     }
 
     @Test
-    public void testFailureDoesNotSurviveLeaderSessionReset() {
+    public void testFailureDoesNotSurviveRecovery() {
         registerRunningJob(job);
         job.run();
         ReplicateSnapshotTask oldTask = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
@@ -436,9 +436,10 @@ public class LakeReplicationJobTest {
                 buildFinishTaskRequestForTask(oldTask, TStatusCode.INTERNAL_ERROR, "old failure"))
                 .getStatus().getStatus_code());
 
-        // Simulate leader demotion clearing the task queue and leader-session state.
+        // Recover the persisted job with fresh task bookkeeping.
         AgentTaskQueue.removeTask(oldTask.getBackendId(), oldTask.getTaskType(), oldTask.getSignature());
-        job.resetLeaderSessionTaskState();
+        job = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(job), LakeReplicationJob.class);
+        registerRunningJob(job);
         job.finishReplicateSnapshotTask(oldTask, buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, "late failure"));
         job.run();
         Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
@@ -459,9 +460,10 @@ public class LakeReplicationJobTest {
         job.run();
         ReplicateSnapshotTask oldTask = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
 
-        // Simulate demotion abandoning queued tasks and a re-elected leader re-dispatching the same signature.
+        // Recover the persisted job and re-dispatch tasks with the same signature.
         AgentTaskQueue.removeTask(oldTask.getBackendId(), oldTask.getTaskType(), oldTask.getSignature());
-        job.resetLeaderSessionTaskState();
+        job = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(job), LakeReplicationJob.class);
+        registerRunningJob(job);
         job.run();
         Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
         ReplicateSnapshotTask replacement = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
@@ -535,9 +537,7 @@ public class LakeReplicationJobTest {
         AgentTaskQueue.removeTaskIfSame(initialTask);
 
         // Simulate a legacy journal/image entry persisted before useTransactionScopedTaskSignature existed.
-        LakeReplicationJob persistCopy = ((LakeReplicationJob) job).copyForPersist();
-        persistCopy.gsonPreProcess();
-        JsonObject json = JsonParser.parseString(GsonUtils.GSON.toJson(persistCopy)).getAsJsonObject();
+        JsonObject json = JsonParser.parseString(GsonUtils.GSON.toJson(job)).getAsJsonObject();
         json.remove("useTransactionScopedTaskSignature");
         LakeReplicationJob recovered = GsonUtils.GSON.fromJson(json, LakeReplicationJob.class);
         Assertions.assertEquals(ReplicationJobState.REPLICATING, recovered.getState());
