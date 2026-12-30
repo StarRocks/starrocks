@@ -18,7 +18,8 @@
 The raw strings are what StarRocks 4.1.4 returns over the MySQL protocol.
 """
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+import math
 from decimal import Decimal
 
 from unittest import mock
@@ -27,6 +28,7 @@ from sqlalchemy.testing import expect_raises_message, fixtures
 
 from starrocks import datatype
 from starrocks.dialect import StarRocksDialect
+from starrocks.asyncmy import StarRocksDialect_asyncmy
 from starrocks.drivers.parsers import parse_data_type
 
 
@@ -70,6 +72,23 @@ class ComplexValueDecodingTest(fixtures.TestBase):
 
     def test_nested_binary_is_hex(self):
         assert _process(datatype.ARRAY(datatype.VARBINARY), '["616263"]') == [b"abc"]
+
+    def test_nonfinite_floats_in_arrays_maps_and_structs(self):
+        for number_type in (datatype.DOUBLE, datatype.FLOAT):
+            array = datatype.ARRAY(number_type)
+            for raw in ("[inf,-inf,nan,null]", b"[inf,-inf,nan,null]"):
+                got = _process(array, raw)
+                assert got[:2] == [float("inf"), float("-inf")]
+                assert math.isnan(got[2])
+                assert got[3] is None
+            got = _process(datatype.MAP(datatype.INTEGER, array), "{1:[inf,-inf,nan]}")
+            assert got[1][:2] == [float("inf"), float("-inf")]
+            assert math.isnan(got[1][2])
+            got = _process(datatype.STRUCT(x=number_type), '{"x":nan}')
+            assert math.isnan(got["x"])
+        for raw in ("[infinite]", "[nanx]", "[-infjunk]"):
+            with expect_raises_message(ValueError, "could not parse complex value"):
+                _process(datatype.ARRAY(datatype.DOUBLE), raw)
 
     def test_malformed_value_raises(self):
         with expect_raises_message(ValueError, "could not parse complex value"):
@@ -130,10 +149,38 @@ class ScalarProcessorsTest(fixtures.TestBase):
         proc = datatype.DATETIME().result_processor(_DIALECT, None)
         assert proc("2026-01-02 03:04:05.5") == datetime(2026, 1, 2, 3, 4, 5, 500000)
 
-    def test_datetime_rejects_aware_bind(self):
-        bind = datatype.DATETIME().bind_processor(_DIALECT)
-        with expect_raises_message(ValueError, "no time zone"):
-            bind(datetime(2026, 1, 1, tzinfo=timezone.utc))
+    def test_datetime_bind_drops_offset_without_shifting_wall_time(self):
+        for dialect in (StarRocksDialect(), StarRocksDialect_asyncmy()):
+            bind = datatype.DATETIME().dialect_impl(dialect).bind_processor(dialect)
+            naive = datetime(2026, 1, 1, 3, 4, 5, 123456)
+            for offset in (0, 330, -420):
+                aware = naive.replace(tzinfo=timezone(timedelta(minutes=offset)))
+                assert bind(aware) == naive
+                assert bind(aware).tzinfo is None
+            assert bind(naive) == naive
+            assert bind(None) is None
+            assert bind("2026-01-01 03:04:05") == "2026-01-01 03:04:05"
+
+    def test_declared_and_reflected_double_preserve_float_precision(self):
+        for dialect in (StarRocksDialect(), StarRocksDialect_asyncmy()):
+            for type_ in (datatype.DOUBLE(), datatype.DOUBLE(22, 15),
+                          parse_data_type("double"), parse_data_type("double(22,15)")):
+                type_ = datatype.StructuredType._check_subtype(type_)
+                assert type_.asdecimal is False
+                proc = type_._cached_result_processor(dialect, None)
+                value = 1.2345678901234567
+                got = proc(value) if proc else value
+                assert type(got) is float
+                assert got == value
+                assert proc is None or proc(None) is None
+
+    def test_double_explicit_decimal_option_is_preserved(self):
+        type_ = datatype.DOUBLE(22, 15, asdecimal=True, decimal_return_scale=15)
+        proc = type_._cached_result_processor(_DIALECT, None)
+        assert isinstance(proc(1.25), Decimal)
+        assert type_.precision == 22
+        assert type_.scale == 15
+        assert type_.decimal_return_scale == 15
 
     def test_largeint_text_becomes_int(self):
         proc = datatype.LARGEINT()._cached_result_processor(_DIALECT, None)
@@ -151,7 +198,7 @@ class ReflectionTest(fixtures.TestBase):
         assert isinstance(t, datatype.MAP)
 
     def test_double_returns_float(self):
-        t = parse_data_type("double")
+        t = datatype.StructuredType._check_subtype(parse_data_type("double"))
         assert t._cached_result_processor(_DIALECT, None) is None or \
             t._cached_result_processor(_DIALECT, None)(1.2345678901234567) == 1.2345678901234567
         assert t.asdecimal is False

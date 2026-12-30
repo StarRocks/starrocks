@@ -69,6 +69,10 @@ class DECIMAL(mysql_types.DECIMAL):
 class DOUBLE(mysql_types.DOUBLE):
     __visit_name__ = "DOUBLE"
 
+    def __init__(self, precision=None, scale=None, asdecimal=False, **kw):
+        # Return the stored float by default, without Decimal rounding.
+        super().__init__(precision=precision, scale=scale, asdecimal=asdecimal, **kw)
+
 
 class FLOAT(mysql_types.FLOAT):
     __visit_name__ = "FLOAT"
@@ -100,14 +104,10 @@ class DATETIME(mysql_types.DATETIME):
     _reg = re.compile(r"(\d+)-(\d+)-(\d+)[ T](\d+):(\d+):(\d+)(?:\.(\d{1,6}))?$")
 
     def bind_processor(self, dialect: Dialect):
-        # DATETIME has no time zone and the driver drops a bound value's UTC
-        # offset, so reject an aware value instead of storing it as wall time.
+        # DATETIME stores wall time, matching the server's offset-dropping behavior.
         def process(value):
-            if isinstance(value, datetime) and value.utcoffset() is not None:
-                raise ValueError(
-                    "StarRocks DATETIME has no time zone; convert %r to a naive "
-                    "datetime in the intended zone" % (value,)
-                )
+            if isinstance(value, datetime):
+                return value.replace(tzinfo=None)
             return value
 
         return process
@@ -435,7 +435,10 @@ class VARIANT(sqltypes.TypeEngine):
 _ESCAPES = {'"': '"', "'": "'", "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 _NUMBER = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 _INTEGER = re.compile(r"-?\d+")
-_BAREWORDS = {"null": None, "true": True, "false": False}
+_BAREWORDS = {
+    "null": None, "true": True, "false": False,
+    "inf": float("inf"), "-inf": float("-inf"), "nan": float("nan"),
+}
 
 
 class _ComplexValueParser:
