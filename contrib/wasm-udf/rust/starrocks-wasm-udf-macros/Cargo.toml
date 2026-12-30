@@ -1,0 +1,11 @@
+[package]
+name = "starrocks-wasm-udf-macros"
+description = "The #[scalar] attribute of starrocks-wasm-udf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true

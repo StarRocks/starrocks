@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["starrocks-wasm-udf", "starrocks-wasm-udf-macros", "examples"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/StarRocks/starrocks"
+rust-version = "1.82"
+
+[workspace.dependencies]
+arrow-array = { version = "60", default-features = false }
+arrow-ipc = { version = "60", default-features = false }
+arrow-schema = { version = "60", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

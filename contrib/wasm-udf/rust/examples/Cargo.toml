@@ -1,0 +1,12 @@
+[package]
+name = "starrocks-wasm-udf-examples"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+starrocks-wasm-udf = { path = "../starrocks-wasm-udf" }

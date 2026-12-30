@@ -1,0 +1,14 @@
+[package]
+name = "starrocks-wasm-udf"
+description = "Write StarRocks WebAssembly UDFs as plain Rust functions over Arrow arrays"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-ipc.workspace = true
+arrow-schema.workspace = true
+starrocks-wasm-udf-macros = { path = "../starrocks-wasm-udf-macros", version = "0.1.0" }
