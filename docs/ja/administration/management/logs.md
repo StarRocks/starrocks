@@ -92,7 +92,10 @@ StarRocks をデプロイおよび運用する際、ログシステムを理解�
 - `profile_log_roll_num`: 無制限な増加と過剰なディスク使用を防ぐために保持するプロファイルログファイルの数を制御します。デフォルトは 5
 - `profile_log_roll_interval`: ローテーションの頻度を指定します。デフォルトは DAY で、日次ローテーションを意味します。ローテーション条件が満たされると、最新の 5 ファイルが保持され、古いファイルは削除されます
 - `profile_log_delete_age`: 古いファイルを削除するまでの保持期間を制御します。デフォルトは 1 日
+<<<<<<< HEAD
 - `profile_log_latency_threshold_ms`: プロファイルをログに書き込むための最小クエリレイテンシ（ミリ秒）。デフォルトは 0 で、すべてのプロファイルが記録されることを意味します
+=======
+>>>>>>> 8fc3acd ([Enhancement] Add configurable rollover file index and delete count for FE logs (#76760))
 - `profile_log_roll_file_index`: ロールオーバーのファイルインデックス戦略（`min`、`max`、`nomax`）。デフォルトは `min`
 - `profile_log_delete_count`: ディスク上に保持されるロールされたアーカイブ数の上限。Delete アクションによって適用されます。デフォルトは `-1`（無効）。
 

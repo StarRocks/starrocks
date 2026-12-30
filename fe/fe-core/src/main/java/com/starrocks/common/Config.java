@@ -238,7 +238,11 @@ public class Config extends ConfigBase {
     public static String internal_log_roll_file_index = "min";
     @ConfField
     public static int internal_log_delete_count = -1;
+<<<<<<< HEAD
     @ConfField
+=======
+    @ConfField(mutable = true)
+>>>>>>> 8fc3acd ([Enhancement] Add configurable rollover file index and delete count for FE logs (#76760))
     public static boolean internal_log_json_format = false;
 
     /**
