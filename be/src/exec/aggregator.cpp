@@ -162,19 +162,14 @@ bool AggrAutoContext::is_low_reduction(const size_t agg_count, const size_t chun
     return agg_count <= LowReduction * chunk_size;
 }
 
-<<<<<<< HEAD
-Status init_udaf_context(int64_t fid, const std::string& url, const std::string& checksum, const std::string& symbol,
-                         FunctionContext* context, const TCloudConfiguration& cloud_configuration,
-                         bool use_cache = false, bool* cache_hit_out = nullptr);
-=======
 bool AggrAutoContext::can_hold_all_groups(const size_t agg_count, const size_t chunk_size, const size_t ht_bytes,
                                           const size_t max_ht_bytes) {
     return ht_bytes * chunk_size < max_ht_bytes * agg_count;
 }
 
-Status init_udaf_context(const TFunction& fn, FunctionContext* context, bool use_cache = false,
-                         bool* cache_hit_out = nullptr);
->>>>>>> 20dc2f5 ([Enhancement] Keep growing the auto pre-aggregation table while all groups fit (#88978))
+Status init_udaf_context(int64_t fid, const std::string& url, const std::string& checksum, const std::string& symbol,
+                         FunctionContext* context, const TCloudConfiguration& cloud_configuration,
+                         bool use_cache = false, bool* cache_hit_out = nullptr);
 
 int64_t Aggregator::get_two_level_threahold() {
     if (config::two_level_memory_threshold < 0) {
