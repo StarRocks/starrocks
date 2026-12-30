@@ -14,12 +14,7 @@
 
 package com.starrocks.authentication;
 
-<<<<<<< HEAD
 import com.google.gson.annotations.Expose;
-=======
-import com.google.common.base.Ascii;
-import com.google.common.base.Strings;
->>>>>>> 4c681cc ([BugFix] Match login user names literally instead of as LIKE patterns (#88949))
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.CaseSensibility;
 import com.starrocks.common.PatternMatcher;
@@ -45,73 +40,17 @@ public class UserAuthenticationInfo implements Writable {
     private boolean isAnyUser;
     @Expose(serialize = false)
     private boolean isAnyHost;
-<<<<<<< HEAD
-    @Expose(serialize = false)
-    protected PatternMatcher userPattern;
     @Expose(serialize = false)
     protected PatternMatcher hostPattern;
-
-=======
-    protected PatternMatcher hostPattern;
-
-    public UserAuthenticationInfo(UserRef user, UserAuthOption userAuthOption) {
-        String authPluginUsing;
-        if (userAuthOption == null || userAuthOption.getAuthPlugin() == null) {
-            authPluginUsing = AuthPlugin.Server.MYSQL_NATIVE_PASSWORD.toString();
-        } else {
-            authPluginUsing = userAuthOption.getAuthPlugin();
-        }
-
-        this.authPlugin = authPluginUsing;
-        
-        if (authPluginUsing.equalsIgnoreCase(AuthPlugin.Server.MYSQL_NATIVE_PASSWORD.toString())) {
-            byte[] passwordScrambled = MysqlPassword.EMPTY_PASSWORD;
-            if (userAuthOption != null) {
-                passwordScrambled = scramblePassword(userAuthOption.getAuthString(), userAuthOption.isPasswordPlain());
-            }
-            this.password = passwordScrambled;
-            this.authString = null;
-        } else {
-            this.password = MysqlPassword.EMPTY_PASSWORD;
-            this.authString = userAuthOption == null ? null : userAuthOption.getAuthString();
-        }
-
-        this.origUser = user.getUser();
-        this.origHost = user.getHost();
-
-        loadMysqlPattern();
-    }
 
     /**
      * Match the user name literally. Unlike the host, a user name is not a pattern: '_' is an ordinary
      * character in it, so 'a_c' must not match a login as 'abc'.
      */
->>>>>>> 4c681cc ([BugFix] Match login user names literally instead of as LIKE patterns (#88949))
     public boolean matchUser(String remoteUser) {
         return isAnyUser || origUser.equals(remoteUser);
     }
 
-<<<<<<< HEAD
-=======
-    /**
-     * Match the user name ignoring case. Reserved for LDAP users: an LDAP server resolves the same
-     * physical account no matter how the client capitalized the name, so StarRocks has to resolve the
-     * same stored user for it. Native-password users must keep using {@link #matchUser(String)}.
-     */
-    public boolean matchUserCaseInsensitive(String remoteUser) {
-        return isAnyUser || (remoteUser != null && Ascii.equalsIgnoreCase(origUser, remoteUser));
-    }
-
-    /**
-     * Whether this user authenticates through the LDAP plugin, i.e. was created with
-     * IDENTIFIED WITH AUTHENTICATION_LDAP_SIMPLE.
-     */
-    public boolean isLdapAuthPlugin() {
-        return authPlugin != null
-                && authPlugin.equalsIgnoreCase(AuthPlugin.Server.AUTHENTICATION_LDAP_SIMPLE.name());
-    }
-
->>>>>>> 4c681cc ([BugFix] Match login user names literally instead of as LIKE patterns (#88949))
     public boolean matchHost(String remoteHost) {
         return isAnyHost || hostPattern.match(remoteHost);
     }
@@ -119,10 +58,6 @@ public class UserAuthenticationInfo implements Writable {
     public void analyze() throws AuthenticationException {
         isAnyUser = origUser.equals(ANY_USER);
         isAnyHost = origHost.equals(ANY_HOST);
-<<<<<<< HEAD
-        userPattern = PatternMatcher.createMysqlPattern(origUser, CaseSensibility.USER.getCaseSensibility());
-=======
->>>>>>> 4c681cc ([BugFix] Match login user names literally instead of as LIKE patterns (#88949))
         hostPattern = PatternMatcher.createMysqlPattern(origHost, CaseSensibility.HOST.getCaseSensibility());
     }
 

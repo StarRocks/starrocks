@@ -16,11 +16,6 @@ package com.starrocks.authentication;
 
 import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.common.AnalysisException;
-<<<<<<< HEAD
-=======
-import com.starrocks.common.Config;
-import com.starrocks.common.Pair;
->>>>>>> 4c681cc ([BugFix] Match login user names literally instead of as LIKE patterns (#88949))
 import com.starrocks.mysql.MysqlPassword;
 import com.starrocks.persist.AlterUserInfo;
 import com.starrocks.persist.CreateUserInfo;
@@ -839,26 +834,5 @@ public class AuthenticationManagerTest {
         AuthenticationMgr loaded = new AuthenticationMgr();
         loaded.loadV2(image.getMetaBlockReader());
         checkUnderscoreIsLiteral(loaded);
-    }
-
-    @Test
-    public void testUnderscoreInLdapUserNameIsNotWildcard() throws Exception {
-        boolean saved = Config.authentication_ldap_case_insensitive;
-        try {
-            Config.authentication_ldap_case_insensitive = true;
-            AuthenticationMgr manager = createUsers(
-                    "create user 'ldapdata_user'@'%' identified with authentication_ldap_simple",
-                    "create user 'ldap__ta_user'@'%' identified with authentication_ldap_simple");
-            // Two different names are not an ambiguous spelling of one directory account.
-            Assertions.assertEquals("ldapdata_user",
-                    manager.getBestMatchedUserIdentityForLogin("LdapData_User", "10.1.1.1").getKey().getUser());
-            Assertions.assertEquals("ldap__ta_user",
-                    manager.getBestMatchedUserIdentityForLogin("LDAP__ta_user", "10.1.1.1").getKey().getUser());
-            Assertions.assertNull(manager.getBestMatchedUserIdentityForLogin("ldapxxta_user", "10.1.1.1"));
-            Assertions.assertNull(manager.getBestMatchedUserIdentityForLogin(null, "10.1.1.1"));
-            Assertions.assertTrue(manager.getLdapUsersCollidingByCase("ldapxxta_user").isEmpty());
-        } finally {
-            Config.authentication_ldap_case_insensitive = saved;
-        }
     }
 }
