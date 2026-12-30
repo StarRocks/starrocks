@@ -346,6 +346,9 @@ Status SortedSchemaChange::process(RowsetPtr rowset, RowsetMetadata* new_rowset_
                                           // (same invariant as DirectSchemaChange); new writes still go async.
                                           .set_force_build_vector_index_inline(true)
                                           .set_flat_json_config(base_flat_json_config())
+                                          // The reader returns each primary key once, so the spill leaves no
+                                          // outdated row in a segment that a publish would have to delete.
+                                          .set_allow_separate_sort_key_spill(true)
                                           .build());
     RETURN_IF_ERROR(writer->open());
     DeferOp defer([&]() { writer->close(); });
