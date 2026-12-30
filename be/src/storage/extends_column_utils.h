@@ -15,8 +15,15 @@
 #pragma once
 
 #include "storage/tablet_schema.h"
+#include "util/json.h"
 
 namespace starrocks {
+// Whether reading `value` as `type` gives NULL, as reading a stored JSON value does: casting it with cast_vpjson_to(),
+// or for DATE and DATETIME, which only a flat JSON sub-column serves, casting that sub-column (a string must parse as
+// a date, a number must be a valid date literal such as 20240102, and nothing else is a date). For example the string
+// "NULL" or "abc" as BIGINT or DATE, or a number BIGINT cannot hold. False for a type this does not cover.
+bool json_value_casts_to_null(const vpack::Slice& value, LogicalType type);
+
 // Give the extended column built for `path` the default value its root JSON column carries, by
 // extracting the subfield `path` points at out of that JSON default.
 //

@@ -15,20 +15,29 @@
 #include "storage/lake_meta_reader.h"
 
 #include <gtest/gtest.h>
+#include <velocypack/Slice.h>
 
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "column/chunk.h"
+#include "column/column_viewer.h"
 #include "column/fixed_length_column.h"
 #include "column/schema.h"
+#include "column/type_traits.h"
 #include "column/vectorized_fwd.h"
 #include "common/logging.h"
+#include "common/object_pool.h"
+#include "exprs/cast_expr.h"
+#include "exprs/column_ref.h"
 #include "runtime/descriptor_helper.h"
+#include "runtime/descriptors.h"
 #include "runtime/mem_tracker.h"
 #include "storage/chunk_helper.h"
+#include "storage/extends_column_utils.h"
 #include "storage/lake/delta_writer.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/tablet_manager.h"
@@ -39,7 +48,9 @@
 #include "test_util.h"
 #include "testutil/assert.h"
 #include "testutil/id_generator.h"
+#include "types/logical_type.h"
 #include "util/defer_op.h"
+#include "util/json.h"
 
 namespace starrocks::lake {
 
@@ -349,6 +360,159 @@ TEST_F(LakeMetaReaderTest, test_extended_json_subfield_without_root_default_valu
     int32_t cid = schema->field_index("j.f2");
     ASSERT_GE(cid, 0);
     EXPECT_FALSE(schema->column(static_cast<size_t>(cid)).has_default_value());
+}
+
+// The subfield default inherited from the root JSON column for each subfield type. A value that casting a
+// stored JSON value to the subfield's type turns into NULL, such as the string "NULL" as BIGINT or DATE, gets no
+// default, so the subfield reads NULL as it does on rows that store the same JSON; DefaultValueColumnIterator
+// would otherwise read "NULL" as 0 or 1400-01-01. A string subfield keeps the string "NULL" as its default, and a
+// value the subfield's type can hold is still inherited. A number under a DATE or DATETIME subfield is a date
+// literal, as it is in a numeric flat JSON sub-column, and the default holds the date written out. A boolean is no
+// date.
+TEST_F(LakeMetaReaderTest, test_extended_json_subfield_string_default_by_subfield_type) {
+    // See test_extended_json_subfield_inherits_root_default_value.
+    auto* tablet_mgr = ExecEnv::GetInstance()->lake_tablet_manager();
+    auto backup_lp = tablet_mgr->TEST_set_location_provider(_lp);
+    DeferOp restore_lp([&] { (void)tablet_mgr->TEST_set_location_provider(backup_lp); });
+
+    struct Case {
+        std::string json_default;
+        TypeDescriptor subfield_type;
+        std::optional<std::string> expected_default;
+    };
+    const std::vector<Case> cases = {
+            {R"({"f2":"NULL"})", TypeDescriptor::create_varchar_type(65533), "NULL"},
+            {R"({"f2":"NULL"})", TypeDescriptor(TYPE_BIGINT), std::nullopt},
+            {R"({"f2":"abc"})", TypeDescriptor(TYPE_BIGINT), std::nullopt},
+            {R"({"f2":"42"})", TypeDescriptor(TYPE_BIGINT), "42"},
+            {R"({"f2":1e30})", TypeDescriptor(TYPE_BIGINT), std::nullopt},
+            {R"({"f2":"NULL"})", TypeDescriptor(TYPE_DOUBLE), std::nullopt},
+            {R"({"f2":"NULL"})", TypeDescriptor(TYPE_DATE), std::nullopt},
+            {R"({"f2":"2024-01-02"})", TypeDescriptor(TYPE_DATE), "2024-01-02"},
+            {R"({"f2":20240102})", TypeDescriptor(TYPE_DATE), "2024-01-02"},
+            {R"({"f2":20241302})", TypeDescriptor(TYPE_DATE), std::nullopt},
+            {R"({"f2":true})", TypeDescriptor(TYPE_DATE), std::nullopt},
+            {R"({"f2":20240102030405})", TypeDescriptor(TYPE_DATETIME), "2024-01-02 03:04:05"},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.json_default + " as " + c.subfield_type.debug_string());
+        auto metadata = generate_json_tablet_metadata(c.json_default);
+        ASSERT_OK(tablet_mgr->put_tablet_metadata(*metadata));
+
+        std::vector<ColumnAccessPathPtr> paths;
+        paths.emplace_back(make_extended_json_path("j", "f2", c.subfield_type));
+
+        std::map<int32_t, std::string> id_to_names;
+        LakeMetaReaderParams params;
+        params.tablet_id = metadata->id();
+        params.version = Version(0, 1);
+        params.id_to_names = &id_to_names;
+        params.column_access_paths = &paths;
+        params.next_uniq_id = std::numeric_limits<int32_t>::max() - 1000000;
+
+        LakeMetaReader reader;
+        ASSERT_OK(reader.init(params));
+
+        const auto& schema = reader.TEST_tablet_schema();
+        int32_t cid = schema->field_index("j.f2");
+        ASSERT_GE(cid, 0);
+        const auto& subfield = schema->column(static_cast<size_t>(cid));
+        ASSERT_EQ(c.expected_default.has_value(), subfield.has_default_value());
+        if (c.expected_default.has_value()) {
+            EXPECT_EQ(*c.expected_default, subfield.default_value());
+        }
+    }
+}
+
+// For every subfield type it covers, json_value_casts_to_null() gives the answer casting a stored JSON value to that
+// type gives: NULL for a value the type cannot hold, which then gets no inherited default.
+TEST(JsonValueCastsToNullTest, test_by_subfield_type) {
+    auto casts_to_null = [](const JsonValue& value, LogicalType type) {
+        return json_value_casts_to_null(value.to_vslice(), type);
+    };
+    const JsonValue null_text = JsonValue::from_string(Slice("NULL"));
+    EXPECT_TRUE(casts_to_null(JsonValue::from_string(Slice("abc")), TYPE_BOOLEAN));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_bool(true), TYPE_BOOLEAN));
+    EXPECT_TRUE(casts_to_null(JsonValue::from_int(300), TYPE_TINYINT));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_int(12), TYPE_TINYINT));
+    EXPECT_TRUE(casts_to_null(JsonValue::from_int(70000), TYPE_SMALLINT));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_int(-7), TYPE_SMALLINT));
+    EXPECT_TRUE(casts_to_null(null_text, TYPE_INT));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_string(Slice("42")), TYPE_INT));
+    EXPECT_TRUE(casts_to_null(null_text, TYPE_BIGINT));
+    EXPECT_TRUE(casts_to_null(JsonValue::from_double(1e30), TYPE_BIGINT));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_int(42), TYPE_BIGINT));
+    EXPECT_TRUE(casts_to_null(null_text, TYPE_LARGEINT));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_string(Slice("123")), TYPE_LARGEINT));
+    EXPECT_TRUE(casts_to_null(null_text, TYPE_FLOAT));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_double(1.5), TYPE_FLOAT));
+    EXPECT_TRUE(casts_to_null(null_text, TYPE_DOUBLE));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_string(Slice("1.5")), TYPE_DOUBLE));
+    EXPECT_TRUE(casts_to_null(null_text, TYPE_DATE));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_string(Slice("2024-01-02")), TYPE_DATE));
+    // A number reads as a date literal, as from a numeric flat JSON sub-column: 20240102 is a date, a month of 13 is
+    // none. A boolean is no date.
+    EXPECT_FALSE(casts_to_null(JsonValue::from_int(20240102), TYPE_DATE));
+    EXPECT_TRUE(casts_to_null(JsonValue::from_int(20241302), TYPE_DATE));
+    EXPECT_TRUE(casts_to_null(null_text, TYPE_DATETIME));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_string(Slice("2024-01-02 03:04:05")), TYPE_DATETIME));
+    EXPECT_FALSE(casts_to_null(JsonValue::from_int(20240102030405), TYPE_DATETIME));
+    EXPECT_TRUE(casts_to_null(JsonValue::from_double(-1.5), TYPE_DATETIME));
+    EXPECT_TRUE(casts_to_null(JsonValue::from_bool(true), TYPE_DATETIME));
+    // A type that cast does not cover keeps its default text, which the caller checks by parsing it.
+    EXPECT_FALSE(casts_to_null(null_text, TYPE_DECIMAL64));
+}
+
+// Flat JSON keeps the numbers tested here in a BIGINT or DOUBLE sub-column, and a DATE or DATETIME extended column
+// reads them through the cast of that sub-column to its type. In a segment written before the JSON column was added,
+// the default inherited for the same number must read the same: the date that cast gives, or no default where it gives
+// NULL. Booleans are left out: flat JSON keeps them in a JSON sub-column, which has no cast to a date.
+template <LogicalType StoredType, LogicalType SubfieldType>
+static void expect_default_matches_flat_sub_column(const std::string& json_value,
+                                                   RunTimeCppType<StoredType> stored_value) {
+    SCOPED_TRACE(json_value + " stored as " + logical_type_to_string(StoredType) + ", read as " +
+                 logical_type_to_string(SubfieldType));
+    ObjectPool pool;
+    SlotId slot_id = 0;
+    SlotDescriptor slot(slot_id, "", TypeDescriptor(StoredType));
+    auto* column_ref = pool.add(new ColumnRef(&slot));
+    Expr* cast = VectorizedCastExprFactory::from_type(TypeDescriptor(StoredType), TypeDescriptor(SubfieldType),
+                                                      column_ref, &pool);
+    ASSERT_NE(nullptr, cast);
+    auto sub_column = RunTimeColumnType<StoredType>::create();
+    sub_column->append(stored_value);
+    Chunk chunk;
+    chunk.append_column(std::move(sub_column), slot_id);
+    ASSIGN_OR_ABORT(ColumnPtr read, cast->evaluate_checked(nullptr, &chunk));
+    ColumnViewer<SubfieldType> viewer(read);
+
+    TabletColumn root;
+    root.set_name("j");
+    root.set_type(TYPE_JSON);
+    root.set_is_nullable(true);
+    root.set_default_value(R"({"f2":)" + json_value + "}");
+    TabletColumn subfield;
+    subfield.set_name("j.f2");
+    subfield.set_type(SubfieldType);
+    subfield.set_is_nullable(true);
+    auto path = make_extended_json_path("j", "f2", TypeDescriptor(SubfieldType));
+    inherit_default_value_from_json(&subfield, root, path.get());
+
+    ASSERT_EQ(!viewer.is_null(0), subfield.has_default_value());
+    if (subfield.has_default_value()) {
+        EXPECT_EQ(viewer.value(0).to_string(), subfield.default_value());
+    }
+}
+
+TEST(JsonValueCastsToNullTest, test_date_default_matches_flat_sub_column) {
+    expect_default_matches_flat_sub_column<TYPE_BIGINT, TYPE_DATE>("20240102", 20240102);
+    expect_default_matches_flat_sub_column<TYPE_BIGINT, TYPE_DATE>("240102", 240102);
+    expect_default_matches_flat_sub_column<TYPE_BIGINT, TYPE_DATE>("20241302", 20241302);
+    expect_default_matches_flat_sub_column<TYPE_BIGINT, TYPE_DATE>("-5", -5);
+    expect_default_matches_flat_sub_column<TYPE_DOUBLE, TYPE_DATE>("20240102.7", 20240102.7);
+    expect_default_matches_flat_sub_column<TYPE_BIGINT, TYPE_DATETIME>("20240102030405", 20240102030405);
+    expect_default_matches_flat_sub_column<TYPE_BIGINT, TYPE_DATETIME>("20240102", 20240102);
+    expect_default_matches_flat_sub_column<TYPE_DOUBLE, TYPE_DATETIME>("-1.5", -1.5);
 }
 
 } // namespace starrocks::lake

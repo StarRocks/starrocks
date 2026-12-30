@@ -2776,9 +2776,11 @@ private:
     std::string _target_type;
 };
 
+// `default_value` is the column's declared default as FE sends it: std::nullopt for `DEFAULT NULL` or no
+// default, which FE sends as no default at all, and the text otherwise, so "NULL" is the string default 'NULL'.
 class AddColumn : public SchemaModifier {
 public:
-    explicit AddColumn(int pos, const std::string& type, bool nullable, const std::string& default_value)
+    explicit AddColumn(int pos, const std::string& type, bool nullable, std::optional<std::string> default_value)
             : _pos(pos), _type(std::move(type)), _nullable(nullable), _default_value(std::move(default_value)) {}
 
     void modify(TabletSchemaPB* schema) override {
@@ -2791,7 +2793,9 @@ public:
         c->set_is_key(false);
         c->set_is_nullable(_nullable);
         c->set_aggregation("REPLACE");
-        c->set_default_value(_default_value);
+        if (_default_value.has_value()) {
+            c->set_default_value(*_default_value);
+        }
         if (_type == "VARCHAR" || _type == "varchar") {
             c->set_length(100);
         }
@@ -2806,7 +2810,7 @@ private:
     int _pos;
     std::string _type;
     bool _nullable;
-    std::string _default_value;
+    std::optional<std::string> _default_value;
 };
 
 class DropColumn : public SchemaModifier {
@@ -2848,10 +2852,12 @@ public:
             //            ^^^^^^^^^^ Please refer the define and usage of `generate_data()`
             EXPECT_EQ(std::to_string(expect), as_string(col.type(), datum))
                     << "rowid=" << rowid << " column=" << col.name();
-        } else if (col.default_value() == "NULL") {
+        } else if (!col.has_default_value()) {
             EXPECT_TRUE(datum.is_null()) << "rowid=" << rowid << " column=" << col.name() << " type=" << col.type()
                                          << " value=" << as_string(col.type(), datum);
         } else {
+            // A declared default is a value even when its text is "NULL" (a string column's DEFAULT 'NULL').
+            EXPECT_FALSE(datum.is_null()) << "rowid=" << rowid << " column=" << col.name();
             EXPECT_EQ(col.default_value(), as_string(col.type(), datum))
                     << "rowid=" << rowid << " column=" << col.name();
         }
@@ -2957,12 +2963,14 @@ TEST_P(LakePartialUpdateConcurrentSchemaEvolutionTest, test) {
 INSTANTIATE_TEST_SUITE_P(LakePartialUpdateConcurrentSchemaEvolutionTest,
                          LakePartialUpdateConcurrentSchemaEvolutionTest,
                          ::testing::Values(std::make_shared<SwapColumn>(1, 2),
-                                           std::make_shared<AddColumn>(1, "BIGINT", true, "NULL"),
+                                           std::make_shared<AddColumn>(1, "BIGINT", true, std::nullopt),
                                            std::make_shared<AddColumn>(1, "BIGINT", true, "-100"),
                                            std::make_shared<AddColumn>(1, "BIGINT", false, "-100"),
                                            std::make_shared<AddColumn>(1, "VARCHAR", true, "xyz"),
                                            std::make_shared<AddColumn>(1, "VARCHAR", false, "yyyy"),
-                                           std::make_shared<AddColumn>(2, "BIGINT", true, "NULL"),
+                                           std::make_shared<AddColumn>(1, "VARCHAR", true, "NULL"),
+                                           std::make_shared<AddColumn>(1, "VARCHAR", true, std::nullopt),
+                                           std::make_shared<AddColumn>(2, "BIGINT", true, std::nullopt),
                                            std::make_shared<AddColumn>(2, "BIGINT", true, "1000"),
                                            std::make_shared<AddColumn>(2, "VARCHAR", true, "abc"),
                                            std::make_shared<AddColumn>(3, "BIGINT", true, "123"),
@@ -5644,7 +5652,7 @@ TEST_F(LakePcuSchemaDriftTest, WriteThenAddColumnAfterPublish_ArrayCrashRegressi
         ASSIGN_OR_ABORT(auto latest_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
         auto new_metadata = std::make_shared<TabletMetadataPB>(*latest_metadata);
         auto* schema_pb = new_metadata->mutable_schema();
-        AddColumn modifier(/*pos=*/1, "BIGINT", /*nullable=*/true, /*default=*/"NULL");
+        AddColumn modifier(/*pos=*/1, "BIGINT", /*nullable=*/true, /*default=*/std::nullopt);
         modifier.modify(schema_pb);
         schema_pb->set_id(next_id());
         schema_pb->set_schema_version(schema_pb->schema_version() + 1);
@@ -5719,7 +5727,7 @@ TEST_F(LakePcuSchemaDriftTest, WriteThenAddColumnAfterPublish_FixedLengthDriftIs
         ASSIGN_OR_ABORT(auto latest_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
         auto new_metadata = std::make_shared<TabletMetadataPB>(*latest_metadata);
         auto* schema_pb = new_metadata->mutable_schema();
-        AddColumn modifier(1, "BIGINT", true, "NULL");
+        AddColumn modifier(1, "BIGINT", true, std::nullopt);
         modifier.modify(schema_pb);
         schema_pb->set_id(next_id());
         schema_pb->set_schema_version(schema_pb->schema_version() + 1);
@@ -5810,7 +5818,7 @@ TEST_F(LakePcuSchemaDriftTest, ConditionalUpdateAfterAddColumn) {
         ASSIGN_OR_ABORT(auto latest_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
         auto new_metadata = std::make_shared<TabletMetadataPB>(*latest_metadata);
         auto* schema_pb = new_metadata->mutable_schema();
-        AddColumn modifier(1, "BIGINT", true, "NULL");
+        AddColumn modifier(1, "BIGINT", true, std::nullopt);
         modifier.modify(schema_pb);
         schema_pb->set_id(next_id());
         schema_pb->set_schema_version(schema_pb->schema_version() + 1);

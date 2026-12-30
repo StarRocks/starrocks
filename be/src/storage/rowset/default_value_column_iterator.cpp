@@ -279,114 +279,112 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
         _reads_part_of_value = !_map_access.values;
     }
 
-    // be consistent with segment v1
-    // if _has_default_value, we should create default column iterator for this column, and
-    // "NULL" is a special default value which means the default value is null.
+    // A declared default is a value of the column, whatever its text. FE sends no default for `DEFAULT NULL`
+    // (Column.toThrift() leaves TColumn.default_value unset) and sends a quoted string default as it is, so
+    // `c VARCHAR(10) DEFAULT 'NULL'` declares the four-character string "NULL". Do not read that text as SQL
+    // NULL, as this function did after Doris's segment v1: every row BE filled with the default then read NULL,
+    // while an INSERT that leaves the column out writes the string. The one column that keeps reading NULL, a
+    // nullable key column, gets no default from its caller: see TabletColumn::old_rows_read_default().
     if (_has_default_value) {
-        if (_default_value == "NULL") {
-            DCHECK(_is_nullable);
-            _is_default_value_null = true;
+        const bool is_complex_type =
+                _type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP || _type_info->type() == TYPE_STRUCT;
+        if (is_complex_type) {
+            _type_size = sizeof(Datum);
         } else {
-            const bool is_complex_type = _type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP ||
-                                         _type_info->type() == TYPE_STRUCT;
-            if (is_complex_type) {
-                _type_size = sizeof(Datum);
-            } else {
-                _type_size = _type_info->size();
+            _type_size = _type_info->size();
+        }
+        _mem_value = reinterpret_cast<void*>(_pool.allocate(static_cast<int64_t>(_type_size)));
+        if (UNLIKELY(_mem_value == nullptr)) {
+            return Status::InternalError("Mem usage has exceed the limit of BE");
+        }
+        if (is_complex_type) {
+            // The destructor destroys this Datum. Construct it before anything below can fail or throw, so
+            // the destructor never runs on raw pool memory.
+            new (_mem_value) Datum();
+        }
+        Status status = Status::OK();
+        if (_type_info->type() == TYPE_CHAR) {
+            // _schema_length is the fixed width a materialized CHAR column is zero-padded out to,
+            // and it is the size of the buffer allocated below. A synthetic scan column can reach
+            // here without one: an extended JSON subfield column takes its width from the query's
+            // cast target type, and `CAST(j->'$.x' AS char)` declares none, so the frontend sends
+            // -1. The width is carried as size_t, so that -1 arrives as ~SIZE_MAX and casts back to
+            // a negative int32_t here -- allocate() then hands back a non-null pointer for a
+            // nonsensical size and the memset runs off the end of the pool.
+            //
+            // With no declared width there is nothing to pad out to, so fall back to the value's own
+            // length, exactly as the VARCHAR branch below does. That also makes the value returned
+            // for a missing column agree with the value the same subfield yields from a segment that
+            // does store it, which is un-padded too.
+            auto length = static_cast<int32_t>(_schema_length);
+            if (length <= 0) {
+                length = static_cast<int32_t>(_default_value.length());
             }
-            _mem_value = reinterpret_cast<void*>(_pool.allocate(static_cast<int64_t>(_type_size)));
-            if (UNLIKELY(_mem_value == nullptr)) {
+            char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
+            if (UNLIKELY(string_buffer == nullptr)) {
                 return Status::InternalError("Mem usage has exceed the limit of BE");
             }
-            if (is_complex_type) {
-                // The destructor destroys this Datum. Construct it before anything below can fail or throw, so
-                // the destructor never runs on raw pool memory.
-                new (_mem_value) Datum();
+            memset(string_buffer, 0, length);
+            memory_copy(string_buffer, _default_value.c_str(), _default_value.length());
+            (static_cast<Slice*>(_mem_value))->size = length;
+            (static_cast<Slice*>(_mem_value))->data = string_buffer;
+        } else if (_type_info->type() == TYPE_VARCHAR || _type_info->type() == TYPE_HLL ||
+                   _type_info->type() == TYPE_OBJECT || _type_info->type() == TYPE_PERCENTILE) {
+            auto length = static_cast<int32_t>(_default_value.length());
+            char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
+            if (UNLIKELY(string_buffer == nullptr)) {
+                return Status::InternalError("Mem usage has exceed the limit of BE");
             }
-            Status status = Status::OK();
-            if (_type_info->type() == TYPE_CHAR) {
-                // _schema_length is the fixed width a materialized CHAR column is zero-padded out to,
-                // and it is the size of the buffer allocated below. A synthetic scan column can reach
-                // here without one: an extended JSON subfield column takes its width from the query's
-                // cast target type, and `CAST(j->'$.x' AS char)` declares none, so the frontend sends
-                // -1. The width is carried as size_t, so that -1 arrives as ~SIZE_MAX and casts back to
-                // a negative int32_t here -- allocate() then hands back a non-null pointer for a
-                // nonsensical size and the memset runs off the end of the pool.
-                //
-                // With no declared width there is nothing to pad out to, so fall back to the value's own
-                // length, exactly as the VARCHAR branch below does. That also makes the value returned
-                // for a missing column agree with the value the same subfield yields from a segment that
-                // does store it, which is un-padded too.
-                auto length = static_cast<int32_t>(_schema_length);
-                if (length <= 0) {
-                    length = static_cast<int32_t>(_default_value.length());
-                }
+            memory_copy(string_buffer, _default_value.c_str(), length);
+            (static_cast<Slice*>(_mem_value))->size = length;
+            (static_cast<Slice*>(_mem_value))->data = string_buffer;
+        } else if (_type_info->type() == TYPE_JSON) {
+            auto json_or = JsonValue::parse_json_or_string(Slice(_default_value));
+            if (!json_or.ok()) {
+                // If JSON parse fails, treat as NULL to avoid query errors
+                // This prevents returning malformed data when FE validation is bypassed
+                LOG(WARNING) << "Failed to parse JSON default value '" << _default_value
+                             << "', treating as NULL: " << json_or.status();
+                _is_default_value_null = true;
+            } else {
+                Slice json_slice = json_or.value().get_slice();
+                auto length = static_cast<int32_t>(json_slice.size);
                 char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
                 if (UNLIKELY(string_buffer == nullptr)) {
                     return Status::InternalError("Mem usage has exceed the limit of BE");
                 }
-                memset(string_buffer, 0, length);
-                memory_copy(string_buffer, _default_value.c_str(), _default_value.length());
+                memory_copy(string_buffer, json_slice.data, length);
                 (static_cast<Slice*>(_mem_value))->size = length;
                 (static_cast<Slice*>(_mem_value))->data = string_buffer;
-            } else if (_type_info->type() == TYPE_VARCHAR || _type_info->type() == TYPE_HLL ||
-                       _type_info->type() == TYPE_OBJECT || _type_info->type() == TYPE_PERCENTILE) {
-                auto length = static_cast<int32_t>(_default_value.length());
-                char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
-                if (UNLIKELY(string_buffer == nullptr)) {
-                    return Status::InternalError("Mem usage has exceed the limit of BE");
-                }
-                memory_copy(string_buffer, _default_value.c_str(), length);
-                (static_cast<Slice*>(_mem_value))->size = length;
-                (static_cast<Slice*>(_mem_value))->data = string_buffer;
-            } else if (_type_info->type() == TYPE_JSON) {
-                auto json_or = JsonValue::parse_json_or_string(Slice(_default_value));
-                if (!json_or.ok()) {
-                    // If JSON parse fails, treat as NULL to avoid query errors
-                    // This prevents returning malformed data when FE validation is bypassed
-                    LOG(WARNING) << "Failed to parse JSON default value '" << _default_value
-                                 << "', treating as NULL: " << json_or.status();
-                    _is_default_value_null = true;
-                } else {
-                    Slice json_slice = json_or.value().get_slice();
-                    auto length = static_cast<int32_t>(json_slice.size);
-                    char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
-                    if (UNLIKELY(string_buffer == nullptr)) {
-                        return Status::InternalError("Mem usage has exceed the limit of BE");
-                    }
-                    memory_copy(string_buffer, json_slice.data, length);
-                    (static_cast<Slice*>(_mem_value))->size = length;
-                    (static_cast<Slice*>(_mem_value))->data = string_buffer;
-                }
-            } else if (_type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP ||
-                       _type_info->type() == TYPE_STRUCT) {
-                auto json_or = JsonValue::parse_json_or_string(Slice(_default_value));
-                if (!json_or.ok()) {
-                    LOG(ERROR) << "Failed to parse complex type default value as JSON: '" << _default_value
-                               << "', type: " << _type_info->type() << ", error: " << json_or.status()
+            }
+        } else if (_type_info->type() == TYPE_ARRAY || _type_info->type() == TYPE_MAP ||
+                   _type_info->type() == TYPE_STRUCT) {
+            auto json_or = JsonValue::parse_json_or_string(Slice(_default_value));
+            if (!json_or.ok()) {
+                LOG(ERROR) << "Failed to parse complex type default value as JSON: '" << _default_value
+                           << "', type: " << _type_info->type() << ", error: " << json_or.status()
+                           << ", treating as NULL";
+                _is_default_value_null = true;
+            } else {
+                vpack::Slice json_slice = json_or.value().to_vslice();
+
+                VPackToDatumCaster caster(&_pool, &_json_values);
+                auto datum_or = caster.cast(json_slice, _type_info.get());
+                if (!datum_or.ok()) {
+                    LOG(ERROR) << "Failed to convert complex type default value to Datum: '" << _default_value
+                               << "', type: " << _type_info->type() << ", error: " << datum_or.status()
                                << ", treating as NULL";
                     _is_default_value_null = true;
                 } else {
-                    vpack::Slice json_slice = json_or.value().to_vslice();
-
-                    VPackToDatumCaster caster(&_pool, &_json_values);
-                    auto datum_or = caster.cast(json_slice, _type_info.get());
-                    if (!datum_or.ok()) {
-                        LOG(ERROR) << "Failed to convert complex type default value to Datum: '" << _default_value
-                                   << "', type: " << _type_info->type() << ", error: " << datum_or.status()
-                                   << ", treating as NULL";
-                        _is_default_value_null = true;
-                    } else {
-                        *reinterpret_cast<Datum*>(_mem_value) = std::move(datum_or.value());
-                        if (_path != nullptr) {
-                            _project_default_datum_by_path_if_needed(reinterpret_cast<Datum*>(_mem_value),
-                                                                     _type_info.get(), _path);
-                        }
+                    *reinterpret_cast<Datum*>(_mem_value) = std::move(datum_or.value());
+                    if (_path != nullptr) {
+                        _project_default_datum_by_path_if_needed(reinterpret_cast<Datum*>(_mem_value), _type_info.get(),
+                                                                 _path);
                     }
                 }
-            } else {
-                RETURN_IF_ERROR(_type_info->from_string(_mem_value, _default_value));
             }
+        } else {
+            RETURN_IF_ERROR(_type_info->from_string(_mem_value, _default_value));
         }
     } else if (_is_nullable) {
         // if _has_default_value is false but _is_nullable is true, we should return null as default value.

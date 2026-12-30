@@ -736,6 +736,51 @@ TEST_F(SegmentMetaCollecterTest, test_collect_added_column_default_values) {
     EXPECT_EQ(7, default_min->get(0).get_int32());
     EXPECT_EQ(3, default_count->get(0).get_int64());
     EXPECT_EQ(0, default_size->get(0).get_int64());
+
+    // String columns declared `DEFAULT 'NULL'`: a nullable key column (cid 1) keeps reading SQL NULL, see
+    // TabletColumn::old_rows_read_default(). A NOT NULL key column (cid 2) and a value column (cid 3) read the
+    // string "NULL". MIN reads the value through the iterator the data scan uses.
+    TabletSchemaPB null_text_schema_pb;
+    segment_schema->to_schema_pb(&null_text_schema_pb);
+    auto add_null_text_column = [&](int32_t uid, bool is_key, bool is_nullable) {
+        auto* col = null_text_schema_pb.add_column();
+        col->set_name(fmt::format("c{}", uid));
+        col->set_type("VARCHAR");
+        col->set_length(10);
+        col->set_is_key(is_key);
+        col->set_is_nullable(is_nullable);
+        col->set_default_value("NULL");
+        col->set_unique_id(uid);
+    };
+    add_null_text_column(23, /*is_key=*/true, /*is_nullable=*/true);
+    add_null_text_column(24, /*is_key=*/true, /*is_nullable=*/false);
+    add_null_text_column(25, /*is_key=*/false, /*is_nullable=*/true);
+    auto null_text_schema = TabletSchema::create(null_text_schema_pb);
+    for (ColumnId cid : {1, 2, 3}) {
+        SCOPED_TRACE(fmt::format("cid={}", cid));
+        SegmentMetaCollecterParams null_text_params;
+        null_text_params.fields = {META_MIN, META_COUNT_COL};
+        null_text_params.field_type = {TYPE_VARCHAR, TYPE_BIGINT};
+        null_text_params.cids = {cid, cid};
+        null_text_params.read_page = {false, true};
+        null_text_params.tablet_schema = null_text_schema;
+        SegmentMetaCollecter null_text_collecter(segment);
+        ASSERT_OK(null_text_collecter.init(&null_text_params, options));
+        ASSERT_OK(null_text_collecter.open());
+
+        auto min = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+        auto count = Int64Column::create();
+        std::vector<Column*> null_text_columns = {min.get(), count.get()};
+        ASSERT_OK(null_text_collecter.collect(&null_text_columns));
+        if (cid == 1) {
+            EXPECT_TRUE(min->is_null(0));
+            EXPECT_EQ(0, count->get(0).get_int64());
+        } else {
+            ASSERT_FALSE(min->is_null(0));
+            EXPECT_EQ("NULL", min->get(0).get_slice().to_string());
+            EXPECT_EQ(3, count->get(0).get_int64());
+        }
+    }
 }
 
 } // namespace starrocks

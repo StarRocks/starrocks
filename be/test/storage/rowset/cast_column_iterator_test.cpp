@@ -49,7 +49,7 @@ TEST_F(CastColumnIteratorWithDefaultValueColumnIteratorTest, test01) {
     auto source_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
     auto target_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
     auto source_iter =
-            std::make_unique<DefaultValueColumnIterator>(true, "NULL", true, get_type_info(source_type.type), 0, 2);
+            std::make_unique<DefaultValueColumnIterator>(false, "", true, get_type_info(source_type.type), 0, 2);
     auto cast_iter = new CastColumnIterator(std::move(source_iter), source_type, target_type, true);
     DeferOp defer([&]() { delete cast_iter; });
     auto opts = ColumnIteratorOptions{};

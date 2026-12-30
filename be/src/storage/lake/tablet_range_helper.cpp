@@ -127,17 +127,13 @@ Status TabletRangeHelper::validate_tablet_range(const TabletRangePB& tablet_rang
 }
 
 // The value old rows of a segment read for a sort-key column added later by a metadata-only fast schema
-// evolution, mirroring DefaultValueColumnIterator::init: a declared default of the literal "NULL", or no
-// declared default on a nullable column, reads as NULL; otherwise the declared default parsed to its type.
+// evolution, mirroring Segment::new_column_iterator_or_default: the declared default parsed to its type if
+// TabletColumn::old_rows_read_default() says so, otherwise NULL.
 static StatusOr<DatumVariant> read_time_default(const TabletColumn& column) {
     const TypeInfoPtr& type_info = get_type_info(column);
     Datum datum;
-    if (column.has_default_value()) {
-        if (column.default_value() == "NULL") {
-            datum.set_null();
-        } else {
-            RETURN_IF_ERROR(datum_from_string(type_info.get(), &datum, column.default_value(), nullptr));
-        }
+    if (column.old_rows_read_default()) {
+        RETURN_IF_ERROR(datum_from_string(type_info.get(), &datum, column.default_value(), nullptr));
     } else if (column.is_nullable()) {
         datum.set_null();
     } else {

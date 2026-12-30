@@ -28,6 +28,7 @@
 #include "storage/rowset_update_state.h"
 #include "storage/task/engine_checksum_task.h"
 #include "storage/txn_manager.h"
+#include "testutil/exprs_test_helper.h"
 #include "testutil/sync_point.h"
 #include "util/failpoint/fail_point.h"
 #include "util/starrocks_metrics.h"
@@ -3172,6 +3173,69 @@ TEST_F(TabletUpdatesTest, get_column_values) {
 
 TEST_F(TabletUpdatesTest, get_column_values_with_persistent_index) {
     test_get_column_values(true);
+}
+
+// A row-mode partial update fills the columns a new key does not write from their declared defaults, through
+// get_column_values(with_default = true). A string column declared `DEFAULT 'NULL'` gets the string "NULL",
+// which is what an INSERT that leaves the column out writes. FE sends no default for `DEFAULT NULL`, so a
+// column without one still gets NULL.
+TEST_F(TabletUpdatesTest, get_column_values_string_null_text_default) {
+    TCreateTabletReq request;
+    request.tablet_id = rand();
+    request.__set_version(1);
+    request.__set_version_hash(0);
+    request.tablet_schema.schema_hash = rand();
+    request.tablet_schema.short_key_column_count = 1;
+    request.tablet_schema.keys_type = TKeysType::PRIMARY_KEYS;
+    request.tablet_schema.storage_type = TStorageType::COLUMN;
+
+    TColumn pk;
+    pk.column_name = "pk";
+    pk.__set_is_key(true);
+    pk.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
+    request.tablet_schema.columns.emplace_back(pk);
+
+    // v_text VARCHAR(10) NULL DEFAULT 'NULL'
+    TColumn v_text;
+    v_text.column_name = "v_text";
+    v_text.__set_is_key(false);
+    v_text.__set_is_allow_null(true);
+    v_text.__set_default_value("NULL");
+    v_text.__set_type_desc(ExprsTestHelper::create_varchar_type_desc(10));
+    request.tablet_schema.columns.emplace_back(v_text);
+
+    // v_null VARCHAR(10) NULL DEFAULT NULL
+    TColumn v_null;
+    v_null.column_name = "v_null";
+    v_null.__set_is_key(false);
+    v_null.__set_is_allow_null(true);
+    v_null.__set_type_desc(ExprsTestHelper::create_varchar_type_desc(10));
+    request.tablet_schema.columns.emplace_back(v_null);
+
+    ASSERT_OK(StorageEngine::instance()->create_tablet(request));
+    auto tablet = StorageEngine::instance()->tablet_manager()->get_tablet(request.tablet_id, false);
+    ASSERT_TRUE(tablet != nullptr);
+    DeferOp del_tablet([&]() {
+        (void)StorageEngine::instance()->tablet_manager()->drop_tablet(tablet->tablet_id());
+        (void)fs::remove_all(tablet->schema_hash_path());
+    });
+
+    std::vector<uint32_t> read_column_ids = {1, 2};
+    MutableColumns read_columns(read_column_ids.size());
+    for (size_t i = 0; i < read_column_ids.size(); i++) {
+        const auto& tablet_column = tablet->tablet_schema()->column(read_column_ids[i]);
+        auto column = ChunkHelper::column_from_field_type(tablet_column.type(), tablet_column.is_nullable());
+        read_columns[i] = column->clone_empty();
+    }
+    // No existing row to read, only the default row a new key takes.
+    std::map<uint32_t, std::vector<uint32_t>> rowids_by_rssid;
+    ASSERT_OK(tablet->updates()->get_column_values(read_column_ids, 0, /*with_default=*/true, rowids_by_rssid,
+                                                   &read_columns, nullptr, tablet->tablet_schema()));
+    ASSERT_EQ(1, read_columns[0]->size());
+    ASSERT_FALSE(read_columns[0]->is_null(0));
+    ASSERT_EQ("NULL", read_columns[0]->get(0).get_slice().to_string());
+    ASSERT_EQ(1, read_columns[1]->size());
+    ASSERT_TRUE(read_columns[1]->is_null(0));
 }
 
 void TabletUpdatesTest::test_get_column_values_with_invalid_rssid(bool enable_persistent_index) {
