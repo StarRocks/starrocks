@@ -1,0 +1,36 @@
+-- name: test_table_prune_one_table_join_predicate
+create table t1 (k int not null, a int, d date) primary key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+-- result:
+-- !result
+create table t2 (k int not null, g int not null) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t1 values (1, 1, '2024-03-13'), (2, 2, '2024-03-14'), (3, 3, '2024-03-15');
+-- result:
+-- !result
+insert into t2 values (1, 1), (2, 2), (3, 3), (4, 2);
+-- result:
+-- !result
+create materialized view mv1 distributed by random refresh deferred manual properties("replication_num" = "1") as select k, a, d from t1 where a > 1;
+-- result:
+-- !result
+refresh materialized view mv1 with sync mode;
+set enable_rbo_table_prune = true;
+-- result:
+-- !result
+select b.k from t1 a join t2 b on a.a = b.g and a.d = '2024-03-14' order by b.k;
+-- result:
+2
+4
+-- !result
+select b.k from t1 a join t2 b on a.a = b.g and a.d = '2024-01-01' order by b.k;
+-- result:
+-- !result
+set enable_rbo_table_prune = false;
+-- result:
+-- !result
+select b.k from t1 a join t2 b on a.a = b.g and a.d = '2024-03-14' order by b.k;
+-- result:
+2
+4
+-- !result
