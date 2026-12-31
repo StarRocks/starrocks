@@ -47,6 +47,9 @@ import com.starrocks.sql.ast.StatisticsType;
 import com.starrocks.transaction.InsertTxnCommitAttachment;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TxnCommitAttachment;
+import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.hadoop.hive.metastore.api.UnknownDBException;
+import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -671,23 +674,46 @@ public class AnalyzeMgr implements Writable {
         }
     }
 
+    // Connectors return false for a missing table, but some of them throw when its database is missing:
+    // Hive, Hudi and Delta Lake on Glue, Iceberg REST catalog, and ODPS respectively.
+    private static boolean isDatabaseMissing(Throwable e) {
+        return ExceptionUtils.indexOfType(e, UnknownDBException.class) >= 0
+                || ExceptionUtils.indexOfType(e, NoSuchNamespaceException.class) >= 0
+                || ExceptionUtils.indexOfType(e, com.aliyun.odps.NoSuchObjectException.class) >= 0;
+    }
+
+    /**
+     * @return false only if the catalog, database or table is known to be gone
+     * @throws RuntimeException if the existence could not be determined
+     */
+    private static boolean externalTableExists(StatsMetaKey tableKey) {
+        try {
+            return GlobalStateMgr.getCurrentState().getMetadataMgr().tableExists(new ConnectContext(),
+                    tableKey.getCatalogName(), tableKey.getDbName(), tableKey.getTableName());
+        } catch (RuntimeException e) {
+            if (isDatabaseMissing(e)) {
+                return false;
+            }
+            throw e;
+        }
+    }
+
     public void clearStatisticFromExternalDroppedTable() {
         List<StatsMetaKey> droppedTables = new ArrayList<>();
         for (Map.Entry<StatsMetaKey, ExternalBasicStatsMeta> entry : externalBasicStatsMetaMap.entrySet()) {
             StatsMetaKey tableKey = entry.getKey();
             try {
-                boolean exists = GlobalStateMgr.getCurrentState().getMetadataMgr()
-                        .tableExists(new ConnectContext(), tableKey.getCatalogName(), tableKey.getDbName(),
-                                tableKey.getTableName());
-                if (!exists) {
+                if (!externalTableExists(tableKey)) {
                     LOG.warn("Table {}.{}.{} not exists, clear it's statistics", tableKey.getCatalogName(),
                             tableKey.getDbName(), tableKey.getTableName());
                     droppedTables.add(tableKey);
                 }
             } catch (Exception e) {
-                LOG.warn("Table {}.{}.{} throw exception, clear it's statistics", tableKey.getCatalogName(),
-                        tableKey.getDbName(), tableKey.getTableName(), e);
-                droppedTables.add(tableKey);
+                // The metastore could not answer (e.g. throttling, timeout), which says nothing about the table.
+                // Only the root cause is logged: an outage repeats this for every table in every round.
+                LOG.warn("Failed to check whether table {}.{}.{} exists, keep its statistics and check again later: {}",
+                        tableKey.getCatalogName(), tableKey.getDbName(), tableKey.getTableName(),
+                        ExceptionUtils.getRootCauseMessage(e));
             }
         }
 

@@ -20,15 +20,34 @@ import com.google.common.collect.Maps;
 import com.starrocks.common.Config;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.hive.HiveMetaClient;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.plan.PlanTestBase;
+import mockit.Mock;
+import mockit.MockUp;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.hadoop.hive.metastore.HiveMetaHookLoader;
+import org.apache.hadoop.hive.metastore.IMetaStoreClient;
+import org.apache.hadoop.hive.metastore.RetryingMetaStoreClient;
+import org.apache.hadoop.hive.metastore.api.MetaException;
+import org.apache.hadoop.hive.metastore.api.UnknownDBException;
+import org.apache.iceberg.exceptions.NoSuchNamespaceException;
+import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.services.glue.model.GlueException;
 
+import java.lang.reflect.Proxy;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 public class AnalyzeManagerTest extends PlanTestBase {
     @Test
@@ -60,6 +79,127 @@ public class AnalyzeManagerTest extends PlanTestBase {
         Assertions.assertEquals(1, GlobalStateMgr.getCurrentState().getAnalyzeMgr().getExternalHistogramStatsMetaMap().size());
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().clearStatisticFromExternalDroppedTable();
         Assertions.assertEquals(0, GlobalStateMgr.getCurrentState().getAnalyzeMgr().getExternalHistogramStatsMetaMap().size());
+    }
+
+    @Test
+    public void testKeepExternalStatisticsWhenExistenceIsUnknown() {
+        // Hive on Glue
+        assertExternalStatsKept(() -> hiveTableExists(new MetaException("Rate exceeded")));
+        // Iceberg on Glue
+        assertExternalStatsKept(() -> {
+            throw GlueException.builder().message("Rate exceeded").build();
+        });
+        // The connector itself could not be initialized
+        assertExternalStatsKept(() -> {
+            throw new StarRocksConnectorException("Failed to init connector");
+        });
+        assertExternalStatsKept(() -> true);
+    }
+
+    @Test
+    public void testClearExternalStatisticsWhenTableOrDatabaseIsMissing() {
+        assertExternalStatsCleared(() -> false);
+        // Hive on Glue
+        assertExternalStatsCleared(() -> hiveTableExists(new UnknownDBException("Database: db does not exist.")));
+        // Iceberg REST catalog
+        assertExternalStatsCleared(() -> {
+            throw new NoSuchNamespaceException("Namespace does not exist: db");
+        });
+        // ODPS
+        assertExternalStatsCleared(() -> {
+            throw new RuntimeException("Project not found",
+                    new com.aliyun.odps.NoSuchObjectException("Project not found"));
+        });
+    }
+
+    @Test
+    public void testClearExternalStatisticsWhenCatalogIsMissing() {
+        AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
+        addExternalStats(analyzeMgr, "missing_catalog", "tbl");
+        analyzeMgr.clearStatisticFromExternalDroppedTable();
+        Assertions.assertFalse(hasExternalBasicStats(analyzeMgr, "missing_catalog", "tbl"));
+        Assertions.assertFalse(hasExternalHistogramStats(analyzeMgr, "missing_catalog", "tbl"));
+    }
+
+    @Test
+    public void testUnknownExistenceDoesNotBlockClearingOtherTables() {
+        AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
+        addExternalStats(analyzeMgr, "catalog", "throttled");
+        addExternalStats(analyzeMgr, "catalog", "dropped");
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public boolean tableExists(ConnectContext context, String catalogName, String dbName, String tblName) {
+                return tblName.equals("throttled") && hiveTableExists(new MetaException("Rate exceeded"));
+            }
+        };
+        analyzeMgr.clearStatisticFromExternalDroppedTable();
+        Assertions.assertTrue(hasExternalBasicStats(analyzeMgr, "catalog", "throttled"));
+        Assertions.assertFalse(hasExternalBasicStats(analyzeMgr, "catalog", "dropped"));
+
+        // The next round clears it once the metastore answers that it is gone
+        assertExternalStatsAfterClear("throttled", () -> false, false);
+    }
+
+    /**
+     * Goes through the real HiveMetaClient, because finding the cause depends on how it wraps the exception.
+     */
+    private static boolean hiveTableExists(TException metastoreException) {
+        new MockUp<RetryingMetaStoreClient>() {
+            @Mock
+            public IMetaStoreClient getProxy(Configuration hiveConf, HiveMetaHookLoader hookLoader,
+                                             ConcurrentHashMap<String, Long> metaCallTimeMap, String mscClassName,
+                                             boolean allowEmbedded) {
+                return (IMetaStoreClient) Proxy.newProxyInstance(IMetaStoreClient.class.getClassLoader(),
+                        new Class<?>[] {IMetaStoreClient.class}, (proxy, method, args) -> {
+                            if (method.getName().equals("tableExists")) {
+                                throw metastoreException;
+                            }
+                            return null;
+                        });
+            }
+        };
+        return new HiveMetaClient(new HiveConf()).tableExists("db", "tbl");
+    }
+
+    private static void assertExternalStatsKept(Supplier<Boolean> tableExists) {
+        addExternalStats(GlobalStateMgr.getCurrentState().getAnalyzeMgr(), "catalog", "tbl");
+        assertExternalStatsAfterClear("tbl", tableExists, true);
+        assertExternalStatsAfterClear("tbl", () -> false, false);
+    }
+
+    private static void assertExternalStatsCleared(Supplier<Boolean> tableExists) {
+        addExternalStats(GlobalStateMgr.getCurrentState().getAnalyzeMgr(), "catalog", "tbl");
+        assertExternalStatsAfterClear("tbl", tableExists, false);
+    }
+
+    private static void assertExternalStatsAfterClear(String table, Supplier<Boolean> tableExists, boolean kept) {
+        AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public boolean tableExists(ConnectContext context, String catalogName, String dbName, String tblName) {
+                return tableExists.get();
+            }
+        };
+        analyzeMgr.clearStatisticFromExternalDroppedTable();
+        Assertions.assertEquals(kept, hasExternalBasicStats(analyzeMgr, "catalog", table));
+        Assertions.assertEquals(kept, hasExternalHistogramStats(analyzeMgr, "catalog", table));
+    }
+
+    private static void addExternalStats(AnalyzeMgr analyzeMgr, String catalog, String table) {
+        analyzeMgr.addExternalBasicStatsMeta(new ExternalBasicStatsMeta(catalog, "db", table, Lists.newArrayList(),
+                StatsConstants.AnalyzeType.FULL, LocalDateTime.MIN, Maps.newHashMap()));
+        analyzeMgr.addExternalHistogramStatsMeta(new ExternalHistogramStatsMeta(catalog, "db", table, "column",
+                StatsConstants.AnalyzeType.FULL, LocalDateTime.MIN, Maps.newHashMap()));
+    }
+
+    private static boolean hasExternalBasicStats(AnalyzeMgr analyzeMgr, String catalog, String table) {
+        return analyzeMgr.getExternalBasicStatsMetaMap()
+                .containsKey(new AnalyzeMgr.StatsMetaKey(catalog, "db", table));
+    }
+
+    private static boolean hasExternalHistogramStats(AnalyzeMgr analyzeMgr, String catalog, String table) {
+        return analyzeMgr.getExternalHistogramStatsMetaMap()
+                .containsKey(new AnalyzeMgr.StatsMetaColumnKey(catalog, "db", table, "column"));
     }
 
     @Test
