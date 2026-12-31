@@ -501,19 +501,21 @@ void DictOptimizeParser::check_could_apply_dict_optimize(ExprContext* expr_ctx, 
     _check_could_apply_dict_optimize(expr_ctx->root(), dict_opt_ctx);
 }
 
-void DictOptimizeParser::rewrite_descriptor(RuntimeState* runtime_state, const std::vector<ExprContext*>& conjunct_ctxs,
-                                            const std::map<int32_t, int32_t>& dict_slots_mapping,
-                                            std::vector<SlotDescriptor*>* slot_descs) {
+void DictOptimizeParser::rewrite_descriptor(RuntimeState* runtime_state, TupleDescriptor* tuple_desc) {
     const auto& global_dict = runtime_state->get_query_global_dict_map();
     if (global_dict.empty()) return;
 
-    for (auto& slot_desc : *slot_descs) {
-        if (global_dict.count(slot_desc->id()) && slot_desc->type().type == LowCardDictType) {
-            SlotDescriptor* newSlot = runtime_state->global_obj_pool()->add(new SlotDescriptor(*slot_desc));
-            newSlot->type().type = TYPE_VARCHAR;
-            slot_desc = newSlot;
+    // A scan's data sources open on several threads, and a node prepares the instances of a fragment in parallel, all
+    // on one tuple: none may read a slot that another is still copying.
+    std::call_once(tuple_desc->decoded_slots_rewrite_flag(), [&] {
+        for (auto& slot_desc : tuple_desc->decoded_slots()) {
+            if (global_dict.count(slot_desc->id()) && slot_desc->type().type == LowCardDictType) {
+                SlotDescriptor* newSlot = runtime_state->global_obj_pool()->add(new SlotDescriptor(*slot_desc));
+                newSlot->type().type = TYPE_VARCHAR;
+                slot_desc = newSlot;
+            }
         }
-    }
+    });
 }
 
 } // namespace starrocks
