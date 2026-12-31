@@ -29,6 +29,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
@@ -75,6 +76,10 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             "starmgr_meta_sync_shard_deletion_total", Metric.MetricUnit.NOUNIT,
             "The total number of shards deleted by StarMgrMetaSyncer");
 
+    private static final LongCounterMetric REGISTERED_SHARD_KEPT_COUNTER = new LongCounterMetric(
+            "starmgr_meta_sync_registered_shard_kept_total", Metric.MetricUnit.NOUNIT,
+            "The number of times StarMgrMetaSyncer kept a shard that no index holds because its tablet is still registered");
+
     private static final DoubleCounterMetric META_SYNC_PROCESS_TIME_COST_TOTAL = new DoubleCounterMetric(
             "starmgr_meta_sync_process_time_total", Metric.MetricUnit.SECONDS,
             "The total number of seconds spent on meta sync by StarMgrMetaSyncer");
@@ -96,6 +101,7 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             // register metrics
             MetricRepo.addMetric(SHARD_GROUP_DELETE_COUNTER);
             MetricRepo.addMetric(SHARD_DELETE_COUNTER);
+            MetricRepo.addMetric(REGISTERED_SHARD_KEPT_COUNTER);
             MetricRepo.addMetric(META_SYNC_PROCESS_TIME_COST_TOTAL);
         }
     }
@@ -619,6 +625,8 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                                 LOG.debug("skip syncing removed partition {} shard group {}, because it has been removed " +
                                                 "from StarMgr",
                                         physicalPartition.getParentId(), groupId);
+                                // This index's tablets are not subtracted, so the group must not be listed again.
+                                redundantGroupToShards.put(groupId, new HashSet<>());
                                 continue;
                             }
                             throw e;
@@ -654,6 +662,7 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
         // what remains is in starmgr but not on any index in fe
         redundantGroupToShards.keySet().removeAll(snapshotProtectedShardGroups);
         redundantGroupToShards.values().removeIf(Set::isEmpty);
+        redundantGroupToShards.entrySet().removeIf(entry -> hasRegisteredTablet(table, entry.getKey(), entry.getValue()));
 
         if (forceDeleteData) {
             boolean deleted = false;
@@ -680,6 +689,21 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             SHARD_DELETE_COUNTER.increase((long) shardToDelete.size());
         }
         return !shardToDelete.isEmpty();
+    }
+
+    // Deleting a shard cannot be undone. A tablet that is still registered may be live, so the comparison that found its
+    // shard redundant cannot be trusted for the rest of the shard group either.
+    private static boolean hasRegisteredTablet(OlapTable table, long groupId, Set<Long> redundantShardIds) {
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        List<Long> registered = redundantShardIds.stream().filter(id -> invertedIndex.getTabletMeta(id) != null).toList();
+        if (registered.isEmpty()) {
+            return false;
+        }
+        LOG.error("Skip deleting {} redundant shards of shard group {} in table {} (id: {}): no index holds them, but {} of "
+                + "their tablets are still registered, e.g. {}", redundantShardIds.size(), groupId, table.getName(),
+                table.getId(), registered.size(), registered.subList(0, Math.min(registered.size(), 10)));
+        REGISTERED_SHARD_KEPT_COUNTER.increase((long) registered.size());
+        return true;
     }
 
     private boolean isShardGroupNotExist(DdlException e) {
