@@ -20,12 +20,14 @@
 #include "base/failpoint/fail_point.h"
 #include "base/logging.h"
 #include "base/testutil/assert.h"
+#include "base/testutil/id_generator.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "column/datum_convert.h"
 #include "column/type_converter.h"
 #include "common/config_exec_fwd.h"
 #include "common/config_storage_fwd.h"
+#include "exec/exec_env.h"
 #include "exprs/expr_factory.h"
 #include "fs/fs_util.h"
 #include "gen_cpp/Exprs_types.h"
@@ -33,11 +35,14 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/type_info_allocator_adapter.h"
 #include "storage/chunk_helper.h"
+#include "storage/compaction_task.h"
 #include "storage/delta_writer.h"
+#include "storage/geo_rollup_test_data.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/segment.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet_manager.h"
+#include "storage/tablet_meta_manager.h"
 #include "storage/txn_manager.h"
 #include "storage_primitive/schema_helper.h"
 #include "storage_primitive/tablet_column_type_utils.h"
@@ -234,6 +239,104 @@ void SchemaChangeTest::test_convert_from_varchar(LogicalType type, int type_size
     auto converter = get_type_converter(TYPE_VARCHAR, type);
     ASSERT_OK(converter->convert_datum(f1.type().get(), src_datum, f2.type().get(), &dst_datum, &_type_info_allocator));
     EXPECT_EQ(expect_val, dst_datum.get<T>());
+}
+
+TEST_F(SchemaChangeTest, native_geo_duplicate_rollup) {
+    GeoRollupTestData data;
+    ASSERT_NO_FATAL_FAILURE(data.init());
+    const auto base_id = next_id();
+    const auto target_id = next_id();
+    DeferOp drop([&] {
+        (void)_tablet_mgr->drop_tablet(target_id);
+        (void)_tablet_mgr->drop_tablet(base_id);
+    });
+    auto create = [&](int64_t tablet_id, bool rollup) {
+        auto request = TabletTestHelper::gen_create_tablet_req(tablet_id, TKeysType::DUP_KEYS, TStorageType::COLUMN);
+        request.tablet_schema = data.schema(next_id(), rollup);
+        if (rollup) {
+            request.__set_base_tablet_id(base_id);
+        }
+        return _storage_engine->create_tablet(request);
+    };
+    auto write = [&](Tablet& tablet, int version, int batch) {
+        auto writer = TabletTestHelper::create_rowset_writer(tablet, next_rowset_id(), {version, version});
+        for (int chunk = 0; chunk < data.kChunksPerRowset; ++chunk) {
+            const int first = batch * data.kRowsPerRowset + chunk * data.kChunkRows;
+            RETURN_IF_ERROR(writer->add_chunk(*data.chunk(*tablet.tablet_schema()->schema(), first)));
+        }
+        RETURN_IF_ERROR(writer->flush());
+        ASSIGN_OR_RETURN(auto rowset, writer->build());
+        return tablet.add_rowset(rowset, false);
+    };
+    ASSERT_OK(create(base_id, false));
+    auto base = _tablet_mgr->get_tablet(base_id);
+    ASSERT_NE(nullptr, base);
+    const int history_version = 1 + data.kHistory;
+    for (int batch = 0; batch < data.kHistory; ++batch) {
+        ASSERT_OK(write(*base, batch + 2, batch));
+    }
+    auto check = [&](const TabletSharedPtr& tablet, int version, bool rollup, int rows) {
+        auto schema = tablet->tablet_schema();
+        auto reader = TabletTestHelper::create_rowset_reader(tablet, *schema->schema(), {0, version});
+        ASSERT_NO_FATAL_FAILURE(data.check(reader.get(), *schema, rollup, rows));
+    };
+    ASSERT_NO_FATAL_FAILURE(check(base, history_version, false, data.kHistory * data.kRowsPerRowset));
+
+    ASSERT_OK(create(target_id, true));
+    auto request = gen_alter_tablet_req(base_id, target_id, {0, history_version});
+    data.set_rollup_request(&request);
+    SchemaChangeHandler handler(ExecEnv::GetInstance());
+    ASSERT_OK(handler.process_alter_tablet(request));
+    RecordProperty("rollup_route", handler.get_task_detail_msg());
+    auto target = _tablet_mgr->get_tablet(target_id);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(target_id, target->tablet_id());
+    ASSERT_NE(base->tablet_schema()->id(), target->tablet_schema()->id());
+    ASSERT_EQ(TABLET_RUNNING, target->tablet_state());
+    RecordProperty("base_tablet_schema", std::to_string(base_id) + "/" + std::to_string(base->tablet_schema()->id()));
+    RecordProperty("target_tablet_schema",
+                   std::to_string(target_id) + "/" + std::to_string(target->tablet_schema()->id()));
+    for (int version = 2; version <= history_version; ++version) {
+        auto history = target->get_rowset_by_version({version, version});
+        ASSERT_NE(nullptr, history);
+        const auto source = base->get_rowset_by_version({version, version});
+        ASSERT_NE(nullptr, source);
+        EXPECT_NE(source->rowset_id(), history->rowset_id());
+        RecordProperty("rowset_v" + std::to_string(version), source->rowset_id_str() + "/" + history->rowset_id_str());
+        EXPECT_EQ(data.kRowsPerRowset, history->num_rows());
+    }
+    ASSERT_NO_FATAL_FAILURE(check(target, history_version, true, data.kHistory * data.kRowsPerRowset));
+    const int latest = history_version + 1;
+    ASSERT_OK(write(*target, latest, data.kHistory));
+    ASSERT_NO_FATAL_FAILURE(check(target, latest, true, data.kRows));
+
+    ASSERT_TRUE(target->need_compaction());
+    auto task = target->create_compaction_task();
+    ASSERT_NE(nullptr, task);
+    task->run();
+    ASSERT_EQ(COMPACTION_SUCCESS, task->compaction_task_state()) << task->get_task_info();
+    TabletMetaPB persisted;
+    bool parsed = false;
+    ASSERT_OK(TabletMetaManager::walk(target->data_dir()->get_meta(), [&](long id, long hash, std::string_view bytes) {
+        if (id != target_id || hash != target->schema_hash()) {
+            return true;
+        }
+        parsed = persisted.ParseFromArray(bytes.data(), bytes.size());
+        return false;
+    }));
+    ASSERT_TRUE(parsed);
+    ASSERT_EQ(target_id, persisted.tablet_id());
+    ASSERT_EQ(target->schema_hash(), persisted.schema_hash());
+    ASSERT_TRUE(persisted.has_schema());
+    ASSERT_EQ(target->tablet_schema()->id(), persisted.schema().id());
+    // The live target's schema is still registered in the global schema map.
+    auto meta = std::make_shared<TabletMeta>();
+    meta->init_from_pb(&persisted, /*use_tablet_schema_map=*/false);
+    ASSERT_LT(meta->all_rs_metas().size(), data.kHistory + 2);
+    auto reopened = Tablet::create_tablet_from_meta(meta, target->data_dir());
+    ASSERT_OK(reopened->init());
+    ASSERT_EQ(target->tablet_schema()->schema_version(), reopened->tablet_schema()->schema_version());
+    ASSERT_NO_FATAL_FAILURE(check(reopened, latest, true, data.kRows));
 }
 
 TEST_F(SchemaChangeTest, column_with_row) {
