@@ -177,6 +177,15 @@ public class ConnectProcessor {
     private void handleChangeUser() throws IOException {
         if (!MysqlProto.changeUser(ctx, packetBuf)) {
             LOG.warn("Failed to execute command `Change user`.");
+<<<<<<< HEAD
+=======
+            // MysqlProto.changeUser leaves the rejection error on ctx.getState() for
+            // finalizeCommand() to send, and returns before resetConnectionSession() drops the
+            // buffer. Replace the diagnostics area here so SHOW ERRORS reports that rejection, and
+            // so the previous user's diagnostics do not survive an attempt to hand this connection
+            // to somebody else.
+            replaceDiagnosticsForCommand();
+>>>>>>> 8658f33 ([BugFix] Fix failed COM_CHANGE_USER returning OK and sending duplicate replies (#88890))
             return;
         }
         handleResetConnection();

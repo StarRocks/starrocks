@@ -218,16 +218,16 @@ public class MysqlProto {
     }
 
     /**
-     * Change user command use MySQL protocol
-     * Exception:
-     * IOException:
+     * Handle MySQL {@code COM_CHANGE_USER} by authenticating and switching the session state.
+     * On failure, sets the error on {@code context.getState()} and restores the previous session
+     * info without sending a packet; the caller sends the single response packet.
      */
-    public static boolean changeUser(ConnectContext context, ByteBuffer buffer) throws IOException {
+    public static boolean changeUser(ConnectContext context, ByteBuffer buffer) {
         // parse change user packet
         MysqlChangeUserPacket changeUserPacket = new MysqlChangeUserPacket(context.getCapability());
         if (!changeUserPacket.readFrom(buffer)) {
-            ErrorReport.report(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
-            sendResponsePacket(context);
+            context.getState().setErrorCode(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
+            context.getState().setError(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE.formatErrorMsg());
             // reconstruct serializer with context capability
             context.getSerializer().setCapability(context.getCapability());
             return false;
@@ -245,13 +245,18 @@ public class MysqlProto {
             AuthenticationHandler.authenticate(context, changeUserPacket.getUser(), context.getMysqlChannel().getRemoteIp(),
                     changeUserPacket.getAuthResponse());
         } catch (AuthenticationException e) {
-            LOG.warn("Command `Change user` failed, from [{}] to [{}]. ", previousQualifiedUser,
-                    changeUserPacket.getUser());
-            sendResponsePacket(context);
+            LOG.warn("Command `Change user` failed, from [{}] to [{}], err[{}]. ", previousQualifiedUser,
+                    changeUserPacket.getUser(), e.getMessage());
+            context.getState().setErrorCode(
+                    e.getErrorCode() == null ? ErrorCode.ERR_AUTHENTICATION_FAIL : e.getErrorCode());
+            context.getState().setError(e.getMessage());
             // reconstruct serializer with context capability
             context.getSerializer().setCapability(context.getCapability());
             // recover from previous user login info
             context.getSessionVariable().setResourceGroup(previousResourceGroup);
+            context.setCurrentUserIdentity(previousUserIdentity);
+            context.setCurrentRoleIds(previousRoleIds);
+            context.setQualifiedUser(previousQualifiedUser);
             return false;
         }
         // set database
@@ -265,7 +270,6 @@ public class MysqlProto {
                 if (!context.getState().isError()) {
                     context.getState().setError(e.getMessage());
                 }
-                sendResponsePacket(context);
                 // reconstruct serializer with context capability
                 context.getSerializer().setCapability(context.getCapability());
                 context.setCurrentCatalog(previousCatalog);
@@ -284,7 +288,6 @@ public class MysqlProto {
         if (!userChangeResult.first) {
             context.getState().setErrorCode(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS);
             context.getState().setError(userChangeResult.second);
-            sendResponsePacket(context);
             context.getSerializer().setCapability(context.getCapability());
             context.getSessionVariable().setResourceGroup(previousResourceGroup);
             context.setCurrentUserIdentity(previousUserIdentity);
