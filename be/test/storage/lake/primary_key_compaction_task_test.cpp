@@ -2382,6 +2382,9 @@ TEST_P(LakePrimaryKeyCompactionTest, test_major_compaction) {
 
     auto l0_max_mem_usage = config::l0_max_mem_usage;
     config::l0_max_mem_usage = 10;
+    // Flush the index memtable synchronously. An asynchronous flush reaches the metadata only if it finishes before
+    // the commit, so the number of sstables to compact would depend on timing.
+    ConfigResetGuard<int32_t> memtable_guard(&config::pk_index_memtable_max_count, 1);
     auto version = 1;
     auto tablet_id = _tablet_metadata->id();
     for (int i = 0; i < N; i++) {
@@ -2418,7 +2421,8 @@ TEST_P(LakePrimaryKeyCompactionTest, test_major_compaction) {
     version++;
     ASSERT_EQ(kChunkSize * N, read(version));
     ASSIGN_OR_ABORT(new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
-    EXPECT_EQ(9, new_tablet_metadata->orphan_files_size());
+    // N - 1 input sstables, as the newest fileset is not compacted, and the rows mapper file of the compaction.
+    EXPECT_EQ(N, new_tablet_metadata->orphan_files_size());
 
     config::l0_max_mem_usage = l0_max_mem_usage;
 }
