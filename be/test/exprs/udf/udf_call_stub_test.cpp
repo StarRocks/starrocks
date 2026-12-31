@@ -15,6 +15,8 @@
 #include "exprs/udf/udf_call_stub.h"
 
 #include <arrow/record_batch.h>
+#include <arrow/type.h>
+#include <arrow/util/byte_size.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -68,6 +70,38 @@ private:
     std::atomic<int>* _max_in_flight_per_stub;
     std::atomic<int>* _max_in_flight_total;
     std::atomic<int>* _in_flight_total;
+};
+
+// Returns its first argument, a slice of the chunk's, and records the rows and the bytes of each call; takes at most
+// 1 KiB of arguments per call.
+class SplittingArrowFuncCallStub final : public AbstractArrowFuncCallStub {
+public:
+    explicit SplittingArrowFuncCallStub(FunctionContext* ctx) : AbstractArrowFuncCallStub(ctx) {}
+
+    struct Call {
+        int64_t rows;
+        int64_t bytes;
+    };
+    std::vector<Call> calls;
+
+protected:
+    size_t max_batch_bytes() const override { return 1024; }
+
+    StatusOr<std::shared_ptr<RecordBatch>> do_evaluate(RecordBatch&& batch) override {
+        calls.push_back({batch.num_rows(), arrow::util::ReferencedBufferSize(batch).ValueOrDie()});
+        return arrow::RecordBatch::Make(arrow::schema({batch.schema()->field(0)}), batch.num_rows(), {batch.column(0)});
+    }
+};
+
+// Returns one value fewer than the rows it is given.
+class ShortResultArrowFuncCallStub final : public AbstractArrowFuncCallStub {
+public:
+    explicit ShortResultArrowFuncCallStub(FunctionContext* ctx) : AbstractArrowFuncCallStub(ctx) {}
+
+protected:
+    StatusOr<std::shared_ptr<RecordBatch>> do_evaluate(RecordBatch&& batch) override {
+        return batch.Slice(0, batch.num_rows() - 1);
+    }
 };
 
 struct EchoStubFactory {
@@ -125,6 +159,53 @@ TEST(ArrowFuncCallStubTest, ValueTooLongForTheReturnTypeIsNull) {
     ASSERT_TRUE(result->is_null(1));
     ASSERT_FALSE(result->is_null(2));
     ASSERT_EQ("''", result->debug_item(2));
+}
+
+// A chunk with more arguments than one call takes is passed in slices of rows, each at most max_batch_bytes() of Arrow
+// buffers or a single row, and the results of the slices are put together in order.
+TEST(ArrowFuncCallStubTest, LargeChunkIsPassedInSlices) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context(
+            {TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH), TypeDescriptor(TYPE_BIGINT)},
+            TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH)));
+    SplittingArrowFuncCallStub stub(ctx.get());
+    const size_t rows = 1000;
+    auto strings = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    for (size_t i = 0; i < rows; ++i) {
+        if (i % 7 == 3) {
+            strings->append_nulls(1);
+        } else {
+            // Row 501 alone takes more than one call can.
+            std::string value(i == 501 ? 2000 : i % 50, static_cast<char>('a' + i % 26));
+            strings->append_datum(Datum(Slice(value)));
+        }
+    }
+    Columns args{strings, make_bigint_column(0, rows)};
+    ASSIGN_OR_ABORT(auto result, stub.evaluate(args, rows));
+
+    ASSERT_EQ(rows, result->size());
+    for (size_t i = 0; i < rows; ++i) {
+        ASSERT_EQ(strings->debug_item(i), result->debug_item(i)) << i;
+    }
+    ASSERT_GT(stub.calls.size(), 2);
+    size_t total = 0;
+    bool alone = false;
+    for (const auto& call : stub.calls) {
+        ASSERT_TRUE(call.rows == 1 || call.bytes <= 1024) << call.rows << " rows, " << call.bytes << " bytes";
+        alone |= call.rows == 1 && call.bytes > 1024;
+        total += call.rows;
+    }
+    ASSERT_TRUE(alone);
+    ASSERT_EQ(rows, total);
+}
+
+// A result must have one value per row: it is appended to the results of the earlier calls.
+TEST(ArrowFuncCallStubTest, ResultWithWrongRowCountFails) {
+    std::unique_ptr<FunctionContext> ctx(
+            FunctionContext::create_test_context({TypeDescriptor(TYPE_BIGINT)}, TypeDescriptor(TYPE_BIGINT)));
+    ShortResultArrowFuncCallStub stub(ctx.get());
+    auto result = stub.evaluate({make_bigint_column(0, 10)}, 10);
+    ASSERT_FALSE(result.ok());
+    ASSERT_TRUE(result.status().message().find("expect 10 rows but found 9") != std::string::npos) << result.status();
 }
 
 // The stub is pooled across ExprContext clones, so it must not depend on the FunctionContext it was
