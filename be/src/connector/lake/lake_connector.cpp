@@ -379,7 +379,10 @@ Status LakeDataSource::get_next(RuntimeState* state, ChunkPtr* chunk) {
 
     do {
         RETURN_IF_ERROR(state->check_mem_limit("read chunk from storage"));
-        Status status = _prj_iter->get_next(chunk_ptr);
+        // Non-pushdown filters can discard the whole chunk. Check each retry and keep the
+        // normal counter update for work already done by the reader.
+        Status status =
+                UNLIKELY(state->is_cancelled()) ? Status::Cancelled("Cancelled") : _prj_iter->get_next(chunk_ptr);
         // update counter when eof or error
         if (UNLIKELY(!status.ok())) {
             update_realtime_counter(chunk_ptr);
