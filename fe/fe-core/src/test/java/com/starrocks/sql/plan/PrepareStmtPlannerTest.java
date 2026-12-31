@@ -14,12 +14,15 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.catalog.Dictionary;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.common.Config;
+import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.context.ai.AIProviderType;
 import com.starrocks.planner.OlapScanNode;
@@ -34,6 +37,7 @@ import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.ast.expression.Expr;
@@ -50,6 +54,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TAIProvider;
 import com.starrocks.thrift.TExplainLevel;
@@ -70,8 +75,11 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -79,6 +87,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 public class PrepareStmtPlannerTest extends PlanTestBase {
@@ -86,6 +95,7 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
     private static String oldEndpoint;
     private static String oldModel;
     private static String oldProvider;
+    private static boolean oldEnableUdf;
 
     @BeforeAll
     public static void setUpAIConfiguration() throws Exception {
@@ -206,10 +216,22 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
                 ")\n" +
                 "DISTRIBUTED BY HASH(`k2`) BUCKETS 3\n" +
                 "PROPERTIES (\"replication_num\" = \"1\");");
+
+        oldEnableUdf = Config.enable_udf;
+        Config.enable_udf = true;
+        starRocksAssert.withDatabase("pq_other_db");
+        starRocksAssert.ddl("CREATE FUNCTION test.pq_add(x INT) RETURNS x + 1000");
+        starRocksAssert.ddl("CREATE FUNCTION pq_other_db.pq_add(x INT) RETURNS x + 2000");
+
+        Dictionary dictionary = new Dictionary(88002L, "pq_dict", "pq_str", "default_catalog", "test",
+                List.of("k"), List.of("v"), Map.of());
+        dictionary.setFinished(0, 1);
+        GlobalStateMgr.getCurrentState().getDictionaryMgr().addDictionary(dictionary);
     }
 
     @AfterAll
-    public static void restoreAIConfiguration() {
+    public static void restoreConfiguration() {
+        Config.enable_udf = oldEnableUdf;
         AIProviderTestUtil.setChatProperty("endpoint", oldEndpoint);
         AIProviderTestUtil.setChatProperty("model", oldModel);
         AIProviderTestUtil.setChatProperty("protocol", oldProvider);
@@ -739,23 +761,11 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
 
     @Test
     public void testRejectedPlanIsReportedInTheDebugLog() throws Exception {
-        ReasonAppender appender = new ReasonAppender();
-        Logger planner = (Logger) LogManager.getLogger(PrepareStmtPlanner.class);
-        Level oldLevel = planner.getLevel();
-        appender.start();
-        planner.addAppender(appender);
-        Configurator.setLevel(PrepareStmtPlanner.class.getName(), Level.DEBUG);
-        try {
-            PreparedQuery prepared = prepare("select ?, v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
-            execute(prepared, List.of(intLit(7), intLit(1), intLit(2), intLit(3)));
-        } finally {
-            Configurator.setLevel(PrepareStmtPlanner.class.getName(), oldLevel);
-            planner.removeAppender(appender);
-            appender.stop();
-        }
+        PreparedQuery prepared = prepare("select ?, v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+        List<String> reasons = debugLogOf(() -> execute(prepared, List.of(intLit(7), intLit(1), intLit(2), intLit(3))));
 
-        Assertions.assertTrue(appender.messages.stream().anyMatch(m -> m.contains("parameters appear in the predicate")),
-                "expected a debug line naming the reason, got " + appender.messages);
+        Assertions.assertTrue(reasons.stream().anyMatch(m -> m.contains("parameters appear in the predicate")),
+                "expected a debug line naming the reason, got " + reasons);
     }
 
     @Test
@@ -769,6 +779,118 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
                 () -> Assertions.assertTrue(planConstants(second).contains("8"),
                         "select list parameter stuck at its first value: " + planConstants(second)),
                 () -> Assertions.assertEquals(Map.of("k1", "4", "k2", "5", "k3", "6"), scanBindings(second)));
+    }
+
+    // the first EXECUTE runs with @s = 100, query_timeout = 100, database test, 2026-01-01 00:00:00 in Asia/Shanghai
+    // (UTC + 8 hours), the second with @s = 200, query_timeout = 200, database pq_other_db, one day later in UTC
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
+            "@s                                                | 100                 | 200",
+            "concat(v, @s)                                     | 100                 | 200",
+            "@@query_timeout                                   | 100                 | 200",
+            "database()                                        | test                | pq_other_db",
+            "now()                                             | 2026-01-01 00:00:00 | 2026-01-01 16:00:00",
+            "if(k1 > 1, now(), null)                           | 2026-01-01 00:00:00 | 2026-01-01 16:00:00",
+            "unix_timestamp()                                  | 1767196800          | 1767283200",
+            "unix_timestamp('2026-01-01 00:00:00')             | 1767196800          | 1767225600",
+            "pq_add(k1)                                        | 1000                | 2000",
+    })
+    public void testEachExecutePlansTheValuesOfItsOwnSession(String item, String first, String second) throws Exception {
+        String oldDatabase = connectContext.getDatabase();
+        String oldTimeZone = connectContext.getSessionVariable().getTimeZone();
+        int oldTimeout = connectContext.getSessionVariable().getQueryTimeoutS();
+        Instant start = Instant.ofEpochSecond(1767196800);
+        try {
+            PreparedQuery prepared = prepare(
+                    "select " + item + " from test.pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+            useSession("test", "Asia/Shanghai", 100, start);
+            Set<String> firstConstants = planConstants(execute(prepared, List.of(intLit(1), intLit(2), intLit(3))));
+            useSession("pq_other_db", "UTC", 200, start.plus(1, ChronoUnit.DAYS));
+            Set<String> secondConstants = planConstants(execute(prepared, List.of(intLit(1), intLit(2), intLit(3))));
+
+            Assertions.assertAll(
+                    () -> Assertions.assertTrue(firstConstants.contains(first), "first: " + firstConstants),
+                    () -> Assertions.assertTrue(secondConstants.contains(second), "second: " + secondConstants));
+        } finally {
+            useSession(oldDatabase, oldTimeZone, oldTimeout, Instant.now());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "now(6)",
+            "current_user()",
+            "connection_id()",
+            "current_timezone()",
+            "last_query_id()",
+            "is_role_in_session('root')",
+            "case when k1 > @s then 1 else 2 end",
+            "array_map(x -> x + unix_timestamp(), [k1])",
+            "test.pq_add(k1)",
+            // carry the version they look up
+            "dict_mapping('test.pq_str', v, 'v')",
+            "dictionary_get('pq_dict', v)",
+    })
+    public void testValueOfOneExecutionKeepsThePlanOutOfTheCache(String item) throws Exception {
+        PreparedQuery prepared = prepare("select v, " + item + " from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+        List<String> reasons = debugLogOf(() -> execute(prepared, List.of(intLit(1), intLit(2), intLit(3))));
+
+        Assertions.assertAll(
+                () -> Assertions.assertFalse(prepared.context().isCached()),
+                () -> Assertions.assertTrue(reasons.stream().anyMatch(m -> m.contains("holds a value of this execution")),
+                        "reasons: " + reasons));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "*",
+            "k1 + 1",
+            "1 + 1",
+            "cast('2026-01-01' as date)",
+            "concat(v, 'a')",
+            "from_unixtime(k1)",
+            "case when k1 > 1 then 'a' else v end",
+            "array_map(x -> abs(x), [k1])",
+            "uuid()",
+            // read no column either, but the BE evaluates them for every query
+            "query_id()",
+            "concat(v, unhex('61'))",
+            "md5('a')",
+    })
+    public void testSelectListWithoutValueOfOneExecutionStaysCached(String item) throws Exception {
+        PreparedQuery prepared = prepare("select " + item + " from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+        ExecPlan first = execute(prepared, List.of(intLit(1), intLit(2), intLit(3)));
+        ExecPlan second = execute(prepared, List.of(intLit(4), intLit(5), intLit(6)));
+
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(prepared.context().isCached()),
+                () -> Assertions.assertSame(first.getPhysicalPlan(), second.getPhysicalPlan()),
+                () -> Assertions.assertEquals(Map.of("k1", "4", "k2", "5", "k3", "6"), scanBindings(second)));
+    }
+
+    @Test
+    public void testPlanWithAGlobalDictionaryIsNotCached() throws Exception {
+        SessionVariable variables = connectContext.getSessionVariable();
+        boolean lowCardinality = variables.isEnableLowCardinalityOptimize();
+        boolean mockDictManager = FeConstants.USE_MOCK_DICT_MANAGER;
+        variables.setEnableLowCardinalityOptimize(true);
+        FeConstants.USE_MOCK_DICT_MANAGER = true;
+        try {
+            PreparedQuery prepared = prepare("select upper(v) from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+            AtomicReference<ExecPlan> plan = new AtomicReference<>();
+            List<String> reasons = debugLogOf(
+                    () -> plan.set(execute(prepared, List.of(intLit(1), intLit(2), intLit(3)))));
+
+            PhysicalOlapScanOperator scan = (PhysicalOlapScanOperator) plan.get().getPhysicalPlan().getOp();
+            Assertions.assertFalse(scan.getGlobalDicts().isEmpty(), "the plan has to use a dictionary");
+            Assertions.assertAll(
+                    () -> Assertions.assertFalse(prepared.context().isCached()),
+                    () -> Assertions.assertTrue(reasons.stream().anyMatch(m -> m.contains("global dictionary")),
+                            "reasons: " + reasons));
+        } finally {
+            FeConstants.USE_MOCK_DICT_MANAGER = mockDictManager;
+            variables.setEnableLowCardinalityOptimize(lowCardinality);
+        }
     }
 
     @Test
@@ -896,6 +1018,32 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
         Analyzer.analyze(executeStmt, connectContext);
         StatementBase assigned = prepared.statement().assignValues(params);
         return PrepareStmtPlanner.plan(executeStmt, assigned, connectContext);
+    }
+
+    private static List<String> debugLogOf(Runnable action) {
+        ReasonAppender appender = new ReasonAppender();
+        Logger planner = (Logger) LogManager.getLogger(PrepareStmtPlanner.class);
+        Level oldLevel = planner.getLevel();
+        appender.start();
+        planner.addAppender(appender);
+        Configurator.setLevel(PrepareStmtPlanner.class.getName(), Level.DEBUG);
+        try {
+            action.run();
+        } finally {
+            Configurator.setLevel(PrepareStmtPlanner.class.getName(), oldLevel);
+            planner.removeAppender(appender);
+            appender.stop();
+        }
+        return appender.messages;
+    }
+
+    private static void useSession(String database, String timeZone, int queryTimeout, Instant startTime) {
+        connectContext.setDatabase(database);
+        connectContext.getSessionVariable().setTimeZone(timeZone);
+        connectContext.getSessionVariable().setQueryTimeoutS(queryTimeout);
+        connectContext.setStartTime(startTime);
+        connectContext.modifyUserVariable(
+                new UserVariable("s", new IntLiteral(queryTimeout, IntegerType.INT), NodePosition.ZERO));
     }
 
     private static IntLiteral bigint(long value) {
