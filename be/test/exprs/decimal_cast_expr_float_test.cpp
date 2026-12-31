@@ -1493,8 +1493,8 @@ void test_cast_nan_to_null(int precision, int scale) {
 
     const auto unit = get_scale_factor<RunTimeCppType<ToType>>(scale - 1);
     const auto* data = ColumnHelper::cast_to_raw<ToType>(ColumnHelper::get_data_column(result.get()));
-    ASSERT_TRUE(data->immutable_data()[0] == unit * 15);
-    ASSERT_TRUE(data->immutable_data()[2] == unit * -25);
+    ASSERT_TRUE(data->get_data()[0] == unit * 15);
+    ASSERT_TRUE(data->get_data()[2] == unit * -25);
 }
 
 PARALLEL_TEST(VectorizedDecimalCastExprFloatTest, testCastNaNToDecimal) {
