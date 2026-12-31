@@ -265,6 +265,17 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return visitOperator(node, context, false);
     }
 
+    // Whether the row count of the scan is that of the whole table, not of the partitions its predicate selects. The NDVs
+    // are those of the whole table, or capped at the row count, so only then the two give the rows per key.
+    private static boolean countsWholeTable(Operator scan, Statistics statistics) {
+        if (scan instanceof LogicalOlapScanOperator olapScan) {
+            return olapScan.getSelectedPartitionId() == null || olapScan.getSelectedPartitionId().size() ==
+                    ((OlapTable) olapScan.getTable()).getPartitions().size();
+        }
+        return statistics.hasReportedAppliedConjuncts() ? statistics.getAppliedConjuncts().isEmpty() :
+                statistics.getStatsSource() == Statistics.StatsSource.ANALYZE;
+    }
+
     // predicateEstimated: the scan's row count already applied its whole predicate (the per-partition estimate of a
     // list partitioned table), so a predicate that is TRUE once the partition conjuncts are removed is not estimated
     // again. It is passed per call instead of marked on the shared ConstantOperator.TRUE.
@@ -314,6 +325,9 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         Statistics.Builder statisticsBuilder = Statistics.buildFrom(statistics);
         if (scanTable != null) {
             statisticsBuilder.setOutputRowCountBeforePredicate(inputRowCount);
+            if (context.getStatistics() != null && countsWholeTable(node, context.getStatistics())) {
+                statisticsBuilder.setColumnStatisticsBeforePredicate(context.getStatistics().getColumnStatistics());
+            }
         }
         if (limit != Operator.DEFAULT_LIMIT && limit < statistics.getOutputRowCount()) {
             statisticsBuilder.setOutputRowCount(limit);
