@@ -1170,6 +1170,37 @@ public class AnalyzerUtils {
         }
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * Describes the first PARTITION, TEMPORARY PARTITION, TABLET or REPLICA clause on a table in an analyzed query or
+     * in the views it reads.
+     */
+    public static Optional<String> findPartitionOrTabletClause(StatementBase statementBase) {
+        for (TableRelation tableRelation : collectTableRelations(statementBase)) {
+            PartitionRef partitionNames = tableRelation.getPartitionNames();
+            if (partitionNames != null) {
+                return Optional.of((partitionNames.isTemp() ? "TEMPORARY PARTITION" : "PARTITION")
+                        + " clause on table " + tableRelation.getName());
+            }
+        }
+        return findTabletClause(statementBase);
+    }
+
+    /** Like {@link #findPartitionOrTabletClause}, for the TABLET and REPLICA clauses only. */
+    public static Optional<String> findTabletClause(StatementBase statementBase) {
+        for (TableRelation tableRelation : collectTableRelations(statementBase)) {
+            if (CollectionUtils.isNotEmpty(tableRelation.getTabletIds())) {
+                return Optional.of("TABLET clause on table " + tableRelation.getName());
+            }
+            if (CollectionUtils.isNotEmpty(tableRelation.getReplicaIds())) {
+                return Optional.of("REPLICA clause on table " + tableRelation.getName());
+            }
+        }
+        return Optional.empty();
+    }
+
+>>>>>>> 328fa4599b3 ([BugFix][RB-2998] Keep the TABLET and REPLICA clauses in view definitions (#75305))
     public static List<ViewRelation> collectViewRelations(StatementBase statementBase) {
         List<ViewRelation> viewRelations = Lists.newArrayList();
         new AnalyzerUtils.ViewRelationsCollector(viewRelations).visit(statementBase);

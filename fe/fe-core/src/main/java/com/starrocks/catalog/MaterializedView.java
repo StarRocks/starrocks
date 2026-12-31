@@ -109,13 +109,17 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.ivm.common.IvmOpUtils;
 import com.starrocks.sql.optimizer.rule.mv.MVUtils;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
+import com.starrocks.sql.parser.CaseInsensitiveStream;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.sql.parser.StarRocksLexer;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;
 import com.starrocks.type.InvalidType;
 import com.starrocks.type.Type;
 import com.starrocks.warehouse.Warehouse;
+import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.Token;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.collections4.ListUtils;
 import org.apache.commons.collections4.MapUtils;
@@ -2811,7 +2815,7 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         // use originalViewDefineSql first which it's user's original defined ddl which it is because original
         // defined ddl may contain some comments or formatting that we want to preserve.
         String define = this.getOriginalViewDefineSql();
-        if (StringUtils.isEmpty(define)) {
+        if (StringUtils.isEmpty(define) || originalDefinitionHasTabletClause()) {
             define = this.getViewDefineSql();
         }
         if (StringUtils.isEmpty(define) || !simple) {
@@ -3696,10 +3700,47 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         if (db == null) {
             return null;
         }
+<<<<<<< HEAD
         ParseNode defineQueryParseNode = null;
         ConnectContext connectContext = ConnectContext.buildInner();
         connectContext.setOnlyReadIcebergCache(true);
         if (!Strings.isNullOrEmpty(originalViewDefineSql)) {
+=======
+        return MVDefinitionAnalysis.derive(this, () -> parseDefineQuery(db));
+    }
+
+    // CREATE rejects the TABLET and REPLICA clauses now. A materialized view created before that reads the whole table:
+    // only its original definition has the clause, the rendered one (viewDefineSql) does not and is used instead.
+    private boolean originalDefinitionHasTabletClause() {
+        if (originalViewDefineSql == null) {
+            return false;
+        }
+        StarRocksLexer lexer = new StarRocksLexer(new CaseInsensitiveStream(CharStreams.fromString(originalViewDefineSql)));
+        lexer.removeErrorListeners();
+        int previous = Token.EOF;
+        for (Token token : lexer.getAllTokens()) {
+            if (token.getChannel() != Token.DEFAULT_CHANNEL) {
+                continue;
+            }
+            // tabletList and replicaList in the grammar: the keyword, then the ids with or without parentheses.
+            boolean isKeyword = previous == StarRocksLexer.TABLET || previous == StarRocksLexer.TABLETS ||
+                    previous == StarRocksLexer.REPLICA;
+            if (isKeyword && (token.getType() == StarRocksLexer.INTEGER_VALUE || "(".equals(token.getText()))) {
+                return true;
+            }
+            previous = token.getType();
+        }
+        return false;
+    }
+
+    private ParseNode parseDefineQuery(Database db) {
+        ParseNode defineQueryParseNode = null;
+        ConnectContext connectContext = ConnectContext.buildInner();
+        connectContext.setOnlyReadIcebergCache(true);
+        // The definition is StarRocks SQL, whatever dialect is set globally.
+        connectContext.getSessionVariable().setSqlDialect("StarRocks");
+        if (!Strings.isNullOrEmpty(originalViewDefineSql) && !originalDefinitionHasTabletClause()) {
+>>>>>>> 328fa4599b3 ([BugFix][RB-2998] Keep the TABLET and REPLICA clauses in view definitions (#75305))
             try {
                 String currentDBName = Strings.isNullOrEmpty(originalDBName) ? db.getOriginName() : originalDBName;
                 connectContext.setDatabase(currentDBName);

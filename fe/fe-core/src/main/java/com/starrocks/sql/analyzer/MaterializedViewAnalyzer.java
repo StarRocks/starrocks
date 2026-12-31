@@ -192,6 +192,36 @@ public class MaterializedViewAnalyzer {
         }
     }
 
+<<<<<<< HEAD
+=======
+    static void rejectReservedColumnName(String columnName) {
+        if (IvmOpUtils.isReservedColumnName(columnName)) {
+            throw new SemanticException(MaterializedViewExceptions.unsupportedReasonForReservedColumnName(columnName));
+        }
+    }
+
+    @VisibleForTesting
+    static void rejectPartitionOrTabletClause(QueryStatement queryStatement) {
+        // Rejecting a PARTITION clause in a re-analysis would leave an mv created before this check unable to reactivate.
+        // A TABLET or REPLICA clause was never stored in the definition of an mv or a view before this check, so in a
+        // re-analysis it comes from a view that has been altered since.
+        Optional<String> clause = REANALYZING_EXISTING_MV.get() ? AnalyzerUtils.findTabletClause(queryStatement)
+                : AnalyzerUtils.findPartitionOrTabletClause(queryStatement);
+        if (clause.isPresent()) {
+            throw new SemanticException("Do not support create materialized view with %s: refresh and query rewrite "
+                    + "do not keep to the partitions or tablets it names. Filter the rows with a WHERE clause "
+                    + "instead, in the query or in the view that has the clause", clause.get());
+        }
+    }
+
+    public static QueryWarning autoSettledAsPctWarning(String mvName, String reason) {
+        String trimmedReason = CharMatcher.is('.').trimTrailingFrom(reason.trim());
+        return new QueryWarning("Warning", String.valueOf(ErrorCode.ERR_UNKNOWN_ERROR.getCode()),
+                String.format("Materialized view %s will always use PCT refresh: %s. "
+                        + "Use refresh_mode = 'incremental' to make CREATE fail instead.", mvName, trimmedReason));
+    }
+
+>>>>>>> 328fa4599b3 ([BugFix][RB-2998] Keep the TABLET and REPLICA clauses in view definitions (#75305))
     public static void validateGeoOutputColumn(Type type, String columnName) {
         if (type.isGeoType() || type.hasNestedGeoType()) {
             throw new SemanticException(
