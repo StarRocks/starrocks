@@ -2341,7 +2341,16 @@ public class OlapTable extends Table {
                     TPrimaryKeyEncodingType.class, primaryKeyEncodingType);
         }
         if (pb.hasSessionId()) {
-            sessionId = UUID.fromString(pb.getSessionId());
+            String id = pb.getSessionId();
+            try {
+                sessionId = UUID.fromString(id);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("invalid temporary table session ID", e);
+            }
+            // UUID.fromString also accepts truncated groups. They can alias another session.
+            if (!sessionId.toString().equalsIgnoreCase(id)) {
+                throw new IllegalArgumentException("noncanonical temporary table session ID");
+            }
         }
         if (pb.hasZstdCompressionColumns()) {
             zstdCompressionColumns = Sets.newLinkedHashSet();
