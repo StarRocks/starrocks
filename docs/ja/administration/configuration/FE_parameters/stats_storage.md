@@ -80,6 +80,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：単一プロセスプロファイル収集の期間 (秒単位)。`proc_profile_cpu_enable` または `proc_profile_mem_enable` が `true` に設定されている場合、AsyncProfiler が起動し、コレクタースレッドはこの期間だけスリープし、その後プロファイラーが停止してプロファイルが書き込まれます。値が大きいほどサンプルカバレッジとファイルサイズは増加しますが、プロファイラーの実行時間が長くなり、その後の収集が遅れます。値が小さいほどオーバーヘッドは減少しますが、不十分なサンプルが生成される可能性があります。`proc_profile_file_retained_days` や `proc_profile_file_retained_size_bytes` などの保持設定とこの値が一致していることを確認してください。
 - 導入時期：v3.2.12
 
+### `dict_collect_max_tablets`
+
+- デフォルト：50000
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：低カーディナリティのグローバル辞書を収集できるテーブルの最大 tablet 数です。辞書を収集する `[_META_]` MetaScan は、クエリが読むパーティションに関係なく常にテーブル全体を読むため、その計画（tablet の位置取得、スキャン範囲の構築）と実行のコストは tablet 数に応じて増加します。tablet 数がこの値を超えるテーブルでは辞書は収集されず、その文字列列では低カーディナリティ最適化がスキップされます。キャッシュ済みで有効な辞書は引き続き使用されます。最適化のみに影響し、正しさには影響しません。`0` または負の値に設定すると制限を無効にします。
+- 導入時期：v4.2.3
+
 ### `min_max_stats_collect_interval_sec`
 
 - デフォルト：60
@@ -91,7 +100,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `min_max_stats_collect_max_tablets`
 
-- デフォルト：100000
+- デフォルト：50000
 - タイプ：Int
 - 単位：-
 - 変更可能：Yes

@@ -391,7 +391,7 @@ public class SkewJoinOptimizeRule extends TransformationRule {
             return true;
         }
         Type[] types = skewValues.stream().map(ScalarOperator::getType).toArray(Type[]::new);
-        Type elementType = TypeManager.getCommonType(types, 0, types.length);
+        Type elementType = Type.getCommonType(types, 0, types.length);
         return !(elementType.isNull() || elementType.isBinaryType() || elementType.isTime() ||
                 elementType.isDecimal256() || elementType.isHllType() || elementType.isBitmapType() ||
                 elementType.isPercentile());
