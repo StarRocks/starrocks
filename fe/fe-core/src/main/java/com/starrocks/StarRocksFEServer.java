@@ -41,6 +41,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Log4jConfig;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.Version;
+import com.starrocks.common.netty.NettyOomPolicy;
 import com.starrocks.extension.ExtensionManager;
 import com.starrocks.failpoint.FailPoint;
 import com.starrocks.ha.FrontendNodeType;
@@ -115,6 +116,9 @@ public class StarRocksFEServer {
             // We have already output the caffine's error message to Log4j2.
             // we turn off the java.util.logging.Logger of caffine to reduce the output log of the console
             java.util.logging.Logger.getLogger("com.github.benmanes.caffeine").setLevel(java.util.logging.Level.OFF);
+
+            // before anything starts a netty server or client
+            NettyOomPolicy.install();
 
             // set dns cache ttl
             java.security.Security.setProperty("networkaddress.cache.ttl", String.valueOf(Config.dns_cache_ttl_seconds));

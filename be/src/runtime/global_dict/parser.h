@@ -34,11 +34,8 @@ class ExprContext;
 class Expr;
 class TExpr;
 class SlotDescriptor;
-<<<<<<< HEAD:be/src/runtime/global_dict/parser.h
-class DictMappingExpr;
-=======
 class TupleDescriptor;
->>>>>>> e4644bd ([BugFix] Rewrite a scan tuple's decoded slots once (#88218)):be/src/compute_env/global_dict/parser.h
+class DictMappingExpr;
 
 struct DictOptimizeContext {
     bool could_apply_dict_optimize = false;
@@ -78,7 +75,6 @@ public:
     // For global dictionary optimized columns,
     // the type at the execution level is INT but at the storage level is TYPE_STRING/TYPE_CHAR,
     // so we need to pass the real type to the Table Scanner.
-    // Every caller returns once the tuple's one rewrite has finished.
     static void rewrite_descriptor(RuntimeState* runtime_state, TupleDescriptor* tuple_desc);
 
     static void set_output_slot_id(std::vector<ExprContext*>* pexpr_ctxs, const std::vector<SlotId>& slot_id);

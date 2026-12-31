@@ -502,20 +502,8 @@ void DictOptimizeParser::check_could_apply_dict_optimize(ExprContext* expr_ctx, 
     _check_could_apply_dict_optimize(expr_ctx->root(), dict_opt_ctx);
 }
 
-<<<<<<< HEAD:be/src/runtime/global_dict/parser.cpp
-void DictOptimizeParser::rewrite_descriptor(RuntimeState* runtime_state, const std::vector<ExprContext*>& conjunct_ctxs,
-                                            const std::map<int32_t, int32_t>& dict_slots_mapping,
-                                            std::vector<SlotDescriptor*>* slot_descs) {
-    const auto& global_dict = runtime_state->get_query_global_dict_map();
-=======
 void DictOptimizeParser::rewrite_descriptor(RuntimeState* runtime_state, TupleDescriptor* tuple_desc) {
-    const auto* fragment_dict_state = runtime_state->fragment_dict_state();
-    DCHECK(fragment_dict_state != nullptr);
-    if (fragment_dict_state == nullptr) {
-        return;
-    }
-    const auto& global_dict = fragment_dict_state->query_global_dicts();
->>>>>>> e4644bd ([BugFix] Rewrite a scan tuple's decoded slots once (#88218)):be/src/compute_env/global_dict/parser.cpp
+    const auto& global_dict = runtime_state->get_query_global_dict_map();
     if (global_dict.empty()) return;
 
     // A scan's data sources open on several threads, and a node prepares the instances of a fragment in parallel, all
