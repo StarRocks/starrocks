@@ -16,10 +16,7 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
 #include <cmath>
-=======
->>>>>>> cd7ada6ed5e ([BugFix][RB-2933] Treat NaN as its comparator does when merging two sorted runs column by column (#74792))
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -1046,7 +1043,7 @@ TEST(MergePathTest, matches_stable_merge) {
     }
 }
 
-// The comparator of a floating-point sort key takes NaN as zero: rows tied on such a key are merged by the next key.
+// The comparator of a floating-point sort key takes all NaNs as equal: rows tied on NaN are merged by the next key.
 TEST(SortingTest, merge_treats_nan_as_its_comparator_does) {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     Chunk::SlotHashMap map;
@@ -1064,9 +1061,9 @@ TEST(SortingTest, merge_treats_nan_as_its_comparator_does) {
         return SortedRun(chunk, chunk->columns());
     };
     SortDescs sort_descs(std::vector<bool>{true, true}, std::vector<bool>{false, false});
-    const SortedRun left = make_run({nan, 0}, {1, 2});
-    const SortedRun right = make_run({0, 0}, {0, 3});
-    const std::vector<int32_t> expected{0, 1, 2, 3};
+    const SortedRun left = make_run({0, nan}, {1, 4});
+    const SortedRun right = make_run({nan, nan}, {2, 3});
+    const std::vector<int32_t> expected{1, 2, 3, 4};
 
     Permutation perm;
     ASSERT_OK(merge_sorted_chunks_two_way(sort_descs, left, right, &perm));
