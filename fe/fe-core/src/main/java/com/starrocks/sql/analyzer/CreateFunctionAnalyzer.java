@@ -102,6 +102,8 @@ public class CreateFunctionAnalyzer {
                 analyzeJavaUDFClass(stmt, checksum, context);
             } else if (CreateFunctionStmt.TYPE_STARROCKS_PYTHON.equalsIgnoreCase(langType)) {
                 analyzePython(stmt, context);
+            } else if (CreateFunctionStmt.TYPE_STARROCKS_WASM.equalsIgnoreCase(langType)) {
+                analyzeWasm(stmt, context);
             } else {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR, "unknown lang type");
             }
@@ -1235,6 +1237,59 @@ public class CreateFunctionAnalyzer {
                 serviceUrl(serviceUrl);
         ScalarFunction function = scalarFunctionBuilder.build();
         function.setChecksum(checksum);
+        stmt.setFunction(function);
+    }
+
+    /**
+     * A WebAssembly scalar UDF: a .wasm module whose exported function {@code symbol} evaluates a batch
+     * of rows passed as an Arrow IPC stream (see be/src/exprs/udf/wasm/wasm_udf.h for the ABI). The
+     * module cannot be checked here: the FE does not run wasm, so a missing export or a bad signature
+     * fails the first query that calls the function.
+     */
+    private void analyzeWasm(CreateFunctionStmt stmt, ConnectContext context) {
+        if (!stmt.isScalar()) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "WebAssembly UDFs can only be scalar functions");
+        }
+        if (stmt.getContent() != null) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "WebAssembly UDFs cannot be inline; set '" + CreateFunctionStmt.FILE_KEY + "' to a .wasm file");
+        }
+        Map<String, String> properties = stmt.getProperties();
+        String objectFile = properties.get(CreateFunctionStmt.FILE_KEY);
+        if (Strings.isNullOrEmpty(objectFile)) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "No '" + CreateFunctionStmt.FILE_KEY + "' in properties");
+        }
+        // The BE tells UDF kinds apart by the file suffix when it reloads its local copies after a restart.
+        if (!StringUtils.endsWithIgnoreCase(objectFile, ".wasm")) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "WebAssembly UDF file must end with .wasm: " + objectFile);
+        }
+        String symbol = properties.get(CreateFunctionStmt.SYMBOL_KEY);
+        if (Strings.isNullOrEmpty(symbol)) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "No '" + CreateFunctionStmt.SYMBOL_KEY + "' in properties");
+        }
+        String inputType = properties.getOrDefault(CreateFunctionStmt.INPUT_TYPE, CreateFunctionStmt.INPUT_TYPE_ARROW);
+        if (!CreateFunctionStmt.INPUT_TYPE_ARROW.equalsIgnoreCase(inputType)) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "WebAssembly UDFs only support '" + CreateFunctionStmt.INPUT_TYPE + "'='"
+                            + CreateFunctionStmt.INPUT_TYPE_ARROW + "'");
+        }
+        String checksum = computeMd5(stmt);
+
+        FunctionName functionName = FunctionRefAnalyzer.resolveFunctionName(
+                stmt.getFunctionRef(),
+                stmt.getFunctionRef().isGlobalFunction() ? FunctionRefAnalyzer.GLOBAL_UDF_DB
+                        : context.getDatabase());
+        FunctionArgsDef argsDef = stmt.getArgsDef();
+        ScalarFunction function = ScalarFunction.createUdf(
+                functionName, argsDef.getArgTypes(),
+                stmt.getReturnType().getType(), argsDef.isVariadic(), TFunctionBinaryType.WASM,
+                objectFile, symbol, "", "", true, cloudConfiguration);
+        function.setChecksum(checksum);
+        function.setInputType(CreateFunctionStmt.INPUT_TYPE_ARROW);
         stmt.setFunction(function);
     }
 }

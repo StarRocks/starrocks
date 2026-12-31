@@ -252,7 +252,14 @@ public class CatalogTypeProtoTest {
                 IntegerType.BIGINT, new String[] {"x"}, "x + 1");
         sqlFunction.setFunctionId(1004);
 
-        for (Function function : List.of(scalarUdf, aggregateUdf, tableUdf, sqlFunction)) {
+        ScalarFunction wasmUdf = ScalarFunction.createUdf(new FunctionName("db1", "my_wasm_udf"),
+                new Type[] {IntegerType.BIGINT}, IntegerType.BIGINT, false, TFunctionBinaryType.WASM,
+                "http://host/udf.wasm", "add_one", "", "", true, null);
+        wasmUdf.setFunctionId(1005);
+        wasmUdf.setChecksum("ghi");
+        wasmUdf.setInputType("arrow");
+
+        for (Function function : List.of(scalarUdf, aggregateUdf, tableUdf, sqlFunction, wasmUdf)) {
             Function expected = viaGson(function, Function.class);
             Function actual = viaProto(function);
             GsonEquivalence.assertEquivalent(expected, actual);

@@ -335,7 +335,10 @@ enum TFunctionBinaryType {
   PYTHON,
 
   // AI functions executed by the asynchronous AI runtime.
-  AI
+  AI,
+
+  // WebAssembly module (*.wasm) run in an in-process sandbox; arrow-batched scalar UDFs only.
+  WASM
 }
 
 // Represents a fully qualified function name.
