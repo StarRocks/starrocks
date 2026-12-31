@@ -243,6 +243,8 @@ std::string dump_memory_tracker() {
     DUMP_METRIC(vector_index, mem_metrics->vector_index_mem_bytes.value())
     auto* jvm_tracker = RuntimeEnv::GetInstance()->jvm_mem_tracker();
     DUMP_METRIC(jvm, jvm_tracker != nullptr ? jvm_tracker->consumption() : 0)
+    auto* wasm_udf_tracker = RuntimeEnv::GetInstance()->wasm_udf_mem_tracker();
+    DUMP_METRIC(wasm_udf, wasm_udf_tracker != nullptr ? wasm_udf_tracker->consumption() : 0)
 
     DUMP_METRIC(jemalloc_active, mem_metrics->jemalloc_active_bytes.value())
     DUMP_METRIC(jemalloc_allocated, mem_metrics->jemalloc_allocated_bytes.value())

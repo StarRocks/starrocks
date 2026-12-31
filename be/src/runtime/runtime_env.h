@@ -97,6 +97,7 @@ public:
     MemTracker* datacache_mem_tracker() const { return _datacache_mem_tracker.get(); }
     MemTracker* jemalloc_metadata_traker() const { return _jemalloc_metadata_tracker.get(); }
     MemTracker* jvm_mem_tracker() const { return _jvm_mem_tracker.get(); }
+    MemTracker* wasm_udf_mem_tracker() const { return _wasm_udf_mem_tracker.get(); }
     std::shared_ptr<MemTracker> get_mem_tracker_by_type(MemTrackerType type) const;
     std::vector<std::shared_ptr<MemTracker>> mem_trackers() const;
 
@@ -165,6 +166,8 @@ private:
     std::shared_ptr<MemTracker> _jemalloc_metadata_tracker;
     // JVM heap and non-heap committed memory
     std::shared_ptr<MemTracker> _jvm_mem_tracker;
+    // Compiled code of WebAssembly UDF modules
+    std::shared_ptr<MemTracker> _wasm_udf_mem_tracker;
 
     // Limit the memory used by the query. At present, it can use 90% of the be memory limit
     std::shared_ptr<MemTracker> _query_pool_mem_tracker;

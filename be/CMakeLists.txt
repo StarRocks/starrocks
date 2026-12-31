@@ -214,6 +214,7 @@ option(WITH_CONNECTOR_JDBC "Build the JDBC connector" ON)
 option(WITH_CONNECTOR_KUDU "Build Kudu catalog support" OFF)
 option(WITH_CONNECTOR_MYSQL "Build the MySQL connector" ON)
 option(WITH_CONNECTOR_LANCE "Enable the Lance connector (requires the Lance thirdparty package)" OFF)
+option(WITH_WASM_UDF "Enable WebAssembly UDFs (requires the wasmtime thirdparty package)" OFF)
 
 option(USE_STAROS "Use StarOS to manager tablet info" OFF)
 
@@ -262,6 +263,10 @@ endif()
 
 if (APPLE AND WITH_CONNECTOR_LANCE)
     message(FATAL_ERROR "Lance is supported only on Linux (x86_64/ARM64, glibc >= 2.17)")
+endif()
+
+if (APPLE AND WITH_WASM_UDF)
+    message(FATAL_ERROR "WebAssembly UDFs are supported only on Linux (x86_64/ARM64, glibc >= 2.17)")
 endif()
 
 # Check gcc
@@ -446,6 +451,11 @@ endif()
 if (STARROCKS_JIT_ENABLE)
     message(STATUS "Enable JIT")
     set(CXX_GCC_FLAGS "${CXX_GCC_FLAGS} -DSTARROCKS_JIT_ENABLE")
+endif()
+
+if (WITH_WASM_UDF)
+    message(STATUS "Enable WebAssembly UDFs")
+    set(CXX_GCC_FLAGS "${CXX_GCC_FLAGS} -DSTARROCKS_WITH_WASM_UDF")
 endif()
 
 # For any gcc builds:
