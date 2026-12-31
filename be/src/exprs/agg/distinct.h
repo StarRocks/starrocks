@@ -507,13 +507,9 @@ public:
             if (slice.size == sizeof(T)) {
                 T key;
                 memcpy(&key, slice.data, sizeof(T));
-<<<<<<< HEAD
                 this->data(state).update(key);
-=======
-                this->data(state).update(ctx->mem_pool(), key);
             } else {
                 this->data(state).deserialize_and_merge((const uint8_t*)slice.data, slice.size);
->>>>>>> 99e060a ([BugFix] Fix wrong results of multi_distinct_count/sum on DECIMAL256 (#88761))
             }
         }
     }
