@@ -27,6 +27,7 @@ import com.starrocks.sql.common.ErrorType;
 import com.starrocks.type.StringType;
 import com.starrocks.type.Type;
 import com.starrocks.type.UnknownType;
+import io.delta.kernel.Snapshot;
 import io.delta.kernel.data.ArrayValue;
 import io.delta.kernel.data.ColumnVector;
 import io.delta.kernel.internal.SnapshotImpl;
@@ -41,6 +42,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.List;
+import java.util.Set;
 
 import static com.starrocks.catalog.Column.COLUMN_UNIQUE_ID_INIT_VALUE;
 import static com.starrocks.connector.ConnectorTableId.CONNECTOR_ID_GENERATOR;
@@ -141,5 +143,9 @@ public class DeltaUtils {
         } else {
             throw new StarRocksConnectorException("Unexpected file format: " + format);
         }
+    }
+
+    public static Set<String> getWriterFeatures(Snapshot snapshot) {
+        return ((SnapshotImpl) snapshot).getProtocol().getWriterFeatures();
     }
 }

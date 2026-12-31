@@ -162,4 +162,9 @@ public class DeltaConnectorScanRangeSourceTest {
         scanRangeSource.addPartition(newFileScanTask("/path/to/f2.parquet", "2020-01-01"));
         Assertions.assertEquals(1, scanRangeSource.selectedPartitionCount());
     }
+    @Test
+    public void testDecodePathKeepsPlus() {
+        Assertions.assertEquals("s3://b/t/p=C++ x/f.parquet",
+                DeltaConnectorScanRangeSource.decodePath("s3://b/t/p=C++%20x/f.parquet"));
+    }
 }

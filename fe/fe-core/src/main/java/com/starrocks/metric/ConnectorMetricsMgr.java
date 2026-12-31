@@ -32,6 +32,7 @@ public class ConnectorMetricsMgr {
     // Connector type constants
     public static final String CONNECTOR_ICEBERG = "iceberg";
     public static final String CONNECTOR_HIVE = "hive";
+    public static final String CONNECTOR_DELTALAKE = "deltalake";
 
     /**
      * Per-connector metrics holder. Each connector type gets an isolated set of metric maps.
@@ -82,6 +83,9 @@ public class ConnectorMetricsMgr {
     public static final String REASON_TIMEOUT = "timeout";
     public static final String REASON_OOM = "oom";
     public static final String REASON_ACCESS_DENIED = "access_denied";
+    // Delta Lake commits: Kernel's conflict or retry limit (files deleted), and a commit whose outcome is unknown (files kept)
+    public static final String REASON_CONFLICT = "conflict";
+    public static final String REASON_COMMIT_OUTCOME_UNKNOWN = "commit_outcome_unknown";
 
     public static final String WRITE_TYPE_INSERT = "insert";
     public static final String WRITE_TYPE_OVERWRITE = "overwrite";

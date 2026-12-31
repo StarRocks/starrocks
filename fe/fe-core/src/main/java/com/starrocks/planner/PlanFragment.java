@@ -176,6 +176,7 @@ public class PlanFragment extends TreeNode<PlanFragment> {
     private boolean hasIcebergTableSink = false;
     private boolean hasHiveTableSink = false;
     private boolean hasPaimonTableSink = false;
+    private boolean hasDeltaLakeTableSink = false;
     private boolean hasTableFunctionTableSink = false;
 
     private boolean forceSetTableSinkDop = false;
@@ -320,7 +321,7 @@ public class PlanFragment extends TreeNode<PlanFragment> {
 
     public boolean hasTableSink() {
         return hasIcebergTableSink() || hasOlapTableSink() || hasHiveTableSink()
-                || hasPaimonTableSink() || hasTableFunctionTableSink();
+                || hasPaimonTableSink() || hasTableFunctionTableSink() || hasDeltaLakeTableSink();
     }
 
     public boolean hasOlapTableSink() {
@@ -345,6 +346,14 @@ public class PlanFragment extends TreeNode<PlanFragment> {
 
     public void setHasHiveTableSink() {
         this.hasHiveTableSink = true;
+    }
+
+    public boolean hasDeltaLakeTableSink() {
+        return this.hasDeltaLakeTableSink;
+    }
+
+    public void setHasDeltaLakeTableSink() {
+        this.hasDeltaLakeTableSink = true;
     }
 
     public boolean hasPaimonTableSink() {

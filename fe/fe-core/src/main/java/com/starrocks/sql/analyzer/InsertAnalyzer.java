@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
@@ -22,6 +23,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.ExternalOlapTable;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
@@ -42,6 +44,7 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.connector.delta.DeltaLakeWriteValidator;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergRowLineageUtils;
 import com.starrocks.connector.paimon.PaimonWriteCapabilities;
@@ -410,6 +413,8 @@ public class InsertAnalyzer {
     private static void validateExternalWriteTarget(InsertStmt insertStmt, Table table, ConnectContext session) {
         if (table instanceof PaimonTable paimonTable) {
             validatePaimonTarget(insertStmt, paimonTable, session);
+        } else if (table instanceof DeltaLakeTable deltaLakeTable) {
+            validateDeltaLakeTarget(insertStmt, deltaLakeTable, session);
         } else if (table instanceof HiveTable hiveTable) {
             if (hiveTable.getHiveTableType() != HiveTable.HiveTableType.MANAGED_TABLE
                     && !session.getSessionVariable().enableWriteHiveExternalTable()) {
@@ -424,6 +429,42 @@ public class InsertAnalyzer {
                 }
             }
         }
+    }
+
+    // An INSERT appends to an existing Delta Lake table: it must be one the sink can write (and writing enabled),
+    // outside an explicit transaction, with no PARTITION clause, and the statement must not read the table it writes.
+    @VisibleForTesting
+    static void validateDeltaLakeTarget(InsertStmt insertStmt, DeltaLakeTable table, ConnectContext session) {
+        // An explicit transaction loads through TransactionStmtExecutor, which never commits to the Delta log.
+        if (session.getTxnId() != 0) {
+            throw new SemanticException("Delta Lake writes are not supported in an explicit transaction");
+        }
+        try {
+            DeltaLakeWriteValidator.validate(table);
+        } catch (StarRocksConnectorException e) {
+            throw new SemanticException("%s", e.getMessage());
+        }
+        if (insertStmt.isStaticKeyPartitionInsert() || insertStmt.isSpecifyPartitionNames()) {
+            throw new SemanticException("INSERT INTO a Delta Lake table with a PARTITION clause is not supported; "
+                    + "put the partition values in the select list");
+        }
+        for (Table source : AnalyzerUtils.collectAllTable(insertStmt.getQueryStatement()).values()) {
+            // By location, so that the same table read through another catalog is caught too.
+            if (source instanceof DeltaLakeTable deltaSource
+                    && sameLocation(deltaSource.getTableLocation(), table.getTableLocation())) {
+                throw new SemanticException("The statement reads the Delta Lake table %s that it writes; "
+                        + "only appends that do not read the target table are supported", table.getName());
+            }
+        }
+    }
+
+    @VisibleForTesting
+    static boolean sameLocation(String left, String right) {
+        return left != null && right != null && normalizeLocation(left).equals(normalizeLocation(right));
+    }
+
+    private static String normalizeLocation(String location) {
+        return location.replaceFirst("^s3[an]://", "s3://").replaceFirst("/+$", "");
     }
 
     private static void validatePartitionColumnsInTargetList(InsertStmt insertStmt, Table table) {
@@ -983,6 +1024,10 @@ public class InsertAnalyzer {
         }
 
         if (insertStmt.isOverwrite()) {
+            if (table instanceof DeltaLakeTable) {
+                throw unsupportedException("INSERT OVERWRITE is not supported on Delta Lake tables yet; "
+                        + "use INSERT INTO to append");
+            }
             if (!(table instanceof OlapTable)
                     && !table.getWriteTraits().contains(TableWriteTrait.CONNECTOR_SINK_OVERWRITE)) {
                 throw unsupportedException("Only support insert overwrite olap/iceberg/hive/paimon table");

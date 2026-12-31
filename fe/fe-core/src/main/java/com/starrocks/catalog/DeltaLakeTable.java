@@ -43,6 +43,8 @@ import io.delta.kernel.engine.Engine;
 import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.internal.actions.Metadata;
 
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -52,6 +54,12 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public class DeltaLakeTable extends Table {
+    // Appends only: no HIVE_STYLE_STATIC_PARTITION (static partition INSERT is refused) and no
+    // CONNECTOR_SINK_OVERWRITE (INSERT OVERWRITE is refused). The commit is a Delta log entry, not a load transaction.
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.DATA_FILE_SINK, TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT,
+            TableWriteTrait.EXTERNAL_WRITE_TARGET, TableWriteTrait.NO_LOAD_TRANSACTION));
+
     private String catalogName;
     private String dbName;
     private String tableName;
@@ -87,10 +95,22 @@ public class DeltaLakeTable extends Table {
         return true;
     }
 
+    // Whether INSERT may target it is decided by the analyzer (enable_delta_lake_write and the table refusals), so that
+    // the user gets the reason and not a generic message.
+    @Override
+    public boolean supportInsert() {
+        return true;
+    }
+
     // its statistics source reports the conjuncts it counted with
     @Override
     public boolean reportsCountedConjuncts() {
         return true;
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 
     @Override

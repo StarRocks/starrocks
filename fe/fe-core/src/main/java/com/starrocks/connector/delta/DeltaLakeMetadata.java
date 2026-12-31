@@ -15,17 +15,20 @@
 package com.starrocks.connector.delta;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.util.concurrent.Striped;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.common.util.DebugUtil;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.ConnectorProperties;
@@ -38,6 +41,7 @@ import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.ScanBudgetSampler;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.hadoop.HadoopExt;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSource;
@@ -45,7 +49,9 @@ import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.metric.ConnectorMetricsMgr;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -59,10 +65,13 @@ import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsReportKey;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
+import com.starrocks.thrift.TDeltaLakeDataFile;
+import com.starrocks.thrift.TSinkCommitInfo;
 import com.starrocks.type.Type;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
+import io.delta.kernel.engine.Engine;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.internal.InternalScanFileUtils;
 import io.delta.kernel.internal.ScanBuilderImpl;
@@ -72,6 +81,7 @@ import io.delta.kernel.internal.actions.DeletionVectorDescriptor;
 import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -88,6 +98,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.locks.Lock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -100,6 +111,10 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     private final DeltaMetastoreOperations deltaOps;
     private final HdfsEnvironment hdfsEnvironment;
     private final DeltaLakeCacheUpdateProcessor cacheUpdateProcessor;
+    private static final String WRITE_TYPE = ConnectorMetricsMgr.WRITE_TYPE_INSERT;
+    // Serializes the commits of one table within this FE, so that they do not race each other for a log version.
+    private static final Striped<Lock> COMMIT_LOCKS = Striped.lock(64);
+
     private final DeltaStatisticProvider statisticProvider = new DeltaStatisticProvider();
     private final ConnectorProperties properties;
 
@@ -1077,8 +1092,12 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
      */
     @Override
     public void invalidateTableForRead(String srDbName, Table table) {
-        String dbName = table.getCatalogDBName();
-        String tableName = table.getCatalogTableName();
+        invalidateCachedTable(table.getCatalogDBName(), table.getCatalogTableName());
+    }
+
+    // Also what another FE runs when it is told that this table was committed to.
+    @Override
+    public void invalidateCachedTable(String dbName, String tableName) {
         deltaOps.invalidateTable(dbName, tableName);
         if (cacheUpdateProcessor != null) {
             cacheUpdateProcessor.invalidateTable(dbName, tableName);
@@ -1101,6 +1120,152 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         } catch (Exception e) {
             LOG.debug("Failed to read the changes of {} since ANALYZE", table.getName(), e);
             return TableChangesSince.UNKNOWN;
+        }
+    }
+
+    /**
+     * Appends the data files the INSERT wrote to the Delta log with one Delta Kernel commit on the snapshot the
+     * statement was planned on. When the commit fails the data files are deleted by {@link #abortSink}, except when its
+     * outcome is unknown: then the log may reference them, and they are kept.
+     */
+    @Override
+    public void finishSink(String dbName, String tableName, List<TSinkCommitInfo> commitInfos, String branch,
+                           Object extra, ConnectContext context) {
+        if (!(extra instanceof DeltaLakeSinkExtra sinkExtra)) {
+            throw new StarRocksConnectorException("The Delta Lake sink did not hand over its write context");
+        }
+        List<TDeltaLakeDataFile> files = new ArrayList<>();
+        if (commitInfos != null) {
+            for (TSinkCommitInfo commitInfo : commitInfos) {
+                if (commitInfo.isSetDelta_lake_data_file()) {
+                    files.add(commitInfo.getDelta_lake_data_file());
+                }
+            }
+        }
+        if (files.isEmpty()) {
+            // Nothing to commit; the write still finished.
+            ConnectorMetricsMgr.increaseWriteTotalSuccess(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, WRITE_TYPE);
+            return;
+        }
+
+        String tableId = catalogName + "." + dbName + "." + tableName;
+        String outcome = "FAILED";
+        long startMs = System.currentTimeMillis();
+        DeltaLakeCommitter.Result result = null;
+        Lock lock = COMMIT_LOCKS.get(tableId);
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "DELTA_LAKE.Commit")) {
+            lock.lock();
+            try {
+                Engine readEngine = sinkExtra.getEngine();
+                Engine writeEngine = readEngine instanceof DeltaLakeEngine deltaEngine
+                        ? deltaEngine.forWrite() : readEngine;
+                Configuration conf = writeEngine instanceof DeltaLakeEngine writer
+                        ? writer.getHadoopConf() : new Configuration();
+                try (HadoopExt.FileSystemAccess access = HadoopExt.getInstance().acquireFileSystemAccess(conf)) {
+                    result = DeltaLakeCommitter.commit(writeEngine, sinkExtra.getSnapshot(), files,
+                            Math.max(0, Config.delta_lake_write_commit_max_retries), startMs,
+                            sinkExtra::markCommitStarted);
+                }
+            } finally {
+                lock.unlock();
+            }
+            outcome = "COMMITTED";
+        } catch (DeltaLakeCommitException e) {
+            if (e.isOutcomeUnknown()) {
+                outcome = "OUTCOME_UNKNOWN";
+                LOG.warn("Delta Lake commit outcome unknown for {} (query {}); keeping {} data files",
+                        tableId, queryId(context), files.size(), e);
+                // The commit may have landed: the next read must not be served the snapshot from before it.
+                invalidateAfterWrite(dbName, tableName);
+            } else {
+                sinkExtra.markCommitFailedCleanly();
+                LOG.warn("Delta Lake commit to {} failed (query {})", tableId, queryId(context), e);
+            }
+            throw e;
+        } finally {
+            long elapsedMs = System.currentTimeMillis() - startMs;
+            recordCommit(tableId, sinkExtra, result, files.size(), outcome, elapsedMs);
+        }
+
+        invalidateAfterWrite(dbName, tableName);
+        LOG.info("Delta Lake commit to {}: read version {}, committed version {}, attempts {}, files {}, rows {}, "
+                        + "outcome {}", tableId, result.getReadVersion(), result.getCommittedVersion(),
+                result.getAttempts(), result.getFiles(), result.getRows(), outcome);
+    }
+
+    // The profile group DELTA_LAKE.Commit and the deltalake_write_* metrics. Failures are counted once, with their
+    // reason, in StmtExecutor where the statement fails, so that a failure before the commit is counted too.
+    private void recordCommit(String tableId, DeltaLakeSinkExtra sinkExtra, DeltaLakeCommitter.Result result,
+                              long fileCount, String outcome, long elapsedMs) {
+        Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.Table", tableId);
+        Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.ReadVersion", String.valueOf(
+                result != null ? result.getReadVersion() : sinkExtra.getSnapshot().getVersion()));
+        if (result != null) {
+            Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.CommittedVersion", String.valueOf(result.getCommittedVersion()));
+            Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.CommitAttempts", String.valueOf(result.getAttempts()));
+        }
+        Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.CommitTime", elapsedMs + " ms");
+        Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.DataFiles", String.valueOf(fileCount));
+        Tracers.record(EXTERNAL, "DELTA_LAKE.Commit.Outcome", outcome);
+        if (result != null) {
+            ConnectorMetricsMgr.increaseWriteTotalSuccess(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, WRITE_TYPE);
+            ConnectorMetricsMgr.increaseWriteRows(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, result.getRows(), WRITE_TYPE);
+            ConnectorMetricsMgr.increaseWriteBytes(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, result.getBytes(), WRITE_TYPE);
+            ConnectorMetricsMgr.increaseWriteFiles(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, result.getFiles(), WRITE_TYPE);
+        }
+        ConnectorMetricsMgr.increaseWriteDurationMs(ConnectorMetricsMgr.CONNECTOR_DELTALAKE, elapsedMs, WRITE_TYPE);
+    }
+
+    private static String queryId(ConnectContext context) {
+        return context == null || context.getExecutionId() == null ? "unknown"
+                : DebugUtil.printId(context.getExecutionId());
+    }
+
+    // The next read of the table loads the committed snapshot: this FE's caches are dropped, not reloaded, and the
+    // other FEs are told the table changed.
+    private void invalidateAfterWrite(String dbName, String tableName) {
+        try {
+            invalidateCachedTable(dbName, tableName);
+            GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(new TableName(catalogName, dbName, tableName),
+                    Config.external_table_commit_invalidate_other_fe_timeout_ms);
+        } catch (Exception e) {
+            LOG.warn("Failed to invalidate the cached snapshot of {}.{}.{} after a write", catalogName, dbName,
+                    tableName, e);
+        }
+    }
+
+    /**
+     * Deletes the data files of a statement that failed before the log entry could have been written. Nothing is
+     * deleted once the commit started and did not fail cleanly: the log may reference the files, and a file the log
+     * references that is gone makes the table unreadable. Files of a commit that did not land are left to VACUUM.
+     */
+    @Override
+    public void abortSink(String dbName, String tableName, List<TSinkCommitInfo> commitInfos, Object extra,
+                          ConnectContext context) {
+        if (!(extra instanceof DeltaLakeSinkExtra sinkExtra) || commitInfos == null) {
+            return;
+        }
+        if (!sinkExtra.canDeleteFiles()) {
+            LOG.warn("Keeping the Delta Lake data files of {}.{}.{} (query {}): the commit outcome is unknown",
+                    catalogName, dbName, tableName, queryId(context));
+            return;
+        }
+        Engine engine = sinkExtra.getEngine();
+        Configuration conf = engine instanceof DeltaLakeEngine deltaEngine ? deltaEngine.getHadoopConf()
+                : new Configuration();
+        try (HadoopExt.FileSystemAccess access = HadoopExt.getInstance().acquireFileSystemAccess(conf)) {
+            for (TSinkCommitInfo commitInfo : commitInfos) {
+                if (!commitInfo.isSetDelta_lake_data_file()) {
+                    continue;
+                }
+                String path = DeltaLakeCommitFiles.physicalPath(sinkExtra.getLocation(),
+                        commitInfo.getDelta_lake_data_file().getPath());
+                try {
+                    engine.getFileSystemClient().delete(path);
+                } catch (Exception e) {
+                    LOG.warn("Failed to delete the uncommitted Delta Lake data file {}", path, e);
+                }
+            }
         }
     }
 

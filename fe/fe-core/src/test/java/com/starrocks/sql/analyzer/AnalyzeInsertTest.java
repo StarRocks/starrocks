@@ -722,4 +722,19 @@ public class AnalyzeInsertTest {
             }
         }
     }
+    @Test
+    public void testDeltaLakeTargetRefusedInExplicitTransaction() {
+        ConnectContext session = new ConnectContext();
+        session.setTxnId(1);
+        SemanticException e = Assertions.assertThrows(SemanticException.class,
+                () -> InsertAnalyzer.validateDeltaLakeTarget(null, null, session));
+        Assertions.assertTrue(e.getMessage().contains("explicit transaction"), e.getMessage());
+    }
+
+    @Test
+    public void testDeltaLakeSelfReadMatchesTheLocation() {
+        Assertions.assertTrue(InsertAnalyzer.sameLocation("s3a://bucket/db/t/", "s3://bucket/db/t"));
+        Assertions.assertFalse(InsertAnalyzer.sameLocation("s3://bucket/db/t", "s3://bucket/db/t2"));
+        Assertions.assertFalse(InsertAnalyzer.sameLocation(null, null));
+    }
 }
