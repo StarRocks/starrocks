@@ -2590,7 +2590,7 @@ public class StarMgrMetaSyncerTest {
     public void testOrphanTabletsWaitForShardGroupInClusterSnapshot() {
         OrphanShardGroups orphans = orphanPartitionWithSyncMv(7200);
         Set<Long> groupsInSnapshot = new HashSet<>(Set.of(102L));
-        new MockUp<ClusterSnapshotMgrEPack>() {
+        new MockUp<ClusterSnapshotMgr>() {
             @Mock
             public boolean isShardGroupIdInClusterSnapshotInfo(long dbId, long tableId, long partId, long shardGroupId) {
                 return groupsInSnapshot.contains(shardGroupId);
