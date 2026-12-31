@@ -1716,6 +1716,27 @@ public class PartitionPruneTest extends PlanTestBase {
     }
 
     @Test
+    public void testDailyDateTruncNullPartitionExtrema() throws Exception {
+        starRocksAssert.withTable("create table t_daily_trunc_null (d date null, v int) duplicate key(d) " +
+                "partition by date_trunc('day', d) (start ('0000-01-01') end ('0000-01-02') every (interval 1 day)) " +
+                "distributed by hash(v) buckets 1 properties('replication_num'='1')");
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            FeConstants.runningUnitTest = false;
+            OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_daily_trunc_null");
+            // A current row count cannot distinguish NULL from the first day of the DATE range.
+            setRangeStats(table, "p00000101", 2, 1);
+            Set<Long> firstDay = Set.of(table.getPartition("p00000101").getId());
+            assertRangePartitions("select min(d) from t_daily_trunc_null", firstDay);
+            assertRangePartitions("select max(d) from t_daily_trunc_null", firstDay);
+            assertRangePartitions("select min(d), max(d) from t_daily_trunc_null", firstDay);
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("t_daily_trunc_null");
+        }
+    }
+
+    @Test
     public void testMinMaxConstantWithDateTruncPartition() throws Exception {
         starRocksAssert.withTable("CREATE TABLE `t4_expr_range_minmax` (\n" +
                 "    `dt` date NULL COMMENT \"\",\n" +

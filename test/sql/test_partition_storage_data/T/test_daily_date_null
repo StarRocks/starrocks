@@ -13,7 +13,17 @@ SELECT MIN(d), MAX(d) FROM daily_date_null_db_${uuid0}.daily_date_null_${uuid0};
 INSERT INTO daily_date_null_db_${uuid0}.daily_date_null_${uuid0} VALUES ('2025-01-01', 2);
 SELECT MIN(d), MAX(d) FROM daily_date_null_db_${uuid0}.daily_date_null_${uuid0};
 
+CREATE TABLE daily_date_null_db_${uuid0}.auto_daily_date_null_${uuid0} (d DATE NULL, v INT)
+DUPLICATE KEY(d)
+PARTITION BY date_trunc('day', d)
+DISTRIBUTED BY HASH(v) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+INSERT INTO daily_date_null_db_${uuid0}.auto_daily_date_null_${uuid0} VALUES (NULL, 1);
+SELECT COUNT(*), COUNT(d) FROM daily_date_null_db_${uuid0}.auto_daily_date_null_${uuid0};
+SELECT MIN(d), MAX(d) FROM daily_date_null_db_${uuid0}.auto_daily_date_null_${uuid0};
+
 CLEANUP {
+DROP TABLE IF EXISTS default_catalog.daily_date_null_db_${uuid0}.auto_daily_date_null_${uuid0} FORCE;
 DROP TABLE IF EXISTS default_catalog.daily_date_null_db_${uuid0}.daily_date_null_${uuid0} FORCE;
 DROP DATABASE IF EXISTS default_catalog.daily_date_null_db_${uuid0} FORCE;
 } END CLEANUP
