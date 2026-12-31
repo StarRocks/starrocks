@@ -1206,8 +1206,10 @@ static void check_multi_distinct_merge_formats(FunctionContext* ctx, const char*
         return ColumnPtr(std::move(column));
     };
 
-    const AggregateFunction* count = get_aggregate_function("multi_distinct_count", LT, TYPE_BIGINT, false);
-    const AggregateFunction* sum = get_aggregate_function(sum_name, LT, SumLT, false);
+    // Version 3 selects V2 distinct states and the decimal sum implementation.
+    const AggregateFunction* count =
+            get_aggregate_function("multi_distinct_count", LT, TYPE_BIGINT, false, TFunctionBinaryType::BUILTIN, 3);
+    const AggregateFunction* sum = get_aggregate_function(sum_name, LT, SumLT, false, TFunctionBinaryType::BUILTIN, 3);
     ASSERT_NE(nullptr, count);
     ASSERT_NE(nullptr, sum);
 
