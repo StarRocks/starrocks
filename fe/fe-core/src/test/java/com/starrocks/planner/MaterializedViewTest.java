@@ -5899,6 +5899,21 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
     }
 
     @Test
+    public void testUnionRewriteWithSemiJoin() {
+        String left = " from emps left semi join depts on emps.deptno = depts.deptno";
+        String right = " from depts right semi join emps on emps.deptno = depts.deptno";
+        for (String join : List.of(left, right)) {
+            // depts.deptno is equal to emps.deptno, but it is not visible after the join
+            testRewriteOK("select empid, emps.deptno" + join + " where emps.deptno > 10",
+                    "select empid, emps.deptno" + join)
+                    .contains("UNION", "TABLE: mv0", "deptno <= 10");
+            testRewriteOK("select emps.deptno, sum(empid) as s" + join + " where emps.deptno > 10 group by emps.deptno",
+                    "select emps.deptno, sum(empid) as s" + join + " group by emps.deptno")
+                    .contains("UNION", "TABLE: mv0", "deptno <= 10");
+        }
+    }
+
+    @Test
     public void testAggregateToProjection() {
         // If agg push down is open, cannot rewrite.
         String mv = "select lo_orderkey from lineorder group by lo_orderkey";

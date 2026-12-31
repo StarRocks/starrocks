@@ -2014,6 +2014,13 @@ public class MaterializedViewRewriter implements IMaterializedViewRewriter {
                         new ReplaceColumnRefRewriter(queryExpression.getOp().getProjection().getColumnRefMap());
                 queryCompensationPredicate = rewriter.rewrite(queryCompensationPredicate);
             }
+            queryCompensationPredicate =
+                    rewriteToVisibleColumns(rewriteContext, queryExpression, queryCompensationPredicate);
+            if (queryCompensationPredicate == null) {
+                logMVRewrite(mvRewriteContext, "Rewrite union failed: compensation predicate uses columns that the " +
+                        "query's semi/anti join does not output");
+                return null;
+            }
             queryCompensationPredicate = processNullPartition(rewriteContext, queryCompensationPredicate);
             if (queryCompensationPredicate == null) {
                 return null;
@@ -2039,6 +2046,43 @@ public class MaterializedViewRewriter implements IMaterializedViewRewriter {
             return newQueryExpr;
         }
         return null;
+    }
+
+    /**
+     * The predicate is added on top of the query's join. A semi/anti join outputs only the columns of one side, but the
+     * rewrite by equivalence classes may have chosen a column of the other side, for example `x.id` instead of `t.k`
+     * for `t left semi join x on t.k = x.id`. Replace it with an equivalent column that is visible.
+     * @return null if there is no such column
+     */
+    private ScalarOperator rewriteToVisibleColumns(RewriteContext rewriteContext,
+                                                   OptExpression queryExpression,
+                                                   ScalarOperator predicate) {
+        if (!(queryExpression.getOp() instanceof LogicalJoinOperator)) {
+            return predicate;
+        }
+        final JoinOperator joinType = ((LogicalJoinOperator) queryExpression.getOp()).getJoinType();
+        final ColumnRefSet visibleColumns = new ColumnRefSet();
+        if (!joinType.isRightSemiAntiJoin()) {
+            visibleColumns.union(MvUtils.getOutputColumns(queryExpression.inputAt(0)));
+        }
+        if (!joinType.isLeftSemiAntiJoin()) {
+            visibleColumns.union(MvUtils.getOutputColumns(queryExpression.inputAt(1)));
+        }
+        final Map<ColumnRefOperator, ScalarOperator> replaceMap = Maps.newHashMap();
+        for (ColumnRefOperator column : Utils.extractColumnRef(predicate)) {
+            if (visibleColumns.contains(column) || replaceMap.containsKey(column)) {
+                continue;
+            }
+            final Set<ColumnRefOperator> equalColumns =
+                    rewriteContext.getQueryEquivalenceClasses().getEquivalenceClass(column);
+            final Optional<ColumnRefOperator> visibleColumn = equalColumns == null ? Optional.empty() :
+                    equalColumns.stream().filter(visibleColumns::contains).findFirst();
+            if (visibleColumn.isEmpty()) {
+                return null;
+            }
+            replaceMap.put(column, visibleColumn.get());
+        }
+        return replaceMap.isEmpty() ? predicate : new ReplaceColumnRefRewriter(replaceMap).rewrite(predicate);
     }
 
     private OptExpression pruneEnforcedColumns(OptExpression queryExpr,
