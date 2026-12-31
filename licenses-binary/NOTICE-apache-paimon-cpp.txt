@@ -1,0 +1,54 @@
+Apache Paimon C++
+Copyright 2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (https://www.apache.org/).
+
+--------------------------------------------------------------------------------
+
+Apache Arrow
+Copyright 2016-2024 The Apache Software Foundation
+
+This product includes software from the LLVM project
+ * distributed under the University of Illinois Open Source
+
+This product includes software from the LevelDB project
+ * Copyright (c) 2011 The LevelDB Authors. All rights reserved.
+ * Use of this source code is governed by a BSD-style license that can be
+ * Moved from Kudu http://github.com/cloudera/kudu
+
+--------------------------------------------------------------------------------
+
+Apache Iceberg C++
+Copyright 2024-2025 The Apache Software Foundation
+
+--------------------------------------------------------------------------------
+
+Apache Spark
+Copyright 2014 and onwards The Apache Software Foundation.
+
+--------------------------------------------------------------------------------
+
+Apache ORC
+Copyright 2013 and onwards The Apache Software Foundation.
+
+This product includes software developed by Hewlett-Packard:
+(c) Copyright [2014-2015] Hewlett-Packard Development Company, L.P
+
+--------------------------------------------------------------------------------
+
+Apache Kudu
+Copyright 2016 The Apache Software Foundation
+
+Portions of this software were developed at
+Cloudera, Inc (http://www.cloudera.com/).
+
+--------------------------------------------------------------------------------
+
+PalDB
+(c) 2015 LinkedIn Corp. All rights reserved.
+
+--------------------------------------------------------------------------------
+
+JindoSDK NextArch C++
+Copyright 2024-present Alibaba Cloud.
