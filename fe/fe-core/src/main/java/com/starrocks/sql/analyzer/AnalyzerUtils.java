@@ -470,6 +470,11 @@ public class AnalyzerUtils {
 
         @Override
         public Void visitCTE(CTERelation node, Void context) {
+            if (node.isRecursive() && !node.isAnchor()) {
+                // The recursive member reads the CTE through a non-anchor CTERelation that points back at the same
+                // query statement; expanding it again never ends
+                return null;
+            }
             return visit(node.getCteQueryStatement());
         }
 

@@ -148,6 +148,18 @@ public class SPMAstCheckVisitor implements AstVisitorExtendInterface<Boolean, Pa
     @Override
     public Boolean visitCTE(CTERelation stmt, ParseNode context) {
         CTERelation other = cast(context);
+<<<<<<< HEAD
+=======
+        if (stmt.getMaterializationHint() != other.getMaterializationHint()) {
+            return false;
+        }
+        if (stmt.isRecursive() && !stmt.isAnchor()) {
+            // The recursive member reads the CTE through a non-anchor CTERelation that points back at the same
+            // query statement, which is compared where the CTE is defined: compare the reference only
+            return other.isRecursive() && !other.isAnchor() && StringUtils.equalsIgnoreCase(stmt.getName(),
+                    other.getName());
+        }
+>>>>>>> 59730de ([BugFix] Stop at the recursive CTE reference when walking the AST (#88959))
         return check(stmt.getCteQueryStatement(), other.getCteQueryStatement());
     }
 
