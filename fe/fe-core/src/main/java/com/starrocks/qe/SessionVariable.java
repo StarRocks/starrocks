@@ -738,6 +738,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
             "enable_iceberg_eq_delete_runtime_filter_pruning";
     public static final String ENABLE_ICEBERG_FUNCTION_PREDICATE_PRUNING =
             "enable_iceberg_function_predicate_pruning";
+    public static final String ICEBERG_ROW_DELTA_SALT_BUCKETS = "iceberg_row_delta_salt_buckets";
+    public static final String ICEBERG_ROW_DELTA_SEGMENT_ROWS = "iceberg_row_delta_segment_rows";
+    public static final String ENABLE_ICEBERG_MERGE_INSERT_SPREAD = "enable_iceberg_merge_insert_spread";
     public static final String ENABLE_DELTA_LAKE_COLUMN_STATISTICS = "enable_delta_lake_column_statistics";
     public static final String ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING =
             "enable_delta_lake_function_predicate_pruning";
@@ -3710,6 +3713,24 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_LIST_PARTITION_EXPRESSION_PRUNING)
     private boolean enableListPartitionExpressionPruning = true;
 
+    // Salt buckets that spread one partition of an Iceberg UPDATE / MERGE INTO over more sink drivers. All rows of one
+    // data file, or of one segment of it, get the same salt. 0 lets the planner decide it from the partitions the
+    // statement may touch (IcebergRowDeltaSalt). 1 means no salt, and the table then shuffles by partition only.
+    @VarAttr(name = ICEBERG_ROW_DELTA_SALT_BUCKETS, flag = VariableMgr.INVISIBLE)
+    private int icebergRowDeltaSaltBuckets = 0;
+
+    // The rows of a data file of an Iceberg V2 table that get the same salt, so a larger file is spread over several
+    // drivers, each of which writes a position delete file for it. 0: as many as the planner decides along with the salt
+    // buckets, or the whole file if iceberg_row_delta_salt_buckets is set.
+    @VarAttr(name = ICEBERG_ROW_DELTA_SEGMENT_ROWS, flag = VariableMgr.INVISIBLE)
+    private long icebergRowDeltaSegmentRows = 0;
+
+    // Spreads the rows an Iceberg MERGE INTO inserts into one partition over all workers, as a plain INSERT does.
+    // Off: they go to as many drivers as there are nodes at most, which keeps that many new files per partition. It only
+    // applies to a statement that uses salt buckets.
+    @VarAttr(name = ENABLE_ICEBERG_MERGE_INSERT_SPREAD, flag = VariableMgr.INVISIBLE)
+    private boolean enableIcebergMergeInsertSpread = false;
+
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
 
@@ -3934,6 +3955,30 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnablePaimonFunctionPredicatePruning(boolean enablePaimonFunctionPredicatePruning) {
         this.enablePaimonFunctionPredicatePruning = enablePaimonFunctionPredicatePruning;
+    }
+
+    public int getIcebergRowDeltaSaltBuckets() {
+        return icebergRowDeltaSaltBuckets < 0 ? 1 : icebergRowDeltaSaltBuckets;
+    }
+
+    public void setIcebergRowDeltaSaltBuckets(int icebergRowDeltaSaltBuckets) {
+        this.icebergRowDeltaSaltBuckets = icebergRowDeltaSaltBuckets;
+    }
+
+    public long getIcebergRowDeltaSegmentRows() {
+        return icebergRowDeltaSegmentRows;
+    }
+
+    public void setIcebergRowDeltaSegmentRows(long icebergRowDeltaSegmentRows) {
+        this.icebergRowDeltaSegmentRows = icebergRowDeltaSegmentRows;
+    }
+
+    public boolean isEnableIcebergMergeInsertSpread() {
+        return enableIcebergMergeInsertSpread;
+    }
+
+    public void setEnableIcebergMergeInsertSpread(boolean enableIcebergMergeInsertSpread) {
+        this.enableIcebergMergeInsertSpread = enableIcebergMergeInsertSpread;
     }
 
     public boolean enablePaimonColumnStatistics() {

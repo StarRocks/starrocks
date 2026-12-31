@@ -57,7 +57,7 @@ class ExternalScanStatsDump {
             return;
         }
         List<ColumnRefOperator> refs = columns.keySet().stream()
-                .filter(MetadataScanStatsSources::canHaveAnalyzedStatistics)
+                .filter(ref -> MetadataScanStatsSources.canHaveAnalyzedStatistics(table, ref))
                 .collect(Collectors.toList());
         List<String> columnNames = refs.stream().map(ref -> columns.get(ref).getName()).collect(Collectors.toList());
         List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()

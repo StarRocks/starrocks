@@ -350,6 +350,9 @@ struct TIcebergTableSink {
     // The declared type of each column with a DECIMAL in it. The BE fails a write of a value with more digits than it
     // allows. Unset means no check.
     24: optional map<string, Types.TTypeDesc> decimal_column_types
+    // Row delta: the number of file shuffle columns after the data columns (before op_code). The sink hashes them in its
+    // local exchange, so that all rows of a data file reach one driver, and does not write them.
+    25: optional i32 row_delta_file_shuffle_column_count
 }
 
 struct THiveTableSink {

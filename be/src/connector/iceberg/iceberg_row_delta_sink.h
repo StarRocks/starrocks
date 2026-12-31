@@ -15,6 +15,8 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "common/status.h"
 #include "connector/common/partitioned_connector_chunk_sink.h"
@@ -38,6 +40,9 @@ struct IcebergRowDeltaSinkContext : public ConnectorSinkContext {
     // This is a slot_id (not a positional index) to ensure correct column access
     // when operators like DictDecodeOperator reorder columns in the chunk.
     int32_t op_code_slot_id = -1;
+
+    // The rows are shuffled by data file, not by partition, so a chunk can mix partitions.
+    bool shuffled_by_file = false;
 };
 
 // IcebergRowDeltaSinkProvider creates IcebergRowDeltaSink for Iceberg row-delta operations.
@@ -91,7 +96,14 @@ public:
     // Sub-sinks record async write errors on themselves, so the outer status alone never sees them.
     Status status() override;
 
+    // For a partitioned table whose rows are shuffled by data file: add() splits each chunk by partition, since both
+    // sub-sinks write a chunk under the partition of its first row.
+    void set_partitioning(std::vector<std::unique_ptr<ColumnEvaluator>> partition_evaluators,
+                          std::vector<std::string> transform_exprs);
+
 private:
+    Status route_rows(const ChunkPtr& chunk);
+
     std::unique_ptr<ConnectorSink> _delete_sink;
     std::unique_ptr<ConnectorSink> _data_sink;
 
@@ -99,6 +111,10 @@ private:
     // Uses slot-based access instead of positional index to handle column reordering
     // by operators like DictDecodeOperator.
     int32_t _op_code_slot_id;
+
+    // Set only when add() has to split the chunks by partition
+    std::vector<std::unique_ptr<ColumnEvaluator>> _split_partition_evaluators;
+    std::vector<std::string> _split_transform_exprs;
 
     // Reused across add() calls to avoid per-chunk heap allocations
     std::vector<uint32_t> _delete_rows;
