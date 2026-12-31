@@ -63,18 +63,19 @@ public class OrRangePredicate extends RangePredicate {
             children.add(rangePredicate.toScalarOperator());
         }
 
-        Map<String, List<ScalarOperator>> columnPredicatesMap = Maps.newHashMap();
+        // Group by the column, not its name: columns of different tables may share a name.
+        Map<ColumnRefOperator, List<ScalarOperator>> columnPredicatesMap = Maps.newLinkedHashMap();
         for (ScalarOperator rangePredicate : children) {
             if (ScalarOperator.isColumnEqualConstant(rangePredicate)) {
                 BinaryPredicateOperator binaryEqPredicate = (BinaryPredicateOperator) rangePredicate;
                 ColumnRefOperator columnRef = binaryEqPredicate.getChild(0).cast();
                 List<ScalarOperator> columnRangePredicates = columnPredicatesMap.computeIfAbsent(
-                        columnRef.getName(), k -> Lists.newArrayList());
+                        columnRef, k -> Lists.newArrayList());
                 columnRangePredicates.add(rangePredicate);
             } else if (rangePredicate instanceof InPredicateOperator && rangePredicate.getChild(0).isColumnRef()) {
                 InPredicateOperator inPredicate = rangePredicate.cast();
                 List<ScalarOperator> columnRangePredicates = columnPredicatesMap.computeIfAbsent(
-                        ((ColumnRefOperator) inPredicate.getChild(0)).getName(), k -> Lists.newArrayList());
+                        (ColumnRefOperator) inPredicate.getChild(0), k -> Lists.newArrayList());
                 columnRangePredicates.add(rangePredicate);
             }
         }

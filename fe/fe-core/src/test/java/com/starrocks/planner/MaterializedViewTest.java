@@ -5899,6 +5899,17 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
     }
 
     @Test
+    public void testRangePredicateRewriteWithSameNamedColumnsInOr() {
+        String mv = "select emps.empid, emps.name as ename, depts.name as dname from emps " +
+                "join depts on emps.deptno = depts.deptno";
+        String query = "select emps.empid from emps join depts on emps.deptno = depts.deptno " +
+                "where emps.name = 'a' or depts.name = 'b'";
+        testRewriteOK(mv, query)
+                .contains("ename = 'a'", "dname = 'b'")
+                .notContain("IN ('a', 'b')");
+    }
+
+    @Test
     public void testAggregateToProjection() {
         // If agg push down is open, cannot rewrite.
         String mv = "select lo_orderkey from lineorder group by lo_orderkey";

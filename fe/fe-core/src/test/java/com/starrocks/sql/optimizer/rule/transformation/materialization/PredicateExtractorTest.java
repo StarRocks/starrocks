@@ -75,6 +75,22 @@ public class PredicateExtractorTest {
             .build();
 
     @Test
+    public void testOrOfSameNamedColumnsKeepsBothColumns() {
+        // two columns of different tables, both named k
+        ColumnRefOperator k1 = new ColumnRefOperator(1, IntegerType.INT, "k", true);
+        ColumnRefOperator k2 = new ColumnRefOperator(2, IntegerType.INT, "k", true);
+        ScalarOperator predicate = CompoundPredicateOperator.or(
+                BinaryPredicateOperator.eq(k1, ConstantOperator.createInt(4)),
+                BinaryPredicateOperator.eq(k2, ConstantOperator.createInt(2)));
+
+        RangePredicate rangePredicate =
+                predicate.accept(new PredicateExtractor(), new PredicateExtractor.PredicateExtractorContext());
+        Assertions.assertTrue(rangePredicate instanceof OrRangePredicate);
+        ScalarOperator rendered = rangePredicate.toScalarOperator();
+        Assertions.assertEquals(predicate, rendered, rendered.toString());
+    }
+
+    @Test
     public void testRangePredicates() {
         for (Type type : DATA.keySet()) {
             ColumnRefOperator col1 = new ColumnRefOperator(1, type, "col1", false);
