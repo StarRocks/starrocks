@@ -1402,6 +1402,38 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         }
     }
 
+    @Test
+    public void testRelaxNativeGeoAggregateNullability() throws Exception {
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        Database db = state.getLocalMetastore().getDb("test");
+        boolean originalGate = Config.enable_experimental_geo_table;
+        Config.enable_experimental_geo_table = true;
+        try {
+            createTable("CREATE TABLE test.agg_geo_optional (id INT NOT NULL, v INT SUM, g GEOGRAPHY REPLACE NOT NULL,"
+                    + " m GEOMETRY('EPSG:03857') REPLACE NOT NULL) AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                    + "PROPERTIES ('replication_num' = '1', 'fast_schema_evolution' = 'false')");
+        } finally {
+            Config.enable_experimental_geo_table = originalGate;
+        }
+        OlapTable table = (OlapTable) db.getTable("agg_geo_optional");
+        AlterTableStmt stmt = analyzeGeoAlter("ALTER TABLE test.agg_geo_optional "
+                + "MODIFY COLUMN g GEOGRAPHY REPLACE NULL AFTER id, MODIFY COLUMN m GEOMETRY('EPSG:03857') REPLACE");
+        SchemaChangeHandler handler = state.getSchemaChangeHandler();
+        SchemaChangeJobV2 job = Assertions.assertInstanceOf(SchemaChangeJobV2.class,
+                handler.analyzeAndCreateJob(stmt.getAlterClauseList(), db, table));
+        List<Column> schema = job.indexMetaIdToSchema.values().iterator().next();
+        Assertions.assertEquals(List.of("id", "g", "v", "m"),
+                schema.stream().map(c -> Column.removeNamePrefix(c.getName())).toList());
+        for (Column updated : List.of(schema.get(1), schema.get(3))) {
+            Column original = table.getColumn(updated.getColumnId());
+            Assertions.assertFalse(original.isAllowNull());
+            Assertions.assertTrue(updated.isAllowNull());
+            Assertions.assertEquals(original.getUniqueId(), updated.getUniqueId());
+            Assertions.assertEquals(original.getType(), updated.getType());
+            Assertions.assertEquals(original.getAggregationType(), updated.getAggregationType());
+        }
+    }
+
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
             "geog_explicit | GEOGRAPHY | true | false",
