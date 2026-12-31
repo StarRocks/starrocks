@@ -3106,6 +3106,47 @@ TEST_F(AggregateTest, test_group_concatV2) {
     }
 }
 
+// The DISTINCT step of finalize_to_column() is a nested loop. The loop must read the cancel flag, or a cancelled
+// query stays in the loop until the loop is complete.
+TEST_F(AggregateTest, test_group_concatV2_distinct_cancelled) {
+    std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC};
+    auto return_type = TYPE_VARCHAR_DESC;
+    std::unique_ptr<RuntimeState> runtime_state = std::make_unique<RuntimeState>();
+    std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
+    // There is no ORDER BY, thus the sort step and its cancel check do not run.
+    local_ctx->set_is_distinct(true);
+    local_ctx->set_runtime_state(runtime_state.get());
+
+    const AggregateFunction* gc_func = get_aggregate_function("group_concat2", TYPE_BIGINT, TYPE_VARCHAR, false);
+
+    auto char_column = ColumnTestHelper::build_column<Slice>({"a", "b", "a"});
+    auto sep_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(",", 3);
+    std::vector<const Column*> raw_columns{char_column.get(), sep_column.get()};
+
+    // not cancelled
+    {
+        auto state = ManagedAggrState::create(local_ctx.get(), gc_func);
+        gc_func->update_batch_single_state(local_ctx.get(), char_column->size(), raw_columns.data(), state->state());
+        MutableColumnPtr res_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
+        gc_func->finalize_to_column(local_ctx.get(), state->state(), res_col.get());
+        ASSERT_FALSE(local_ctx->has_error());
+        ASSERT_EQ(res_col->debug_string(), "['b,a']");
+    }
+    // cancelled
+    {
+        auto state = ManagedAggrState::create(local_ctx.get(), gc_func);
+        gc_func->update_batch_single_state(local_ctx.get(), char_column->size(), raw_columns.data(), state->state());
+        MutableColumnPtr res_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
+        local_ctx->state()->set_is_cancelled(true);
+        gc_func->finalize_to_column(local_ctx.get(), state->state(), res_col.get());
+        ASSERT_TRUE(local_ctx->has_error());
+        ASSERT_NE(std::string(local_ctx->error_msg()).find("cancelled"), std::string::npos);
+        // exactly one placeholder row for this state
+        ASSERT_EQ(1, res_col->size());
+        ASSERT_TRUE(res_col->is_null(0));
+    }
+}
+
 TEST_F(AggregateTest, test_array_agg) {
     const AggregateFunction* agg_function = get_aggregate_function("array_agg", TYPE_VARCHAR, TYPE_ARRAY, false);
     auto state = ManagedAggrState::create(ctx, agg_function);

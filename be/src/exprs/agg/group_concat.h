@@ -666,7 +666,14 @@ public:
         // TODO(fzh) optimize it later, as distinct is often rewritten to group by.
         Buffer<bool> duplicated(outputs[0]->size(), false);
         if (ctx->get_is_distinct()) {
+            // This loop is O(n^2) and runs in one pull_chunk() call. Read the cancel flag for each row, because
+            // the pipeline driver cannot stop the fragment during this call.
+            const RuntimeState* runtime_state = ctx->state();
             for (auto row_id = 0; row_id < elem_size; row_id++) {
+                if (UNLIKELY(runtime_state != nullptr && runtime_state->cancelled_ref())) {
+                    ctx->set_error("group_concat detects cancelled.", false);
+                    return;
+                }
                 bool is_duplicated = false;
                 for (auto next_id = row_id + 1; next_id < elem_size; next_id++) {
                     bool tmp_duplicated = true;
