@@ -14,6 +14,11 @@
 
 package com.starrocks.connector.lance;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import java.util.ArrayList;
 import java.util.List;
 
 /** One logical index at a pinned dataset version. Missing coverage cannot authorize an ANN rewrite. */
@@ -27,5 +32,38 @@ public record LanceIndex(String name, String type, List<String> columns, String 
         public Segment {
             fragmentIds = List.copyOf(fragmentIds);
         }
+    }
+
+    // FE pins Gson 2.8.9, which cannot reflectively deserialize Java records on Java 17.
+    static List<LanceIndex> fromJson(String json) {
+        List<LanceIndex> indexes = new ArrayList<>();
+        for (JsonElement element : JsonParser.parseString(json).getAsJsonArray()) {
+            JsonObject obj = element.getAsJsonObject();
+            String name = obj.get("name").getAsString();
+            String type = obj.get("type").getAsString();
+            List<String> columns = new ArrayList<>();
+            if (obj.has("columns") && obj.get("columns").isJsonArray()) {
+                for (JsonElement col : obj.getAsJsonArray("columns")) {
+                    columns.add(col.getAsString());
+                }
+            }
+            String metric = obj.has("metric") && !obj.get("metric").isJsonNull() ? obj.get("metric").getAsString() : "";
+            List<Segment> segments = new ArrayList<>();
+            if (obj.has("segments") && obj.get("segments").isJsonArray()) {
+                for (JsonElement segEl : obj.getAsJsonArray("segments")) {
+                    JsonObject segObj = segEl.getAsJsonObject();
+                    String uuid = segObj.get("uuid").getAsString();
+                    List<Long> fragmentIds = new ArrayList<>();
+                    if (segObj.has("fragmentIds") && segObj.get("fragmentIds").isJsonArray()) {
+                        for (JsonElement idEl : segObj.getAsJsonArray("fragmentIds")) {
+                            fragmentIds.add(idEl.getAsLong());
+                        }
+                    }
+                    segments.add(new Segment(uuid, fragmentIds));
+                }
+            }
+            indexes.add(new LanceIndex(name, type, columns, metric, segments));
+        }
+        return List.copyOf(indexes);
     }
 }

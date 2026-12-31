@@ -417,4 +417,47 @@ public class LanceMetadataTest {
                     () -> metadata.getTable(null, "default", "users"));
         }
     }
+
+    @Test
+    public void testDeserializeLanceIndexesFromJson() {
+        String payload = """
+                [
+                  {
+                    "name": "vec_idx",
+                    "type": "IVF_PQ",
+                    "columns": ["embedding", "id"],
+                    "metric": "l2",
+                    "segments": [
+                      {"uuid": "seg-1", "fragmentIds": [0, 1]},
+                      {"uuid": "seg-2", "fragmentIds": [2]}
+                    ]
+                  },
+                  {
+                    "name": "scalar_idx",
+                    "type": "BTREE",
+                    "columns": ["id"],
+                    "metric": null,
+                    "segments": []
+                  }
+                ]
+                """;
+        List<LanceIndex> parsed = LanceIndex.fromJson(payload);
+        Assertions.assertEquals(2, parsed.size());
+        Assertions.assertEquals("vec_idx", parsed.get(0).name());
+        Assertions.assertEquals("IVF_PQ", parsed.get(0).type());
+        Assertions.assertEquals(List.of("embedding", "id"), parsed.get(0).columns());
+        Assertions.assertEquals("l2", parsed.get(0).metric());
+        Assertions.assertEquals(2, parsed.get(0).segments().size());
+        Assertions.assertEquals("seg-1", parsed.get(0).segments().get(0).uuid());
+        Assertions.assertEquals(List.of(0L, 1L), parsed.get(0).segments().get(0).fragmentIds());
+        Assertions.assertEquals("", parsed.get(1).metric());
+        Assertions.assertTrue(parsed.get(1).segments().isEmpty());
+        Assertions.assertTrue(LanceIndex.fromJson("[]").isEmpty());
+
+        LanceDirectoryCatalog directory = org.mockito.Mockito.spy(new LanceDirectoryCatalog());
+        org.mockito.Mockito.doReturn(payload).when(directory)
+                .invoke(false, "listIndexes", "/tmp/warehouse/users.lance", "{}", "7");
+        List<LanceIndex> viaCatalog = directory.listIndexes("/tmp/warehouse/users.lance", "{}", 7L);
+        Assertions.assertEquals(parsed, viaCatalog);
+    }
 }

@@ -14,7 +14,6 @@
 
 package com.starrocks.connector.lance;
 
-import com.google.gson.Gson;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import org.apache.hadoop.conf.Configuration;
@@ -88,7 +87,7 @@ abstract class LanceCatalog {
     List<LanceIndex> listIndexes(String uri, String options, long version) {
         try (var ignored = Tracers.watchScope(Tracers.Module.EXTERNAL, "Lance.listIndexes")) {
             String result = invoke(false, "listIndexes", uri, options, Long.toString(version));
-            return List.of(new Gson().fromJson(result, LanceIndex[].class));
+            return LanceIndex.fromJson(result);
         }
     }
 

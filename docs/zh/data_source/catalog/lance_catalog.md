@@ -83,7 +83,7 @@ SELECT * FROM lance_rest.`team$project`.events LIMIT 10;
 
 使用 `lance.namespace.root` 选择起始 Namespace，各级名称之间用 `$` 分隔。省略该参数时从服务根目录开始发现。上例中，`tenant/team/project` 对应 SQL 数据库 `team$project`。根数据库别名和发现上限均以所选 Namespace 为基准。不支持名称本身包含 REST 分隔符 `$` 的 Namespace 和表。
 
-服务必须支持列出 Namespace、列出表和获取表描述。数据集必须位于 `lance.catalog.warehouse` 下。StarRocks 会拒绝仅声明但未创建的表、由服务管理版本的表及包含存储选项的响应。查询使用服务返回的版本。如果服务未返回版本，则在读取 Schema 时固定数据集版本。
+服务必须支持列出 Namespace、列出表和获取表描述。数据集必须位于 `lance.catalog.warehouse` 下。StarRocks 会拒绝仅声明但未创建的表、由服务管理版本的表及包含存储选项的响应。查询使用服务返回的版本。如果服务未返回版本，则在读取 Schema 时固定数据集版本。`FOR VERSION AS OF` 和 `lance.fe.snapshot_cache.enabled` 仅支持 Directory Catalog。
 
 ## Azure Data Lake Storage Gen2
 
@@ -117,7 +117,7 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 - 启用 `enable_count_star_optimization` 时，不带过滤和分组且不需要列值的 `COUNT(*)`、`COUNT(1)` 扫描使用 Lance 空投影。行数来自 Scanner，并遵循删除记录的可见性，不会用 Manifest 总行数替代。`COUNT(nullable_column)` 以及谓词、Runtime Filter 或其他表达式需要列值的扫描仍正常读取数据列。空投影不保证存储 I/O 为零。
 - 支持 Arrow Large String 和 Large Binary，其类型从数据集 Schema 推断。无符号整数通过扩宽类型避免溢出：`uint8` → `SMALLINT`、`uint16` → `INT`、`uint32` → `BIGINT`、`uint64` → `DECIMAL(20,0)`。
 - 当 `enable_decimal_v3=false` 时，Decimal Schema 必须符合 DecimalV2 的范围：最多 18 位整数和 9 位小数。超出范围的 Schema（包括 `uint64`）会在扫描前被拒绝；请使用 DecimalV3 保留其完整取值范围。
-- 读取器支持标量值、日期、时间戳和列表。日期和时间戳保留 UTC 语义，包括 Unix Epoch 之前的小数时间值。不支持的 Schema 转换会导致查询失败，不会丢弃行。
+- 读取器支持标量值、日期、时间戳、列表和结构体。日期和时间戳保留 UTC 语义，包括 Unix Epoch 之前的小数时间值。不支持的 Schema 转换会导致查询失败，不会丢弃行。
 - Catalog 为只读。本地文件 URI 必须在 FE 和执行扫描的 BE 上以相同路径可访问。
 
 同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。默认情况下，后续查询会发现新的版本。

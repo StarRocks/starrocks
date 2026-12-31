@@ -334,8 +334,9 @@ Status convert_lance_uint64(const arrow::Array* array, size_t start, size_t coun
     auto& values = static_cast<Decimal128Column*>(column)->get_data();
     values.resize(destination + count);
     for (size_t i = 0; i < count; ++i) {
-        values[destination + i] =
-                nulls != nullptr && nulls[i] != 0 ? 0 : static_cast<int128_t>(source->Value(start + i));
+        values[destination + i] = (nulls != nullptr && nulls[i] != 0) || array->IsNull(start + i)
+                                          ? 0
+                                          : static_cast<int128_t>(source->Value(start + i));
     }
     return Status::OK();
 }

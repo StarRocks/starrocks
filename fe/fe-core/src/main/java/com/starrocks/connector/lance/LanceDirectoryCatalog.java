@@ -45,10 +45,12 @@ class LanceDirectoryCatalog extends LanceCatalog {
                 return listLocalNamespaces(parent, remaining);
             }
             Configuration conf = hadoopConf.get();
-            FileSystem fs = FileSystem.get(uri, conf);
+            URI listingUri = LanceStorageOptions.toHadoopListingUri(uri, conf);
+            FileSystem fs = FileSystem.get(listingUri, conf);
             // A client created with caching disabled belongs to this listing.
-            try (FileSystem owned = conf.getBoolean("fs." + uri.getScheme() + ".impl.disable.cache", false) ? fs : null) {
-                return listRemoteNamespaces(uri, fs, remaining);
+            try (FileSystem owned = conf.getBoolean("fs." + listingUri.getScheme() + ".impl.disable.cache", false)
+                    ? fs : null) {
+                return listRemoteNamespaces(uri, listingUri, fs, remaining);
             }
         } catch (StarRocksConnectorException e) {
             throw e;
@@ -67,7 +69,8 @@ class LanceDirectoryCatalog extends LanceCatalog {
         try (var entries = Files.newDirectoryStream(parent)) {
             for (Path path : entries) {
                 String name = path.getFileName().toString();
-                if (isNamespace(name) && Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                if (isNamespace(name) && Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)
+                        && !Files.exists(path.resolve("_versions"), LinkOption.NOFOLLOW_LINKS)) {
                     addNamespace(children, name, path.toUri().toASCIIString(), remaining);
                 }
             }
@@ -77,9 +80,15 @@ class LanceDirectoryCatalog extends LanceCatalog {
 
     static Optional<Map<String, String>> listRemoteNamespaces(URI uri, FileSystem fs, int remaining)
             throws IOException, URISyntaxException {
+        return listRemoteNamespaces(uri, uri, fs, remaining);
+    }
+
+    static Optional<Map<String, String>> listRemoteNamespaces(URI catalogUri, URI listingUri, FileSystem fs,
+                                                              int remaining)
+            throws IOException, URISyntaxException {
         Map<String, String> children = new HashMap<>();
-        String prefix = uri.getPath().endsWith("/") ? uri.getPath() : uri.getPath() + "/";
-        RemoteIterator<FileStatus> entries = fs.listStatusIterator(new org.apache.hadoop.fs.Path(uri));
+        String prefix = catalogUri.getPath().endsWith("/") ? catalogUri.getPath() : catalogUri.getPath() + "/";
+        RemoteIterator<FileStatus> entries = fs.listStatusIterator(new org.apache.hadoop.fs.Path(listingUri));
         while (entries.hasNext()) {
             FileStatus entry = entries.next();
             String name = entry.getPath().getName();
@@ -89,8 +98,8 @@ class LanceDirectoryCatalog extends LanceCatalog {
                 return Optional.empty();
             }
             if (entry.isDirectory() && !entry.isSymlink() && isNamespace(name)) {
-                // Preserve the catalog scheme and authority even if Hadoop qualifies s3 as s3a.
-                URI child = new URI(uri.getScheme(), uri.getAuthority(), prefix + name, null, null);
+                // Preserve the catalog scheme and authority even if Hadoop qualifies s3 as s3a or wasbs as abfss.
+                URI child = new URI(catalogUri.getScheme(), catalogUri.getAuthority(), prefix + name, null, null);
                 addNamespace(children, name, child.toASCIIString(), remaining);
             }
         }

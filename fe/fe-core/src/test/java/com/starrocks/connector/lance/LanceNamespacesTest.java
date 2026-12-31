@@ -15,12 +15,17 @@
 package com.starrocks.connector.lance;
 
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.common.Config;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.credential.CloudConfiguration;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.util.functional.RemoteIterators;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.io.IOException;
 import java.net.URI;
@@ -47,6 +52,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@Execution(ExecutionMode.SAME_THREAD)
 class LanceNamespacesTest {
     private static final String WAREHOUSE = "lance.catalog.warehouse";
     private static final String ROOT_DATABASE = "lance.namespace.root_database";
@@ -210,5 +216,87 @@ class LanceNamespacesTest {
         assertFalse(failure.getMessage().contains(missing.toString()));
         Files.createDirectories(missing.resolve("Recovered"));
         assertEquals(List.of("default", "Recovered"), metadata.listDbNames(null));
+    }
+
+    @Test
+    void buildsHadoopListingConfigForNativeAzureBlobCredentials() throws Exception {
+        String root = "wasbs://data@acct.blob.core.windows.net/root/";
+        URI catalogUri = URI.create(root);
+        boolean originalNativeSdk = Config.azure_use_native_sdk;
+        Config.azure_use_native_sdk = true;
+        try {
+            CloudConfiguration sharedKeyCloud = LanceStorageOptions.buildCloudConfiguration(Map.of(
+                    "azure.blob.storage_account", "acct",
+                    "azure.blob.shared_key", "secret-key"));
+            Configuration sharedKeyConf = LanceStorageOptions.buildHadoopConfiguration(root, sharedKeyCloud);
+            assertEquals("secret-key", sharedKeyConf.get("fs.azure.account.key.acct.blob.core.windows.net"));
+            assertEquals(catalogUri, LanceStorageOptions.toHadoopListingUri(catalogUri, sharedKeyConf));
+
+            CloudConfiguration sasCloud = LanceStorageOptions.buildCloudConfiguration(Map.of(
+                    "azure.blob.storage_account", "acct",
+                    "azure.blob.sas_token", "?sv=2022-11-02&sig=abc"));
+            Configuration sasConf = LanceStorageOptions.buildHadoopConfiguration(root, sasCloud);
+            assertEquals("sv=2022-11-02&sig=abc", sasConf.get("fs.azure.sas.data.acct.blob.core.windows.net"));
+            assertEquals(catalogUri, LanceStorageOptions.toHadoopListingUri(catalogUri, sasConf));
+
+            CloudConfiguration spCloud = LanceStorageOptions.buildCloudConfiguration(Map.of(
+                    "azure.blob.storage_account", "acct",
+                    "azure.blob.oauth2_client_id", "cid",
+                    "azure.blob.oauth2_client_secret", "csec",
+                    "azure.blob.oauth2_tenant_id", "tid"));
+            Configuration spConf = LanceStorageOptions.buildHadoopConfiguration(root, spCloud);
+            assertEquals("OAuth", spConf.get("fs.azure.account.auth.type.acct.dfs.core.windows.net"));
+            assertEquals("cid", spConf.get("fs.azure.account.oauth2.client.id.acct.dfs.core.windows.net"));
+            assertEquals("csec", spConf.get("fs.azure.account.oauth2.client.secret.acct.dfs.core.windows.net"));
+            assertEquals("https://login.microsoftonline.com/tid/oauth2/token",
+                    spConf.get("fs.azure.account.oauth2.client.endpoint.acct.dfs.core.windows.net"));
+            URI spListingUri = LanceStorageOptions.toHadoopListingUri(catalogUri, spConf);
+            assertEquals(URI.create("abfss://data@acct.dfs.core.windows.net/root/"), spListingUri);
+
+            CloudConfiguration msiCloud = LanceStorageOptions.buildCloudConfiguration(Map.of(
+                    "azure.blob.storage_account", "acct",
+                    "azure.blob.oauth2_use_managed_identity", "true",
+                    "azure.blob.oauth2_client_id", "cid"));
+            Configuration msiConf = LanceStorageOptions.buildHadoopConfiguration(root, msiCloud);
+            assertEquals("org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider",
+                    msiConf.get("fs.azure.account.oauth.provider.type.acct.dfs.core.windows.net"));
+            assertEquals(URI.create("abfss://data@acct.dfs.core.windows.net/root/"),
+                    LanceStorageOptions.toHadoopListingUri(catalogUri, msiConf));
+
+            FileSystem fs = mock(FileSystem.class);
+            FileStatus team = new FileStatus(0, true, 1, 0, 0,
+                    new org.apache.hadoop.fs.Path("abfss://data@acct.dfs.core.windows.net/root/team"));
+            when(fs.listStatusIterator(new org.apache.hadoop.fs.Path(spListingUri)))
+                    .thenReturn(RemoteIterators.remoteIteratorFromSingleton(team));
+            assertEquals(Map.of("team", "wasbs://data@acct.blob.core.windows.net/root/team"),
+                    LanceDirectoryCatalog.listRemoteNamespaces(catalogUri, spListingUri, fs, 2).orElseThrow());
+        } finally {
+            Config.azure_use_native_sdk = originalNativeSdk;
+        }
+    }
+
+    @Test
+    void ignoresBareRootNamedDatasetAndRefundsCountBudget() throws IOException {
+        Files.createDirectories(warehouse.resolve("default/_versions"));
+        Files.createDirectories(warehouse.resolve("team"));
+        LanceMetadata localMetadata = new LanceMetadata("lance", Map.of(
+                WAREHOUSE, warehouse.toString(),
+                ROOT_DATABASE, "default",
+                MAX_COUNT, "1"));
+        assertEquals(List.of("default", "team"), localMetadata.listDbNames(null));
+
+        LanceDirectoryCatalog remoteCatalog = mock(LanceDirectoryCatalog.class);
+        String root = "s3://bucket/warehouse";
+        when(remoteCatalog.listNamespaces(eq(root), any(), eq(1)))
+                .thenReturn(Optional.of(Map.of("default", root + "/default", "team", root + "/team")));
+        when(remoteCatalog.listNamespaces(eq(root + "/default"), any(), anyInt()))
+                .thenReturn(Optional.empty());
+        when(remoteCatalog.listNamespaces(eq(root + "/team"), any(), anyInt()))
+                .thenReturn(Optional.of(Map.of()));
+        LanceMetadata remoteMetadata = new LanceMetadata("lance", Map.of(
+                WAREHOUSE, root,
+                ROOT_DATABASE, "default",
+                MAX_COUNT, "1"), remoteCatalog);
+        assertEquals(List.of("default", "team"), remoteMetadata.listDbNames(null));
     }
 }

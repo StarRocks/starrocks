@@ -731,7 +731,7 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
 
     public boolean isExternalTableWithFileSystem() {
         return isHiveTable() || isIcebergTable() || isHudiTable() || isDeltalakeTable()
-                || isPaimonTable() || isKuduTable() || isFlussTable();
+                || isPaimonTable() || isKuduTable() || isFlussTable() || isLanceTable();
     }
 
     public boolean isHiveTable() {

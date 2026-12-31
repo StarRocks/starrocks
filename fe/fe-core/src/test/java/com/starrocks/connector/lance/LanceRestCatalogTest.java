@@ -16,8 +16,12 @@ package com.starrocks.connector.lance;
 
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.common.util.PrintableMap;
+import com.starrocks.connector.ConnectorContext;
+import com.starrocks.connector.ConnectorTableVersion;
+import com.starrocks.connector.PointerType;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.credential.CredentialUtil;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -100,5 +104,33 @@ class LanceRestCatalogTest {
         properties.remove("lance.namespace.root");
         assertEquals("[]", LanceRestCatalog.rootId(properties));
         assertTrue(new LanceMetadata("remote", properties).dbExists(null, "datasets"));
+    }
+
+    @Test
+    void rejectTimeTravelAndSnapshotCacheOnRestCatalog() {
+        LanceRestCatalog catalog = spy(new LanceRestCatalog(SETTINGS));
+        doReturn("{\"Team\":" + TEAM + "}").when(catalog)
+                .invoke(eq(true), eq("listNamespaces"), anyString(), eq("[\"tenant\"]"), anyString());
+        doReturn("{\"project\":" + PROJECT + "}").when(catalog)
+                .invoke(eq(true), eq("listNamespaces"), anyString(), eq(TEAM), anyString());
+        doReturn("{}").when(catalog).invoke(eq(true), eq("listNamespaces"), anyString(), eq(PROJECT), anyString());
+        doReturn("[\"Events\"]").when(catalog).invoke(eq(true), eq("listTables"), anyString(), eq(PROJECT));
+        LanceMetadata metadata = new LanceMetadata("remote", SETTINGS, catalog);
+
+        for (ConstantOperator selector : List.of(
+                ConstantOperator.createBigint(3L),
+                ConstantOperator.createVarchar("release"),
+                ConstantOperator.createVarchar("branch:dev"))) {
+            StarRocksConnectorException failure = assertThrows(StarRocksConnectorException.class,
+                    () -> metadata.getTableAtVersion(null, "Team$project", "events",
+                            new ConnectorTableVersion(PointerType.VERSION, selector)));
+            assertTrue(failure.getMessage().contains("FOR VERSION AS OF"));
+        }
+
+        Map<String, String> withCache = new HashMap<>(SETTINGS);
+        withCache.put("lance.fe.snapshot_cache.enabled", "true");
+        StarRocksConnectorException cacheFailure = assertThrows(StarRocksConnectorException.class,
+                () -> new LanceConnector(new ConnectorContext("remote", "lance", withCache)));
+        assertTrue(cacheFailure.getMessage().contains("directory"));
     }
 }

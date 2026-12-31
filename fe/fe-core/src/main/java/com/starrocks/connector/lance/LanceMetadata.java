@@ -275,8 +275,8 @@ public class LanceMetadata implements ConnectorMetadata {
         throw new StarRocksConnectorException("Expected a positive Lance version, tag or branch reference");
     }
 
-    String loadSnapshot(String name) {
-        String raw = catalog.describeTable(warehouse, storageOptions, name);
+    String loadSnapshot(LanceSnapshotCache.Key key) {
+        String raw = catalog.describeTable(key.location(), storageOptions, key.table());
         // Do not replace a valid snapshot during refresh with an incomplete response.
         validate(JsonParser.parseString(raw).getAsJsonObject());
         return raw;
@@ -299,8 +299,8 @@ public class LanceMetadata implements ConnectorMetadata {
             raw = catalog.describeBranch(namespace.location(), storageOptions, name, key.branch(), key.version());
         } else if (key.version() != null || key.tag() != null) {
             raw = catalog.describeTable(namespace.location(), storageOptions, name, key.version(), key.tag());
-        } else if (snapshots != null && rootDatabase.equals(namespace.database())) {
-            raw = snapshots.get(name);
+        } else if (snapshots != null) {
+            raw = snapshots.get(new LanceSnapshotCache.Key(namespace.database(), namespace.location(), name));
         } else {
             raw = catalog.describeTable(namespace.location(), storageOptions, name);
         }
@@ -316,24 +316,28 @@ public class LanceMetadata implements ConnectorMetadata {
     }
 
     @Override
-    public void refreshTable(String dbName, Table table, List<String> partitions, boolean onlyCachedPartitions) {
+    public synchronized void refreshTable(String dbName, Table table, List<String> partitions, boolean onlyCachedPartitions) {
         if (partitions != null && !partitions.isEmpty()) {
             throw new StarRocksConnectorException("Lance supports only whole-table refresh");
         }
-        if (snapshots != null && rootDatabase.equals(dbName)) {
-            snapshots.refresh(table.getName());
+        if (snapshots == null) {
+            return;
+        }
+        LanceNamespaces.Namespace namespace = namespaces.resolve(dbName);
+        if (namespace != null) {
+            snapshots.refresh(new LanceSnapshotCache.Key(namespace.database(), namespace.location(), table.getName()));
         }
     }
 
     @Override
     public void invalidateCachedTable(String dbName, String tableName) {
-        if (snapshots != null && rootDatabase.equals(dbName)) {
-            snapshots.invalidate(tableName);
+        if (snapshots != null) {
+            snapshots.invalidate(dbName, tableName);
         }
     }
 
     @Override
-    public void invalidateTableForRead(String dbName, Table table) {
+    public synchronized void invalidateTableForRead(String dbName, Table table) {
         invalidateCachedTable(dbName, table.getName());
         discoveredTables.keySet().removeIf(key -> key.database().equalsIgnoreCase(dbName)
                 && key.table().equalsIgnoreCase(table.getName()) && key.version() == null && key.tag() == null

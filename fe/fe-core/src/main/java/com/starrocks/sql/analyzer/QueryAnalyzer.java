@@ -2810,7 +2810,8 @@ public class QueryAnalyzer {
                 Table table = QueryPeriodResolver.lookupTable(tableRelation, catalogName, dbName, tableName.getTbl(),
                         session, metadataMgr);
                 if (table != null) {
-                    if (refreshFilesystemExternalTables && table.isExternalTableWithFileSystem()) {
+                    if (refreshFilesystemExternalTables && table.isExternalTableWithFileSystem()
+                            && !(table.isLanceTable() && tableRelation.getQueryPeriod() != null)) {
                         table = refreshFilesystemExternalTable(catalogName, dbName, tableName, table);
                     }
                     // Validate constraints similar to resolveTable

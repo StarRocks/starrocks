@@ -29,15 +29,19 @@ import java.util.function.Function;
 /** One directory catalog generation owns the loader and immutable metadata, never SDK handles or query tables. */
 final class LanceSnapshotCache {
     static final String PREFIX = "lance.fe.snapshot_cache.";
-    private final LoadingCache<String, String> snapshots;
-    private final Function<String, String> loader;
+
+    record Key(String database, String location, String table) {
+    }
+
+    private final LoadingCache<Key, String> snapshots;
+    private final Function<Key, String> loader;
 
     private static class RefreshPool {
         static final Executor EXECUTOR = ThreadPoolManager.newDaemonFixedThreadPoolWithAbortPolicy(
                 2, 128, "lance-snapshot-refresh", true);
     }
 
-    static LanceSnapshotCache create(Map<String, String> properties, Function<String, String> loader) {
+    static LanceSnapshotCache create(Map<String, String> properties, Function<Key, String> loader) {
         String enabled = properties.getOrDefault(PREFIX + "enabled", "false").trim();
         if ("false".equalsIgnoreCase(enabled)) {
             return null;
@@ -45,10 +49,13 @@ final class LanceSnapshotCache {
         if (!"true".equalsIgnoreCase(enabled)) {
             throw new StarRocksConnectorException(PREFIX + "enabled must be true or false");
         }
+        if ("rest".equalsIgnoreCase(properties.getOrDefault("lance.catalog.type", "directory"))) {
+            throw new StarRocksConnectorException(PREFIX + "enabled is supported only for directory catalogs");
+        }
         return new LanceSnapshotCache(properties, loader, Ticker.systemTicker(), RefreshPool.EXECUTOR);
     }
 
-    LanceSnapshotCache(Map<String, String> properties, Function<String, String> loader, Ticker ticker, Executor executor) {
+    LanceSnapshotCache(Map<String, String> properties, Function<Key, String> loader, Ticker ticker, Executor executor) {
         long refresh = positive(properties, "refresh_interval_sec", 60);
         long ttl = positive(properties, "ttl_sec", 600);
         if (refresh >= ttl) {
@@ -59,8 +66,9 @@ final class LanceSnapshotCache {
                 .ticker(ticker)
                 .executor(executor)
                 .maximumWeight(positive(properties, "max_bytes", 268435456))
-                .weigher((String key, String json) -> (int) Math.min(Integer.MAX_VALUE,
-                        128L + 2L * key.length() + 2L * json.length()))
+                .weigher((Key key, String json) -> (int) Math.min(Integer.MAX_VALUE,
+                        128L + 2L * (key.database().length() + key.location().length() + key.table().length())
+                                + 2L * json.length()))
                 .expireAfterWrite(ttl, TimeUnit.SECONDS)
                 .refreshAfterWrite(refresh, TimeUnit.SECONDS)
                 .build(loader::apply);
@@ -78,19 +86,20 @@ final class LanceSnapshotCache {
         throw new StarRocksConnectorException(PREFIX + suffix + " must be a positive integer");
     }
 
-    String get(String name) {
-        String hit = snapshots.getIfPresent(name);
+    String get(Key key) {
+        String hit = snapshots.getIfPresent(key);
         Tracers.count(Tracers.Module.EXTERNAL, hit == null ? "Lance.snapshotCacheMiss" : "Lance.snapshotCacheHit", 1);
-        return hit == null ? snapshots.get(name) : hit;
+        return hit == null ? snapshots.get(key) : hit;
     }
 
-    void refresh(String name) {
+    void refresh(Key key) {
         // A manual refresh replaces the entry atomically. A failed load preserves the prior TTL.
-        snapshots.asMap().compute(name, (key, prior) -> loader.apply(key));
+        snapshots.asMap().compute(key, (k, prior) -> loader.apply(k));
     }
 
-    void invalidate(String name) {
-        snapshots.asMap().keySet().removeIf(key -> key.equalsIgnoreCase(name));
+    void invalidate(String database, String table) {
+        snapshots.asMap().keySet().removeIf(key -> key.database().equalsIgnoreCase(database)
+                && key.table().equalsIgnoreCase(table));
     }
 
     void clear() {

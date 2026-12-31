@@ -83,7 +83,7 @@ SELECT * FROM lance_rest.`team$project`.events LIMIT 10;
 
 Use `lance.namespace.root` to select a subtree. Separate the components with `$`, or omit the property to use the service root. In this example, the namespace `tenant/team/project` maps to the SQL database `team$project`. The root database alias and discovery limits apply relative to the selected subtree. Names containing the REST delimiter `$` are unsupported.
 
-The service must support listing namespaces and tables and describing tables. Each dataset must reside under `lance.catalog.warehouse`. StarRocks rejects declared-only tables, service-managed versions and responses containing storage options. The reader uses the version returned by the service, or pins the dataset version when it reads the schema if the service omits the version.
+The service must support listing namespaces and tables and describing tables. Each dataset must reside under `lance.catalog.warehouse`. StarRocks rejects declared-only tables, service-managed versions and responses containing storage options. The reader uses the version returned by the service, or pins the dataset version when it reads the schema if the service omits the version. `FOR VERSION AS OF` and `lance.fe.snapshot_cache.enabled` are supported only for directory catalogs.
 
 ## Azure Data Lake Storage Gen2
 
@@ -117,7 +117,7 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 - With `enable_count_star_optimization` enabled, unfiltered, ungrouped `COUNT(*)` and `COUNT(1)` scans that need no column values use an empty Lance projection. Row counts come from the scanner and respect deleted rows; they are not replaced with manifest totals. `COUNT(nullable_column)` and scans requiring values for predicates, runtime filters, or other expressions retain normal column reads. Empty projection does not guarantee zero storage I/O.
 - Arrow large strings and large binary values are supported. Their types are inferred from the dataset schema. Unsigned integers widen without overflow: `uint8` → `SMALLINT`, `uint16` → `INT`, `uint32` → `BIGINT`, and `uint64` → `DECIMAL(20,0)`.
 - With `enable_decimal_v3=false`, decimal schemas must fit DecimalV2: at most 18 integer digits and 9 fractional digits. Larger schemas, including `uint64`, are rejected before scanning; use DecimalV3 to preserve their full range.
-- Scalar values, dates, timestamps, and lists are supported by the reader. Dates and timestamps retain UTC semantics, including fractional values before the Unix epoch. Unsupported schema conversions fail the query instead of dropping rows.
+- Scalar values, dates, timestamps, lists, and structs are supported by the reader. Dates and timestamps retain UTC semantics, including fractional values before the Unix epoch. Unsupported schema conversions fail the query instead of dropping rows.
 - The catalog is read-only. Local file URIs must be accessible at the same path on the FE and the BE selected for the scan.
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. By default, later queries discover fresh versions.
