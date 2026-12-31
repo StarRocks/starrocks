@@ -134,9 +134,6 @@ public class LDAPGroupProvider extends GroupProvider {
 
     @Override
     public void init() throws DdlException {
-<<<<<<< HEAD
-        scheduleTask = SCHEDULER.scheduleAtFixedRate(this::refreshGroups, 0, getLdapCacheRefreshInterval(), TimeUnit.SECONDS);
-=======
         // The checkpoint thread builds a throwaway copy of the metadata to write the next image. SCHEDULER is
         // shared by the whole FE and nothing destroys the providers of that copy, so a refresh scheduled here
         // would outlive the copy and keep querying the directory until the FE restarts - one more per checkpoint.
@@ -144,35 +141,14 @@ public class LDAPGroupProvider extends GroupProvider {
         if (GlobalStateMgr.isCheckpointThread()) {
             return;
         }
-        // A provider activated by ALTER has just loaded the whole directory synchronously in
-        // prepareForActivation(); starting the schedule at delay 0 would walk it again milliseconds later
-        // for nothing. Every other entry point (CREATE, replay, restart) arrives with a cold cache and
-        // does need that first refresh now.
-        long initialDelaySeconds = cacheWarmedByActivation ? getLdapCacheRefreshInterval() : 0;
-        scheduleTask = SCHEDULER.scheduleAtFixedRate(this::refreshGroups, initialDelaySeconds,
-                getLdapCacheRefreshInterval(), TimeUnit.SECONDS);
-    }
-
-    /**
-     * Forwards lookups to the outgoing instance until this one has loaded its own cache. Only the replay
-     * path calls it: the leader's ALTER has already run {@link #prepareForActivation()} by the time it
-     * publishes. If the outgoing instance is itself still bridging - two ALTERs replayed within one
-     * refresh interval - point at what it is serving from, so the bridge never targets an instance whose
-     * cache is still empty and never grows into a chain.
-     */
-    @Override
-    public void serveFromUntilWarm(GroupProvider previous) {
-        if (previous instanceof LDAPGroupProvider) {
-            LDAPGroupProvider outgoing = (LDAPGroupProvider) previous;
-            LDAPGroupProvider outgoingBridge = outgoing.servingUntilWarm;
-            this.servingUntilWarm = outgoingBridge != null ? outgoingBridge : outgoing;
-        }
->>>>>>> 5db6d8e ([BugFix] Stop leaking an LDAP group refresh task on every FE checkpoint (#87964))
+        scheduleTask = SCHEDULER.scheduleAtFixedRate(this::refreshGroups, 0, getLdapCacheRefreshInterval(), TimeUnit.SECONDS);
     }
 
     @Override
     public void destroy() {
-        scheduleTask.cancel(true);
+        if (scheduleTask != null) {
+            scheduleTask.cancel(true);
+        }
     }
 
     @Override
