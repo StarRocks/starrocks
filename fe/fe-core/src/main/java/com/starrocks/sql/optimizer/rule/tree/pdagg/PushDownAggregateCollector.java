@@ -398,6 +398,11 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
             return AggregatePushDownContext.EMPTY;
         }
 
+        if (Utils.isNullSupplyingChild(join.getJoinType(), child) &&
+                !context.aggregations.values().stream().allMatch(PushDownAggregateUtils::canPushToNullSupplyingChild)) {
+            return AggregatePushDownContext.EMPTY;
+        }
+
         // count over a join is N0*N1, unrecoverable from sum(cnt_left) and sum(cnt_right), so it must be
         // pushed to exactly one side. count(*)/count(col) has no aggregationsRefs to source-check above,
         // so without this strip both sides would otherwise accept it.

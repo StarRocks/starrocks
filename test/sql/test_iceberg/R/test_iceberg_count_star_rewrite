@@ -1,0 +1,61 @@
+-- name: test_iceberg_count_star_rewrite
+function: create_catalog("iceberg_cnt_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_cnt_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog iceberg_cnt_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table pos_t (id int, p string) partition by (p) properties ("format-version" = "2");
+-- result:
+-- !result
+insert into pos_t values (1, 'a'), (2, 'a'), (3, 'a'), (1, 'b'), (2, 'b'), (3, 'b');
+-- result:
+-- !result
+delete from pos_t where id = 1 and p = 'a';
+-- result:
+-- !result
+select count(*) from pos_t;
+-- result:
+5
+-- !result
+select p, count(*) from pos_t group by p order by p;
+-- result:
+a	2
+b	3
+-- !result
+select count(*) from pos_t where p = 'a';
+-- result:
+2
+-- !result
+create table cnt_t (id int, `count` string) partition by (`count`) properties ("format-version" = "2");
+-- result:
+-- !result
+insert into cnt_t values (1, 'a'), (1, 'b'), (2, 'b'), (3, 'b');
+-- result:
+-- !result
+select `count`, count(*) from cnt_t group by `count` having count(*) > 2;
+-- result:
+b	3
+-- !result
+select p, count(*) from pos_t group by p having count(*) > 2;
+-- result:
+b	3
+-- !result
+select count(*) from (select p, count(*) from pos_t group by p limit 1) t;
+-- result:
+1
+-- !result
+CLEANUP {
+set catalog default_catalog;
+drop table if exists iceberg_cnt_${uuid0}.db_${uuid0}.pos_t force;
+drop table if exists iceberg_cnt_${uuid0}.db_${uuid0}.cnt_t force;
+drop database if exists iceberg_cnt_${uuid0}.db_${uuid0};
+drop catalog if exists iceberg_cnt_${uuid0};
+} END CLEANUP

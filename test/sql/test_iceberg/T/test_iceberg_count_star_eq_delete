@@ -1,0 +1,42 @@
+-- name: test_iceberg_count_star_eq_delete
+-- count(*) grouped by partition columns on a table with equality deletes, whose read splits into a UNION of the files with
+-- and without them. The delete files are written by a hive table and registered with add_equality_delete_files.
+function: create_catalog("iceberg_cnt_eq_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+
+function: create_catalog("hive_cnt_eq_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+
+create database iceberg_cnt_eq_${uuid0}.db_${uuid0};
+function: create_hive_database("hive_cnt_eq_${uuid0}.hdb_${uuid0}")
+set catalog iceberg_cnt_eq_${uuid0};
+use db_${uuid0};
+
+create table eq_t (id int, v string, p string) partition by (p) properties ("format-version" = "2");
+insert into eq_t values (1, 'a1', 'a'), (2, 'a2', 'a'), (3, 'a3', 'a'), (4, 'a4', 'a');
+insert into eq_t values (1, 'b1', 'b'), (2, 'b2', 'b'), (3, 'b3', 'b');
+create table hive_cnt_eq_${uuid0}.hdb_${uuid0}.eq_t_deletes (id int, p string) partition by (p) properties ("location" = "${storage_root}/test_iceberg_count_star_eq_delete/${uuid0}/eq_t_deletes");
+insert into hive_cnt_eq_${uuid0}.hdb_${uuid0}.eq_t_deletes values (1, 'a'), (2, 'a');
+alter table eq_t execute add_equality_delete_files(location="${storage_root}/test_iceberg_count_star_eq_delete/${uuid0}/eq_t_deletes", file_format="parquet", equality_columns="id");
+insert into eq_t values (5, 'a5', 'a');
+
+-- expected: 6; (a, 3), (b, 3)
+select count(*) from eq_t;
+select p, count(*) from eq_t group by p order by p;
+select count(*) from eq_t where p = 'a';
+select p, count(*) from eq_t where p = 'a' group by p;
+set cbo_push_down_aggregate_mode = 1;
+select count(*) from eq_t;
+select p, count(*) from eq_t group by p order by p;
+select p, count(*) from eq_t where p = 'a' group by p;
+select a.p, count(*) from eq_t a join (select 'a' p union all select 'b') b on a.p = b.p group by a.p order by a.p;
+set cbo_push_down_aggregate_mode = 0;
+
+CLEANUP {
+set catalog default_catalog;
+drop table if exists iceberg_cnt_eq_${uuid0}.db_${uuid0}.eq_t force;
+drop table if exists hive_cnt_eq_${uuid0}.hdb_${uuid0}.eq_t_deletes force;
+drop database if exists iceberg_cnt_eq_${uuid0}.db_${uuid0};
+drop database if exists hive_cnt_eq_${uuid0}.hdb_${uuid0};
+drop catalog if exists iceberg_cnt_eq_${uuid0};
+drop catalog if exists hive_cnt_eq_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_count_star_eq_delete/${uuid0}/ > /dev/null
+} END CLEANUP
