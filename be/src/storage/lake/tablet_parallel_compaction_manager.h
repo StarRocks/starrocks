@@ -478,12 +478,13 @@ private:
     // Group small rowsets into SubtaskGroups
     // Each group contains multiple complete rowsets with total size <= target_bytes_per_subtask
     static std::vector<SubtaskGroup> _group_small_rowsets(std::vector<RowsetPtr> rowsets,
-                                                          int64_t target_bytes_per_subtask);
+                                                          int64_t target_bytes_per_subtask, bool is_pk_table);
 
     // Create SubtaskGroups from selected rowsets (main entry for all table types)
     // This handles both large rowset splitting and small rowset grouping
     std::vector<SubtaskGroup> _create_subtask_groups(int64_t tablet_id, std::vector<RowsetPtr> rowsets,
-                                                     int32_t max_parallel, int64_t max_bytes_per_subtask);
+                                                     int32_t max_parallel, int64_t max_bytes_per_subtask,
+                                                     bool is_pk_table);
 
     // UNSHARE must rewrite every selected shared rowset atomically. This planner
     // partitions the physical rowset/segment work without using sort-key ranges and
@@ -550,6 +551,7 @@ private:
     FRIEND_TEST(TabletParallelCompactionManagerTest, test_variant_tuple_to_olap_tuple);
     FRIEND_TEST(TabletParallelCompactionManagerTest, test_create_range_split_groups);
     FRIEND_TEST(TabletParallelCompactionManagerTest, test_group_small_rowsets_basic);
+    FRIEND_TEST(TabletParallelCompactionManagerTest, test_small_groups_do_not_cross_a_split_rowset_for_non_pk);
     FRIEND_TEST(TabletParallelCompactionManagerTest, test_group_small_rowsets_empty);
     FRIEND_TEST(TabletParallelCompactionManagerTest, test_group_small_rowsets_single_large);
     FRIEND_TEST(TabletParallelCompactionManagerLargeRowsetTest, test_is_large_rowset_next_compaction_offset);
