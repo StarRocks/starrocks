@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@
 #include "common/runtime_profile.h"
 #include "exec/aggregate/agg_profile.h"
 #include "exec/aggregator.h"
+#include "exec/pipeline/aggregate/aggregate_streaming_sink_operator.h"
 #include "exprs/column_ref.h"
 #include "exprs/expr_context.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -942,6 +944,88 @@ TEST_F(AggregatorStreamingSelectionTest, first_value_only_function_through_selec
     std::sort(values.begin(), values.end());
     const std::vector<std::pair<std::string, std::string>> expected{{"1", "10"}, {"2", "20"}, {"4", "40"}};
     EXPECT_EQ(expected, values);
+}
+
+// A NULL key first seen by the selection path is passed through like any other new key. Its group is created by the
+// chunk that is aggregated later, whose value any_value must take.
+TEST_F(AggregatorStreamingSelectionTest, first_null_key_through_selection) {
+    create_aggregator(_input_slots, {3}, {{"any_value", 4, TYPE_INT, true}}, false);
+    auto make = [](const std::vector<int32_t>& keys, const std::vector<uint8_t>& key_nulls,
+                   const std::vector<int32_t>& values, const std::vector<uint8_t>& value_nulls) {
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(NullableColumn::create(int_column_of(keys), null_column_of(key_nulls)), 3);
+        chunk->append_column(NullableColumn::create(int_column_of(values), null_column_of(value_nulls)), 4);
+        return chunk;
+    };
+    aggregate(make({1}, {0}, {10}, {0}));
+
+    auto result = aggregate_with_selection(make({1, 0}, {0, 1}, {11, 0}, {0, 1}));
+    EXPECT_EQ((std::vector<uint8_t>{0, 1}), selection());
+    ASSERT_EQ(1u, result->num_rows());
+    EXPECT_EQ((std::vector<std::string>{"NULL"}), rows_of(*result->get_column_by_slot_id(output_slot(0))));
+    EXPECT_EQ((std::vector<std::string>{"NULL"}), rows_of(*result->get_column_by_slot_id(output_slot(1))));
+
+    aggregate(make({0}, {1}, {99}, {0}));
+    _aggregator->set_ht_eos();
+    ChunkPtr groups = std::make_shared<Chunk>();
+    _aggregator->it_hash() = _aggregator->state_allocator().begin();
+    ASSERT_OK(_aggregator->convert_hash_map_to_chunk(16, &groups, true));
+    EXPECT_EQ((std::vector<std::string>{"1", "NULL"}), rows_of(*groups->get_column_by_slot_id(output_slot(0))));
+    EXPECT_EQ((std::vector<std::string>{"10", "99"}), rows_of(*groups->get_column_by_slot_id(output_slot(1))));
+}
+
+// The ADJUST state of AUTO looks the keys of a chunk up, then aggregates the whole chunk or passes it through. The
+// lookup must not create the group of a NULL key: any_value would skip its rows, or the table would output it empty.
+TEST_F(AggregatorStreamingSelectionTest, auto_adjust_first_null_key) {
+    auto make = [](const std::vector<int32_t>& keys, const std::vector<uint8_t>& key_nulls,
+                   const std::vector<int32_t>& values) {
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(NullableColumn::create(int_column_of(keys), null_column_of(key_nulls)), 3);
+        chunk->append_column(int_column_of(values), 7);
+        return chunk;
+    };
+    using Rows = std::vector<std::vector<std::string>>;
+    for (bool pass_through : {false, true}) {
+        SCOPED_TRACE(pass_through);
+        create_aggregator(_input_slots, {3}, {{"any_value", 7, TYPE_INT, false}}, false);
+        aggregate(make({1, 2}, {0, 0}, {10, 20}));
+
+        std::vector<RuntimeFilterBuildDescriptor*> no_runtime_filters;
+        pipeline::AggregateStreamingSinkOperatorFactory factory(1, 1, nullptr, no_runtime_filters);
+        pipeline::AggregateStreamingSinkOperator sink(&factory, 1, 1, 0, _aggregator);
+        sink._auto_state = AggrAutoState::ADJUST;
+        // 19 of the 20 rows have a known key, or none has one. The last key is NULL.
+        std::vector<int32_t> keys(20, 1);
+        std::vector<int32_t> values(20, 11);
+        std::vector<uint8_t> key_nulls(20, 0);
+        if (pass_through) {
+            std::iota(keys.begin(), keys.end(), 100);
+        }
+        key_nulls.back() = 1;
+        values.back() = 99;
+        ASSERT_OK(sink.push_chunk(_state.get(), make(keys, key_nulls, values)));
+
+        ASSERT_EQ(pass_through, !_aggregator->is_chunk_buffer_empty());
+        if (pass_through) {
+            EXPECT_EQ(20, _aggregator->poll_chunk_buffer()->num_rows());
+        }
+        _aggregator->set_ht_eos();
+        ChunkPtr groups = std::make_shared<Chunk>();
+        _aggregator->it_hash() = _aggregator->state_allocator().begin();
+        ASSERT_OK(_aggregator->convert_hash_map_to_chunk(16, &groups, true));
+        Rows rows;
+        for (size_t i = 0; i < groups->num_rows(); i++) {
+            rows.push_back({groups->get_column_by_slot_id(output_slot(0))->debug_item(i),
+                            groups->get_column_by_slot_id(output_slot(1))->debug_item(i)});
+        }
+        std::sort(rows.begin(), rows.end());
+        Rows expected{{"1", "10"}, {"2", "20"}};
+        if (!pass_through) {
+            expected.push_back({"NULL", "99"});
+        }
+        EXPECT_EQ(expected, rows);
+        close_aggregator();
+    }
 }
 
 } // namespace starrocks
