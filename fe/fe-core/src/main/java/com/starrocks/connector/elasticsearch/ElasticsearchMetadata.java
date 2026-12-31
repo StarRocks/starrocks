@@ -25,6 +25,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -82,9 +83,10 @@ public class ElasticsearchMetadata
                                     String tableName, String dbName, String catalogName) {
         try {
             List<Column> columns = EsUtil.convertColumnSchema(esRestClient, tableName);
-            properties.put(EsTable.KEY_INDEX, tableName);
+            Map<String, String> tableProperties = new HashMap<>(properties);
+            tableProperties.put(EsTable.KEY_INDEX, tableName);
             EsTable esTable = new EsTable(CONNECTOR_ID_GENERATOR.getNextId().asInt(),
-                    catalogName, dbName, tableName, columns, properties, new SinglePartitionInfo());
+                    catalogName, dbName, tableName, columns, tableProperties, new SinglePartitionInfo());
             esTable.setComment("created by external es catalog");
             esTable.syncTableMetaData(esRestClient);
             return esTable;
