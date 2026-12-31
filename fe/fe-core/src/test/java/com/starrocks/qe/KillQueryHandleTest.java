@@ -14,6 +14,8 @@
 
 package com.starrocks.qe;
 
+import com.starrocks.authorization.AccessDeniedException;
+import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.util.UUIDUtil;
@@ -22,6 +24,7 @@ import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
 import com.starrocks.service.ExecuteEnv;
+import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.system.Frontend;
 import com.starrocks.thrift.TMasterOpResult;
@@ -36,6 +39,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.xnio.StreamConnection;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class KillQueryHandleTest {
 
@@ -213,6 +218,103 @@ public class KillQueryHandleTest {
         Assertions.assertEquals(QueryState.MysqlStateType.OK, ctx.getState().getStateType());
 
         ExecuteEnv.getInstance().getScheduler().unregisterConnection(ctx1);
+    }
+
+    // The statement of the target connection is running on the leader. KILL CONNECTION has to cancel it there and also
+    // close the connection, which only this FE holds.
+    @Test
+    public void testKillConnectionWithForwardedStatement(@Mocked StreamConnection connection) throws Exception {
+        AtomicInteger forwarded = mockForwardToLeader(QueryState.MysqlStateType.OK);
+        ConnectContext victim = prepareConnectContext(connection);
+        victim.incPendingForwardRequest();
+        try {
+            ConnectContext ctx = executeKill("kill connection " + victim.getConnectionId());
+            Assertions.assertEquals(QueryState.MysqlStateType.OK, ctx.getState().getStateType());
+            Assertions.assertEquals(1, forwarded.get());
+            Assertions.assertTrue(victim.isKilled());
+        } finally {
+            ExecuteEnv.getInstance().getScheduler().unregisterConnection(victim);
+        }
+    }
+
+    // The leader does not know the connection any more when the forwarded statement has just finished.
+    @Test
+    public void testKillConnectionWhenLeaderAnswersError(@Mocked StreamConnection connection) throws Exception {
+        AtomicInteger forwarded = mockForwardToLeader(QueryState.MysqlStateType.ERR);
+        ConnectContext victim = prepareConnectContext(connection);
+        victim.incPendingForwardRequest();
+        try {
+            ConnectContext ctx = executeKill("kill " + victim.getConnectionId());
+            Assertions.assertEquals(QueryState.MysqlStateType.OK, ctx.getState().getStateType());
+            Assertions.assertEquals("", ctx.getState().getErrorMessage());
+            Assertions.assertEquals(1, forwarded.get());
+            Assertions.assertTrue(victim.isKilled());
+        } finally {
+            ExecuteEnv.getInstance().getScheduler().unregisterConnection(victim);
+        }
+    }
+
+    @Test
+    public void testKillQueryWithForwardedStatementKeepsConnection(@Mocked StreamConnection connection)
+            throws Exception {
+        AtomicInteger forwarded = mockForwardToLeader(QueryState.MysqlStateType.OK);
+        ConnectContext victim = prepareConnectContext(connection);
+        victim.incPendingForwardRequest();
+        try {
+            ConnectContext ctx = executeKill("kill query " + victim.getConnectionId());
+            Assertions.assertEquals(QueryState.MysqlStateType.OK, ctx.getState().getStateType());
+            Assertions.assertEquals(1, forwarded.get());
+            Assertions.assertFalse(victim.isKilled());
+        } finally {
+            ExecuteEnv.getInstance().getScheduler().unregisterConnection(victim);
+        }
+    }
+
+    @Test
+    public void testKillConnectionWithForwardedStatementNeedsPrivilege(@Mocked StreamConnection connection)
+            throws Exception {
+        AtomicInteger forwarded = mockForwardToLeader(QueryState.MysqlStateType.OK);
+        new MockUp<Authorizer>() {
+            @Mock
+            public void checkSystemAction(ConnectContext context, PrivilegeType privilegeType)
+                    throws AccessDeniedException {
+                throw new AccessDeniedException();
+            }
+        };
+        ConnectContext victim = prepareConnectContext(connection);
+        victim.setQualifiedUser("someone_else");
+        victim.incPendingForwardRequest();
+        try {
+            ConnectContext ctx = executeKill("kill connection " + victim.getConnectionId());
+            Assertions.assertEquals(QueryState.MysqlStateType.ERR, ctx.getState().getStateType());
+            Assertions.assertEquals(0, forwarded.get());
+            Assertions.assertFalse(victim.isKilled());
+        } finally {
+            ExecuteEnv.getInstance().getScheduler().unregisterConnection(victim);
+        }
+    }
+
+    private AtomicInteger mockForwardToLeader(QueryState.MysqlStateType leaderState) {
+        AtomicInteger forwarded = new AtomicInteger();
+        new MockUp<LeaderOpExecutor>() {
+            @Mock
+            public void execute() {
+                forwarded.incrementAndGet();
+                if (leaderState == QueryState.MysqlStateType.ERR) {
+                    connectContext.getState().setError("Unknown thread id: 1");
+                } else {
+                    connectContext.getState().setOk();
+                }
+            }
+        };
+        return forwarded;
+    }
+
+    private ConnectContext executeKill(String sql) throws Exception {
+        ConnectContext ctx = starRocksAssert.getCtx();
+        ctx.getState().reset();
+        new StmtExecutor(ctx, UtFrameUtils.parseStmtWithNewParser(sql, ctx)).execute();
+        return ctx;
     }
 
     private ConnectContext prepareConnectContext(StreamConnection connection) {
