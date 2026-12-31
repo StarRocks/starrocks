@@ -585,8 +585,7 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
                 // Each task writes only its own per_seg_* element.
                 runner.run([&, i]() {
                     uint32_t idx = i - batch_start;
-                    auto st = state.load_segment(i, params, base_version, true /*resolve conflict*/,
-                                                 false /*no need lock*/);
+                    auto st = state.load_segment(i, params, base_version, false /*no need lock*/);
                     _update_state_cache.update_object_size(state_entry, state.memory_usage());
                     if (st.ok()) {
                         st = state.rewrite_segment(i, txn_id, params, &per_seg_replace[idx], &per_seg_orphans[idx]);
@@ -619,8 +618,7 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
 
             if (!use_parallel_partial_update || batch_end - batch_start <= 1) {
                 // Serial path: load + rewrite inline.
-                RETURN_IF_ERROR(state.load_segment(local_id, params, base_version, true /*resolve conflict*/,
-                                                   false /*no need lock*/));
+                RETURN_IF_ERROR(state.load_segment(local_id, params, base_version, false /*no need lock*/));
                 _update_state_cache.update_object_size(state_entry, state.memory_usage());
                 RETURN_IF_ERROR(state.rewrite_segment(local_id, txn_id, params, &replace_segments, &orphan_files));
                 // Under the same rssid _do_update() gives this segment's rows (global_segment_id): in a
