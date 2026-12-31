@@ -14,6 +14,7 @@
 
 package com.starrocks.lake;
 
+import com.google.common.collect.Collections2;
 import com.google.common.collect.Lists;
 import com.staros.client.StarClientException;
 import com.staros.proto.FilePathInfo;
@@ -90,6 +91,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -1359,6 +1361,113 @@ public class StarMgrMetaSyncerTest {
         Assertions.assertEquals(4, shards.size());
 
         table.setId(oldTblId);
+    }
+
+    private static MaterializedIndex newIndex(long indexId, long shardGroupId, long... tabletIds) {
+        MaterializedIndex index = new MaterializedIndex(indexId, MaterializedIndex.IndexState.NORMAL, shardGroupId);
+        for (long tabletId : tabletIds) {
+            index.addTablet(new LakeTablet(tabletId), null, false);
+        }
+        return index;
+    }
+
+    // A physical partition that returns its indexes in exactly the given order.
+    private static PhysicalPartition newPhysicalPartition(long id, MaterializedIndex... indexes) {
+        return new PhysicalPartition(id, 100L, indexes[0]) {
+            @Override
+            public List<MaterializedIndex> getAllMaterializedIndices(MaterializedIndex.IndexExtState extState) {
+                return Lists.newArrayList(indexes);
+            }
+        };
+    }
+
+    // Syncs a table with the given physical partitions against the given StarMgr shard groups. Checks which shards are
+    // deleted, and that each shard group is listed exactly once.
+    private void syncAndCheckDeletedShards(Set<Long> expectedDeletedShards, Map<Long, List<Long>> groupToShards,
+                                           PhysicalPartition... physicalPartitions) throws Exception {
+        long dbId = 100L;
+        long tableId = 1000L;
+        Database db = new Database(dbId, "db");
+        OlapTable table = new LakeTable(tableId, "table", new ArrayList<>(), KeysType.PRIMARY_KEYS,
+                new PartitionInfo(PartitionType.RANGE), new HashDistributionInfo());
+        Partition partition = new Partition(100L, "p", new HashDistributionInfo()) {
+            @Override
+            public Collection<PhysicalPartition> getSubPartitions() {
+                return Lists.newArrayList(physicalPartitions);
+            }
+        };
+
+        new Expectations(localMetastore) {{
+                localMetastore.getTable(dbId, tableId);
+                minTimes = 0;
+                result = table;
+
+                localMetastore.getAllPartitionsIncludeRecycleBin((OlapTable) any);
+                minTimes = 0;
+                result = Lists.newArrayList(partition);
+            }};
+
+        List<Long> listedGroups = new ArrayList<>();
+        Set<Long> deletedShards = new HashSet<>();
+        new MockUp<StarOSAgent>() {
+            @Mock
+            public List<Long> listShard(long groupId) {
+                listedGroups.add(groupId);
+                return groupToShards.get(groupId);
+            }
+
+            @Mock
+            public void deleteShards(Set<Long> shardIds) {
+                deletedShards.addAll(shardIds);
+            }
+        };
+
+        boolean changed = starMgrMetaSyncer.syncTableMetaInternal(db, table, false);
+
+        Assertions.assertEquals(expectedDeletedShards, deletedShards);
+        Assertions.assertEquals(!expectedDeletedShards.isEmpty(), changed);
+        Collections.sort(listedGroups);
+        Assertions.assertEquals(new ArrayList<>(new TreeMap<>(groupToShards).keySet()), listedGroups);
+    }
+
+    // A superseded split parent can stay on the partition after its shards are gone from StarMgr, e.g. when a split
+    // finished by a version that removed the parent at once is replayed. The live children must survive whichever
+    // index is visited first.
+    @Test
+    public void testSyncTableMetaKeepsSplitChildrenWhenParentShardsAreGone() throws Exception {
+        MaterializedIndex parent = newIndex(300L, 200L, 1L);
+        MaterializedIndex children = newIndex(301L, 200L, 11L, 12L);
+        Map<Long, List<Long>> groupToShards = Map.of(200L, List.of(11L, 12L));
+
+        syncAndCheckDeletedShards(Set.of(), groupToShards, newPhysicalPartition(101L, parent, children));
+        syncAndCheckDeletedShards(Set.of(), groupToShards, newPhysicalPartition(101L, children, parent));
+    }
+
+    @Test
+    public void testSyncTableMetaKeepsChildrenOfRepeatedSplits() throws Exception {
+        MaterializedIndex first = newIndex(300L, 200L, 1L);
+        MaterializedIndex second = newIndex(301L, 200L, 11L, 12L);
+        MaterializedIndex latest = newIndex(302L, 200L, 21L, 22L, 23L);
+
+        for (List<MaterializedIndex> order : Collections2.permutations(List.of(first, second, latest))) {
+            PhysicalPartition partition = newPhysicalPartition(101L, order.toArray(new MaterializedIndex[0]));
+            syncAndCheckDeletedShards(Set.of(), Map.of(200L, List.of(21L, 22L, 23L)), partition);
+            // 99 is not on any index, so it is still reclaimed.
+            syncAndCheckDeletedShards(Set.of(99L), Map.of(200L, List.of(21L, 22L, 23L, 99L)), partition);
+        }
+    }
+
+    // Physical partitions of one logical partition share a shard group; other groups are handled independently.
+    @Test
+    public void testSyncTableMetaKeepsSplitChildrenAcrossPhysicalPartitions() throws Exception {
+        PhysicalPartition split = newPhysicalPartition(101L, newIndex(301L, 200L, 11L, 12L), newIndex(300L, 200L, 1L));
+        PhysicalPartition gone = newPhysicalPartition(102L, newIndex(300L, 200L, 2L));
+        PhysicalPartition otherGroup = newPhysicalPartition(103L, newIndex(300L, 201L, 3L));
+
+        for (List<PhysicalPartition> order : Collections2.permutations(List.of(split, gone, otherGroup))) {
+            syncAndCheckDeletedShards(Set.of(98L), Map.of(200L, List.of(11L, 12L), 201L, List.of(3L, 98L)),
+                    order.toArray(new PhysicalPartition[0]));
+        }
     }
 
     @Test
