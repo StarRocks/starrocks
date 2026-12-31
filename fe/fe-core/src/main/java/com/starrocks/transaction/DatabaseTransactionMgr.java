@@ -476,8 +476,8 @@ public class DatabaseTransactionMgr {
      * 1. validate whether `Load` is cancelled
      * 2. validate whether `Table` is deleted
      * 3. validate replicas consistency
-     * 4. update transaction state version
-     * 5. persistent transactionState
+     * 4. update transaction state version, in a copy of the transaction state
+     * 5. persist the copy, then apply it to the transaction state
      * 6. update nextVersion because of the failure of persistent transaction resulting in error version
      *
      * @param transactionId transactionId
@@ -543,11 +543,30 @@ public class DatabaseTransactionMgr {
 
             Span unprotectedCommitSpan = TraceManager.startSpan("unprotectedCommitPreparedTransaction", txnSpan);
 
-            writeLock();
             try {
-                txnOperated = unprotectedCommitPreparedTransaction(transactionState, db);
+                // The transaction stays PREPARED until its commit is journaled. Were it COMMITTED before, it could be
+                // published, or reported to a retry as committed, and still be lost if this FE dies before the write ends:
+                // the next leader does not know the commit and gives its versions to other transactions.
+                TransactionState committedState = transactionState.copyForCommit();
+                boolean versionsAssigned;
+                writeLock();
+                try {
+                    versionsAssigned = unprotectedCommitPreparedTransaction(committedState, db);
+                } finally {
+                    writeUnlock();
+                }
+                if (versionsAssigned) {
+                    persistTxnStateInTxnLevelLock(committedState);
+                    writeLock();
+                    try {
+                        transactionState.applyCommit(committedState);
+                        unprotectUpsertTransactionState(transactionState);
+                    } finally {
+                        writeUnlock();
+                    }
+                    txnOperated = true;
+                }
             } finally {
-                writeUnlock();
                 int numPartitions = 0;
                 for (Map.Entry<Long, TableCommitInfo> entry : transactionState.getIdToTableCommitInfos().entrySet()) {
                     numPartitions += entry.getValue().getIdToPartitionCommitInfo().size();
@@ -565,7 +584,6 @@ public class DatabaseTransactionMgr {
                 return null;
             }
 
-            persistTxnStateInTxnLevelLock(transactionState);
             // the commit went through, so the rows of the tablets it skipped are lost now
             TxnStateLogUtils.logIgnoredTablets(transactionState);
 
@@ -634,11 +652,6 @@ public class DatabaseTransactionMgr {
             throw new TransactionNotFoundException(transactionId);
         }
 
-        // update transaction state extra if exists
-        if (txnCommitAttachment != null) {
-            transactionState.setTxnCommitAttachment(txnCommitAttachment);
-        }
-
         transactionState.writeLock();
         boolean txnOperated = false;
         try {
@@ -647,6 +660,11 @@ public class DatabaseTransactionMgr {
             writeLock();
             try {
                 txnOperated = unprotectAbortTransaction(transactionId, abortPrepared, reason);
+                // Update the attachment only now: an abort that is refused, because a commit was being journaled when it
+                // arrived, must not replace the attachment that the callbacks of that commit read.
+                if (txnOperated && txnCommitAttachment != null) {
+                    transactionState.setTxnCommitAttachment(txnCommitAttachment);
+                }
             } finally {
                 writeUnlock();
                 try {
@@ -1580,6 +1598,8 @@ public class DatabaseTransactionMgr {
         }
         // commit timestamps needs to be strictly monotonically increasing
         long commitTs = Math.max(System.currentTimeMillis(), maxCommitTs + 1);
+        // reserve it: a commit on other tables may get here before this one is journaled and applied
+        maxCommitTs = commitTs;
         transactionState.setCommitTime(commitTs);
         // update transaction state version
         transactionState.setTransactionStatus(TransactionStatus.COMMITTED);
@@ -1688,9 +1708,6 @@ public class DatabaseTransactionMgr {
                 }
             }
         }
-
-        // persist transactionState
-        unprotectUpsertTransactionState(transactionState);
         return true;
     }
 

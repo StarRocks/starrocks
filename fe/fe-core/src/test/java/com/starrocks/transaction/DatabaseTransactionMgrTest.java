@@ -57,6 +57,7 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ExceptionChecker;
+import com.starrocks.common.LabelAlreadyUsedException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -67,13 +68,16 @@ import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.journal.SerializeException;
 import com.starrocks.lake.compaction.CompactionMgr;
+import com.starrocks.load.OlapDeleteJob;
 import com.starrocks.load.loadv2.ManualLoadTxnCommitAttachment;
 import com.starrocks.load.routineload.KafkaProgress;
 import com.starrocks.load.routineload.KafkaRoutineLoadJob;
 import com.starrocks.load.routineload.KafkaTaskInfo;
 import com.starrocks.load.routineload.RLTaskTxnCommitAttachment;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.persist.EditLog;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.replication.ReplicationTxnCommitAttachment;
 import com.starrocks.server.GlobalStateMgr;
@@ -108,6 +112,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -1949,6 +1954,203 @@ public class DatabaseTransactionMgrTest {
         assertEquals(0, slaveDbTransMgr.getFinishedTxnNums());
         assertNull(slaveDbTransMgr.getTransactionState(txnId1));
         assertNull(slaveDbTransMgr.unprotectedGetTxnIdsByLabel(GlobalStateMgrTestUtil.testTxnLable1));
+    }
+
+    private long beginTxnOnTable1(String label) throws StarRocksException {
+        return masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), label, transactionSource,
+                TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+    }
+
+    private void commitTxnOnTable1(long txnId) throws StarRocksException {
+        masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, buildTabletCommitInfoList(),
+                Lists.newArrayList(), null);
+    }
+
+    // What the three queries of PublishVersionDaemon return.
+    private record PublishCandidates(List<Long> committed, List<Long> withoutDependency, List<List<Long>> batches) {
+        static PublishCandidates of(GlobalTransactionMgr mgr) {
+            return new PublishCandidates(
+                    mgr.getReadyToPublishTransactions(false).stream().map(TransactionState::getTransactionId).toList(),
+                    mgr.getReadyToPublishTransactions(true).stream().map(TransactionState::getTransactionId).toList(),
+                    mgr.getReadyPublishTransactionsBatch().stream().map(TransactionStateBatch::getTxnIds).toList());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCommitIsJournaledBeforeItCanBePublished(boolean multiTableBatch) throws Exception {
+        boolean oldNewPublishMechanism = Config.enable_new_publish_mechanism;
+        boolean oldBatchPublishMultiTable = Config.lake_enable_batch_publish_multi_table;
+        // maintain the transaction graph, as shared-data mode does
+        Config.enable_new_publish_mechanism = true;
+        Config.lake_enable_batch_publish_multi_table = multiTableBatch;
+        try {
+            // only the two transactions of this test are left to publish
+            for (TransactionState txn : masterTransMgr.getReadyToPublishTransactions(false)) {
+                masterTransMgr.finishTransaction(GlobalStateMgrTestUtil.testDbId1, txn.getTransactionId(), null);
+            }
+            // setUp gives all tests the same graph
+            Deencapsulation.setField(masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1),
+                    "transactionGraph", new TransactionGraph());
+            Map<Long, PublishCandidates> whileJournaling = new HashMap<>();
+            Map<Long, String> journal = new HashMap<>();
+            new MockUp<EditLog>() {
+                @Mock
+                public void logInsertTransactionState(TransactionState txn) {
+                    if (txn.getTransactionStatus() == TransactionStatus.COMMITTED) {
+                        whileJournaling.put(txn.getTransactionId(), PublishCandidates.of(masterTransMgr));
+                        journal.put(txn.getTransactionId(), GsonUtils.GSON.toJson(txn));
+                    }
+                }
+            };
+            long txnA = beginTxnOnTable1("publish_after_journal_a");
+            long txnB = beginTxnOnTable1("publish_after_journal_b");
+
+            commitTxnOnTable1(txnA);
+            assertEquals(new PublishCandidates(List.of(), List.of(), List.of()), whileJournaling.get(txnA));
+            PublishCandidates onlyA = new PublishCandidates(List.of(txnA), List.of(txnA), List.of(List.of(txnA)));
+            assertEquals(onlyA, PublishCandidates.of(masterTransMgr));
+
+            commitTxnOnTable1(txnB);
+            assertEquals(onlyA, whileJournaling.get(txnB));
+            PublishCandidates both = new PublishCandidates(List.of(txnA, txnB), List.of(txnA), List.of(List.of(txnA, txnB)));
+            assertEquals(both, PublishCandidates.of(masterTransMgr));
+
+            // the next leader has only what was journaled
+            FakeGlobalStateMgr.setGlobalStateMgr(slaveGlobalStateMgr);
+            for (long txnId : List.of(txnA, txnB)) {
+                slaveTransMgr.replayUpsertTransactionState(
+                        GsonUtils.GSON.fromJson(journal.get(txnId), TransactionState.class));
+            }
+            assertEquals(both, PublishCandidates.of(slaveTransMgr));
+        } finally {
+            Config.enable_new_publish_mechanism = oldNewPublishMechanism;
+            Config.lake_enable_batch_publish_multi_table = oldBatchPublishMultiTable;
+        }
+    }
+
+    @Test
+    public void testCommitIsJournaledBeforeItIsReported() throws Exception {
+        String label = "report_after_journal";
+        long txnId = beginTxnOnTable1(label);
+        long callbackId = 20120L;
+        AtomicInteger committedCallbacks = new AtomicInteger();
+        masterTransMgr.getCallbackFactory().addCallback(new AbstractTxnStateChangeCallback() {
+            @Override
+            public long getId() {
+                return callbackId;
+            }
+
+            @Override
+            public void afterCommitted(TransactionState txnState, boolean txnOperated) {
+                assertTrue(txnOperated);
+                committedCallbacks.incrementAndGet();
+            }
+        });
+        masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, txnId).addCallbackId(callbackId);
+        // A client that lost the reply sends the load again with the same label. FINISHED tells it that the load succeeded.
+        AtomicReference<String> statusForRetry = new AtomicReference<>();
+        AtomicInteger callbacksWhileJournaling = new AtomicInteger(-1);
+        new MockUp<EditLog>() {
+            @Mock
+            public void logInsertTransactionState(TransactionState txn) {
+                if (txn.getTransactionStatus() == TransactionStatus.COMMITTED) {
+                    statusForRetry.set(assertThrows(LabelAlreadyUsedException.class,
+                            () -> beginTxnOnTable1(label)).getJobStatus());
+                    callbacksWhileJournaling.set(committedCallbacks.get());
+                }
+            }
+        };
+
+        commitTxnOnTable1(txnId);
+
+        assertEquals("RUNNING", statusForRetry.get());
+        assertEquals(0, callbacksWhileJournaling.get());
+        assertEquals("FINISHED",
+                assertThrows(LabelAlreadyUsedException.class, () -> beginTxnOnTable1(label)).getJobStatus());
+        assertEquals(1, committedCallbacks.get());
+    }
+
+    @Test
+    public void testCommitCanBeRetriedAfterItWasNotJournaled() throws Exception {
+        AtomicBoolean failing = new AtomicBoolean(true);
+        new MockUp<EditLog>() {
+            @Mock
+            public void logInsertTransactionState(TransactionState txn) {
+                if (failing.get() && txn.getTransactionStatus() == TransactionStatus.COMMITTED) {
+                    throw new SerializeException("injected failure");
+                }
+            }
+        };
+        PhysicalPartition partition = hasDeleteTable().getPartition(GlobalStateMgrTestUtil.testPartition1)
+                .getDefaultPhysicalPartition();
+        long nextVersion = partition.getNextVersion();
+        long txnId = beginTxnOnTable1("retry_after_failed_journal");
+        DatabaseTransactionMgr dbTransMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        TransactionState txn = dbTransMgr.getTransactionState(txnId);
+
+        assertThrows(SerializeException.class, () -> commitTxnOnTable1(txnId));
+        assertEquals(TransactionStatus.PREPARED, txn.getTransactionStatus());
+        assertEquals(-1, txn.getCommitTime());
+        assertFalse(masterTransMgr.getReadyToPublishTransactions(false).contains(txn));
+        assertEquals(nextVersion, partition.getNextVersion());
+
+        failing.set(false);
+        dbTransMgr.commitPreparedTransaction(txnId);
+        assertEquals(TransactionStatus.COMMITTED, txn.getTransactionStatus());
+        assertEquals(nextVersion, txn.getTableCommitInfo(GlobalStateMgrTestUtil.testTableId1)
+                .getPartitionCommitInfo(partition.getId()).getVersion());
+        assertTrue(masterTransMgr.getReadyToPublishTransactions(false).contains(txn));
+        assertEquals(nextVersion + 1, partition.getNextVersion());
+    }
+
+    @Test
+    public void testCommitTimeIsReservedWhileJournaling() throws Exception {
+        DatabaseTransactionMgr dbTransMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        // ahead of the clock, so that the last commit time alone decides the next one
+        long lastCommitTime = System.currentTimeMillis() + 3600_000L;
+        Deencapsulation.setField(dbTransMgr, "maxCommitTs", lastCommitTime);
+        long txnA = beginTxnOnTable1("reserve_commit_time_a");
+        long txnB = beginTxnOnTable1("reserve_commit_time_b");
+        new MockUp<EditLog>() {
+            @Mock
+            public void logInsertTransactionState(TransactionState txn) throws StarRocksException {
+                if (txn.getTransactionId() == txnA && txn.getTransactionStatus() == TransactionStatus.COMMITTED) {
+                    // stands for a commit on other tables, which the table locks of txnA do not hold back
+                    commitTxnOnTable1(txnB);
+                }
+            }
+        };
+
+        commitTxnOnTable1(txnA);
+
+        assertEquals(lastCommitTime + 1, dbTransMgr.getTransactionState(txnA).getCommitTime());
+        assertEquals(lastCommitTime + 2, dbTransMgr.getTransactionState(txnB).getCommitTime());
+    }
+
+    // The timeout checker, or a backend that got no reply to its commit, can abort a transaction whose commit is being
+    // journaled. The abort waits for the commit and is then refused.
+    @Test
+    public void testRefusedAbortLeavesCommittedTxnAlone() throws Exception {
+        long dbId = GlobalStateMgrTestUtil.testDbId1;
+        long tableId = GlobalStateMgrTestUtil.testTableId1;
+        long jobId = 20130L;
+        String label = "refused_abort";
+        long txnId = masterTransMgr.beginTransaction(dbId, Lists.newArrayList(tableId), label, null, transactionSource,
+                TransactionState.LoadJobSourceType.DELETE, jobId, Config.stream_load_default_timeout_second);
+        OlapDeleteJob deleteJob = new OlapDeleteJob(jobId, txnId, label, new HashMap<>(), null);
+        masterTransMgr.getCallbackFactory().addCallback(deleteJob);
+        TxnCommitAttachment attachment = new RLTaskTxnCommitAttachment();
+        masterTransMgr.commitTransaction(dbId, txnId, buildTabletCommitInfoList(), Lists.newArrayList(), attachment);
+
+        DatabaseTransactionMgr dbTransMgr = masterTransMgr.getDatabaseTransactionMgr(dbId);
+        assertThrows(TransactionAlreadyCommitException.class,
+                () -> dbTransMgr.abortTransaction(txnId, "refused", new RLTaskTxnCommitAttachment()));
+
+        Assertions.assertSame(attachment, dbTransMgr.getTransactionState(txnId).getTxnCommitAttachment());
+        // the job records the DELETE when the transaction becomes visible
+        Assertions.assertSame(deleteJob, masterTransMgr.getCallbackFactory().getCallback(jobId));
     }
 
     // main carries a TransactionState copy constructor that this branch does not have. A replayed edit

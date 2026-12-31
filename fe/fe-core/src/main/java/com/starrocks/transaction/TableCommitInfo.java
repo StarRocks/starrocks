@@ -56,10 +56,11 @@ public class TableCommitInfo implements Writable {
         idToPartitionCommitInfo = Maps.newHashMap();
     }
 
-
-
-
-
+    TableCommitInfo copyForCommit() {
+        TableCommitInfo copy = new TableCommitInfo(tableId);
+        idToPartitionCommitInfo.values().forEach(info -> copy.addPartitionCommitInfo(info.copyForCommit()));
+        return copy;
+    }
 
     public long getTableId() {
         return tableId;

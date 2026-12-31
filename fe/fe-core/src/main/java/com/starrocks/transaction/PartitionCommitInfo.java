@@ -46,7 +46,7 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 
-public class PartitionCommitInfo implements Writable {
+public class PartitionCommitInfo implements Writable, Cloneable {
 
     @SerializedName(value = "partitionId")
     private long physicalPartitionId;
@@ -139,6 +139,15 @@ public class PartitionCommitInfo implements Writable {
         this.invalidDictCacheColumns = invalidDictCacheColumns;
         this.validDictCacheColumns = validDictCacheColumns;
         this.dictCollectedVersions = dictCollectedVersions;
+    }
+
+    // A commit changes only primitive fields, so the copy can share the collections.
+    PartitionCommitInfo copyForCommit() {
+        try {
+            return (PartitionCommitInfo) super.clone();
+        } catch (CloneNotSupportedException e) {
+            throw new AssertionError(e);
+        }
     }
 
     public void setVersionTime(long time) {
