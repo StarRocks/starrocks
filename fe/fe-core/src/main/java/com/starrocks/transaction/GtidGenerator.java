@@ -16,30 +16,17 @@ package com.starrocks.transaction;
 
 import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
-<<<<<<< HEAD
-import com.starrocks.server.GlobalStateMgr;
-=======
-import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
-import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.image.ImageWriterV3;
 import com.starrocks.persist.image.SectionId;
 import com.starrocks.persist.image.SectionLoader;
 import com.starrocks.persist.image.SectionReader;
 import com.starrocks.persist.image.SectionWriter;
-import com.starrocks.persist.metablock.SRMetaBlockEOFException;
-import com.starrocks.persist.metablock.SRMetaBlockException;
-import com.starrocks.persist.metablock.SRMetaBlockID;
-import com.starrocks.persist.metablock.SRMetaBlockReader;
-import com.starrocks.persist.metablock.SRMetaBlockWriter;
 import com.starrocks.persist.proto.GtidGeneratorPB;
 import com.starrocks.server.GlobalStateMgr;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.List;
->>>>>>> 21d700c ([Enhancement] Persist FE transactions, compaction, delete and insert overwrite with protobuf (#88899))
 
 public class GtidGenerator {
     // |-- 1bit --|-- 42bit --|-- 8bit --|-- 13bit --|
@@ -107,12 +94,11 @@ public class GtidGenerator {
     protected long timeGen() {
         return System.currentTimeMillis();
     }
-<<<<<<< HEAD
-=======
 
     public void save(ImageWriterV3 imageWriter) throws IOException {
         try (SectionWriter writer = imageWriter.beginSection(SectionId.GTID_GENERATOR)) {
-            writer.writeManager(GtidGeneratorPB.newBuilder().setBatchEndGtid(getBatchEndGtid()).build());
+            // This branch has no batch reservation; persist the last issued GTID as the consumed bound.
+            writer.writeManager(GtidGeneratorPB.newBuilder().setBatchEndGtid(lastGtid()).build());
         }
     }
 
@@ -123,55 +109,7 @@ public class GtidGenerator {
     private void load(SectionReader reader) throws IOException {
         GtidGeneratorPB state = reader.readManager(GtidGeneratorPB.parser());
         if (state.hasBatchEndGtid()) {
-            init(state.getBatchEndGtid());
+            setLastGtid(state.getBatchEndGtid());
         }
     }
-
-    /**
-     * Persist {@code newBatchEndGtid} then apply it on success. Leader apply only advances the
-     * batch end; it must not call {@link #init} or the in-flight sequence would be wiped.
-     */
-    protected void persistBatchEndGtid(long newBatchEndGtid) {
-        GlobalStateMgr.getCurrentState().getEditLog().logSaveGtid(newBatchEndGtid, wal -> {
-            applyBatchEndGtid(newBatchEndGtid);
-        });
-    }
-
-    protected void applyBatchEndGtid(long incoming) {
-        if (incoming > batchEndGtid) {
-            batchEndGtid = incoming;
-        }
-    }
-
-    static long nextBatchEndGtid(long timestamp) {
-        // Last gtid this generator can issue in [timestamp, timestamp + W).
-        // Not getGtid(timestamp + W) - 1: subtracting 1 fills the cluster bits, which this
-        // generator never sets.
-        long window = batchWindowMs();
-        if (timestamp < EPOCH || timestamp > MAX_TIMESTAMP) {
-            throw new IllegalStateException("Timestamp overflow");
-        }
-        long remaining = MAX_TIMESTAMP - timestamp + 1L;
-        if (window > remaining) {
-            throw new IllegalStateException(
-                    "gtid_batch_window_ms " + window + " exceeds remaining timestamp range " + remaining);
-        }
-        return encode(timestamp + window - 1, MAX_SEQUENCE);
-    }
-
-    static long batchWindowMs() {
-        long window = Config.gtid_batch_window_ms;
-        return window < 1L ? 1L : window;
-    }
-
-    /**
-     * First {@link #nextGtid()} after {@link #init}: the issued timestamp was ahead of wall clock,
-     * so the consumed batch actually affected this id. No-op when the first id uses {@code now}.
-     */
-    protected void logFirstGtidAfterInit(long timestamp, long now) {
-        LOG.info("first gtid after init is {} ms ahead of now (timestamp={}, now={}, batchEndGtid={})",
-                timestamp - now, timestamp, now, batchEndGtid);
-    }
->>>>>>> 21d700c ([Enhancement] Persist FE transactions, compaction, delete and insert overwrite with protobuf (#88899))
 }
-

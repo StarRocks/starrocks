@@ -140,7 +140,9 @@ public class TransactionLoadMetadataImageV3Test {
                     Set.of("^\\$\\.ta\\.ivmRefreshCommitInfo\\.committedTvrMap$"));
             TransactionState restoredDictionary = restoredTransactions.getTransactionState(7, 602);
             GsonEquivalence.assertEquivalent(dictionary, restoredDictionary);
-            assertTrue(restoredDictionary.getTableCommitInfo(101).getIdToPartitionCommitInfo().get(301L).isDoubleWrite());
+            // V2 on this branch omits isDoubleWrite; V3 persists it explicitly.
+            assertEquals(v3, restoredDictionary.getTableCommitInfo(101).getIdToPartitionCommitInfo()
+                    .get(301L).isDoubleWrite());
             assertEquals(identities, restoredDictionary.getTableCommitInfo(101).getIdToPartitionCommitInfo()
                     .get(301L).getDictContentIdentities());
         }

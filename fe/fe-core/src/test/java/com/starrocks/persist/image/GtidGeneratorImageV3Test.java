@@ -14,10 +14,10 @@
 
 package com.starrocks.persist.image;
 
+import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.persist.proto.GtidGeneratorPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.transaction.GtidGenerator;
-import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -37,54 +37,50 @@ class GtidGeneratorImageV3Test {
         protected long timeGen() {
             return 1_700_000_000_000L;
         }
-
-        @Override
-        protected void persistBatchEndGtid(long bound) {
-            applyBatchEndGtid(bound);
-        }
     }
 
     @Test
-    void restoresReservedBoundAndSkipsUnusedIdsLikeV2() throws Exception {
-        GlobalStateMgr global = LoadImageTestSupport.global(false);
+    void restoresLastIssuedGtidLikeJson() throws Exception {
+        GlobalStateMgr global = LoadImageTestSupport.global();
         when(global.isLeader()).thenReturn(true);
-        long bound = GtidGenerator.encode(1_700_000_005_000L, GtidGenerator.MAX_SEQUENCE);
-        Generator source = new Generator();
-        source.init(bound);
-        source.setLastGtid(bound - 100);
+        for (long sequence : List.of(0L, 123L, GtidGenerator.MAX_SEQUENCE)) {
+            long lastGtid = GtidGenerator.getGtid(1_700_000_005_000L) | sequence;
+            Generator source = new Generator();
+            source.setLastGtid(lastGtid);
 
-        // Save V3 first, so a V2 serialization hook cannot prepare its state for V3.
-        Path file = LoadImageTestSupport.save(temporary, source::save);
-        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
-        source.save(image.getImageWriter());
-        Generator v2 = new Generator();
-        v2.load(image.getMetaBlockReader());
-        Generator v3 = new Generator();
-        LoadImageTestSupport.load(file, v3.getImageV3Loaders());
-        for (Generator restored : List.of(v2, v3)) {
-            assertEquals(bound, restored.getBatchEndGtid());
-            assertEquals(bound, restored.lastGtid());
-            assertEquals(5_000, restored.getTimestampAheadOfClockMs());
-            restored.init(bound - 1000);
-            assertEquals(bound, restored.getBatchEndGtid());
-            assertTrue(restored.nextGtid() > bound, "a restart must consume the entire reserved batch");
+            Path file = LoadImageTestSupport.save(temporary, source::save);
+            Generator json = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(source), Generator.class);
+            Generator v3 = new Generator();
+            LoadImageTestSupport.load(file, v3.getImageV3Loaders());
+            for (Generator restored : List.of(json, v3)) {
+                assertEquals(lastGtid, restored.lastGtid());
+                assertTrue(restored.nextGtid() > lastGtid);
+            }
+            assertEquals(json.lastGtid(), v3.lastGtid());
         }
-        assertEquals(v2.lastGtid(), v3.lastGtid());
-        assertEquals(v2.getBatchEndGtid(), v3.getBatchEndGtid());
     }
 
     @Test
-    void missingOptionalBoundMatchesEmptyV2() throws Exception {
+    void missingOptionalBoundPreservesGeneratorState() throws Exception {
         Path file = LoadImageTestSupport.entries(temporary, SectionId.GTID_GENERATOR,
                 GtidGeneratorPB.getDefaultInstance(), List.of());
         Generator v3 = new Generator();
+        long initial = v3.lastGtid();
         LoadImageTestSupport.load(file, v3.getImageV3Loaders());
-        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
-        new Generator().save(image.getImageWriter());
-        Generator v2 = new Generator();
-        v2.load(image.getMetaBlockReader());
-        assertEquals(0, v3.getBatchEndGtid());
-        assertEquals(v2.getLastTimestamp(), v3.getLastTimestamp());
-        assertEquals(v2.getLastSequence(), v3.getLastSequence());
+        assertEquals(initial, v3.lastGtid());
+
+        long lastGtid = GtidGenerator.getGtid(1_700_000_005_000L) | 123L;
+        v3.setLastGtid(lastGtid);
+        LoadImageTestSupport.load(file, v3.getImageV3Loaders());
+        assertEquals(lastGtid, v3.lastGtid());
+    }
+
+    @Test
+    void emptyGeneratorRoundTrips() throws Exception {
+        Generator source = new Generator();
+        Path file = LoadImageTestSupport.save(temporary, source::save);
+        Generator restored = new Generator();
+        LoadImageTestSupport.load(file, restored.getImageV3Loaders());
+        assertEquals(source.lastGtid(), restored.lastGtid());
     }
 }
