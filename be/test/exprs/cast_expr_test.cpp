@@ -1751,7 +1751,7 @@ TEST_F(VectorizedCastExprTest, BigIntCastToInt2) {
     }
 }
 
-// The conversion goes through __wrap___floattidf, which the linker must pull out of the Types archive.
+// The conversion goes through __wrap___floattidf, which the linker must pull out of the Runtime archive.
 TEST_F(VectorizedCastExprTest, largeintCastToDouble) {
     const __int128 wide = static_cast<__int128>(1) << 100;
     const std::vector<std::pair<__int128, double>> cases = {
