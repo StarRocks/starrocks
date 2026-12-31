@@ -620,13 +620,12 @@ public class MvRewritePreprocessor {
     /**
      * An aggregate without group-by keys returns one row even if its input is empty. But the refresh of an mv is skipped
      * while its base tables have no data, so the mv is up to date and has no row.
+     * The context's mv was copied under the lock if the planner doesn't hold it, so its partitions are consistent.
      */
-    public static boolean isScalarAggregateWithoutData(MaterializedView mv, MvPlanContext mvPlanContext) {
-        OptExpression mvPlan = mvPlanContext.getLogicalPlan();
-        return mvPlan != null
-                && mvPlan.getOp() instanceof LogicalAggregationOperator aggregation
+    public static boolean isScalarAggregateWithoutData(MaterializationContext mvContext) {
+        return mvContext.getMvExpression().getOp() instanceof LogicalAggregationOperator aggregation
                 && aggregation.getGroupingKeys().isEmpty()
-                && mv.getPartitions().stream().noneMatch(Partition::hasData);
+                && mvContext.getMv().getPartitions().stream().noneMatch(Partition::hasData);
     }
 
     /**
@@ -916,17 +915,16 @@ public class MvRewritePreprocessor {
             return;
         }
 
-        if (isScalarAggregateWithoutData(mv, mvPlanContext)) {
-            logMVPrepare(tracers, connectContext, mv, "MV {} cannot be used for rewrite: it has no group-by keys and no data",
-                    mv.getName());
-            return;
-        }
-
         MaterializationContext materializationContext = buildMaterializationContext(context, mv, mvPlanContext,
                 mvUpdateInfo, queryTables, mvWithPlanContext.getLevel(), timeoutMs,
                 MvCopyFailurePolicy.SKIP_ON_COPY_FAILURE);
         if (materializationContext == null) {
             logMVPrepare(connectContext, "Prepare MV {} failed to build materialization context", mv.getName());
+            return;
+        }
+        if (isScalarAggregateWithoutData(materializationContext)) {
+            logMVPrepare(tracers, connectContext, mv, "MV {} cannot be used for rewrite: it has no group-by keys and no data",
+                    mv.getName());
             return;
         }
         // add valid candidate mv to query materialization context, needs to synchronize queryMaterializationContext
