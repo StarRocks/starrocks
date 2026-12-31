@@ -150,10 +150,13 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergChunkSinkProvider::create_sink(i
     auto sink = std::make_unique<connector::IcebergChunkSink>(
             partition_columns, transform_exprs, std::move(partition_evaluators),
             std::move(partition_chunk_writer_factory), runtime_state, ctx->count_loaded_rows);
+    sink->set_decimal_range_checkers(
+            DecimalRangeChecker::create(ctx->column_names, ctx->column_evaluators, ctx->decimal_column_types));
     return sink;
 }
 
 Status IcebergChunkSink::add(const ChunkPtr& chunk) {
+    RETURN_IF_ERROR(check_decimal_ranges(chunk));
     std::string partition = DEFAULT_PARTITION;
     bool partitioned = !_partition_column_names.empty();
     std::vector<int8_t> partition_field_null_list;

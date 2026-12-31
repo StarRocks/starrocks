@@ -594,7 +594,8 @@ public class ScalarOperatorToExpr {
         @Override
         public Expr visitCastOperator(CastOperator operator, FormatterContext context) {
             CastExpr expr =
-                    new CastExpr(operator.getType(), buildExpr.build(operator.getChild(0), context));
+                    new CastExpr(operator.getType(), buildExpr.build(operator.getChild(0), context))
+                            .withDecimalOverflowKept(operator.keepsDecimalOverflow());
             expr.setImplicit(operator.isImplicit());
             hackTypeNull(expr);
             return expr;
@@ -759,6 +760,11 @@ public class ScalarOperatorToExpr {
 
         @Override
         public Expr visitVariableReference(ColumnRefOperator node, FormatterContext context) {
+            // a lambda argument read in the lambda body: the slot visitLambdaFunctionOperator made for it
+            Expr lambdaSlot = context.colRefToExpr.get(node);
+            if (lambdaSlot != null) {
+                return lambdaSlot;
+            }
             SlotDescriptor descriptor = new SlotDescriptor(new SlotId(node.getId()), node.getName(),
                     node.getType(), node.isNullable());
             return new SlotRef(descriptor);

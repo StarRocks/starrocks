@@ -58,7 +58,11 @@ set catalog mv_iceberg_${uuid0};
 use c5_db_${uuid0};
 -- result:
 -- !result
-insert into c5_base values (3, 1234567890.12);
+insert into files("path" = "${storage_root}/test_iceberg_mv_ivm_strict_load_on_overflow/${uuid0}/", "format" = "parquet", ${storage_props})
+select 3 as k, cast(1234567890.12 as decimal(12,2)) as v;
+-- result:
+-- !result
+alter table c5_base execute add_files(location = "${storage_root}/test_iceberg_mv_ivm_strict_load_on_overflow/${uuid0}", file_format = "parquet");
 -- result:
 -- !result
 set catalog default_catalog;
@@ -80,21 +84,11 @@ SELECT IS_ACTIVE FROM information_schema.materialized_views WHERE TABLE_SCHEMA =
 -- result:
 true
 -- !result
-DROP MATERIALIZED VIEW c5_ivm_mv;
--- result:
--- !result
-drop database db_${uuid0} force;
--- result:
--- !result
-set catalog mv_iceberg_${uuid0};
--- result:
--- !result
-drop table c5_db_${uuid0}.c5_base force;
--- result:
--- !result
-drop database c5_db_${uuid0} force;
--- result:
--- !result
-drop catalog mv_iceberg_${uuid0};
--- result:
--- !result
+CLEANUP {
+set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists mv_iceberg_${uuid0}.c5_db_${uuid0}.c5_base force;
+drop database if exists mv_iceberg_${uuid0}.c5_db_${uuid0} force;
+drop catalog if exists mv_iceberg_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_mv_ivm_strict_load_on_overflow/${uuid0}/ > /dev/null
+} END CLEANUP

@@ -18,6 +18,10 @@ import com.baidu.bjf.remoting.protobuf.Codec;
 import com.baidu.bjf.remoting.protobuf.ProtobufProxy;
 import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.Int64MapPB;
+import com.starrocks.persist.proto.TransactionFinishStatePB;
 import com.starrocks.proto.TxnFinishStatePB;
 
 import java.io.IOException;
@@ -69,5 +73,28 @@ public class TxnFinishState {
         for (int i = 0; i < pb.abnormalReplicasWithVersion.size(); i += 2) {
             abnormalReplicasWithVersion.put(pb.abnormalReplicasWithVersion.get(i), pb.abnormalReplicasWithVersion.get(i + 1));
         }
+    }
+
+    public TransactionFinishStatePB toProto() {
+        TransactionFinishStatePB.Builder builder = TransactionFinishStatePB.newBuilder();
+        if (normalReplicas != null) {
+            builder.setNormalReplicas(ProtoLists.int64List(normalReplicas));
+        }
+        if (abnormalReplicasWithVersion != null) {
+            builder.setAbnormalReplicasWithVersion(Int64MapPB.newBuilder()
+                    .putAllValues(ProtoMaps.withoutNullValues(abnormalReplicasWithVersion)));
+        }
+        return builder.build();
+    }
+
+    public static TxnFinishState fromProto(TransactionFinishStatePB pb) {
+        TxnFinishState value = new TxnFinishState();
+        if (pb.hasNormalReplicas()) {
+            value.normalReplicas = new HashSet<>(pb.getNormalReplicas().getValuesList());
+        }
+        if (pb.hasAbnormalReplicasWithVersion()) {
+            value.abnormalReplicasWithVersion = new HashMap<>(pb.getAbnormalReplicasWithVersion().getValuesMap());
+        }
+        return value;
     }
 }

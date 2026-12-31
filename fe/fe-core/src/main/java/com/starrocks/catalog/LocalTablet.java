@@ -45,6 +45,9 @@ import com.starrocks.clone.TabletSchedCtx.Priority;
 import com.starrocks.common.CloseableLock;
 import com.starrocks.common.Config;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.proto.LocalTabletPB;
+import com.starrocks.persist.proto.ReplicaPB;
+import com.starrocks.persist.proto.TabletPB;
 import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -678,5 +681,33 @@ public class LocalTablet extends Tablet implements GsonPostProcessable {
         }
 
         return versions;
+    }
+
+    @Override
+    protected void fillProtoVariant(TabletPB.Builder builder) {
+        LocalTabletPB.Builder local = LocalTabletPB.newBuilder()
+                .setCheckedVersion(checkedVersion)
+                .setIsConsistent(isConsistent);
+        if (replicas != null) {
+            for (Replica replica : replicas) {
+                local.addReplicas(replica.toProto());
+            }
+        }
+        builder.setKind(TabletPB.Kind.LOCAL).setLocal(local);
+    }
+
+    void fillFromVariantProto(LocalTabletPB pb) {
+        replicas = new ArrayList<>(pb.getReplicasCount());
+        for (ReplicaPB replica : pb.getReplicasList()) {
+            replicas.add(Replica.fromProto(replica));
+        }
+        if (pb.hasCheckedVersion()) {
+            checkedVersion = pb.getCheckedVersion();
+        }
+        if (pb.hasIsConsistent()) {
+            isConsistent = pb.getIsConsistent();
+        }
+        // Same as the GSON hook: the view must follow the new list.
+        immutableReplicas = Collections.unmodifiableList(replicas);
     }
 }

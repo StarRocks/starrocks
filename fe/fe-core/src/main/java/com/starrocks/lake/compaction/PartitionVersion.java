@@ -16,10 +16,13 @@
 package com.starrocks.lake.compaction;
 
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.proto.PartitionVersionPB;
 
 import java.util.Objects;
 
 public class PartitionVersion {
+    static final long INITIAL_VERSION = 0;
+
     @SerializedName(value = "version")
     private final long version;
     @SerializedName(value = "createTime")
@@ -53,5 +56,17 @@ public class PartitionVersion {
     @Override
     public int hashCode() {
         return Objects.hash(version, createTime);
+    }
+
+    public PartitionVersionPB toProto() {
+        return PartitionVersionPB.newBuilder()
+                .setVersion(version)
+                .setCreateTime(createTime)
+                .build();
+    }
+
+    public static PartitionVersion fromProto(PartitionVersionPB pb) {
+        return new PartitionVersion(pb.hasVersion() ? pb.getVersion() : INITIAL_VERSION,
+                pb.hasCreateTime() ? pb.getCreateTime() : System.currentTimeMillis());
     }
 }

@@ -37,7 +37,35 @@ public class ExprRangePartitionPruneTest extends PlanTestBase {
                 "PROPERTIES (\n" +
                 "\"replication_num\" = \"1\"\n" +
                 ")");
+        starRocksAssert.withTable("CREATE TABLE t_s2d_day (k1 INT NOT NULL, ds VARCHAR(20) NULL, v1 INT NULL)\n" +
+                "DUPLICATE KEY(k1)\n" +
+                "PARTITION BY RANGE(str2date(ds, '%Y-%m-%d'))\n" +
+                "(START ('2024-01-01') END ('2024-01-05') EVERY (INTERVAL 1 DAY))\n" +
+                "DISTRIBUTED BY HASH(k1) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1')");
+    }
 
+    @Test
+    public void testStringBoundThatStr2dateDoesNotParseDoesNotPrune() throws Exception {
+        // str2date(ds, '%Y-%m-%d') does not parse '2024-01-02 00:00:00', so the bound is not mapped to a partition
+        // value. As a string, '2024-01-02' is below it, so the partition of 2024-01-02 must stay.
+        String plan = getFragmentPlan("select * from t_s2d_day where ds < '2024-01-02 00:00:00'");
+        assertCContains(plan, "PREDICATES: 2: ds < '2024-01-02 00:00:00'", "partitions=4/4");
+        plan = getFragmentPlan("select * from t_s2d_day where ds <= '2024-01-02 00:00:00'");
+        assertCContains(plan, "partitions=4/4");
+
+        // Next to a mapped bound, the unmapped one used to fail the query; the mapped one alone prunes.
+        plan = getFragmentPlan("select * from t_s2d_day where ds < '2024-01-03' and ds = '2024-01-02 00:00:00'");
+        assertCContains(plan, "partitions=2/4");
+        plan = getFragmentPlan("select * from t_s2d_day where ds < '2024-01-03' and ds < '2024-01-02 00:00:00'");
+        assertCContains(plan, "partitions=2/4");
+        plan = getFragmentPlan("select * from t_s2d_day where ds > '2024-01-02 00:00:00' and ds <= '2024-01-03'");
+        assertCContains(plan, "partitions=3/4");
+
+        // Bounds that str2date() parses still prune.
+        assertCContains(getFragmentPlan("select * from t_s2d_day where ds < '2024-01-02'"), "partitions=1/4");
+        assertCContains(getFragmentPlan("select * from t_s2d_day where ds = '2024-01-02'"), "partitions=1/4");
+        assertCContains(getFragmentPlan("select * from t_s2d_day where ds >= '2024-01-03'"), "partitions=2/4");
     }
 
     @Test

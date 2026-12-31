@@ -76,6 +76,7 @@ import com.starrocks.sql.ast.expression.GroupingFunctionCallExpr;
 import com.starrocks.sql.ast.expression.InPredicate;
 import com.starrocks.sql.ast.expression.InformationFunction;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.IntervalLiteral;
 import com.starrocks.sql.ast.expression.IsNullPredicate;
 import com.starrocks.sql.ast.expression.LambdaArgument;
 import com.starrocks.sql.ast.expression.LambdaFunctionExpr;
@@ -457,6 +458,11 @@ public class ExpressionAnalyzer {
             this.session = session;
         }
 
+        /** Analyzes the body of a lambda function in the scope of its arguments. */
+        protected void analyzeLambdaBody(Expr body, Scope lambdaScope) {
+            ExpressionAnalyzer.analyzeExpression(body, this.analyzeState, lambdaScope, this.session);
+        }
+
         @Override
         public Void visit(ParseNode node, Scope scope) {
             node.accept(this, scope);
@@ -744,7 +750,7 @@ public class ExpressionAnalyzer {
 
             // construct a new scope to analyze the lambda function
             Scope lambdaScope = new Scope(args, scope);
-            ExpressionAnalyzer.analyzeExpression(node.getChild(0), this.analyzeState, lambdaScope, this.session);
+            analyzeLambdaBody(node.getChild(0), lambdaScope);
             AIFunctionUsageAnalyzer.verifyNoAIFunctions(
                     node.getChild(0), AIFunctionUsageAnalyzer.PlacementContext.LAMBDA_FUNCTION_BODY);
             node.setType(FunctionType.FUNCTION);
@@ -976,6 +982,15 @@ public class ExpressionAnalyzer {
                 }
             }
             return null;
+        }
+
+        @Override
+        public Void visitIntervalLiteral(IntervalLiteral node, Scope scope) {
+            // An INTERVAL has no value of its own: the parser folds it into a date/time arithmetic expression
+            // (d + INTERVAL 1 DAY, date_add(d, INTERVAL 1 DAY), ...), and a RANGE window frame checks its offset
+            // separately. One that is left over here is used as a value, which no type can represent.
+            throw new SemanticException(String.format("%s can only be used to add to or subtract from " +
+                    "a DATE or DATETIME value", ExprToSql.toSql(node)), node.getPos());
         }
 
         @Override
@@ -1719,7 +1734,13 @@ public class ExpressionAnalyzer {
         public Void visitSubqueryExpr(Subquery node, Scope context) {
             QueryAnalyzer queryAnalyzer = new QueryAnalyzer(session);
             queryAnalyzer.analyze(node.getQueryStatement(), context);
-            node.setType(node.getQueryStatement().getQueryRelation().getRelationFields().getFieldByIndex(0).getType());
+            if (node.isExistential()) {
+                // EXISTS reads no value from its subquery, only whether it returns a row.
+                node.setType(BooleanType.BOOLEAN);
+            } else {
+                node.setType(
+                        node.getQueryStatement().getQueryRelation().getRelationFields().getFieldByIndex(0).getType());
+            }
             return null;
         }
 
@@ -1727,16 +1748,6 @@ public class ExpressionAnalyzer {
         public Void visitAnalyticExpr(AnalyticExpr node, Scope context) {
             visit(node.getFnCall(), context);
             node.setType(node.getFnCall().getType());
-            if (node.getWindow() != null) {
-                if (node.getWindow().getLeftBoundary() != null &&
-                        node.getWindow().getLeftBoundary().getExpr() != null) {
-                    visit(node.getWindow().getLeftBoundary().getExpr(), context);
-                }
-                if (node.getWindow().getRightBoundary() != null &&
-                        node.getWindow().getRightBoundary().getExpr() != null) {
-                    visit(node.getWindow().getRightBoundary().getExpr(), context);
-                }
-            }
             node.getPartitionExprs().forEach(e -> visit(e, context));
             node.getOrderByElements().stream().map(OrderByElement::getExpr).forEach(e -> visit(e, context));
             if (node.getSkewColumn() != null) {
@@ -2327,13 +2338,30 @@ public class ExpressionAnalyzer {
     }
 
     static class IgnoreSlotVisitor extends Visitor {
+        private final AnalyzeState analyzeState;
+        private final ConnectContext session;
+
         public IgnoreSlotVisitor(AnalyzeState analyzeState, ConnectContext session) {
             super(analyzeState, session);
+            this.analyzeState = analyzeState;
+            this.session = session;
         }
 
         @Override
         public Void visitSlot(SlotRef node, Scope scope) {
+            // The callers bind every column to a slot descriptor before folding, so a slot is left as it is. In a
+            // lambda body, a reference to an argument of the lambda is the one slot nobody bound (the substitution
+            // of the columns leaves the names the lambda binds alone): resolve it in the lambda scope, to the argument.
+            if (scope.isLambdaScope() && node.getDesc() == null) {
+                return super.visitSlot(node, scope);
+            }
             return null;
+        }
+
+        // A lambda body reads analyzed slots too, e.g. a column captured by x -> x + k: keep ignoring them there.
+        @Override
+        protected void analyzeLambdaBody(Expr body, Scope lambdaScope) {
+            new ExpressionAnalyzer(session).analyzeIgnoreSlot(body, analyzeState, lambdaScope);
         }
     }
 

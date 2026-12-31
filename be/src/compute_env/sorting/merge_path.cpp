@@ -319,7 +319,11 @@ void detail::MergeNode::process_input(const int32_t parallel_idx) {
         dest_orderby.emplace_back(column->clone_empty());
     }
     SortedRun dest_run(dest_chunk, std::move(dest_orderby));
-    std::vector<int32_t> orderby_indexes = _build_orderby_indexes(dest_run.chunk, _merger->sort_exprs());
+    // An ordinal chunk has no order-by column: its column is the ordinal, whatever slot id an order-by column has.
+    std::vector<int32_t> orderby_indexes;
+    if (!_merger->late_materialization()) {
+        orderby_indexes = _build_orderby_indexes(dest_run.chunk, _merger->sort_exprs());
+    }
 
     _output_segments[local_parallel_idx] =
             std::make_unique<OutputSegment>(std::move(dest_run), std::move(orderby_indexes), _merge_length);

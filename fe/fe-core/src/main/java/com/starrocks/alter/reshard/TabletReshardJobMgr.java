@@ -182,6 +182,39 @@ public class TabletReshardJobMgr extends LeaderDaemon implements GsonPostProcess
         return tabletReshardJobs;
     }
 
+    /**
+     * Returns the lowest version that a split or merge of the physical partition made visible when its new tablets
+     * took over, and that vacuum must still keep, or Long.MAX_VALUE if there is none. Vacuum keeps the versions whose
+     * metadata is newer than its grace timestamp. But the version that installs the new tablets carries the time the
+     * job started running, and the loads committed while it ran carry their own commit times, although none of these
+     * versions is visible before the takeover. Vacuum could then delete what is still read through the old tablets: by
+     * queries planned before the takeover, and by the job itself when a snapshot taken before the takeover is
+     * restored. So a job protects its versions until it finished before the grace timestamp, which a protected
+     * snapshot taken earlier keeps low enough. A job aborted after the install protects them as well, because a
+     * recovered table keeps its tablets. Done jobs are kept at least as long as this needs (see
+     * {@link TabletReshardJob#isExpired}).
+     */
+    public long getVacuumHoldVersion(long tableId, long physicalPartitionId, long graceTimestampSec) {
+        long holdVersion = Long.MAX_VALUE;
+        for (TabletReshardJob job : tabletReshardJobs.values()) {
+            ReshardingPhysicalPartition partition = job.getTableId() == tableId
+                    ? job.getReshardingPhysicalPartitions().get(physicalPartitionId) : null;
+            // A partition dropped before the job reserved its version took over nothing.
+            if (partition == null || partition.getCommitVersion() <= 0) {
+                continue;
+            }
+            // Read the state first: the endTransactionId and finishedTimeMs written before it are then visible.
+            TabletReshardJob.JobState state = job.getJobState();
+            if (job.getEndTransactionId() <= 0) {
+                continue;
+            }
+            if (!state.isFinalState() || job.getFinishedTimeMs() / 1000 >= graceTimestampSec) {
+                holdVersion = Math.min(holdVersion, partition.getCommitVersion());
+            }
+        }
+        return holdVersion;
+    }
+
     public ReshardingTablet getReshardingTablet(long tabletId, long visibleVersion) {
         ReshardingTabletInfo reshardingTabletInfo = reshardingTabletInfos.get(tabletId);
         if (reshardingTabletInfo == null) {
@@ -198,7 +231,7 @@ public class TabletReshardJobMgr extends LeaderDaemon implements GsonPostProcess
     /**
      * Whether any split job could still owe a parent-view page. Publish consults this on every
      * transaction, so it has to be the cheapest question that can end the enquiry: finished jobs stay in
-     * the map for tablet_reshard_history_job_keep_max_ms (3 days by default) and answer nothing, and a
+     * the map for at least tablet_reshard_history_job_keep_max_ms (3 days by default) and answer nothing, and a
      * cluster that never splits answers nothing at all.
      */
     public boolean hasLiveSplitJob() {
@@ -291,13 +324,13 @@ public class TabletReshardJobMgr extends LeaderDaemon implements GsonPostProcess
      * <p>A split whose children must be UNSHARE-rewritten holds the partition's only compaction slot
      * for the whole rewrite, during which size-tiered compaction cannot run and the small files from
      * ongoing ingestion just pile up. Firing the next split the moment the previous one lands never
-     * gives that backlog a chance to drain. Finished jobs stay in {@code tabletReshardJobs} for
+     * gives that backlog a chance to drain. Finished jobs stay in {@code tabletReshardJobs} for at least
      * tablet_reshard_history_job_keep_max_ms, so the previous finish time is read straight off them --
      * no extra state to keep in sync, and it survives a leader switch.
      *
      * <p>That retention is therefore a lower bound on the interval this can enforce: configure
-     * tablet_reshard_orderby_split_interval_second beyond tablet_reshard_history_job_keep_max_ms (180s
-     * against 3 days by default) and the finished job is evicted before the period ends, leaving no
+     * tablet_reshard_orderby_split_interval_second beyond that retention (180s against at least 3 days by
+     * default) and the finished job is evicted before the period ends, leaving no
      * timestamp and admitting the next split early. The failure is a shorter wait, never inconsistent
      * metadata. Closing it means persisting a per-table completion timestamp -- journaled, replayed and
      * garbage-collected on drop -- which is only worth it if the interval ever grows toward retention.

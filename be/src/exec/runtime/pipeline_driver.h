@@ -313,6 +313,12 @@ public:
             // to avoid call mark_precondition_ready() and check_short_circuit() multiple times.
         }
 
+        // An operator between source and sink finished: process() finishes the operators before it and lets the
+        // ones after it flush.
+        if (_has_finished_middle_operator()) {
+            return true;
+        }
+
         // OUTPUT_FULL
         if (!sink_operator()->need_input() && !sink_operator()->is_finished()) {
             set_driver_state(DriverState::OUTPUT_FULL);
@@ -349,6 +355,12 @@ public:
             return true;
         }
 
+        // An operator between source and sink finished: process() finishes the operators before it and lets the
+        // ones after it flush.
+        if (_has_finished_middle_operator()) {
+            return true;
+        }
+
         // OUTPUT_FULL
         if (!sink_operator()->need_input() && !sink_operator()->is_finished()) {
             set_driver_state(DriverState::OUTPUT_FULL);
@@ -362,6 +374,18 @@ public:
         }
 
         return true;
+    }
+
+    // Whether an operator between the source and the sink has finished while the driver was blocked. That happens
+    // only through state shared with other drivers (a LIMIT all drivers of a pipeline count against): within one
+    // run, process() already acts on every operator that finishes.
+    bool _has_finished_middle_operator() const {
+        for (size_t i = std::max<size_t>(_first_unfinished, 1); i + 1 < _operators.size(); ++i) {
+            if (_operators[i]->is_finished()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Check whether an operator can be short-circuited, when is_precondition_block() becomes false from true.
@@ -451,6 +475,8 @@ protected:
     void _adjust_memory_usage(RuntimeState* state, MemTracker* tracker, size_t operator_idx, OperatorPtr& op,
                               const ChunkPtr& chunk);
     void _try_to_release_buffer(RuntimeState* state, size_t operator_idx, OperatorPtr& op);
+    // Switches the operator to low-memory mode once, and records in its profile what triggered the switch.
+    void _enter_low_memory_mode(size_t operator_idx, OperatorPtr& op, const std::string& trigger_counter);
 
     // Update metrics when the driver yields.
     void _update_driver_acct(size_t total_chunks_moved, size_t total_rows_moved, size_t time_spent);

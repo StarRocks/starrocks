@@ -18,8 +18,11 @@
 
 #include <algorithm>
 #include <memory>
+#include <thread>
 
 #include "base/uid_util.h"
+#include "base/utility/defer_op.h"
+#include "common/config_exec_flow_fwd.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks::spill {
@@ -54,6 +57,93 @@ TEST_F(OperatorMemoryResourceManagerTest, test_inc) {
     op_mem_res_mgr_2.close();
     EXPECT_EQ(_global_mgr.spillable_operators(), 0);
     EXPECT_EQ(_global_mgr.spill_expected_reserved_bytes(), 0);
+}
+
+TEST_F(OperatorMemoryResourceManagerTest, test_query_ignores_the_reservation_of_its_idle_operators) {
+    QuerySpillManager query(dummy_query_id, &_global_mgr, &_dir_mgr);
+    QuerySpillManager other_query(dummy_query_id, &_global_mgr, &_dir_mgr);
+    {
+        OperatorMemoryResourceManager op;
+        OperatorMemoryResourceManager idle_op;
+        OperatorMemoryResourceManager other_op;
+        op.prepare(&query, true, true, 1);
+        idle_op.prepare(&query, false, true, 2);
+        other_op.prepare(&other_query, true, true, 4);
+        EXPECT_EQ(7, _global_mgr.spill_expected_reserved_bytes());
+        EXPECT_EQ(4, query.spill_expected_reserved_bytes());
+        EXPECT_EQ(3, other_query.spill_expected_reserved_bytes());
+
+        op.mark_running();
+        op.mark_running();
+        EXPECT_EQ(5, query.spill_expected_reserved_bytes());
+        EXPECT_EQ(3, other_query.spill_expected_reserved_bytes());
+
+        op.close();
+        EXPECT_EQ(4, query.spill_expected_reserved_bytes());
+    }
+    // The operators that never ran are closed too.
+    OperatorMemoryResourceManager op;
+    op.prepare(&query, true, true, 1);
+    op.mark_running();
+    EXPECT_EQ(1, query.spill_expected_reserved_bytes());
+    EXPECT_EQ(1, other_query.spill_expected_reserved_bytes());
+}
+
+// The switch may change while operators run: the bytes are counted either way, so none are lost or counted twice.
+TEST_F(OperatorMemoryResourceManagerTest, test_switch_delayed_low_memory_mode_while_running) {
+    const bool old = config::enable_spill_delayed_low_memory_mode;
+    DeferOp restore([&] { config::enable_spill_delayed_low_memory_mode = old; });
+    config::enable_spill_delayed_low_memory_mode = true;
+
+    QuerySpillManager query(dummy_query_id, &_global_mgr, &_dir_mgr);
+    OperatorMemoryResourceManager op;
+    OperatorMemoryResourceManager idle_op;
+    op.prepare(&query, true, true, 1);
+    EXPECT_EQ(0, query.spill_expected_reserved_bytes());
+
+    config::enable_spill_delayed_low_memory_mode = false;
+    EXPECT_EQ(1, query.spill_expected_reserved_bytes());
+    idle_op.prepare(&query, false, true, 2);
+    op.mark_running();
+    EXPECT_EQ(3, query.spill_expected_reserved_bytes());
+
+    config::enable_spill_delayed_low_memory_mode = true;
+    EXPECT_EQ(1, query.spill_expected_reserved_bytes());
+    idle_op.mark_running();
+    EXPECT_EQ(3, query.spill_expected_reserved_bytes());
+
+    op.close();
+    idle_op.close();
+    EXPECT_EQ(0, query.spill_expected_reserved_bytes());
+}
+
+// The callback counts the reservation once, whichever of the callback and mark_running() comes first, and does nothing
+// after the operator is closed.
+TEST_F(OperatorMemoryResourceManagerTest, test_running_callback) {
+    auto query = std::make_unique<QuerySpillManager>(dummy_query_id, &_global_mgr, &_dir_mgr);
+    OperatorMemoryResourceManager op;
+    OperatorMemoryResourceManager idle_op;
+    op.prepare(query.get(), false, true, 1);
+    idle_op.prepare(query.get(), false, true, 2);
+    auto callback = op.running_callback();
+    auto idle_callback = idle_op.running_callback();
+    EXPECT_EQ(0, query->spill_expected_reserved_bytes());
+
+    std::thread upstream(callback);
+    upstream.join();
+    EXPECT_EQ(1, query->spill_expected_reserved_bytes());
+    op.mark_running();
+    callback();
+    EXPECT_EQ(1, query->spill_expected_reserved_bytes());
+
+    op.close();
+    idle_op.close();
+    EXPECT_EQ(0, query->spill_expected_reserved_bytes());
+    idle_callback();
+    EXPECT_EQ(0, query->spill_expected_reserved_bytes());
+    query.reset();
+    callback();
+    idle_callback();
 }
 
 TEST_F(OperatorMemoryResourceManagerTest, test_low_memory_transition_is_idempotent) {

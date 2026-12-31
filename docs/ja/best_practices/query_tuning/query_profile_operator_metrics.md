@@ -198,6 +198,11 @@ PerTableScanStats
 | JoinRuntimeFilterInputRows | Join Runtime Filter への入力行数。 |
 | JoinRuntimeFilterOutputRows | Join Runtime Filter からの出力行数。 |
 | JoinRuntimeFilterTime | Join Runtime Filter に費やされた時間。 |
+| LowMemoryModeByMemoryUsage | クエリのメモリ使用量がスピルのしきい値に近づいたため、オペレーターが低メモリモードに入った回数。このメトリックとその他の `LowMemoryMode` メトリックは、スピルが有効で、かつこのモードに入った場合にのみ表示される。 |
+| LowMemoryModeByReservation | メモリ使用量が、メモリ上限からスピル用に予約されたメモリ（`LowMemoryModeReservedBytes` を参照）を差し引いた値を超えたため、オペレーターが低メモリモードに入った回数。 |
+| LowMemoryModeByReserveFailure | 次の入力のためのメモリを予約できなかったため、オペレーターが低メモリモードに入った回数。 |
+| LowMemoryModeByRevocableLimit | 回収可能なメモリが `spill_revocable_max_bytes` を超えたため、オペレーターが低メモリモードに入った回数。 |
+| LowMemoryModeReservedBytes | オペレーターが低メモリモードに入った時点で、その BE または CN 上のすべてのクエリがスピル用に予約していたメモリの合計。同じクエリのうち、まだデータを処理していないオペレーターの分は含まない。 |
 
 ### スキャンオペレーター
 
@@ -365,7 +370,9 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | `HashTableSize` | ハッシュテーブルのサイズ。 |
 | `HashTableMemoryUsage` | ハッシュテーブルのメモリサイズ。 |
 | `HashTableHandOffCount` | `force_preaggregation` モードで、128 MB を超え集計効果が低いハッシュテーブルが、拡張せずに部分的に集計された結果を下流に送った回数。 |
+| `LimitedMemoryBudget` | 事前集計オペレーターが低メモリモードに入った後、各オペレーターのハッシュテーブルが使用できるメモリ。これを超えると、結果が下流に送られ、ハッシュテーブルが再構築される。 |
 | `InputRowCount` | 入力行数。 |
+| `AutoGrowChunkCount` | Autoモードにおいて、すべてのグループがハッシュテーブルに収まると推定され、ハッシュテーブルを拡張するために集計された Chunk の数。BE 設定項目 `streaming_agg_auto_grow_max_bytes` を参照してください。 |
 | `PassThroughRowCount` | Autoモードにおいて、集計率が低くストリーミングモードへ劣化した後にストリーミングモードで処理されたデータ行数。 |
 | `ResultAggAppendTime` | 集計結果列の追加にかかった時間。 |
 | `ResultGroupByAppendTime` | Group By列の追加にかかった時間。 |

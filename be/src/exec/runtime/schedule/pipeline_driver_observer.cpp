@@ -59,9 +59,10 @@ void PipelineDriverObserver::_do_update(int event) {
     auto sink = driver->sink_operator();
     auto source = driver->source_operator();
 
-    if (!driver->is_finished() && !driver->pending_finish()) {
+    // Only a blocked driver is owned by the observer. Otherwise a worker thread may be running or closing it, and its
+    // operators may have released the state that has_output()/need_input() reads, so don't touch them, even for logging.
+    if (driver->is_in_blocked() && !driver->is_finished() && !driver->pending_finish()) {
         TRACE_SCHEDULE_LOG << "notify driver:" << driver << " state:" << driver->driver_state() << " event:" << event
-                           << " in_block_queue:" << driver->is_in_blocked()
                            << " source finished:" << source->is_finished()
                            << " operator has output:" << source->has_output()
                            << " sink finished:" << sink->is_finished() << " sink need input:" << sink->need_input()
@@ -76,7 +77,7 @@ void PipelineDriverObserver::_do_update(int event) {
         // event-specific handlers below.
         bool pipeline_block = driver->driver_state() != DriverState::INPUT_EMPTY &&
                               driver->driver_state() != DriverState::OUTPUT_FULL;
-        if (pipeline_block || _is_cancel_changed(event)) {
+        if (pipeline_block || _is_cancel_changed(event) || _is_reschedule(event)) {
             _event_scheduler->try_schedule(driver);
         } else if (_is_all_changed(event)) {
             on_update(_event_scheduler, driver);
@@ -88,6 +89,7 @@ void PipelineDriverObserver::_do_update(int event) {
             // nothing to do
         }
     } else {
+        TRACE_SCHEDULE_LOG << "notify driver not in block queue:" << driver << " event:" << event;
         driver->set_need_check_reschedule(true);
     }
 }

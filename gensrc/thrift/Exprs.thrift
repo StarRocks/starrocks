@@ -283,6 +283,11 @@ struct TExprNode {
   // Which expression an EXT_EXPR node is. Set only for EXT_EXPR.
   64: optional ExprsExt.TExprEnumExt ext_type
   65: optional ExprsExt.TExprNodeExt ext
+
+  // Set by the FE on a cast that fits a value to a column of a sink with decimal_column_types, also for the DECIMALs in
+  // an ARRAY, MAP or STRUCT: a value past the range of the storage type becomes one that no precision allows, for the
+  // sink to report, not NULL.
+  66: optional bool cast_keep_decimal_overflow
 }
 
 struct TPartitionLiteral {

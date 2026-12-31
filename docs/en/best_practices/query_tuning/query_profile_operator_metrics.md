@@ -208,6 +208,11 @@ Key relationships:
 | JoinRuntimeFilterInputRows | Number of input rows for Join Runtime Filter. |
 | JoinRuntimeFilterOutputRows | Number of output rows for Join Runtime Filter. |
 | JoinRuntimeFilterTime | Time spent on Join Runtime Filter. |
+| LowMemoryModeByMemoryUsage | Number of times the Operator entered low-memory mode because the memory usage of the query was close to the spill threshold. This and the other `LowMemoryMode` metrics are shown only when spill is enabled and the mode was entered. |
+| LowMemoryModeByReservation | Number of times the Operator entered low-memory mode because the memory usage exceeded the memory limit minus the memory reserved for spill (see `LowMemoryModeReservedBytes`). |
+| LowMemoryModeByReserveFailure | Number of times the Operator entered low-memory mode because it failed to reserve memory for its next input. |
+| LowMemoryModeByRevocableLimit | Number of times the Operator entered low-memory mode because its revocable memory exceeded `spill_revocable_max_bytes`. |
+| LowMemoryModeReservedBytes | Memory reserved for spill by all queries on the BE or CN when the Operator entered low-memory mode, excluding Operators of the same query that had not processed any data yet. |
 
 ### Scan Operator
 
@@ -380,7 +385,9 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | `HashTableSize` | Size of the Hash Table. |
 | `HashTableMemoryUsage` | Memory size of the Hash Table. |
 | `HashTableHandOffCount` | In `force_preaggregation` mode, the number of times the Hash Table, larger than 128 MB and aggregating poorly, sent its partially aggregated results downstream instead of growing. |
+| `LimitedMemoryBudget` | Memory that the Hash Table of each pre-aggregation Operator may use after the Operator entered low-memory mode. Once the Hash Table exceeds it, its results are sent downstream and it is rebuilt. |
 | `InputRowCount` | Number of input rows. |
+| `AutoGrowChunkCount` | In Auto mode, the number of chunks aggregated to grow the Hash Table because all the groups were expected to fit in it. See the BE configuration item `streaming_agg_auto_grow_max_bytes`. |
 | `PassThroughRowCount` | In Auto mode, the number of data rows processed in streaming mode after low aggregation leads to degradation to streaming mode. |
 | `ResultAggAppendTime` | Time taken to append aggregate result columns. |
 | `ResultGroupByAppendTime` | Time taken to append Group By columns. |

@@ -85,6 +85,7 @@ set(EXEC_FILES
         ./exec/set_hash_set_test.cpp
         ./exec/sorting_test.cpp
         ./exec/topn_runtime_filter_test.cpp
+        ./exec/merge_path_cascade_merger_test.cpp
         ./exec/table_function_node_test.cpp
         ./exec/olap_scan_prepare_test.cpp
         ./exec/olap_scan_keys_test.cpp

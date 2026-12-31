@@ -366,6 +366,9 @@ struct TIcebergTableSink {
     22: optional map<string, bool> parquet_column_dict_encoding_enabled
     // Per-column non-dictionary value encoding for Parquet data files. Unset keeps PLAIN fallback.
     23: optional map<string, string> parquet_column_encoding
+    // The declared type of each column with a DECIMAL in it. The BE fails a write of a value with more digits than it
+    // allows. Unset means no check.
+    24: optional map<string, Types.TTypeDesc> decimal_column_types
 }
 
 struct THiveTableSink {
@@ -378,6 +381,9 @@ struct THiveTableSink {
     7: optional CloudConfiguration.TCloudConfiguration cloud_configuration
     8: optional i64 target_max_file_size
     9: optional Descriptors.TTextFileDesc text_file_desc // for textfile format
+    // The declared type of each data column with a DECIMAL in it. The BE fails a write of a value with more digits than
+    // it allows. Unset means no check.
+    10: optional map<string, Types.TTypeDesc> decimal_column_types
 }
 
 // Writes the data files of a Delta Lake INSERT. FE commits them to the Delta log.

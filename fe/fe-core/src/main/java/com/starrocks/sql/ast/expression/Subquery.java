@@ -52,6 +52,10 @@ public class Subquery extends Expr {
     // mark work way
     protected boolean useSemiAnti;
 
+    // Whether the subquery is the operand of EXISTS. Such a subquery yields no value, only whether it returns a
+    // row, so it is typed BOOLEAN instead of by its first select item.
+    private final boolean existential;
+
     private final QueryStatement queryStatement;
 
 
@@ -63,6 +67,17 @@ public class Subquery extends Expr {
         this.useSemiAnti = useSemiAnti;
     }
 
+    public boolean isExistential() {
+        return existential;
+    }
+
+    /**
+     * This subquery as the operand of EXISTS: itself if it already is one, otherwise a copy that is.
+     */
+    public Subquery asExistential() {
+        return existential ? this : new Subquery(this, true);
+    }
+
     public Subquery(QueryStatement queryStatement) {
         this(queryStatement, queryStatement.getPos());
     }
@@ -70,14 +85,16 @@ public class Subquery extends Expr {
     public Subquery(QueryStatement queryStatement, NodePosition pos) {
         super(pos);
         this.queryStatement = queryStatement;
+        this.existential = false;
     }
 
     // Keeps the analyzed state (type, ...) of the subquery and shares its statement. Expr.hashCode includes the
     // type, so a clone that loses it is not found in an expression mapping keyed by the analyzed original.
-    private Subquery(Subquery other) {
+    private Subquery(Subquery other, boolean existential) {
         super(other);
         this.queryStatement = other.queryStatement;
         this.useSemiAnti = other.useSemiAnti;
+        this.existential = existential;
     }
 
     public QueryStatement getQueryStatement() {
@@ -91,12 +108,16 @@ public class Subquery extends Expr {
 
     @Override
     public int hashCode() {
-        return Objects.hashCode(super.hashCode(), queryStatement);
+        return Objects.hashCode(super.hashCode(), queryStatement, existential);
     }
 
     @Override
     public boolean equalsWithoutChild(Object o) {
         if (!super.equalsWithoutChild(o)) {
+            return false;
+        }
+
+        if (((Subquery) o).existential != existential) {
             return false;
         }
 
@@ -109,7 +130,7 @@ public class Subquery extends Expr {
 
     @Override
     public Subquery clone() {
-        Subquery ret = new Subquery(this);
+        Subquery ret = new Subquery(this, existential);
         LOG.debug("SUBQUERY clone old={} new={}",
                 System.identityHashCode(this),
                 System.identityHashCode(ret));

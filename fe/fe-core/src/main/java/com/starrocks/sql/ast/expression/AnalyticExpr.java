@@ -308,15 +308,21 @@ public class AnalyticExpr extends Expr {
         }
 
         if (window != null) {
-            if (window.getLeftBoundary().getExpr() != null) {
-                addChild(window.getLeftBoundary().getExpr());
-            }
-
-            if (window.getRightBoundary() != null
-                    && window.getRightBoundary().getExpr() != null) {
-                addChild(window.getRightBoundary().getExpr());
-            }
+            addBoundaryChild(window.getLeftBoundary());
+            addBoundaryChild(window.getRightBoundary());
         }
+    }
+
+    private void addBoundaryChild(AnalyticWindowBoundary boundary) {
+        if (boundary != null && boundary.getExpr() != null && isFrameChild(boundary.getExpr())) {
+            addChild(boundary.getExpr());
+        }
+    }
+
+    private static boolean isFrameChild(Expr boundaryExpr) {
+        // The INTERVAL offset of a RANGE frame is not a value: it stays in the window, where AnalyticAnalyzer checks
+        // it and WindowTransformer reads it, and is not exposed as a child.
+        return !(boundaryExpr instanceof IntervalLiteral);
     }
 
     @Override

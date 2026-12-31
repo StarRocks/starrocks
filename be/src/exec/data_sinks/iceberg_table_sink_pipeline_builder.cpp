@@ -251,9 +251,14 @@ Status IcebergTableSinkPipelineBuilder::decompose_to_pipeline(pipeline::OpFactor
     size_t sink_dop = context->data_sink_dop();
 
     if (iceberg_table_desc->is_unpartitioned_table() || t_iceberg_sink.is_static_partition_sink) {
+        // A V2 delete sink writes one delete file per data file it gets rows of. SCALE feeds the writers in turn, so an
+        // UPDATE, DELETE or MERGE would get up to one delete file per data file and writer.
+        const auto pass_through_type = thrift_sink.type == TDataSinkType::ICEBERG_TABLE_SINK
+                                               ? pipeline::LocalExchanger::PassThroughType::SCALE
+                                               : pipeline::LocalExchanger::PassThroughType::SCALE_ONCE;
         auto ops = ::starrocks::pipeline::builder::maybe_interpolate_local_passthrough_exchange(
                 context, runtime_state, pipeline::Operator::s_pseudo_plan_node_id_for_final_sink, prev_operators,
-                sink_dop, pipeline::LocalExchanger::PassThroughType::SCALE);
+                sink_dop, pass_through_type);
         ops.emplace_back(std::move(op));
         context->add_pipeline(ops);
     } else {
@@ -428,6 +433,7 @@ Status IcebergTableSinkPipelineBuilder::create_data_sink_context(
     }
     RETURN_IF_ERROR(apply_iceberg_encryption_signal(t_iceberg_sink, data_sink_ctx.get()));
     data_sink_ctx->column_evaluators = ColumnExprEvaluator::from_exprs(_sink.get_output_expr(), runtime_state);
+    data_sink_ctx->decimal_column_types = t_iceberg_sink.decimal_column_types;
 
     size_t num_evaluators = data_sink_ctx->column_evaluators.size();
     TupleDescriptor* tuple_desc = runtime_state->desc_tbl().get_tuple_descriptor(t_iceberg_sink.tuple_id);
@@ -711,6 +717,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     std::vector<TExpr> data_output_exprs(output_exprs.begin() + data_column_start,
                                          output_exprs.begin() + data_column_end);
     data_sink_ctx->column_evaluators = ColumnExprEvaluator::from_exprs(data_output_exprs, runtime_state);
+    data_sink_ctx->decimal_column_types = t_iceberg_sink.decimal_column_types;
 
     size_t num_data_evaluators = data_sink_ctx->column_evaluators.size();
 

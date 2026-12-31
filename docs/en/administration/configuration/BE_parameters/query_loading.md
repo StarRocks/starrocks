@@ -228,6 +228,15 @@ This topic introduces the following types of BE configurations:
 - Description: Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted into the hash set, instead of outputting the whole hash set after all input has arrived. It applies only when the aggregation has no LIMIT or HAVING predicate and does not use spill, query cache, or per-bucket processing. A running query keeps the value it read when it started. When it takes effect, the query profile of the aggregation shows `OutputNewKeys: true`.
 - Introduced in: -
 
+### streaming_agg_auto_grow_max_bytes
+
+- Default: 67108864
+- Type: Long
+- Unit: Bytes
+- Is mutable: Yes
+- Description: In the `auto` mode of streaming pre-aggregation, the hash table keeps growing while the estimated size of a table with all the groups is below this value. The limit applies to each pipeline driver. It is an estimate checked for every chunk, not a hard limit on the memory of the hash table. It applies only to aggregate functions with fixed-size states, for example, SUM on numbers. Values larger than `67108864` (64 MB) have the same effect as `67108864`. `0` disables this growth.
+- Introduced in: -
+
 ### enable_bitmap_index_memory_page_cache
 
 - Default: true 
@@ -317,6 +326,15 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to convert a Roaring Bitmap to row ranges by reading the CRoaring containers directly. Scans perform this conversion when they apply the delete vector of a Primary Key table and when they read the rows matched by a bitmap, inverted, or vector index. When enabled, the conversion reads each container (runs, arrays, or bitset words) instead of decoding every row, which reduces the CPU cost of scanning segments that have deleted rows. When set to `false`, the conversion falls back to the public iterator of CRoaring, which returns the same rows but decodes them one by one. Set this item to `false` only if the container walk is suspected to return wrong rows, for example after CRoaring is upgraded.
+- Introduced in: -
+
+### enable_spill_delayed_low_memory_mode
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether a query with spill enabled enters low-memory mode later. When enabled, a query ignores the memory reserved for spilling by its own operators that have not processed any data yet, and in low-memory mode, streaming pre-aggregation can use at least 2 MB for the hash table of each operator if all its aggregate functions have fixed-size states. When set to `false`, the query counts the reservation of all operators, and streaming pre-aggregation can use only as much memory as its hash table takes when the mode starts. Set this item to `false` if queries with spill enabled use too much memory. The change takes effect immediately for running queries, but operators that are already in low-memory mode stay in it with the memory they were given.
 - Introduced in: -
 
 ### enable_spill_sort_events

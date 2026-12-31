@@ -35,6 +35,7 @@ add_executable(connector_common_test
         ${BE_TEST_MACOS_LINK_STUBS}
         ${BE_TEST_JNI_ENV_STUB}
         common/connector_common_test.cpp
+        common/decimal_range_checker_test.cpp
         common/partition_chunk_writer_test.cpp
         common/partition_chunk_writer_memory_manager_test.cpp
 )
@@ -103,6 +104,8 @@ set_target_properties(connector_hive_test PROPERTIES COMPILE_FLAGS "-fno-access-
 
 set(CONNECTOR_ICEBERG_TEST_LINK_LIBS
     ConnectorIceberg
+    # iceberg_delete_sink_test reads the delete files back with formats::IcebergPositionDeleteReader
+    Formats
     ${CONNECTOR_COMMON_TEST_DEPENDENCIES}
     ${STARROCKS_STATIC_LINK_LIBS}
     ${WL_LINK_DYNAMIC} ${STARROCKS_SYSTEM_LINK_LIBS} ${WRAP_LINKER_FLAGS}

@@ -226,10 +226,12 @@ public class MergeTabletJobTest {
         mergeJob.run();
         Assertions.assertEquals(TabletReshardJob.JobState.RUNNING, mergeJob.getJobState());
         Assertions.assertEquals(OlapTable.OlapTableState.TABLET_RESHARD, table.getState());
+        Assertions.assertEquals(0, mergeJob.getEndTransactionId(), "no layout installed yet");
 
         mergeJob.run();
         Assertions.assertEquals(TabletReshardJob.JobState.FINISHED, mergeJob.getJobState());
         Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+        Assertions.assertTrue(mergeJob.getEndTransactionId() > 0, "the new layout was installed");
 
         long newVersion = physicalPartition.getVisibleVersion();
         Assertions.assertEquals(oldVersion + 1, newVersion);

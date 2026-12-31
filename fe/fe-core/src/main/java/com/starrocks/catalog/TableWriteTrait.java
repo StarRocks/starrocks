@@ -38,5 +38,10 @@ public enum TableWriteTrait {
     /** The table cannot be written when it is resolved in the internal catalog. */
     INTERNAL_CATALOG_UNSUPPORTED,
     /** INSERT does not open a StarRocks load transaction. */
-    NO_LOAD_TRANSACTION
+    NO_LOAD_TRANSACTION,
+    /**
+     * The sink reports a value that overflows its column, so the cast to the column keeps the overflow instead of giving
+     * NULL. {@link com.starrocks.sql.common.WriteAssignment} decides for which types.
+     */
+    CHECKED_ASSIGNMENT
 }

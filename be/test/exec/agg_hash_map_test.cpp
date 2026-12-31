@@ -567,6 +567,47 @@ public:
                                                                             StringTestData, ExpectNotFoundsData);
     }
 
+    template <typename TestAggHashMapKey, typename CppType>
+    void TestNullKeyLookup(LogicalType type, const CppType& value) {
+        RuntimeProfile profile("TestNullKeyLookup");
+        AggStatistics statis(&profile);
+        MemPool pool;
+        TestAllocateState<TestAggHashMapKey> allocate(&pool);
+        const size_t num_rows = 4;
+        const Filter all_new(num_rows, 1);
+        const Filter all_known(num_rows, 0);
+        for (bool only_null : {false, true}) {
+            SCOPED_TRACE(only_null);
+            TestAggHashMapKey key(num_rows, &statis);
+            uint8_t stale = 0;
+            Buffer<AggDataPtr> agg_states(num_rows, &stale);
+            Filter not_founds;
+            Columns columns;
+            if (only_null) {
+                columns.emplace_back(ColumnHelper::create_const_null_column(num_rows));
+            } else {
+                auto column = ColumnHelper::create_column(TypeDescriptor(type), true);
+                column->append_datum(value);
+                column->append_nulls(num_rows - 1);
+                columns.emplace_back(std::move(column));
+            }
+
+            key.build_hash_map_with_selection(num_rows, columns, &pool, allocate, &agg_states, &not_founds);
+            EXPECT_EQ(all_new, not_founds);
+            EXPECT_EQ(nullptr, key.get_null_key_data());
+            EXPECT_EQ(nullptr, agg_states[num_rows - 1]);
+
+            // With a limit the NULL key does get its group, even at the limit, and a lookup finds it afterwards.
+            const size_t limit = only_null ? 0 : 1;
+            key.build_hash_map_with_limit(num_rows, columns, &pool, allocate, &agg_states, &not_founds, limit);
+            EXPECT_EQ(all_known, not_founds);
+            ASSERT_NE(nullptr, key.get_null_key_data());
+            key.build_hash_map_with_selection(num_rows, columns, &pool, allocate, &agg_states, &not_founds);
+            EXPECT_EQ(all_known, not_founds);
+            EXPECT_EQ(key.get_null_key_data(), agg_states[num_rows - 1]);
+        }
+    }
+
 protected:
     std::vector<std::vector<int32_t>> Int32TestData{
             {1, 2, 1, 1}, {1, 2, 1, 1}, {1, 2, 3, 3}, {4, 4, 4, 4}, {5, 5, 5, 5}};
@@ -596,6 +637,12 @@ TEST_F(AggHashMapKeyNotFoundsTest, TestAllocateAndComputeNonFounds_OneStringAggH
 TEST_F(AggHashMapKeyNotFoundsTest, TestAllocateAndComputeNonFounds_NullOneStringAggHashMap) {
     using TestAggHashMapKey = NullOneStringAggHashMap<PhmapSeed2>;
     TestAggHashMapKeyWithStringType<TestAggHashMapKey>(true);
+}
+
+// A lookup reports a NULL key without a group as not found, like any other key, and creates no group for it.
+TEST_F(AggHashMapKeyNotFoundsTest, NullKeyLookupCreatesNoGroup) {
+    TestNullKeyLookup<NullInt32AggHashMapWithOneNumberKey<PhmapSeed1>, int32_t>(TYPE_INT, 1);
+    TestNullKeyLookup<NullOneStringAggHashMap<PhmapSeed1>, Slice>(TYPE_VARCHAR, "1");
 }
 
 TEST_F(AggHashMapKeyNotFoundsTest, TestAllocateAndComputeNonFounds_AggHashMapWithSerializedKey) {

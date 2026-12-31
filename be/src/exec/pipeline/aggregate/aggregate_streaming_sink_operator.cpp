@@ -35,6 +35,10 @@ Status AggregateStreamingSinkOperator::prepare_local_state(RuntimeState* state) 
     if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::LIMITED_MEM) {
         _limited_mem_state.limited_memory_size = config::streaming_agg_limited_memory_size;
     }
+    if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::AUTO ||
+        _aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::LIMITED_MEM) {
+        _auto_grow_chunk_counter = ADD_COUNTER(_unique_metrics, "AutoGrowChunkCount", TUnit::UNIT);
+    }
     _init_bound_force_preaggregation();
     RETURN_IF_ERROR(_aggregator->open(state));
     return Status::OK();
@@ -86,8 +90,12 @@ void AggregateStreamingSinkOperator::set_execute_mode(int performance_level) {
     // The driver may call this on the way to set_finishing, after the hash table was handed to the source.
     const int64_t hash_map_usage = _aggregator->is_streaming_all_states() ? config::streaming_agg_limited_memory_size
                                                                           : _aggregator->hash_map_memory_usage();
-    _limited_mem_state.limited_memory_size =
-            LimitedMemAggState::clamp_budget(hash_map_usage, config::streaming_agg_limited_memory_size);
+    _limited_mem_state.limited_memory_size = LimitedMemAggState::clamp_budget(
+            hash_map_usage, config::streaming_agg_limited_memory_size, _aggregator->has_only_pod_states());
+    // The budget of one driver, so average it over the drivers.
+    auto* budget = _unique_metrics->add_counter("LimitedMemoryBudget", TUnit::BYTES,
+                                                RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    COUNTER_SET(budget, static_cast<int64_t>(_limited_mem_state.limited_memory_size));
 }
 
 void AggregateStreamingSinkOperator::_update_revocable_mem_bytes() {
@@ -282,11 +290,22 @@ Status AggregateStreamingSinkOperator::_push_chunk_by_selective_preaggregation(
     return Status::OK();
 }
 
+size_t AggregateStreamingSinkOperator::_auto_grow_max_bytes() const {
+    const auto configured = static_cast<size_t>(std::max<int64_t>(config::streaming_agg_auto_grow_max_bytes, 0));
+    const size_t max_bytes = std::min(AggrAutoContext::MaxHtSize, configured);
+    // In LIMITED_MEM mode the table is handed to the source at the budget, so a larger one never gets complete.
+    const size_t budget = _limited_mem_state.limited_memory_size;
+    return budget > 0 ? std::min(max_bytes, budget) : max_bytes;
+}
+
 /* A state machine autoly chooses different preaggregation modes. If the initial preaggregation cannot insert
- * more data into hash table, the state shifts from INIT_PREAGG to ADJUST. The ADJUST state has 3 branches:
- * (1) If continuous AggrAutoContext::StableLimit chunks are lowly aggregated, shifting to PASS_THROUGH state;
- * (2) Else if continuous AggrAutoContext::StableLimit chunks are highly aggregated, shifting to PREAGG state;
- * (3) otherwise or the ADJUST state sustains continuous_limit times, shifting to SELECTIVE_PREAGG state.
+ * more data into hash table, the state shifts from INIT_PREAGG to ADJUST. The ADJUST state has 4 branches:
+ * (1) If the chunk is not highly aggregated yet, but its hit rate says that a table with all the groups stays below
+ *     _auto_grow_max_bytes(), aggregating the chunk to grow the table and staying in ADJUST state, to check the next
+ *     chunk again;
+ * (2) Else if continuous AggrAutoContext::StableLimit chunks are lowly aggregated, shifting to PASS_THROUGH state;
+ * (3) Else if continuous AggrAutoContext::StableLimit chunks are highly aggregated, shifting to PREAGG state;
+ * (4) otherwise or the ADJUST state sustains continuous_limit times, shifting to SELECTIVE_PREAGG state.
  *
  * PASS_THROUGH state sustains continuous_limit times, it will force doing preaggregation if the hash table's size <
  * MaxHtSize, otherwise it will go to ADJUST state. Doing FORCE_PREAGG aims freshening the hash table with new coming
@@ -338,7 +357,19 @@ Status AggregateStreamingSinkOperator::_push_chunk_by_auto(RuntimeState* state, 
         }
 
         size_t hit_count = SIMD::count_zero(_aggregator->streaming_selection());
-        if (_auto_context.adjust_count < continuous_limit && _auto_context.is_low_reduction(hit_count, chunk_size)) {
+        if (!_auto_context.is_high_reduction(hit_count, chunk_size) && _aggregator->has_only_pod_states() &&
+            _auto_context.can_hold_all_groups(hit_count, chunk_size, _aggregator->memory_usage(),
+                                              _auto_grow_max_bytes())) {
+            VLOG_ROW << "auto agg: grow the table, all groups are expected to fit, hit rate "
+                     << hit_count * 1.0 / chunk_size << ", memory usage " << _aggregator->memory_usage();
+            COUNTER_UPDATE(_auto_grow_chunk_counter, 1);
+            RETURN_IF_ERROR(_push_chunk_by_force_preaggregation(state, chunk, chunk_size));
+            _auto_context.adjust_count = 0;
+            _auto_context.pass_through_count = 0;
+            _auto_context.preagg_count = 0;
+            _auto_context.selective_preagg_count = 0;
+        } else if (_auto_context.adjust_count < continuous_limit &&
+                   _auto_context.is_low_reduction(hit_count, chunk_size)) {
             RETURN_IF_ERROR(_push_chunk_by_force_streaming(chunk));
             _auto_context.pass_through_count++;
             _auto_context.preagg_count = 0;

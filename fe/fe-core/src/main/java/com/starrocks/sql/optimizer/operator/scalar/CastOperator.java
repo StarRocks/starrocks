@@ -28,16 +28,23 @@ import java.util.Objects;
 public class CastOperator extends CallOperator {
     private final boolean isImplicit;
 
+    // See CastExpr
+    private final boolean keepsDecimalOverflow;
+
     // An explicit cast. A rule that adds a cast for its own purposes should mark it implicit, or a cast to a DECIMAL
     // also checks its precision (checksDecimalPrecision)
     public CastOperator(Type returnType, ScalarOperator args) {
-        super("cast", returnType, Lists.newArrayList(args));
-        this.isImplicit = false;
+        this(returnType, args, false);
     }
 
     public CastOperator(Type returnType, ScalarOperator args, boolean isImplicit) {
+        this(returnType, args, isImplicit, false);
+    }
+
+    public CastOperator(Type returnType, ScalarOperator args, boolean isImplicit, boolean keepsDecimalOverflow) {
         super("cast", returnType, Lists.newArrayList(args));
         this.isImplicit = isImplicit;
+        this.keepsDecimalOverflow = keepsDecimalOverflow;
     }
 
     public Type fromType() {
@@ -46,6 +53,10 @@ public class CastOperator extends CallOperator {
 
     public boolean isImplicit() {
         return isImplicit;
+    }
+
+    public boolean keepsDecimalOverflow() {
+        return keepsDecimalOverflow;
     }
 
     public boolean isTruncatingCharCast() {
@@ -75,7 +86,7 @@ public class CastOperator extends CallOperator {
 
     // Whether a type is a DECIMALV3 or an ARRAY, MAP or STRUCT with one in it: a cast to any other type has no
     // precision to check
-    private static boolean containsDecimalV3(Type type) {
+    public static boolean containsDecimalV3(Type type) {
         if (type.isDecimalV3()) {
             return true;
         }
@@ -125,12 +136,13 @@ public class CastOperator extends CallOperator {
             return false;
         }
         CastOperator that = (CastOperator) o;
-        return isImplicit == that.isImplicit && type.equals(that.type);
+        return isImplicit == that.isImplicit && keepsDecimalOverflow == that.keepsDecimalOverflow
+                && type.equals(that.type);
     }
 
     @Override
     public int hashCodeSelf() {
-        return Objects.hash(super.hashCodeSelf(), isImplicit, type);
+        return Objects.hash(super.hashCodeSelf(), isImplicit, keepsDecimalOverflow, type);
     }
 
     @Override

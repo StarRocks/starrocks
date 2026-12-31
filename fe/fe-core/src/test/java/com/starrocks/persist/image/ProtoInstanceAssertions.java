@@ -31,17 +31,24 @@ public final class ProtoInstanceAssertions {
             Map.entry("ComputeResourcePB", List.of(
                     "warehouse")),
             Map.entry("DistributionInfoPB", List.of("hash", "random", "")),
-            Map.entry("PartitionInfoPB", List.of("", "range", "list", "expression_range", "expression_range_v2")),
-            Map.entry("TablePB", List.of("mysql", "olap", "external_olap", "view", "es", "hive", "iceberg", "hudi", "jdbc",
-                    "materialized_view", "lake", "file", "lake_materialized_view")),
-            Map.entry("TvrVersionRangePB", List.of("", "")),
             Map.entry("FunctionPB", List.of(
                     "scalar", "aggregate", "table", "sql")),
+            Map.entry("PartitionInfoPB", List.of("", "range", "list", "expression_range", "expression_range_v2")),
+            Map.entry("RecyclePartitionInfoPB", List.of("range", "range", "", "", "", "")),
             Map.entry("ResourcePB", List.of(
                     "spark_resource", "hive_resource", "iceberg_resource", "hudi_resource", "odbc_catalog_resource",
                     "jdbc_resource")),
+            Map.entry("RoutineLoadProgressPB", List.of("kafka_progress", "pulsar_progress")),
+            Map.entry("TablePB", List.of("mysql", "olap", "external_olap", "view", "es", "hive", "iceberg", "hudi", "jdbc",
+                    "materialized_view", "lake", "file", "lake_materialized_view")),
+            Map.entry("TabletPB", List.of("local", "lake")),
+            Map.entry("TvrVersionRangePB", List.of("", "")),
+            Map.entry("TxnCommitAttachmentPB", List.of("insert", "load_job_final_operation", "manual_load", "mini_load",
+                    "routine_load", "stream_load", "replication", "compaction")),
             Map.entry("TypePB", List.of(
-                    "scalar", "array", "map", "struct", "", "", "")));
+                    "scalar", "array", "map", "struct", "", "", "")),
+            Map.entry("VariantPB", List.of("bool_value", "int_value", "large_int_value", "string_value", "date",
+                    "decimal_value", "", "", "", "string_bytes")));
 
     private ProtoInstanceAssertions() {
     }

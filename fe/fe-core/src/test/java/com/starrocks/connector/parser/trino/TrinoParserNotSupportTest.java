@@ -14,11 +14,12 @@
 
 package com.starrocks.connector.parser.trino;
 
-import com.starrocks.sql.parser.ParsingException;
+import com.starrocks.sql.analyzer.SemanticException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 // These tests are not supported for StarRocks trino parser,
 // we could support it later
@@ -53,12 +54,11 @@ public class TrinoParserNotSupportTest extends TrinoTestBase {
     // refer to https://trino.io/docs/current/language/types.html#interval-year-to-month
     @Test
     public void testIntervalDataType() {
-        assertThrows(ParsingException.class, () -> {
-            // StarRocks do not support this query.
-            String sql = "select INTERVAL '2' DAY";
-            // It will throw exception in optimize stage
-            getFragmentPlan(sql);
-        });
+        // StarRocks has no INTERVAL type: an INTERVAL is only accepted as a date/time arithmetic operand.
+        SemanticException e = assertThrows(SemanticException.class,
+                () -> getFragmentPlan("select INTERVAL '2' DAY"));
+        assertTrue(e.getMessage().contains("can only be used to add to or subtract from a DATE or DATETIME value"),
+                e.getMessage());
     }
 
     // refer to https://trino.io/docs/current/sql/select.html#tablesample

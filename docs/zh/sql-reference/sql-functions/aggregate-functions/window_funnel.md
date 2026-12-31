@@ -23,7 +23,7 @@ products: [oss, enterprise, cloud, anywhere]
 ## 语法
 
 ```Haskell
-BIGINT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, array[cond1, cond2, ..., condN])
+INT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, array[cond1, cond2, ..., condN])
 ```
 
 ## 参数说明
@@ -42,7 +42,7 @@ BIGINT window_funnel(BIGINT window, DATE|DATETIME|INT|BIGINT time, INT mode, arr
 
 ## 返回值说明
 
-返回 BIGINT 类型的值，值为滑动窗口内满足条件的最大连续事件数。
+返回 INT 类型的值，值为滑动窗口内满足条件的最大连续事件数。
 
 ## 示例
 
