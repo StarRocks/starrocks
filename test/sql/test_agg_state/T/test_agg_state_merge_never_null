@@ -1,0 +1,70 @@
+-- name: test_agg_state_merge_never_null
+-- A count-distinct function returns 0 when it has no non-NULL input, so its _merge must return 0 too, not NULL. This
+-- includes the _merge that replaces the function when a materialized view storing the states is hit.
+DROP DATABASE IF EXISTS test_agg_state_merge_never_null_${uuid0};
+CREATE DATABASE test_agg_state_merge_never_null_${uuid0};
+USE test_agg_state_merge_never_null_${uuid0};
+CREATE TABLE t (k INT NOT NULL, g INT NOT NULL, i INT)
+DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 1, 1000), (2, 1, 2000), (3, 1, NULL), (4, 2, 7), (5, 3, NULL), (6, 3, NULL);
+SELECT g, multi_distinct_count(i), ndv(i), approx_count_distinct(i), ds_hll_count_distinct(i), ds_theta_count_distinct(i), bitmap_union_int(i)
+FROM t GROUP BY g ORDER BY g;
+SELECT g, multi_distinct_count_merge(multi_distinct_count_state(i)),
+       ndv_merge(ndv_state(i)),
+       approx_count_distinct_merge(approx_count_distinct_state(i)),
+       ds_hll_count_distinct_merge(ds_hll_count_distinct_state(i)),
+       ds_theta_count_distinct_merge(ds_theta_count_distinct_state(i)),
+       bitmap_union_int_merge(bitmap_union_int_state(i))
+FROM t GROUP BY g ORDER BY g;
+SELECT multi_distinct_count_merge(multi_distinct_count_state(i)),
+       ndv_merge(ndv_state(i)),
+       approx_count_distinct_merge(approx_count_distinct_state(i)),
+       ds_hll_count_distinct_merge(ds_hll_count_distinct_state(i)),
+       ds_theta_count_distinct_merge(ds_theta_count_distinct_state(i)),
+       bitmap_union_int_merge(bitmap_union_int_state(i))
+FROM t WHERE g = 3;
+SELECT multi_distinct_count_merge(multi_distinct_count_state(i)),
+       ndv_merge(ndv_state(i)),
+       approx_count_distinct_merge(approx_count_distinct_state(i)),
+       ds_hll_count_distinct_merge(ds_hll_count_distinct_state(i)),
+       ds_theta_count_distinct_merge(ds_theta_count_distinct_state(i)),
+       bitmap_union_int_merge(bitmap_union_int_state(i))
+FROM t WHERE g > 3;
+SELECT g FROM t GROUP BY g HAVING ndv_merge(ndv_state(i)) = 0 ORDER BY g;
+SELECT g, sum_merge(sum_state(i)), max_merge(max_state(i)) FROM t GROUP BY g ORDER BY g;
+SET streaming_preaggregation_mode = 'force_streaming';
+SET new_planner_agg_stage = 2;
+SELECT g, multi_distinct_count_merge(multi_distinct_count_state(i)),
+       ndv_merge(ndv_state(i)),
+       approx_count_distinct_merge(approx_count_distinct_state(i)),
+       ds_hll_count_distinct_merge(ds_hll_count_distinct_state(i)),
+       ds_theta_count_distinct_merge(ds_theta_count_distinct_state(i)),
+       bitmap_union_int_merge(bitmap_union_int_state(i))
+FROM t GROUP BY g ORDER BY g;
+SET streaming_preaggregation_mode = 'auto';
+SET new_planner_agg_stage = 0;
+CREATE TABLE s (
+  g INT NOT NULL,
+  s0 multi_distinct_count(INT),
+  s1 ndv(INT),
+  s2 approx_count_distinct(INT),
+  s3 ds_hll_count_distinct(INT),
+  s4 ds_theta_count_distinct(INT),
+  s5 bitmap_union_int(INT)
+) AGGREGATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO s SELECT g, multi_distinct_count_state(i), ndv_state(i), approx_count_distinct_state(i), ds_hll_count_distinct_state(i), ds_theta_count_distinct_state(i), bitmap_union_int_state(i) FROM t;
+SELECT g, multi_distinct_count_merge(s0), ndv_merge(s1), approx_count_distinct_merge(s2), ds_hll_count_distinct_merge(s3), ds_theta_count_distinct_merge(s4), bitmap_union_int_merge(s5)
+FROM s GROUP BY g ORDER BY g;
+SELECT multi_distinct_count_merge(s0), ndv_merge(s1), approx_count_distinct_merge(s2), ds_hll_count_distinct_merge(s3), ds_theta_count_distinct_merge(s4), bitmap_union_int_merge(s5)
+FROM s WHERE g > 3;
+CREATE MATERIALIZED VIEW mv_t AS
+SELECT g, ndv_union(ndv_state(i)) AS ndv_i, ds_hll_count_distinct_union(ds_hll_count_distinct_state(i)) AS ds_hll_i FROM t GROUP BY g;
+function: wait_materialized_view_finish()
+function: print_hit_materialized_view("SELECT g, ndv(i), ds_hll_count_distinct(i) FROM t GROUP BY g ORDER BY g;", "mv_t")
+SELECT g, ndv(i), ds_hll_count_distinct(i) FROM t GROUP BY g ORDER BY g;
+function: print_hit_materialized_view("SELECT ndv(i), ds_hll_count_distinct(i) FROM t WHERE g = 3;", "mv_t")
+SELECT ndv(i), ds_hll_count_distinct(i) FROM t WHERE g = 3;
+
+CLEANUP {
+DROP DATABASE IF EXISTS test_agg_state_merge_never_null_${uuid0} FORCE;
+} END CLEANUP
