@@ -364,13 +364,7 @@ class CreateTableGeoColumnTest {
         rejectAnalysis("CREATE TABLE rejected LIKE agg_geo_source", "CREATE TABLE LIKE does not support native GEO columns");
         rejectAnalysis("CREATE TABLE rejected" + AGGREGATE + HASH + " AS SELECT id, g FROM agg_geo_source",
                 "CTAS does not support AGG_KEYS table");
-        String alter = "ALTER TABLE agg_geo_source ";
-        for (String clause : List.of("ADD COLUMN p GEOGRAPHY REPLACE", "ADD COLUMN (extra INT SUM, p GEOGRAPHY REPLACE)",
-                "MODIFY COLUMN g GEOGRAPHY REPLACE")) {
-            rejectAnalysis(alter + clause, "Native GEO columns require a DUPLICATE KEY table");
-        }
-        assertNull(source.getColumn("extra"));
-        alter(alter + "ADD COLUMN extra INT SUM");
+        alter("ALTER TABLE agg_geo_source ADD COLUMN extra INT SUM");
         assertEquals(AggregateType.SUM, source.getColumn("extra").getAggregationType());
         rejectAnalysis("CREATE MATERIALIZED VIEW rejected" + HASH
                         + " REFRESH MANUAL" + REPLICATION + " AS SELECT id, g FROM agg_geo_source",
@@ -380,6 +374,39 @@ class CreateTableGeoColumnTest {
                     "INSERT INTO agg_geo_source (id, m) SELECT 1, " + value));
             assertTrue(error.getMessage().contains("native geo assignments require identical types"), error::getMessage);
         }
+    }
+
+    @Test
+    void altersNativeGeoAggregateValueColumns() throws Exception {
+        sql.withTable("CREATE TABLE agg_geo_alter (id BIGINT NOT NULL, g GEOGRAPHY REPLACE NOT NULL)"
+                + AGGREGATE + HASH + REPLICATION);
+        OlapTable table = (OlapTable) table("agg_geo_alter");
+        String alter = "ALTER TABLE agg_geo_alter ";
+        Column required = table.getBaseColumn("g");
+        alter(alter + "MODIFY COLUMN g GEOGRAPHY REPLACE NOT NULL COMMENT 'required'");
+        assertFalse(table.getBaseColumn("g").isAllowNull());
+        assertEquals(required.getColumnId(), table.getBaseColumn("g").getColumnId());
+        assertEquals(required.getUniqueId(), table.getBaseColumn("g").getUniqueId());
+        assertEquals("required", table.getBaseColumn("g").getComment());
+
+        alter(alter + "ADD COLUMN p GEOGRAPHY REPLACE DEFAULT NULL");
+        alter(alter + "ADD COLUMN (q GEOGRAPHY REPLACE_IF_NOT_NULL, m GEOMETRY('EPSG:3857') REPLACE,"
+                + " n GEOMETRY('EPSG:03857') REPLACE_IF_NOT_NULL DEFAULT NULL)");
+        for (String name : List.of("p", "q", "m", "n")) {
+            assertTrue(table.getBaseColumn(name).isAllowNull(), name);
+        }
+        rejectAnalysis(alter + "ADD COLUMN p1 GEOGRAPHY REPLACE NOT NULL", "must be nullable");
+        rejectAnalysis(alter + "ADD COLUMN (extra INT SUM, p1 GEOMETRY('EPSG:3857') REPLACE_IF_NOT_NULL NOT NULL)",
+                "must be nullable");
+        rejectAnalysis(alter + "ADD COLUMN p1 GEOGRAPHY SUM", "Invalid aggregate function 'SUM'");
+        rejectAnalysis(alter + "ADD COLUMN p1 GEOGRAPHY REPLACE DEFAULT 'x'", "only support DEFAULT NULL");
+        rejectAnalysis(alter + "MODIFY COLUMN g GEOGRAPHY REPLACE NOT NULL DEFAULT NULL", "Invalid default value");
+        rejectAlter(alter + "MODIFY COLUMN p GEOGRAPHY REPLACE NOT NULL", "Can not change from nullable to non-nullable");
+        rejectAlter(alter + "MODIFY COLUMN p GEOGRAPHY REPLACE_IF_NOT_NULL", "Can not change aggregation type");
+        rejectAlter(alter + "MODIFY COLUMN m GEOMETRY('EPSG:03857') REPLACE",
+                "Can not change GEOMETRY('EPSG:3857') to GEOMETRY('EPSG:03857')");
+        assertNull(table.getBaseColumn("extra"));
+        assertNull(table.getBaseColumn("p1"));
     }
 
     @Test

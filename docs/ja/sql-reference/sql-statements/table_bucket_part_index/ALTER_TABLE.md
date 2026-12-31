@@ -521,13 +521,17 @@ v4.2.1 以降、共有データクラスターのレンジ分散テーブルで�
 #### ネイティブ GEO 列（実験的）
 
 FE で [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table)
-を有効にすると、内部の永続 OLAP `DUPLICATE KEY` テーブルに、`NULL` を許容する
+を有効にすると、内部の永続 OLAP `DUPLICATE KEY` および `AGGREGATE KEY` テーブルに、`NULL` を許容する
 `GEOGRAPHY` または `GEOMETRY('CRS')` の値列のみを `ADD COLUMN` または `ADD COLUMN (...)` で追加できます。
 `AFTER` を使用でき、デフォルト値は省略するか `DEFAULT NULL` を指定します。
 既存の行で追加した列を読み取ると、SQL の `NULL` が返されます。
 一時テーブルでは `ALTER TABLE` はサポートされません。
 
-`DROP COLUMN`、`RENAME COLUMN`、列の並べ替えには、`DUPLICATE KEY` テーブルの通常の規則が適用されます。
+`AGGREGATE KEY` テーブルの GEO 値列には、`REPLACE` または `REPLACE_IF_NOT_NULL` を指定します。
+`CREATE TABLE` では `REPLACE` 列を `NOT NULL` と宣言できます。`ADD COLUMN` では既存行に SQL の `NULL` が返るため、追加する列は NULL 許容と宣言する必要があります。
+`MODIFY COLUMN` では既存の集約方式を維持してください。`REPLACE_IF_NOT_NULL` の列は、作成時と変更時に通常の規則に従って NULL 許容になります。
+
+`DROP COLUMN`、`RENAME COLUMN`、列の並べ替えには、テーブルタイプごとの通常の規則が適用されます。
 `MODIFY COLUMN` では、GEO 列の位置やコメントを変更したり、既存の `NOT NULL` の GEO 列で NULL を許容するように変更したりできます。
 型と CRS を含む GEO 記述子全体を維持してください。`MODIFY COLUMN` で列定義全体を指定する場合、`NULL` を明示した場合も、
 NULL 許容性の指定を省略した場合も、列は NULL を許容します。`NOT NULL` を維持するには、明示的に指定し、デフォルト値を省略します。
