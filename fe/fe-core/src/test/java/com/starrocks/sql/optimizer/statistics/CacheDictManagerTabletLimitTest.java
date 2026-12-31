@@ -19,6 +19,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Status;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.thrift.TGlobalDict;
@@ -130,6 +131,36 @@ public class CacheDictManagerTabletLimitTest extends PlanTestBase {
         Config.dict_collect_max_tablets = TABLET_NUM;
         awaitDict();
         assertEquals(1, scans.get());
+    }
+
+    private static long collectCount(String result) {
+        return MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT.getMetric(result).getValue();
+    }
+
+    // A collection that is skipped for the limit scanned nothing: it is not counted as a collection, not even
+    // as failed. The collection that runs once the limit is raised is counted as collected.
+    @Test
+    public void testASkippedCollectionIsNotCounted() {
+        boolean savedInit = MetricRepo.hasInit;
+        MetricRepo.hasInit = true;
+        try {
+            long failed = collectCount(CacheDictManager.COLLECT_FAILED);
+            long collected = collectCount(CacheDictManager.COLLECT_COLLECTED);
+            Config.dict_collect_max_tablets = TABLET_NUM - 1;
+            await().atMost(30, TimeUnit.SECONDS).until(() -> {
+                assertFalse(lookup(DICT_VERSION));
+                return tabletChecks.get() >= 2;
+            });
+            assertEquals(failed, collectCount(CacheDictManager.COLLECT_FAILED));
+            assertEquals(collected, collectCount(CacheDictManager.COLLECT_COLLECTED));
+
+            Config.dict_collect_max_tablets = TABLET_NUM;
+            awaitDict();
+            assertEquals(collected + 1, collectCount(CacheDictManager.COLLECT_COLLECTED));
+            assertEquals(failed, collectCount(CacheDictManager.COLLECT_FAILED));
+        } finally {
+            MetricRepo.hasInit = savedInit;
+        }
     }
 
     @Test

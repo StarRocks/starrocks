@@ -162,7 +162,9 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                             ColumnId columnName = columnIdentifier.getColumnName();
                             if (exceedsTabletLimit(columnIdentifier)) {
                                 // Not added to NO_DICT_STRING_COLUMNS: a later lookup drops this empty and
-                                // checks again, so a raised limit or a smaller table takes effect.
+                                // checks again, so a raised limit or a smaller table takes effect. Nothing was
+                                // collected, so it is not counted as a collection, failed or otherwise.
+                                collectResult = null;
                                 return Optional.empty();
                             }
                             Pair<List<TStatisticData>, Status> result = queryDictSync(columnIdentifier.getDbId(),
@@ -198,7 +200,9 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                         } catch (Exception e) {
                             throw new CompletionException(e);
                         } finally {
-                            recordCollect(collectResult, startNanos);
+                            if (collectResult != null) {
+                                recordCollect(collectResult, startNanos);
+                            }
                         }
                     }, executor);
                     // Rejected columns are also in NO_DICT_STRING_COLUMNS (which short-circuits lookups),
