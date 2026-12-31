@@ -53,6 +53,11 @@ public final class InsertSourceRefresher {
         return session.getSessionVariable().isEnableInsertSelectExternalAutoRefresh();
     }
 
+    static boolean shouldRefresh(Table table, TableRelation relation) {
+        // Lance binds the historical schema directly. Even loading the latest schema can fail independently.
+        return table.isExternalTableWithFileSystem() && !(table.isLanceTable() && relation.getQueryPeriod() != null);
+    }
+
     /**
      * @return this table as reloaded after it was refreshed for the statement being planned, or null if it was not
      */
@@ -170,7 +175,7 @@ public final class InsertSourceRefresher {
         @Override
         public Void visitTable(TableRelation node, Void context) {
             Table table = node.getTable();
-            if (table != null && table.isExternalTableWithFileSystem()) {
+            if (table != null && shouldRefresh(table, node)) {
                 relations.add(node);
             }
             return null;

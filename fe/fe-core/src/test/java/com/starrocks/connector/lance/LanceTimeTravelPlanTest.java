@@ -46,6 +46,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class LanceTimeTravelPlanTest extends PlanTestBase {
@@ -58,11 +59,11 @@ public class LanceTimeTravelPlanTest extends PlanTestBase {
         MetadataMgr original = state.getMetadataMgr();
         try {
             LanceDirectoryCatalog directory = mock(LanceDirectoryCatalog.class);
-            when(directory.listNamespaces(eq("/warehouse"), any(), anyInt()))
+            when(directory.listNamespaces(eq("/warehouse"), any(), anyInt(), any()))
                     .thenReturn(Optional.of(Map.of("team", "/warehouse/team")));
-            when(directory.listNamespaces(eq("/warehouse/team"), any(), anyInt()))
+            when(directory.listNamespaces(eq("/warehouse/team"), any(), anyInt(), any()))
                     .thenReturn(Optional.of(Map.of("project", "/warehouse/team/project")));
-            when(directory.listNamespaces(eq("/warehouse/team/project"), any(), anyInt()))
+            when(directory.listNamespaces(eq("/warehouse/team/project"), any(), anyInt(), any()))
                     .thenReturn(Optional.of(Map.of()));
             when(directory.listTables("/warehouse", "{}")).thenReturn("[\"events\"]");
             when(directory.listTables("/warehouse/team/project", "{}")).thenReturn("[\"events\"]");
@@ -211,6 +212,8 @@ public class LanceTimeTravelPlanTest extends PlanTestBase {
                     .findFirst().orElseThrow()
                     .getLanceTable().getLance_dataset_version();
             Assertions.assertEquals(1L, historicalVer);
+            // Only the initial cache warm-up may have read the latest schema.
+            verify(directory).describeTable("/warehouse", "{}", "events");
 
             // Unversioned INSERT ... SELECT auto-refreshes past the cached snapshot to version 2.
             ExecPlan latestInsert = planQuery("INSERT INTO test.t0 (v1) SELECT id FROM "

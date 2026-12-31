@@ -28,6 +28,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /** Loads Lance's native runtime with its own Arrow dependencies, exchanging only JSON and strings. */
@@ -73,8 +74,9 @@ abstract class LanceCatalog {
         }
     }
 
+    // A directory listing may reclaim slots by removing confirmed datasets from pending.
     abstract Optional<Map<String, String>> listNamespaces(String location, Supplier<Configuration> hadoopConf,
-                                                          int remaining);
+                                                          int remaining, Set<String> pending);
 
     abstract String listTables(String location, String options);
 

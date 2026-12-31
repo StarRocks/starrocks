@@ -16,6 +16,7 @@ package com.starrocks.connector.lance;
 
 import com.google.common.base.Suppliers;
 import com.google.common.net.PercentEscaper;
+import com.starrocks.catalog.system.information.InfoSchemaDb;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.sql.analyzer.FeNameFormat;
@@ -45,11 +46,15 @@ final class LanceNamespaces {
     private final int maxDepth;
     private final int maxCount;
     private final Map<Namespace, Optional<Map<String, Namespace>>> children = new HashMap<>();
-    private final Set<Namespace> counted = new HashSet<>();
-    private int count;
+    // Unvisited locations reserve a slot until a listing confirms the namespace or finds a bare dataset.
+    private final Set<String> pending = new HashSet<>();
+    private int confirmed;
 
     LanceNamespaces(String rootDatabase, String rootLocation, Map<String, String> properties,
                     LanceCatalog catalog, CloudConfiguration cloud) {
+        if (InfoSchemaDb.isInfoSchemaDb(rootDatabase)) {
+            throw new StarRocksConnectorException("lance.namespace.root_database cannot be information_schema");
+        }
         this.root = new Namespace(rootDatabase, rootLocation, 0);
         this.catalog = catalog;
         this.hadoopConf = Suppliers.memoize(() -> LanceStorageOptions.buildHadoopConfiguration(rootLocation, cloud));
@@ -74,14 +79,14 @@ final class LanceNamespaces {
 
     List<String> listDatabases() {
         List<String> names = new ArrayList<>();
-        ArrayDeque<Namespace> pending = new ArrayDeque<>();
-        pending.add(root);
-        while (!pending.isEmpty()) {
-            Namespace current = pending.removeFirst();
+        ArrayDeque<Namespace> queue = new ArrayDeque<>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            Namespace current = queue.removeFirst();
             var listing = getChildren(current);
             if (current == root || listing.isPresent()) {
                 names.add(current.database());
-                pending.addAll(listing.orElse(Map.of()).values());
+                queue.addAll(listing.orElse(Map.of()).values());
             }
         }
         return names;
@@ -116,15 +121,18 @@ final class LanceNamespaces {
     }
 
     private Optional<Map<String, Namespace>> listChildren(Namespace parent) {
-        Optional<Map<String, String>> listed = catalog.listNamespaces(parent.location(), hadoopConf, maxCount - count);
+        int remaining = maxCount - confirmed - pending.size();
+        var listed = catalog.listNamespaces(parent.location(), hadoopConf, remaining, pending);
         if (listed.isEmpty()) {
-            // Bare suffixless datasets (directories containing _versions) do not count against namespace limits.
-            if (counted.remove(parent)) {
-                count--;
-            }
+            pending.remove(parent.location());
             return Optional.empty();
         }
-        return Optional.of(indexChildren(parent, listed.get()));
+        var result = indexChildren(parent, listed.get());
+        if (pending.remove(parent.location())) {
+            confirmed++;
+        }
+        result.values().forEach(child -> pending.add(child.location()));
+        return Optional.of(result);
     }
 
     private Map<String, Namespace> indexChildren(Namespace parent, Map<String, String> entries) {
@@ -140,7 +148,7 @@ final class LanceNamespaces {
                         FeNameFormat.MAX_DB_NAME_LENGTH);
             }
             Namespace child = new Namespace(name, entry.getValue(), parent.depth() + 1);
-            if (name.equalsIgnoreCase(root.database())) {
+            if (name.equalsIgnoreCase(root.database()) || InfoSchemaDb.isInfoSchemaDb(name)) {
                 // Distinguish a bare suffixless dataset (e.g. default/_versions) from a real namespace collision.
                 if (getChildren(child).isEmpty()) {
                     continue;
@@ -151,9 +159,6 @@ final class LanceNamespaces {
                 throw new StarRocksConnectorException("Ambiguous Lance namespace: %s", name);
             }
         }
-        // Failed or incomplete listings must not consume the budget or shadow a later retry.
-        counted.addAll(result.values());
-        count += result.size();
         return result;
     }
 }

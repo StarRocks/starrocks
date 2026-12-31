@@ -25,6 +25,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /** REST namespace IDs are opaque JSON arrays. Storage access stays scoped to the configured warehouse. */
@@ -76,7 +77,8 @@ final class LanceRestCatalog extends LanceCatalog {
     }
 
     @Override
-    Optional<Map<String, String>> listNamespaces(String parent, Supplier<Configuration> ignored, int remaining) {
+    Optional<Map<String, String>> listNamespaces(String parent, Supplier<Configuration> ignored,
+                                                 int remaining, Set<String> pending) {
         try (var timer = Tracers.watchScope(Tracers.Module.EXTERNAL, "Lance.listNamespaces")) {
             String response = invoke(true, "listNamespaces", connection, parent, Integer.toString(remaining));
             Map<String, String> children = new HashMap<>();

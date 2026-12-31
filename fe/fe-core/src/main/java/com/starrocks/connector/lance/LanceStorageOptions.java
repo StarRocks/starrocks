@@ -20,7 +20,6 @@ import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.CloudConfigurationFactory;
 import com.starrocks.credential.CloudType;
 import com.starrocks.thrift.TCloudConfiguration;
-import com.starrocks.thrift.TCloudType;
 import org.apache.hadoop.conf.Configuration;
 
 import java.net.URI;
@@ -195,55 +194,40 @@ final class LanceStorageOptions {
 
     static Configuration buildHadoopConfiguration(String warehouse, CloudConfiguration configuration) {
         Configuration conf = new HdfsEnvironment(configuration).getConfiguration();
-        TCloudConfiguration thrift = new TCloudConfiguration();
-        configuration.toThrift(thrift);
-        if (thrift.getCloud_type() != TCloudType.AZURE) {
+        if (configuration.getCloudType() != CloudType.AZURE) {
             return conf;
         }
-        URI uri;
-        try {
-            uri = URI.create(warehouse);
-        } catch (IllegalArgumentException ignored) {
-            return conf;
-        }
-        String scheme = uri.getScheme();
+
+        // Use the same account, credential precedence and SAS normalization as the dataset reader.
+        Map<String, String> options = from(warehouse, configuration);
+        URI uri = URI.create(warehouse);
+        boolean abfs = "abfs".equals(uri.getScheme()) || "abfss".equals(uri.getScheme());
         String host = uri.getHost();
-        if (scheme == null || !("wasb".equalsIgnoreCase(scheme) || "wasbs".equalsIgnoreCase(scheme))
-                || host == null || !host.endsWith(".blob.core.windows.net")) {
-            return conf;
-        }
-        Map<String, String> cloud = new HashMap<>();
-        thrift.getCloud_properties().forEach((k, v) -> {
-            if (v != null && !v.isEmpty()) {
-                cloud.put(k, v);
+        String key = options.get("azure_storage_account_key");
+        String sas = options.get("azure_storage_sas_key");
+        if (key != null) {
+            if (abfs) {
+                conf.set("fs.azure.account.auth.type." + host, "SharedKey");
             }
-        });
-        String account = host.substring(0, host.indexOf('.'));
-        String container = uri.getUserInfo();
-        String keyProp = "fs.azure.account.key." + host;
-        String sasProp = container != null && !container.isEmpty()
-                ? "fs.azure.sas." + container + "." + host : null;
-        if (conf.get(keyProp) == null && cloud.containsKey("azure.blob.shared_key")) {
-            conf.set(keyProp, cloud.get("azure.blob.shared_key"));
-        } else if (sasProp != null && conf.get(sasProp) == null && cloud.containsKey("azure.blob.sas_token")) {
-            conf.set(sasProp, cloud.get("azure.blob.sas_token").replaceFirst("^\\?+", ""));
-        } else if (conf.get(keyProp) == null && (sasProp == null || conf.get(sasProp) == null)
-                && ("true".equalsIgnoreCase(cloud.get("azure.blob.oauth2_use_managed_identity"))
-                || cloud.containsKey("azure.blob.oauth2_client_id"))) {
-            String dfsHost = account + ".dfs.core.windows.net";
+            conf.set("fs.azure.account.key." + host, key);
+        } else if (sas != null) {
+            if (abfs) {
+                conf.set("fs.azure.account.auth.type." + host, "SAS");
+                conf.set("fs.azure.sas.fixed.token." + host, sas);
+            } else {
+                conf.set("fs.azure.sas." + uri.getUserInfo() + "." + host, sas);
+            }
+        } else if (conf.get("azure.blob.oauth2_client_id") != null) {
+            // Native Blob OAuth needs an ABFS provider. ADLS2 already configures its own provider.
+            String dfsHost = options.get("azure_storage_account_name") + ".dfs.core.windows.net";
             conf.set("fs.azure.account.auth.type." + dfsHost, "OAuth");
-            if (cloud.containsKey("azure.blob.oauth2_client_id")) {
-                conf.set("fs.azure.account.oauth2.client.id." + dfsHost, cloud.get("azure.blob.oauth2_client_id"));
-            }
-            if (cloud.containsKey("azure.blob.oauth2_client_secret")
-                    && cloud.containsKey("azure.blob.oauth2_tenant_id")) {
+            conf.set("fs.azure.account.oauth2.client.id." + dfsHost, options.get("azure_storage_client_id"));
+            if (options.containsKey("azure_storage_client_secret")) {
                 conf.set("fs.azure.account.oauth.provider.type." + dfsHost,
                         "org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider");
-                conf.set("fs.azure.account.oauth2.client.secret." + dfsHost,
-                        cloud.get("azure.blob.oauth2_client_secret"));
+                conf.set("fs.azure.account.oauth2.client.secret." + dfsHost, options.get("azure_storage_client_secret"));
                 conf.set("fs.azure.account.oauth2.client.endpoint." + dfsHost,
-                        "https://login.microsoftonline.com/" + cloud.get("azure.blob.oauth2_tenant_id")
-                                + "/oauth2/token");
+                        "https://login.microsoftonline.com/" + options.get("azure_storage_tenant_id") + "/oauth2/token");
             } else {
                 conf.set("fs.azure.account.oauth.provider.type." + dfsHost,
                         "org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider");
