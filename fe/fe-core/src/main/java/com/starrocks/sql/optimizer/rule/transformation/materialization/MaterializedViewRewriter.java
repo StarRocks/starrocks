@@ -2107,6 +2107,10 @@ public class MaterializedViewRewriter implements IMaterializedViewRewriter {
         // To ensure join's property is deduced which is needed in `predicate-push-down`, derive its logical property.
         deriveLogicalProperty(joinOptExpression);
         Preconditions.checkState(joinOptExpression.getOp() instanceof LogicalJoinOperator);
+        // The push-down replaces the inputs of the join. Work on a copy: the query's join is still needed if the rewrite
+        // is given up later.
+        joinOptExpression = OptExpression.create(joinOptExpression.getOp(), joinOptExpression.getInputs());
+        deriveLogicalProperty(joinOptExpression);
         optimizerContext.clearNotNullPredicates();
         JoinPredicatePushdown joinPredicatePushdown = new JoinPredicatePushdown(joinOptExpression,
                 false, true, materializationContext.getQueryRefFactory(), optimizerContext);

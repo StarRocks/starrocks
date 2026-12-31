@@ -5922,4 +5922,13 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
         String sql = "select count(distinct lo_orderkey) from lineorder where lo_orderkey = 1";
         testRewriteOK(mv, sql);
     }
+
+    @Test
+    public void testQueryIsUnchangedAfterFailedUnionRewrite() {
+        String query = "select emps.deptno, count(distinct emps.name) as c, sum(emps.empid) as s from emps " +
+                "left join depts on emps.empid = depts.deptno %s group by emps.deptno";
+        String mv = String.format(query, "where emps.deptno < 10 or emps.empid < 10");
+        // a name may be in both branches, so the query must read all rows of the table
+        testRewriteFail(mv, String.format(query, "")).notContain("PREDICATES");
+    }
 }
