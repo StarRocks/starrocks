@@ -23,6 +23,7 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergDeleteSchema;
 import com.starrocks.connector.iceberg.IcebergMORParams;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
@@ -429,6 +430,63 @@ public class IcebergEqualityDeleteRewriteRuleTest {
         for (ScalarOperator child : op.getChildren()) {
             collectBinaryTypes(child, out);
         }
+    }
+
+    private static IcebergTable newTablePartitionedByP(Schema schema) {
+        PartitionSpec byP = PartitionSpec.builderFor(schema).withSpecId(0).identity("p").build();
+        Table nativeTable = Mockito.mock(Table.class);
+        Mockito.when(nativeTable.schema()).thenReturn(schema);
+        Mockito.when(nativeTable.spec()).thenReturn(byP);
+        Mockito.when(nativeTable.specs()).thenReturn(Map.of(0, byP));
+        Mockito.when(nativeTable.properties()).thenReturn(Map.of());
+        return new IcebergTable(1, "tb", "catalog", "resource", "db", "tb", "",
+                IcebergApiConverter.toFullSchemas(schema, nativeTable), nativeTable, Map.of());
+    }
+
+    // returns the union that replaces the scan
+    private static OptExpression rewriteScanSelectingV(ConnectContext connectContext, IcebergTable table) {
+        ColumnRefFactory factory = new ColumnRefFactory();
+        Map<ColumnRefOperator, Column> colRefToColumn = new LinkedHashMap<>();
+        Map<Column, ColumnRefOperator> columnToColRef = new HashMap<>();
+        for (Column column : table.getFullSchema()) {
+            ColumnRefOperator ref = factory.create(column.getName(), column.getType(), true);
+            if (column.getName().equals("v")) {
+                colRefToColumn.put(ref, column);
+            }
+            columnToColRef.put(column, ref);
+        }
+        LogicalIcebergScanOperator scan = new LogicalIcebergScanOperator(table, colRefToColumn,
+                columnToColRef, -1, null, TvrTableSnapshot.of(Optional.of(1L)));
+        scan.setDeleteSchemas(Set.of(IcebergDeleteSchema.of(List.of(1), 0)));
+
+        List<OptExpression> result = new IcebergEqualityDeleteRewriteRule().transform(
+                OptExpression.create(scan), OptimizerFactory.mockContext(connectContext, factory));
+        return result.get(0);
+    }
+
+    // The references of an inlined CTE scan the same IcebergTable object. The scans split from one reference share
+    // one planned file queue through the MOR id; two references must not, or the first one takes all the files.
+    @Test
+    public void testScansOfSameTableObjectGetDistinctMorIds() {
+        IcebergTable table = newTablePartitionedByP(new Schema(
+                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "p", Types.IntegerType.get()),
+                Types.NestedField.optional(3, "v", Types.IntegerType.get())));
+        long firstMorId = sharedMorId(rewriteScanSelectingV(new ConnectContext(), table));
+        long secondMorId = sharedMorId(rewriteScanSelectingV(new ConnectContext(), table));
+        Assertions.assertNotEquals(firstMorId, secondMorId);
+    }
+
+    // checks that all scans split from one table scan carry the same MOR id and returns it
+    private static long sharedMorId(OptExpression union) {
+        OptExpression antiJoin = union.inputAt(1).inputAt(0);
+        LogicalIcebergScanOperator withoutDeleteScan = union.inputAt(0).getOp().cast();
+        LogicalIcebergScanOperator withDeleteScan = antiJoin.inputAt(0).getOp().cast();
+        LogicalIcebergEqualityDeleteScanOperator eqDeleteScan = antiJoin.inputAt(1).getOp().cast();
+        long morId = withoutDeleteScan.getTableFullMORParams().getMORId();
+        Assertions.assertEquals(morId, withDeleteScan.getTableFullMORParams().getMORId());
+        Assertions.assertEquals(morId, eqDeleteScan.getTableFullMORParams().getMORId());
+        return morId;
     }
 
     // Time travel to a snapshot from before the equality key was renamed: the tables the rewrite derives must
