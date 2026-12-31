@@ -48,6 +48,9 @@ public class RewriteContext {
     private final OptimizerContext optimizerContext;
     private BiMap<Integer, Integer> queryToMvRelationIdMapping;
     private ScalarOperator unionRewriteQueryExtraPredicate;
+    // The predicate of a union rewrite that selects the rows which are read from the query's tables and not from the mv.
+    // It is based on the query's column refs.
+    private ScalarOperator unionRewriteCompensationPredicate;
     private AggregatePushDownContext aggregatePushDownContext;
     // whether this rewritten query is a rollup query
     private boolean isRollup;
@@ -80,6 +83,14 @@ public class RewriteContext {
         this.outputMapping = outputMapping;
         this.queryColumnSet = queryColumnSet;
         this.optimizerContext = optimizerContext;
+    }
+
+    public ScalarOperator getUnionRewriteCompensationPredicate() {
+        return unionRewriteCompensationPredicate;
+    }
+
+    public void setUnionRewriteCompensationPredicate(ScalarOperator unionRewriteCompensationPredicate) {
+        this.unionRewriteCompensationPredicate = unionRewriteCompensationPredicate;
     }
 
     public BiMap<Integer, Integer> getQueryToMvRelationIdMapping() {

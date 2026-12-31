@@ -1051,6 +1051,28 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
         }
     }
 
+    /**
+     * count(distinct x) and sum(distinct x) of the two branches of a union rewrite are added up. This is only right if no
+     * group has the same x in both branches: the compensation predicate, which decides the branch of a row, may only use
+     * the group-by keys and x.
+     */
+    private boolean canMergeDistinctAcrossUnion(RewriteContext rewriteContext, CallOperator aggCall) {
+        if (!aggCall.isDistinct()
+                || !(FunctionSet.COUNT.equals(aggCall.getFnName()) || FunctionSet.SUM.equals(aggCall.getFnName()))) {
+            return true;
+        }
+        ScalarOperator compensationPredicate = rewriteContext.getUnionRewriteCompensationPredicate();
+        if (compensationPredicate == null) {
+            return false;
+        }
+        LogicalAggregationOperator queryAgg = (LogicalAggregationOperator) rewriteContext.getQueryExpression().getOp();
+        ColumnRefSet columnRefs = new ColumnRefSet(queryAgg.getGroupingKeys());
+        aggCall.getChildren().stream()
+                .filter(ScalarOperator::isColumnRef)
+                .forEach(arg -> columnRefs.union((ColumnRefOperator) arg));
+        return columnRefs.containsAll(compensationPredicate.getUsedColumns());
+    }
+
     private Map<ColumnRefOperator, CallOperator> rewriteAggregatesForUnion(
             RewriteContext rewriteContext,
             Map<ColumnRefOperator, CallOperator> aggregates,
@@ -1068,6 +1090,12 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
             if (targetColumn == null) {
                 OptimizerTraceUtil.logMVRewriteFailReason(mvRewriteContext,
                         "Rewrite aggregate {} for union failed: target column is null", aggCall.toString());
+                return null;
+            }
+
+            if (!canMergeDistinctAcrossUnion(rewriteContext, aggCall)) {
+                OptimizerTraceUtil.logMVRewriteFailReason(mvRewriteContext,
+                        "Rewrite aggregate {} for union failed: a value may be in both branches", aggCall.toString());
                 return null;
             }
 

@@ -98,7 +98,8 @@ public class AggregateFunctionRollupUtils {
 
     /**
      * There is some difference between whether it's a mv union rewrite or not.
-     * eg: count(distinct) is not supported to rollup in mv rewrite, but it's safe for mv union rewrite.
+     * eg: count(distinct) is not supported to rollup in mv rewrite, but it's safe for mv union rewrite
+     * if no group has the same value in both branches, which the caller has to check.
      * @param aggFunc: original aggregate function to get the associated rollup function
      * @param isUnionRewrite: whether it's a mv union rewrite
      * @return: the associated rollup function name

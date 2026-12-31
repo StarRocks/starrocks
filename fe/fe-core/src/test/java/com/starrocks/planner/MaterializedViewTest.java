@@ -5899,6 +5899,23 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
     }
 
     @Test
+    public void testUnionRewriteWithDistinctAggregate() {
+        for (String agg : List.of("count(distinct salary)", "sum(distinct salary)")) {
+            String query = "select deptno, " + agg + " as s from emps group by deptno";
+            String mv = "select deptno, " + agg + " as s from emps where %s group by deptno";
+            // the same salary of one deptno can be in both branches
+            testRewriteFail(String.format(mv, "empid < 10"), query);
+            testRewriteFail(String.format(mv, "deptno < 10 or empid < 10"), query);
+            // a deptno, or a salary of a deptno, is in one branch only
+            testRewriteOK(String.format(mv, "deptno < 10"), query).contains("UNION");
+            testRewriteOK(String.format(mv, "salary < 10"), query).contains("UNION");
+            testRewriteOK(String.format(mv, "deptno < 10 and salary < 10"), query).contains("UNION");
+        }
+        testRewriteOK("select deptno, max(distinct salary) as s from emps where empid < 10 group by deptno",
+                "select deptno, max(distinct salary) as s from emps group by deptno").contains("UNION");
+    }
+
+    @Test
     public void testAggregateToProjection() {
         // If agg push down is open, cannot rewrite.
         String mv = "select lo_orderkey from lineorder group by lo_orderkey";

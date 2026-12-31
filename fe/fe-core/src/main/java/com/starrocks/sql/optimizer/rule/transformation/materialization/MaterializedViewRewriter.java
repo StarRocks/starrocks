@@ -1900,6 +1900,8 @@ public class MaterializedViewRewriter implements IMaterializedViewRewriter {
         logMVRewrite(mvRewriteContext, "Success to rewrite union with compensate predicates:{}",
                 mvCompensationPredicates);
 
+        rewriteContext.setUnionRewriteCompensationPredicate(mvCompensationPredicates);
+
         // viewBasedRewrite will return the tree of "select a, b from t where a < 10" based on mv expression
         final OptExpression viewInput = viewBasedRewrite(rewriteContext, mvOptExpr);
         if (viewInput == null) {
