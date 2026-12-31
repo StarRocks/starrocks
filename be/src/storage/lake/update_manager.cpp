@@ -2002,7 +2002,15 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
             ASSIGN_OR_RETURN(fs, FileSystem::CreateSharedFromString(root_path));
         }
         uint32_t segment_id = auto_increment_state->segment_id;
-        const std::vector<uint32_t>& rowids = auto_increment_state->rowids;
+        const std::vector<uint32_t>* rowids = &auto_increment_state->rowids;
+        std::vector<uint32_t> shifted_rowids;
+        if (auto_increment_state->physical_rowid_base != 0) {
+            TRY_CATCH_BAD_ALLOC(shifted_rowids = *rowids);
+            for (uint32_t& rowid : shifted_rowids) {
+                rowid += auto_increment_state->physical_rowid_base;
+            }
+            rowids = &shifted_rowids;
+        }
         const std::vector<uint32_t> auto_increment_col_partial_id(1, auto_increment_state->id);
         FileInfo info;
         const auto& segment_meta = params.op_write.rowset().segment_metas(segment_id);
@@ -2017,7 +2025,8 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
         }
         RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id,
                                                   // use partial segment column offset id to get the column
-                                                  auto_increment_state->schema, rowids, auto_increment_col_partial_id));
+                                                  auto_increment_state->schema, *rowids,
+                                                  auto_increment_col_partial_id));
     }
     cost_str << " [fetch vals by rowid] " << watch.elapsed_time();
     VLOG(2) << "UpdateManager get_column_values " << cost_str.str();
