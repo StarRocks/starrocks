@@ -758,19 +758,21 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
                 throw new StarRocksException(message);
             }
 
+            // Before a local replica is preferred, because the expected replica may be on another node.
+            if (!hintsReplicaIds.isEmpty()) {
+                allQueryableReplicas.removeIf(replica -> !hintsReplicaIds.contains(replica.getId()));
+                localReplicas.removeIf(replica -> !hintsReplicaIds.contains(replica.getId()));
+                // direct return if no expected replica
+                if (allQueryableReplicas.isEmpty()) {
+                    continue;
+                }
+            }
+
             List<Replica> replicas = null;
             if (!localReplicas.isEmpty()) {
                 replicas = localReplicas;
             } else {
                 replicas = allQueryableReplicas;
-            }
-
-            if (!hintsReplicaIds.isEmpty()) {
-                replicas.removeIf(replica -> !hintsReplicaIds.contains(replica.getId()));
-                // direct return if no expected replica
-                if (replicas.isEmpty()) {
-                    continue;
-                }
             }
 
             // TODO: Implement a more robust strategy for tablet affinity.
