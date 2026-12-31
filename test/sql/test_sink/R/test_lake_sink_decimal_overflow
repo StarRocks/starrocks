@@ -133,7 +133,7 @@ insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, n, null from (select k,
 merge into iceberg_dec_${uuid0}.db_${uuid0}.t t using (select k, d38 from src) s on t.id = s.k when matched then update set d = s.d38 when not matched and s.k = 5 then insert (id, d) values (s.k, s.d38);
 -- result:
 -- !result
-insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k + 10, cast(d38 as decimal(7, 2)), null from src where k in (2, 3);
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k + 10, cast(if(k = 3, d38, null) as decimal(7, 2)), null from src where k in (2, 3);
 -- result:
 -- !result
 insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k + 10, s, null from src where k = 5;

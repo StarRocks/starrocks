@@ -15,7 +15,6 @@
 package com.starrocks.sql.common;
 
 import com.starrocks.catalog.Table;
-import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.sql.ast.IcebergRewriteStmt;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.expression.ArrayExpr;
@@ -27,8 +26,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.Type;
 
 /**
- * Casts the values that a statement writes to the types of their columns. For a table with
- * {@link TableWriteTrait#CHECKED_ASSIGNMENT} the cast keeps an overflow for the sink to report. So far this covers only
+ * Casts the values that a statement writes to the types of their columns. The sinks of Iceberg and Hive tables report a
+ * value that overflows its column, so for them the cast keeps the overflow instead of giving NULL. So far this covers only
  * DECIMALs, also in an ARRAY, MAP or STRUCT. The callers do not need to know which types it covers.
  */
 public final class WriteAssignment {
@@ -39,7 +38,7 @@ public final class WriteAssignment {
     }
 
     public static WriteAssignment to(Table table) {
-        return new WriteAssignment(table.getWriteTraits().contains(TableWriteTrait.CHECKED_ASSIGNMENT));
+        return new WriteAssignment(table.isIcebergTable() || table.isHiveTable());
     }
 
     public static WriteAssignment of(InsertStmt stmt) {

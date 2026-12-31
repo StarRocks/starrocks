@@ -1267,17 +1267,11 @@ class VectorizedCastExpr final : public Expr
 #endif
 {
 public:
-<<<<<<< HEAD
-    DEFINE_CAST_CONSTRUCT(VectorizedCastExpr);
-=======
     explicit VectorizedCastExpr(const TExprNode& node)
             : Expr(node),
-              _check_decimal_precision(node.__isset.cast_decimal_check_precision && node.cast_decimal_check_precision),
               _keep_decimal_overflow(node.__isset.cast_keep_decimal_overflow && node.cast_keep_decimal_overflow) {}
     Expr* clone(ObjectPool* pool) const override { return pool->add(new VectorizedCastExpr(*this)); }
-    bool checks_decimal_precision() const override { return _check_decimal_precision; }
 
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* ptr) override {
         ASSIGN_OR_RETURN(ColumnPtr column, _children[0]->evaluate_checked(context, ptr));
 
@@ -1285,7 +1279,6 @@ public:
         if (col_size != 0 && ColumnHelper::count_nulls(column) == col_size) {
             return ColumnHelper::create_const_null_column(col_size);
         }
-        const TypeDescriptor& to_type = this->type();
 
         ColumnPtr result_column;
         // NOTE
@@ -1309,13 +1302,7 @@ public:
             }
         } else if constexpr (FromType == TYPE_VARIANT || ToType == TYPE_VARIANT) {
             if constexpr (lt_is_decimal<ToType>) {
-                if (context != nullptr && context->error_if_overflow()) {
-                    return VectorizedUnaryFunction<DecimalFrom<OverflowMode::REPORT_ERROR>>::evaluate<FromType, ToType>(
-                            column, to_type.precision, to_type.scale);
-                } else {
-                    return VectorizedUnaryFunction<DecimalFrom<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
-                            column, to_type.precision, to_type.scale);
-                }
+                return _cast_to_decimal(context, column);
             } else if constexpr (FromType == TYPE_VARIANT) {
                 result_column =
                         cast_from_variant_fn<FromType, ToType, AllowThrowException>(column, session_zone(context))
@@ -1325,14 +1312,7 @@ public:
                         CastFn<FromType, ToType, AllowThrowException>::cast_fn(std::move(column))->as_mutable_ptr();
             }
         } else if constexpr (lt_is_decimal<FromType> && lt_is_decimal<ToType>) {
-            if (context != nullptr && context->error_if_overflow()) {
-                return VectorizedDecimalCastFunction<DecimalToDecimal, OverflowMode::REPORT_ERROR>::evaluate<FromType,
-                                                                                                             ToType>(
-                        column, to_type.precision, to_type.scale);
-            } else {
-                return VectorizedUnaryFunction<DecimalToDecimal<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
-                        column, to_type.precision, to_type.scale);
-            }
+            return _cast_to_decimal(context, column);
         } else if constexpr (lt_is_decimal<FromType>) {
             if (context != nullptr && context->error_if_overflow()) {
                 return VectorizedDecimalCastFunction<DecimalTo, OverflowMode::REPORT_ERROR>::evaluate<FromType, ToType>(
@@ -1342,14 +1322,7 @@ public:
                         column);
             }
         } else if constexpr (lt_is_decimal<ToType>) {
-            if (context != nullptr && context->error_if_overflow()) {
-                return VectorizedDecimalCastFunction<DecimalFrom, OverflowMode::REPORT_ERROR>::evaluate<FromType,
-                                                                                                        ToType>(
-                        column, to_type.precision, to_type.scale);
-            } else {
-                return VectorizedUnaryFunction<DecimalFrom<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
-                        column, to_type.precision, to_type.scale);
-            }
+            return _cast_to_decimal(context, column);
         } else if constexpr (lt_is_string<FromType> && lt_is_binary<ToType>) {
             result_column = Column::mutate(std::move(column));
         } else {
@@ -1454,14 +1427,8 @@ public:
             << "from=" << _children[0]->type().debug_string() << ", to expr=" << expr_debug_string << ")";
         return out.str();
     }
-<<<<<<< HEAD
-=======
 
 private:
-    // Set by the FE on an explicit cast that may give NULL: a value with more digits than the precision of the
-    // target DECIMAL is NULL, or an error. Otherwise only one past the range of its storage type is.
-    const bool _check_decimal_precision;
-
     // Set by the FE on a cast to the type of a column whose sink checks its DECIMAL values: one past the range of the
     // storage type becomes a value that no precision allows, not NULL, so that the sink reports it. The cast itself does
     // not even report it if overflows are errors: a CASE may not select the value, and the sink names the column.
@@ -1470,13 +1437,25 @@ private:
     ColumnPtr _cast_to_decimal(ExprContext* context, const ColumnPtr& column) const {
         const bool error_if_overflow = context != nullptr && context->error_if_overflow();
         if (error_if_overflow && !_keep_decimal_overflow) {
-            return _check_decimal_precision ? _cast_to_decimal<OverflowMode::REPORT_ERROR, true>(column)
-                                            : _cast_to_decimal<OverflowMode::REPORT_ERROR, false>(column);
+            return _cast_to_decimal<OverflowMode::REPORT_ERROR>(column);
+        }
+        ColumnPtr result = _cast_to_decimal<OverflowMode::OUTPUT_NULL>(column);
+        return _keep_decimal_overflow && result->has_null() ? _keep_overflow(column, result, error_if_overflow)
+                                                            : result;
+    }
+
+    template <OverflowMode overflow_mode>
+    ColumnPtr _cast_to_decimal(const ColumnPtr& column) const {
+        const TypeDescriptor& to_type = this->type();
+        if constexpr (FromType == TYPE_VARIANT) {
+            return VectorizedUnaryFunction<DecimalFrom<overflow_mode>>::template evaluate<FromType, ToType>(
+                    column, to_type.precision, to_type.scale);
+        } else if constexpr (lt_is_decimal<FromType>) {
+            return VectorizedDecimalCastFunction<DecimalToDecimal, overflow_mode>::template evaluate<FromType, ToType>(
+                    column, to_type.precision, to_type.scale);
         } else {
-            ColumnPtr result = _check_decimal_precision ? _cast_to_decimal<OverflowMode::OUTPUT_NULL, true>(column)
-                                                        : _cast_to_decimal<OverflowMode::OUTPUT_NULL, false>(column);
-            return _keep_decimal_overflow && result->has_null() ? _keep_overflow(column, result, error_if_overflow)
-                                                                : result;
+            return VectorizedDecimalCastFunction<DecimalFrom, overflow_mode>::template evaluate<FromType, ToType>(
+                    column, to_type.precision, to_type.scale);
         }
     }
 
@@ -1561,30 +1540,6 @@ private:
         }
         return _past_limit(negative);
     }
-
-    template <OverflowMode overflow_mode, bool check_precision>
-    ColumnPtr _cast_to_decimal(const ColumnPtr& column) const {
-        const TypeDescriptor& to_type = this->type();
-        if constexpr (lt_is_decimal<FromType>) {
-            if constexpr (check_precision) {
-                return VectorizedDecimalCastFunction<DecimalToDecimalCheckingPrecision, overflow_mode>::
-                        template evaluate<FromType, ToType>(column, to_type.precision, to_type.scale);
-            } else {
-                return VectorizedDecimalCastFunction<DecimalToDecimal, overflow_mode>::template evaluate<FromType,
-                                                                                                         ToType>(
-                        column, to_type.precision, to_type.scale);
-            }
-        } else {
-            if constexpr (check_precision) {
-                return VectorizedDecimalCastFunction<DecimalFromCheckingPrecision, overflow_mode>::template evaluate<
-                        FromType, ToType>(column, to_type.precision, to_type.scale);
-            } else {
-                return VectorizedDecimalCastFunction<DecimalFrom, overflow_mode>::template evaluate<FromType, ToType>(
-                        column, to_type.precision, to_type.scale);
-            }
-        }
-    }
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 };
 
 DEFINE_BINARY_FUNCTION_WITH_IMPL(timeToDate, date, time) {
