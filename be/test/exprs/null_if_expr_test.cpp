@@ -21,7 +21,7 @@
 #include "exprs/column_ref.h"
 #include "exprs/condition_expr.h"
 #include "exprs/mock_vectorized_expr.h"
-#include "types/json_value.h"
+#include "util/json.h"
 
 namespace starrocks {
 

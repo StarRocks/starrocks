@@ -24,14 +24,11 @@
 #include "column/vectorized_fwd.h"
 #include "common/object_pool.h"
 #include "gutil/casts.h"
-<<<<<<< HEAD
 #include "runtime/types.h"
 #include "simd/selector.h"
-=======
-#include "types/json_value.h"
->>>>>>> e240d93 ([BugFix] Compare the values of JSON arguments in nullif (#88995))
 #include "types/logical_type.h"
 #include "util/dispatch.h"
+#include "util/json.h"
 #include "util/percentile_value.h"
 
 namespace starrocks {
