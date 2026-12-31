@@ -29,6 +29,8 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Status;
 import com.starrocks.common.ThreadPoolManager;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
+import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.qe.ConnectContext;
@@ -109,6 +111,11 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                         try {
                             long tableId = columnIdentifier.getTableId();
                             ColumnId columnName = columnIdentifier.getColumnName();
+                            if (exceedsTabletLimit(columnIdentifier)) {
+                                // Not added to NO_DICT_STRING_COLUMNS: a later lookup drops this empty and
+                                // checks again, so a raised limit or a smaller table takes effect.
+                                return Optional.empty();
+                            }
                             Pair<List<TStatisticData>, Status> result = queryDictSync(columnIdentifier.getDbId(),
                                     tableId, columnName);
                             if (result.second.isGlobalDictError()) {
@@ -144,6 +151,30 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             .maximumSize(Config.statistic_dict_columns)
             .executor(ThreadPoolManager.getStatsCacheThread())
             .buildAsync(dictLoader);
+
+    // Whether the table has more tablets than dict_collect_max_tablets (<= 0 disables the limit).
+    private static boolean exceedsTabletLimit(ColumnIdentifier columnIdentifier) {
+        int tabletLimit = Config.dict_collect_max_tablets;
+        if (tabletLimit <= 0) {
+            return false;
+        }
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(columnIdentifier.getDbId(), columnIdentifier.getTableId());
+        if (!(table instanceof OlapTable olapTable)) {
+            return false;
+        }
+        long tabletNum;
+        // A schema change removes the base index before it promotes the new one, so do not count in between.
+        try (AutoCloseableLock ignore = new AutoCloseableLock(columnIdentifier.getDbId(), table.getId(), LockType.READ)) {
+            tabletNum = ColumnMinMaxMgr.countMetaScanTablets(olapTable);
+        }
+        if (tabletNum <= tabletLimit) {
+            return false;
+        }
+        LOG.info("skip collecting dictionary table:{} column:{}, it has {} tablets, more than " +
+                "dict_collect_max_tablets: {}", table.getId(), columnIdentifier.getColumnName(), tabletNum, tabletLimit);
+        return true;
+    }
 
     private Optional<ColumnDict> deserializeColumnDict(long tableId, ColumnId columnName, TStatisticData statisticData) {
         if (statisticData.dict == null) {
