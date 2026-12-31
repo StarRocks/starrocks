@@ -693,6 +693,57 @@ public:
         }
     }
 
+    // A skipped row gets empty arrays: merge() ignores the NULL flag of a row.
+    void convert_to_serialize_format_selectively(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                                 NullColumn::MutablePtr skipped_rows,
+                                                 MutableColumnPtr& dst) const override {
+        const auto& skipped = skipped_rows->get_data();
+        if (SIMD::count_nonzero(skipped) == 0) {
+            convert_to_serialize_format(ctx, src, chunk_size, dst);
+            return;
+        }
+        std::vector<uint32_t> kept;
+        kept.reserve(chunk_size);
+        for (size_t i = 0; i < chunk_size; ++i) {
+            if (!skipped[i]) {
+                kept.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        const auto num_kept = static_cast<uint32_t>(kept.size());
+
+        auto* struct_column = down_cast<StructColumn*>(ColumnHelper::get_data_column(dst.get()));
+        if (dst->is_nullable()) {
+            auto& nulls = down_cast<NullableColumn*>(dst.get())->null_column_data();
+            nulls.resize(nulls.size() + chunk_size, 0);
+        }
+        for (auto j = 0; j < struct_column->fields_size(); ++j) {
+            auto* field_column = struct_column->field_column_raw_ptr(j);
+            auto* array_col = down_cast<ArrayColumn*>(ColumnHelper::get_data_column(field_column));
+            if (field_column->is_nullable()) {
+                auto& nulls = down_cast<NullableColumn*>(field_column)->null_column_data();
+                nulls.resize(nulls.size() + chunk_size, 0);
+            }
+            auto* element_column = array_col->elements_column_raw_ptr();
+            const Column* col = src[j].get();
+            if (col->only_null()) {
+                element_column->append_nulls(num_kept);
+            } else if (col->is_constant()) {
+                element_column->append_value_multiple_times(*down_cast<const ConstColumn*>(col)->data_column(), 0,
+                                                            num_kept);
+            } else {
+                element_column->append_selective(*col, kept.data(), 0, num_kept);
+            }
+            auto& offsets = array_col->offsets_column_raw_ptr()->get_data();
+            const size_t base = offsets.size();
+            offsets.resize(base + chunk_size);
+            auto offset = offsets[base - 1];
+            for (size_t i = 0; i < chunk_size; ++i) {
+                offset += !skipped[i];
+                offsets[base + i] = offset;
+            }
+        }
+    }
+
     void reset(FunctionContext* ctx, const Columns& args, AggDataPtr __restrict state) const override {
         this->data(state).reset(ctx);
     }
