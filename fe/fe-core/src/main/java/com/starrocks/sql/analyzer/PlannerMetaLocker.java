@@ -15,6 +15,7 @@ package com.starrocks.sql.analyzer;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.InternalCatalog;
@@ -539,6 +540,16 @@ public class PlannerMetaLocker implements AutoCloseable {
         private int resolvedDepth = 0;
         // The views whose bodies are being walked, so that a definition rewritten into a cycle cannot recurse forever
         private final Set<Long> expandingViews = new HashSet<>();
+        // A table's policies read the same tables at every reference to it, so they are looked up
+        // once. A view body is walked once under each value of the inherited policy rewrite: bodies
+        // rather than views, because the pre-pass resolves external tables only so many views deep,
+        // and the body of a reference past that depth has them unresolved where the body of a
+        // shallower reference to the same view does not. Without these, the bodies the pre-pass
+        // filed for a view, one per reference, were walked at each reference, at every level of
+        // nesting, with a Ranger lookup per column at each external table reached.
+        private final Set<TableName> policiesWalked = new HashSet<>();
+        private final Set<QueryStatement> viewBodiesWalked = Sets.newIdentityHashSet();
+        private final Set<QueryStatement> viewBodiesWalkedRewritten = Sets.newIdentityHashSet();
         // The CTE names of the with clauses in scope, innermost first. A table of the same name stays unlocked only
         // where the analyzer would read the CTE instead, never more: that would leave a table it reads unlocked.
         private final Deque<Set<String>> cteNames = new ArrayDeque<>();
@@ -755,6 +766,9 @@ public class PlannerMetaLocker implements AutoCloseable {
          * The analyzer does not apply policies to what a policy reads, so neither does this.
          */
         private void visitPolicyBodies(TableName name, Table table) {
+            if (!policiesWalked.add(name)) {
+                return;
+            }
             List<Expr> bodies = new ArrayList<>();
             try {
                 // The analyzer's own lookup is the one that counts (and, under Ranger, the one audited).
@@ -840,7 +854,9 @@ public class PlannerMetaLocker implements AutoCloseable {
             try {
                 // The bodies the pre-pass parsed for this view, which expansion will take.
                 List<QueryStatement> bodies = session.getPreResolvedState().viewBodies().peek(view);
-                visitOutsideTheStatement(rewrittenByPolicy, () -> bodies.forEach(this::visit));
+                Set<QueryStatement> walked = rewrittenByPolicy ? viewBodiesWalkedRewritten : viewBodiesWalked;
+                List<QueryStatement> unwalked = bodies.stream().filter(walked::add).toList();
+                visitOutsideTheStatement(rewrittenByPolicy, () -> unwalked.forEach(this::visit));
             } finally {
                 expandingViews.remove(view.getId());
             }
