@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -402,26 +403,46 @@ struct RuntimeColumnPredicateBuilder {
 inline Status RuntimeScanRangePruner::_update(const ColumnIdToGlobalDictMap* global_dictmaps,
                                               RuntimeFilterArrivedCallBack&& updater, bool force,
                                               size_t raw_read_rows) {
+    return _update_with_feedback(
+            global_dictmaps,
+            [updater = std::move(updater)](int cid, const PredicatesRawPtrs& predicates) -> StatusOr<bool> {
+                RETURN_IF_ERROR(updater(cid, predicates));
+                return true;
+            },
+            force, raw_read_rows);
+}
+
+inline Status RuntimeScanRangePruner::_update_with_feedback(const ColumnIdToGlobalDictMap* global_dictmaps,
+                                                            RuntimeFilterArrivedWithFeedbackCallBack&& updater,
+                                                            bool force, size_t raw_read_rows) {
     if (_arrived_runtime_filters_masks.empty()) {
         return Status::OK();
     }
     for (size_t i = 0; i < _arrived_runtime_filters_masks.size(); ++i) {
         // 1. runtime filter arrived
-        // 2. runtime filter updated and read rows greater than rf_update_threhold
+        // 2. runtime filter updated and read rows greater than adaptive rf_update_threshold
         // we will filter by index
         if (auto rf = _unarrived_runtime_filters[i]->runtime_filter(_driver_sequence)) {
             size_t rf_version = rf->rf_version();
+            const size_t rows_since_update =
+                    raw_read_rows >= _last_update_raw_read_rows[i] ? raw_read_rows - _last_update_raw_read_rows[i] : 0;
             if (!_arrived_runtime_filters_masks[i] ||
-                (rf_version > _rf_versions[i] && (force || raw_read_rows - _raw_read_rows > rf_update_threshold))) {
+                (rf_version > _rf_versions[i] && (force || rows_since_update > _rf_update_thresholds[i]))) {
                 ObjectPool pool;
 
                 ASSIGN_OR_RETURN(auto predicates, _get_predicates(global_dictmaps, i, &pool));
+                bool effective = true;
                 if (!predicates.empty()) {
-                    RETURN_IF_ERROR(updater(predicates.front()->column_id(), predicates));
+                    ASSIGN_OR_RETURN(effective, updater(predicates.front()->column_id(), predicates));
                 }
                 _arrived_runtime_filters_masks[i] = true;
                 _rf_versions[i] = rf_version;
-                _raw_read_rows = raw_read_rows;
+                _last_update_raw_read_rows[i] = raw_read_rows;
+                if (effective) {
+                    _rf_update_thresholds[i] = rf_update_threshold;
+                } else {
+                    _rf_update_thresholds[i] = std::min(_rf_update_thresholds[i] * 4, max_rf_update_threshold);
+                }
             }
         }
     }
@@ -450,6 +471,8 @@ inline void RuntimeScanRangePruner::_init(const UnarrivedRuntimeFilterList& para
             _slot_descs.emplace_back(params.slot_descs[i]);
             _arrived_runtime_filters_masks.emplace_back();
             _rf_versions.emplace_back();
+            _rf_update_thresholds.emplace_back(rf_update_threshold);
+            _last_update_raw_read_rows.emplace_back(0);
             _driver_sequence = params.driver_sequence;
         }
     }
