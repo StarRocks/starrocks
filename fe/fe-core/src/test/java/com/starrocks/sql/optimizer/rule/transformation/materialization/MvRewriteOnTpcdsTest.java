@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.rule.transformation.materialization;
 
+import com.starrocks.common.FeConstants;
 import com.starrocks.planner.MaterializedViewTestBase;
 import com.starrocks.sql.plan.TPCDSPlanTestBase;
 import org.junit.jupiter.api.BeforeAll;
@@ -23,6 +24,8 @@ public class MvRewriteOnTpcdsTest extends MaterializedViewTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
         TPCDSPlanTestBase.beforeClass();
+        // the tables are empty, treat all partitions as partitions with data
+        FeConstants.runningUnitTest = true;
         connectContext.getSessionVariable().setMaterializedViewRewriteMode("force");
         connectContext.getSessionVariable().setNewPlanerAggStage(1);
     }

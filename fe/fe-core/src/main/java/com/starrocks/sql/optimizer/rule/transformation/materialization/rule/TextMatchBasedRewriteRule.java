@@ -272,6 +272,11 @@ public class TextMatchBasedRewriteRule extends Rule {
                     logMVRewrite(context, this, "MV {} cannot be used for rewrite: {}", mv.getName(), schemaDrift);
                     continue;
                 }
+                if (MvRewritePreprocessor.isScalarAggregateWithoutData(mv, mvPlanContext)) {
+                    logMVRewrite(context, this, "MV {} cannot be used for rewrite: it has no group-by keys and no data",
+                            mv.getName());
+                    continue;
+                }
                 final Set<Table> queryTables = MvUtils.getAllTables(mvPlan).stream().collect(Collectors.toSet());
                 final MaterializationContext mvContext = MvRewritePreprocessor.buildMaterializationContext(context,
                         mv, mvPlanContext, mvUpdateInfo, queryTables, 0);

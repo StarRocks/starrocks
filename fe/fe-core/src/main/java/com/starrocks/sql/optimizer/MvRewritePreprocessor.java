@@ -73,6 +73,7 @@ import com.starrocks.sql.optimizer.base.RangeDistributionSpec;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.OperatorBuilderFactory;
 import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
@@ -617,6 +618,18 @@ public class MvRewritePreprocessor {
     }
 
     /**
+     * An aggregate without group-by keys returns one row even if its input is empty. But the refresh of an mv is skipped
+     * while its base tables have no data, so the mv is up to date and has no row.
+     */
+    public static boolean isScalarAggregateWithoutData(MaterializedView mv, MvPlanContext mvPlanContext) {
+        OptExpression mvPlan = mvPlanContext.getLogicalPlan();
+        return mvPlan != null
+                && mvPlan.getOp() instanceof LogicalAggregationOperator aggregation
+                && aggregation.getGroupingKeys().isEmpty()
+                && mv.getPartitions().stream().noneMatch(Partition::hasData);
+    }
+
+    /**
      * Return an invalid result if the given plan contexts are non-empty and none of them is a valid mv plan,
      * otherwise null (meaning the plan contexts do not rule the mv out).
      */
@@ -900,6 +913,12 @@ public class MvRewritePreprocessor {
         if (schemaDrift != null) {
             logMVPrepare(tracers, connectContext, mv, "MV {} cannot be used for rewrite: {}", mv.getName(), schemaDrift);
             OptimizerTraceUtil.logMVRewriteFailReason(tracers, mv.getName(), schemaDrift);
+            return;
+        }
+
+        if (isScalarAggregateWithoutData(mv, mvPlanContext)) {
+            logMVPrepare(tracers, connectContext, mv, "MV {} cannot be used for rewrite: it has no group-by keys and no data",
+                    mv.getName());
             return;
         }
 
