@@ -54,6 +54,8 @@ public:
 
     Status next_batch(const SparseRange<>& range, Column* dst, ColumnAccessPath* path) override;
 
+    Status fetch_values_by_rowid(const rowid_t* rowids, size_t size, Column* values, ColumnAccessPath* path) override;
+
     Status fetch_subfield_by_rowid(const rowid_t* rowids, size_t size, Column* values) override;
 
     ColumnReader* get_column_reader() override { return _reader; }
@@ -278,6 +280,17 @@ Status StructColumnIterator::seek_to_ordinal(ordinal_t ord) {
     return Status::OK();
 }
 
+// Makes the subfield |idx|, which the predicate does not read, a constant placeholder of |size| rows.
+// fetch_subfield_by_rowid() replaces it with the real values.
+static void set_placeholder(StructColumn* struct_column, int idx, size_t size) {
+    auto& field_column = struct_column->get_column_by_idx(idx);
+    if (!field_column->is_constant()) {
+        field_column->as_mutable_raw_ptr()->append_default(1);
+        field_column = ConstColumn::create(std::move(field_column), 1);
+    }
+    field_column->as_mutable_raw_ptr()->resize(size);
+}
+
 Status StructColumnIterator::next_batch(size_t* n, Column* dst, ColumnAccessPath* path) {
     if (path == nullptr || path->children().empty()) {
         return next_batch(n, dst);
@@ -326,12 +339,7 @@ Status StructColumnIterator::next_batch(size_t* n, Column* dst, ColumnAccessPath
 
     for (int i = 0; i < _access_iters.size(); ++i) {
         if (!predicate_access_flags[i]) {
-            auto& field_column = struct_column->get_column_by_idx(i);
-            if (!field_column->is_constant()) {
-                field_column->as_mutable_raw_ptr()->append_default(1);
-                field_column = ConstColumn::create(std::move(field_column), 1);
-            }
-            field_column->as_mutable_raw_ptr()->resize(row_count);
+            set_placeholder(struct_column, i, row_count);
         }
     }
     return Status::OK();
@@ -383,12 +391,49 @@ Status StructColumnIterator::next_batch(const SparseRange<>& range, Column* dst,
 
     for (int i = 0; i < _access_iters.size(); ++i) {
         if (!predicate_access_flags[i]) {
-            auto& field_column = struct_column->get_column_by_idx(i);
-            if (!field_column->is_constant()) {
-                field_column->as_mutable_raw_ptr()->append_default(1);
-                field_column = ConstColumn::create(std::move(field_column), 1);
-            }
-            field_column->as_mutable_raw_ptr()->resize(row_count);
+            set_placeholder(struct_column, i, row_count);
+        }
+    }
+    return Status::OK();
+}
+
+Status StructColumnIterator::fetch_values_by_rowid(const rowid_t* rowids, size_t size, Column* values,
+                                                   ColumnAccessPath* path) {
+    if (path == nullptr || path->children().empty()) {
+        return fetch_values_by_rowid(rowids, size, values);
+    }
+
+    std::vector<ColumnAccessPath*> predicate_child_paths(_access_iters.size(), nullptr);
+    for (const auto& child : path->children()) {
+        predicate_child_paths[_access_index_map[child->index()]] = child.get();
+    }
+
+    StructColumn* struct_column = nullptr;
+    if (_null_iter != nullptr) {
+        auto* nullable_column = down_cast<NullableColumn*>(values);
+        struct_column = down_cast<StructColumn*>(nullable_column->data_column_raw_ptr());
+        auto* null_column = down_cast<NullColumn*>(nullable_column->null_column_raw_ptr());
+        RETURN_IF_ERROR(_null_iter->fetch_values_by_rowid(rowids, size, null_column));
+        nullable_column->update_has_null();
+    } else {
+        struct_column = down_cast<StructColumn*>(values);
+    }
+
+    DCHECK_EQ(struct_column->fields_size(), _access_iters.size());
+    size_t row_count = 0;
+    for (int i = 0; i < _access_iters.size(); ++i) {
+        if (predicate_child_paths[i] != nullptr) {
+            auto* field_column = struct_column->field_column_raw_ptr(i);
+            RETURN_IF_ERROR(
+                    _access_iters[i]->fetch_values_by_rowid(rowids, size, field_column, predicate_child_paths[i]));
+            row_count = field_column->size();
+            _current_ordinal = _access_iters[i]->get_current_ordinal();
+        }
+    }
+
+    for (int i = 0; i < _access_iters.size(); ++i) {
+        if (predicate_child_paths[i] == nullptr) {
+            set_placeholder(struct_column, i, row_count);
         }
     }
     return Status::OK();

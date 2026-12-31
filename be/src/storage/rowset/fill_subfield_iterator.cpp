@@ -14,6 +14,8 @@
 
 #include "storage/rowset/fill_subfield_iterator.h"
 
+#include "column/fixed_length_column.h"
+
 namespace starrocks {
 
 Status FillSubfieldIterator::next_batch(size_t* n, Column* dst) {
@@ -48,7 +50,11 @@ Status FillSubfieldIterator::fetch_values_by_rowid_for_predicate_evaluate(const 
     // values themselves: routing it through fetch_subfield_by_rowid leaves an already-materialized
     // leaf field untouched -- a scalar iterator inherits a fetch_subfield_by_rowid that does nothing --
     // and the caller rejects the short column with "col size not equal to ordinal col size".
-    return _column_iter->fetch_values_by_rowid(rowids, values);
+    // Only the subfields of the predicate are read here, as next_batch() does: _finish_late_materialization
+    // reads the others, and only for the rows that pass all the predicates.
+    const auto& ordinals = down_cast<const FixedLengthColumn<rowid_t>&>(rowids);
+    return _column_iter->fetch_values_by_rowid(ordinals.immutable_data().data(), ordinals.size(), values,
+                                               _predicate_path);
 }
 
 ordinal_t FillSubfieldIterator::num_rows() const {
