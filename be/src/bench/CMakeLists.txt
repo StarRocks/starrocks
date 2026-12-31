@@ -28,6 +28,12 @@ ADD_BE_BENCH(${SRC_DIR}/bench/persistent_index_bench)
 # ADD_BE_BENCH(${SRC_DIR}/bench/orc_column_reader_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/hash_functions_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/hash_util_bench)
+<<<<<<< HEAD
+=======
+ADD_BE_BENCH(${SRC_DIR}/bench/join_key_hash_bench)
+ADD_BE_BENCH(${SRC_DIR}/bench/string_replace_bench)
+ADD_BE_BENCH(${SRC_DIR}/bench/cast_to_string_bench)
+>>>>>>> 770dc6b ([Enhancement] Use 64-bit CRC32C hashing for 16-byte and >=8-byte Slice join keys (#88127))
 ADD_BE_BENCH(${SRC_DIR}/bench/agg_prefetch_dist_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/binary_column_copy_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/selective_copy_bench)
