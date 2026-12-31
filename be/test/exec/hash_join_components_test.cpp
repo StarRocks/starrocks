@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <list>
 #include <map>
 #include <memory>
@@ -205,12 +206,19 @@ TEST_F(AdaptivePartitionHashJoinBuilderTest, partitions_are_merged_into_a_table_
     ASSERT_OK(builder()->build(_runtime_state.get()));
     ASSERT_EQ(1, partition_nums());
     ASSERT_EQ(100 * 4096, num_hash_table_rows());
-    size_t unused_build_bytes = 0;
-    builder()->visitHt([&unused_build_bytes](JoinHashTable* ht) {
-        unused_build_bytes = ht->get_build_chunk()->container_memory_usage() - ht->get_build_chunk()->bytes_usage();
+    builder()->visitHt([](JoinHashTable* ht) {
+        const auto& build_chunk = ht->get_build_chunk();
+        ASSERT_EQ(build_chunk->bytes_usage(), build_chunk->container_memory_usage());
+        // Every row arrived, behind the dummy row.
+        std::vector<int32_t> keys;
+        for (size_t i = 1; i < build_chunk->num_rows(); ++i) {
+            keys.emplace_back(build_chunk->columns()[0]->get(i).get_int32());
+        }
+        std::sort(keys.begin(), keys.end());
+        std::vector<int32_t> expected_keys(100 * 4096);
+        std::iota(expected_keys.begin(), expected_keys.end(), 0);
+        ASSERT_EQ(expected_keys, keys);
     });
-    // The size counts the dummy row of each of the other 15 hash tables, which is not copied.
-    ASSERT_EQ((kNumPartitions - 1) * kNumBuildColumns * sizeof(int32_t), unused_build_bytes);
 }
 
 TEST_F(AdaptivePartitionHashJoinBuilderTest, build_info_without_build_creates_missing_hash_tables) {
