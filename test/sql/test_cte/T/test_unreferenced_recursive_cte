@@ -1,0 +1,11 @@
+-- name: test_unreferenced_recursive_cte
+-- A self-referencing WITH RECURSIVE CTE that the main query does not use overflowed the FE stack.
+CREATE DATABASE test_unreferenced_recursive_cte_${uuid0};
+USE test_unreferenced_recursive_cte_${uuid0};
+CREATE TABLE t (k_int INT NOT NULL, k_varchar VARCHAR(50) NOT NULL) DUPLICATE KEY(k_int) DISTRIBUTED BY HASH(k_int) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'b');
+SET enable_recursive_cte = false;
+WITH RECURSIVE cte1(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cte1 WHERE n < 3) SELECT k_int FROM t ORDER BY k_int;
+WITH RECURSIVE cte1(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cte1 WHERE n < 3), cte2 AS (SELECT k_int FROM t WHERE k_int > 1) SELECT * FROM cte2 ORDER BY k_int;
+WITH RECURSIVE cte1(n) AS (SELECT 1 UNION ALL SELECT 2) SELECT k_int FROM t ORDER BY k_int;
+DROP DATABASE test_unreferenced_recursive_cte_${uuid0} FORCE;
