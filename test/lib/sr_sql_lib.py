@@ -715,6 +715,269 @@ class StarrocksSQLApiLib(object):
     def close_hive(self):
         self.hive_lib.close()
 
+<<<<<<< HEAD
+=======
+    # ------------------------------------------------------------------
+    # observer: run a statement on an observer FE
+    # ------------------------------------------------------------------
+    def list_frontends(self) -> List[Dict]:
+        """Every FE SHOW FRONTENDS lists, alive or not: name, host, query port, role, alive."""
+        res = self.execute_sql("show frontends;", ori=True)
+        tools.assert_true(res["status"], "SHOW FRONTENDS failed: %s" % str(res["msg"]))
+        idx = {col[0]: i for i, col in enumerate(res["desc"])}
+        for col in ("Name", "IP", "QueryPort", "Role", "Alive"):
+            tools.assert_in(col, idx, "SHOW FRONTENDS has no %s column" % col)
+        return [
+            {
+                "name": str(row[idx["Name"]]),
+                "host": str(row[idx["IP"]]),
+                "port": str(row[idx["QueryPort"]]),
+                "role": str(row[idx["Role"]]),
+                "alive": str(row[idx["Alive"]]).lower() == "true",
+            }
+            for row in res["result"]
+        ]
+
+    @staticmethod
+    def _resolve_host(host):
+        try:
+            return socket.gethostbyname(host)
+        except OSError:
+            return host
+
+    def _same_address(self, fe, other) -> bool:
+        """Whether two SHOW FRONTENDS rows give the same query address."""
+        return str(fe["port"]) == str(other["port"]) and \
+            self._resolve_host(fe["host"]) == self._resolve_host(other["host"])
+
+    def _frontend_of_case(self, frontends) -> Dict:
+        """The SHOW FRONTENDS row of the FE the case's own connection is on.
+
+        Asked on the connection itself, not matched by the [cluster] address: an address can reach
+        another FE than the one registered under it (a VIP, a proxy, a stale DNS name). An Arrow Flight
+        case asks over a MySQL connection to the same address.
+        """
+        if self.mysql_lib is self.starrocks_sql_lib:
+            return self._frontend_of_connection(self.mysql_lib, frontends)
+        probe = MysqlLib()
+        probe.connect({"host": self.mysql_host, "port": self.mysql_port, "user": self.mysql_user,
+                       "password": self.mysql_password})
+        try:
+            return self._frontend_of_connection(probe, frontends)
+        finally:
+            probe.close()
+
+    def connect_observer(self):
+        """Open the connection observer: statements run on; one per case, closed in tearDown.
+
+        The FE is an alive observer other than the one the case's connection is on. A cluster whose other
+        observers are all down fails the case, and so does one whose only observer is the case's own FE.
+        Once connected, the FE the connection actually landed on is checked the same way, so a wrong pick
+        fails the case instead of passing on a read that never left the leader or the case's own FE.
+
+        With no observer to reach (one FE, a leader with followers only, or observers that SHOW FRONTENDS
+        gives the case FE's address), the statements run on the case's own FE: the case and its R file are
+        still checked, nothing across FEs is, and the log says so.
+        """
+        if self.observer_lib is not None:
+            return
+
+        frontends = self.list_frontends()
+        mine = self._frontend_of_case(frontends)
+        others = [fe for fe in frontends if fe["name"] != mine["name"]]
+        observers = [fe for fe in others if fe["role"] == "OBSERVER"]
+        tools.assert_true(len(observers) > 0 or mine["role"] != "OBSERVER", "observer: the case's own FE %s is the "
+                          "only observer, a read there checks nothing across FEs; point [cluster] at the leader: %s"
+                          % (mine["name"], frontends))
+        # SHOW FRONTENDS gives every FE on the leader's host the leader's query port: such an FE
+        # cannot be reached at the address its row gives.
+        reachable = [fe for fe in observers if not self._same_address(fe, mine)]
+        if not reachable:
+            landed = self._open_observer(self.mysql_host, self.mysql_port, frontends, mine, own=True)
+            why = "the cluster has one FE" if not others else "the cluster has no observer" if not observers else \
+                "every observer SHOW FRONTENDS lists looks like %s:%s" % (mine["host"], mine["port"])
+            self_print("[OBSERVER] none: %s; observer: statements run on the case's own FE %s (%s) and check "
+                       "nothing across FEs" % (why, landed["name"], landed["role"]),
+                       color=ColorEnum.YELLOW, logout=True)
+            return
+
+        alive = [fe for fe in reachable if fe["alive"]]
+        tools.assert_true(len(alive) > 0, "observer: no observer other than %s (the case's FE) is alive: %s"
+                          % (mine["name"], observers))
+        target = min(alive, key=lambda fe: (fe["host"], int(fe["port"])))
+        landed = self._open_observer(target["host"], target["port"], frontends, mine, own=False)
+        self_print("[OBSERVER] %s:%s (%s, %s); the case is on %s (%s)"
+                   % (landed["host"], landed["port"], landed["role"], landed["name"], mine["name"], mine["role"]),
+                   color=ColorEnum.CYAN, logout=True)
+
+    def _open_observer(self, host, port, frontends, mine, own) -> Dict:
+        """Connect observer: to host:port and return the SHOW FRONTENDS row of the FE it landed on.
+
+        The FE must be the case's own if `own`, else an observer that is not the case's own. The
+        connection then keeps its reads there: a non-leader forwards a query to the leader when
+        follower_query_forward_mode is 'leader' (it can be set globally) or when its replay lags behind
+        (GlobalStateMgr.canRead), and the read would pass without running on the FE it is meant for.
+        """
+        lib = MysqlLib()
+        lib.connect({"host": host, "port": port, "user": self.mysql_user, "password": self.mysql_password})
+        try:
+            landed = self._frontend_of_connection(lib, frontends)
+            if own:
+                tools.assert_true(landed["name"] == mine["name"], "observer: the connection to %s:%s, the "
+                                  "case's own FE %s, landed on %s" % (host, port, mine["name"], landed["name"]))
+            else:
+                tools.assert_true(landed["role"] == "OBSERVER", "observer: the connection to %s:%s landed on "
+                                  "%s, a %s" % (host, port, landed["name"], landed["role"]))
+                tools.assert_true(landed["name"] != mine["name"], "observer: the connection to %s:%s landed "
+                                  "on the case's own FE %s" % (host, port, landed["name"]))
+            for variable in DEFAULT_SESSION_VARIABLES:
+                self.execute_sql("SET %s" % variable, lib=lib)
+            res = self.execute_sql("SET %s = 'follower'" % FOLLOWER_QUERY_FORWARD_MODE, lib=lib)
+            tools.assert_true(res["status"], "observer: cannot keep reads on %s: %s"
+                              % (landed["name"], str(res["msg"])))
+        except Exception:
+            lib.close()
+            raise
+        self.observer_lib, self.observer_endpoint, self._observer_session = lib, landed, None
+        return landed
+
+    def run_case_cleanup(self, statements):
+        """Run a case's CLEANUP statements, each on its own; an error is logged, not raised."""
+        for stmt in statements or []:
+            try:
+                self.execute_single_statement(stmt, -1, False)
+            except Exception as e:
+                log.warning(f"cleanup stmt error: {e}")
+
+    def _frontend_of_connection(self, lib, frontends) -> Dict:
+        """The SHOW FRONTENDS row of the FE a connection is on, found by its id in SHOW PROCESSLIST.
+
+        SHOW PROCESSLIST runs on the connection's own FE, lists every FE's connections and names the FE
+        of each; SHOW FRONTENDS itself is forwarded to the leader, so it cannot tell.
+        """
+        res = self.execute_sql("select connection_id()", ori=True, lib=lib)
+        tools.assert_true(res["status"], "observer: select connection_id() failed: %s" % str(res["msg"]))
+        conn_id = str(res["result"][0][0])
+        res = self.execute_sql("show processlist", ori=True, lib=lib)
+        tools.assert_true(res["status"], "observer: SHOW PROCESSLIST failed: %s" % str(res["msg"]))
+        idx = {col[0]: i for i, col in enumerate(res["desc"])}
+        for col in ("ServerName", "Id", "Info"):
+            tools.assert_in(col, idx, "SHOW PROCESSLIST has no %s column" % col)
+        rows = [row for row in res["result"] if str(row[idx["Id"]]) == conn_id]
+        if len({str(row[idx["ServerName"]]) for row in rows}) > 1:
+            # Versions that do not put the FE id into the connection id reuse ids across FEs.
+            rows = [row for row in rows if str(row[idx["Info"]]).strip().lower().startswith("show processlist")]
+        names = {str(row[idx["ServerName"]]) for row in rows}
+        tools.assert_equal(len(names), 1, "observer: cannot tell which FE connection %s is on, SHOW PROCESSLIST "
+                           "rows with its id: %s" % (conn_id, rows))
+        name = names.pop()
+        landed = [fe for fe in frontends if fe["name"] == name]
+        tools.assert_true(len(landed) == 1, "observer: SHOW FRONTENDS does not list %s, the FE connection %s is "
+                          "on: %s" % (name, conn_id, frontends))
+        return landed[0]
+
+    def close_observer(self):
+        if self.observer_lib is not None:
+            self.observer_lib.close()
+        self.observer_lib, self.observer_endpoint, self._observer_session = None, None, None
+
+    def observer_execute_sql(self, sql):
+        """Run sql on the other FE, in the catalog and database the case's connection is in.
+
+        No SYNC: a change the statement returned for must be visible on every FE. A case that needs
+        the other FE to replay metadata first (CREATE CATALOG, internal tables) writes `observer: sync;`.
+
+        The case's catalog and database are read again only after a statement that may have switched
+        them (see observer_session_changed), not before every statement: a read meant to catch a stale
+        cache has to follow the change at once, without a round trip in between.
+        """
+        self.connect_observer()
+        if sql.strip().rstrip(";").strip().lower() == "sync":
+            # Needs no catalog, and must not wait for one: it is what lets the other FE see a new catalog.
+            return self.execute_sql(sql, lib=self.observer_lib)
+        if self._observer_session is None:
+            current = self.execute_sql("select catalog(), database()", ori=True)
+            tools.assert_true(current["status"], "observer: cannot read the current catalog: %s"
+                              % str(current["msg"]))
+            catalog, db = current["result"][0]
+            for stmt in ["set catalog `%s`" % catalog] + (["use `%s`" % db] if db else []):
+                res = self.execute_sql(stmt, lib=self.observer_lib)
+                tools.assert_true(res["status"], "observer: %s failed: %s" % (stmt, str(res["msg"])))
+            self._observer_session = (catalog, db)
+        return self.execute_sql(sql, lib=self.observer_lib)
+
+    def kill_statement_on_observer(self, statement, kill):
+        """Run `statement` on a connection of its own to the observer, kill it from there, and tell what is left.
+
+        `kill` is KILL CONNECTION or KILL QUERY. The KILL is sent once the leader runs the statement; the leader
+        lists it under the id of the connection it was forwarded from. The case must be on the leader.
+        """
+        self.connect_observer()
+        endpoint = self.observer_lib.connector
+        victim = _mysql.connect(host=endpoint.host, port=endpoint.port, user=self.mysql_user,
+                                passwd=self.mysql_password, connect_timeout=10, read_timeout=120)
+        try:
+            victim_id = str(victim.thread_id())
+            outcome = []
+
+            def run():
+                try:
+                    with victim.cursor() as cursor:
+                        cursor.execute(statement)
+                    outcome.append("finished")
+                except Exception as e:
+                    log.info("killed statement: %s" % e)
+                    outcome.append("failed")
+
+            def on_leader():
+                res = self.execute_sql("show proc '/current_queries'", ori=True)
+                tools.assert_true(res["status"], "cannot list the queries of the leader: %s" % str(res["msg"]))
+                idx = [col[0] for col in res["desc"]].index("ConnectionId")
+                return any(str(row[idx]) == victim_id for row in res["result"])
+
+            def on_observer():
+                res = self.execute_sql("show processlist", ori=True, lib=self.observer_lib)
+                tools.assert_true(res["status"], "cannot list the connections: %s" % str(res["msg"]))
+                idx = [col[0] for col in res["desc"]].index("Id")
+                return any(str(row[idx]) == victim_id for row in res["result"])
+
+            def wait_until(condition, seconds):
+                deadline = time.time() + seconds
+                while not condition() and time.time() < deadline:
+                    time.sleep(0.2)
+                return condition()
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            tools.assert_true(wait_until(on_leader, 60), "the leader does not run the statement: %s" % outcome)
+
+            res = self.observer_execute_sql("%s %s" % (kill, victim_id))
+            tools.assert_true(res["status"], "%s failed: %s" % (kill, str(res["msg"])))
+            cancelled = wait_until(lambda: not on_leader(), 30)
+            thread.join(30)
+            tools.assert_false(thread.is_alive(), "the client still waits for the killed statement")
+            if kill.upper() == "KILL CONNECTION":
+                wait_until(lambda: not on_observer(), 10)
+            listed = on_observer()
+            try:
+                with victim.cursor() as cursor:
+                    cursor.execute("select 1")
+                usable = True
+            except _mysql.err.Error:
+                usable = False
+            return "statement: %s, on the leader: %s, connection: %s, %s" % (
+                outcome[0], "cancelled" if cancelled else "running", "listed" if listed else "gone",
+                "usable" if usable else "closed")
+        finally:
+            if victim.open:
+                victim.close()
+
+    def observer_session_changed(self, statement):
+        """Note that a statement run on the case's connection may have switched its catalog or database."""
+        if re.match(r"\s*(use\s|set\s+catalog\b)", statement, re.IGNORECASE):
+            self._observer_session = None
+
+>>>>>>> 94e1060 ([BugFix] Close the connection on KILL CONNECTION while its statement runs on the leader (#89035))
     def create_database(self, database_name, tolerate_exist=False):
         """
         create starrocks database if tolerate exist
