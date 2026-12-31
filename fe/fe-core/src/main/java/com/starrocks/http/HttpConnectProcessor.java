@@ -36,6 +36,7 @@ package com.starrocks.http;
 import com.starrocks.authorization.SecurityPolicyRewriteRule;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.util.SqlCredentialRedactor;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.mysql.MysqlCommand;
 import com.starrocks.qe.ConnectContext;
@@ -100,24 +101,16 @@ public class HttpConnectProcessor extends ConnectProcessor {
             ctx.getState().setError("StarRocks process failed");
             ctx.getState().setErrType(QueryState.ErrType.IO_ERR);
         } catch (StarRocksException e) {
-<<<<<<< HEAD
-            LOG.warn("Process one query failed. SQL: " + sql + ", because.", e);
-=======
-            LOG.warn("Process one query failed. SQL: " + LogUtil.redactSqlForLog(sql, parsedStmt) + ", because.",
-                    LogUtil.desensitize(e));
->>>>>>> 5230c5e ([BugFix] Mask credentials in the FE log lines that still print raw SQL (#88892))
+            LOG.warn("Process one query failed. SQL: " + SqlCredentialRedactor.redact(sql) + ", because.",
+                    e);
             ctx.getState().setError(e.getMessage());
             // set is as ANALYSIS_ERR so that it won't be treated as a query failure.
             ctx.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
         } catch (Throwable e) {
             // Catch all throwable.
             // If reach here, maybe StarRocks bug.
-<<<<<<< HEAD
-            LOG.warn("Process one query failed. SQL: " + sql + ", because unknown reason: ", e);
-=======
-            LOG.warn("Process one query failed. SQL: " + LogUtil.redactSqlForLog(sql, parsedStmt) + ", because unknown reason: ",
-                    LogUtil.desensitize(e));
->>>>>>> 5230c5e ([BugFix] Mask credentials in the FE log lines that still print raw SQL (#88892))
+            LOG.warn("Process one query failed. SQL: " + SqlCredentialRedactor.redact(sql) + ", because unknown reason: ",
+                    e);
             ctx.getState().setError("Unexpected exception: " + e.getMessage());
             if (parsedStmt instanceof KillStmt) {
                 // ignore kill stmt execute err(not monitor it)
