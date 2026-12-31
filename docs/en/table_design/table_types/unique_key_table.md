@@ -19,6 +19,8 @@ The Unique Key table is suitable for business scenarios in which data needs to b
 
 The Unique Key table can be considered a special Aggregate table in which the REPLACE aggregate function is specified for value columns to return the most recent record among a group of records that have the same unique key.
 
+With experimental native GEO enabled, scalar `GEOGRAPHY` and `GEOMETRY` value columns use implicit `REPLACE`. SQL `NULL` and empty geometries replace the previous value like any other new value. See [CREATE TABLE](../../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#experimental-native-geo-columns).
+
 When you load data into a Unique Key table, the data is split into multiple batches. Each batch is assigned a version number. Therefore, records with the same unique key may be included in multiple versions. Data in the most recent version (that is, the record with the largest version number) is returned for queries.
 
 As shown in the following table, `ID` is the unique key, `value` is a value column, and `_version` holds the data version numbers generated within StarRocks. In this example, the record with an `ID` of 1 is loaded by two batches whose version numbers are `1` and `2`, and the record with an `ID` of `2` is loaded by three batches whose version numbers are `3`, `4`, and `5`.

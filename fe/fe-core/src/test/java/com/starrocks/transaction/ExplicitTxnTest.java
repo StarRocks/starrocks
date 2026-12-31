@@ -41,6 +41,7 @@ import com.starrocks.persist.WALApplier;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectProcessor;
 import com.starrocks.qe.DefaultCoordinator;
+import com.starrocks.qe.QeProcessorImpl;
 import com.starrocks.qe.QueryWarning;
 import com.starrocks.rpc.RpcException;
 import com.starrocks.server.GlobalStateMgr;
@@ -455,6 +456,66 @@ public class ExplicitTxnTest {
         Assertions.assertEquals("1265", warning.getCode());
         Assertions.assertEquals("5 row(s) filtered or substituted to NULL during load; "
                 + "tracking_url=http://be:8040/api/_load_error_log", warning.getMessage());
+    }
+
+    @Test
+    public void testLoadIsRegisteredWithRedactedSql() throws IOException, DdlException {
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void exec() throws StarRocksException, RpcException, InterruptedException {
+            }
+
+            @Mock
+            public boolean join(int timeoutSecond) {
+                return true;
+            }
+
+            @Mock
+            public boolean isDone() {
+                return true;
+            }
+
+            @Mock
+            public Status getExecStatus() {
+                return Status.OK;
+            }
+
+            @Mock
+            public Map<String, String> getLoadCounters() {
+                return Map.of(LoadEtlTask.DPP_NORMAL_ALL, "1", LoadEtlTask.DPP_ABNORMAL_ALL, "0", LoadJob.LOADED_BYTES, "0");
+            }
+        };
+        // what "SHOW PROC '/current_queries'" shows of the load
+        List<String> registered = new ArrayList<>();
+        new MockUp<QeProcessorImpl>() {
+            @Mock
+            public void registerQuery(TUniqueId queryId, QeProcessorImpl.QueryInfo info) {
+                registered.add(info.getSql());
+            }
+        };
+
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        context.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+        Database database = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("db1");
+        OlapTable olapTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("db1", "tbl1");
+        context.setQualifiedUser("u1");
+        context.setCurrentUserIdentity(new UserIdentity("u1", "%"));
+        context.setExecutionId(new TUniqueId(30, 31));
+        context.setLastQueryId(new UUID(32L, 33L));
+        TransactionStmtExecutor.beginStmt(context, new BeginStmt(NodePosition.ZERO));
+
+        DmlStmt stmt = (DmlStmt) SqlParser.parseSingleStatement(
+                "insert into db1.tbl1 values(1,2,3)", context.getSessionVariable().getSqlMode());
+        Analyzer.analyze(stmt, context);
+        OriginStatement origin = new OriginStatement("insert into db1.tbl1 select * from files("
+                + "\"path\"=\"s3://bucket/a.parquet\", \"aws.s3.secret_key\"=\"TXN_LOAD_SECRET\")", 0);
+        TransactionStmtExecutor.loadData(database, olapTable, new ExecPlan(), stmt, origin, context);
+
+        Assertions.assertFalse(context.getState().isError());
+        Assertions.assertEquals(1, registered.size());
+        Assertions.assertTrue(registered.get(0).startsWith("insert into db1.tbl1 select * from files("));
+        Assertions.assertFalse(registered.get(0).contains("TXN_LOAD_SECRET"), registered.get(0));
     }
 
     @Test

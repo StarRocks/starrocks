@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionNames;
@@ -29,11 +30,10 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.IdGenerator;
 import com.starrocks.common.LoadException;
+import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DebugUtil;
-import com.starrocks.common.util.concurrent.lock.LockType;
-import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.load.EtlJobType;
 import com.starrocks.load.Load;
@@ -54,7 +54,9 @@ import com.starrocks.planner.StreamLoadScanNode;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.BrokerDesc;
@@ -309,8 +311,8 @@ public class LoadPlanner {
     }
 
     /**
-     * {@link #plan()} under the destination table's READ lock, for a caller that holds no table or database lock of its
-     * own: the transaction stream load (StreamLoadTask).
+     * {@link #plan()} under the READ locks of the destination table and the dictionary tables planning reads, for a
+     * caller that holds no table or database lock of its own: the transaction stream load (StreamLoadTask).
      *
      * <p>The load's slots (the tuple descriptor) and the sink's schema param -- the index columns and the schema id the
      * BE writes with, see OlapTableSink#complete -- must come from one version of the table schema. A fast schema
@@ -320,12 +322,16 @@ public class LoadPlanner {
      * does not take it itself because a file load's scan node set-up may reach remote storage.
      */
     public void planUnderTableLock() throws StarRocksException {
-        Locker locker = new Locker();
-        locker.lockTableWithIntensiveDbLock(dbId, destTable.getId(), LockType.READ);
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
+        if (db == null) {
+            throw new MetaNotFoundException("db " + dbId + " does not exist");
+        }
+        PlannerMetaLocker locker = Load.lockTablesToPlan(db, (OlapTable) destTable, columnDescs,
+                streamLoadInfo == null ? null : streamLoadInfo.getWhereExpr(), -1);
         try {
             plan();
         } finally {
-            locker.unLockTableWithIntensiveDbLock(dbId, destTable.getId(), LockType.READ);
+            locker.unlock();
         }
     }
 

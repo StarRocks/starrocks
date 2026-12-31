@@ -600,7 +600,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: The Compaction Score threshold that triggers Data Ingestion Slowdown in a shared-data cluster. This configuration only takes effect when `lake_enable_ingest_slowdown` is set to `true`.
+- Description: The Compaction Score threshold that triggers Data Ingestion Slowdown in a shared-data cluster. Data Ingestion Slowdown only takes effect when `lake_enable_ingest_slowdown` is set to `true`. This threshold is also used by tablet splitting, regardless of `lake_enable_ingest_slowdown`: when only some of the tablets in a partition are split and the Compaction Score of the partition exceeds this threshold, the running Compaction of the partition is not cancelled right away. It is cancelled only if it is still running 10 minutes after it becomes the only thing the split waits for.
 - Introduced in: v3.2.0
 
 ### `publish_version_max_threads`

@@ -22,7 +22,7 @@ plugins {
     id("com.baidu.jprotobuf") version "1.2.1"
 }
 
-val kuduDependencyScope = providers.gradleProperty("kudu.dependency.scope").orElse("compile").get()
+val kuduDependencyScope = providers.gradleProperty("kudu.dependency.scope").orElse("provided").get()
 require(kuduDependencyScope in setOf("compile", "provided")) {
     "kudu.dependency.scope must be compile or provided"
 }
@@ -101,7 +101,14 @@ dependencies {
     implementation("com.github.luben:zstd-jni")
     implementation("com.github.oshi:oshi-core")
     implementation("com.github.seancfoley:ipaddress")
-    implementation("com.google.cloud.bigdataoss:gcs-connector")
+    // Upstream gcs-connector sets createDependencyReducedPom=false, so its POM still
+    // declares unshaded compile dependencies even when consuming the shaded jar.
+    implementation("com.google.cloud.bigdataoss:gcs-connector") {
+        artifact {
+            classifier = "shaded"
+        }
+        isTransitive = false
+    }
     implementation("com.google.code.findbugs:jsr305")
     implementation("com.google.code.gson:gson")
     implementation("com.google.guava:guava")
@@ -298,7 +305,7 @@ dependencies {
         exclude(group = "org.apache.tomcat", module = "tomcat-annotations-api")
     }
     implementation("org.apache.velocity:velocity-engine-core")
-    testImplementation("org.assertj:assertj-core:3.24.2")
+    testImplementation("org.assertj:assertj-core")
     testImplementation("org.awaitility:awaitility:4.2.0")
     implementation("org.jboss.byteman:byteman")
     implementation("org.jboss.xnio:xnio-nio")

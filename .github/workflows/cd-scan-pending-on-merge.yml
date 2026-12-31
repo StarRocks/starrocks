@@ -22,9 +22,9 @@ permissions:
 
 jobs:
   kick-scan-pending:
-    # sync-normal = the reverse-sync glue pool (pr-info / pending-scan live there too);
-    # bare [sync] is the FORWARD trigger's pool — keep reverse work off it.
-    runs-on: [self-hosted, sync-normal, ubuntu]
+    # aws-sync-normal = the reverse-sync glue pool (pr-info / pending-scan live there too);
+    # aws-sync is the FORWARD trigger's pool — keep reverse work off it.
+    runs-on: [self-hosted, aws-sync-normal]
     if: >
       github.repository == 'StarRocks/starrocks' &&
       github.event.pull_request.merged == true &&

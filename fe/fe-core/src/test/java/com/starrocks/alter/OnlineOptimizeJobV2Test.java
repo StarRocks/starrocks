@@ -36,7 +36,6 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.jmockit.Deencapsulation;
-import com.starrocks.common.util.ThreadUtil;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
@@ -96,6 +95,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 public class OnlineOptimizeJobV2Test extends DDLTestBase {
@@ -234,27 +234,26 @@ public class OnlineOptimizeJobV2Test extends DDLTestBase {
                 olapTable.getPartition(GlobalStateMgrTestUtil.testTable7).getDefaultPhysicalPartition();
         long visibleVersion = physicalPartition.getVisibleVersion();
         long nextVersion = physicalPartition.getNextVersion();
-        physicalPartition.setNextVersion(nextVersion + 1);
-        physicalPartition.setVisibleVersion(visibleVersion + 1, System.currentTimeMillis());
-        Mockito.doThrow(new Exception("rewrite failed")).when(optimizeJob)
-                .executeSql(Mockito.anyString(), Mockito.any());
-
-        int retryCount = 0;
-        int maxRetry = 5;
-
+        OptimizeTask task = optimizeJob.getOptimizeTasks().get(0);
         try {
+            physicalPartition.setNextVersion(nextVersion + 1);
+            physicalPartition.setVisibleVersion(visibleVersion + 1, System.currentTimeMillis());
+            Mockito.doThrow(new Exception("rewrite failed")).when(optimizeJob)
+                    .executeSql(Mockito.anyString(), Mockito.any());
+
+            // The first round submits the rewrite at the version committed by the load.
             optimizeJob.runRunningJob();
-            while (retryCount < maxRetry) {
-                ThreadUtil.sleepAtLeastIgnoreInterrupts(2000L);
-                if (optimizeJob.getJobState() == JobState.CANCELLED) {
-                    break;
-                }
-                retryCount++;
-                LOG.info("testOptimizeTable is waiting for JobState retryCount:" + retryCount);
-            }
-            optimizeJob.cancel("");
-        } catch (AlterCancelException e) {
-            optimizeJob.cancel(e.getMessage());
+            Assertions.assertNotNull(optimizeJob.future);
+            Assertions.assertEquals(Constants.TaskRunState.FAILED, optimizeJob.future.get(10, TimeUnit.SECONDS));
+            Mockito.verify(optimizeJob).executeSql(task.getDefinition(), Map.of(physicalPartition.getId(), nextVersion));
+            Assertions.assertEquals(Constants.TaskRunState.RUNNING, task.getOptimizeTaskState());
+
+            // Only the next scheduler round consumes the failure and requests cancellation.
+            AlterCancelException e = Assertions.assertThrows(AlterCancelException.class, optimizeJob::runRunningJob);
+            Assertions.assertEquals(Constants.TaskRunState.FAILED, task.getOptimizeTaskState());
+            Assertions.assertEquals("optimize table failed " + task.getPartitionName() + " rewrite task execute failed",
+                    e.getMessage());
+            Assertions.assertTrue(optimizeJob.cancel(e.getMessage()));
         } finally {
             physicalPartition.setNextVersion(nextVersion);
             physicalPartition.setVisibleVersion(visibleVersion, System.currentTimeMillis());

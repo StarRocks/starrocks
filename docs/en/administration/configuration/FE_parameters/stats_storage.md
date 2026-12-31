@@ -90,6 +90,15 @@ This topic introduces the following types of FE configurations:
 - Description: Maximum total size (in bytes) of the low-cardinality global dictionary cache (`CacheDictManager`). The cache is bounded by the combined byte size of its cached dictionaries rather than by entry count, so its memory footprint is bounded directly (each dictionary can be up to ~1 MB). When the limit is reached the least-valuable dictionaries are evicted, and affected columns fall back to non-dictionary query plans until re-collected. Changes apply to the live cache within one config-refresh cycle. The current tracked size is exported via the `low_cardinality_dict_cache_bytes` metric.
 - Introduced in: v4.2.0
 
+### `dict_collect_max_tablets`
+
+- Default: 50000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: Maximum number of tablets a table can have for its low-cardinality global dictionaries to be collected. The `[_META_]` MetaScan that collects a dictionary always reads the whole table, whatever partitions the query reads, so its planning (tablet locations, scan ranges) and execution cost grow with the tablet count. For a table with more tablets than this value, dictionaries are not collected, and the low-cardinality optimization is skipped for its string columns; a dictionary that is already cached and valid is still used. This only affects the optimization, never correctness. Set to `0` or a negative value to disable the limit.
+- Introduced in: v4.2.3
+
 ### `enable_dict_thrash_guard`
 
 - Default: true
@@ -129,7 +138,7 @@ This topic introduces the following types of FE configurations:
 
 ### `min_max_stats_collect_max_tablets`
 
-- Default: 100000
+- Default: 50000
 - Type: Int
 - Unit: -
 - Is mutable: Yes
@@ -724,7 +733,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Second
 - Is mutable: Yes
-- Description: The quiet period after the previous tablet reshard job on a table finishes, before automatic splitting may trigger again, for tables whose split drags a full UNSHARE rewrite behind it. It gives size-tiered compaction a window to drain the small files that accumulated while the partition's compaction slot was held. Values less than or equal to `0` disable the wait. Note that the interval can only be enforced while the previous job is still retained, that is, up to `tablet_reshard_history_job_keep_max_ms`.
+- Description: The quiet period after the previous tablet reshard job on a table finishes, before automatic splitting may trigger again, for tables whose split drags a full UNSHARE rewrite behind it. It gives size-tiered compaction a window to drain the small files that accumulated while the partition's compaction slot was held. Values less than or equal to `0` disable the wait. Note that the interval can only be enforced while the previous job is still retained (see `tablet_reshard_history_job_keep_max_ms`).
 - Introduced in: v4.2.0
 
 ### `tablet_reshard_min_split_size`
@@ -742,7 +751,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: The maximum retention time of historical tablet SPLIT/MERGE jobs.
+- Description: How long a finished tablet SPLIT/MERGE job is kept. Vacuum reads recently finished jobs to decide which versions it must keep, so a finished job is kept for at least `lake_autovacuum_grace_period_minutes`, and no shorter than the metadata expiry of full vacuum (two days by default), even when this value is smaller.
 - Introduced in: v4.1.0
 
 ### `tablet_reshard_colocate_checker_membership_batch_size`

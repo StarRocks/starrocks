@@ -263,6 +263,8 @@ struct HTBuildOp {
     static auto constexpr fill_not_found = compute_not_founds;
     static auto constexpr process_limit = has_limit;
     static auto constexpr mark_null_key = mark_null_key_creation;
+    // Only looks keys up: a key without a group, NULL included, is marked in `not_founds` and gets no group.
+    static auto constexpr lookup_only = !allocate && !process_limit;
 };
 
 template <bool fill_not_found>
@@ -425,10 +427,14 @@ struct AggHashMapWithOneNumberKeyWithNullable
                                                      ExtraAggParam* extra) {
         if (key_column->only_null()) {
             if (null_key_data == nullptr) {
-                null_key_data = allocate_func(nullptr);
-                if constexpr (HTBuildOp::mark_null_key) {
-                    if (chunk_size > 0) {
-                        (*extra->not_founds)[0] = 1;
+                if constexpr (HTBuildOp::lookup_only) {
+                    extra->not_founds->assign(chunk_size, 1);
+                } else {
+                    null_key_data = allocate_func(nullptr);
+                    if constexpr (HTBuildOp::mark_null_key) {
+                        if (chunk_size > 0) {
+                            (*extra->not_founds)[0] = 1;
+                        }
                     }
                 }
             }
@@ -523,9 +529,13 @@ struct AggHashMapWithOneNumberKeyWithNullable
             const auto key = container[i];
             if (null_data[i]) {
                 if (UNLIKELY(null_key_data == nullptr)) {
-                    null_key_data = allocate_func(nullptr);
-                    if constexpr (HTBuildOp::mark_null_key) {
+                    if constexpr (HTBuildOp::lookup_only) {
                         (*not_founds)[i] = 1;
+                    } else {
+                        null_key_data = allocate_func(nullptr);
+                        if constexpr (HTBuildOp::mark_null_key) {
+                            (*not_founds)[i] = 1;
+                        }
                     }
                 }
                 (*agg_states)[i] = null_key_data;
@@ -654,10 +664,14 @@ struct AggHashMapWithOneStringKeyWithNullable
                                                      ExtraAggParam* extra) {
         if (key_column->only_null()) {
             if (null_key_data == nullptr) {
-                null_key_data = allocate_func(nullptr);
-                if constexpr (HTBuildOp::mark_null_key) {
-                    if (chunk_size > 0) {
-                        (*extra->not_founds)[0] = 1;
+                if constexpr (HTBuildOp::lookup_only) {
+                    extra->not_founds->assign(chunk_size, 1);
+                } else {
+                    null_key_data = allocate_func(nullptr);
+                    if constexpr (HTBuildOp::mark_null_key) {
+                        if (chunk_size > 0) {
+                            (*extra->not_founds)[0] = 1;
+                        }
                     }
                 }
             }
@@ -754,9 +768,13 @@ struct AggHashMapWithOneStringKeyWithNullable
         for (size_t i = 0; i < chunk_size; i++) {
             if (null_data[i]) {
                 if (UNLIKELY(null_key_data == nullptr)) {
-                    null_key_data = allocate_func(nullptr);
-                    if constexpr (HTBuildOp::mark_null_key) {
+                    if constexpr (HTBuildOp::lookup_only) {
                         (*not_founds)[i] = 1;
+                    } else {
+                        null_key_data = allocate_func(nullptr);
+                        if constexpr (HTBuildOp::mark_null_key) {
+                            (*not_founds)[i] = 1;
+                        }
                     }
                 }
                 (*agg_states)[i] = null_key_data;

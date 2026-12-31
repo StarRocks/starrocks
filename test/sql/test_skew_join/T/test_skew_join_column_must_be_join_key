@@ -1,0 +1,26 @@
+-- name: test_skew_join_column_must_be_join_key
+CREATE TABLE t_left (
+  k INT NOT NULL,
+  v INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+CREATE TABLE t_right (
+  k INT NOT NULL,
+  v INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_left VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO t_right VALUES (1, 1), (2, 2), (4, 4);
+
+-- the skew column must be one side of an equality in ON
+SELECT t_left.k FROM t_left FULL OUTER JOIN [skew|t_left.k(1,2)] t_right ON t_left.v < t_right.v ORDER BY 1;
+SELECT k FROM (SELECT t_left.k AS k FROM t_left FULL OUTER JOIN [skew|t_left.k(1,2)] t_right ON t_left.v < t_right.v) x WHERE k IS NOT NULL ORDER BY k;
+SELECT t_left.k FROM t_left LEFT JOIN [skew|t_left.k(1,2)] t_right ON t_left.v < t_right.v ORDER BY 1;
+SELECT t_left.k FROM t_left LEFT JOIN [skew|t_left.v(1,2)] t_right ON t_left.k = t_right.k ORDER BY 1;
+SELECT t_left.k FROM t_left JOIN [skew|t_left.v(1,2)] t_right ON abs(t_left.v) = abs(t_right.v) ORDER BY 1;
+SELECT t_left.k FROM t_left LEFT JOIN [skew|t_left.k(1,2)] t_right ON t_left.v IS NULL ORDER BY 1;
+
+-- a usable hint still works
+SELECT t_left.k FROM t_left LEFT JOIN [skew|t_left.k(1,2)] t_right ON t_left.k = t_right.k ORDER BY 1;
+SELECT t_left.k, t_right.v FROM t_left JOIN [skew|t_left.k(1,2)] t_right ON t_right.k = t_left.k AND t_left.v = t_right.v ORDER BY 1;
+
+DROP TABLE t_left;
+DROP TABLE t_right;

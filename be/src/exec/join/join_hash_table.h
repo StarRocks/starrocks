@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include "common/runtime_profile.h"
 #include "exec/join/join_hash_map.h"
 #include "exec/join/join_hash_map_base.h"
@@ -53,7 +55,19 @@ public:
     Status lazy_output(RuntimeState* state, ChunkPtr* probe_chunk, ChunkPtr* result_chunk);
 
     void append_chunk(const ChunkPtr& chunk, const Columns& key_columns);
-    void merge_ht(const JoinHashTable& ht);
+
+    // Build rows with their join keys: a chunk, or the contents of another hash table.
+    struct BuildRows {
+        size_t num_rows() const { return chunk->num_rows() - first_row; }
+
+        ChunkPtr chunk;
+        Columns key_columns;
+        size_t first_row = 0; // 1 for a hash table, to skip its dummy row
+    };
+    // Appends all sources one column at a time and frees each source column once it is copied, so that only one column
+    // is held twice, not the whole build side.
+    void append_by_column(std::vector<BuildRows> sources);
+
     // convert input column to spill schema order
     ChunkPtr convert_to_spill_schema(const ChunkPtr& chunk) const;
 

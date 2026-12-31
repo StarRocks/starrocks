@@ -470,6 +470,8 @@ PROPERTIES
 
 关于如何连接 Kudu Catalog 的一组参数。此参数集是可选的。
 
+从 v4.3 开始，StarRocks 的发布包和 Docker 镜像不再包含 Kudu 支持。如需查询 Kudu 数据，请使用 `./build.sh --fe --be --with-connector-kudu` 从源码构建 FE 和 BE。
+
 | 参数                              | 必需 | 描述                                                  |
 | --------------------------------- | ---- | ----------------------------------------------------- |
 | kudu.master                       | 否   | 指定 Kudu Master 地址，默认为 `localhost:7051`。      |

@@ -20,6 +20,79 @@ StarRocks 本地身份验证是一种基于密码的身份验证方法。此外�
 
 StarRocks 集群最初创建时，系统会自动生成 `root` 用户，该用户拥有 root 权限。由于 `root` 用户、角色的权限范围过大，建议您在后续使用和维护集群时创建新的用户和角色，避免直接使用此用户和角色。`root` 用户的密码请您妥善保管。
 
+## 设置 root 用户的初始密码
+
+默认情况下，新集群的 `root` 用户没有密码。如需让 FE 在接受连接之前为其设置密码，请在启动集群之前，在所有 FE 节点的 **fe/conf/fe.conf** 中设置 `initial_root_password_mode`。仅当 `root` 使用本地身份验证且没有密码时，FE 才会设置密码，不会替换已有的密码。
+
+### 生成随机密码
+
+1. 在所有 FE 节点的 **fe/conf/fe.conf** 中添加以下配置项，然后启动 FE：
+
+   ```Properties
+   initial_root_password_mode = generate
+   ```
+
+2. 在 Leader FE 上读取密码。`<meta_dir>` 为 FE 的元数据目录。如果首次启动后 Leader 发生过切换，请在 **fe.log** 中搜索 `generated the initial password of root`，查找该文件所在的 FE。
+
+   ```Bash
+   cat <meta_dir>/initial_root_password
+   ```
+
+3. 使用该密码以 `root` 用户连接 StarRocks，并[修改密码](#重置用户密码)。之后可以删除该文件。
+
+### 提供密码的哈希值
+
+使用这种方式时，集群不会接触到明文密码。
+
+1. 选定密码，并在可信的机器上计算其哈希值。命令等待输入时，输入密码：
+
+   ```Bash
+   IFS= read -rs PASSWORD
+   echo "*$(printf '%s' "$PASSWORD" | openssl dgst -sha1 -binary | openssl dgst -sha1 | awk '{print $NF}')"
+   ```
+
+   哈希值由一个星号（`*`）和 40 位十六进制数字组成。`password()` 函数返回相同的哈希值，字母为大写。
+
+2. 在所有 FE 节点上，将哈希值保存到 FE 可以读取的文件中，在 **fe/conf/fe.conf** 中添加以下配置项，然后启动 FE：
+
+   ```Properties
+   initial_root_password_mode = hash
+   initial_root_password_hash_file = <path_of_the_hash_file>
+   ```
+
+   如果 FE 无法读取到有效的哈希值，会将原因写入 **fe.log** 并退出。
+
+3. 使用选定的密码以 `root` 用户连接 StarRocks。之后可以删除哈希值文件。
+
+### 在 Kubernetes 上设置初始密码
+
+FE、BE 和 CN Pod 以 `root` 用户登录来加入集群，因此需要通过环境变量 `MYSQL_PWD` 获取密码。请使用 `hash` 模式，因为在 Pod 启动之前无法得知 `generate` 模式生成的密码。
+
+1. 分别为密码和哈希值创建 Secret：
+
+   ```Bash
+   kubectl create secret generic starrocks-root-pass --from-literal=password='<password>'
+   kubectl create secret generic starrocks-root-hash --from-literal=hash='<hash>'
+   ```
+
+2. 在 `kube-starrocks` Helm Chart 的 values 文件中添加以下设置，并保留 `starrocksFESpec.config` 中已有的其他配置项。`initPassword` 用于将密码传递给各 Pod。
+
+   ```YAML
+   starrocks:
+     initPassword:
+       enabled: true
+       passwordSecret: starrocks-root-pass
+     starrocksFESpec:
+       config: |
+         initial_root_password_mode = hash
+         initial_root_password_hash_file = /etc/starrocks-root-hash/hash
+       secrets:
+         - name: starrocks-root-hash
+           mountPath: /etc/starrocks-root-hash
+   ```
+
+3. 使用该 values 文件部署集群。参见[使用 Helm 部署 StarRocks 集群](../../../deployment/helm.md)。
+
 ## 创建用户
 
 您可以通过指定用户身份、身份验证方法以及可选的默认角色来创建用户。要为用户启用本地身份验证，您需要明确指定明文或密文密码。

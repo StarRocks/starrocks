@@ -19,6 +19,7 @@
 #include <variant>
 
 #include "column/column_helper.h"
+#include "column/column_sorter_comparator.h"
 #include "column/runtime_type_traits.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_scan_io_fwd.h"
@@ -128,6 +129,27 @@ bool AggInRuntimeFilterMerger::merge(size_t seq, RuntimeFilterBuildDescriptor* d
     return false;
 }
 
+// The heap holds the non-null group keys only, but the filter is built once the aggregation has `limit` groups, and
+// that count includes a null group. While the heap holds fewer than `limit` keys, its top bounds the TopN only if the
+// null group sorts first: under NULLS LAST a key larger than the top still beats the null group.
+static bool can_bound_by_heap_top(size_t heap_size, size_t limit, bool is_nulls_first) {
+    return heap_size >= limit || (is_nulls_first && heap_size > 0);
+}
+
+template <typename T, bool ascending>
+struct AggTopNComparator {
+    bool operator()(const T& lhs, const T& rhs) const {
+        if constexpr (std::is_floating_point_v<T>) {
+            const int cmp = SorterComparator<T>::compare(lhs, rhs);
+            return ascending ? cmp < 0 : cmp > 0;
+        } else if constexpr (ascending) {
+            return std::less<T>()(lhs, rhs);
+        } else {
+            return std::greater<T>()(lhs, rhs);
+        }
+    }
+};
+
 struct AggTopRuntimeFilterBuilderImpl {
     template <LogicalType ltype>
     std::pair<RuntimeFilter*, HeapBuilder*> operator()(ObjectPool* pool, Aggregator* aggregator,
@@ -136,11 +158,11 @@ struct AggTopRuntimeFilterBuilderImpl {
         using CppType = RunTimeCppType<ltype>;
         if (asc) {
             // for ascending order, we use max heap to build the topn runtime filter
-            return build<ltype, std::less<CppType>, true>(pool, aggregator, build_expr_order, limit, asc,
-                                                          is_nulls_first);
+            return build<ltype, AggTopNComparator<CppType, true>, true>(pool, aggregator, build_expr_order, limit, asc,
+                                                                        is_nulls_first);
         } else {
-            return build<ltype, std::greater<CppType>, false>(pool, aggregator, build_expr_order, limit, asc,
-                                                              is_nulls_first);
+            return build<ltype, AggTopNComparator<CppType, false>, false>(pool, aggregator, build_expr_order, limit,
+                                                                          asc, is_nulls_first);
         }
     }
 
@@ -149,20 +171,21 @@ struct AggTopRuntimeFilterBuilderImpl {
                                                   size_t limit, bool asc, bool is_nulls_first) {
         using CppType = RunTimeCppType<ltype>;
         // TODO: we can use is_nulls_first to determine whether to create the runtime filter with null or not later.
-        RuntimeFilter* runtime_filter = MinMaxRuntimeFilter<ltype>::create_full_range_with_null(pool);
+        RuntimeFilter* runtime_filter = MinMaxRuntimeFilter<ltype>::create_full_range_with_null(
+                pool, MinMaxRuntimeFilter<ltype>::ComparisonMode::SORTER);
         auto* heap_builder = new THeapBuilder<ltype, Comp>(Comp());
         pool->add(heap_builder);
 
         auto group_by_columns = extract_group_by_columns(aggregator);
 
         update_runtime_filter<ltype, Comp, isAsc>(heap_builder, runtime_filter, pool,
-                                                  group_by_columns[build_expr_order].get(), limit);
+                                                  group_by_columns[build_expr_order].get(), limit, is_nulls_first);
         return std::make_pair(runtime_filter, heap_builder);
     }
 
     template <LogicalType ltype, class Comp, bool isAsc>
     void update_runtime_filter(HeapBuilder* heap, RuntimeFilter* rf, ObjectPool* pool, const Column* column,
-                               size_t limit) {
+                               size_t limit, bool is_nulls_first) {
         auto heap_builder = down_cast<THeapBuilder<ltype, Comp>*>(heap);
         if (column->is_nullable()) {
             auto nullable = down_cast<const NullableColumn*>(column);
@@ -192,7 +215,7 @@ struct AggTopRuntimeFilterBuilderImpl {
                 }
             }
         }
-        if (heap_builder->size() > 0) {
+        if (can_bound_by_heap_top(heap_builder->size(), limit, is_nulls_first)) {
             down_cast<MinMaxRuntimeFilter<ltype>*>(rf)->template update_min_max<!isAsc>(heap_builder->top());
         }
     }
@@ -206,17 +229,17 @@ struct AggTopNRuntimeFilterUpdaterImpl {
         using CppType = RunTimeCppType<ltype>;
         if (asc) {
             // for ascending order, we use max heap to build the topn runtime filter
-            update_runtime_filter_with_selection<ltype, std::less<CppType>, true>(
-                    heap, rf, group_by_columns[build_expr_order].get(), limit, selection);
+            update_runtime_filter_with_selection<ltype, AggTopNComparator<CppType, true>, true>(
+                    heap, rf, group_by_columns[build_expr_order].get(), limit, is_nulls_first, selection);
         } else {
-            update_runtime_filter_with_selection<ltype, std::greater<CppType>, false>(
-                    heap, rf, group_by_columns[build_expr_order].get(), limit, selection);
+            update_runtime_filter_with_selection<ltype, AggTopNComparator<CppType, false>, false>(
+                    heap, rf, group_by_columns[build_expr_order].get(), limit, is_nulls_first, selection);
         }
     }
 
     template <LogicalType ltype, class Comp, bool isAsc>
     void update_runtime_filter_with_selection(HeapBuilder* heap, RuntimeFilter* rf, const Column* column, size_t limit,
-                                              const Filter& selection) {
+                                              bool is_nulls_first, const Filter& selection) {
         auto heap_builder = down_cast<THeapBuilder<ltype, Comp>*>(heap);
         if (column->is_nullable()) {
             auto* nullable = down_cast<const NullableColumn*>(column);
@@ -249,7 +272,7 @@ struct AggTopNRuntimeFilterUpdaterImpl {
                 }
             }
         }
-        if (heap_builder->size() > 0) {
+        if (can_bound_by_heap_top(heap_builder->size(), limit, is_nulls_first)) {
             down_cast<MinMaxRuntimeFilter<ltype>*>(rf)->template update_min_max<!isAsc>(heap_builder->top());
         }
     }
@@ -263,7 +286,17 @@ RuntimeFilter* AggTopNRuntimeFilterBuilder::build(Aggregator* aggretator, Object
     // store the runtime filter, heap builder, and pool
     _runtime_filter = runtime_filter;
     _heap_builder = heap_builder;
-    return runtime_filter;
+    return published_runtime_filter();
+}
+
+RuntimeFilter* AggTopNRuntimeFilterBuilder::published_runtime_filter() {
+    // Types without a min/max filter (e.g. ARRAY, STRUCT) build neither the heap nor the filter.
+    if (_heap_builder == nullptr || _runtime_filter == nullptr) {
+        return nullptr;
+    }
+    // The heap only grows, so once its top bounds the filter it keeps doing so.
+    bool bounded = can_bound_by_heap_top(_heap_builder->size(), _build_desc->limit(), _build_desc->is_nulls_first());
+    return bounded ? _runtime_filter : nullptr;
 }
 
 void AggTopNRuntimeFilterBuilder::update(const Columns& group_by_columns, const Filter& selection) {

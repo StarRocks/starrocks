@@ -478,9 +478,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## `starrocks_fe_memory_usage`
 
-- Unit: Bytes or Count
-- Type: Instantaneous
-- Description: Indicates the memory statistics for various modules under the specific warehouse. For a shared-nothing cluster, this item only monitors the default warehouse.
+- Unit: Bytes
+- Type: Instantaneous (Gauge)
+- Labels: `module`, `className`
+- Description: The latest memory usage estimate for each tracked class in an FE module. When you query `sys.fe_memory_usage` or access `/api/memory_usage` locally on the FE, the FE computes an estimate on demand or reuses a cached result.
+  - This metric is absent until the first estimate is available. Scraping `/metrics` does not trigger a new estimate.
+  - [`starrocks_fe_object_count`](./i-p.md#object_count) can change while the memory estimate stays the same. The two values can come from different sampling times.
 
 ## `starrocks_fe_meta_log_count`
 
@@ -626,6 +629,12 @@ All transaction metrics share the following labels:
 - Type: Cumulative
 - Labels: None
 - Description: Total number of scoped synchronous statistics waits that could not continue because the per-query stats wait budget was exhausted, or because a scoped wait reached its remaining budget timeout. Per-call waits that run without a per-query budget scope are not counted.
+
+## `starrocks_fe_starmgr_meta_sync_registered_shard_kept_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. The number of unused-looking shards that the StarMgr metadata sync kept because their tablets are still registered in FE. When a shard group contains such a shard, none of its shards is deleted in that sync. Only the shards with registered tablets are counted, and a shard is counted again in every sync that keeps it. The expected value is `0`. If it keeps increasing, check the FE log for `Skip deleting`.
 
 ## `starrocks_fe_statistics_cache_entries`
 

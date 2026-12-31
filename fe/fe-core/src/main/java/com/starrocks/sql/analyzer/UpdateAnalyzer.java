@@ -27,6 +27,7 @@ import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.iceberg.IcebergFileShuffleKey;
 import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.connector.paimon.PaimonWriteCapabilities;
 import com.starrocks.qe.ConnectContext;
@@ -48,6 +49,7 @@ import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.TypeManager;
+import com.starrocks.sql.common.WriteAssignment;
 import com.starrocks.type.NullType;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.table.FileStoreTable;
@@ -245,13 +247,14 @@ public class UpdateAnalyzer {
 
         List<Expr> outputExprs = queryStatement.getQueryRelation().getOutputExpression();
         List<Expr> castOutputExprs = Lists.newArrayList(outputExprs);
+        WriteAssignment assignment = WriteAssignment.to(writeTarget);
         for (int i = 0; i < dataColumns.size(); i++) {
             int outputIdx = dataColumnStart + i;
             Expr expr = outputExprs.get(outputIdx);
             if (outputColumnValidator != null) {
                 outputColumnValidator.accept(i, expr);
             }
-            castOutputExprs.set(outputIdx, TypeManager.addCastExpr(expr, dataColumns.get(i).getType()));
+            castOutputExprs.set(outputIdx, assignment.cast(expr, dataColumns.get(i).getType()));
         }
         ((SelectRelation) queryStatement.getQueryRelation()).setOutputExpr(castOutputExprs);
 
@@ -316,7 +319,14 @@ public class UpdateAnalyzer {
             throw new SemanticException("DEFAULT value is not supported for Iceberg V2 tables");
         });
 
-        TableRelation tableRelation = new TableRelation(tableName);
+        // The planner shuffles on the file shuffle key and drops it before the sink
+        List<Column> fileShuffleKeyColumns =
+                IcebergFileShuffleKey.buildRowDeltaKeyColumns(icebergTable, session.getSessionVariable());
+        for (Column keyColumn : fileShuffleKeyColumns) {
+            selectList.addItem(new SelectListItem(new SlotRef(tableName, keyColumn.getName()), keyColumn.getName()));
+        }
+
+        TableRelation tableRelation = new TableRelation(tableName, fileShuffleKeyColumns);
         AnalyzerUtils.setIcebergWriteBranch(tableRelation, icebergTable, updateStmt.getTargetBranch());
         analyzeExternalUpdateQuery(updateStmt, icebergTable, tableRelation, selectList, dataColumns, 2, null, session);
     }

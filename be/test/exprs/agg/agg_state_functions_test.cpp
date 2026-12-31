@@ -2148,4 +2148,229 @@ TEST_F(AggStateFunctionsTest, test_nullable_wrapper_single_row_update_keeps_null
                                           ColumnTestHelper::build_nullable_column<int32_t>({1, 0, 0}, {0, 1, 1}));
 }
 
+// AggStateIf must skip the rows its predicate rejects. array_agg keeps NULL elements, so a rejected row must not reach
+// it as a NULL argument, which is how a NULL value of a selected row reaches it.
+TEST_F(AggStateFunctionsTest, test_agg_state_if_skips_rejected_rows) {
+    const TypeDescriptor array_int_type = TypeDescriptor::create_array_type(TYPE_INT_DESC);
+    auto utils = std::make_unique<FunctionUtils>(nullptr, array_int_type, std::vector<TypeDescriptor>{TYPE_INT_DESC});
+    auto ctx = utils->get_fn_ctx();
+    auto func = get_aggregate_function("array_agg", TYPE_INT, TYPE_ARRAY, true);
+    ASSERT_NE(func, nullptr);
+    AggStateDesc agg_state_desc("array_agg", array_int_type, {TYPE_INT_DESC}, true, 1);
+    AggStateIf if_func(agg_state_desc, func);
+
+    // Rows 0 and 2 pass the predicate: the value 1 and a NULL value.
+    ColumnPtr values = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 0, 4}, {0, 0, 1, 0});
+    auto predicate_data = BooleanColumn::create();
+    for (uint8_t passes : {1, 0, 1, 0}) {
+        predicate_data->append(passes);
+    }
+    ColumnPtr predicate = std::move(predicate_data);
+    const Column* columns[] = {values.get(), predicate.get()};
+
+    auto aggregate = [&](auto&& update) {
+        auto state = ManagedAggrState::create(ctx, func);
+        update(state->state());
+        auto result = ColumnHelper::create_column(array_int_type, true);
+        func->finalize_to_column(ctx, state->state(), result.get());
+        return result->debug_item(0);
+    };
+
+    ASSERT_EQ("[1,NULL]", aggregate([&](AggDataPtr state) {
+                  if_func.update_batch_single_state(ctx, values->size(), columns, state);
+              }));
+    ASSERT_EQ("[1,NULL]", aggregate([&](AggDataPtr state) {
+                  AggDataPtr states[] = {state, state, state, state};
+                  if_func.update_batch(ctx, values->size(), 0, columns, states);
+              }));
+    // The selection also skips row 2.
+    ASSERT_EQ("[1]", aggregate([&](AggDataPtr state) {
+                  AggDataPtr states[] = {state, state, state, state};
+                  Filter selection = {0, 0, 1, 0};
+                  if_func.update_batch_selectively(ctx, values->size(), 0, columns, states, selection);
+              }));
+}
+
+// Runs AggStateIf over one chunk through every update interface and through streaming pre-aggregation + merge, and
+// checks that each gives the expected finalized result.
+static void check_agg_state_if_paths(const std::string& name, const TypeDescriptor& ret_type,
+                                     const std::vector<TypeDescriptor>& arg_types, const TypeDescriptor& inter_type,
+                                     const Columns& args, const ColumnPtr& predicate, const std::string& expected) {
+    SCOPED_TRACE(name);
+    auto utils = std::make_unique<FunctionUtils>(nullptr, ret_type, arg_types);
+    auto* ctx = utils->get_fn_ctx();
+    AggStateDesc desc(name, ret_type, arg_types, true, 7);
+    const AggregateFunction* func = get_aggregate_function(desc);
+    ASSERT_NE(func, nullptr);
+    AggStateIf if_func(desc, func);
+
+    const size_t num_rows = args[0]->size();
+    std::vector<const Column*> columns;
+    for (const auto& arg : args) {
+        columns.push_back(arg.get());
+    }
+    columns.push_back(predicate.get());
+
+    auto aggregate = [&](auto&& update) {
+        auto state = ManagedAggrState::create(ctx, func);
+        update(state->state());
+        auto result = ColumnHelper::create_column(ret_type, true);
+        if_func.finalize_to_column(ctx, state->state(), result.get());
+        return result->debug_item(0);
+    };
+    std::vector<AggDataPtr> states(num_rows);
+    auto same_state = [&](AggDataPtr state) {
+        std::fill(states.begin(), states.end(), state);
+        return states.data();
+    };
+
+    EXPECT_EQ(expected, aggregate([&](AggDataPtr state) {
+                  if_func.update_batch_single_state(ctx, num_rows, columns.data(), state);
+              }));
+    EXPECT_EQ(expected, aggregate([&](AggDataPtr state) {
+                  if_func.update_batch(ctx, num_rows, 0, columns.data(), same_state(state));
+              }));
+    Filter selection(num_rows, 0);
+    EXPECT_EQ(expected, aggregate([&](AggDataPtr state) {
+                  if_func.update_batch_selectively(ctx, num_rows, 0, columns.data(), same_state(state), selection);
+              }));
+    // Pre-aggregation into a hash table, then the merge of the serialized state.
+    EXPECT_EQ(expected, aggregate([&](AggDataPtr state) {
+                  auto partial = ManagedAggrState::create(ctx, func);
+                  if_func.update_batch_single_state(ctx, num_rows, columns.data(), partial->state());
+                  MutableColumnPtr serialized = ColumnHelper::create_column(inter_type, true);
+                  if_func.serialize_to_column(ctx, partial->state(), serialized.get());
+                  if_func.merge_batch_single_state(ctx, state, serialized.get(), 0, 1);
+              }));
+    // Streaming pre-aggregation, then the merge of its intermediate states.
+    EXPECT_EQ(expected, aggregate([&](AggDataPtr state) {
+                  MutableColumnPtr serialized = ColumnHelper::create_column(inter_type, true);
+                  Columns srcs(args.begin(), args.end());
+                  srcs.push_back(predicate);
+                  if_func.convert_to_serialize_format(ctx, srcs, num_rows, serialized);
+                  ASSERT_EQ(num_rows, serialized->size());
+                  if_func.merge_batch_single_state(ctx, state, serialized.get(), 0, num_rows);
+              }));
+}
+
+static ColumnPtr build_predicate(const std::vector<uint8_t>& values, const std::vector<uint8_t>& nulls) {
+    auto data = BooleanColumn::create();
+    for (uint8_t value : values) {
+        data->append(value);
+    }
+    if (nulls.empty()) {
+        return data;
+    }
+    auto null_column = NullColumn::create();
+    for (uint8_t null : nulls) {
+        null_column->append(null);
+    }
+    return NullableColumn::create(std::move(data), std::move(null_column));
+}
+
+// count merges its intermediate counts whatever their NULL flags, so streaming pre-aggregation must give a rejected
+// row a count of 0.
+TEST_F(AggStateFunctionsTest, test_agg_state_if_count_streaming) {
+    const std::vector<TypeDescriptor> arg_types{TYPE_TINYINT_DESC};
+    auto utils = std::make_unique<FunctionUtils>(nullptr, TYPE_BIGINT_DESC, arg_types);
+    auto* ctx = utils->get_fn_ctx();
+    for (bool nullable : {false, true}) {
+        AggStateDesc desc("count", TYPE_BIGINT_DESC, arg_types, nullable, 7);
+        const AggregateFunction* func = get_aggregate_function(desc);
+        ASSERT_NE(func, nullptr);
+        AggStateIf if_func(desc, func);
+        const size_t num_rows = 6;
+        Columns srcs{ColumnHelper::create_const_column<TYPE_TINYINT>(1, num_rows),
+                     build_predicate({1, 0, 1, 1, 0, 1}, {0, 0, 0, 1, 0, 0})};
+        MutableColumnPtr serialized = Int64Column::create();
+        if_func.convert_to_serialize_format(ctx, srcs, num_rows, serialized);
+        ASSERT_EQ(num_rows, serialized->size());
+        auto state = ManagedAggrState::create(ctx, func);
+        if_func.merge_batch_single_state(ctx, state->state(), serialized.get(), 0, num_rows);
+        auto result = Int64Column::create();
+        if_func.finalize_to_column(ctx, state->state(), result.get());
+        EXPECT_EQ("3", result->debug_item(0));
+    }
+}
+
+// sum skips NULL rows, so AggStateIf keeps its batch interfaces by making the argument NULL in the rejected rows.
+TEST_F(AggStateFunctionsTest, test_agg_state_if_null_skipping_aggregate) {
+    const std::vector<TypeDescriptor> args{TYPE_BIGINT_DESC};
+    ColumnPtr values = ColumnTestHelper::build_nullable_column<int64_t>({1, 2, 0, 4, 8, 16}, {0, 0, 1, 0, 0, 0});
+    // Row 1 is false, row 2 passes with a NULL value, row 3's predicate is NULL.
+    ColumnPtr predicate = build_predicate({1, 0, 1, 1, 1, 1}, {0, 0, 0, 1, 0, 0});
+    check_agg_state_if_paths("sum", TYPE_BIGINT_DESC, args, TYPE_BIGINT_DESC, {values}, predicate, "25");
+
+    ColumnPtr not_null_values = ColumnTestHelper::build_column<int64_t>({1, 2, 3, 4, 8, 16});
+    check_agg_state_if_paths("sum", TYPE_BIGINT_DESC, args, TYPE_BIGINT_DESC, {not_null_values}, predicate, "28");
+    // Every row passes, then none does.
+    check_agg_state_if_paths("sum", TYPE_BIGINT_DESC, args, TYPE_BIGINT_DESC, {values},
+                             build_predicate({1, 1, 1, 1, 1, 1}, {}), "31");
+    check_agg_state_if_paths("sum", TYPE_BIGINT_DESC, args, TYPE_BIGINT_DESC, {values},
+                             build_predicate({0, 0, 0, 0, 0, 0}, {}), "NULL");
+    // A literal NULL predicate is a const column whose data column isn't BOOLEAN.
+    check_agg_state_if_paths("sum", TYPE_BIGINT_DESC, args, TYPE_BIGINT_DESC, {values},
+                             ColumnHelper::create_const_null_column(values->size()), "NULL");
+    check_agg_state_if_paths("sum", TYPE_BIGINT_DESC, args, TYPE_BIGINT_DESC, {values},
+                             ColumnHelper::create_const_column<TYPE_BOOLEAN>(1, values->size()), "31");
+
+    // bool_or has no nullable wrapper, and its streaming intermediate is the input column itself.
+    ColumnPtr flags = ColumnTestHelper::build_column<uint8_t>({0, 1, 0, 0, 0, 0});
+    check_agg_state_if_paths("bool_or", TYPE_BOOLEAN_DESC, {TYPE_BOOLEAN_DESC}, TYPE_BOOLEAN_DESC, {flags}, predicate,
+                             "0");
+    check_agg_state_if_paths("bool_or", TYPE_BOOLEAN_DESC, {TYPE_BOOLEAN_DESC}, TYPE_BOOLEAN_DESC, {flags},
+                             build_predicate({1, 1, 1, 1, 1, 1}, {}), "1");
+}
+
+// array_agg_distinct keeps NULL rows, and its merge takes a NULL intermediate as a NULL value: a group no row reaches
+// must give an empty array, however it is aggregated, and not one with a NULL.
+TEST_F(AggStateFunctionsTest, test_agg_state_if_null_value_aggregate) {
+    const std::vector<TypeDescriptor> args{TYPE_BIGINT_DESC};
+    const TypeDescriptor array_type = TypeDescriptor::create_array_type(TYPE_BIGINT_DESC);
+    ColumnPtr values = ColumnTestHelper::build_nullable_column<int64_t>({5, 5, 0, 7}, {0, 0, 1, 0});
+    check_agg_state_if_paths("array_agg_distinct", array_type, args, array_type, {values},
+                             build_predicate({1, 1, 0, 0}, {}), "[5]");
+    check_agg_state_if_paths("array_agg_distinct", array_type, args, array_type, {values},
+                             build_predicate({0, 0, 1, 0}, {}), "[NULL]");
+    check_agg_state_if_paths("array_agg_distinct", array_type, args, array_type, {values},
+                             build_predicate({0, 0, 0, 0}, {}), "[]");
+    check_agg_state_if_paths("array_agg_distinct", array_type, args, array_type, {values},
+                             ColumnHelper::create_const_null_column(values->size()), "[]");
+}
+
+// max_by ranks a row whose value is NULL, and array_agg keeps NULL elements: AggStateIf must skip the rejected rows
+// instead of making the first argument NULL. In streaming pre-aggregation, max_by gives a rejected row a NULL key and
+// array_agg gives it empty arrays.
+TEST_F(AggStateFunctionsTest, test_agg_state_if_null_keeping_aggregate) {
+    const TypeDescriptor varchar_type = TypeDescriptor::create_varchar_type(10);
+    const std::vector<TypeDescriptor> max_by_args{varchar_type, TYPE_BIGINT_DESC};
+    const TypeDescriptor varbinary_type = TypeDescriptor::create_varbinary_type(64);
+    ColumnPtr names = ColumnTestHelper::build_nullable_column<Slice>({"a", "", "c", "d", "e"}, {0, 1, 0, 0, 0});
+    ColumnPtr keys = ColumnTestHelper::build_column<int64_t>({1, 9, 3, 2, 7});
+    // Rows 1 (the largest key, NULL value) and 4 are rejected.
+    ColumnPtr predicate = build_predicate({1, 0, 1, 1, 1}, {0, 0, 0, 0, 1});
+    check_agg_state_if_paths("max_by_v2", varchar_type, max_by_args, varbinary_type, {names, keys}, predicate, "'c'");
+    check_agg_state_if_paths("max_by_v2", varchar_type, max_by_args, varbinary_type, {names, keys},
+                             build_predicate({0, 1, 0, 0, 0}, {}), "NULL");
+    check_agg_state_if_paths("max_by_v2", varchar_type, max_by_args, varbinary_type, {names, keys},
+                             build_predicate({0, 0, 0, 0, 0}, {}), "NULL");
+    check_agg_state_if_paths("max_by_v2", varchar_type, max_by_args, varbinary_type, {names, keys},
+                             ColumnHelper::create_const_null_column(names->size()), "NULL");
+    // A string key, NULL in a passing row.
+    ColumnPtr numbers = ColumnTestHelper::build_column<int64_t>({10, 20, 30, 40, 50});
+    ColumnPtr names_as_keys = ColumnTestHelper::build_nullable_column<Slice>({"b", "z", "c", "", "y"}, {0, 0, 0, 1, 0});
+    check_agg_state_if_paths("max_by_v2", TYPE_BIGINT_DESC, {TYPE_BIGINT_DESC, varchar_type}, varbinary_type,
+                             {numbers, names_as_keys}, predicate, "30");
+
+    const TypeDescriptor array_int_type = TypeDescriptor::create_array_type(TYPE_INT_DESC);
+    const TypeDescriptor array_agg_inter = TypeDescriptor::create_struct_type({"f0"}, {array_int_type});
+    ColumnPtr values = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 0, 4, 5}, {0, 0, 1, 0, 0});
+    check_agg_state_if_paths("array_agg", array_int_type, {TYPE_INT_DESC}, array_agg_inter, {values}, predicate,
+                             "[1,NULL,4]");
+    check_agg_state_if_paths("array_agg", array_int_type, {TYPE_INT_DESC}, array_agg_inter,
+                             {ColumnHelper::create_const_column<TYPE_INT>(7, values->size())}, predicate, "[7,7,7]");
+    check_agg_state_if_paths("array_agg", array_int_type, {TYPE_INT_DESC}, array_agg_inter,
+                             {ColumnHelper::create_const_null_column(values->size())}, predicate, "[NULL,NULL,NULL]");
+}
+
 } // namespace starrocks

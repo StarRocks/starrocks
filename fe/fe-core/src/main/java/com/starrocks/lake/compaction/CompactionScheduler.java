@@ -134,12 +134,7 @@ public class CompactionScheduler extends Daemon {
             Map.Entry<PartitionIdentifier, CompactionJob> entry = iterator.next();
             PartitionIdentifier partition = entry.getKey();
 
-            // Make sure all running compactions' priority is reset
             PartitionStatistics statistics = compactionManager.getStatistics(partition);
-            if (statistics != null && statistics.getPriority() != PartitionStatistics.CompactionPriority.DEFAULT) {
-                statistics.resetPriority();
-            }
-
             CompactionJob job = entry.getValue();
             if (!job.transactionHasCommitted()) {
                 String errorMsg = null;
@@ -173,8 +168,8 @@ public class CompactionScheduler extends Daemon {
                     // finished — the best-effort abort RPC may have been lost. Abort the transaction here so a
                     // waiter does not block on the still-running compaction. getResult() is re-read after the
                     // isAborted() check because the task may have finished since taskResult was first sampled;
-                    // if so this branch is skipped and the next cycle commits/fails it normally (an
-                    // ALL_SUCCESS aborted job must still commit and cross-publish, not be discarded). This
+                    // if so this branch is skipped and the next cycle commits/fails it normally (committing an
+                    // ALL_SUCCESS aborted job only saves its work, discarding it would be safe too). This
                     // abort runs on the scheduler thread — the same thread that commits compaction txns — so
                     // it adds no new commit-vs-abort interleaving. The BE/CN task output is orphaned and
                     // reclaimed by vacuum.
@@ -272,6 +267,9 @@ public class CompactionScheduler extends Daemon {
             }
             info.taskRunning += job.getNumTabletCompactionTasks();
             runningCompactions.put(partitionStatisticsSnapshot.getPartition(), job);
+            // The job serves the request it started with. A request made later waits until this job finishes.
+            compactionManager.resetPriority(partitionStatisticsSnapshot.getPartition(),
+                    partitionStatisticsSnapshot.getPriority());
             if (MetricRepo.hasInit) {
                 // Feed the partition's MAX tablet score because the trigger logic itself selects
                 // partitions by max score, so this metric reflects the same criterion. Rounded to
@@ -412,14 +410,14 @@ public class CompactionScheduler extends Daemon {
             boolean reshardUnshare = isPartitionResharding && partition.isUnsharing() && table.isFileBundling();
             boolean compactUnshare = TabletReshardUtils.compactUnsharesSharedFiles(table);
             if (unshare && !reshardUnshare && !compactUnshare) {
-                // Clear the marker before dropping the request. Priority is otherwise only reset for
-                // partitions that made it into runningCompactions, and this one never will -- while
+                // Clear the marker before dropping the request. Priority is otherwise only reset when
+                // a compaction starts, and this one never will -- while
                 // the retained priority would route every retry back here as UNSHARE, so the partition
                 // would be refused on each retry and its ordinary compaction would never resume.
                 // Reachable across a leader switch: a new leader can retrigger
                 // UNSHARE while the committed transaction is still becoming visible, and the cutover
                 // returns the table to NORMAL before this request is served.
-                compactionManager.resetPriority(partitionIdentifier);
+                compactionManager.resetPriority(partitionIdentifier, PartitionStatistics.CompactionPriority.UNSHARE);
                 compactionManager.enableCompactionAfter(partitionIdentifier,
                         Config.lake_compaction_interval_ms_on_failure);
                 LOG.warn("Ignore stale UNSHARE compaction request for partition {}", partitionIdentifier);
@@ -453,7 +451,9 @@ public class CompactionScheduler extends Daemon {
         }
 
         long nextCompactionInterval = Config.lake_compaction_interval_ms_on_success;
-        boolean allowPartialSuccess = !unshare && Config.lake_compaction_allow_partial_success;
+        // With file bundling an UNSHARE rewrites every tablet of the partition or none. Without it, only COMPACT asks for
+        // UNSHARE, and each tablet it rewrites counts on its own.
+        boolean allowPartialSuccess = !(unshare && table.isFileBundling()) && Config.lake_compaction_allow_partial_success;
         CompactionJob job = new CompactionJob(db, table, partition, txnId, allowPartialSuccess,
                                               info.computeResource, info.warehouseName,
                                               partitionStatisticsSnapshot.getCompactionScore(), unshare);
@@ -777,15 +777,15 @@ public class CompactionScheduler extends Daemon {
      *
      * <p>For a compaction on a physical partition in {@code abortPartitionIds} (a subset of
      * {@code includePartitionIds}, e.g. the partitions where a split job really split a tablet), an
-     * uncommitted pre-reshard compaction is aborted (it is dropped when it is cross-published to the
-     * child tablets anyway, so aborting loses nothing). An already-committed compaction has taken a
+     * uncommitted pre-reshard compaction is aborted: the cross-publish drops it for every tablet that is
+     * split or merged, and keeps it only for a tablet left in place. An already-committed compaction has taken a
      * partition version and must still publish so its version cross-publishes onto the child tablets,
      * hence it is left running for the previous-transactions wait to drain.
      *
      * <p>A compaction on a partition in {@code includePartitionIds} but NOT in {@code abortPartitionIds}
      * is left running and its txn id is not returned, so the previous-transactions wait drains it. A
-     * caller leaves out a partition whose compaction stays valid through the reshard, such as one where
-     * every tablet was kept as an identical tablet: the compaction commits against the indexes it
+     * caller leaves out a partition whose compaction is worth keeping through the reshard, because all or
+     * some of its tablets were kept as identical tablets: the compaction commits against the indexes it
      * registered when it began and publishes onto the identical tablets.
      *
      * <p>A compaction on a partition NOT in {@code includePartitionIds} is unaffected by the reshard: it

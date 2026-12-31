@@ -58,6 +58,15 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonPreProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.LoadJobSourceTypePB;
+import com.starrocks.persist.proto.LoadedTableIndexesPB;
+import com.starrocks.persist.proto.TransactionLoadIdPB;
+import com.starrocks.persist.proto.TransactionLoadIdsPB;
+import com.starrocks.persist.proto.TransactionStatePB;
+import com.starrocks.persist.proto.TxnCoordinatorPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.FrontendOptions;
@@ -80,6 +89,8 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -89,6 +100,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
 
@@ -240,6 +252,29 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
         @Override
         public String toString() {
             return sourceType.toString() + ": " + ip;
+        }
+
+        public TxnCoordinatorPB toProto() {
+            TxnCoordinatorPB.Builder builder = TxnCoordinatorPB.newBuilder();
+            if (sourceType != null) {
+                builder.setSourceType(ProtoEnums.toProto(sourceType, TxnCoordinatorPB.TxnSourceType.class));
+            }
+            if (ip != null) {
+                builder.setIp(ip);
+            }
+            return builder.build();
+        }
+
+        public static TxnCoordinator fromProto(TxnCoordinatorPB pb) {
+            TxnCoordinator value = new TxnCoordinator();
+            if (pb.hasSourceType()) {
+                value.sourceType = ProtoEnums.fromProto(pb.getSourceType(), pb.getSourceTypeValue(),
+                        TxnSourceType.class, value.sourceType);
+            }
+            if (pb.hasIp()) {
+                value.ip = pb.getIp();
+            }
+            return value;
         }
     }
 
@@ -1839,5 +1874,202 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
                     + " its txn logs cannot be found and its publish fails. ADMIN SKIP COMMITTED TRANSACTION {}"
                     + " unblocks the partitions it writes, without its data.", transactionId, transactionId);
         }
+    }
+
+    public TransactionStatePB toProto() {
+        TransactionStatePB.Builder builder = TransactionStatePB.newBuilder();
+        builder.setDbId(dbId);
+        if (tableIdList != null) {
+            builder.setTableIdList(ProtoLists.int64List(tableIdList));
+        }
+        builder.setTransactionId(transactionId);
+        if (label != null) {
+            builder.setLabel(label);
+        }
+        ProtoMaps.forEachNonNull(idToTableCommitInfos, (tableId, info) -> builder.addTableCommitInfos(info.toProto()));
+        if (txnCoordinator != null) {
+            builder.setTxnCoordinator(txnCoordinator.toProto());
+        }
+        if (transactionStatus != null) {
+            builder.setTransactionStatus(ProtoEnums.toProto(transactionStatus, TransactionStatePB.TransactionStatus.class));
+        }
+        if (sourceType != null) {
+            builder.setSourceType(ProtoEnums.toProto(sourceType, LoadJobSourceTypePB.class, "LOAD_JOB_SOURCE_TYPE_"));
+        }
+        builder.setPrepareTime(prepareTime);
+        builder.setPreparedTime(preparedTime);
+        builder.setCommitTime(commitTime);
+        builder.setFinishTime(finishTime);
+        if (reason != null) {
+            builder.setReason(reason);
+        }
+        builder.setGlobalTransactionId(globalTransactionId);
+        builder.setNewFinish(newFinish);
+        if (finishState != null) {
+            builder.setFinishState(finishState.toProto());
+        }
+        if (errorReplicas != null) {
+            builder.setErrorReplicas(ProtoLists.int64List(errorReplicas));
+        }
+        if (unknownReplicas != null) {
+            builder.setUnknownReplicas(ProtoLists.int64List(unknownReplicas));
+        }
+        builder.setUseCombinedTxnLog(useCombinedTxnLog);
+        builder.setIsNoOpPublish(isNoOpPublish);
+        if (noOpPublishReason != null) {
+            builder.setNoOpPublishReason(noOpPublishReason);
+        }
+        if (loadIds != null) {
+            builder.setLoadIds(TransactionLoadIdsPB.newBuilder().addAllValues(loadIds.stream().filter(Objects::nonNull)
+                    .map(TransactionState::loadIdToProto).collect(Collectors.toList())).build());
+        }
+        long legacyCallbackId = callbackId;
+        if (legacyCallbackId == -1 && callbackIdList != null) {
+            legacyCallbackId = callbackIdList.stream().filter(Objects::nonNull).findFirst().orElse(legacyCallbackId);
+        }
+        builder.setCallbackId(legacyCallbackId);
+        if (callbackIdList != null) {
+            builder.setCallbackIdList(ProtoLists.int64List(callbackIdList));
+        }
+        builder.setTimeoutMs(timeoutMs);
+        builder.setPreparedTimeoutMs(preparedTimeoutMs);
+        if (txnCommitAttachment != null) {
+            builder.setTxnCommitAttachment(txnCommitAttachment.toProto());
+        }
+        builder.setWarehouseId(warehouseId);
+        if (computeResource != null) {
+            builder.setComputeResource(computeResource.toProto());
+        }
+        ProtoMaps.forEachNonNull(loadedTblPartitionIndexes, (tableId, partitions) -> {
+            LoadedTableIndexesPB.Builder indexes = LoadedTableIndexesPB.newBuilder().setTableId(tableId);
+            ProtoMaps.forEachNonNull(partitions, (partitionId, ids) -> indexes.putPartitionIndexes(partitionId,
+                    ProtoLists.int64List(ids)));
+            builder.addLoadedTableIndexes(indexes);
+        });
+        return builder.build();
+    }
+
+    public static TransactionState fromProto(TransactionStatePB pb) {
+        Preconditions.checkArgument(pb.hasTransactionStatus(), "missing status for transaction %s", pb.getTransactionId());
+        TransactionState value = new TransactionState();
+        if (pb.hasDbId()) {
+            value.dbId = pb.getDbId();
+        }
+        if (pb.hasTableIdList()) {
+            value.tableIdList = new ArrayList<>(pb.getTableIdList().getValuesList());
+        }
+        if (pb.hasTransactionId()) {
+            value.transactionId = pb.getTransactionId();
+        }
+        if (pb.hasLabel()) {
+            value.label = pb.getLabel();
+        }
+        pb.getTableCommitInfosList().forEach(info -> value.idToTableCommitInfos.put(
+                info.getTableId(), TableCommitInfo.fromProto(info)));
+        if (pb.hasTxnCoordinator()) {
+            TxnCoordinator coordinator = TxnCoordinator.fromProto(pb.getTxnCoordinator());
+            if (coordinator.sourceType != null) {
+                value.txnCoordinator = coordinator;
+            } else {
+                LOG.warn("Keeping the default coordinator for transaction {} with an unknown coordinator type in image",
+                        value.transactionId);
+            }
+        }
+        value.transactionStatus = ProtoEnums.fromProto(pb.getTransactionStatus(), pb.getTransactionStatusValue(),
+                TransactionStatus.class, TransactionStatus.UNKNOWN);
+        if (pb.hasSourceType()) {
+            LoadJobSourceType type = ProtoEnums.fromProto(pb.getSourceType(), pb.getSourceTypeValue(),
+                    LoadJobSourceType.class, "LOAD_JOB_SOURCE_TYPE_", null);
+            if (type != null) {
+                value.sourceType = type;
+            } else if (!value.transactionStatus.isFinalStatus()) {
+                // A future source can require a different publish protocol.
+                value.transactionStatus = TransactionStatus.UNKNOWN;
+            }
+        }
+        if (pb.hasPrepareTime()) {
+            value.prepareTime = pb.getPrepareTime();
+        }
+        if (pb.hasPreparedTime()) {
+            value.preparedTime = pb.getPreparedTime();
+        }
+        if (pb.hasCommitTime()) {
+            value.commitTime = pb.getCommitTime();
+        }
+        if (pb.hasFinishTime()) {
+            value.finishTime = pb.getFinishTime();
+        }
+        if (pb.hasReason()) {
+            value.reason = pb.getReason();
+        }
+        if (pb.hasGlobalTransactionId()) {
+            value.globalTransactionId = pb.getGlobalTransactionId();
+        }
+        if (pb.hasNewFinish()) {
+            value.newFinish = pb.getNewFinish();
+        }
+        if (pb.hasFinishState()) {
+            value.finishState = TxnFinishState.fromProto(pb.getFinishState());
+        }
+        if (pb.hasErrorReplicas()) {
+            value.errorReplicas = new HashSet<>(pb.getErrorReplicas().getValuesList());
+        }
+        if (pb.hasUnknownReplicas()) {
+            value.unknownReplicas = new HashSet<>(pb.getUnknownReplicas().getValuesList());
+        }
+        if (pb.hasUseCombinedTxnLog()) {
+            value.useCombinedTxnLog = pb.getUseCombinedTxnLog();
+        }
+        if (pb.hasIsNoOpPublish()) {
+            value.isNoOpPublish = pb.getIsNoOpPublish();
+        }
+        if (pb.hasNoOpPublishReason()) {
+            value.noOpPublishReason = pb.getNoOpPublishReason();
+        }
+        if (pb.hasLoadIds()) {
+            value.loadIds = pb.getLoadIds().getValuesList().stream()
+                    .map(TransactionState::loadIdFromProto).collect(Collectors.toList());
+        }
+        if (pb.hasCallbackId()) {
+            value.callbackId = pb.getCallbackId();
+        }
+        if (pb.hasCallbackIdList()) {
+            value.callbackIdList = new ArrayList<>(pb.getCallbackIdList().getValuesList());
+        }
+        if (pb.hasTimeoutMs()) {
+            value.timeoutMs = pb.getTimeoutMs();
+        }
+        if (pb.hasPreparedTimeoutMs()) {
+            value.preparedTimeoutMs = pb.getPreparedTimeoutMs();
+        }
+        if (pb.hasTxnCommitAttachment()) {
+            value.txnCommitAttachment = TxnCommitAttachment.fromProto(pb.getTxnCommitAttachment());
+        }
+        if (pb.hasWarehouseId()) {
+            value.warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasComputeResource()) {
+            value.computeResource = ComputeResource.fromProto(pb.getComputeResource());
+        }
+        pb.getLoadedTableIndexesList().forEach(indexes -> {
+            Map<Long, List<Long>> partitions = new HashMap<>();
+            indexes.getPartitionIndexesMap().forEach((id, ids) -> partitions.put(id, new ArrayList<>(ids.getValuesList())));
+            value.loadedTblPartitionIndexes.put(indexes.getTableId(), partitions);
+        });
+        if (value.transactionStatus == TransactionStatus.COMMITTED && value.hasLostLoadIds()
+                && !GlobalStateMgr.isCheckpointThread()) {
+            LOG.warn("Transaction {} was committed by an FE that persisted the load ids of its statements as 0, so"
+                    + " its txn logs cannot be found and its publish fails. ADMIN SKIP COMMITTED TRANSACTION {}"
+                    + " unblocks the partitions it writes, without its data.", value.transactionId, value.transactionId);
+        }
+        return value;
+    }
+
+    private static TransactionLoadIdPB loadIdToProto(LoadId id) {
+        return TransactionLoadIdPB.newBuilder().setHi(id.hi).setLo(id.lo).build();
+    }
+
+    private static LoadId loadIdFromProto(TransactionLoadIdPB pb) {
+        return new LoadId(pb.getHi(), pb.getLo());
     }
 }

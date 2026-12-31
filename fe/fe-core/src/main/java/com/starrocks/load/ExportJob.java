@@ -70,6 +70,10 @@ import com.starrocks.fs.HdfsUtil;
 import com.starrocks.persist.BrokerPropertiesPersistInfo;
 import com.starrocks.persist.TableRefPersist;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.ExportJobPB;
 import com.starrocks.planner.DataPartition;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.ExportSink;
@@ -118,6 +122,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -1179,5 +1184,128 @@ public class ExportJob implements Writable, GsonPostProcessable {
         public String toString() {
             return NetUtils.getHostPortInAccessibleFormat(hostname, port);
         }
+    }
+
+    /** What a loaded job derives from its persisted fields: the query id and the exported table, and that it is a replay. */
+    private void rebuildTransientState(GlobalStateMgr stateMgr) {
+        if (!Strings.isNullOrEmpty(queryIdString)) {
+            queryId = UUID.fromString(queryIdString);
+        }
+        isReplayed = true;
+        Database db = null;
+        if (stateMgr.getLocalMetastore() != null) {
+            db = stateMgr.getLocalMetastore().getDb(dbId);
+        }
+        if (db != null) {
+            exportTable = stateMgr.getLocalMetastore().getTable(db.getId(), tableId);
+        }
+    }
+
+    /** Image v3 form: the persisted fields of the job, one to one. */
+    public ExportJobPB toProto() {
+        ExportJobPB.Builder builder = ExportJobPB.newBuilder()
+                .setId(id)
+                .setDbId(dbId)
+                .setTableId(tableId)
+                .setWithHeader(withHeader)
+                .setCreateTimeMs(createTimeMs)
+                .setStartTimeMs(startTimeMs)
+                .setFinishTimeMs(finishTimeMs)
+                .setProgress(progress)
+                .setWarehouseId(warehouseId);
+        if (queryIdString != null) {
+            builder.setQueryId(queryIdString);
+        }
+        if (brokerPersistInfo != null) {
+            builder.setBroker(brokerPersistInfo.toProto());
+        }
+        if (exportPath != null) {
+            builder.setExportPath(exportPath);
+        }
+        if (columnSeparator != null) {
+            builder.setColumnSeparator(columnSeparator);
+        }
+        if (rowDelimiter != null) {
+            builder.setRowDelimiter(rowDelimiter);
+        }
+        if (properties != null) {
+            builder.setProperties(ProtoMaps.toStringMapProto(properties));
+        }
+        if (partitions != null) {
+            builder.setPartitions(ProtoLists.stringList(partitions));
+        }
+        if (tableName != null) {
+            builder.setTableName(tableName.toProto());
+        }
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, ExportJobPB.State.class));
+        }
+        if (failMsg != null) {
+            builder.setFailMsg(failMsg.toProto());
+        }
+        return builder.build();
+    }
+
+    public static ExportJob fromProto(ExportJobPB pb) {
+        return fromProto(pb, GlobalStateMgr.getCurrentState());
+    }
+
+    // Resolve table references against the metadata state that is loading the image.
+    static ExportJob fromProto(ExportJobPB pb, GlobalStateMgr stateMgr) {
+        // The same constructor GSON uses; a field the message does not carry keeps the constructor's default, as a
+        // missing JSON member does.
+        ExportJob job = new ExportJob();
+        job.id = pb.getId();
+        if (pb.hasQueryId()) {
+            job.queryIdString = pb.getQueryId();
+        }
+        job.dbId = pb.getDbId();
+        job.tableId = pb.getTableId();
+        if (pb.hasBroker()) {
+            job.brokerPersistInfo = BrokerPropertiesPersistInfo.fromProto(pb.getBroker());
+        }
+        if (pb.hasExportPath()) {
+            job.exportPath = pb.getExportPath();
+        }
+        if (pb.hasColumnSeparator()) {
+            job.columnSeparator = pb.getColumnSeparator();
+        }
+        if (pb.hasRowDelimiter()) {
+            job.rowDelimiter = pb.getRowDelimiter();
+        }
+        if (pb.hasWithHeader()) {
+            job.withHeader = pb.getWithHeader();
+        }
+        if (pb.hasProperties()) {
+            job.properties = ProtoMaps.fromStringMapProto(pb.getProperties());
+        }
+        if (pb.hasPartitions()) {
+            job.partitions = new ArrayList<>(pb.getPartitions().getValuesList());
+        }
+        if (pb.hasTableName()) {
+            job.tableName = TableName.fromProto(pb.getTableName());
+        }
+        Preconditions.checkArgument(pb.hasState(), "Missing state for export job %s", job.id);
+        job.state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(), JobState.class, JobState.CANCELLED);
+        if (pb.hasCreateTimeMs()) {
+            job.createTimeMs = pb.getCreateTimeMs();
+        }
+        if (pb.hasStartTimeMs()) {
+            job.startTimeMs = pb.getStartTimeMs();
+        }
+        if (pb.hasFinishTimeMs()) {
+            job.finishTimeMs = pb.getFinishTimeMs();
+        }
+        if (pb.hasProgress()) {
+            job.progress = pb.getProgress();
+        }
+        if (pb.hasFailMsg()) {
+            job.failMsg = ExportFailMsg.fromProto(pb.getFailMsg());
+        }
+        if (pb.hasWarehouseId()) {
+            job.warehouseId = pb.getWarehouseId();
+        }
+        job.rebuildTransientState(stateMgr);
+        return job;
     }
 }

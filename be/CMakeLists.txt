@@ -211,9 +211,10 @@ option(WITH_GLIBC_COMPAT "Build starrocks_be with the glibc compatibility shim, 
 option(WITH_CONNECTOR_BENCHMARK "Build the benchgen-backed benchmark connector" ON)
 option(WITH_CONNECTOR_ELASTICSEARCH "Build the Elasticsearch connector" ON)
 option(WITH_CONNECTOR_JDBC "Build the JDBC connector" ON)
-option(WITH_CONNECTOR_KUDU "Build Kudu catalog support" ON)
+option(WITH_CONNECTOR_KUDU "Build Kudu catalog support" OFF)
 option(WITH_CONNECTOR_MYSQL "Build the MySQL connector" ON)
-option(WITH_CONNECTOR_LANCE "Enable the Lance reader (requires the Lance thirdparty package)" OFF)
+option(WITH_CONNECTOR_LANCE "Enable the Lance connector (requires the Lance thirdparty package)" OFF)
+option(WITH_WASM_UDF "Enable WebAssembly UDFs (requires the wasmtime thirdparty package)" OFF)
 
 option(USE_STAROS "Use StarOS to manager tablet info" OFF)
 
@@ -262,6 +263,10 @@ endif()
 
 if (APPLE AND WITH_CONNECTOR_LANCE)
     message(FATAL_ERROR "Lance is supported only on Linux (x86_64/ARM64, glibc >= 2.17)")
+endif()
+
+if (APPLE AND WITH_WASM_UDF)
+    message(FATAL_ERROR "WebAssembly UDFs are supported only on Linux (x86_64/ARM64, glibc >= 2.17)")
 endif()
 
 # Check gcc
@@ -448,6 +453,11 @@ if (STARROCKS_JIT_ENABLE)
     set(CXX_GCC_FLAGS "${CXX_GCC_FLAGS} -DSTARROCKS_JIT_ENABLE")
 endif()
 
+if (WITH_WASM_UDF)
+    message(STATUS "Enable WebAssembly UDFs")
+    set(CXX_GCC_FLAGS "${CXX_GCC_FLAGS} -DSTARROCKS_WITH_WASM_UDF")
+endif()
+
 # For any gcc builds:
 #   -g: Enable symbols for profiler tools
 #   -Wno-unused-local-typedefs: Do not warn for local typedefs that are unused.
@@ -591,6 +601,7 @@ set (DIRECT_CONNECTOR_LINK_LIBS
     ConnectorFile
     ConnectorHive
     ConnectorIceberg
+    ConnectorDeltaLake
     ConnectorCacheStats
 )
 if (WITH_CONNECTOR_BENCHMARK)
@@ -604,6 +615,9 @@ if (WITH_CONNECTOR_JDBC)
 endif()
 if (WITH_CONNECTOR_MYSQL)
     list(APPEND DIRECT_CONNECTOR_LINK_LIBS ConnectorMySQL)
+endif()
+if (WITH_CONNECTOR_LANCE)
+    list(APPEND DIRECT_CONNECTOR_LINK_LIBS ConnectorLance)
 endif()
 
 # Set starrocks libraries
@@ -892,12 +906,15 @@ if (APPLE)
     set(WRAP_FORCE_UNDEFINED_FLAGS "")
 else()
     set(WRAP_LINKER_FLAGS "-Wl,-wrap,__cxa_throw -Wl,-wrap,__floattidf")
-    # -wrap adds the __wrap_* reference as a WEAK undefined symbol, and a weak reference never
-    # pulls the defining member out of a static archive. Without this, a binary that links
-    # Runtime as an archive can end up with __wrap___cxa_throw resolved to address 0, and then
-    # every throw from its own objects jumps to null. Force the reference so the definition in
-    # runtime/exception_stack.cpp is always linked. Only valid where Runtime is on the link line.
-    set(WRAP_FORCE_UNDEFINED_FLAGS "-Wl,-u,__wrap___cxa_throw")
+    # The __wrap_* reference that -wrap adds can be a WEAK undefined symbol (lld copies the binding
+    # of the wrapped symbol), and a weak reference never pulls the defining member out of a static
+    # archive. The wrapper then resolves to address 0 and every call to it jumps to null:
+    # - __wrap___cxa_throw (runtime/exception_stack.cpp): every throw from the binary's own objects.
+    # - __wrap___floattidf (types/int128_to_double.cpp): every __int128 to double conversion, once an
+    #   archive with a weak __floattidf is linked, e.g. the Rust compiler builtins in libwasmtime.a.
+    # Force both references so the definitions are always linked. Only valid where Runtime and Types
+    # are on the link line.
+    set(WRAP_FORCE_UNDEFINED_FLAGS "-Wl,-u,__wrap___cxa_throw -Wl,-u,__wrap___floattidf")
 endif()
 
 FUNCTION(ADD_BE_LIB LIB_NAME)

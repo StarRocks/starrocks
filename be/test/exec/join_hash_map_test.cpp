@@ -2436,7 +2436,7 @@ TEST_F(JoinHashMapTest, ColumnViewBuildColumnJoinHashTable) {
     auto probe_chunk = create_binary_probe_chunk(5, 1, false);
     Columns build_key_columns{build_chunk->columns()[0]};
     Columns probe_key_columns{probe_chunk->columns()[0]};
-    hash_table.append_chunk(build_chunk, build_key_columns);
+    hash_table.append_by_column({{build_chunk, build_key_columns}});
     for (const auto& column : hash_table.get_build_chunk()->columns()) {
         ASSERT_TRUE(column->is_view());
     }
@@ -2455,6 +2455,62 @@ TEST_F(JoinHashMapTest, ColumnViewBuildColumnJoinHashTable) {
     }
 
     hash_table.close();
+}
+
+// append_by_column() adds a chunk and another hash table to a table that already holds rows. The rows are the same as if
+// every chunk was appended, the columns have their exact size, and the sources are released but not modified.
+TEST_F(JoinHashMapTest, AppendByColumn) {
+    TDescriptorTableBuilder row_desc_builder;
+    add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_VARCHAR, false);
+    add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_VARCHAR, false);
+    auto probe_record_desc = create_probe_desc(&row_desc_builder);
+    auto build_record_desc = create_build_desc(&row_desc_builder);
+
+    HashTableParam param = create_table_param(TJoinOp::INNER_JOIN, 6);
+    // The key is an expression, so it is stored in a column of its own.
+    param.join_keys.emplace_back(JoinKeyDesc{&_varchar_type, false, nullptr});
+    param.probe_record_desc = probe_record_desc.get();
+    param.build_record_desc = build_record_desc.get();
+
+    const std::vector<ChunkPtr> chunks{create_binary_build_chunk(10, false), create_binary_build_chunk(1000, false),
+                                       create_binary_build_chunk(300, false)};
+    // One nullable source makes the build column nullable.
+    auto null_column = NullColumn::create(1000, 0);
+    null_column->get_data()[7] = 1;
+    chunks[1]->columns()[1] = NullableColumn::create(chunks[1]->columns()[1], std::move(null_column));
+    const auto key_columns = [](const ChunkPtr& chunk) { return Columns{chunk->columns()[2]}; };
+
+    JoinHashTable expected;
+    expected.create(param);
+    for (const auto& chunk : chunks) {
+        expected.append_chunk(chunk, key_columns(chunk));
+    }
+
+    JoinHashTable other;
+    other.create(param);
+    other.append_chunk(chunks[2], key_columns(chunks[2]));
+    JoinHashTable hash_table;
+    hash_table.create(param);
+    hash_table.append_chunk(chunks[0], key_columns(chunks[0]));
+    hash_table.append_by_column(
+            {{chunks[1], key_columns(chunks[1])}, {other.get_build_chunk(), other.get_key_columns(), 1}});
+
+    ASSERT_EQ(1310, hash_table.get_row_count());
+    Columns columns = hash_table.get_build_chunk()->columns();
+    Columns expected_columns = expected.get_build_chunk()->columns();
+    columns.emplace_back(hash_table.get_key_columns()[0]);
+    expected_columns.emplace_back(expected.get_key_columns()[0]);
+    for (size_t i = 0; i < columns.size(); i++) {
+        ASSERT_EQ(expected_columns[i]->is_nullable(), columns[i]->is_nullable());
+        ASSERT_EQ(expected_columns[i]->debug_string(), columns[i]->debug_string());
+        // NullableColumn::byte_size() leaves out the last offset of the strings.
+        const auto* data_column = ColumnHelper::get_data_column(columns[i].get());
+        ASSERT_EQ(data_column->byte_size(), data_column->container_memory_usage());
+    }
+    for (const auto& column : chunks[1]->columns()) {
+        ASSERT_EQ(1, column->use_count());
+        ASSERT_EQ(1000, column->size());
+    }
 }
 
 // NOLINTNEXTLINE

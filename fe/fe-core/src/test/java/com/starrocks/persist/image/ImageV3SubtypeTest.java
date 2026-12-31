@@ -15,10 +15,13 @@
 package com.starrocks.persist.image;
 
 import com.google.protobuf.UnknownFieldSet;
+import com.starrocks.catalog.Database;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.persist.gson.SubtypeNotFoundException;
+import com.starrocks.persist.proto.DatabasePB;
 import com.starrocks.persist.proto.FooterPB;
+import com.starrocks.persist.proto.FunctionPB;
 import com.starrocks.persist.proto.ScalarTypePB;
 import com.starrocks.persist.proto.TypePB;
 import com.starrocks.type.PrimitiveType;
@@ -193,6 +196,14 @@ public class ImageV3SubtypeTest {
                     Pair.create(TYPES, r -> r.readEntries(TypePB.parser(), TypeProtoConverter::fromProto)))));
             assertTrue(failure.getMessage().contains("unreadable entry 0"));
         }
+    }
+
+    @Test
+    public void testUnknownDatabaseFunctionFailsWhenIgnoringDisabled() {
+        Config.metadata_ignore_unknown_subtype = false;
+        DatabasePB pb = DatabasePB.newBuilder().setFullQualifiedName("db")
+                .addFunctions(FunctionPB.newBuilder().setKindValue(999)).build();
+        assertThrows(SubtypeNotFoundException.class, () -> Database.fromProto(pb));
     }
 
     @Test

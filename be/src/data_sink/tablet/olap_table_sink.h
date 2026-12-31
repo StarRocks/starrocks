@@ -318,6 +318,9 @@ private:
     // The destination table's enable_tablet_write_log property (TOlapTableSink.enable_tablet_write_log),
     // forwarded to every lake tablet writer this sink opens.
     bool _enable_tablet_write_log = false;
+    std::optional<TAdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
+    // See TOlapTableSink.common_node_version. Empty when not set.
+    std::string _common_node_version;
     bool _enable_lake_per_partition_coordinator_txn_log = false;
 
     TKeysType::type _keys_type;

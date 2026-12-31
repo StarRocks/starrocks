@@ -27,7 +27,11 @@ import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
 import com.starrocks.thrift.TIcebergWriteMode;
+import com.starrocks.thrift.TTypeDesc;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+
+import java.util.Map;
 
 import static com.starrocks.sql.ast.OutFileClause.PARQUET_COMPRESSION_TYPE_MAP;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
@@ -85,7 +89,12 @@ public class IcebergRowDeltaSink extends DataSink {
     private final String dataLocation;
     private final String dataCompressionType;
     private final Integer parquetCompressionLevel;
+    private final Map<String, TCompressionType> parquetColumnCompressionCodec;
+    private final Map<String, Integer> parquetColumnCompressionLevel;
     private final String parquetDataPageVersion;
+    private final Integer parquetPageRowLimit;
+    private final Map<String, Boolean> parquetColumnDictEncodingEnabled;
+    private final Map<String, String> parquetColumnEncoding;
     private final String deleteCompressionType;
     private final long targetMaxFileSize;
     private final Integer parquetPageSizeBytes;
@@ -93,6 +102,10 @@ public class IcebergRowDeltaSink extends DataSink {
     private final Integer parquetRowGroupSizeBytes;
     private final String tableIdentifier;
     private final TIcebergWriteMode writeMode;
+    // the file shuffle columns right before op_code (or last), which the BE hashes and does not write
+    private int fileShuffleColumnCount = 0;
+    // the shuffle can send the rows of a partition to all sink drivers
+    private boolean partitionSpread = false;
     private CloudConfiguration cloudConfiguration;
     private com.starrocks.connector.iceberg.IcebergMetadata.IcebergSinkExtra sinkExtraInfo;
     // the branch the commit goes to, or null for the main branch
@@ -126,7 +139,18 @@ public class IcebergRowDeltaSink extends DataSink {
         String dataCodec = nativeTable.properties().getOrDefault(PARQUET_COMPRESSION, sessionCodec);
         this.dataCompressionType = dataCodec;
         this.parquetCompressionLevel = IcebergUtil.getParquetCompressionLevel(nativeTable.properties(), dataCodec);
+        boolean needSchema = IcebergUtil.hasParquetColumnCompressionProperties(nativeTable.properties())
+                || IcebergUtil.hasParquetColumnEncodingProperties(nativeTable.properties());
+        Schema schema = needSchema ? nativeTable.schema() : null;
+        this.parquetColumnCompressionCodec = IcebergUtil.getParquetColumnCompressionCodecs(nativeTable.properties(), schema);
+        this.parquetColumnCompressionLevel = IcebergUtil.getParquetColumnCompressionLevels(
+                nativeTable.properties(), dataCodec, parquetCompressionLevel, schema);
         this.parquetDataPageVersion = IcebergUtil.getParquetDataPageVersion(nativeTable.properties());
+        this.parquetPageRowLimit = IcebergUtil.getParquetPageRowLimit(nativeTable.properties());
+        this.parquetColumnEncoding = IcebergUtil.getParquetColumnEncoding(nativeTable.properties(), schema);
+        this.parquetColumnDictEncodingEnabled = IcebergUtil.mergeParquetColumnDictEncodingEnabled(
+                IcebergUtil.getParquetColumnDictEncodingEnabled(nativeTable.properties(), schema),
+                this.parquetColumnEncoding);
         this.deleteCompressionType = nativeTable.properties().getOrDefault(DELETE_PARQUET_COMPRESSION, dataCodec);
         this.targetMaxFileSize = IcebergUtil.resolveTargetMaxFileSize(nativeTable, sessionVariable);
         this.parquetPageSizeBytes = IcebergUtil.getPositiveIntProperty(nativeTable.properties(), PARQUET_PAGE_SIZE_BYTES);
@@ -216,8 +240,23 @@ public class IcebergRowDeltaSink extends DataSink {
         if (parquetCompressionLevel != null) {
             tIcebergTableSink.setParquet_compression_level(parquetCompressionLevel);
         }
+        if (parquetColumnCompressionCodec != null && !parquetColumnCompressionCodec.isEmpty()) {
+            tIcebergTableSink.setParquet_column_compression_codec(parquetColumnCompressionCodec);
+        }
+        if (parquetColumnCompressionLevel != null && !parquetColumnCompressionLevel.isEmpty()) {
+            tIcebergTableSink.setParquet_column_compression_level(parquetColumnCompressionLevel);
+        }
         if (parquetDataPageVersion != null) {
             tIcebergTableSink.setParquet_data_page_version(parquetDataPageVersion);
+        }
+        if (parquetPageRowLimit != null) {
+            tIcebergTableSink.setParquet_page_row_limit(parquetPageRowLimit);
+        }
+        if (parquetColumnDictEncodingEnabled != null) {
+            tIcebergTableSink.setParquet_column_dict_encoding_enabled(parquetColumnDictEncodingEnabled);
+        }
+        if (parquetColumnEncoding != null) {
+            tIcebergTableSink.setParquet_column_encoding(parquetColumnEncoding);
         }
         tIcebergTableSink.setDelete_compression_type(deleteCompression);
         tIcebergTableSink.setTarget_max_file_size(targetMaxFileSize);
@@ -230,9 +269,17 @@ public class IcebergRowDeltaSink extends DataSink {
         if (parquetRowGroupSizeBytes != null) {
             tIcebergTableSink.setParquet_row_group_size_bytes(parquetRowGroupSizeBytes);
         }
+        if (fileShuffleColumnCount > 0) {
+            tIcebergTableSink.setRow_delta_file_shuffle_column_count(fileShuffleColumnCount);
+        }
         com.starrocks.thrift.TCloudConfiguration tCloudConfiguration = new com.starrocks.thrift.TCloudConfiguration();
         cloudConfiguration.toThrift(tCloudConfiguration);
         tIcebergTableSink.setCloud_configuration(tCloudConfiguration);
+
+        Map<String, TTypeDesc> decimalColumnTypes = getDecimalColumnTypes(icebergTable);
+        if (!decimalColumnTypes.isEmpty()) {
+            tIcebergTableSink.setDecimal_column_types(decimalColumnTypes);
+        }
 
         tDataSink.setIceberg_table_sink(tIcebergTableSink);
         return tDataSink;
@@ -277,6 +324,18 @@ public class IcebergRowDeltaSink extends DataSink {
 
     public void setTargetBranch(String targetBranch) {
         this.targetBranch = targetBranch;
+    }
+
+    public void setFileShuffleColumnCount(int fileShuffleColumnCount) {
+        this.fileShuffleColumnCount = fileShuffleColumnCount;
+    }
+
+    public void setPartitionSpread(boolean partitionSpread) {
+        this.partitionSpread = partitionSpread;
+    }
+
+    public boolean isPartitionSpread() {
+        return partitionSpread;
     }
 
     public boolean isUnpartitionedTable() {

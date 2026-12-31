@@ -470,6 +470,8 @@ A set of parameters about how to connect Paimon Catalog. This parameter set is o
 
 A set of parameters about how to connect Kudu Catalog. This parameter set is optional.
 
+From v4.3 onwards, StarRocks release packages and Docker images do not include Kudu support. To query Kudu data, build both FE and BE from source with `./build.sh --fe --be --with-connector-kudu`.
+
 | Parameter                              | Required | Description                                                  |
 | -------------------------------------- | -------- | ------------------------------------------------------------ |
 | kudu.master                 | No       | Specifies the Kudu Master address, which defaults to `localhost:7051`. |

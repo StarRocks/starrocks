@@ -23,6 +23,7 @@
 #include "common/statusor.h"
 #include "gen_cpp/olap_file.pb.h"
 #include "gutil/macros.h"
+#include "storage/lake/adaptive_load_spill_merge.h"
 #include "storage/lake/delta_writer_finish_mode.h"
 #include "storage/memtable_flush_executor.h"
 #include "storage/rowset/segment_file_info.h"
@@ -348,6 +349,22 @@ public:
         return *this;
     }
 
+    DeltaWriterBuilder& set_adaptive_load_spill_merge(std::optional<AdaptiveLoadSpillMerge> adaptive_load_spill_merge) {
+        _adaptive_load_spill_merge = adaptive_load_spill_merge;
+        return *this;
+    }
+
+    // Whether the writer of a primary key table with a separate sort key may spill. The spill merges the rows by the
+    // sort key, which leaves the outdated rows of a key in the segment, and TxnLogPB.OpWrite.seg_delvecs tells the
+    // publish to delete them. A CN that predates the field publishes such a load wrong: it loses the key, keeps an
+    // outdated row, or keeps several rows. Set it only when every node that may publish the load supports the field,
+    // or when no key is written twice. Without it every flush writes a segment of its own that holds a key once, and
+    // the publish resolves a repeated key by the order of the segments, as all versions do.
+    DeltaWriterBuilder& set_allow_separate_sort_key_spill(bool allow_separate_sort_key_spill) {
+        _allow_separate_sort_key_spill = allow_separate_sort_key_spill;
+        return *this;
+    }
+
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -377,6 +394,8 @@ private:
     bool _force_build_vector_index_inline = false;
     std::shared_ptr<FlatJsonConfig> _flat_json_config;
     bool _enable_tablet_write_log = false;
+    std::optional<AdaptiveLoadSpillMerge> _adaptive_load_spill_merge;
+    bool _allow_separate_sort_key_spill = false;
 };
 
 } // namespace starrocks::lake

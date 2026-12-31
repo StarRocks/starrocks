@@ -60,7 +60,7 @@ under the License.
         <zookeeper.version>3.9.7</zookeeper.version>
         <orc.version>1.9.1</orc.version>
         <hadoop.version>3.4.3</hadoop.version>
-        <gcs.connector.version>3.0.13</gcs.connector.version>
+        <gcs.connector.version>3.0.25</gcs.connector.version>
         <antlr.version>4.9.3</antlr.version>
         <skip.plugin>false</skip.plugin>
         <hudi.version>1.0.2</hudi.version>
@@ -69,7 +69,7 @@ under the License.
         <sonar.organization>starrocks</sonar.organization>
         <sonar.host.url>https://sonarcloud.io</sonar.host.url>
         <odps.version>0.48.7-public</odps.version>
-        <kudu.version>1.17.1</kudu.version>
+        <kudu.version>1.18.3</kudu.version>
         <hikaricp.version>7.0.2</hikaricp.version>
         <kafka-clients.version>3.9.1</kafka-clients.version>
         <arrow.version>18.0.0</arrow.version>
@@ -108,6 +108,7 @@ under the License.
         <!-- Mockito 5.x ships a Byte Buddy that understands Java 21 class files;
              keep byte-buddy and byte-buddy-agent on the version mockito-core declares -->
         <mockito.version>5.23.0</mockito.version>
+        <assertj.version>3.27.7</assertj.version>
         <bytebuddy.version>1.17.7</bytebuddy.version>
         <bouncycastle.version>1.86</bouncycastle.version>
         <thrift.version>0.24.0</thrift.version>
@@ -464,6 +465,13 @@ under the License.
                 <groupId>org.mockito</groupId>
                 <artifactId>mockito-core</artifactId>
                 <version>${mockito.version}</version>
+                <scope>test</scope>
+            </dependency>
+            <!-- https://mvnrepository.com/artifact/org.assertj/assertj-core -->
+            <dependency>
+                <groupId>org.assertj</groupId>
+                <artifactId>assertj-core</artifactId>
+                <version>${assertj.version}</version>
                 <scope>test</scope>
             </dependency>
             <!-- assertj-core also pulls byte-buddy; pin both artifacts so Maven's
@@ -1247,11 +1255,19 @@ under the License.
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/com.google.cloud.bigdataoss/gcs-connector -->
+            <!-- Upstream gcs-connector sets createDependencyReducedPom=false, so its POM still
+                 declares unshaded compile dependencies even when consuming the shaded jar. -->
             <dependency>
                 <groupId>com.google.cloud.bigdataoss</groupId>
                 <artifactId>gcs-connector</artifactId>
                 <version>${gcs.connector.version}</version>
                 <classifier>shaded</classifier>
+                <exclusions>
+                    <exclusion>
+                        <groupId>*</groupId>
+                        <artifactId>*</artifactId>
+                    </exclusion>
+                </exclusions>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/com.fasterxml.uuid/java-uuid-generator -->
@@ -1403,11 +1419,11 @@ under the License.
                 <version>19.18.0.0</version>
             </dependency>
 
-            <!-- https://mvnrepository.com/artifact/com.microsoft.sqlserver/mssql-jdbc/12.4.2.jre11 -->
+            <!-- https://mvnrepository.com/artifact/com.microsoft.sqlserver/mssql-jdbc/12.4.3.jre11 -->
             <dependency>
                 <groupId>com.microsoft.sqlserver</groupId>
                 <artifactId>mssql-jdbc</artifactId>
-                <version>12.4.2.jre11</version>
+                <version>12.4.3.jre11</version>
             </dependency>
 
             <!-- https://mvnrepository.com/artifact/com.mockrunner/mockrunner-jdbc -->
@@ -1807,7 +1823,9 @@ under the License.
                  resolves to the banned 9.4.58 (see the ban-vulnerable-dependencies enforcer rule
                  below: jetty-client/security/http are CVE-2026-10050 / CVE-2026-2332). Solr audit
                  uses the Apache HttpClient path (HttpClientUtil / LBHttpSolrClient), not the Jetty
-                 HTTP/2 client, so excluding all of org.eclipse.jetty is runtime-safe. -->
+                 HTTP/2 client, so excluding all of org.eclipse.jetty is runtime-safe, except that
+                 Ranger's SolrAuditDestination (xasecure.audit.destination.solr) always loads the
+                 Jetty-based Krb5HttpClientBuilder; the FE uses JettyFreeSolrAuditDestination for it. -->
             <dependency>
                 <groupId>org.apache.ranger</groupId>
                 <artifactId>ranger-audit-dest-solr</artifactId>
@@ -1918,6 +1936,8 @@ under the License.
                                         <exclude>org.apache.commons:commons-lang3:[,3.18.0)</exclude>
                                         <!-- zstd-jni below 1.6.0-1 is affected by CVE-2026-124851 -->
                                         <exclude>com.github.luben:zstd-jni:[,1.6.0-1)</exclude>
+                                        <!-- gcs-connector below 3.0.25 embeds vulnerable Guava (CVE-2026-102554) and gRPC (CVE-2025-55163) -->
+                                        <exclude>com.google.cloud.bigdataoss:gcs-connector:[,3.0.25)</exclude>
                                         <!-- JSP engine, unused by FE; 9.0.93 carries CVE-2025-55754/CVE-2025-52434 -->
                                         <exclude>org.apache.tomcat:*</exclude>
                                         <exclude>org.apache.tomcat.embed:*</exclude>
@@ -1942,6 +1962,13 @@ under the License.
                                         <exclude>org.eclipse.jetty:jetty-security:*:jar:runtime</exclude>
                                         <exclude>org.eclipse.jetty:jetty-http:*:jar:compile</exclude>
                                         <exclude>org.eclipse.jetty:jetty-http:*:jar:runtime</exclude>
+                                        <!-- kudu-client below 1.18.3 embeds Netty 4.1.110.Final (CVE-2026-75595) and protobuf 3.21.12 (CVE-2024-7254) -->
+                                        <exclude>org.apache.kudu:kudu-client:[,1.18.3)</exclude>
+                                        <!-- assertj-core below 3.27.7 is affected by CVE-2026-24400 (XXE in XML assertions) -->
+                                        <exclude>org.assertj:assertj-core:[,3.27.7)</exclude>
+                                        <!-- mssql-jdbc 12.4.0..12.4.2 is affected by CVE-2025-59250 (TLS hostname validation bypass;
+                                             omitted from GHSA-m494-w24q-6f7w Maven ranges so automated scanners miss versions below 12.4.3.jre11) -->
+                                        <exclude>com.microsoft.sqlserver:mssql-jdbc:[,12.4.3.jre11)</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>

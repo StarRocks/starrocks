@@ -17,61 +17,125 @@
 
 package com.starrocks.common.util.concurrent;
 
+import com.google.common.util.concurrent.Futures;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.util.Random;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 public class CountingLatchTest {
+    private static final int TIMEOUT_SECONDS = 10;
+
     @Test
-    public void testCountUpAndDown() throws InterruptedException {
-        CountingLatch customCounter = new CountingLatch(0);
-
-        // Create a CountDownLatch to synchronize the start of all threads
-        CountDownLatch startLatch = new CountDownLatch(1);
-
-        // Create and start multiple threads
+    public void testCountUpAndDown() throws Exception {
         int numThreads = 5;
-        Thread[] threads = new Thread[numThreads];
-
-        for (int i = 0; i < numThreads; i++) {
-            threads[i] = new Thread(() -> {
-                try {
-                    startLatch.await(); // Wait until all threads are ready to start
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-
-                Random random = new Random();
-                // Simulate some work (e.g., incrementing and decrementing)
-                for (int idx = 0; idx < 100; idx++) {
-                    customCounter.increment();
-                    try {
-                        int time = random.nextInt(100) + 1;
-                        Thread.sleep(time);
-                    } catch (InterruptedException e) {
-                        throw new RuntimeException(e);
+        CountingLatch counter = new CountingLatch(0);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch incremented = new CountDownLatch(numThreads);
+        CountDownLatch release = new CountDownLatch(1);
+        List<Future<?>> tasks = new ArrayList<>();
+        ExecutorService pool = Executors.newFixedThreadPool(numThreads);
+        try (AutoCloseable cleanup = () -> {
+            start.countDown();
+            release.countDown();
+            tasks.forEach(task -> task.cancel(true));
+            pool.shutdownNow();
+            awaitTermination(pool);
+        }) {
+            for (int i = 0; i < numThreads; i++) {
+                tasks.add(pool.submit(() -> {
+                    awaitGate(start, "start");
+                    for (int round = 0; round < 100; round++) {
+                        counter.increment();
+                        try {
+                            if (round == 0) {
+                                incremented.countDown();
+                                awaitGate(release, "first decrement");
+                            }
+                        } finally {
+                            counter.decrement();
+                        }
                     }
-                    customCounter.decrement();
-                }
+                    return null;
+                }));
+            }
+
+            start.countDown();
+            Assertions.assertTrue(incremented.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                    () -> "Timed out waiting for first increments, missing: " + incremented.getCount());
+            Assertions.assertEquals(numThreads, counter.getCount());
+            Assertions.assertFalse(counter.awaitZero(1, TimeUnit.MILLISECONDS));
+            release.countDown();
+            for (Future<?> task : tasks) {
+                task.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            }
+
+            Assertions.assertTrue(counter.awaitZero(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            // Keep the unbounded overload off the test thread so a regression cannot hang the suite.
+            Future<?> waiter = pool.submit(() -> {
+                counter.awaitZero();
+                return null;
             });
-            threads[i].start();
+            tasks.add(waiter);
+            waiter.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            Assertions.assertEquals(0, counter.getCount());
+        } catch (Exception | AssertionError failure) {
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            // A worker can fail before signalling or while the test is inspecting the count.
+            for (Future<?> task : tasks) {
+                if (task.isDone() && !task.isCancelled()) {
+                    try {
+                        Futures.getDone(task);
+                    } catch (ExecutionException e) {
+                        if (e.getCause() != failure.getCause()) {
+                            failure.addSuppressed(e);
+                        }
+                    }
+                }
+            }
+            throw failure;
         }
-
-        // Start all threads concurrently
-        startLatch.countDown();
-
-        // Wait for all threads to finish
-        for (Thread thread : threads) {
-            thread.join();
-        }
-
-        // Ensure that the count reaches zero
-        customCounter.awaitZero();
-        Assertions.assertEquals(0, customCounter.getCount());
-        System.out.println("Count reached zero.");
     }
 
+    private static void awaitGate(CountDownLatch gate, String phase) throws InterruptedException, TimeoutException {
+        if (!gate.await(2 * TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            throw new TimeoutException("Timed out waiting for " + phase);
+        }
+    }
+
+    private static void awaitTermination(ExecutorService pool) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+        InterruptedException interrupted = null;
+        while (!pool.isTerminated()) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                break;
+            }
+            try {
+                pool.awaitTermination(remaining, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                if (interrupted == null) {
+                    interrupted = e;
+                }
+            }
+        }
+        if (interrupted != null) {
+            Thread.currentThread().interrupt();
+            if (!pool.isTerminated()) {
+                interrupted.addSuppressed(new AssertionError("Workers did not terminate"));
+            }
+            throw interrupted;
+        }
+        Assertions.assertTrue(pool.isTerminated(), "Workers did not terminate");
+    }
 }

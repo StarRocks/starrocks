@@ -57,6 +57,8 @@ static void reject_request(::google::protobuf::RpcController* controller, const 
     auto st = Status::Aborted("Compaction request rejected due to BE/CN shutdown in progress!");
     LOG(WARNING) << "Fail to compact num_of_tablets= " << request->tablet_ids().size()
                  << ". version=" << request->version() << " txn_id=" << request->txn_id() << " : " << st;
+    // The FE reads the result from failed_tablets, not from the status, and commits the tablets that are not there.
+    response->mutable_failed_tablets()->CopyFrom(request->tablet_ids());
     st.to_protobuf(response->mutable_status());
 }
 } // namespace

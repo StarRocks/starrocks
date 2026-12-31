@@ -31,6 +31,7 @@
 #include "platform/http/ev_http_server.h"
 #include "platform/http/http_channel.h"
 #include "platform/http/http_handler.h"
+#include "platform/http/http_method.h"
 #include "platform/http/http_request.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_test_helper.h"
@@ -1308,6 +1309,45 @@ TEST_F(HttpRequestFunctionsTest, buildJsonResponseCannotInjectKeysTest) {
 }
 
 //=============================================================================
+// validate_http_headers() Tests
+//=============================================================================
+
+TEST_F(HttpRequestFunctionsTest, validateHttpHeadersValidTest) {
+    EXPECT_OK(validate_http_headers({}));
+    EXPECT_OK(validate_http_headers({{"Content-Type", "application/json"}, {"X-Empty", ""}}));
+    EXPECT_OK(validate_http_headers({{"Authorization", "Bearer a.b-c_d=="}}));
+    // Every token character is allowed in a name
+    EXPECT_OK(validate_http_headers({{"X-Aa0!#$%&'*+-.^_`|~", "1"}}));
+}
+
+TEST_F(HttpRequestFunctionsTest, validateHttpHeadersRejectsInjectionTest) {
+    // CR/LF in a value would append another header line
+    EXPECT_FALSE(validate_http_headers({{"X-A", "1\r\nX-Injected: yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A", "1\nX-Injected: yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A", "1\rX-Injected: yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A", std::string("a\0b", 3)}}).ok());
+    // Same for names
+    EXPECT_FALSE(validate_http_headers({{"X-A\r\nX-Injected", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A: 1\r\nX-Injected", "yes"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"", "1"}}).ok());
+    // A name that is not a token: a line that starts with a space continues the previous header, and the
+    // backslashes of an undecoded JSON escape would be sent as part of the name
+    EXPECT_FALSE(validate_http_headers({{" X-B", "2"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X A", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A\t", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A\\r\\nX-B", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-\xC3\xA9", "1"}}).ok());
+}
+
+// The header value must not be echoed in the error message (it may be a credential)
+TEST_F(HttpRequestFunctionsTest, validateHttpHeadersDoesNotEchoValueTest) {
+    Status st = validate_http_headers({{"Authorization", "Bearer secret-token\r\nX-Injected: yes"}});
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.message().find("Authorization") != std::string::npos);
+    EXPECT_TRUE(st.message().find("secret-token") == std::string::npos);
+}
+
+//=============================================================================
 // build_json_response() Tests
 //=============================================================================
 
@@ -1404,6 +1444,19 @@ public:
     }
 };
 
+// Echoes the method the server actually received together with the request body and the
+// Content-Length and Transfer-Encoding headers that framed it
+class HttpRequestTestMethodEchoHandler : public HttpHandler {
+public:
+    void handle(HttpRequest* req) override {
+        std::string resp = "{\"method\":\"" + to_method_desc(req->method()) + "\",\"body\":\"" +
+                           req->get_request_body() + "\",\"content_length\":\"" + req->header("Content-Length") +
+                           "\",\"transfer_encoding\":\"" + req->header("Transfer-Encoding") + "\"}";
+        req->add_output_header("Content-Type", "application/json");
+        HttpChannel::send_reply(req, resp);
+    }
+};
+
 class HttpRequestTestErrorHandler : public HttpHandler {
 public:
     void handle(HttpRequest* req) override { HttpChannel::send_error(req, HttpStatus::INTERNAL_SERVER_ERROR); }
@@ -1432,6 +1485,7 @@ public:
 
 static HttpRequestTestErrorHandler s_integ_error_handler;
 static HttpRequestTestSlowHandler s_integ_slow_handler;
+static HttpRequestTestMethodEchoHandler s_integ_method_echo_handler;
 static EvHttpServer* s_integ_server = nullptr;
 static int s_integ_port = 0;
 static std::string s_integ_base_url;
@@ -1446,6 +1500,8 @@ protected:
         s_integ_server->register_handler(GET, "/headers", &s_integ_header_echo_handler);
         s_integ_server->register_handler(GET, "/error500", &s_integ_error_handler);
         s_integ_server->register_handler(GET, "/slow", &s_integ_slow_handler);
+        s_integ_server->register_handler(PUT, "/method_echo", &s_integ_method_echo_handler);
+        s_integ_server->register_handler(POST, "/method_echo", &s_integ_method_echo_handler);
         ASSERT_OK(s_integ_server->start());
         s_integ_port = s_integ_server->get_real_port();
         ASSERT_NE(0, s_integ_port);
@@ -1581,6 +1637,92 @@ TEST_F(HttpRequestIntegrationTest, PostEchoBody) {
     // Echo handler returns the body we sent
     EXPECT_TRUE(response.find("\"key\"") != std::string::npos);
     EXPECT_TRUE(response.find("\"value\"") != std::string::npos);
+}
+
+// PUT with a body must reach the server as PUT (it used to be sent as POST because
+// CURLOPT_POSTFIELDS overrode CURLOPT_UPLOAD)
+TEST_F(HttpRequestIntegrationTest, PutWithBodyKeepsMethod) {
+    auto columns = make_columns(s_integ_base_url + "/method_echo", "PUT", "putdata");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": 200") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"method\":\"PUT\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"body\":\"putdata\"") != std::string::npos) << response;
+}
+
+// PUT without a body is still a PUT and carries an empty body, sent as Content-Length: 0 rather than
+// as a chunked upload read from stdin
+TEST_F(HttpRequestIntegrationTest, PutWithoutBody) {
+    auto columns = make_columns(s_integ_base_url + "/method_echo", "PUT");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": 200") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"method\":\"PUT\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"body\":\"\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"content_length\":\"0\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"transfer_encoding\":\"\"") != std::string::npos) << response;
+}
+
+// POST with a body is unaffected by the PUT handling
+TEST_F(HttpRequestIntegrationTest, PostWithBodyKeepsMethod) {
+    auto columns = make_columns(s_integ_base_url + "/method_echo", "POST", "postdata");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"method\":\"POST\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"body\":\"postdata\"") != std::string::npos) << response;
+}
+
+// POST without a body carries an empty body as well, sent as Content-Length: 0 rather than as a chunked
+// upload read from stdin
+TEST_F(HttpRequestIntegrationTest, PostWithoutBody) {
+    auto columns = make_columns(s_integ_base_url + "/method_echo", "POST");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": 200") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"method\":\"POST\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"body\":\"\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"content_length\":\"0\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"transfer_encoding\":\"\"") != std::string::npos) << response;
+}
+
+// A header value with CR/LF is rejected and no request is sent
+TEST_F(HttpRequestIntegrationTest, HeaderInjectionRejected) {
+    // "\r\n" below is a JSON escape that decodes to CR LF
+    auto columns =
+            make_columns(s_integ_base_url + "/headers", "GET", "", R"({"X-Custom": "a\r\nAuthorization: injected"})");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": -1") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("X-Custom") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("injected") == std::string::npos) << response;
+}
+
+// A header name with a JSON escape is rejected: parse_headers_json() does not decode escapes in names, so
+// the name would be sent with the backslashes
+TEST_F(HttpRequestIntegrationTest, HeaderNameWithEscapeRejected) {
+    auto columns = make_columns(s_integ_base_url + "/headers", "GET", "", R"({"X-A\r\nX-B": "1"})");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": -1") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("Invalid header name") != std::string::npos) << response;
 }
 
 // Custom headers - covers parse_headers_json success path, set_header loop

@@ -238,6 +238,24 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
     }
 
     @Test
+    public void testIVMWithSelectDistinctStar() throws Exception {
+        doTestWith3RunsNoCheckRewrite("SELECT DISTINCT * FROM `iceberg0`.`unpartitioned_db`.`t0`;",
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE VERSION: Delta@[0,1]");
+                    PlanTestBase.assertContains(planStr, "group by: 1: id, 2: data, 3: date");
+                },
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                }
+        );
+        List<String> columns = getMv("test_mv1").getBaseSchema().stream().map(Column::getName).toList();
+        Assertions.assertEquals(List.of("__ROW_ID__", "id", "data", "date"), columns);
+    }
+
+    @Test
     public void testIVMWithSelectDistinctConstantOutput() throws Exception {
         // Constant outputs are dropped from the group keys, so __ROW_ID__ encodes only id — the
         // constant must not leak into the row-id encoding.

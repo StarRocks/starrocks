@@ -22,7 +22,7 @@ DATETIME CONVERT_TZ(DATE|DATETIME dt, VARCHAR from_tz, VARCHAR to_tz)
 
 - `dt`：需要转化的时间。支持的数据类型为 DATE 和 DATETIME。
 - `from_tz`：源时区名称。支持的数据类型为 VARCHAR。
-   时区可以使用两种格式：时区信息数据库（Time Zone Database，比如 Asia/Shanghai），或 UTC 偏移量（例如+08: 00）。
+   时区可以使用两种格式：时区信息数据库（Time Zone Database，比如 Asia/Shanghai），或 UTC 偏移量。UTC 偏移量可以写作 `+08:00` 或 `+8:00`，前面可以加上 `GMT` 或 `UTC`（例如 `GMT+08:00`、`UTC-5:30`）。带 `GMT` 或 `UTC` 前缀时可以省略分钟（例如 `GMT+7`、`UTC-12`）。`GMT+7` 表示比 UTC 早 7 小时。偏移量的小时部分必须在 -12 到 +14 之间。
 - `to_tz`：目标时区名称。支持的数据类型为 VARCHAR。格式同参数 `from_tz`。
 
 ## 返回值说明

@@ -15,6 +15,8 @@
 #include "storage/lake/lake_proto_normalizer.h"
 
 #include <algorithm>
+#include <string>
+#include <unordered_set>
 
 #include "common/logging.h"
 #include "common/status.h"
@@ -23,6 +25,77 @@
 namespace starrocks::lake {
 
 namespace {
+
+// A pre-feature BE does not know the file attributes in segment_metas. When it changes the files of a rowset
+// that a newer BE wrote, it changes the legacy arrays only and carries the attributes in segment_metas along:
+//   - the publish of a row-mode partial update rewrites the loaded segments, which hold the written columns
+//     only, to complete ones in new files, and hands the old files over to vacuum;
+//   - a tablet split marks every segment as shared with the sibling tablets;
+//   - a replication from a newer cluster gives the copied files new names.
+// So where the two name different files, the legacy arrays name the current one: a BE that knows the
+// structured attributes writes both from segment_metas (see BEFORE SAVE). They say nothing where they have no
+// name, and cannot be matched by position when they have fewer entries than segment_metas.
+//
+// Unsets the file attributes of every replaced segment, which the back-fill below then takes from the legacy
+// arrays. num_rows, segment_idx and the sort keys stay, because the new file holds the same rows in the same
+// order.
+//
+// A copied file keeps its bundle offset, which the legacy array still has, and with it whether the offset is
+// synthetic. A rewrite clears the legacy offsets, because the new file is a standalone one. The other segments of
+// the rowset can still be in bundle files, and then the rewritten one gets a synthetic offset, as in
+// give_standalone_segments_a_bundle_offset(). No other segment does: the offset of a segment that a 4.0 BE appended
+// from a later statement of a transaction is lost, and offset 0 could read the rows of another tablet.
+void take_over_segments_changed_by_pre_feature_be(RowsetMetadataPB* rowset_metadata) {
+    const int legacy_segment_count = rowset_metadata->deprecated_segments_size();
+    if (legacy_segment_count < rowset_metadata->segment_metas_size()) {
+        return;
+    }
+    const auto& segment_metas = rowset_metadata->segment_metas();
+    const bool needs_bundle_offset =
+            legacy_segment_count > 1 &&
+            std::any_of(segment_metas.begin(), segment_metas.end(),
+                        [](const SegmentMetadataPB& segment_meta) { return segment_meta.has_bundle_file_offset(); });
+    for (int i = 0; i < rowset_metadata->segment_metas_size(); ++i) {
+        auto* segment_metadata = rowset_metadata->mutable_segment_metas(i);
+        const auto& legacy_filename = rowset_metadata->deprecated_segments(i);
+        if (!legacy_filename.empty() && !segment_metadata->filename().empty() &&
+            segment_metadata->filename() != legacy_filename) {
+            segment_metadata->clear_filename();
+            segment_metadata->clear_size();
+            segment_metadata->clear_encryption_meta();
+            segment_metadata->clear_shared();
+            segment_metadata->clear_vector_index_ids();
+            segment_metadata->clear_segment_vector_index_uid();
+            if (i >= rowset_metadata->deprecated_bundle_file_offsets_size()) {
+                segment_metadata->clear_bundle_file_offset();
+                segment_metadata->clear_synthetic_bundle_file_offset();
+                if (needs_bundle_offset && i < rowset_metadata->deprecated_segment_size_size()) {
+                    segment_metadata->set_bundle_file_offset(0);
+                    segment_metadata->set_synthetic_bundle_file_offset(true);
+                }
+            }
+        }
+        if (i < rowset_metadata->deprecated_shared_segments_size() && rowset_metadata->deprecated_shared_segments(i)) {
+            segment_metadata->set_shared(true);
+        }
+    }
+}
+
+// The same for a partial compaction, whose output rowset keeps some segments of the last input rowset. A
+// pre-feature BE drops only their names from the legacy arrays of that input rowset. Without this, vacuum
+// deletes files that the output rowset still uses.
+void drop_segments_kept_by_pre_feature_partial_compaction(RowsetMetadataPB* input_rowset) {
+    const auto& legacy_filenames = input_rowset->deprecated_segments();
+    auto* segment_metas = input_rowset->mutable_segment_metas();
+    if (legacy_filenames.empty() || legacy_filenames.size() >= segment_metas->size()) {
+        return;
+    }
+    const std::unordered_set<std::string> remaining_names(legacy_filenames.begin(), legacy_filenames.end());
+    auto dropped = std::remove_if(segment_metas->begin(), segment_metas->end(), [&](const auto& segment_metadata) {
+        return !remaining_names.contains(segment_metadata.filename());
+    });
+    segment_metas->erase(dropped, segment_metas->end());
+}
 
 // Back-fill the canonical structured per-segment file attrs from the deprecated legacy parallel arrays.
 // Shared by after-load (back-fill old on-disk data into segment_metas) and before-save (complete
@@ -114,13 +187,15 @@ void backfill_op_write_metas_from_legacy(TxnLogPB::OpWrite* op_write, bool allow
 } // namespace
 
 // ---- AFTER LOAD ---------------------------------------------------------------------------------
-// Back-fill segment_metas from the deprecated legacy parallel arrays for data written by a pre-feature
+// Take over what a pre-feature BE changed in a rowset of a newer BE (rolling upgrade), back-fill
+// segment_metas from the deprecated legacy parallel arrays for data written by a pre-feature
 // BE (see backfill_segment_metas_from_legacy for the per-index merge), then CLEAR the legacy arrays:
 // segment_metas is the sole canonical source in memory afterward, so keeping the legacy copies would
 // only waste cache space and risk going stale relative to segment_metas (before-save rebuilds them
 // from segment_metas on a throwaway copy, so disk dual-write for rollback is unaffected).
 
 void normalize_rowset_after_load(RowsetMetadataPB* rowset_metadata) {
+    take_over_segments_changed_by_pre_feature_be(rowset_metadata);
     // Back-fill (and extend) segment_metas from the legacy arrays for data written by a pre-feature BE.
     backfill_segment_metas_from_legacy(rowset_metadata, /*allow_extend=*/true);
     // segment_metas is now canonical; drop the legacy arrays so they aren't cached unread (or left stale).
@@ -314,6 +389,7 @@ void normalize_tablet_metadata_after_load(TabletMetadataPB* tablet_metadata) {
         normalize_rowset_after_load(&rowset_metadata);
     }
     for (auto& rowset_metadata : *tablet_metadata->mutable_compaction_inputs()) {
+        drop_segments_kept_by_pre_feature_partial_compaction(&rowset_metadata);
         normalize_rowset_after_load(&rowset_metadata);
     }
     // NOTE: the bundle-metadata path clears each tablet's schema before saving and only

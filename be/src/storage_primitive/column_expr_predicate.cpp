@@ -192,15 +192,15 @@ bool ColumnExprPredicate::is_match_expr() const {
     return root->node_type() == TExprNodeType::MATCH_EXPR;
 }
 
-bool ColumnExprPredicate::is_answered_exactly_by_inverted_index() const {
+InvertedIndexAnswer ColumnExprPredicate::inverted_index_answer(const InvertedIndexIterator* iterator) const {
     if (!is_match_expr()) {
-        return true;
+        return InvertedIndexAnswer::kExact;
     }
     Expr* root = _expr_ctxs[0]->root();
     if (root->node_type() == TExprNodeType::COMPOUND_PRED && root->op() == TExprOpcode::COMPOUND_NOT) {
         root = root->get_child(0);
     }
-    return root->op() != TExprOpcode::MATCH_PHRASE;
+    return root->op() == TExprOpcode::MATCH_PHRASE ? InvertedIndexAnswer::kCandidates : InvertedIndexAnswer::kExact;
 }
 
 bool ColumnExprPredicate::zone_map_filter(const ZoneMapDetail& detail) const {
@@ -255,6 +255,7 @@ Status ColumnExprPredicate::convert_to(const ColumnPredicate** output, const Typ
 
     ASSIGN_OR_RETURN(auto pred, ColumnExprPredicate::make_column_expr_predicate(target_type_info, _column_id, _state,
                                                                                 nullptr, _slot_desc));
+    obj_pool->add(pred);
 
     pred->_add_expr_ctxs(_expr_ctxs);
     pred->_add_expr_ctx(std::move(cast_expr_ctx));
@@ -407,7 +408,7 @@ StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_ind
         }
         // No GIN index keeps term positions (the CLucene writer writes no .prx file), so the index can only tell
         // which rows hold every term of the phrase: a superset of the rows that match, which the caller checks
-        // row by row (is_answered_exactly_by_inverted_index).
+        // row by row (inverted_index_answer).
         query_type = InvertedIndexQueryType::MATCH_ALL_QUERY;
     }
 
@@ -425,7 +426,7 @@ Status ColumnExprPredicate::seek_inverted_index(const std::string& column_name, 
     bool with_not = _expr_ctxs[0]->root()->node_type() == TExprNodeType::COMPOUND_PRED &&
                     _expr_ctxs[0]->root()->op() == TExprOpcode::COMPOUND_NOT;
 
-    if (with_not && !is_answered_exactly_by_inverted_index()) {
+    if (with_not && inverted_index_answer(iterator) != InvertedIndexAnswer::kExact) {
         // Removing a superset of the matching rows would also remove rows the negation keeps.
         return Status::OK();
     }

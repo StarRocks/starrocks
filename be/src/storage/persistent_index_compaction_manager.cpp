@@ -38,14 +38,16 @@ void PersistentIndexCompactionManager::stop() {
     _stopped = true;
 }
 
+int PersistentIndexCompactionManager::calc_max_threads() {
+    return config::pindex_major_compaction_num_threads > 0
+                   ? config::pindex_major_compaction_num_threads
+                   : std::max((size_t)1, StorageEngine::instance()->get_store_num() * 2);
+}
+
 Status PersistentIndexCompactionManager::init() {
-    const int max_pk_index_compaction_thread_cnt =
-            config::pindex_major_compaction_num_threads > 0
-                    ? config::pindex_major_compaction_num_threads
-                    : std::max((size_t)1, StorageEngine::instance()->get_store_num() * 2);
     RETURN_IF_ERROR(ThreadPoolBuilder("pkidx_cmpt_wkr")
                             .set_min_threads(1)
-                            .set_max_threads(max_pk_index_compaction_thread_cnt)
+                            .set_max_threads(calc_max_threads())
                             .build(&_worker_thread_pool));
     REGISTER_STORAGE_THREAD_POOL_METRICS(StorageMetrics::instance(), pk_index_compaction, _worker_thread_pool.get());
 

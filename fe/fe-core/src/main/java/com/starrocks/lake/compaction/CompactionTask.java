@@ -20,6 +20,7 @@ import com.starrocks.proto.CompactRequest;
 import com.starrocks.proto.CompactResponse;
 import com.starrocks.proto.CompactStat;
 import com.starrocks.rpc.LakeService;
+import com.starrocks.thrift.TStatusCode;
 import com.starrocks.transaction.TabletCommitInfo;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
@@ -86,7 +87,8 @@ public class CompactionTask {
         try {
             CompactResponse response = responseFuture.get();
             if (CollectionUtils.isEmpty(response.failedTablets)) {
-                return TaskResult.ALL_SUCCESS;
+                // The status is an error when only some tablets failed as well, so it only decides when none is named.
+                return isErrorStatus(response) ? TaskResult.NONE_SUCCESS : TaskResult.ALL_SUCCESS;
             } else if (response.failedTablets.size() == request.tabletIds.size()) {
                 return TaskResult.NONE_SUCCESS;
             } else {
@@ -100,6 +102,10 @@ public class CompactionTask {
         }
     }
 
+    private static boolean isErrorStatus(CompactResponse response) {
+        return response.status != null && TStatusCode.findByValue(response.status.statusCode) != TStatusCode.OK;
+    }
+
     public String getFailMessage() {
         Preconditions.checkState(isDone());
         try {
@@ -108,6 +114,9 @@ public class CompactionTask {
                 return response.status.errorMsgs.get(0);
             } else if (CollectionUtils.isNotEmpty(response.failedTablets)) {
                 return String.format("fail to compact tablet %d", response.failedTablets.get(0));
+            } else if (isErrorStatus(response)) {
+                return String.format("compaction failed with status %s",
+                        TStatusCode.findByValue(response.status.statusCode));
             } else {
                 return null;
             }

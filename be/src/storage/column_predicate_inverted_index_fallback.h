@@ -52,12 +52,6 @@ public:
     PredicateType type() const override { return PredicateType::kGinFallback; }
     bool can_vectorized() const override;
 
-    // Fallback predicates already have their bitmap loaded, shouldn't call seek_inverted_index again
-    Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
-                               roaring::Roaring* row_bitmap) const override {
-        return Status::InternalError("seek_inverted_index should not be called on InvertedIndexFallbackPredicate");
-    }
-
     Status convert_to(const ColumnPredicate** output, const TypeInfoPtr& target_type_info,
                       ObjectPool* obj_pool) const override;
 
@@ -68,6 +62,13 @@ public:
 
     // Access to the segment-specific bitmap for optimization decisions
     const roaring::Roaring& get_bitmap() const { return _bitmap; }
+
+protected:
+    // Fallback predicates already have their bitmap loaded, shouldn't call seek_inverted_index again
+    Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
+                               roaring::Roaring* row_bitmap) const override {
+        return Status::InternalError("seek_inverted_index should not be called on InvertedIndexFallbackPredicate");
+    }
 
 private:
     roaring::Roaring _bitmap;                      // Segment-specific bitmap

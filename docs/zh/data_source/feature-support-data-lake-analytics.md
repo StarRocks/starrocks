@@ -456,5 +456,5 @@ MaxCompute Catalog 自 v3.3.0 起支持。
 
 ## Kudu Catalog
 
-Kudu Catalog 自 v3.3.0 起支持。
+Kudu Catalog 自 v3.3.0 起支持。从 v4.3 开始，StarRocks 的发布包和 Docker 镜像不再包含 Kudu 支持。如需查询 Kudu 数据，请使用 `./build.sh --fe --be --with-connector-kudu` 从源码构建 FE 和 BE。
 

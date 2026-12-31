@@ -572,7 +572,9 @@ public:
         if (log.has_op_compaction() && !drop_compaction_with_replaced_inputs(_tablet, log, *_metadata)) {
             RETURN_IF_ERROR(
                     check_and_recover([&]() { return apply_compaction_log(log.op_compaction(), log.txn_id()); }));
-            if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0) {
+            // Only when the compaction applied: a dropped one leaves its input rowsets in place.
+            if (!log.op_compaction().input_rowsets().empty() && log.op_compaction().base_compaction_time() > 0 &&
+                !_check_input_rowsets_exist(log.op_compaction())) {
                 _metadata->set_last_base_compaction_time(
                         std::max(_metadata->last_base_compaction_time(), log.op_compaction().base_compaction_time()));
             }
@@ -817,54 +819,68 @@ private:
         }
         RETURN_IF_ERROR(prepare_primary_index());
 
+        // The compaction can have merged index sstables too. An index rebuild published since it was planned replaced
+        // them and left its input rowsets, but a full replication can bring other rowsets under the same ids. Its
+        // output is not safe to apply then: drop all of it, and leave the work to a later compaction.
+        if (!op_compaction.input_sstables().empty() && !_index_entry->value().has_compaction_inputs(op_compaction)) {
+            drop_compaction_with_replaced_sstables(op_compaction, txn_id);
+            return Status::OK();
+        }
+
         // Single output compaction
         return _tablet.primary_key_mgr()->publish_primary_compaction(op_compaction, txn_id, _metadata, _tablet,
                                                                      _index_entry, &_builder, _base_version);
     }
 
     // Applies the sstables of an index compaction to the primary index. A full replication from a shared-nothing
-    // cluster, or the index rebuild of this publish, replaces every sstable of the tablet, so an index compaction
-    // planned before it finds none of its input sstables in the index and can never apply. It is dropped then, and
-    // its output sstables, which only it wrote, go to orphan_files: vacuum deletes them after this metadata is
-    // written. Deleting them right away is not safe: a retry that rebuilds the index replays the logs of versions
-    // whose metadata may already be written and reference them. For the same reason they are stamped with the base
-    // version of this publish, so that vacuum keeps them while a version from the base version up to, but not
-    // including, the new version is retained, as it keeps the sstables the index rebuild hands to it.
+    // cluster, or an index rebuild, replaces every sstable of the tablet, so an index compaction planned before it
+    // finds none of its input sstables in the index and can never apply. It is dropped then.
     Status apply_sstable_compaction(const TxnLogPB_OpCompaction& op, int64_t txn_id) {
         bool applied = true;
         RETURN_IF_ERROR(_index_entry->value().apply_opcompaction(_metadata, op, &applied));
         if (applied) {
             _builder.remove_compacted_sst(op);
-            return Status::OK();
+        } else {
+            drop_compaction_with_replaced_sstables(op, txn_id);
         }
-        std::unordered_set<std::string> inputs;
-        for (const auto& sstable : op.input_sstables()) {
-            inputs.insert(sstable.filename());
+        return Status::OK();
+    }
+
+    // Drops |op|, none of whose input sstables is in the index. Its index files and rows mapper, which only it wrote,
+    // go to orphan_files: vacuum deletes them after this metadata is written. Deleting them right away is not safe: a
+    // retry that rebuilds the index replays the logs of versions whose metadata may already be written and reference
+    // them. For the same reason they are stamped with the base version of this publish, so that vacuum keeps them
+    // while a version from the base version up to, but not including, the new version is retained, as it keeps the
+    // sstables the index rebuild hands to it.
+    //
+    // Its output segments are left to a full vacuum, which checks all references. Whether the compaction is dropped
+    // depends on whether the index was rebuilt after it was planned, by this publish or an earlier one, and an earlier
+    // attempt of the same versions may not have rebuilt it. That attempt applied the compaction and may have written
+    // a later version, which the retry of that version adopts as it is. A publish cannot rule that out: it does not
+    // know how far the batch of an earlier attempt reached, and that attempt may still be running on another node.
+    // Losing an sstable of such a version only fails its publishes until the index is rebuilt; losing a segment loses
+    // data.
+    void drop_compaction_with_replaced_sstables(const TxnLogPB_OpCompaction& op, int64_t txn_id) {
+        const int first_orphan = _metadata->orphan_files_size();
+        TxnLogPB_OpCompaction dropped(op);
+        std::vector<std::string> kept_segments;
+        for (const auto& segment : op.output_rowset().segment_metas()) {
+            kept_segments.push_back(segment.filename());
         }
+        dropped.clear_output_rowset();
+        _builder.apply_opcompaction_with_conflict(dropped);
         std::vector<std::string> orphans;
-        auto add_orphan = [&](const PersistentIndexSstablePB& sstable) {
-            // The parallel compaction's move path lists an input file as an output too.
-            if (inputs.contains(sstable.filename())) {
-                return;
-            }
-            auto* file = _metadata->add_orphan_files();
-            file->set_name(sstable.filename());
-            file->set_size(sstable.filesize());
-            file->set_shared(sstable.shared());
+        for (int i = first_orphan; i < _metadata->orphan_files_size(); i++) {
+            auto* file = _metadata->mutable_orphan_files(i);
             file->set_version(_base_version);
-            orphans.push_back(sstable.filename());
-        };
-        if (op.has_output_sstable()) {
-            add_orphan(op.output_sstable());
-        }
-        for (const auto& sstable : op.output_sstables()) {
-            add_orphan(sstable);
+            orphans.push_back(file->name());
         }
         StorageMetrics::instance()->lake_pk_index_compaction_dropped_total.increment(1);
         LOG(WARNING) << "Drop index compaction whose input sstables were all replaced, tablet=" << _tablet.id()
-                     << " txn=" << txn_id << ", orphan " << orphans.size() << " output sstable(s): ["
-                     << JoinStrings(orphans, ", ") << "]";
-        return Status::OK();
+                     << " txn=" << txn_id << ", input rowsets kept: " << op.input_rowsets_size() << ", orphan "
+                     << orphans.size() << " output file(s): [" << JoinStrings(orphans, ", ")
+                     << "], output segments left to a full vacuum: " << kept_segments.size() << " ["
+                     << JoinStrings(kept_segments, ", ") << "]";
     }
 
     // Apply parallel compaction log: process multiple subtask compactions
@@ -896,7 +912,8 @@ private:
             // - Primary index and metadata are updated
             RETURN_IF_ERROR(_tablet.primary_key_mgr()->publish_primary_compaction(
                     subtask_op, txn_id, _metadata, _tablet, _index_entry, &_builder, _base_version));
-            applied_rowsets = true;
+            // The subtask can still be dropped on a conflict there, which leaves its input rowsets in place.
+            applied_rowsets |= !_check_input_rowsets_exist(subtask_op);
         }
 
         // Apply unified SST compaction results (if any)
@@ -1562,6 +1579,12 @@ private:
 
             if (has_output_rowset) {
                 (*_metadata->mutable_rowset_to_schema())[output_rowset_id] = output_rowset_schema_id;
+                // Input rowsets without a mapping use the current schema, which the cleanup below may have dropped in
+                // an earlier compaction.
+                if (_metadata->historical_schemas().count(output_rowset_schema_id) <= 0) {
+                    DCHECK_EQ(_metadata->schema().id(), output_rowset_schema_id);
+                    (*_metadata->mutable_historical_schemas())[output_rowset_schema_id].CopyFrom(_metadata->schema());
+                }
             }
 
             std::unordered_set<int64_t> schema_id;

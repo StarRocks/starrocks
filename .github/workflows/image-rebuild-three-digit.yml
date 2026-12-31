@@ -153,7 +153,10 @@ jobs:
     needs: thirdparty-filter
     runs-on: [self-hosted, normal]
     name: Thirdparty Update Image
-    if: github.event.pull_request.merged == true && needs.thirdparty-filter.outputs.thirdparty == 'true'
+    # off: the pipelines of the active three-digit branches (branch-4.2.2, branch-4.1.10) run on AWS, whose image is in ECR and promoted by
+    # thirdparty-update-image-aws below; this one renamed the image in the Aliyun registry on an Aliyun runner, which is going. Its first step
+    # also started StarRocks-Dev-Env-Image on the Aliyun Jenkins (Docker Hub); see ci-merged.yml.
+    if: false && (github.event.pull_request.merged == true && needs.thirdparty-filter.outputs.thirdparty == 'true')
     env:
       PR_NUMBER: ${{ github.event.number }}
       BRANCH: ${{ github.base_ref }}

@@ -1,0 +1,51 @@
+-- name: test_last_day_format_column
+set cbo_enable_low_cardinality_optimize = false;
+-- result:
+-- !result
+create table t_last_day (
+    k int NULL,
+    d datetime NULL,
+    dt date NULL,
+    f varchar(16) NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num' = '1');
+-- result:
+-- !result
+insert into t_last_day values (1, '2024-05-10 08:00:00', '2024-05-10', 'YEAR'), (2, '2024-05-10 08:00:00', '2024-05-10', 'Month'), (3, '2024-05-10 08:00:00', '2024-05-10', 'QUARTER'), (4, '2024-05-10 08:00:00', '2024-05-10', NULL);
+-- result:
+-- !result
+select k, last_day(d, f), f from t_last_day order by k;
+-- result:
+1	2024-12-31	YEAR
+2	2024-05-31	Month
+3	2024-06-30	QUARTER
+4	None	None
+-- !result
+select k, f, last_day(dt, f) from t_last_day order by k;
+-- result:
+1	YEAR	2024-12-31
+2	Month	2024-05-31
+3	QUARTER	2024-06-30
+4	None	None
+-- !result
+select k, f, ld from (select k, f, last_day(d, f) ld from t_last_day limit 100) s where f = 'YEAR';
+-- result:
+1	YEAR	2024-12-31
+-- !result
+select count(ld) from (select k, f, last_day(d, f) ld from t_last_day limit 100) s where f in ('YEAR', 'Month', 'QUARTER');
+-- result:
+3
+-- !result
+select f, max(ld) from (select f, last_day(d, f) ld from t_last_day) s group by f order by f;
+-- result:
+None	None
+Month	2024-05-31
+QUARTER	2024-06-30
+YEAR	2024-12-31
+-- !result
+select k, last_day(d, 'Quarter'), last_day(dt, 'MONTH'), f from t_last_day order by k;
+-- result:
+1	2024-06-30	2024-05-31	YEAR
+2	2024-06-30	2024-05-31	Month
+3	2024-06-30	2024-05-31	QUARTER
+4	2024-06-30	2024-05-31	None
+-- !result

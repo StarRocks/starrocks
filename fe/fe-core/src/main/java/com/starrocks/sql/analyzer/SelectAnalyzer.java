@@ -241,7 +241,10 @@ public class SelectAnalyzer {
                 if (getJoinRelationWithUsing(fromRelation) != null) {
                     fields = getFieldsForJoinUsingStar(fromRelation, scope, item.getTblName());
                 } else {
-                    fields = (item.getTblName() == null ? scope.getRelationFields().getAllFields()
+                    // An unqualified * reads an ARRAY JOIN output in place of the column it shadows; t.* keeps it.
+                    fields = (item.getTblName() == null
+                            ? scope.getRelationFields().getAllFields().stream()
+                                    .filter(field -> !field.isShadowedByArrayJoin()).collect(Collectors.toList())
                             : scope.getRelationFields().resolveFieldsWithPrefix(item.getTblName()));
                 }
 

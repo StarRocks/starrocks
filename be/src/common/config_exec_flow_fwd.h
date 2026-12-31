@@ -34,6 +34,10 @@ CONF_mBool(enable_rpc_compress_overflow_skip, "true");
 // (Advanced) Maximum size of per-query receive-side buffer.
 CONF_mInt32(exchg_node_buffer_size_bytes, "10485760");
 
+// Exchanges whose rows a LIMIT above them can use at once (ExchangeNode::exchanges_feeding_limit) hand received
+// chunks to the consumer without batching. Read when a fragment is prepared; false restores batching for new queries.
+CONF_mBool(enable_exchange_eager_delivery_under_limit, "true");
+
 CONF_mInt32(profile_report_interval, "30");
 
 // The interval for performing stack trace to control the frequency.
@@ -167,6 +171,11 @@ CONF_mInt64(mem_limited_chunk_queue_block_size, "8388608");
 // Route the spillable sort (ORDER BY / TOP-N) operator onto the pipeline event scheduler instead of the busy-poller.
 CONF_mBool(enable_spill_sort_events, "false");
 
+// Whether a query with spill enabled enters low-memory mode later: it ignores the memory reserved by its own operators
+// that have not processed any data yet, and streaming pre-aggregation gets a budget of at least 2 MB in that mode.
+// Set it to false to restore the previous behavior.
+CONF_mBool(enable_spill_delayed_low_memory_mode, "true");
+
 // The max number of threads for exec_state_report thread pool.
 CONF_mInt32(exec_state_report_max_threads, "2");
 
@@ -193,6 +202,10 @@ CONF_mBool(local_exchange_buffer_mem_limit_by_consumer_dop, "true");
 
 // only used for test. default: 128M
 CONF_mInt64(streaming_agg_limited_memory_size, "134217728");
+
+// In AUTO streaming pre-aggregation, the largest size of a hash table with all the groups, as estimated from the hit
+// rate, up to which the table keeps growing. Per driver, at most 64MB. 0 turns the growth off.
+CONF_mInt64(streaming_agg_auto_grow_max_bytes, "67108864");
 
 // Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted, instead of
 // outputting the whole hash set after all input arrived. Only without LIMIT, HAVING, spill and query cache.

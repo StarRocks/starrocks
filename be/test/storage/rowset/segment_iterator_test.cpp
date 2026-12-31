@@ -17,6 +17,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <set>
@@ -708,6 +709,96 @@ TEST_F(SegmentIteratorTest, TestDeletePredicateColumnPrunedFromOutputFails) {
     ASSERT_FALSE(st.ok());
     ASSERT_TRUE(st.is_internal_error()) << st.to_string();
     ASSERT_NE(std::string::npos, st.to_string().find("missing from the output schema")) << st.to_string();
+}
+
+TEST_F(SegmentIteratorTest, CancelDuringFilteredRefill) {
+    using namespace starrocks::test;
+
+    // Cancel *inside* get_next, after the first real read of the filtered tail. A check only at
+    // the entry to get_next cannot see this request until the entire tail has been consumed.
+    class CancelOnReject final : public ColumnPredicate {
+    public:
+        CancelOnReject() : ColumnPredicate(get_type_info(TYPE_INT), 1) {}
+
+        Status evaluate(const Column* col, uint8_t* selection, uint16_t from, uint16_t to) const override {
+            const auto& values = down_cast<const Int32Column*>(col)->get_data();
+            for (auto i = from; i < to; ++i) {
+                selection[i] = values[i] == 1;
+            }
+            if (from < to && !selection[from]) {
+                cancelled.store(true, std::memory_order_release);
+            }
+            return Status::OK();
+        }
+        Status evaluate_and(const Column*, uint8_t*, uint16_t, uint16_t) const override {
+            return Status::NotSupported("single predicate only");
+        }
+        Status evaluate_or(const Column*, uint8_t*, uint16_t, uint16_t) const override {
+            return Status::NotSupported("single predicate only");
+        }
+        bool can_vectorized() const override { return true; }
+        PredicateType type() const override { return PredicateType::kEQ; }
+        Status convert_to(const ColumnPredicate**, const TypeInfoPtr&, ObjectPool*) const override {
+            return Status::NotSupported("no conversion needed");
+        }
+
+        mutable std::atomic<bool> cancelled{false};
+    };
+
+    constexpr int kBatch = 32;
+    constexpr int kRows = 8 * kBatch;
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> schema = builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_INT).build();
+    auto data = ChunkFactory::new_chunk(ChunkHelper::convert_schema(schema), kRows);
+    for (int32_t i = 0; i < kRows; ++i) {
+        data->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        data->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(int32_t{i < kBatch ? 1 : 0}));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/cancel_filtered_tail", schema, *data, kBatch);
+    ASSERT_EQ(kRows, segment->num_rows());
+
+    // Let the iterator initialize and deliver one full batch. The rest of the segment matches nothing.
+    auto old_ratio = config::late_materialization_ratio;
+    auto old_threshold = config::predicate_sampling_trigger_selectivity_threshold;
+    DeferOp restore([&] {
+        config::late_materialization_ratio = old_ratio;
+        config::predicate_sampling_trigger_selectivity_threshold = old_threshold;
+    });
+    // Disable adaptive sampling so the first batch is the same size in both modes.
+    config::predicate_sampling_trigger_selectivity_threshold = 1.0;
+    for (int mode : {0, 1, 2}) {
+        SCOPED_TRACE(mode);
+        const bool cancel = mode != 0;
+        const bool late = mode == 2;
+        config::late_materialization_ratio = late ? 1000 : 0;
+        CancelOnReject pred;
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode{&pred});
+        OlapReaderStatistics stats;
+        SegmentReadOptions opts;
+        opts.fs = _fs;
+        opts.tablet_schema = schema;
+        opts.stats = &stats;
+        opts.chunk_size = kBatch;
+        opts.enable_predicate_col_late_materialize = late;
+        opts.is_cancelled = cancel ? &pred.cancelled : nullptr;
+        opts.pred_tree = PredicateTree::create(std::move(root));
+        auto iter = new_segment_iterator(segment, ChunkHelper::convert_schema(schema), opts);
+        DeferOp close([&] { iter->close(); });
+        ASSERT_OK(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+        ASSERT_OK(iter->init_output_schema({}));
+        auto result = ChunkFactory::new_chunk(iter->output_schema(), kBatch);
+        ASSERT_OK(iter->get_next(result.get()));
+        ASSERT_EQ(kBatch, result->num_rows());
+        ASSERT_EQ(kBatch, stats.raw_rows_read);
+
+        result->reset();
+        ASSERT_FALSE(pred.cancelled.load());
+        auto status = iter->get_next(result.get());
+        ASSERT_TRUE(pred.cancelled.load());
+        EXPECT_TRUE(cancel ? status.is_cancelled() : status.is_end_of_file()) << status;
+        EXPECT_EQ(cancel ? 2 * kBatch : kRows, stats.raw_rows_read);
+    }
 }
 
 // Verify predicate late materialization keeps non-predicate columns correct.
@@ -1629,11 +1720,11 @@ protected:
         return make_expr_pred(t_expr, TYPE_INT, cid);
     }
 
-    // `c2 MATCH 'error'`.
-    const ColumnPredicate* match_expr(bool monotonic) {
+    // `[NOT] c2 <op> 'error'`, `op` one of the MATCH operators.
+    const ColumnPredicate* match_expr(bool monotonic, TExprOpcode::type op = TExprOpcode::MATCH, bool negate = false) {
         TExprNode match;
         match.node_type = TExprNodeType::MATCH_EXPR;
-        match.__set_opcode(TExprOpcode::MATCH);
+        match.__set_opcode(op);
         match.type = gen_type_desc(TPrimitiveType::BOOLEAN);
         match.num_children = 2;
         match.is_nullable = false;
@@ -1646,6 +1737,15 @@ protected:
         literal.__set_string_literal(string_literal);
         literal.is_nullable = false;
         TExpr t_expr;
+        if (negate) {
+            TExprNode not_node;
+            not_node.node_type = TExprNodeType::COMPOUND_PRED;
+            not_node.__set_opcode(TExprOpcode::COMPOUND_NOT);
+            not_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+            not_node.num_children = 1;
+            not_node.is_nullable = false;
+            t_expr.nodes.emplace_back(not_node);
+        }
         t_expr.nodes.emplace_back(match);
         t_expr.nodes.emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, _slots[2]->id(), false));
         t_expr.nodes.emplace_back(literal);
@@ -1677,6 +1777,23 @@ protected:
     ObjectPool _pool;
     std::vector<SlotDescriptor*> _slots;
 };
+
+// The index reads exactly the rows of a MATCH, negated or not; for a MATCH_PHRASE it reads only the rows holding every
+// term of the phrase, which the scan must still check. A predicate that is not a MATCH is answered exactly.
+TEST_F(ZoneMapTreeTest, InvertedIndexAnswer) {
+    for (bool negate : {false, true}) {
+        for (auto op : {TExprOpcode::MATCH, TExprOpcode::MATCH_ANY, TExprOpcode::MATCH_ALL}) {
+            EXPECT_EQ(InvertedIndexAnswer::kExact, match_expr(false, op, negate)->inverted_index_answer(nullptr))
+                    << "op=" << op << " negate=" << negate;
+        }
+        EXPECT_EQ(InvertedIndexAnswer::kCandidates,
+                  match_expr(false, TExprOpcode::MATCH_PHRASE, negate)->inverted_index_answer(nullptr))
+                << "negate=" << negate;
+    }
+    EXPECT_EQ(InvertedIndexAnswer::kExact, int_eq_expr(0, 1, false)->inverted_index_answer(nullptr));
+    const auto* eq = _pool.add(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 2, "error"));
+    EXPECT_EQ(InvertedIndexAnswer::kExact, eq->inverted_index_answer(nullptr));
+}
 
 TEST_F(ZoneMapTreeTest, TokenizedGinRequiresMatch) {
     TabletIndex index;

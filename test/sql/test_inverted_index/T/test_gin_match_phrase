@@ -1,8 +1,9 @@
 -- name: test_gin_match_phrase_builtin
 -- MATCH_PHRASE keeps the rows whose value holds the query's terms in order and next to each other, as tokenized
 -- by the column's GIN index. The index keeps no term positions: the scan narrows the rows to those holding every
--- term and checks them row by row. The result is the same in a projection, above an OR, negated, and with
--- the GIN filter disabled. An untokenized index holds no phrase and is rejected while planning.
+-- term and checks them row by row. The result is the same in a projection, above an OR (also one whose every
+-- leaf the index reads), negated, and with the GIN filter disabled. An untokenized index holds no phrase and is
+-- rejected while planning.
 CREATE DATABASE db_${uuid0};
 USE db_${uuid0};
 CREATE TABLE docs (
@@ -20,6 +21,8 @@ SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' ORDER BY id;
 SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' AND en MATCH 'fox' ORDER BY id;
 SELECT id FROM docs WHERE NOT (en MATCH_PHRASE 'quick brown') ORDER BY id;
 SELECT id FROM docs WHERE en MATCH_PHRASE 'quick fox' OR id = 6 ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick fox' OR en MATCH 'zzz' ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'brown quick' OR en MATCH_PHRASE 'quick brown' ORDER BY id;
 SELECT id FROM docs WHERE en MATCH_PHRASE '!!' ORDER BY id;
 SELECT id FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs) u WHERE en MATCH_PHRASE 'quick brown' ORDER BY id;
 SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库' ORDER BY id;
@@ -39,8 +42,9 @@ CLEANUP {
 -- name: test_gin_match_phrase_clucene @native
 -- MATCH_PHRASE keeps the rows whose value holds the query's terms in order and next to each other, as tokenized
 -- by the column's GIN index. A CLucene index keeps no term positions either, and the scan checks the rows holding
--- every term row by row; the standard parser drops stop words without leaving a gap. The result is the same in a projection, above an OR, negated, and with
--- the GIN filter disabled. An untokenized index holds no phrase and is rejected while planning.
+-- every term row by row; the standard parser drops stop words without leaving a gap. The result is the same in a
+-- projection, above an OR (also one whose every leaf the index reads), negated, and with the GIN filter disabled.
+-- An untokenized index holds no phrase and is rejected while planning.
 CREATE DATABASE db_${uuid0};
 USE db_${uuid0};
 CREATE TABLE docs (
@@ -60,6 +64,8 @@ SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' ORDER BY id;
 SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown' AND en MATCH 'fox' ORDER BY id;
 SELECT id FROM docs WHERE NOT (en MATCH_PHRASE 'quick brown') ORDER BY id;
 SELECT id FROM docs WHERE en MATCH_PHRASE 'quick fox' OR id = 6 ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick fox' OR en MATCH 'zzz' ORDER BY id;
+SELECT id FROM docs WHERE en MATCH_PHRASE 'brown quick' OR en MATCH_PHRASE 'quick brown' ORDER BY id;
 SELECT id FROM docs WHERE en MATCH_PHRASE '!!' ORDER BY id;
 SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库' ORDER BY id;
 SELECT id FROM docs WHERE zh MATCH_PHRASE '数据库 查询' ORDER BY id;

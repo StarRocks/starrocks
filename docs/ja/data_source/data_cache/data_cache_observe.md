@@ -151,6 +151,14 @@ http://${BE_HOST}:${BE_HTTP_PORT}/api/datacache/stat
     "page_cache_hit_count_last_minute": 11196,
     "page_cache_miss_count_last_minute": 9982,
     "page_cache_hit_rate_last_minute": 0.53,
+    "page_cache_insert_count": 153126,
+    "page_cache_evict_unused_count": 91875,
+    "page_cache_data_bytes": 10610000000,
+    "page_cache_data_lookup_count": 412000,
+    "page_cache_data_hit_count": 262000,
+    "page_cache_index_bytes": 53052377,
+    "page_cache_index_lookup_count": 18016,
+    "page_cache_index_hit_count": 14890,
     "block_cache_status": "NORMAL",
     "block_cache_disk_quota_bytes": 214748364800,
     "block_cache_disk_used_bytes": 11371020288,
@@ -192,6 +200,14 @@ http://${BE_HOST}:${BE_HTTP_PORT}/api/datacache/stat
 | page_cache_hit_count_last_minute	  | 最後の 1 分間の Page Cache のヒット数。                                                                                                                                                                                                                          |
 | page_cache_miss_count_last_minute  | 最後の 1 分間の Page Cache のミス数。                                                                                                                                                                                                                        |
 | page_cache_hit_rate_last_minute	   | 最後の 1 分間の Page Cache のヒット率。                                                                                                                                                                                                                             |
+| page_cache_insert_count | Page Cache に書き込まれたエントリの数。 |
+| page_cache_evict_unused_count | Page Cache に書き込まれてから一度もヒットせずに削除されたエントリの数。 |
+| page_cache_data_bytes | Page Cache 内の列データページが使用するメモリ。 |
+| page_cache_data_lookup_count | 列データページの読み取り時に Page Cache を検索した回数。 |
+| page_cache_data_hit_count | 列データページの読み取りが Page Cache にヒットした回数。 |
+| page_cache_index_bytes | Page Cache 内のインデックスページと辞書ページが使用するメモリ。 |
+| page_cache_index_lookup_count | インデックスページと辞書ページの読み取り時に Page Cache を検索した回数。 |
+| page_cache_index_hit_count | インデックスページと辞書ページの読み取りが Page Cache にヒットした回数。 |
 | block_cache_status                 | Block Cache のステータス、含む:`NORMAL`: インスタンスは正常に動作しています。`ABNORMAL`: データをキャッシュに読み書きできません。問題はログを使用して特定する必要があります。`UPDATING`: インスタンスが更新中、例えばオンラインスケーリング中の更新状態。 |
 | block_cache_disk_quota_bytes       | ユーザーが設定した Block Cache のディスクキャッシュ容量（バイト単位）。                                                                                                                                                                                                  |
 | block_cache_disk_used_bytes        | Block Cache によって使用されたディスクキャッシュスペース（バイト単位）。                                                                                                                                                                                                      |

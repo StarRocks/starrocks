@@ -27,6 +27,7 @@
 #include "column/vectorized_fwd.h"
 #include "exprs/agg/aggregate.h"
 #include "exprs/agg/aggregate_traits.h"
+#include "exprs/agg/helpers/null_mask.h"
 #include "gutil/casts.h"
 #include "types/logical_type.h"
 
@@ -470,7 +471,8 @@ public:
         } else {
             rhs = data_col1->immutable_data()[row_num];
         }
-        OP()(this->data(state), (Column*)columns[0], row_num, rhs);
+        // A constant value column holds a single row.
+        OP()(this->data(state), (Column*)columns[0], columns[0]->is_constant() ? 0 : row_num, rhs);
     }
 
     // The batch updates look up the column compared on, and a fixed-width value column, once: update() unwraps them
@@ -594,6 +596,15 @@ public:
             auto* column = down_cast<BinaryColumn*>(to);
             column->append(Slice(buffer.data(), buffer.size()));
         }
+    }
+
+    // A skipped row gets a NULL key, which convert_to_serialize_format() turns into a NULL intermediate without
+    // serializing the row.
+    void convert_to_serialize_format_selectively(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                                 NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
+        Columns args = src;
+        args[1] = agg_helpers::add_nulls(chunk_size, src[1].get(), std::move(skipped));
+        convert_to_serialize_format(ctx, args, chunk_size, dst);
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
@@ -767,10 +778,10 @@ private:
             MaxMinByFixedWidthVisitor values;
             (void)columns[0]->accept(&values);
             switch (values.width) {
-#define UPDATE_WITH_WIDTH(N)                                                                                       \
-    case N:                                                                                                        \
-        return _update_rows_with(MaxMinByFixedWidthValues<N>{values.data, values.nulls}, by_data, nulls, is_const, \
-                                 state_of, for_each);
+#define UPDATE_WITH_WIDTH(N)                                                                                    \
+    case N:                                                                                                     \
+        return _update_rows_with(MaxMinByFixedWidthValues<N>{values.data, values.nulls}, false, by_data, nulls, \
+                                 is_const, state_of, for_each);
                 UPDATE_WITH_WIDTH(1)
                 UPDATE_WITH_WIDTH(2)
                 UPDATE_WITH_WIDTH(4)
@@ -782,16 +793,16 @@ private:
                 break;
             }
         }
-        _update_rows_with((Column*)columns[0], by_data, nulls, is_const, state_of, for_each);
+        _update_rows_with((Column*)columns[0], columns[0]->is_constant(), by_data, nulls, is_const, state_of, for_each);
     }
 
     template <typename Values, typename KeyData, typename StateOf, typename ForEach>
-    void _update_rows_with(Values values, const KeyData& by_data, const uint8_t* nulls, bool is_const, StateOf state_of,
-                           ForEach for_each) const {
+    void _update_rows_with(Values values, bool is_const_value, const KeyData& by_data, const uint8_t* nulls,
+                           bool is_const, StateOf state_of, ForEach for_each) const {
         for_each([&](size_t i) {
             const size_t idx = is_const ? 0 : i;
             if (nulls == nullptr || !nulls[idx]) {
-                OP()(this->data(state_of(i)), values, i, by_data[idx]);
+                OP()(this->data(state_of(i)), values, is_const_value ? 0 : i, by_data[idx]);
             }
         });
     }
@@ -811,7 +822,8 @@ public:
             return;
         }
         Slice rhs = GetContainer<LT>::get_data(columns[1], row_num);
-        OP()(this->data(state), (Column*)columns[0], row_num, rhs);
+        // A constant value column holds a single row.
+        OP()(this->data(state), (Column*)columns[0], columns[0]->is_constant() ? 0 : row_num, rhs);
     }
 
     void update_batch_single_state_with_frame(FunctionContext* ctx, AggDataPtr __restrict state, const Column** columns,
@@ -891,6 +903,15 @@ public:
             auto* column = down_cast<BinaryColumn*>(to);
             column->append(Slice(buffer.data(), buffer.size()));
         }
+    }
+
+    // A skipped row gets a NULL key, which convert_to_serialize_format() turns into a NULL intermediate without
+    // serializing the row.
+    void convert_to_serialize_format_selectively(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                                 NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
+        Columns args = src;
+        args[1] = agg_helpers::add_nulls(chunk_size, src[1].get(), std::move(skipped));
+        convert_to_serialize_format(ctx, args, chunk_size, dst);
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,

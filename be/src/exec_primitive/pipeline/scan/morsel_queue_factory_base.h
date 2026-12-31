@@ -44,6 +44,12 @@ public:
     virtual void add_split_source_morsels(int64_t count) {}
     virtual void set_has_more_scan_ranges(bool v) {}
     virtual Status mark_split_source_morsel_finished();
+    // With random-append split morsels: appends a split morsel to the queue of a driver that may still read it, and
+    // hands the morsel back if every queue is closed.
+    virtual StatusOr<MorselPtr> append_split_morsel(MorselPtr&& morsel);
+    // With random-append split morsels: closes the queue of a finishing driver, which reads no more morsels, so that
+    // no morsel is appended to it anymore, and takes the morsels left in it.
+    virtual Morsels close_queue(int driver_seq);
     virtual bool reach_limit() const { return false; }
 };
 

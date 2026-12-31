@@ -66,14 +66,22 @@ public class TableRelation extends Relation {
 
     private List<String> pruneScanColumns = Collections.emptyList();
 
+    // Columns this reference exposes beyond the table schema, given by DML analyzers. Hidden from SELECT *.
+    private final List<Column> extraHiddenColumns;
+
     private long gtid = 0;
 
     public TableRelation(TableName name) {
+        this(name, List.of());
+    }
+
+    public TableRelation(TableName name, List<Column> extraHiddenColumns) {
         super(name.getPos());
         this.name = name;
         this.partitionNames = null;
         this.tabletIds = Lists.newArrayList();
         this.replicaIds = Lists.newArrayList();
+        this.extraHiddenColumns = List.copyOf(extraHiddenColumns);
     }
 
     public TableRelation(TableName name, PartitionRef partitionNames, List<Long> tabletIds, List<Long> replicaIds) {
@@ -87,6 +95,7 @@ public class TableRelation extends Relation {
         this.partitionNames = partitionNames;
         this.tabletIds = tabletIds;
         this.replicaIds = replicaIds;
+        this.extraHiddenColumns = List.of();
     }
 
     public TableName getName() {
@@ -178,6 +187,10 @@ public class TableRelation extends Relation {
         } catch (IllegalArgumentException e) {
             return false;
         }
+    }
+
+    public List<Column> getExtraHiddenColumns() {
+        return extraHiddenColumns;
     }
 
     public Set<TableHint> getTableHints() {

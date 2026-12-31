@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -22,16 +24,21 @@
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk.h"
+#include "column/chunk_factory.h"
 #include "column/fixed_length_column.h"
 #include "common/config_exec_fwd.h"
+#include "common/config_lake_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "common/object_pool.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "connector/lake/lake_global_late_materialization_context.h"
 #include "exec/pipeline/lookup/tablet_adaptor.h"
+#include "exec/pipeline/lookup_request.h"
 #include "exec/pipeline/scan/glm_manager.h"
 #include "fs/fs_util.h"
+#include "fs/remote_read_context.h"
 #include "gtest/gtest.h"
+#include "io/seekable_input_stream.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
@@ -39,6 +46,7 @@
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
 #include "storage/lake/location_provider.h"
+#include "storage/lake/metacache.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/tablet.h"
 #include "storage/lake/tablet_manager.h"
@@ -60,6 +68,14 @@
 namespace starrocks {
 
 namespace {
+
+// Local files do not support warm_cache_async(): the lookup warm tests install one of these through the sync points.
+class FakeLookupWarmHandle final : public io::CacheWarmHandle {
+public:
+    size_t submitted_blocks() const override { return 1; }
+    size_t pending_blocks() const override { return 1; }
+};
+using LookupWarmCall = std::tuple<int64_t, size_t, StatusOr<std::shared_ptr<io::CacheWarmHandle>>*>;
 
 class DummyGLMContext final : public GlobalLateMaterilizationContext {
 public:
@@ -360,29 +376,31 @@ public:
         c1->set_is_nullable(false);
         ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
 
-        // One rowset with one real segment, so get_iterator() actually loads a footer and reads.
+        // A split tablet may retain non-contiguous segment IDs. Each segment has a distinct key.
         auto tablet_schema = TabletSchema::create(*schema);
         auto chunk_schema = std::make_shared<starrocks::Schema>(ChunkHelper::convert_schema(tablet_schema));
-        std::vector<int> keys{1, 2, 3, 4, 5};
-        std::vector<int> values{10, 20, 30, 40, 50};
-        auto key_column = Int32Column::create();
-        auto value_column = Int32Column::create();
-        key_column->append_numbers(keys.data(), keys.size() * sizeof(int));
-        value_column->append_numbers(values.data(), values.size() * sizeof(int));
-        Chunk chunk({std::move(key_column), std::move(value_column)}, chunk_schema);
-
         ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(_tablet_id));
         ASSIGN_OR_ABORT(auto writer, tablet.new_writer(lake::kHorizontal, next_id()));
         ASSERT_OK(writer->open());
-        ASSERT_OK(writer->write(chunk));
+        for (int key : {1, 2, 3}) {
+            auto key_column = Int32Column::create();
+            auto value_column = Int32Column::create();
+            key_column->append(key);
+            value_column->append(key * 10);
+            Chunk chunk({std::move(key_column), std::move(value_column)}, chunk_schema);
+            ASSERT_OK(writer->write(chunk));
+            ASSERT_OK(writer->flush());
+        }
         ASSERT_OK(writer->finish());
-        ASSERT_EQ(1, static_cast<int>(writer->segments().size()));
+        ASSERT_EQ(3, writer->segments().size());
         auto* rowset = metadata.add_rowsets();
         rowset->set_overlapped(false);
         rowset->set_id(kRowsetId);
-        rowset->set_num_rows(static_cast<int64_t>(keys.size()));
-        for (const auto& file : writer->segments()) {
-            rowset->add_segment_metas()->set_filename(file.path);
+        rowset->set_num_rows(3);
+        for (int i = 0; i < 3; ++i) {
+            auto* segment = rowset->add_segment_metas();
+            segment->set_filename(writer->segments()[i].path);
+            segment->set_segment_idx(2 * i);
         }
         writer->close();
 
@@ -397,13 +415,16 @@ public:
 
 protected:
     struct ObservedOptions {
+        Status status;
         bool seen = false;
         bool use_page_cache = false;
         LakeIOOptions lake_io_opts;
+        int footer_reads = 0;
+        int32_t key = 0;
     };
 
-    // Drive the lookup adaptor over the single captured segment and report the read options it built.
-    ObservedOptions run_lookup(const LakeScanCacheOptions& cache_options, bool query_use_page_cache) {
+    ObservedOptions run_lookup(const LakeScanCacheOptions& cache_options, bool query_use_page_cache,
+                               uint32_t segment_idx = 0, lake::RowsetPtr rowset = nullptr) {
         // starrocks_test shares one process: pin the global so a sibling test cannot flip the expectation.
         const bool saved_disable_page_cache = config::disable_storage_page_cache;
         config::disable_storage_page_cache = false;
@@ -420,6 +441,9 @@ protected:
             rowsets.emplace_back(rs);
         }
         CHECK_EQ(1, static_cast<int>(rowsets.size()));
+        if (rowset != nullptr) {
+            rowsets[0] = std::move(rowset);
+        }
         ctx.capture_rowsets(static_cast<int32_t>(_tablet_id), kVersion, rowsets, cache_options);
 
         TQueryOptions query_options;
@@ -442,6 +466,7 @@ protected:
         CHECK_OK(adaptor->init_read_columns(slots));
 
         ObservedOptions observed;
+        std::atomic<int> footer_reads{0};
         SyncPoint::GetInstance()->EnableProcessing();
         DeferOp sync_point_guard([]() {
             SyncPoint::GetInstance()->ClearAllCallBacks();
@@ -454,12 +479,25 @@ protected:
             observed.lake_io_opts = seg_options->lake_io_opts;
         });
 
+        SyncPoint::GetInstance()->SetCallBack("Segment::_open:footer_file_options", [&](void*) { ++footer_reads; });
+
         SparseRange<rowid_t> row_id_range;
         row_id_range.add(Range<rowid_t>(0, 1));
-        // rssid == rowset id + segment_idx; the single segment has segment_idx 0.
-        auto iter_or = adaptor->get_iterator(kRowsetId, std::move(row_id_range));
-        CHECK(iter_or.ok()) << iter_or.status();
+        auto iter_or = adaptor->get_iterator(kRowsetId + segment_idx, std::move(row_id_range));
+        if (!iter_or.ok()) {
+            observed.status = iter_or.status();
+            return observed;
+        }
         CHECK(iter_or.value() != nullptr);
+        auto chunk = ChunkFactory::new_chunk(iter_or.value()->output_schema(), 1);
+        observed.status = iter_or.value()->get_next(chunk.get());
+        if (observed.status.ok()) {
+            EXPECT_EQ(1, chunk->num_rows());
+            if (chunk->num_rows() == 1) {
+                observed.key = chunk->get_column_by_index(0)->get(0).get_int32();
+            }
+        }
+        observed.footer_reads = footer_reads.load();
         iter_or.value()->close();
         return observed;
     }
@@ -474,11 +512,48 @@ protected:
     int64_t _tablet_id = 0;
 };
 
+TEST_F(LakeScanTabletAdaptorCacheTest, OpensOnlyTheTargetSegment) {
+    // Segment IDs are {0, 2, 4}. ID 2 is at position 1. Disable cache fills so a second
+    // open of the same segment during iterator construction also counts as a footer read.
+    auto observed = run_lookup(
+            {.use_page_cache = false, .fill_data_cache = false, .fill_metadata_cache = false, .skip_disk_cache = true},
+            /*query_use_page_cache=*/false, /*segment_idx=*/2);
+    ASSERT_OK(observed.status);
+    EXPECT_EQ(2, observed.key);
+    EXPECT_EQ(1, observed.footer_reads);
+}
+
+TEST_F(LakeScanTabletAdaptorCacheTest, MissingTargetFailsEvenWhenScansIgnoreLostSegments) {
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_id, kVersion));
+    const auto& file = metadata->rowsets(0).segment_metas(1).filename();
+    ASSERT_OK(fs::delete_file(_tablet_mgr->segment_location(_tablet_id, file)));
+    const bool saved = config::experimental_lake_ignore_lost_segment;
+    DeferOp restore([&]() { config::experimental_lake_ignore_lost_segment = saved; });
+
+    config::experimental_lake_ignore_lost_segment = false;
+    EXPECT_TRUE(run_lookup({}, false, 2).status.is_not_found());
+    config::experimental_lake_ignore_lost_segment = true;
+    auto observed = run_lookup({}, false, 2);
+    EXPECT_TRUE(observed.status.is_internal_error());
+    EXPECT_NE(std::string::npos, observed.status.to_string().find("null segment"));
+}
+
+TEST_F(LakeScanTabletAdaptorCacheTest, SegmentRangeKeepsRegularRowsetRead) {
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_id, kVersion));
+    auto range = std::make_shared<lake::Rowset>(_tablet_mgr, metadata, 0, /*segment_start=*/0, /*segment_end=*/2);
+    ASSERT_FALSE(range->can_hold_segments());
+    auto observed = run_lookup({}, false, /*segment_idx=*/2, range);
+    ASSERT_OK(observed.status);
+    EXPECT_EQ(2, observed.key);
+    EXPECT_GT(observed.footer_reads, 1);
+}
+
 // A permissive scan range: everything the scan enabled must reach the lookup's reads.
 TEST_F(LakeScanTabletAdaptorCacheTest, PermissivePolicyIsHonored) {
     auto observed = run_lookup(
             {.use_page_cache = true, .fill_data_cache = true, .fill_metadata_cache = true, .skip_disk_cache = false},
             /*query_use_page_cache=*/true);
+    ASSERT_OK(observed.status);
     ASSERT_TRUE(observed.seen);
     EXPECT_TRUE(observed.use_page_cache);
     EXPECT_TRUE(observed.lake_io_opts.fill_data_cache);
@@ -493,6 +568,7 @@ TEST_F(LakeScanTabletAdaptorCacheTest, RestrictiveScanRangePolicyIsHonored) {
     auto observed = run_lookup(
             {.use_page_cache = false, .fill_data_cache = false, .fill_metadata_cache = false, .skip_disk_cache = true},
             /*query_use_page_cache=*/true);
+    ASSERT_OK(observed.status);
     ASSERT_TRUE(observed.seen);
     EXPECT_FALSE(observed.use_page_cache);
     EXPECT_FALSE(observed.lake_io_opts.fill_data_cache);
@@ -506,9 +582,306 @@ TEST_F(LakeScanTabletAdaptorCacheTest, QueryLevelPageCacheOffWins) {
     auto observed = run_lookup(
             {.use_page_cache = true, .fill_data_cache = true, .fill_metadata_cache = true, .skip_disk_cache = false},
             /*query_use_page_cache=*/false);
+    ASSERT_OK(observed.status);
     ASSERT_TRUE(observed.seen);
     EXPECT_FALSE(observed.use_page_cache);
     EXPECT_TRUE(observed.lake_io_opts.fill_data_cache);
+}
+
+// lake_scan_warm_index: a lookup that first warms the index pages and the pages of the looked-up rows reads the same
+// rows as one that does not warm, and the warm passes open only the target segment too.
+TEST_F(LakeScanTabletAdaptorCacheTest, WarmedLookupReadsTheSameRows) {
+    const bool saved_warm_index = config::lake_scan_warm_index;
+    const bool saved_scheduler = g_remote_io_scheduler_enabled.exchange(true);
+    DeferOp restore([&]() {
+        config::lake_scan_warm_index = saved_warm_index;
+        g_remote_io_scheduler_enabled.store(saved_scheduler);
+    });
+
+    // Returns the looked-up c1 values; counts the row page fills the lookup asked for and the segment footers it
+    // opened.
+    auto lookup = [&](bool warm, int* row_page_warms, int* footer_reads) -> std::vector<int32_t> {
+        config::lake_scan_warm_index = warm;
+        _tablet_mgr->metacache()->prune();
+
+        LakeScanLazyMaterializationContext ctx;
+        TLakeScanNode scan_node;
+        ctx.set_scan_node(scan_node);
+        auto tablet = _tablet_mgr->get_tablet(_tablet_id, kVersion);
+        CHECK(tablet.ok()) << tablet.status();
+        std::vector<BaseRowsetSharedPtr> rowsets;
+        for (auto& rs : tablet->get_rowsets()) {
+            rowsets.emplace_back(rs);
+        }
+        ctx.capture_rowsets(static_cast<int32_t>(_tablet_id), kVersion, rowsets,
+                            {.use_page_cache = true,
+                             .fill_data_cache = true,
+                             .fill_metadata_cache = true,
+                             .skip_disk_cache = false});
+
+        RuntimeState state(TUniqueId(), TQueryOptions(), TQueryGlobals(), nullptr);
+        FragmentDictState dict_state;
+        state.set_fragment_dict_state(&dict_state);
+        ObjectPool pool;
+        auto slots = create_slots(&state, &pool, {"c0", "c1"});
+        CHECK(!slots.empty());
+        auto adaptor_or = create_look_up_tablet_adaptor(RowPositionDescriptor::Type::LAKE_SCAN);
+        CHECK(adaptor_or.ok());
+        auto adaptor = std::move(adaptor_or.value());
+        CHECK_OK(adaptor->capture(&ctx));
+        CHECK_OK(adaptor->init(_tablet_id));
+        CHECK_OK(adaptor->init_schema(&state));
+        CHECK_OK(adaptor->init_access_path(&state, &pool));
+        CHECK_OK(adaptor->init_global_dicts(&state, &pool, slots));
+        CHECK_OK(adaptor->init_read_columns(slots));
+        EXPECT_EQ(warm, adaptor->warms_index_pages());
+
+        SyncPoint::GetInstance()->EnableProcessing();
+        DeferOp sync_point_guard([]() {
+            SyncPoint::GetInstance()->ClearAllCallBacks();
+            SyncPoint::GetInstance()->DisableProcessing();
+        });
+        SyncPoint::GetInstance()->SetCallBack("TabletReader::warm_prepared_indexes::warm", [&](void* arg) {
+            *std::get<2>(*static_cast<LookupWarmCall*>(arg)) = std::make_shared<FakeLookupWarmHandle>();
+        });
+        SyncPoint::GetInstance()->SetCallBack("lake::warm_column_row_pages::warm", [&](void* arg) {
+            ++*row_page_warms;
+            *std::get<2>(*static_cast<LookupWarmCall*>(arg)) = std::make_shared<FakeLookupWarmHandle>();
+        });
+        SyncPoint::GetInstance()->SetCallBack("Segment::_open:footer_file_options", [&](void*) { ++*footer_reads; });
+
+        // The only row of the second of the three segments (rssid == rowset id + segment_idx 2).
+        const int64_t rssid = kRowsetId + 2;
+        SparseRange<rowid_t> rows{Range<rowid_t>(0, 1)};
+        std::vector<std::shared_ptr<io::CacheWarmHandle>> handles;
+        // As NativeLookUpTask does: warm every segment's index pages, then the pages of the rows, then read.
+        adaptor->warm(rssid, &handles);
+        adaptor->warm_rows(rssid, rows, &handles);
+        auto iter_or = adaptor->get_iterator(rssid, rows);
+        CHECK(iter_or.ok()) << iter_or.status();
+        auto iter = std::move(iter_or).value();
+        std::vector<int32_t> out;
+        auto chunk = ChunkFactory::new_chunk(iter->schema(), 4096);
+        while (true) {
+            chunk->reset();
+            auto st = iter->get_next(chunk.get());
+            if (st.is_end_of_file()) break;
+            CHECK_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                out.push_back(chunk->get_column_by_index(1)->get(i).get_int32());
+            }
+        }
+        iter->close();
+        return out;
+    };
+
+    int warms_off = 0;
+    int warms_on = 0;
+    int footers_off = 0;
+    int footers_on = 0;
+    const auto rows_off = lookup(false, &warms_off, &footers_off);
+    const auto rows_on = lookup(true, &warms_on, &footers_on);
+    EXPECT_EQ((std::vector<int32_t>{20}), rows_off);
+    EXPECT_EQ(rows_off, rows_on);
+    EXPECT_EQ(0, warms_off);
+    EXPECT_GT(warms_on, 0);
+    // The warm passes and the read share the one target segment that the metadata cache keeps.
+    EXPECT_EQ(1, footers_off);
+    EXPECT_EQ(1, footers_on);
+}
+
+// A column that a column-mode partial update rewrote is read from its `.cols` file: the warm passes skip its pages in
+// the segment.
+TEST_F(LakeScanTabletAdaptorCacheTest, RewrittenColumnsAreNotWarmed) {
+    const bool saved_warm_index = config::lake_scan_warm_index;
+    const bool saved_scheduler = g_remote_io_scheduler_enabled.exchange(true);
+    config::lake_scan_warm_index = true;
+    DeferOp restore([&]() {
+        config::lake_scan_warm_index = saved_warm_index;
+        g_remote_io_scheduler_enabled.store(saved_scheduler);
+    });
+
+    // Both looked-up columns of segment 2 were rewritten; segment 0 was not.
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_id, kVersion));
+    auto updated = std::make_shared<TabletMetadataPB>(*metadata);
+    auto& dcg = (*updated->mutable_dcg_meta()->mutable_dcgs())[static_cast<uint32_t>(kRowsetId + 2)];
+    auto* ids = dcg.add_unique_column_ids();
+    for (const auto& column : updated->schema().column()) {
+        ids->add_column_ids(column.unique_id());
+    }
+    dcg.add_column_files("rewritten.cols");
+    dcg.add_versions(kVersion);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(updated));
+    _tablet_mgr->metacache()->prune();
+
+    LakeScanLazyMaterializationContext ctx;
+    TLakeScanNode scan_node;
+    ctx.set_scan_node(scan_node);
+    auto tablet = _tablet_mgr->get_tablet(_tablet_id, kVersion);
+    ASSERT_OK(tablet.status());
+    std::vector<BaseRowsetSharedPtr> rowsets;
+    for (auto& rs : tablet->get_rowsets()) {
+        rowsets.emplace_back(rs);
+    }
+    ctx.capture_rowsets(
+            static_cast<int32_t>(_tablet_id), kVersion, rowsets,
+            {.use_page_cache = true, .fill_data_cache = true, .fill_metadata_cache = true, .skip_disk_cache = false});
+    RuntimeState state(TUniqueId(), TQueryOptions(), TQueryGlobals(), nullptr);
+    FragmentDictState dict_state;
+    state.set_fragment_dict_state(&dict_state);
+    ObjectPool pool;
+    auto slots = create_slots(&state, &pool, {"c0", "c1"});
+    ASSERT_FALSE(slots.empty());
+    ASSIGN_OR_ABORT(auto adaptor, create_look_up_tablet_adaptor(RowPositionDescriptor::Type::LAKE_SCAN));
+    ASSERT_OK(adaptor->capture(&ctx));
+    ASSERT_OK(adaptor->init(_tablet_id));
+    ASSERT_OK(adaptor->init_schema(&state));
+    ASSERT_OK(adaptor->init_access_path(&state, &pool));
+    ASSERT_OK(adaptor->init_global_dicts(&state, &pool, slots));
+    ASSERT_OK(adaptor->init_read_columns(slots));
+
+    int index_warms = 0;
+    int row_warms = 0;
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp sync_point_guard([]() {
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    SyncPoint::GetInstance()->SetCallBack("TabletReader::warm_prepared_indexes::warm", [&](void* arg) {
+        ++index_warms;
+        *std::get<2>(*static_cast<LookupWarmCall*>(arg)) = std::make_shared<FakeLookupWarmHandle>();
+    });
+    SyncPoint::GetInstance()->SetCallBack("lake::warm_column_row_pages::warm", [&](void* arg) {
+        ++row_warms;
+        *std::get<2>(*static_cast<LookupWarmCall*>(arg)) = std::make_shared<FakeLookupWarmHandle>();
+    });
+
+    const SparseRange<rowid_t> rows{Range<rowid_t>(0, 1)};
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> handles;
+    adaptor->warm(kRowsetId + 2, &handles);
+    adaptor->warm_rows(kRowsetId + 2, rows, &handles);
+    EXPECT_EQ(0, index_warms);
+    EXPECT_EQ(0, row_warms);
+    EXPECT_TRUE(handles.empty());
+
+    adaptor->warm(kRowsetId, &handles);
+    adaptor->warm_rows(kRowsetId, rows, &handles);
+    EXPECT_GT(row_warms, 0);
+}
+
+namespace {
+
+class SubmittedBlocksHandle final : public io::CacheWarmHandle {
+public:
+    explicit SubmittedBlocksHandle(size_t blocks) : _blocks(blocks) {}
+    size_t submitted_blocks() const override { return _blocks; }
+    size_t pending_blocks() const override { return _blocks; }
+
+private:
+    size_t _blocks;
+};
+
+// Records the warm calls of a lookup; every warm_rows() fill submits |row_blocks| blocks.
+class RecordingWarmAdaptor final : public LookUpTabletAdaptor {
+public:
+    explicit RecordingWarmAdaptor(size_t row_blocks) : _row_blocks(row_blocks) {}
+    Status init(int64_t) override { return Status::OK(); }
+    Status capture(GlobalLateMaterilizationContext*) override { return Status::OK(); }
+    Status init_schema(RuntimeState*) override { return Status::OK(); }
+    Status init_access_path(RuntimeState*, ObjectPool*) override { return Status::OK(); }
+    Status init_global_dicts(RuntimeState*, ObjectPool*, const std::vector<SlotDescriptor*>&) override {
+        return Status::OK();
+    }
+    Status init_read_columns(const std::vector<SlotDescriptor*>&) override { return Status::OK(); }
+    StatusOr<ChunkIteratorPtr> get_iterator(int64_t, SparseRange<rowid_t>) override {
+        return Status::NotSupported("not read");
+    }
+    bool warms_index_pages() const override { return true; }
+    void warm(int64_t rssid, std::vector<std::shared_ptr<io::CacheWarmHandle>>*) override {
+        index_warms.push_back(rssid);
+    }
+    void warm_rows(int64_t rssid, const SparseRange<rowid_t>&,
+                   std::vector<std::shared_ptr<io::CacheWarmHandle>>* handles) override {
+        row_warms.push_back(rssid);
+        handles->push_back(std::make_shared<SubmittedBlocksHandle>(_row_blocks));
+    }
+
+    std::vector<int64_t> index_warms;
+    std::vector<int64_t> row_warms;
+
+private:
+    size_t _row_blocks;
+};
+
+pipeline::NativeLookUpTask::RowLocators three_locators() {
+    pipeline::NativeLookUpTask::RowLocators locators;
+    for (uint32_t rssid : {7, 8, 9}) {
+        locators.emplace_back(100 + rssid, rssid, SparseRange<rowid_t>(0, 10));
+    }
+    return locators;
+}
+
+} // namespace
+
+// A cold lookup warms the index pages and the row pages of every locator's segment.
+TEST(NativeLookUpTaskWarmTest, ColdLookupWarmsEverySegment) {
+    RecordingWarmAdaptor adaptor(/*row_blocks=*/2);
+    std::vector<int64_t> inits;
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> handles;
+    ASSERT_OK(pipeline::NativeLookUpTask::_warm_row_locators(
+            &adaptor, three_locators(),
+            [&](int64_t tablet_id) {
+                inits.push_back(tablet_id);
+                return Status::OK();
+            },
+            &handles));
+    EXPECT_EQ((std::vector<int64_t>{7, 8, 9}), adaptor.index_warms);
+    EXPECT_EQ((std::vector<int64_t>{7, 8, 9}), adaptor.row_warms);
+    EXPECT_EQ(6, inits.size());
+    EXPECT_EQ(3, handles.size());
+}
+
+// When the first segment's row pages are all cached, the lookup is hot: the row pages of the other segments are not
+// asked for, while the index pages of every segment still are.
+TEST(NativeLookUpTaskWarmTest, HotLookupStopsAfterTheFirstSegment) {
+    RecordingWarmAdaptor adaptor(/*row_blocks=*/0);
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> handles;
+    ASSERT_OK(pipeline::NativeLookUpTask::_warm_row_locators(
+            &adaptor, three_locators(), [](int64_t) { return Status::OK(); }, &handles));
+    EXPECT_EQ((std::vector<int64_t>{7, 8, 9}), adaptor.index_warms);
+    EXPECT_EQ((std::vector<int64_t>{7}), adaptor.row_warms);
+    EXPECT_EQ(1, handles.size());
+}
+
+// The locators are sorted by tablet: each warm pass prepares the adaptor once per tablet, not once per segment.
+TEST(NativeLookUpTaskWarmTest, EachPassPreparesATabletOnce) {
+    RecordingWarmAdaptor adaptor(/*row_blocks=*/1);
+    pipeline::NativeLookUpTask::RowLocators locators;
+    locators.emplace_back(100, 7, SparseRange<rowid_t>(0, 10));
+    locators.emplace_back(100, 8, SparseRange<rowid_t>(0, 10));
+    locators.emplace_back(101, 9, SparseRange<rowid_t>(0, 10));
+    std::vector<int64_t> inits;
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> handles;
+    ASSERT_OK(pipeline::NativeLookUpTask::_warm_row_locators(
+            &adaptor, locators,
+            [&](int64_t tablet_id) {
+                inits.push_back(tablet_id);
+                return Status::OK();
+            },
+            &handles));
+    EXPECT_EQ((std::vector<int64_t>{7, 8, 9}), adaptor.index_warms);
+    EXPECT_EQ((std::vector<int64_t>{7, 8, 9}), adaptor.row_warms);
+    EXPECT_EQ((std::vector<int64_t>{100, 101, 100, 101}), inits);
+}
+
+// A failure to prepare the adaptor for a tablet fails the lookup.
+TEST(NativeLookUpTaskWarmTest, InitFailureIsReturned) {
+    RecordingWarmAdaptor adaptor(/*row_blocks=*/1);
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> handles;
+    auto st = pipeline::NativeLookUpTask::_warm_row_locators(
+            &adaptor, three_locators(), [](int64_t) { return Status::InternalError("no tablet"); }, &handles);
+    EXPECT_TRUE(st.is_internal_error());
+    EXPECT_TRUE(adaptor.index_warms.empty());
 }
 
 } // namespace starrocks

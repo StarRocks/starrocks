@@ -453,4 +453,6 @@ message BuiltinInvertedIndexPB {
     optional bytes placeholder_3 = 3;
     optional bytes placeholder_4 = 4;
     optional BuiltinInvertedIndexExtPB ext = 5;
+    // Tag 6 is reserved (allocated separately for extensions). Next tag must start at 7.
+    reserved 6;
 }

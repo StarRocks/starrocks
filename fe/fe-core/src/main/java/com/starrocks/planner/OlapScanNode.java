@@ -758,19 +758,21 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
                 throw new StarRocksException(message);
             }
 
+            // Before a local replica is preferred, because the expected replica may be on another node.
+            if (!hintsReplicaIds.isEmpty()) {
+                allQueryableReplicas.removeIf(replica -> !hintsReplicaIds.contains(replica.getId()));
+                localReplicas.removeIf(replica -> !hintsReplicaIds.contains(replica.getId()));
+                // direct return if no expected replica
+                if (allQueryableReplicas.isEmpty()) {
+                    continue;
+                }
+            }
+
             List<Replica> replicas = null;
             if (!localReplicas.isEmpty()) {
                 replicas = localReplicas;
             } else {
                 replicas = allQueryableReplicas;
-            }
-
-            if (!hintsReplicaIds.isEmpty()) {
-                replicas.removeIf(replica -> !hintsReplicaIds.contains(replica.getId()));
-                // direct return if no expected replica
-                if (replicas.isEmpty()) {
-                    continue;
-                }
             }
 
             // TODO: Implement a more robust strategy for tablet affinity.
@@ -1783,6 +1785,15 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
                     partitionVersionAndIds.stream().map(p -> p.second).collect(Collectors.toList()));
             scanNode.setSelected_partition_versions(
                     partitionVersionAndIds.stream().map(p -> p.first).collect(Collectors.toList()));
+
+            // See the note on TNormalOlapScanNode.selected_tablet_ids. Taken from the scan ranges, because a REPLICA
+            // clause drops tablets only when the ranges are built.
+            List<Long> tabletIds = result.stream()
+                    .map(locations -> locations.getScan_range().getInternal_scan_range().getTablet_id())
+                    .distinct().sorted().collect(Collectors.toList());
+            if (tabletIds.size() < totalTabletsNum) {
+                scanNode.setSelected_tablet_ids(tabletIds);
+            }
         }
 
         scanNode.setTablet_id(olapTable.getId());

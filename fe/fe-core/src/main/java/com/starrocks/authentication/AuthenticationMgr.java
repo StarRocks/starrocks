@@ -25,6 +25,7 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.PrintableMap;
+import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.persist.AlterUserInfo;
 import com.starrocks.persist.CreateUserInfo;
 import com.starrocks.persist.EditLog;
@@ -42,9 +43,11 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.CreateUserStmt;
 import com.starrocks.sql.ast.DropUserStmt;
+import com.starrocks.sql.ast.UserAuthOption;
 import com.starrocks.sql.ast.UserRef;
 import com.starrocks.sql.ast.group.CreateGroupProviderStmt;
 import com.starrocks.sql.ast.group.DropGroupProviderStmt;
+import com.starrocks.sql.parser.NodePosition;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -117,15 +120,22 @@ public class AuthenticationMgr {
     }
 
     private static class UserAuthInfoTreeMap extends TreeMap<UserIdentity, UserAuthenticationInfo> {
+        private static final int IP = 1;
+        private static final int IP_PATTERN = 2;
+        private static final int DOMAIN = 3;
+        private static final int ANY = 4;
+
         public UserAuthInfoTreeMap() {
             super((o1, o2) -> {
-                // make sure that ip > domain > %
-                int compareHostScore = scoreUserIdentityHost(o1).compareTo(scoreUserIdentityHost(o2));
+                // make sure that ip > ip pattern > domain > %
+                int score = scoreUserIdentityHost(o1);
+                int compareHostScore = Integer.compare(score, scoreUserIdentityHost(o2));
                 if (compareHostScore != 0) {
                     return compareHostScore;
                 }
                 // host type is the same, compare host
-                int compareByHost = o1.getHost().compareTo(o2.getHost());
+                int compareByHost = score == IP_PATTERN ? comparePattern(o1.getHost(), o2.getHost())
+                        : o1.getHost().compareTo(o2.getHost());
                 if (compareByHost != 0) {
                     return compareByHost;
                 }
@@ -138,19 +148,72 @@ public class AuthenticationMgr {
          * If someone log in from 10.1.1.1 with name "test_user", the matching UserIdentity
          * can be sorted in the below order,
          * 1. test_user@10.1.1.1
-         * 2. test_user@["hostname"], in which "hostname" can be resolved to 10.1.1.1.
+         * 2. test_user@10.1.%, then test_user@10.%, see {@link #comparePattern(String, String)}.
+         * 3. test_user@["hostname"], in which "hostname" can be resolved to 10.1.1.1.
          * If multiple hostnames match the login ip, just return one randomly.
-         * 3. test_user@%, as a fallback.
+         * 4. test_user@%, as a fallback.
          */
-        private static Integer scoreUserIdentityHost(UserIdentity userIdentity) {
-            // ip(1) > hostname(2) > %(3)
+        private static int scoreUserIdentityHost(UserIdentity userIdentity) {
             if (userIdentity.isDomain()) {
-                return 2;
+                return DOMAIN;
             }
-            if (userIdentity.getHost().equals(UserAuthenticationInfo.ANY_HOST)) {
-                return 3;
+            String host = userIdentity.getHost();
+            if (host.equals(UserAuthenticationInfo.ANY_HOST)) {
+                return ANY;
             }
-            return 1;
+            return literalPrefixLength(host) == host.length() ? IP : IP_PATTERN;
+        }
+
+        /**
+         * Put the more specific pattern first, so that a pattern that matches only a subset of what another
+         * one matches is never placed after it. Such a pattern has neither a shorter literal prefix, nor a
+         * shorter minimum match, nor, when these are equal, fewer literal characters or more places where
+         * '%' allows any length. A run of wildcards is one place: '%_', '_%' and '%%_' match the same.
+         */
+        private static int comparePattern(String host1, String host2) {
+            int result = Integer.compare(literalPrefixLength(host2), literalPrefixLength(host1));
+            if (result == 0) {
+                result = Integer.compare(minMatchLength(host2), minMatchLength(host1));
+            }
+            if (result == 0) {
+                result = Integer.compare(literalCount(host2), literalCount(host1));
+            }
+            if (result == 0) {
+                result = Integer.compare(openRunCount(host1), openRunCount(host2));
+            }
+            return result != 0 ? result : host1.compareTo(host2);
+        }
+
+        private static int literalPrefixLength(String host) {
+            int i = 0;
+            while (i < host.length() && host.charAt(i) != '%' && host.charAt(i) != '_') {
+                i++;
+            }
+            return i;
+        }
+
+        private static int minMatchLength(String host) {
+            return (int) host.chars().filter(c -> c != '%').count();
+        }
+
+        private static int literalCount(String host) {
+            return (int) host.chars().filter(c -> c != '%' && c != '_').count();
+        }
+
+        // number of wildcard runs that contain '%'
+        private static int openRunCount(String host) {
+            int count = 0;
+            boolean open = false;
+            for (int i = 0; i < host.length(); i++) {
+                char c = host.charAt(i);
+                if (c == '%' && !open) {
+                    open = true;
+                    count++;
+                } else if (c != '%' && c != '_') {
+                    open = false;
+                }
+            }
+            return count;
         }
     }
 
@@ -415,6 +478,41 @@ public class AuthenticationMgr {
                             userProperty.update(finalUpdateInfo);
                         }
                     });
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    /**
+     * Whether the built-in root user uses native authentication and has no password.
+     */
+    public boolean isRootPasswordUnset() {
+        readLock();
+        try {
+            UserAuthenticationInfo info = userToAuthenticationInfo.get(UserIdentity.ROOT);
+            return info != null && AuthPlugin.Server.MYSQL_NATIVE_PASSWORD.name().equalsIgnoreCase(info.getAuthPlugin())
+                    && (info.getPassword() == null || info.getPassword().length == 0);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    /**
+     * Sets the native password of the built-in root user, given as a hash, unless root got a password in the meantime.
+     *
+     * @return whether the password was set
+     */
+    public boolean initRootPassword(String passwordHash) {
+        UserAuthenticationInfo info = new UserAuthenticationInfo(UserRef.ROOT,
+                new UserAuthOption(null, passwordHash, false, NodePosition.ZERO));
+        writeLock();
+        try {
+            if (!isRootPasswordUnset()) {
+                return false;
+            }
+            GlobalStateMgr.getCurrentState().getEditLog().logAlterUser(new AlterUserInfo(UserIdentity.ROOT, info),
+                    wal -> userToAuthenticationInfo.put(UserIdentity.ROOT, info));
+            return true;
         } finally {
             writeUnlock();
         }

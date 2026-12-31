@@ -253,8 +253,10 @@ public class LakeTableIndexFastPathJobBaseTest {
         // stubbing if invoked inside another when().thenReturn(...) chain).
         EditLog editLog = mockEditLog();
         when(gsm.getEditLog()).thenReturn(editLog);
-        // runRunningJob looks up the nodes its in-flight tasks went to; by default the cluster knows none of them.
+        // runRunningJob looks up the nodes its in-flight tasks went to; by default the cluster knows all of them.
         SystemInfoService clusterInfo = mock(SystemInfoService.class);
+        ComputeNode knownNode = mock(ComputeNode.class);
+        when(clusterInfo.getBackendOrComputeNode(anyLong())).thenReturn(knownNode);
         NodeMgr nodeMgr = mock(NodeMgr.class);
         when(nodeMgr.getClusterInfo()).thenReturn(clusterInfo);
         when(gsm.getNodeMgr()).thenReturn(nodeMgr);
@@ -603,6 +605,16 @@ public class LakeTableIndexFastPathJobBaseTest {
                     argThat(txnInfo -> txnInfo.txnId == 1000L)), times(1));
             utilsStatic.verify(() -> Utils.sendAbortTxnWithCleanup(any(), any(), any()), times(1));
             utilsStatic.verify(() -> Utils.abortTxnWithCleanup(any(), any(), any(), any()), never());
+
+            // A dropped node reports too. Its tablet is aborted on the node it is assigned to now.
+            when(gsm.getNodeMgr().getClusterInfo().getBackendOrComputeNode(-1L)).thenReturn(null);
+            for (LakeTableAddIndexJob job : List.of(cancelled, forcedOut, running, finished)) {
+                job.handleFinishReportOfRemovedTask(11L, -1L);
+            }
+            utilsStatic.verify(() -> Utils.abortTxnWithCleanup(eq(List.of(11L)), eq(Map.of()),
+                    argThat(txnInfo -> txnInfo.txnId == 1000L), any()), times(1));
+            utilsStatic.verify(() -> Utils.abortTxnWithCleanup(any(), any(), any(), any()), times(1));
+            utilsStatic.verify(() -> Utils.sendAbortTxnWithCleanup(any(), any(), any()), times(1));
         }
     }
 
@@ -1592,13 +1604,44 @@ public class LakeTableIndexFastPathJobBaseTest {
         batch.addTask(mockTaskFinished(false, 1L, 1L));
         setField(job, "batchTask", batch);
 
-        // The in-flight round also checks the nodes the tasks went to; this cluster knows none of them.
+        // The in-flight round also checks the nodes the tasks went to.
         GlobalStateMgr gsm = buildLockableGsm(new Database(2L, "db"), mock(OlapTable.class));
         try (MockedStatic<GlobalStateMgr> gsmStatic = Mockito.mockStatic(GlobalStateMgr.class)) {
             gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
             invokePrivate(job, "runRunningJob");
         }
         assertEquals(AlterJobV2.JobState.RUNNING, job.getJobState());
+    }
+
+    /** A dropped node reports no tasks any more, so nothing resends the ones it had not finished. */
+    @Test
+    public void testRunRunningJob_CancelsWhenDispatchedNodeIsDropped() throws Exception {
+        LakeTableAddIndexJob job = newJob();
+        setField(job, "jobState", AlterJobV2.JobState.RUNNING);
+        AgentBatchTask batch = new AgentBatchTask();
+        batch.addTask(mockTaskFinished(true, 12L, 1L));
+        AgentTask lostTask = mockTaskFinished(false, 11L, 2L);
+        when(lostTask.getTaskType()).thenReturn(TTaskType.ALTER);
+        batch.addTask(lostTask);
+        setField(job, "batchTask", batch);
+        GlobalStateMgr gsm = buildLockableGsm(new Database(2L, "db"), mock(OlapTable.class));
+        SystemInfoService clusterInfo = gsm.getNodeMgr().getClusterInfo();
+        when(clusterInfo.getBackendOrComputeNode(12L)).thenReturn(null);
+
+        try (MockedStatic<GlobalStateMgr> gsmStatic = Mockito.mockStatic(GlobalStateMgr.class)) {
+            gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
+            // Node 12 is gone too, but it finished its task first.
+            invokePrivate(job, "runRunningJob");
+            assertEquals(AlterJobV2.JobState.RUNNING, job.getJobState());
+
+            assertTrue(AgentTaskQueue.addTask(lostTask));
+            when(clusterInfo.getBackendOrComputeNode(11L)).thenReturn(null);
+            AlterCancelException thrown = assertThrows(AlterCancelException.class,
+                    () -> invokePrivate(job, "runRunningJob"));
+            assertTrue(thrown.getMessage().contains("node 11 was dropped"), thrown.getMessage());
+        } finally {
+            AgentTaskQueue.removeTask(11L, TTaskType.ALTER, 2L);
+        }
     }
 
     /**

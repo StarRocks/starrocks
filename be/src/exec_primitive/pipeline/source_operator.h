@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -203,6 +204,10 @@ public:
     const std::vector<const Pipeline*>& group_dependent_pipelines() const {
         return _source_factory()->group_dependent_pipelines();
     }
+
+    // For a source whose chunks are buffered by the drivers of another pipeline, which can happen before its own driver
+    // runs: it calls the callback, on one of those threads, when the first chunk is buffered.
+    virtual void set_first_chunk_buffered_callback(std::function<void()> callback) {}
 
     // Donot call notify in any lock scope
     auto defer_notify() {

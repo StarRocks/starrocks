@@ -18,6 +18,7 @@ set(LIBRARY_OUTPUT_PATH "${BUILD_DIR}/src/runtime")
 set(EXECUTABLE_OUTPUT_PATH "${BUILD_DIR}/src/runtime")
 
 set(RUNTIME_SRCS
+    async_precondition.cpp
     byte_buffer.cpp
     paimon_cpp_library.cpp
     message_body_sink.cpp

@@ -61,6 +61,7 @@ static Status vacuum_expired_tablet_metadata(TabletManager* tablet_mgr, std::str
         if (!meta_ver_checker(version)) {
             continue;
         }
+        RETURN_IF_ERROR(check_vacuum_process_exit());
         const string path = join_path(metadata_root_location, name);
         bool need_clear = false;
         if (has_expired && tablet_id == 0 && version == kInitialVersion) {
@@ -91,6 +92,7 @@ static Status vacuum_expired_tablet_metadata(TabletManager* tablet_mgr, std::str
         if (!meta_ver_checker(version)) {
             continue;
         }
+        RETURN_IF_ERROR(check_vacuum_process_exit());
         auto path = join_path(metadata_root_location, name);
         bool need_clear = true;
         ASSIGN_OR_RETURN(auto metadatas, TabletManager::get_metas_from_bundle_tablet_metadata(path, fs.get()));
@@ -152,6 +154,7 @@ static StatusOr<std::pair<int64_t, int64_t>> vacuum_orphaned_datafiles(
               << "Start to delete orphan data files: " << data_files_to_vacuum.size()
               << ", total size: " << bytes_to_delete;
 
+    RETURN_IF_ERROR(check_vacuum_process_exit());
     RETURN_IF_ERROR(do_delete_files(fs.get(), files_to_delete));
 
     return std::pair<int64_t, int64_t>(files_to_delete.size(), bytes_to_delete);
@@ -179,6 +182,7 @@ Status vacuum_full_impl(TabletManager* tablet_mgr, const VacuumFullRequest& requ
     if (UNLIKELY(request.max_check_version() < 0)) {
         return Status::InvalidArgument("value of max_check_version is unset or negative");
     }
+    RETURN_IF_ERROR(check_vacuum_process_exit());
 
     const auto grace_timestamp = request.grace_timestamp();
     const auto min_active_txn_id = request.min_active_txn_id();

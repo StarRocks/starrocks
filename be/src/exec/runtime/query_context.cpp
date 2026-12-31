@@ -131,6 +131,7 @@ void QueryContext::attach_to_runtime_state(RuntimeState* state) {
     auto lifetime = weak_from_this();
     DCHECK(!lifetime.expired());
     state->set_query_ctx(this, &query_runtime_state(), object_pool());
+    state->async_preconditions().enable_wakeups(lifetime);
     state->set_query_ctx_lifetime(std::move(lifetime));
 }
 

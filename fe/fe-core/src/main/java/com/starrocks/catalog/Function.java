@@ -492,6 +492,13 @@ public class Function implements Writable, GsonPostProcessable {
         return strict;
     }
 
+    // Puts "strict" = "true" in `properties` for a strict function. Not strict is the default and is left out.
+    protected void addStrictProperty(Map<String, String> properties) {
+        if (strict) {
+            properties.put(CreateFunctionStmt.STRICT_KEY, "true");
+        }
+    }
+
     public FunctionName getFunctionName() {
         return name;
     }
@@ -1134,6 +1141,8 @@ public class Function implements Writable, GsonPostProcessable {
                 return CreateFunctionStmt.TYPE_STARROCKS_JAR;
             case PYTHON:
                 return CreateFunctionStmt.TYPE_STARROCKS_PYTHON;
+            case WASM:
+                return CreateFunctionStmt.TYPE_STARROCKS_WASM;
             default:
                 return null;
         }

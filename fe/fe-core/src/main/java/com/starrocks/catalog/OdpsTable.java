@@ -107,6 +107,11 @@ public class OdpsTable extends Table {
     }
 
     @Override
+    public boolean isAnalyzableExternalTable() {
+        return true;
+    }
+
+    @Override
     public boolean isUnPartitioned() {
         return partitionColumns.isEmpty();
     }

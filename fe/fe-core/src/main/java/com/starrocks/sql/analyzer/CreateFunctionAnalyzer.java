@@ -19,6 +19,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.primitives.Primitives;
 import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionName;
@@ -101,6 +102,8 @@ public class CreateFunctionAnalyzer {
                 analyzeJavaUDFClass(stmt, checksum, context);
             } else if (CreateFunctionStmt.TYPE_STARROCKS_PYTHON.equalsIgnoreCase(langType)) {
                 analyzePython(stmt, context);
+            } else if (CreateFunctionStmt.TYPE_STARROCKS_WASM.equalsIgnoreCase(langType)) {
+                analyzeWasm(stmt, context);
             } else {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR, "unknown lang type");
             }
@@ -218,9 +221,9 @@ public class CreateFunctionAnalyzer {
             ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
                     "'" + CreateFunctionStmt.STRICT_KEY + "' must be 'true' or 'false', but was '" + value + "'");
         }
-        if (!stmt.isScalar()) {
+        if ("true".equalsIgnoreCase(stmt.getProperties().get(CreateFunctionStmt.IS_ANALYTIC_NAME))) {
             ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
-                    "'" + CreateFunctionStmt.STRICT_KEY + "' = 'true' is only supported for scalar functions");
+                    "'" + CreateFunctionStmt.STRICT_KEY + "' = 'true' is not supported for window functions");
         }
         return true;
     }
@@ -423,16 +426,19 @@ public class CreateFunctionAnalyzer {
         Method method = mainClass.getMethod(CreateFunctionStmt.EVAL_METHOD_NAME, true);
         mainClass.checkMethodNonStaticAndPublic(method);
         mainClass.checkArgumentCount(method, argsDef.getArgTypes().length, argsDef.isVariadic());
-        mainClass.checkScalarReturnUdfType(method, returnType.getType());
+        if (!argsDef.isVariadic() && method.getReturnType().isPrimitive()) {
+            mainClass.checkPrimitiveScalarUdfType(method, returnType.getType(), method.getReturnType(),
+                    CreateFunctionStmt.RETURN_FIELD_NAME);
+        } else {
+            mainClass.checkScalarReturnUdfType(method, returnType.getType());
+        }
 
         // Validate parameter types
         if (argsDef.isVariadic()) {
             mainClass.checkVarargsScalarParameters(method, argsDef.getArgTypes());
         } else {
             for (int i = 0; i < method.getParameters().length; i++) {
-                Parameter p = method.getParameters()[i];
-                mainClass.checkScalarUdfType(method, argsDef.getArgTypes()[i], p.getType(),
-                        p.getParameterizedType(), p.getName());
+                mainClass.checkParamUdfType(method, argsDef.getArgTypes()[i], method.getParameters()[i]);
             }
         }
     }
@@ -652,9 +658,7 @@ public class CreateFunctionAnalyzer {
                 mainClass.checkVarargsParameters(method, argsDef.getArgTypes(), 0);
             } else {
                 for (int i = 0; i < method.getParameters().length; i++) {
-                    Parameter p = method.getParameters()[i];
-                    mainClass.checkScalarUdfType(method, argsDef.getArgTypes()[i], p.getType(),
-                            p.getParameterizedType(), p.getName());
+                    mainClass.checkParamUdfType(method, argsDef.getArgTypes()[i], method.getParameters()[i]);
                 }
             }
         }
@@ -835,10 +839,14 @@ public class CreateFunctionAnalyzer {
         }
 
         private void checkParamUdfType(Method method, Type expType, Parameter p) {
-            // UDAF/UDTF args go through this path; STRUCT support requires the formal
-            // generic Java type for record-class binding, so delegate to the same recursive
-            // scalar/array/map/struct validator used by scalar UDF.
-            checkScalarUdfType(method, expType, p.getType(), p.getParameterizedType(), p.getName());
+            // A parameter that takes a SQL argument, of a function that is not variadic. It may have a primitive
+            // type (int for INT, ...). Otherwise STRUCT support requires the formal generic Java type for
+            // record-class binding, so delegate to the recursive scalar/array/map/struct validator.
+            if (p.getType().isPrimitive()) {
+                checkPrimitiveScalarUdfType(method, expType, p.getType(), p.getName());
+            } else {
+                checkScalarUdfType(method, expType, p.getType(), p.getParameterizedType(), p.getName());
+            }
         }
 
         private void checkReturnUdfType(Method method, Type expType) {
@@ -855,6 +863,19 @@ public class CreateFunctionAnalyzer {
             // parameterized type at the call site (see checkParamUdfType for UDAF and the
             // direct checkScalarUdfType call for UDTF in analyzeStarrocksJarUdtf).
             checkScalarUdfType(method, expType, ptype, ptype, pname);
+        }
+
+        // int for INT, double for DOUBLE, ...: for a parameter that takes a SQL argument (and the return value of a
+        // scalar UDF), when the function is not variadic.
+        private void checkPrimitiveScalarUdfType(Method method, Type expType, Class<?> ptype, String pname) {
+            Class<?> cls = expType instanceof ScalarType
+                    ? PRIMITIVE_TYPE_TO_JAVA_CLASS_TYPE.get(((ScalarType) expType).getPrimitiveType()) : null;
+            if (cls == null || !cls.equals(Primitives.wrap(ptype))) {
+                ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                        String.format("UDF class '%s' method '%s' parameter %s[%s] type does not match %s",
+                                clazz.getCanonicalName(), method.getName(), pname, ptype.getName(),
+                                cls == null ? expType.toSql() : cls.getCanonicalName()));
+            }
         }
 
         private void checkScalarReturnUdfType(Method method, Type expType) {
@@ -1216,6 +1237,59 @@ public class CreateFunctionAnalyzer {
                 serviceUrl(serviceUrl);
         ScalarFunction function = scalarFunctionBuilder.build();
         function.setChecksum(checksum);
+        stmt.setFunction(function);
+    }
+
+    /**
+     * A WebAssembly scalar UDF: a .wasm module whose exported function {@code symbol} evaluates a batch
+     * of rows passed as an Arrow IPC stream (see be/src/exprs/udf/wasm/wasm_udf.h for the ABI). The
+     * module cannot be checked here: the FE does not run wasm, so a missing export or a bad signature
+     * fails the first query that calls the function.
+     */
+    private void analyzeWasm(CreateFunctionStmt stmt, ConnectContext context) {
+        if (!stmt.isScalar()) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "WebAssembly UDFs can only be scalar functions");
+        }
+        if (stmt.getContent() != null) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "WebAssembly UDFs cannot be inline; set '" + CreateFunctionStmt.FILE_KEY + "' to a .wasm file");
+        }
+        Map<String, String> properties = stmt.getProperties();
+        String objectFile = properties.get(CreateFunctionStmt.FILE_KEY);
+        if (Strings.isNullOrEmpty(objectFile)) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "No '" + CreateFunctionStmt.FILE_KEY + "' in properties");
+        }
+        // The BE tells UDF kinds apart by the file suffix when it reloads its local copies after a restart.
+        if (!StringUtils.endsWithIgnoreCase(objectFile, ".wasm")) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "WebAssembly UDF file must end with .wasm: " + objectFile);
+        }
+        String symbol = properties.get(CreateFunctionStmt.SYMBOL_KEY);
+        if (Strings.isNullOrEmpty(symbol)) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "No '" + CreateFunctionStmt.SYMBOL_KEY + "' in properties");
+        }
+        String inputType = properties.getOrDefault(CreateFunctionStmt.INPUT_TYPE, CreateFunctionStmt.INPUT_TYPE_ARROW);
+        if (!CreateFunctionStmt.INPUT_TYPE_ARROW.equalsIgnoreCase(inputType)) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                    "WebAssembly UDFs only support '" + CreateFunctionStmt.INPUT_TYPE + "'='"
+                            + CreateFunctionStmt.INPUT_TYPE_ARROW + "'");
+        }
+        String checksum = computeMd5(stmt);
+
+        FunctionName functionName = FunctionRefAnalyzer.resolveFunctionName(
+                stmt.getFunctionRef(),
+                stmt.getFunctionRef().isGlobalFunction() ? FunctionRefAnalyzer.GLOBAL_UDF_DB
+                        : context.getDatabase());
+        FunctionArgsDef argsDef = stmt.getArgsDef();
+        ScalarFunction function = ScalarFunction.createUdf(
+                functionName, argsDef.getArgTypes(),
+                stmt.getReturnType().getType(), argsDef.isVariadic(), TFunctionBinaryType.WASM,
+                objectFile, symbol, "", "", true, cloudConfiguration);
+        function.setChecksum(checksum);
+        function.setInputType(CreateFunctionStmt.INPUT_TYPE_ARROW);
         stmt.setFunction(function);
     }
 }

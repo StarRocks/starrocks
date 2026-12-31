@@ -639,7 +639,8 @@ void DataDir::perform_crm_gc(int32_t unused_crm_file_threshold_sec) {
         if (config::path_gc_check_step > 0 && counter % config::path_gc_check_step == 0) {
             SleepFor(MonoDelta::FromMilliseconds(config::path_gc_check_step_interval_ms));
         }
-        auto now = time(nullptr);
+        // Not time(nullptr): it can lag by a few milliseconds and return the second before the file's mtime.
+        auto now = UnixSeconds();
         auto mtime_or = FileSystem::Default()->get_file_modified_time(path);
         if (!mtime_or.ok() || (*mtime_or) <= 0) {
             continue;

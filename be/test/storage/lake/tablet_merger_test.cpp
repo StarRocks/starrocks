@@ -22,6 +22,7 @@
 #include "exec/exec_env.h"
 #include "storage/lake/sort_key_bounds_test_util.h"
 #include "storage/lake/tablet_reshard_test_base.h"
+#include "storage/lake/vacuum_test_util.h"
 
 namespace starrocks {
 
@@ -381,12 +382,104 @@ protected:
         }
         return nullptr;
     }
+
+    // Tablets covering [0, 50) and [50, 100), each with delete vector files.
+    struct DelvecSources {
+        std::vector<TabletMetadataPtr> sources;
+        std::vector<std::pair<int32_t, int32_t>> expected_rows;
+        std::vector<int32_t> deleted_keys;
+    };
+
+    // Each tablet loads keys lower..lower + 9 at version 2 with value 10k, upserts key lower + 3 with value 100k at
+    // version 3, and deletes keys lower + 1 and lower + 5 at version 4. The upsert and the delete each write a delete
+    // vector of the first load's segment.
+    DelvecSources publish_delvec_sources() {
+        DelvecSources result;
+        for (int32_t lower : {0, 50}) {
+            const int64_t tablet_id = next_id();
+            put_two_column_pk_tablet(tablet_id, lower, lower + 50);
+            std::vector<int32_t> keys(10);
+            std::iota(keys.begin(), keys.end(), lower);
+            CHECK_OK(publish_txns(tablet_id, 1, {write_two_column_load(tablet_id, keys, 10)}).status());
+            CHECK_OK(publish_txns(tablet_id, 2, {write_two_column_load(tablet_id, {lower + 3}, 100)}).status());
+            ASSIGN_OR_ABORT(
+                    auto published,
+                    publish_txns(tablet_id, 3,
+                                 {write_two_column_load(tablet_id, {lower + 1, lower + 5}, 10, TOpType::DELETE)}));
+            EXPECT_FALSE(published->delvec_meta().version_to_file().empty());
+            result.sources.push_back(published);
+            for (int32_t key : keys) {
+                if (key == lower + 1 || key == lower + 5) {
+                    result.deleted_keys.push_back(key);
+                } else {
+                    result.expected_rows.emplace_back(key, key == lower + 3 ? key * 100 : key * 10);
+                }
+            }
+        }
+        return result;
+    }
+
+    // The delete vector files |sources| list, by name, with the version each was created at.
+    static std::map<std::string, int64_t> delvec_files_of(const std::vector<TabletMetadataPtr>& sources) {
+        std::map<std::string, int64_t> files;
+        for (const auto& source : sources) {
+            for (const auto& [version, file] : source->delvec_meta().version_to_file()) files[file.name()] = version;
+        }
+        return files;
+    }
+
+    // Checks that |target| records each of |files| once as an orphan, with its creation version and |shared|.
+    static void expect_delvec_orphans(const TabletMetadataPB& target, const std::map<std::string, int64_t>& files,
+                                      bool shared) {
+        ASSERT_FALSE(files.empty());
+        std::map<std::string, int64_t> orphans;
+        for (const auto& orphan : target.orphan_files()) {
+            if (!orphan.name().ends_with(".delvec")) continue;
+            EXPECT_TRUE(orphans.emplace(orphan.name(), orphan.version()).second) << orphan.name() << " recorded twice";
+            EXPECT_EQ(shared, orphan.shared()) << orphan.name();
+            EXPECT_GT(orphan.size(), 0) << orphan.name();
+        }
+        EXPECT_EQ(files, orphans);
+    }
+
+    // Runs a whole vacuum pass that retains |min_retain_version| the way FE drives it: each round commits what the
+    // round before it proposed.
+    void run_incremental_vacuum(const std::vector<int64_t>& tablet_ids, int64_t min_retain_version, bool file_bundling,
+                                const std::vector<RetainSnapshotPB>& retain_snapshots = {}) {
+        VacuumStatePB state;
+        for (int round = 0; round < 2; ++round) {
+            VacuumRequest request;
+            VacuumResponse response;
+            for (int64_t tablet_id : tablet_ids) {
+                auto* info = request.add_tablet_infos();
+                info->set_tablet_id(tablet_id);
+                info->set_min_version(1);
+            }
+            request.set_min_retain_version(min_retain_version);
+            request.set_grace_timestamp(::time(nullptr) + 3600);
+            request.set_max_versions_per_round(100);
+            request.set_enable_file_bundling(file_bundling);
+            request.set_enable_shared_file_cleanup(true);
+            for (const auto& snapshot : retain_snapshots) {
+                request.add_retain_versions(snapshot.version());
+                request.add_retain_snapshots()->CopyFrom(snapshot);
+            }
+            request.mutable_vacuum_state()->CopyFrom(state);
+            lake::vacuum(_tablet_manager.get(), request, &response);
+            ASSERT_EQ(0, response.status().status_code()) << response.ShortDebugString();
+            state = response.vacuum_state();
+        }
+    }
 };
 
 TEST_F(LakeTabletMergerTest, test_tablet_merging_interval_projection_repeated_four_cycle_lifecycle) {
     ASSIGN_OR_ABORT(auto result,
                     run_repeated_four_cycle_lifecycle(/*enable_tde=*/false, /*fall_back_last_merge=*/false));
-    EXPECT_EQ(result.final_sst_orphans.size(), static_cast<size_t>(result.metadata->orphan_files_size()));
+    // Besides the SSTs left out, the last merge records the delete vector files of its sources.
+    const auto source_delvecs = delvec_files_of(result.final_sources);
+    expect_delvec_orphans(*result.metadata, source_delvecs, /*shared=*/false);
+    EXPECT_EQ(result.final_sst_orphans.size() + source_delvecs.size(),
+              static_cast<size_t>(result.metadata->orphan_files_size()));
     for (const auto& orphan : result.metadata->orphan_files()) EXPECT_TRUE(orphan.encryption_meta().empty());
 }
 
@@ -2871,8 +2964,15 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_basic) {
     EXPECT_EQ((static_cast<uint64_t>(6) << 32) | 5, carried.max_rss_rowid());
     EXPECT_EQ(4, carried.rssid_offset());
     EXPECT_FALSE(carried.has_delvec());
-    ASSERT_EQ(1, merged->orphan_files_size());
-    const auto& orphan = merged->orphan_files(0);
+    // The delete vector files of both sources, then the SST left out.
+    ASSERT_EQ(3, merged->orphan_files_size());
+    EXPECT_EQ("delvec-1", merged->orphan_files(0).name());
+    EXPECT_EQ("delvec-2", merged->orphan_files(1).name());
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FALSE(merged->orphan_files(i).shared());
+        EXPECT_EQ(base_version, merged->orphan_files(i).version());
+    }
+    const auto& orphan = merged->orphan_files(2);
     const auto& left_out = meta1->sstable_meta().sstables(0);
     EXPECT_EQ("sst-1", orphan.name());
     EXPECT_TRUE(orphan.shared());
@@ -7690,6 +7790,9 @@ TEST_F(LakeTabletMergerTest, test_merge_failpoint_after_write_delvec) {
 
     ASSERT_OK(run_merge(/*txn_id=*/3));
     ASSIGN_OR_ABORT(auto retry_metadata, _tablet_manager->get_tablet_metadata(target_tablet, kNewVersion));
+    std::multiset<std::string> orphan_names;
+    for (const auto& orphan : retry_metadata->orphan_files()) orphan_names.insert(orphan.name());
+    EXPECT_EQ((std::multiset<std::string>{"delvec-a", "delvec-b"}), orphan_names);
     ASSERT_TRUE(retry_metadata->delvec_meta().version_to_file().contains(kNewVersion));
     const auto& retry_file = retry_metadata->delvec_meta().version_to_file().at(kNewVersion);
     EXPECT_TRUE(retry_file.name().starts_with("0000000000000003_"));
@@ -7705,6 +7808,16 @@ TEST_F(LakeTabletMergerTest, test_merge_failpoint_after_write_delvec) {
     LakeIOOptions options;
     ASSERT_OK(get_del_vec(_tablet_manager.get(), *retry_metadata, source_a_rssid, false, options, &loaded));
     EXPECT_EQ(expected_merged_delvec.save(), loaded.save());
+
+    // Both attempts must pass the age check so the failed attempt can be reclaimed.
+    for (const auto& name : failed_files) {
+        ASSERT_NO_FATAL_FAILURE(
+                lake::set_vacuum_test_file_mtime(_tablet_manager->delvec_location(target_tablet, name)));
+    }
+    for (const auto& name : retry_files) {
+        ASSERT_NO_FATAL_FAILURE(
+                lake::set_vacuum_test_file_mtime(_tablet_manager->delvec_location(target_tablet, name)));
+    }
 
     VacuumFullRequest request;
     request.set_partition_id(1);
@@ -8935,14 +9048,16 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_rejects_copied_delete_vector_pa
     }
 }
 
-// A modern SST whose embedded delete-vector page cannot be read -- its version has no file in the source, or the page
+// A modern SST whose embedded delete-vector page cannot be read -- its version has no named file in the source, or the page
 // lies outside the file -- cannot be loaded. The merged tablet rebuilds its index instead of carrying the SSTs, and the
 // merge does not flush the sources, since the flush would have to load that SST: a flush attempt fails the test here.
 TEST_F(LakeTabletMergerTest, test_tablet_merging_unresolvable_sst_delvec_falls_back_without_flush) {
     set_failpoint_mode("fail_lake_pk_index_flush", FailPointTriggerModeType::ENABLE);
     DeferOp restore([&] { set_failpoint_mode("fail_lake_pk_index_flush", FailPointTriggerModeType::DISABLE); });
-    for (bool version_has_file : {false, true}) {
-        SCOPED_TRACE(version_has_file ? "page outside its file" : "version without a file");
+    enum class Page { kVersionWithoutFile, kFileWithoutName, kOutsideItsFile };
+    for (auto page_case : {Page::kVersionWithoutFile, Page::kFileWithoutName, Page::kOutsideItsFile}) {
+        SCOPED_TRACE(static_cast<int>(page_case));
+        const bool version_has_file = page_case == Page::kOutsideItsFile;
         const int64_t rebuild_before = merge_index_rebuild_total();
         ASSIGN_OR_ABORT(
                 auto result,
@@ -8957,10 +9072,17 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_unresolvable_sst_delvec_falls_b
                             } else {
                                 delvec->set_version(99);
                                 delvec->set_size(1);
+                                if (page_case == Page::kFileWithoutName) {
+                                    (*sources[0]->mutable_delvec_meta()->mutable_version_to_file())[99].set_size(1);
+                                }
                             }
                         }));
         EXPECT_EQ(rebuild_before + 1, merge_index_rebuild_total());
         expect_affine_sst_fallback_orphans(result);
+        // Vacuum cannot delete a file without a name.
+        for (const auto& orphan : result.published.at(result.target_tablet_id).orphan_files()) {
+            EXPECT_FALSE(orphan.name().empty());
+        }
     }
 }
 
@@ -10312,6 +10434,153 @@ TEST_F(LakeTabletMergerTest, test_tablet_merging_carries_a_moved_modern_sst_whos
         EXPECT_FALSE(lake::tablet_reshard_helper::has_shared_files(*unshared));
         expect_cold_reopen(unshared);
     }
+}
+
+// The merged tablet copies the delete vector pages it keeps, so nothing reads the files of the sources after the
+// merge. Dropping the sources does not delete them, so the merged tablet records them for vacuum. A vacuum that
+// retains the merge version reclaims them, and the merged tablet, opened cold, still serves its rows. A snapshot that
+// retains the version before the merge keeps them.
+TEST_F(LakeTabletMergerTest, test_tablet_merging_hands_source_delvec_files_to_vacuum) {
+    struct Case {
+        bool file_bundling;
+        bool rebuild_index;
+        bool retain_base_version;
+    };
+    for (const auto& c : {Case{false, false, false}, Case{false, true, false}, Case{true, false, false},
+                          Case{false, false, true}, Case{true, false, true}}) {
+        SCOPED_TRACE(fmt::format("file_bundling={} rebuild_index={} retain_base_version={}", c.file_bundling,
+                                 c.rebuild_index, c.retain_base_version));
+        auto sources = publish_delvec_sources();
+        const auto files = delvec_files_of(sources.sources);
+        const int64_t merged_tablet = next_id();
+        prepare_tablet_dirs(merged_tablet);
+        constexpr char kForceRebuild[] = "soak_pk_merge_force_index_rebuild";
+        if (c.rebuild_index) set_failpoint_mode(kForceRebuild, FailPointTriggerModeType::ENABLE);
+        DeferOp disable([&] { set_failpoint_mode(kForceRebuild, FailPointTriggerModeType::DISABLE); });
+        const int64_t rebuild_before = merge_index_rebuild_total();
+        std::unordered_map<int64_t, TabletMetadataPtr> published;
+        ASSERT_OK(publish_resharding_merge(sources.sources, merged_tablet, /*base_version=*/4, /*new_version=*/5,
+                                           next_id(), published, /*before_merge=*/{},
+                                           /*skip_write_tablet_metadata=*/c.file_bundling));
+        EXPECT_EQ(rebuild_before + (c.rebuild_index ? 1 : 0), merge_index_rebuild_total());
+        const auto merged = published.at(merged_tablet);
+        expect_delvec_orphans(*merged, files, /*shared=*/false);
+
+        DeleteTabletRequest drop;
+        DeleteTabletResponse dropped;
+        drop.set_is_range_distribution(true);
+        std::map<int64_t, TabletMetadataPB> metadatas;
+        for (const auto& [tablet_id, metadata] : published) {
+            metadatas.emplace(tablet_id, *metadata);
+            if (tablet_id != merged_tablet) drop.add_tablet_ids(tablet_id);
+        }
+        if (c.file_bundling) {
+            // Version 5 exists as a bundle only.
+            ASSERT_OK(_tablet_manager->put_bundle_tablet_metadata(metadatas));
+            ASSERT_TRUE(FileSystem::Default()
+                                ->path_exists(_tablet_manager->tablet_metadata_location(merged_tablet, 5))
+                                .is_not_found());
+        }
+        if (!c.retain_base_version) {
+            lake::delete_tablets(_tablet_manager.get(), drop, &dropped);
+            ASSERT_EQ(0, dropped.status().status_code()) << dropped.ShortDebugString();
+        }
+        auto file_status = [&](const std::string& name) {
+            return FileSystem::Default()->path_exists(_tablet_manager->delvec_location(merged_tablet, name));
+        };
+        for (const auto& [name, version] : files) {
+            (void)version;
+            ASSERT_OK(file_status(name));
+        }
+
+        _tablet_manager->prune_metacache();
+        std::vector<RetainSnapshotPB> retain_snapshots;
+        if (c.retain_base_version) {
+            auto& snapshot = retain_snapshots.emplace_back();
+            snapshot.set_version(4);
+            snapshot.mutable_tablet_ids()->CopyFrom(drop.tablet_ids());
+        }
+        ASSERT_NO_FATAL_FAILURE(
+                run_incremental_vacuum({merged_tablet}, /*min_retain_version=*/5, c.file_bundling, retain_snapshots));
+        for (const auto& [name, version] : files) {
+            if (c.retain_base_version && version <= 4) {
+                EXPECT_OK(file_status(name));
+            } else {
+                EXPECT_TRUE(file_status(name).is_not_found()) << name << " leaked";
+            }
+        }
+        _tablet_manager->prune_metacache();
+        _primary_key_manager->unload_and_remove_primary_index(merged_tablet);
+        ASSIGN_OR_ABORT(auto reopened, _tablet_manager->get_tablet_metadata(merged_tablet, 5));
+        expect_lifecycle_oracle(reopened, sources.expected_rows, sources.deleted_keys);
+    }
+}
+
+// A split leaves a delete vector file shared by its children. When one of them merges, the merged tablet records the
+// file as shared, so vacuum keeps it as long as a sibling lists it.
+TEST_F(LakeTabletMergerTest, test_tablet_merging_keeps_a_source_delvec_file_a_sibling_reads) {
+    for (bool sibling_alive : {true, false}) {
+        SCOPED_TRACE(sibling_alive);
+        auto sources = publish_delvec_sources();
+        for (auto& source : sources.sources) {
+            auto shared = std::make_shared<TabletMetadataPB>(*source);
+            for (auto& [version, file] : *shared->mutable_delvec_meta()->mutable_version_to_file()) {
+                (void)version;
+                file.set_shared(true);
+            }
+            source = shared;
+        }
+        const auto files = delvec_files_of(sources.sources);
+        const int64_t merged_tablet = next_id();
+        prepare_tablet_dirs(merged_tablet);
+        std::unordered_map<int64_t, TabletMetadataPtr> published;
+        ASSERT_OK(publish_resharding_merge(sources.sources, merged_tablet, /*base_version=*/4, /*new_version=*/5,
+                                           next_id(), published));
+        expect_delvec_orphans(*published.at(merged_tablet), files, /*shared=*/true);
+
+        std::vector<int64_t> live_tablets{merged_tablet};
+        const auto sibling_files = delvec_files_of({sources.sources[0]});
+        if (sibling_alive) {
+            TabletMetadataPB sibling(*sources.sources[0]);
+            sibling.set_id(next_id());
+            sibling.set_version(5);
+            sibling.clear_orphan_files();
+            sibling.clear_prev_garbage_version();
+            prepare_tablet_dirs(sibling.id());
+            ASSERT_OK(put_tablet_metadata(sibling));
+            live_tablets.push_back(sibling.id());
+        }
+        _tablet_manager->prune_metacache();
+        ASSERT_NO_FATAL_FAILURE(
+                run_incremental_vacuum(live_tablets, /*min_retain_version=*/5, /*file_bundling=*/false));
+        for (const auto& [name, version] : files) {
+            (void)version;
+            const auto status =
+                    FileSystem::Default()->path_exists(_tablet_manager->delvec_location(merged_tablet, name));
+            if (sibling_alive && sibling_files.contains(name)) {
+                EXPECT_OK(status);
+            } else {
+                EXPECT_TRUE(status.is_not_found()) << name << " leaked";
+            }
+        }
+    }
+}
+
+// Two children of a split list the same delete vector file. The merged tablet records it once, with the lowest version
+// it is listed at, and as shared when one of them says so.
+TEST_F(LakeTabletMergerTest, test_tablet_merging_records_a_delvec_file_listed_twice_once) {
+    auto source_a = make_allocator_source(next_id(), 2);
+    add_allocator_rowset(source_a.get(), 1, 1, "listed_twice_a.dat");
+    auto source_b = make_allocator_source(next_id(), 2);
+    add_allocator_rowset(source_b.get(), 1, 1, "listed_twice_b.dat");
+    FileMetaPB file;
+    file.set_name("listed_twice.delvec");
+    file.set_size(8);
+    (*source_a->mutable_delvec_meta()->mutable_version_to_file())[1] = file;
+    file.set_shared(true);
+    (*source_b->mutable_delvec_meta()->mutable_version_to_file())[2] = file;
+    ASSIGN_OR_ABORT(auto merged, publish_allocator_merge({source_a, source_b}));
+    expect_delvec_orphans(*merged, {{file.name(), 1}}, /*shared=*/true);
 }
 
 } // namespace starrocks

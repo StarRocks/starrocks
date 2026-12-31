@@ -45,4 +45,12 @@ CONF_mInt32(python_worker_max_per_driver, "3");
 // the longest expected UDF query. 0 (default) disables the timeout (wait indefinitely).
 CONF_mInt32(python_udf_rpc_timeout_ms, "0");
 
+// The most linear memory one instance of a WebAssembly UDF may grow to. Each concurrent caller of a
+// WebAssembly UDF (roughly, each pipeline driver) has its own instance. Applies to new instances.
+CONF_mInt64(wasm_udf_max_memory_mb, "1024");
+
+// How long one call into a WebAssembly UDF (one batch of rows) may run before it is stopped and the
+// query fails. 0 means no limit.
+CONF_mInt64(wasm_udf_call_timeout_ms, "300000");
+
 } // namespace starrocks::config

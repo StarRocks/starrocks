@@ -294,9 +294,8 @@ StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const Segm
         std::string index_path;
         if (opts.belonged_to_cloud_native) {
             // Owner tablet id for the .vi name, filled from SegmentMetadataPB by lake Rowset::read()
-            // (the only producer of belonged_to_cloud_native) for every vector-indexed segment.
-            DCHECK_GE(opts.segment_vector_index_uid, 0)
-                    << "cloud-native ANN read without a resolved .vi owner tablet id";
+            // (the only producer of belonged_to_cloud_native) for every vector-indexed segment;
+            // kLegacyVectorIndexUid for a segment written before the uid existed.
             index_path = lake::gen_vector_index_path_from_segment_path(
                     segment.file_name(), opts.segment_vector_index_uid, tablet_index_meta->index_id());
         } else {
@@ -330,8 +329,8 @@ StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const Segm
     }
 
     // Decide PRE vs brute now: routing to brute must add the embedding column to the read schema before
-    // its column iterators are created (refine re-ranks above the scan, stays out).
-    if (_use_vector_index && !_refine_distance) {
+    // its column iterators are created.
+    if (_use_vector_index) {
         // PRE picks the top-k inside the segment, so anything that drops rows above the iterator --
         // an above-iterator predicate, or a runtime filter evaluated after the per-segment ANN -- can
         // make it under-return. When the underfill fallback is enabled, route those queries to exact
@@ -347,6 +346,14 @@ StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const Segm
         const bool filtered_search = false;
 #endif
         if (must_fallback_for_post_ann_filter || (!opts.pred_tree.empty() && !filtered_search)) {
+            if (_refine_distance) {
+                // Refine recomputes the exact distance above the scan, so its exact path is reading every row
+                // without the index, as when the .vi is missing.
+                _use_vector_index = false;
+                _ann_reader.reset();
+                _pending_load.reset();
+                return FieldPtr();
+            }
             return _setup_brute_force_fallback(segment, *tablet_index_meta, read_schema);
         }
     }
@@ -452,8 +459,9 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
 
     // Short-circuit (PRE only): score candidates exactly when the search cannot pay for itself --
     // cardinality <= k, or sparse vs the whole graph (a filtered HNSW walk would be slow and likely
-    // under-return). Both paths are exact, top-k and range search alike.
-    if (pre_narrowed && !_refine_distance) {
+    // under-return). Both paths are exact, top-k and range search alike. Refine needs it too: refine only
+    // re-ranks the rows the scan returns, so it cannot bring back rows a filtered search missed.
+    if (pre_narrowed) {
         const double ratio = config::vector_index_brute_selectivity_threshold;
         if (matched_cardinality <= static_cast<uint64_t>(_k) ||
             (ratio > 0 && matched_cardinality <= static_cast<uint64_t>(ratio * segment.num_rows()))) {

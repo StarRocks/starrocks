@@ -26,6 +26,12 @@ namespace detail {
 size_t filter_range(void* dst, const void* src, size_t element_size, const uint8_t* selector, size_t from, size_t to);
 } // namespace detail
 
+// Number of elements filter_range may write past the last selected one. Only the 4- and 8-byte AVX-512
+// kernels do so, because they always store a full 64-byte vector. No kernel writes past `dst + to`.
+// Keep this in sync with the kernels in filter.cpp.
+template <typename T>
+inline constexpr size_t kMaxOverStoreElems = (sizeof(T) == 4 || sizeof(T) == 8) ? 64 / sizeof(T) : 0;
+
 // Stream compaction: copy the elements of `src` whose selector byte is non-zero,
 // over the index range [from, to), to the front of `dst` starting at index
 // `from`, and return the new end offset. Elements before `from` are left

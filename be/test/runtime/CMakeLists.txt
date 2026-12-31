@@ -19,6 +19,7 @@ endif()
 
 set(RUNTIME_TEST_FILES
     ${BE_TEST_MACOS_LINK_STUBS}
+    async_precondition_test.cpp
     byte_buffer_test.cpp
     chunk_accumulator_test.cpp
     current_thread_core_test.cpp

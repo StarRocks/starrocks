@@ -127,8 +127,12 @@ import javax.management.ObjectName;
 public final class MetricRepo {
     private static final Logger LOG = LogManager.getLogger(MetricRepo.class);
 
+    private static final class BackendTabletMetricsLock {
+    }
+
     private static final MetricRegistry METRIC_REGISTER = new MetricRegistry();
     private static final StarRocksMetricRegistry STARROCKS_METRIC_REGISTER = new StarRocksMetricRegistry();
+    private static final BackendTabletMetricsLock BACKEND_TABLET_METRICS_LOCK = new BackendTabletMetricsLock();
 
     public static volatile boolean hasInit = false;
     public static final SystemMetrics SYSTEM_METRICS = new SystemMetrics();
@@ -140,6 +144,7 @@ public final class MetricRepo {
 
     public static final String TABLET_NUM = "tablet_num";
     public static final String TABLET_MAX_COMPACTION_SCORE = "tablet_max_compaction_score";
+    private static final Set<String> BACKEND_TABLET_METRIC_NAMES = Set.of(TABLET_NUM, TABLET_MAX_COMPACTION_SCORE);
     public static final String HEAP_ACTUAL_SIZE_BYTES = "heap_actual_size_bytes";
     public static final String HEAP_MEMORY_RATIO = "heap_memory_ratio";
     public static final String PROCESS_MEMORY_BYTES = "process_memory_bytes";
@@ -554,9 +559,6 @@ public final class MetricRepo {
 
     public static List<LeaderAwareGaugeMetric<Long>> GAUGE_ROUTINE_LOAD_LAGS;
 
-    public static List<GaugeMetricImpl<Long>> GAUGE_MEMORY_USAGE_STATS;
-    public static List<GaugeMetricImpl<Long>> GAUGE_OBJECT_COUNT_STATS;
-
     public static Histogram HISTO_CACHE_MISS_RATIO;
     public static GaugeMetricImpl<Float> GAUGE_CACHE_MISS_RATIO_AVERAGE;
     public static GaugeMetricImpl<Float> GAUGE_CACHE_MISS_RATIO_P50;
@@ -593,8 +595,6 @@ public final class MetricRepo {
         }
 
         GAUGE_ROUTINE_LOAD_LAGS = new ArrayList<>();
-        GAUGE_MEMORY_USAGE_STATS = new ArrayList<>();
-        GAUGE_OBJECT_COUNT_STATS = new ArrayList<>();
 
         GAUGE_THRIFT_SERVER_ACCEPTOR_STALL_MS = new GaugeMetric<>(
                 "thrift_server_acceptor_stall_ms", MetricUnit.MILLISECONDS,
@@ -1743,117 +1743,79 @@ public final class MetricRepo {
         }
     }
 
-    // to generate the metrics related to tablets of each backend
-    // this metric is reentrant, so that we can add or remove metric along with the backend add or remove
-    // at runtime.
+    // Generate the metrics related to tablets of each backend / compute node.
+    // Serialized by BACKEND_TABLET_METRICS_LOCK and published via atomic replaceMetrics() so
+    // concurrent callers (e.g. leader transfer, BE/CN DDL, decommission) cannot produce duplicate
+    // series or expose a partially-cleared registry to concurrent /metrics scrapes, without
+    // contending with MetricRepo.class held by slow scrapes.
     public static void generateBackendsTabletMetrics() {
-        // remove all previous 'tablet' metric
-        STARROCKS_METRIC_REGISTER.removeMetrics(TABLET_NUM);
-        STARROCKS_METRIC_REGISTER.removeMetrics(TABLET_MAX_COMPACTION_SCORE);
+        synchronized (BACKEND_TABLET_METRICS_LOCK) {
+            List<Metric<?>> newMetrics = new ArrayList<>();
 
-        SystemInfoService infoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
-        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+            SystemInfoService infoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+            TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
 
-        for (Long beId : infoService.getBackendIds(false)) {
-            Backend be = infoService.getBackend(beId);
-            if (be == null) {
-                continue;
-            }
-
-            // tablet number of each backend
-            Metric<Long> tabletNum = new LeaderAwareGaugeMetricLong(TABLET_NUM,
-                    MetricUnit.NOUNIT, "tablet number") {
-                @Override
-                public Long getValueLeader() {
-                    return invertedIndex.getTabletNumByBackendId(beId);
+            for (Long beId : infoService.getBackendIds(false)) {
+                Backend be = infoService.getBackend(beId);
+                if (be == null) {
+                    continue;
                 }
-            };
-            tabletNum.addLabel(new MetricLabel("backend",
-                    NetUtils.getHostPortInAccessibleFormat(be.getHost(), be.getHeartbeatPort())));
-            STARROCKS_METRIC_REGISTER.addMetric(tabletNum);
 
-            // max compaction score of tablets on each backend
-            Metric<Long> tabletMaxCompactionScore = new LeaderAwareGaugeMetricLong(
-                    TABLET_MAX_COMPACTION_SCORE, MetricUnit.NOUNIT, "tablet max compaction score") {
-                @Override
-                public Long getValueLeader() {
-                    return be.getTabletMaxCompactionScore();
-                }
-            };
-            tabletMaxCompactionScore.addLabel(new MetricLabel("backend",
-                    NetUtils.getHostPortInAccessibleFormat(be.getHost(), be.getHeartbeatPort())));
-            STARROCKS_METRIC_REGISTER.addMetric(tabletMaxCompactionScore);
+                // tablet number of each backend
+                Metric<Long> tabletNum = new LeaderAwareGaugeMetricLong(TABLET_NUM,
+                        MetricUnit.NOUNIT, "tablet number") {
+                    @Override
+                    public Long getValueLeader() {
+                        return invertedIndex.getTabletNumByBackendId(beId);
+                    }
+                };
+                tabletNum.addLabel(new MetricLabel("backend",
+                        NetUtils.getHostPortInAccessibleFormat(be.getHost(), be.getHeartbeatPort())));
+                newMetrics.add(tabletNum);
 
-        } // end for backends
+                // max compaction score of tablets on each backend
+                Metric<Long> tabletMaxCompactionScore = new LeaderAwareGaugeMetricLong(
+                        TABLET_MAX_COMPACTION_SCORE, MetricUnit.NOUNIT, "tablet max compaction score") {
+                    @Override
+                    public Long getValueLeader() {
+                        return be.getTabletMaxCompactionScore();
+                    }
+                };
+                tabletMaxCompactionScore.addLabel(new MetricLabel("backend",
+                        NetUtils.getHostPortInAccessibleFormat(be.getHost(), be.getHeartbeatPort())));
+                newMetrics.add(tabletMaxCompactionScore);
+            } // end for backends
 
-        if (!RunMode.isSharedDataMode()) {
-            return;
-        }
-        StarOSAgent starOsAgent = GlobalStateMgr.getCurrentState().getStarOSAgent();
+            if (RunMode.isSharedDataMode()) {
+                StarOSAgent starOsAgent = GlobalStateMgr.getCurrentState().getStarOSAgent();
 
-        for (Long cnId : infoService.getComputeNodeIds(false)) {
-            ComputeNode cn = infoService.getComputeNode(cnId);
-            if (cn == null) {
-                continue;
-            }
-
-            // tablet number of each compute node
-            Metric<Long> tabletNum = new LeaderAwareGaugeMetricLong(TABLET_NUM,
-                    MetricUnit.NOUNIT, "tablet number") {
-                @Override
-                public Long getValueLeader() {
+                for (Long cnId : infoService.getComputeNodeIds(false)) {
                     ComputeNode cn = infoService.getComputeNode(cnId);
                     if (cn == null) {
-                        return 0L;
+                        continue;
                     }
-                    String workerAddr = cn.getHost() + ":" + cn.getStarletPort();
-                    return starOsAgent.getWorkerTabletNum(workerAddr);
-                }
-            };
-            tabletNum.addLabel(new MetricLabel("backend",
-                    NetUtils.getHostPortInAccessibleFormat(cn.getHost(), cn.getHeartbeatPort())));
-            STARROCKS_METRIC_REGISTER.addMetric(tabletNum);
 
-        } // end for compute nodes
-    }
-
-    public static void updateMemoryUsageMetrics() {
-        if (GAUGE_MEMORY_USAGE_STATS.size() ==
-                MemoryUsageTracker.MEMORY_USAGE.values().stream().mapToInt(Map::size).sum()) {
-            return;
-        }
-
-        List<GaugeMetricImpl<Long>> memoryUsageGauges = new ArrayList<>();
-        List<GaugeMetricImpl<Long>> objectCountGauges = new ArrayList<>();
-        MemoryUsageTracker.MEMORY_USAGE.forEach((moduleName, module) -> {
-            if (module != null) {
-                module.forEach((className, memoryState) -> {
-                    GaugeMetricImpl<Long> metricBytes =
-                            new GaugeMetricImpl<>("memory_usage", MetricUnit.BYTES,
-                                    "The bytes of module");
-                    metricBytes.addLabel(new MetricLabel("module", moduleName));
-                    metricBytes.addLabel(new MetricLabel("className", className));
-                    metricBytes.setValue(memoryState.getCurrentConsumption());
-                    memoryUsageGauges.add(metricBytes);
-
-                    Map<String, Long> counterMap = memoryState.getCounterMap();
-                    counterMap.forEach((name, value) -> {
-                        GaugeMetricImpl<Long> metricCount =
-                                new GaugeMetricImpl<>("object_count", MetricUnit.NOUNIT,
-                                        "The count of object");
-                        metricCount.addLabel(new MetricLabel("module", moduleName));
-                        metricCount.addLabel(new MetricLabel("className", className));
-                        metricCount.addLabel(new MetricLabel("objectName", name));
-                        metricCount.setValue(value);
-                        objectCountGauges.add(metricCount);
-                    });
-                });
-
+                    // tablet number of each compute node
+                    Metric<Long> tabletNum = new LeaderAwareGaugeMetricLong(TABLET_NUM,
+                            MetricUnit.NOUNIT, "tablet number") {
+                        @Override
+                        public Long getValueLeader() {
+                            ComputeNode cn = infoService.getComputeNode(cnId);
+                            if (cn == null) {
+                                return 0L;
+                            }
+                            String workerAddr = cn.getHost() + ":" + cn.getStarletPort();
+                            return starOsAgent.getWorkerTabletNum(workerAddr);
+                        }
+                    };
+                    tabletNum.addLabel(new MetricLabel("backend",
+                            NetUtils.getHostPortInAccessibleFormat(cn.getHost(), cn.getHeartbeatPort())));
+                    newMetrics.add(tabletNum);
+                } // end for compute nodes
             }
-        });
 
-        GAUGE_MEMORY_USAGE_STATS = memoryUsageGauges;
-        GAUGE_OBJECT_COUNT_STATS = objectCountGauges;
+            STARROCKS_METRIC_REGISTER.replaceMetrics(BACKEND_TABLET_METRIC_NAMES, newMetrics);
+        }
     }
 
     public static void updateRoutineLoadProcessMetrics() {
@@ -2199,12 +2161,23 @@ public final class MetricRepo {
         }
     }
 
-    private static void collectMemoryUsageMetrics(MetricVisitor visitor) {
-        for (GaugeMetricImpl<Long> metric : GAUGE_MEMORY_USAGE_STATS) {
-            visitor.visit(metric);
-        }
-        for (GaugeMetricImpl<Long> metric : GAUGE_OBJECT_COUNT_STATS) {
-            visitor.visit(metric);
+    @VisibleForTesting
+    static void collectMemoryUsageMetrics(MetricVisitor visitor) {
+        // Only read existing samples. A full memory collection can take database locks.
+        MemoryUsageTracker.MEMORY_USAGE.forEach((moduleName, module) -> module.forEach((className, stat) -> {
+            GaugeMetricImpl<Long> bytes = new GaugeMetricImpl<>("memory_usage", MetricUnit.BYTES,
+                    "The bytes of module", stat.getCurrentConsumption());
+            bytes.addLabel(new MetricLabel("module", moduleName));
+            bytes.addLabel(new MetricLabel("className", className));
+            visitor.visit(bytes);
+        }));
+        for (MemoryUsageTracker.ObjectCount sample : MemoryUsageTracker.getObjectCounts()) {
+            GaugeMetricImpl<Long> count = new GaugeMetricImpl<>("object_count", MetricUnit.NOUNIT,
+                    "The count of object", sample.count());
+            count.addLabel(new MetricLabel("module", sample.moduleName()));
+            count.addLabel(new MetricLabel("className", sample.className()));
+            count.addLabel(new MetricLabel("objectName", sample.objectName()));
+            visitor.visit(count);
         }
     }
 

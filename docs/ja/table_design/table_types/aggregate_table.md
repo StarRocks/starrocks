@@ -79,6 +79,10 @@ DISTRIBUTED BY HASH(site_id);
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
 
+## 実験的なネイティブ GEO 値列
+
+`enable_experimental_geo_table` を有効にしたテストクラスタでは、`CREATE TABLE` で `GEOGRAPHY` と `GEOMETRY` の値列に `REPLACE` または `REPLACE_IF_NOT_NULL` を指定できます。`REPLACE` は最新の値（NULL 許容列では SQL NULL を含む）を採用し、`NOT NULL` をサポートします。`REPLACE_IF_NOT_NULL` は最新の非 NULL 値を採用し、列を NULL 許容にします。空ジオメトリ（EMPTY）は非 NULL 値です。対応する列定義については [CREATE TABLE](../../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#実験的なネイティブ-geo-列) を参照してください。
+
 ## 一般的な集計関数の状態
 
 <Beta />

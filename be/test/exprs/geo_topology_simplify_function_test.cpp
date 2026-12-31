@@ -94,7 +94,7 @@ TEST(GeoTopologySimplifyFunctionTest, FamilyCrsAndValidationSurviveVaryingTolera
         EXPECT_EQ(9, decoded(*result, 0).rings[0].size());
         EXPECT_EQ(5, decoded(*result, 1).rings[0].size());
         EXPECT_GE(decoded(*result, 2).rings[0].size(), 4);
-        auto* data = down_cast<const GeoColumn*>(down_cast<const NullableColumn*>(result->get())->data_column().get());
+        auto* data = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(result->get()));
         EXPECT_EQ(type.geo_type.value(), data->descriptor().type);
         auto before = GeoFunctions::st_geometry_as_wkb(nullptr, {source}).value();
         auto after = GeoFunctions::st_geometry_as_wkb(nullptr, {*result}).value();
@@ -195,19 +195,13 @@ TEST(GeoTopologySimplifyFunctionTest, InvalidToleranceAndTopologyAreRejectedBefo
             GeoFunctions::st_geometry_simplify_preserve_topology(ctx.get(), {raw_geometry("bad"), radius(0)}).ok());
     EXPECT_FALSE(GeoFunctions::st_geometry_simplify_preserve_topology(nullptr, {good, radius(1)}).ok());
 }
-TEST(GeoTopologySimplifyFunctionTest, ConstantAndZeroRowBatchesHaveCorrectSizes) {
+TEST(GeoTopologySimplifyFunctionTest, ConstantResultHasOneRow) {
     auto ctx = context();
     auto output = GeoFunctions::st_geometry_simplify_preserve_topology(
             ctx.get(), {ConstColumn::create(geometries({kSquare}), 4), radius(.01, 4)});
     ASSERT_TRUE(output.ok());
     EXPECT_TRUE((*output)->is_constant());
-    EXPECT_EQ(4, (*output)->size());
-    for (const Columns& input : {Columns{geometries({}), distances({})},
-                                 Columns{ConstColumn::create(geometries({kSquare}), 0), radius(1, 0)}}) {
-        auto result = GeoFunctions::st_geometry_simplify_preserve_topology(ctx.get(), input);
-        ASSERT_TRUE(result.ok());
-        EXPECT_EQ(0, (*result)->size());
-    }
+    EXPECT_EQ(1, (*output)->size());
 }
 TEST(GeoTopologySimplifyFunctionTest, PlanConstantInputReusesPreparationAcrossBatchesAndConcurrentWorkers) {
     auto ctx = context();

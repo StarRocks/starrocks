@@ -762,6 +762,13 @@ StatusOr<std::vector<RowsetNode>> group_rowsets(const std::vector<TabletMetadata
 // compaction output keeps its first input's slot but carries the newest version, and a batch publish gives several
 // rowsets one version). So the merged order is a linear extension of every source's own array order; among rowsets
 // left unconstrained the smallest key goes first, version first. Sources that disagree have no linear extension.
+//
+// A delete predicate that one source still has may be gone from another, whose compaction applied it to every rowset
+// before it. What that source holds from the predicate's version on is not covered by the predicate and goes behind it.
+// The keys do not see to that: in a source that still has the predicate, a rewritten rowset in front of it carries a
+// newer version than the predicate and holds it back.
+// These edges close no cycle: a compaction drops a predicate only together with everything before it, so a source without
+// a predicate has no older one either, and every path from one predicate to another leads to a newer one.
 StatusOr<std::vector<size_t>> order_rowsets(const std::vector<TabletMetadataPtr>& sources,
                                             const std::vector<RowsetNode>& nodes) {
     std::vector<std::vector<int>> node_of(sources.size());
@@ -770,6 +777,11 @@ StatusOr<std::vector<size_t>> order_rowsets(const std::vector<TabletMetadataPtr>
         for (const auto& ref : nodes[n].refs) node_of[ref.source][ref.rowset] = static_cast<int>(n);
     }
     std::vector<std::vector<size_t>> successors(nodes.size());
+    std::vector<size_t> predicates;
+    for (size_t n = 0; n < nodes.size(); ++n) {
+        const auto& ref = nodes[n].refs.front();
+        if (sources[ref.source]->rowsets(ref.rowset).has_delete_predicate()) predicates.push_back(n);
+    }
     for (size_t s = 0; s < sources.size(); ++s) {
         // A source can visit one predicate node twice (DELETE, INSERT, DELETE in one batch publish). Its later
         // position is the one that holds: that delete covers the first one's rows plus the write between them.
@@ -778,10 +790,21 @@ StatusOr<std::vector<size_t>> order_rowsets(const std::vector<TabletMetadataPtr>
         std::unordered_map<int, size_t> last_visit;
         for (size_t i = 0; i < walk.size(); ++i) last_visit[walk[i]] = i;
         int previous = -1;
+        // Each rowset with a newer version than all the rowsets before it, by version.
+        std::map<int64_t, int> newest;
         for (size_t i = 0; i < walk.size(); ++i) {
             if (last_visit[walk[i]] != i) continue;
             if (previous >= 0) successors[previous].push_back(walk[i]);
             previous = walk[i];
+            const int64_t version = sources[s]->rowsets(static_cast<int>(i)).version();
+            if (newest.empty() || version > newest.rbegin()->first) newest.emplace(version, walk[i]);
+        }
+        for (size_t predicate : predicates) {
+            if (last_visit.contains(static_cast<int>(predicate))) continue;
+            const auto& ref = nodes[predicate].refs.front();
+            // The first rowset from the predicate's version on. Those behind it follow it through the edges above.
+            const auto first = newest.lower_bound(sources[ref.source]->rowsets(ref.rowset).version());
+            if (first != newest.end()) successors[predicate].push_back(first->second);
         }
     }
     std::vector<size_t> indegree(nodes.size(), 0);
@@ -985,9 +1008,9 @@ Status project_dcgs(MergePlan* plan, const std::vector<std::map<uint32_t, uint32
     return Status::OK();
 }
 
-// IDG entries move to their segment's new RSSID. An entry on a segment its source no longer has is left out: its file
-// stays in the source's metadata, which the merge marks shared, so the shared-file cleanup reclaims it once the
-// source is dropped. An entry whose keys are all dropped is not installed, and its file is handed
+// IDG entries move to their segment's new RSSID. An entry on a segment its source no longer has is left out, and
+// the merge does not hand its file to vacuum. Compaction removes the entries of the segments it retires, so a source is not
+// expected to have one. An entry whose keys are all dropped is not installed, and its file is handed
 // to vacuum through orphan_files: vacuum deletes an orphan without looking at live entries, so a file may be
 // referenced by one live entry at most.
 Status project_idgs(MergePlan* plan, const std::vector<std::map<uint32_t, uint32_t>>& source_to_target,
@@ -1414,6 +1437,27 @@ Status pin_copied_pages(MergePlan* plan, const std::vector<ClassifiedSource>& cl
     return Status::OK();
 }
 
+// Records the delete-vector files of the sources as orphans of the merged tablet. The merge copies the pages it keeps
+// into a new file, so the merged tablet reads none of the old ones, and dropping the sources does not delete them. A
+// file a split left shared stays marked so: a sibling may still list it. The version is the one the file was created
+// at, so a retained older version keeps it.
+void record_source_delvec_orphans(MergePlan* plan) {
+    std::map<std::string, FileMetaPB> files;
+    for (const auto& source : plan->sources) {
+        for (const auto& [version, file] : source->delvec_meta().version_to_file()) {
+            if (file.name().empty()) continue;
+            auto [it, inserted] = files.try_emplace(file.name(), file);
+            auto& orphan = it->second;
+            orphan.set_version(inserted ? version : std::min(orphan.version(), version));
+            if (file.shared()) orphan.set_shared(true);
+        }
+    }
+    for (auto& [name, file] : files) {
+        (void)name;
+        plan->target->add_orphan_files()->Swap(&file);
+    }
+}
+
 // Everything the merge decides from metadata alone. A failure here is a refusal: nothing has been written.
 StatusOr<MergePlan> plan_merge(const std::vector<TabletMetadataPtr>& requested, const MergingTabletInfoPB& merging,
                                int64_t new_version, const TxnInfoPB& txn_info) {
@@ -1468,6 +1512,7 @@ StatusOr<MergePlan> plan_merge(const std::vector<TabletMetadataPtr>& requested, 
     ASSIGN_OR_RETURN(auto order, order_rowsets(plan.sources, nodes));
     RETURN_IF_ERROR(materialize_rowsets(&plan, nodes, order));
     merge_schemas(&plan);
+    record_source_delvec_orphans(&plan);
 
     if (uses_cloud_native_pk_index(*target)) {
         std::vector<ClassifiedSource> classified(plan.sources.size());

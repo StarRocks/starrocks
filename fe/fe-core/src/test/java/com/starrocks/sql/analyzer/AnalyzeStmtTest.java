@@ -21,6 +21,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.AlreadyExistsException;
@@ -53,6 +54,10 @@ import com.starrocks.sql.ast.ShowMultiColumnStatsMetaStmt;
 import com.starrocks.sql.ast.ShowUserPropertyStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.statistic.AnalyzeMgr;
 import com.starrocks.statistic.AnalyzeStatus;
@@ -1289,4 +1294,32 @@ public class AnalyzeStmtTest {
         Assertions.assertEquals("delete from histogram_statistics where table_id in (100)", histogramSql);
     }
 
+    // The rows cap limits what a histogram collection reads: the sample ratio is sized on what is left of the table
+    @Test
+    public void testHistogramSampleRatioWithRowsCap() {
+        Table table = connectContext.getGlobalStateMgr().getMetadataMgr()
+                .getTable(getConnectContext(), "hive0", "tpch", "customer");
+        TableName name = new TableName("hive0", "tpch", "customer");
+        Assertions.assertEquals(0.1, histogramSampleRatio(name, table, 2_000_000_000L, "10000000"), 1e-9);
+        // no cap: on the whole table
+        Assertions.assertEquals(0.005, histogramSampleRatio(name, table, 2_000_000_000L, "-1"), 1e-9);
+        // a table smaller than the sample is read whole
+        Assertions.assertEquals(1, histogramSampleRatio(name, table, 100_000L, "10000000"), 1e-9);
+    }
+
+    private static double histogramSampleRatio(TableName name, Table table, long rows, String rowsCap) {
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate) {
+                return Statistics.builder().setOutputRowCount(rows).build();
+            }
+        };
+        Map<String, String> properties = new HashMap<>();
+        properties.put(StatsConstants.HISTOGRAM_SAMPLE_RATIO, "0.1");
+        properties.put(StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP, rowsCap);
+        AnalyzeStmtAnalyzer.resolveHistogramSampleRatio(getConnectContext(), name, table, properties);
+        return Double.parseDouble(properties.get(StatsConstants.HISTOGRAM_SAMPLE_RATIO));
+    }
 }

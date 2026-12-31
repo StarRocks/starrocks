@@ -5,7 +5,7 @@ name: CD SYNC CI PIPELINE
 # "(cd-sync #N)" title / `cd-sync` label) opened on StarRocks main / branch-4.1 /
 # branch-4.0 by cd-repo-sync.yml. Mirror of
 # celerdata-enterprise's sync-ci-pipeline.yml, trimmed for v1: BUILD chain only (no UT),
-# auto-merge on green. Runs on [self-hosted, normal] (mirrors ci-pipeline's heavy-job pool;
+# auto-merge on green. Runs on [self-hosted, aws-normal] (mirrors ci-pipeline's heavy-job pool;
 # the tiny [sync] pool is reserved for the executor + ci-sync trigger). Requires secret: PAT.
 
 on:
@@ -32,7 +32,7 @@ permissions:
 
 jobs:
   pr-label:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     name: PR LABEL
     env:
       PR_NUMBER: ${{ github.event.number }}
@@ -54,7 +54,7 @@ jobs:
           echo "LABELS=$labels" >> $GITHUB_OUTPUT
 
   cd-sync-checker:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: pr-label
     # Identify a reverse-sync PR by the `sync` label. On StarRocks only the reverse sync
     # opens `sync`-labeled PRs (the forward SR->CD sync opens them on CelerData), so the
@@ -69,7 +69,7 @@ jobs:
       - run: echo "success"
 
   code-checker:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: cd-sync-checker
     name: CODE FILTER
     outputs:
@@ -120,7 +120,7 @@ jobs:
           echo "fe=${{ steps.changes.outputs.fe }}" >> $GITHUB_OUTPUT
 
   thirdparty-update:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: [code-checker]
     name: Thirdparty Update
     continue-on-error: true
@@ -173,7 +173,7 @@ jobs:
           rm -rf ${{ github.workspace }}/*
 
   thirdparty-info:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs:
       - thirdparty-update
     name: Thirdparty Info
@@ -209,7 +209,7 @@ jobs:
           echo "ubuntu_image_cache_id=${image_cache_id}" >> $GITHUB_OUTPUT
 
   build:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: [thirdparty-info]
     name: BUILD
     env:
@@ -262,7 +262,7 @@ jobs:
           rm -f ${{ steps.run_build.outputs.RES_LOG }}
 
   result:
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     needs: [pr-label, code-checker, build]
     name: RESULT
     if: >
@@ -285,7 +285,7 @@ jobs:
   auto-merge:
     needs: [pr-label, code-checker, build]
     name: Auto Merge
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     if: >
       always() &&
       contains(needs.pr-label.outputs.labels, 'sync') &&

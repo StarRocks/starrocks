@@ -35,7 +35,7 @@ select id, province, from_binary(ds_hll_count_distinct_state(dt), 'hex') from t1
 -- !result
 select ds_hll_count_distinct_merge(hll_province) from test_hll_sketch;
 -- result:
-None
+0
 -- !result
 select ds_hll_count_distinct_merge(hll_province) from test_hll_sketch group by dt order by 1;
 -- result:

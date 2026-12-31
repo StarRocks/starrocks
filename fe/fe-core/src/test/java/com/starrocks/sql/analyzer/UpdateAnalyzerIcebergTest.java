@@ -15,6 +15,7 @@
 package com.starrocks.sql.analyzer;
 
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
@@ -29,12 +30,9 @@ import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
 import java.util.List;
 
-import static com.starrocks.sql.plan.ConnectorPlanTestBase.newFolder;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -48,16 +46,13 @@ public class UpdateAnalyzerIcebergTest {
     private static ConnectContext connectContext;
     private static StarRocksAssert starRocksAssert;
 
-    @TempDir
-    public static File temp;
-
     @BeforeAll
     public static void beforeClass() throws Exception {
         UtFrameUtils.createMinStarRocksCluster();
         connectContext = UtFrameUtils.createDefaultCtx();
         starRocksAssert = new StarRocksAssert(connectContext);
 
-        ConnectorPlanTestBase.mockAllCatalogs(connectContext, newFolder(temp, "junit").toURI().toString());
+        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
     }
 
     @Test
@@ -465,7 +460,8 @@ public class UpdateAnalyzerIcebergTest {
     @Test
     public void testIcebergUpdatePartitionedTableColumnOutputNames() {
         // For a partitioned V2 table, the column output list must still follow the
-        // same contract: [_file, _pos, id, data, date].
+        // same contract: [_file, _pos, id, data, date]. After it comes the file shuffle key, which the planner
+        // drops again.
         String sql = "UPDATE iceberg0.partitioned_db.t1_v2 SET data = 'new' WHERE id = 1";
         UpdateStmt updateStmt = (UpdateStmt) SqlParser.parse(
                 sql, connectContext.getSessionVariable().getSqlMode()).get(0);
@@ -473,11 +469,8 @@ public class UpdateAnalyzerIcebergTest {
         UpdateAnalyzer.analyze(updateStmt, connectContext);
 
         List<String> colNames = updateStmt.getQueryStatement().getQueryRelation().getColumnOutputNames();
-        assertNotNull(colNames);
-        assertEquals(5, colNames.size());
-        assertEquals(IcebergTable.FILE_PATH, colNames.get(0));
-        assertEquals(IcebergTable.ROW_POSITION, colNames.get(1));
-        assertFalse(colNames.contains("op_code"));
+        assertEquals(List.of(IcebergTable.FILE_PATH, IcebergTable.ROW_POSITION, "id", "data", "date",
+                "$file_spec_id", "$file_partition_value_0", "$file_old_partition_key"), colNames);
     }
 
     @Test

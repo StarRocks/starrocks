@@ -19,6 +19,7 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.planner.DataSink;
 import com.starrocks.planner.HiveTableSink;
 import com.starrocks.planner.IcebergDeleteSink;
+import com.starrocks.planner.IcebergRowDeltaSink;
 import com.starrocks.planner.IcebergTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanFragmentId;
@@ -412,6 +413,7 @@ public class FragmentInstance {
         SessionVariable sessionVariable = connectContext != null ? connectContext.getSessionVariable() : null;
         if (!(dataSink instanceof IcebergTableSink 
                 || dataSink instanceof IcebergDeleteSink
+                || dataSink instanceof IcebergRowDeltaSink
                 || dataSink instanceof HiveTableSink
                 || dataSink instanceof TableFunctionTableSink)) {
             // With scan ranges assigned per driver sequence, this instance's pipeline DOP is its own scan DOP
@@ -421,6 +423,12 @@ public class FragmentInstance {
             if (fragment.isForceAssignScanRangesPerDriverSeq() && isSetPipelineDop()) {
                 return getPipelineDop();
             }
+            return dop;
+        } else if (dataSink instanceof IcebergRowDeltaSink rowDeltaSink
+                && (rowDeltaSink.isUnpartitionedTable() || rowDeltaSink.isPartitionSpread())
+                && (sessionVariable == null || sessionVariable.getPipelineSinkDop() <= 0)) {
+            // Every sink driver may write a file for the table or for each partition, so more drivers write more
+            // small files.
             return dop;
         } else if (dataSink instanceof IcebergDeleteSink icebergDeleteSink && icebergDeleteSink.isUnpartitionedTable()) {
             if (sessionVariable == null) {
@@ -432,7 +440,7 @@ public class FragmentInstance {
             }
             return sessionVariable.getSinkDegreeOfParallelism(connectContext.getCurrentWarehouseId());
         } else {
-            return sessionVariable.getPipelineSinkDop();
+            return Math.max(0, sessionVariable.getPipelineSinkDop());
         }
     }
 

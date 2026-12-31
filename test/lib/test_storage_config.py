@@ -29,6 +29,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import storage_config  # noqa: E402
 
 
+class DefaultWarehouseTest(unittest.TestCase):
+    HIVE = {"type": "iceberg", "iceberg.catalog.type": "hive"}
+
+    def test_iceberg_hive_catalog_gets_a_warehouse(self):
+        props = dict(self.HIVE)
+        merged = storage_config.with_default_warehouse("cat_1", props, "oss://b")
+        self.assertEqual("oss://b/sqltest_warehouse/cat_1", merged["warehouse"])
+        self.assertNotIn("warehouse", props)
+
+    def test_other_catalogs_are_unchanged(self):
+        for extra in ({"warehouse": "oss://x"}, {"iceberg.catalog.warehouse": "oss://x"},
+                      {"aws.s3.region": "r"}, {"iceberg.catalog.type": "hadoop"}, {"type": "hive"}):
+            props = dict(self.HIVE, **extra)
+            self.assertEqual(props, storage_config.with_default_warehouse("c", props, "oss://b"))
+
+
 class StorageConfigTest(unittest.TestCase):
     def test_oss_emits_s3_credentials(self):
         cfg = storage_config.resolve(

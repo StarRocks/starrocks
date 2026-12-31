@@ -102,8 +102,8 @@ public class ChildOutputPropertyGuarantor extends PropertyDeriverBase<Void, Expr
     /**
      * Range-colocate join gate. All gates must pass to skip the shuffle.
      * <ol>
-     * <li>Join hint: user-specified {@code HINT_JOIN_SHUFFLE},
-     *     {@code HINT_JOIN_SKEW}, or {@code HINT_JOIN_BUCKET} disables
+     * <li>Join hint: user-specified {@code HINT_JOIN_SHUFFLE} (or its
+     *     commutative variant), {@code HINT_JOIN_SKEW}, or {@code HINT_JOIN_BUCKET} disables
      *     colocate. Only {@code null} or {@code HINT_JOIN_COLOCATE} lets
      *     the range fast path proceed.
      * <li>Join-type allowlist: INNER, LEFT/RIGHT OUTER, LEFT/RIGHT SEMI,
@@ -140,7 +140,7 @@ public class ChildOutputPropertyGuarantor extends PropertyDeriverBase<Void, Expr
         // User hint takes precedence over the range fast path. Mirrors the
         // hash path (line 438 area) which enforces shuffle when the user asks
         // for SHUFFLE/SKEW/BUCKET regardless of local-hash detection.
-        if (HintNode.HINT_JOIN_SHUFFLE.equals(hint)
+        if (HintNode.isShuffleJoinHint(hint)
                 || HintNode.HINT_JOIN_SKEW.equals(hint)
                 || HintNode.HINT_JOIN_BUCKET.equals(hint)) {
             return false;
@@ -608,7 +608,7 @@ public class ChildOutputPropertyGuarantor extends PropertyDeriverBase<Void, Expr
             HashDistributionDesc rightDistributionDesc = rightDistributionSpec.getHashDistributionDesc();
 
             // 2.1 respect the hint
-            if (HintNode.HINT_JOIN_SHUFFLE.equals(hint) || HintNode.HINT_JOIN_SKEW.equals(hint)) {
+            if (HintNode.isShuffleJoinHint(hint) || HintNode.HINT_JOIN_SKEW.equals(hint)) {
                 if (leftDistributionDesc.isLocal()) {
                     enforceChildShuffleDistribution(leftShuffleColumns, leftChild, leftChildOutputProperty, 0);
                 }

@@ -15,6 +15,7 @@
 #include "types/bitmap_value.h"
 
 #include <gtest/gtest.h>
+#include <roaring/roaring_version.h>
 
 #include <cstdint>
 #include <string>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "base/coding.h"
+#include "base/utility/defer_op.h"
 #include "common/config_expr_fwd.h"
 #include "types/bitmap_value_detail.h"
 
@@ -206,6 +208,9 @@ TEST_F(BitmapValueTest, construct_from_vector) {
 
     BitmapValue bitmap_4(v4);
     check_bitmap(BitmapDataType::BITMAP, bitmap_4, 0, 64);
+
+    BitmapValue duplicates(std::vector<uint64_t>{6, 6});
+    check_bitmap(BitmapDataType::SINGLE, duplicates, 6, 7);
 }
 
 TEST_F(BitmapValueTest, add) {
@@ -407,6 +412,10 @@ TEST_F(BitmapValueTest, test_remove) {
     BitmapValue bitmap_5(_medium_bitmap);
     bitmap_5.remove(0);
     check_bitmap(BitmapDataType::SET, bitmap_5, 1, 14);
+
+    BitmapValue bitmap_6(std::vector<uint64_t>{6, 7});
+    bitmap_6.remove(6);
+    check_bitmap(BitmapDataType::SINGLE, bitmap_6, 7, 8);
 }
 
 TEST_F(BitmapValueTest, bitmap_sub) {
@@ -487,6 +496,38 @@ TEST_F(BitmapValueTest, bitmap_sub) {
     check_bitmap(BitmapDataType::SET, bitmap_19, 14, 16);
 }
 
+TEST_F(BitmapValueTest, bitmap_sub_single_shrinks_bitmap) {
+    for (uint64_t remaining : {7ULL, (1ULL << 32) + 7}) {
+        BitmapValue original(std::vector<uint64_t>{6, remaining});
+        check_bitmap(BitmapDataType::BITMAP, original, 6, 7, remaining, remaining + 1);
+        BitmapValue result(original);
+        result -= BitmapValue(6);
+
+        ASSERT_EQ(BitmapDataType::SINGLE, result.type());
+        ASSERT_EQ(1, result.cardinality());
+        ASSERT_TRUE(result.contains(remaining));
+        ASSERT_EQ(remaining <= UINT32_MAX ? 5 : 9, result.mem_usage());
+        check_bitmap(BitmapDataType::BITMAP, original, 6, 7, remaining, remaining + 1);
+
+        std::vector<char> buf(result.get_size_in_bytes());
+        result.write(buf.data());
+        BitmapValue restored;
+        ASSERT_TRUE(restored.valid_and_deserialize(buf.data(), buf.size()));
+        check_bitmap(BitmapDataType::SINGLE, restored, remaining, remaining + 1);
+    }
+}
+
+TEST_F(BitmapValueTest, bitmap_self_difference_and_xor) {
+    BitmapValue diff(_large_bitmap);
+    diff -= diff;
+    check_bitmap(BitmapDataType::EMPTY, diff, 0, 0);
+
+    BitmapValue result(_large_bitmap);
+    result ^= result;
+    check_bitmap(BitmapDataType::EMPTY, result, 0, 0);
+    check_bitmap(BitmapDataType::BITMAP, _large_bitmap, 0, 64);
+}
+
 TEST_F(BitmapValueTest, bitmap_xor) {
     BitmapValue bitmap_1(_large_bitmap);
     bitmap_1 ^= _empty_bitmap;
@@ -524,6 +565,11 @@ TEST_F(BitmapValueTest, bitmap_xor) {
     bitmap_9 ^= bitmap_10;
     check_bitmap(BitmapDataType::SET, bitmap_9, 0, 15);
 
+    auto full_set = gen_bitmap(0, 32);
+    ASSERT_EQ(BitmapDataType::SET, full_set.type());
+    full_set ^= BitmapValue(32);
+    check_bitmap(BitmapDataType::BITMAP, full_set, 0, 33);
+
     BitmapValue bitmap_11(_large_bitmap);
     bitmap_11 ^= _empty_bitmap;
     check_bitmap(BitmapDataType::BITMAP, bitmap_11, 0, 64);
@@ -537,10 +583,11 @@ TEST_F(BitmapValueTest, bitmap_xor) {
     check_bitmap(BitmapDataType::BITMAP, bitmap_13, 0, 65);
 
     // BITMAP ^= SET
-    auto bitmap_14 = gen_bitmap(20, 80);
+    auto bitmap_14 = gen_bitmap(50, 80);
+    ASSERT_EQ(BitmapDataType::SET, bitmap_14.type());
     BitmapValue bitmap_15(_large_bitmap);
     bitmap_15 ^= bitmap_14;
-    check_bitmap(BitmapDataType::BITMAP, bitmap_15, 0, 20, 64, 80);
+    check_bitmap(BitmapDataType::BITMAP, bitmap_15, 0, 50, 64, 80);
     check_bitmap(BitmapDataType::BITMAP, _large_bitmap, 0, 64);
 
     auto bitmap_16 = gen_bitmap(60, 80);
@@ -570,6 +617,48 @@ TEST_F(BitmapValueTest, bitmap_xor) {
     auto bitmap_21 = gen_bitmap(10, 20);
     bitmap_21 ^= _medium_bitmap;
     check_bitmap(BitmapDataType::SET, bitmap_21, 0, 10, 14, 20);
+}
+
+TEST_F(BitmapValueTest, bitmap_xor_promotes_large_set) {
+    const auto full_set = gen_bitmap(0, 32);
+    ASSERT_EQ(BitmapDataType::SET, full_set.type());
+
+    BitmapValue single(32);
+    single ^= full_set;
+    check_bitmap(BitmapDataType::BITMAP, single, 0, 33);
+
+    auto disjoint = gen_bitmap(32, 64);
+    ASSERT_EQ(BitmapDataType::SET, disjoint.type());
+    disjoint ^= full_set;
+    check_bitmap(BitmapDataType::BITMAP, disjoint, 0, 64);
+
+    auto overlapping = gen_bitmap(16, 48);
+    overlapping ^= full_set;
+    check_bitmap(BitmapDataType::SET, overlapping, 0, 16, 32, 48);
+    check_bitmap(BitmapDataType::SET, full_set, 0, 32);
+}
+
+TEST_F(BitmapValueTest, bitmap_xor_shrinks_shared_bitmap) {
+    const BitmapValue single(6);
+    const BitmapValue pair(std::vector<uint64_t>{6, 7});
+    const BitmapValue triple(std::vector<uint64_t>{6, 7, 8});
+    const auto set = gen_bitmap(6, 8);
+    ASSERT_EQ(BitmapDataType::SET, set.type());
+
+    auto xor_copy = [](BitmapValue lhs, const BitmapValue& rhs) {
+        lhs ^= rhs;
+        return lhs;
+    };
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(pair, single), 7, 8);
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(single, pair), 7, 8);
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(triple, pair), 8, 9);
+    check_bitmap(BitmapDataType::EMPTY, xor_copy(pair, pair), 0, 0);
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(triple, set), 8, 9);
+    check_bitmap(BitmapDataType::SINGLE, xor_copy(set, triple), 8, 9);
+    check_bitmap(BitmapDataType::EMPTY, xor_copy(pair, set), 0, 0);
+    check_bitmap(BitmapDataType::EMPTY, xor_copy(set, pair), 0, 0);
+    check_bitmap(BitmapDataType::BITMAP, pair, 6, 8);
+    check_bitmap(BitmapDataType::BITMAP, triple, 6, 9);
 }
 
 TEST_F(BitmapValueTest, bitmap_contains) {
@@ -1215,6 +1304,141 @@ TEST(BitmapValueTest1, Roaring64Map) {
         sum += i;
     }
     ASSERT_EQ(r1_sum, sum);
+}
+TEST_F(BitmapValueTest, croaring_5_7_1_unaligned_deserialize_and_simd_containers) {
+    ASSERT_STREQ("5.7.1", ROARING_VERSION);
+
+    // 1. Odd-aligned (buf + 1) deserialisation across Array, Bitset, and Run containers
+    // in both SERIV1 (portable) and SERIV2 (native) formats, plus 64-bit high keys (PR #888).
+    BitmapValue src;
+    for (uint64_t i = 0; i < 300; ++i) {
+        src.add(i * 5); // Array container (high key 0)
+    }
+    for (uint64_t i = 0; i < 65536; i += 2) {
+        src.add(65536ULL + i); // Bitset container (high key 1)
+    }
+    for (uint64_t i = 131072ULL; i < 150000ULL; ++i) {
+        src.add(i); // Run container candidate (high key 2)
+    }
+    for (uint64_t i = 0; i < 512; ++i) {
+        src.add((1ULL << 33) + i * 3); // 64-bit high key
+    }
+    src.compress();
+
+    std::vector<int64_t> expected;
+    src.to_array(&expected);
+
+    const int prev_ser_ver = config::bitmap_serialize_version;
+    DeferOp restore_ser_ver([&]() { config::bitmap_serialize_version = prev_ser_ver; });
+    for (int ver : {1, 2}) {
+        config::bitmap_serialize_version = ver;
+        size_t sz = src.get_size_in_bytes();
+        std::vector<char> unaligned_storage(sz + 8, 0);
+        char* odd_ptr = unaligned_storage.data() + 1;
+        src.write(odd_ptr);
+
+        BitmapValue restored;
+        ASSERT_TRUE(restored.valid_and_deserialize(odd_ptr, sz));
+        ASSERT_EQ(src.cardinality(), restored.cardinality());
+        ASSERT_EQ(src.min(), restored.min());
+        ASSERT_EQ(src.max(), restored.max());
+
+        std::vector<int64_t> actual;
+        restored.to_array(&actual);
+        ASSERT_EQ(expected, actual);
+    }
+
+    // 2. Sparse-bitset toUint32Array() at card = 4101 (in [4097, 8191] where PR #868 AVX-512
+    // VPCOMPRESSB / masked store replaces the scalar loop, with < 16 bits per 64-bit word)
+    // followed by 4101 -> 4096 bitset-to-array demotion (bitset_extract_setbits_avx512_uint16).
+    {
+        roaring::Roaring sparse_bitset;
+        std::vector<uint32_t> expected_bitset_vals;
+        expected_bitset_vals.reserve(4101);
+        for (uint32_t w = 0; w < 1024; ++w) {
+            uint32_t base = w * 64;
+            for (uint32_t bit : {0U, 13U, 29U, 51U}) {
+                sparse_bitset.add(base + bit);
+                expected_bitset_vals.push_back(base + bit);
+            }
+        }
+        // Add 5 extra bits in the final 64-bit word so cardinality = 4101 (> 4096 DEFAULT_MAX_SIZE),
+        // promoting the container to BITSET_CONTAINER_TYPE while keeping advance = 9 (< 16) in the tail word.
+        const uint32_t last_word_base = 1023U * 64U;
+        const std::vector<uint32_t> extra_tail_bits = {3U, 7U, 19U, 37U, 61U};
+        for (uint32_t bit : extra_tail_bits) {
+            sparse_bitset.add(last_word_base + bit);
+            expected_bitset_vals.push_back(last_word_base + bit);
+        }
+        std::sort(expected_bitset_vals.begin(), expected_bitset_vals.end());
+
+        ASSERT_EQ(4101U, sparse_bitset.cardinality());
+        roaring::api::roaring_statistics_t stat{};
+        roaring::api::roaring_bitmap_statistics(&sparse_bitset.roaring, &stat);
+        ASSERT_EQ(1U, stat.n_bitset_containers);
+        ASSERT_EQ(0U, stat.n_array_containers);
+
+        std::vector<uint32_t> out(4101 + 16, 0xDEADBEEFU);
+        sparse_bitset.toUint32Array(out.data());
+        for (size_t i = 0; i < expected_bitset_vals.size(); ++i) {
+            ASSERT_EQ(expected_bitset_vals[i], out[i]);
+        }
+        for (size_t i = 4101; i < 4101 + 16; ++i) {
+            ASSERT_EQ(0xDEADBEEFU, out[i]);
+        }
+
+        // Remove the 5 extra bits to cross the 4097 -> 4096 demotion threshold
+        // (exercising array_container_from_bitset -> bitset_extract_setbits_avx512_uint16).
+        for (uint32_t bit : extra_tail_bits) {
+            sparse_bitset.remove(last_word_base + bit);
+        }
+        ASSERT_EQ(4096U, sparse_bitset.cardinality());
+        roaring::api::roaring_bitmap_statistics(&sparse_bitset.roaring, &stat);
+        ASSERT_EQ(0U, stat.n_bitset_containers);
+        ASSERT_EQ(1U, stat.n_array_containers);
+    }
+
+    // 3. Interleaved multi-container and single-into-many operator|= (PRs #850, #906, #908)
+    // and bitset &= bitset -> array intersection (PR #904).
+    {
+        BitmapValue lhs;
+        BitmapValue rhs;
+        for (uint64_t k = 0; k < 256; ++k) {
+            lhs.add((k * 2) * 65536ULL + (k % 17));
+            rhs.add((k * 2 + 1) * 65536ULL + (k % 19));
+        }
+        lhs |= rhs;
+        ASSERT_EQ(512, lhs.cardinality());
+        ASSERT_TRUE(lhs.contains(0));
+        ASSERT_TRUE(lhs.contains(65536ULL));
+        ASSERT_TRUE(lhs.contains(511ULL * 65536ULL + (255 % 19)));
+
+        BitmapValue single_container;
+        for (uint64_t i = 0; i < 300; ++i) {
+            single_container.add(128ULL * 65536ULL + i * 2);
+        }
+        lhs |= single_container;
+        ASSERT_EQ(512 + 300, lhs.cardinality());
+        // Pre-existing odd element in container 128 from lhs at k = 64 (64 * 2 = 128, 64 % 17 = 13)
+        ASSERT_TRUE(lhs.contains(128ULL * 65536ULL + 13));
+        ASSERT_TRUE(lhs.contains(128ULL * 65536ULL + 299 * 2));
+
+        BitmapValue bs1;
+        BitmapValue bs2;
+        for (uint64_t i = 0; i < 5000; ++i) {
+            bs1.add(i * 2);
+            bs2.add(i * 2 + 1);
+        }
+        for (uint64_t i = 0; i < 100; ++i) {
+            bs2.add(i * 2);
+        }
+        bs1 &= bs2;
+        ASSERT_EQ(100, bs1.cardinality());
+        for (uint64_t i = 0; i < 100; ++i) {
+            ASSERT_TRUE(bs1.contains(i * 2));
+            ASSERT_FALSE(bs1.contains(i * 2 + 1));
+        }
+    }
 }
 
 } // namespace starrocks

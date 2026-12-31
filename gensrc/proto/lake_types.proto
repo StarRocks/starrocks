@@ -415,6 +415,8 @@ message MetadataUpdateInfoPB {
     optional FlatJsonConfigPB flat_json_config = 6;
     optional TabletRangePB tablet_range = 7;
     optional MetadataUpdateInfoExtPB ext = 8;
+    // Tag 9 is reserved (allocated separately for extensions). Next tag must start at 10.
+    // The proto2 `reserved 9;` keyword is intentionally NOT used because FE jprotobuf rejects it.
 }
 
 message BundleTabletMetadataPB {
@@ -471,6 +473,7 @@ message TxnLogPB {
         // empty (or size 0) for the sort-key==PK path, which has no intra-segment duplicates. A publisher
         // that does not apply this leaves live duplicate primary keys, so this must be understood
         // fleet-wide (including downgrade / cross-version OpReplication targets) before the writer emits it.
+        // A load emits it only when all alive nodes run one version, see TOlapTableSink.common_node_version.
         repeated DelvecDataPB seg_delvecs = 22;
         // Parallel to `dels_meta` (index by del_id): the tombstone (delete row) count of each del
         // file, recorded at write time. Carried through to DelfileWithRowsetId.num_rows so the

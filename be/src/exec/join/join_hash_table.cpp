@@ -14,6 +14,7 @@
 
 #include "exec/join/join_hash_table.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "base/failpoint/fail_point.h"
@@ -295,9 +296,9 @@ std::pair<bool, JoinHashMapMethodUnaryType> JoinHashMapSelector::_try_use_range_
 
     if ((table_items->join_type == TJoinOp::LEFT_ANTI_JOIN || table_items->join_type == TJoinOp::LEFT_SEMI_JOIN) &&
         !table_items->with_other_conjunct) {
-        const uint64_t memory_usage = (value_interval + 7) / 8;
+        const uint64_t bitset_bytes = (value_interval + 7) / 8;
         // one bit vs. 8 bytes(`first` and `next`)
-        if (memory_usage <= bucket_size * 64 || memory_usage <= HALF_L3_CACHE_SIZE) {
+        if (bitset_bytes <= bucket_size * 8 || bitset_bytes <= HALF_L3_CACHE_SIZE) {
             return {true, JoinHashMapMethodTypeTraits<JoinHashMapMethodType::RANGE_DIRECT_MAPPING_SET, LT>::unary_type};
         }
     } else {
@@ -680,44 +681,94 @@ void JoinHashTable::append_chunk(const ChunkPtr& chunk, const Columns& key_colum
     defer.cancel();
 }
 
-void JoinHashTable::merge_ht(const JoinHashTable& ht) {
+static bool contains_array(const TypeDescriptor& type) {
+    return type.is_array_type() || std::any_of(type.children.begin(), type.children.end(), contains_array);
+}
+
+// Allocates `column` for `num_rows` rows, including the bytes of `sources` if they are strings, so that appending them does
+// not reallocate it.
+static void reserve_build_column(Column* column, const TypeDescriptor& type, const Columns& sources, size_t num_rows) {
+    // ArrayColumn::reserve() also allocates one element per row, which is too much if most arrays are empty.
+    if (column->is_view() || contains_array(type)) {
+        return;
+    }
+    column->reserve(num_rows);
+
+    // Reserve bytes for BinaryColumn as well.
+    auto* data_column = ColumnHelper::get_data_column(column);
+    if (data_column->is_binary()) {
+        auto* binary_column = down_cast<BinaryColumn*>(data_column);
+        size_t num_bytes = binary_column->get_offset().back();
+        for (const auto& source : sources) {
+            const auto* src_column = ColumnHelper::get_data_column(source.get());
+            if (src_column->is_binary()) {
+                num_bytes += down_cast<const BinaryColumn*>(src_column)->get_offset().back();
+            }
+        }
+        binary_column->reserve(num_rows, num_bytes);
+    }
+}
+
+void JoinHashTable::append_by_column(std::vector<BuildRows> sources) {
     auto& columns = _table_items->build_chunk->columns();
-    auto& other_columns = ht._table_items->build_chunk->columns();
+    auto& key_columns = _table_items->key_columns;
 
     CancelableDefer defer = CancelableDefer([&]() {
         columns.clear();
-        other_columns.clear();
+        key_columns.clear();
     });
 
-    _table_items->row_count += ht._table_items->row_count;
-
-    for (size_t i = 0; i < _table_items->build_column_count; i++) {
-        if (!columns[i]->is_nullable() && !columns[i]->is_view() && other_columns[i]->is_nullable()) {
-            // upgrade to nullable column
-            columns[i] = NullableColumn::create(columns[i], NullColumn::create(columns[i]->size(), 0));
+    // Take the columns out of the sources, so that each one can be freed on its own.
+    const size_t num_build_columns = _table_items->build_column_count;
+    std::vector<Columns> source_columns(num_build_columns + key_columns.size());
+    std::vector<size_t> first_rows;
+    size_t num_rows = 0;
+    for (auto& source : sources) {
+        for (size_t i = 0; i < num_build_columns; i++) {
+            const SlotId slot_id = _table_items->build_slots[i].slot->id();
+            source_columns[i].emplace_back(source.chunk->get_column_by_slot_id(slot_id));
         }
-        columns[i]->as_mutable_raw_ptr()->append(*other_columns[i], 1, other_columns[i]->size() - 1);
+        for (size_t i = 0; i < key_columns.size(); i++) {
+            // If the join key is slot ref, will get from build chunk directly.
+            if (_table_items->join_keys[i].col_ref == nullptr) {
+                source_columns[num_build_columns + i].emplace_back(std::move(source.key_columns[i]));
+            }
+        }
+        first_rows.emplace_back(source.first_row);
+        num_rows += source.num_rows();
     }
+    sources.clear();
 
-    auto& key_columns = _table_items->key_columns;
-    auto& other_key_columns = ht._table_items->key_columns;
+    const auto append_and_free = [&](ColumnPtr& column, const TypeDescriptor& type, Columns& from) {
+        const bool has_nullable =
+                std::any_of(from.begin(), from.end(), [](const auto& source) { return source->is_nullable(); });
+        if (!column->is_nullable() && !column->is_view() && has_nullable) {
+            // upgrade to nullable column
+            const size_t col_size = column->size();
+            column = NullableColumn::create(column, NullColumn::create(col_size, 0));
+        }
+        auto* dst_column = column->as_mutable_raw_ptr();
+        reserve_build_column(dst_column, type, from, dst_column->size() + num_rows);
+        for (size_t i = 0; i < from.size(); i++) {
+            dst_column->append(*from[i], first_rows[i], from[i]->size() - first_rows[i]);
+            from[i].reset();
+        }
+    };
+
+    for (size_t i = 0; i < num_build_columns; i++) {
+        append_and_free(columns[i], _table_items->build_slots[i].slot->type(), source_columns[i]);
+        FAIL_POINT_TRIGGER_EXECUTE(hash_join_append_bad_alloc, {
+            if (i > 0) throw std::bad_alloc();
+        });
+    }
     for (size_t i = 0; i < key_columns.size(); i++) {
-        // If the join key is slot ref, will get from build chunk directly,
-        // otherwise will append from key_column of input
         if (_table_items->join_keys[i].col_ref == nullptr) {
-            // upgrade to nullable column
-            if (!key_columns[i]->is_nullable() && other_key_columns[i]->is_nullable()) {
-                const size_t row_count = key_columns[i]->size();
-                key_columns[i] = NullableColumn::create(key_columns[i], NullColumn::create(row_count, 0));
-            }
-            // Skip the dummy row at index 0 (same as build column merge above).
-            // other_sz == 1 means the other partition only had the dummy row and no real rows.
-            const size_t other_sz = other_key_columns[i]->size();
-            if (other_sz > 1) {
-                key_columns[i]->as_mutable_raw_ptr()->append(*other_key_columns[i], 1, other_sz - 1);
-            }
+            append_and_free(key_columns[i], *_table_items->join_keys[i].type, source_columns[num_build_columns + i]);
         }
     }
+
+    _table_items->row_count += num_rows;
+
     defer.cancel();
 }
 

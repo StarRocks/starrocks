@@ -24,14 +24,18 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <map>
 #include <random>
 #include <set>
 
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
+#include "cache/datacache.h"
 #include "cache/disk_cache/block_cache.h"
 #include "cache/disk_cache/starcache_engine.h"
 #include "cache/disk_cache/test_cache_utils.h"
 #include "cache/mem_cache/lrucache_engine.h"
+#include "cache/mem_cache/page_cache.h"
 #include "cache/scan/shared_buffered_input_stream.h"
 #include "column/array_column.h"
 #include "column/column_access_path.h"
@@ -5852,6 +5856,52 @@ private:
     std::string _path;
 };
 
+constexpr int64_t kLookupFileRows = 16000;
+constexpr int64_t kLookupFileFirstRowId = 1000000;
+
+// The _row_id stored in the file, or -1 for a NULL that inherits first_row_id + position.
+int64_t lookup_file_stored_row_id(int64_t pos) {
+    return pos == 5 || pos == 9001 ? -1 : pos * 7919 % kLookupFileRows;
+}
+
+std::string lookup_file_wide_value(int64_t pos) {
+    return "wide-value-of-row-" + std::to_string(pos);
+}
+
+// Two row groups with small pages and a page index. `low` is dictionary encoded in every page. The dictionary of `wide`
+// fills up in the first pages, so its later pages are plain encoded.
+void write_lookup_file(const std::string& path, bool with_row_id, ::parquet::Compression::type codec,
+                       ::parquet::ParquetDataPageVersion page_version) {
+    const auto check = [](const ::arrow::Status& status) { CHECK(status.ok()) << status.ToString(); };
+    ::arrow::StringBuilder low;
+    ::arrow::StringBuilder wide;
+    ::arrow::Int64Builder row_id;
+    for (int64_t i = 0; i < kLookupFileRows; ++i) {
+        check(low.Append("low-" + std::to_string(i % 7)));
+        check(wide.Append(lookup_file_wide_value(i)));
+        const int64_t id = lookup_file_stored_row_id(i);
+        check(id < 0 ? row_id.AppendNull() : row_id.Append(id));
+    }
+    std::vector<std::shared_ptr<::arrow::Array>> arrays{low.Finish().ValueOrDie(), wide.Finish().ValueOrDie()};
+    ::arrow::FieldVector fields{::arrow::field("low", ::arrow::utf8()), ::arrow::field("wide", ::arrow::utf8())};
+    if (with_row_id) {
+        arrays.emplace_back(row_id.Finish().ValueOrDie());
+        fields.emplace_back(::arrow::field("_row_id", ::arrow::int64()));
+    }
+    auto sink = ::arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ::parquet::WriterProperties::Builder props;
+    props.compression(codec)
+            ->data_page_version(page_version)
+            ->dictionary_pagesize_limit(16 * 1024)
+            ->write_batch_size(100)
+            ->max_rows_per_page(200)
+            ->enable_statistics()
+            ->enable_write_page_index();
+    check(::parquet::arrow::WriteTable(*::arrow::Table::Make(::arrow::schema(fields), arrays),
+                                       ::arrow::default_memory_pool(), sink, kLookupFileRows / 2, props.build()));
+    check(sink->Close());
+}
+
 } // namespace
 
 // A predicate on a virtual column of a shredded variant, as the planner emits for get_variant_int(data, '$.age') (a BIGINT
@@ -6425,6 +6475,109 @@ TEST_F(FileReaderTest, test_read_variant_counts_rows_by_read_path) {
     EXPECT_EQ(0, counts.typed_only);
     EXPECT_EQ(3, counts.fast_path_fallback);
     EXPECT_EQ(0, counts.base_payload);
+}
+
+// A global late materialization lookup reads exactly the requested rows, whether _row_id is stored in the file (in any
+// order, with NULLs that inherit the position based id) or fully inherited.
+TEST_F(FileReaderTest, test_lookup_row_ids_reads_only_requested_rows) {
+    auto page_cache_engine = std::make_shared<LRUCacheEngine>();
+    ASSERT_OK(page_cache_engine->init(MemCacheOptions{.mem_space_size = 100 * 1024 * 1024}));
+    auto* data_cache = DataCache::GetInstance();
+    auto old_page_cache = data_cache->page_cache_ptr();
+    data_cache->set_page_cache(std::make_shared<StoragePageCache>(page_cache_engine.get()));
+    DeferOp restore_page_cache([&] { data_cache->set_page_cache(old_page_cache); });
+
+    struct Param {
+        bool with_row_id;
+        ::parquet::Compression::type codec;
+        ::parquet::ParquetDataPageVersion page_version;
+        bool use_page_cache;
+    };
+    constexpr auto kPlain = ::parquet::Compression::UNCOMPRESSED;
+    constexpr auto kSnappy = ::parquet::Compression::SNAPPY;
+    constexpr auto kV1 = ::parquet::ParquetDataPageVersion::V1;
+    constexpr auto kV2 = ::parquet::ParquetDataPageVersion::V2;
+    const std::vector<Param> params = {{true, kPlain, kV1, false},  {false, kPlain, kV1, false},
+                                       {true, kSnappy, kV1, false}, {true, kSnappy, kV2, false},
+                                       {true, kPlain, kV1, true},   {true, kSnappy, kV1, true}};
+    for (size_t p = 0; p < params.size(); ++p) {
+        const auto& param = params[p];
+        const bool with_row_id = param.with_row_id;
+        SCOPED_TRACE("param " + std::to_string(p));
+        // One file name per param: it is a part of the page cache key.
+        ScopedShreddedVariantFile file("lookup_row_id_ut_" + std::to_string(p) + ".parquet");
+        write_lookup_file(file.path(), with_row_id, param.codec, param.page_version);
+        const int64_t cache_hits_before = g_hdfs_stats.page_cache_read_counter;
+        auto row_id_at = [&](int64_t pos) {
+            const int64_t stored = with_row_id ? lookup_file_stored_row_id(pos) : -1;
+            return stored >= 0 ? stored : kLookupFileFirstRowId + pos;
+        };
+
+        const std::vector<std::vector<int64_t>> cases = {
+                {5, 6, 7, 3333, 7999, 8000, 9001, 15999}, // both row groups, NULL ids included
+                {7900},                                   // one late page: plain in `wide`, dictionary in `low`
+                {100, 7900},                              // the dictionary page of `wide` is needed first
+                {8000, 12000, 12001},                     // nothing in the first row group
+                {},                                       // nothing at all
+                {7900},                                   // again: from the page cache when it is on
+        };
+        for (const auto& positions : cases) {
+            SCOPED_TRACE(positions.size());
+            std::map<int64_t, int64_t> expected; // _row_id -> position
+            for (int64_t pos : positions) {
+                expected.emplace(row_id_at(pos), pos);
+            }
+            SparseRange<int64_t> wanted;
+            for (const auto& [id, _] : expected) {
+                wanted.add(Range<int64_t>(id, id + 1));
+            }
+            // An id that no row has.
+            wanted.add(Range<int64_t>(5000000, 5000001));
+
+            const size_t file_size = std::filesystem::file_size(file.path());
+            auto raw_file = _create_file(file.path());
+            auto sb_stream =
+                    std::make_shared<SharedBufferedInputStream>(raw_file->stream(), raw_file->filename(), file_size);
+            sb_stream->set_coalesce_options({.max_dist_size = 1024, .max_buffer_size = 1024 * 1024});
+            auto wrap_file = std::make_unique<RandomAccessFile>(sb_stream, raw_file->filename());
+            auto file_reader = std::make_shared<FileReader>(config::vector_chunk_size, wrap_file.get(), file_size,
+                                                            DataCacheOptions(), sb_stream.get());
+
+            Utils::SlotDesc slot_descs[] = {{"low", TYPE_VARCHAR_DESC, 0}, {"wide", TYPE_VARCHAR_DESC, 1}, {""}};
+            auto* ctx = _create_scan_context(slot_descs, file.path());
+            ctx->format_scan_context.reserved_field_slots.push_back(
+                    _pool.add(new SlotDescriptor(100, "_row_id", TYPE_BIGINT_DESC)));
+            ctx->format_scan_context.first_row_id = kLookupFileFirstRowId;
+            ctx->format_scan_context.lookup_row_id_ranges = &wanted;
+            ctx->format_scan_context.options.use_file_pagecache = param.use_page_cache;
+            const int64_t raw_rows_before = g_hdfs_stats.raw_rows_read;
+            ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+
+            std::map<int64_t, int64_t> actual;
+            Status status;
+            while (!status.is_end_of_file()) {
+                auto chunk = std::make_shared<Chunk>();
+                chunk->append_column(ColumnHelper::create_column(TYPE_VARCHAR_DESC, true), 0);
+                chunk->append_column(ColumnHelper::create_column(TYPE_VARCHAR_DESC, true), 1);
+                chunk->append_column(ColumnHelper::create_column(TYPE_BIGINT_DESC, true), 100);
+                status = file_reader->get_next(&chunk);
+                ASSERT_TRUE(status.ok() || status.is_end_of_file()) << status;
+                for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                    const int64_t id = chunk->get_column_by_slot_id(100)->get(i).get_int64();
+                    ASSERT_TRUE(expected.contains(id)) << id;
+                    const int64_t pos = expected.at(id);
+                    EXPECT_EQ("low-" + std::to_string(pos % 7),
+                              chunk->get_column_by_slot_id(0)->get(i).get_slice().to_string());
+                    EXPECT_EQ(lookup_file_wide_value(pos),
+                              chunk->get_column_by_slot_id(1)->get(i).get_slice().to_string());
+                    ASSERT_TRUE(actual.emplace(id, pos).second) << id;
+                }
+            }
+            EXPECT_EQ(expected, actual);
+            EXPECT_EQ(static_cast<int64_t>(positions.size()), g_hdfs_stats.raw_rows_read - raw_rows_before);
+        }
+        EXPECT_EQ(param.use_page_cache, g_hdfs_stats.page_cache_read_counter > cache_hits_before);
+    }
 }
 
 } // namespace starrocks::parquet

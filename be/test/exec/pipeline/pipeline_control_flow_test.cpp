@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
+#include <functional>
 #include <mutex>
 #include <random>
+#include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "base/testutil/assert.h"
 #include "base/uid_util.h"
@@ -36,6 +41,7 @@
 #include "exec_primitive/pipeline/scan/morsel_queue.h"
 #include "exec_primitive/pipeline/scan/ticketed_morsel_queue.h"
 #include "pipeline_test_base.h"
+#include "runtime/async_precondition.h"
 #include "runtime/service_contexts.h"
 
 #define ASSERT_COUNTER_LIFETIME(counter, dop)       \
@@ -984,6 +990,102 @@ TEST_F(TestPipelineControlFlow, test_three_operatories) {
     ASSERT_EQ(std::future_status::ready, _fragment_future.wait_for(std::chrono::seconds(15)));
     ASSERT_COUNTER_CHUNK_NUM(sourceCounter, 1, 0, chunk_num);
     ASSERT_COUNTER_CHUNK_NUM(normalCounter, 1, chunk_num, chunk_num);
+    ASSERT_COUNTER_CHUNK_NUM(sinkCounter, 1, chunk_num, 0);
+}
+
+// A condition made ready by a thread outside the query, like a UDF module that a background pool compiles.
+class TestAsyncPrecondition final : public AsyncPrecondition {
+public:
+    bool is_ready() const override { return _ready.load(); }
+    bool add_ready_callback(std::function<void()> callback) override {
+        std::lock_guard guard(_lock);
+        if (_ready.load()) {
+            return false;
+        }
+        _callbacks.emplace_back(std::move(callback));
+        return true;
+    }
+    std::string name() const override { return "test"; }
+    void make_ready() {
+        std::vector<std::function<void()>> callbacks;
+        {
+            std::lock_guard guard(_lock);
+            _ready.store(true);
+            callbacks.swap(_callbacks);
+        }
+        for (auto& callback : callbacks) {
+            callback();
+        }
+    }
+
+private:
+    std::mutex _lock;
+    std::atomic<bool> _ready{false};
+    std::vector<std::function<void()>> _callbacks;
+};
+
+// The drivers of a fragment wait in PRECONDITION_BLOCK until its AsyncPreconditions are ready, then run.
+TEST_F(TestPipelineControlFlow, test_async_precondition_blocks_drivers_until_ready) {
+    size_t chunk_num = 1;
+    _vector_chunk_size = 1;
+    CounterPtr sourceCounter = std::make_shared<Counter>();
+    CounterPtr sinkCounter = std::make_shared<Counter>();
+    auto condition = std::make_shared<TestAsyncPrecondition>();
+
+    _pipeline_builder = [&](RuntimeState* state) {
+        state->async_preconditions().add(condition);
+
+        OpFactories op_factories;
+        op_factories.push_back(std::make_shared<TestSourceOperatorFactory>(
+                next_operator_id(), next_plan_node_id(), chunk_num, _vector_chunk_size, sourceCounter, 0));
+        op_factories.push_back(
+                std::make_shared<TestSinkOperatorFactory>(next_operator_id(), next_plan_node_id(), sinkCounter));
+        _pipelines.push_back(std::make_shared<Pipeline>(next_pipeline_id(), op_factories, exec_group.get()));
+    };
+
+    start_test();
+
+    ASSERT_EQ(std::future_status::timeout, _fragment_future.wait_for(std::chrono::milliseconds(500)));
+    ASSERT_EQ(0, sourceCounter->pull_chunk_num());
+
+    std::thread([condition] { condition->make_ready(); }).join();
+
+    ASSERT_EQ(std::future_status::ready, _fragment_future.wait_for(std::chrono::seconds(15)));
+    ASSERT_COUNTER_CHUNK_NUM(sourceCounter, 1, 0, chunk_num);
+    ASSERT_COUNTER_CHUNK_NUM(sinkCounter, 1, chunk_num, 0);
+}
+
+// Under the event scheduler nothing polls a blocked driver: the condition wakes it, through the wakeups the fragment's
+// state got on joining its query.
+TEST_F(TestPipelineControlFlow, test_async_precondition_wakes_drivers_under_event_scheduler) {
+    size_t chunk_num = 1;
+    _vector_chunk_size = 1;
+    CounterPtr sourceCounter = std::make_shared<Counter>();
+    CounterPtr sinkCounter = std::make_shared<Counter>();
+    auto condition = std::make_shared<TestAsyncPrecondition>();
+
+    _pipeline_builder = [&](RuntimeState* state) {
+        _fragment_ctx->init_event_scheduler();
+        state->set_enable_event_scheduler(true);
+        state->async_preconditions().add(condition);
+
+        OpFactories op_factories;
+        op_factories.push_back(std::make_shared<TestSourceOperatorFactory>(
+                next_operator_id(), next_plan_node_id(), chunk_num, _vector_chunk_size, sourceCounter, 0));
+        op_factories.push_back(
+                std::make_shared<TestSinkOperatorFactory>(next_operator_id(), next_plan_node_id(), sinkCounter));
+        _pipelines.push_back(std::make_shared<Pipeline>(next_pipeline_id(), op_factories, exec_group.get()));
+    };
+
+    start_test();
+
+    ASSERT_EQ(std::future_status::timeout, _fragment_future.wait_for(std::chrono::milliseconds(500)));
+    ASSERT_EQ(0, sourceCounter->pull_chunk_num());
+
+    std::thread([condition] { condition->make_ready(); }).join();
+
+    ASSERT_EQ(std::future_status::ready, _fragment_future.wait_for(std::chrono::seconds(15)));
+    ASSERT_COUNTER_CHUNK_NUM(sourceCounter, 1, 0, chunk_num);
     ASSERT_COUNTER_CHUNK_NUM(sinkCounter, 1, chunk_num, 0);
 }
 

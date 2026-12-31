@@ -14,11 +14,15 @@
 
 #pragma once
 
+#include <cstring>
 #include <utility>
+#include <vector>
 
+#include "base/simd/simd.h"
 #include "column/column_helper.h"
 #include "exprs/agg/aggregate.h"
 #include "exprs/agg/combinator/agg_state_combinator.h"
+#include "exprs/agg/helpers/null_mask.h"
 #ifdef __x86_64__
 #include <immintrin.h>
 #endif
@@ -51,23 +55,14 @@ public:
         _function->serialize_to_column(ctx, state, to);
     }
 
-    void convert_to_serialize_format([[maybe_unused]] FunctionContext* ctx, const Columns& srcs, size_t chunk_size,
+    // Streaming pre-aggregation turns each row into one intermediate state. A row the predicate rejects becomes the
+    // state of an empty group, so that it adds nothing when the states are merged.
+    void convert_to_serialize_format(FunctionContext* ctx, const Columns& srcs, size_t chunk_size,
                                      MutableColumnPtr& dst) const override {
-        auto column_size = ctx->get_num_args() + 1;
-        const Column* data_columns[column_size - 1];
-        ColumnPtr new_nullable_column;
-        std::vector<const Column*> column_ptrs(column_size);
-        for (size_t i = 0; i < srcs.size(); ++i) {
-            column_ptrs[i] = srcs[i].get();
-        }
-        update_help(ctx, chunk_size, column_ptrs.data(), data_columns, new_nullable_column);
-
-        Columns filtered_columns;
-        for (size_t i = 0; i < column_size - 1; ++i) {
-            filtered_columns.push_back(data_columns[i]->get_ptr());
-        }
-
-        _function->convert_to_serialize_format(ctx, filtered_columns, chunk_size, dst);
+        const size_t num_args = ctx->get_num_args();
+        Columns args(srcs.begin(), srcs.begin() + num_args);
+        _function->convert_to_serialize_format_selectively(ctx, args, chunk_size,
+                                                           build_rejected_rows(chunk_size, srcs[num_args].get()), dst);
     }
 
     void finalize_to_column(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
@@ -75,123 +70,65 @@ public:
         _function->finalize_to_column(ctx, state, to);
     }
 
-    // override batch interface for better performance
+    // A nested aggregate that skips every row with a NULL first argument (sum, max, avg, ...) drops a rejected row
+    // when that argument is NULL there, which keeps its batch interfaces. Any other one (max_by keeps a row whose
+    // value is NULL, array_agg keeps NULL elements) gets the rejected rows as an update_batch_selectively filter.
     void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
                       AggDataPtr* states) const override {
-        auto column_size = ctx->get_num_args() + 1;
-        const Column* data_columns[column_size - 1];
-        ColumnPtr new_nullable_column;
-        update_help(ctx, chunk_size, columns, data_columns, new_nullable_column);
-        _function->update_batch(ctx, chunk_size, state_offset, data_columns, states);
+        auto rejected_rows = build_rejected_rows(chunk_size, columns[ctx->get_num_args()]);
+        if (_skips_null_rows) {
+            MaskedArguments masked(ctx, chunk_size, columns, std::move(rejected_rows));
+            _function->update_batch(ctx, chunk_size, state_offset, masked.columns(), states);
+            return;
+        }
+        const Filter& filter = rejected_rows->get_data();
+        const size_t rejected = SIMD::count_nonzero(filter);
+        if (rejected == chunk_size) {
+            return;
+        }
+        if (rejected == 0) {
+            _function->update_batch(ctx, chunk_size, state_offset, columns, states);
+        } else {
+            _function->update_batch_selectively(ctx, chunk_size, state_offset, columns, states, filter);
+        }
     }
 
     void update_batch_selectively(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
                                   AggDataPtr* states, const Filter& filter) const override {
-        auto column_size = ctx->get_num_args() + 1;
-        const Column* data_columns[column_size - 1];
-        ColumnPtr new_nullable_column;
-        update_help(ctx, chunk_size, columns, data_columns, new_nullable_column);
-        _function->update_batch_selectively(ctx, chunk_size, state_offset, data_columns, states, filter);
-    }
-
-    void update_help(FunctionContext* ctx, size_t chunk_size, const Column** columns, const Column** replace_columns,
-                     ColumnPtr& new_nullable_column) const {
-        auto fake_null_column = NullColumn::create(columns[0]->size(), 0);
-        uint8_t* __restrict fake_null_column_raw_data = fake_null_column->mutable_raw_data();
-
-        auto column_size = ctx->get_num_args() + 1;
-        DCHECK(column_size >= 2);
-
-        // step 1: merge predicate_column into fake_null_column
-        size_t predicate_col_index = column_size - 1;
-        ColumnPtr predicate_column = ColumnHelper::unpack_and_duplicate_const_column(
-                chunk_size, columns[predicate_col_index]->as_mutable_ptr());
-        if (predicate_column->is_nullable()) {
-            const NullableColumn* nullable_predicate_column = down_cast<const NullableColumn*>(predicate_column.get());
-            size_t nullCount = nullable_predicate_column->null_count();
-
-            if (nullCount == 0) {
-                const auto& nullable_predicate_datas =
-                        ColumnHelper::cast_to_raw<TYPE_BOOLEAN>(nullable_predicate_column->data_column())
-                                ->immutable_data();
-                for (size_t i = 0; i < chunk_size; ++i) {
-                    // false is 0, but null is 1
-                    fake_null_column_raw_data[i] = !nullable_predicate_datas[i];
-                }
-            } else if (nullCount == predicate_column->size()) {
-                fake_null_column = NullColumn::create(columns[0]->size(), 1);
-            } else {
-                const auto nullable_predicate_null_col_data = nullable_predicate_column->immutable_null_column_data();
-                const auto nullable_predicate_data_col_data =
-                        down_cast<const UInt8Column*>(nullable_predicate_column->data_column_raw_ptr())
-                                ->immutable_data();
-                // we treat false(0) as null(which is 1)
-                for (size_t i = 0; i < chunk_size; ++i) {
-                    fake_null_column_raw_data[i] = static_cast<uint8_t>((!nullable_predicate_data_col_data[i]) ||
-                                                                        nullable_predicate_null_col_data[i]);
-                }
-            }
-        } else {
-            const auto& predicate_data = ColumnHelper::cast_to_raw<TYPE_BOOLEAN>(predicate_column)->immutable_data();
-            for (size_t i = 0; i < chunk_size; ++i) {
-                fake_null_column_raw_data[i] = !predicate_data[i];
-            }
+        auto rejected_rows = build_rejected_rows(chunk_size, columns[ctx->get_num_args()]);
+        if (_skips_null_rows) {
+            MaskedArguments masked(ctx, chunk_size, columns, std::move(rejected_rows));
+            _function->update_batch_selectively(ctx, chunk_size, state_offset, masked.columns(), states, filter);
+            return;
         }
-
-        // agg_state_if's _function always be nullable version of agg function(like NullableAggregateFunctionUnary)
-        // so we merge filter column into agg function's arg column, and leave others to nullable agg function
-        // by this, we can only call batch interface to avoid too many virtual function call
-        const NullableColumn* first_nullable_arg_col = nullptr;
-        size_t first_nullable_arg_col_index = 0;
-        // pick the first nullable arg
-        for (int i = 0; i < column_size - 1; i++) {
-            if (columns[i]->is_nullable()) {
-                first_nullable_arg_col = down_cast<const NullableColumn*>(columns[i]);
-                first_nullable_arg_col_index = i;
-                break;
-            }
-        }
-
-        ColumnPtr data_column;
-        if (first_nullable_arg_col == nullptr) {
-            // if all not-null, pick the first column
-            data_column = const_cast<Column*>(columns[0])->get_ptr();
-        } else {
-            data_column = first_nullable_arg_col;
-            if (first_nullable_arg_col->has_null()) {
-                // step 2: merge first_nullable_arg_col(if exsited)'s null_column into fake_null_column
-                const uint8_t* __restrict nulls = first_nullable_arg_col->immutable_null_column_data().data();
-                // merge two null column
-                ColumnHelper::or_two_filters(&fake_null_column->get_data(), nulls);
-                data_column = first_nullable_arg_col;
-            }
-        }
-
-        data_column = ColumnHelper::unpack_and_duplicate_const_column(chunk_size, data_column);
-        if (data_column->is_nullable()) {
-            NullableColumn* original_nullable_column =
-                    const_cast<NullableColumn*>(down_cast<const NullableColumn*>(data_column.get()));
-            new_nullable_column = NullableColumn::create(original_nullable_column->data_column(), fake_null_column);
-        } else {
-            new_nullable_column = NullableColumn::create(data_column, fake_null_column);
-        }
-
-        for (int i = 0; i < column_size - 1; i++) {
-            if (i == first_nullable_arg_col_index) {
-                replace_columns[i] = new_nullable_column.get();
-            } else {
-                replace_columns[i] = columns[i];
-            }
+        Filter& skipped = rejected_rows->get_data();
+        ColumnHelper::or_two_filters(chunk_size, skipped.data(), filter.data());
+        if (SIMD::count_zero(skipped) != 0) {
+            _function->update_batch_selectively(ctx, chunk_size, state_offset, columns, states, skipped);
         }
     }
 
     void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
                                    AggDataPtr __restrict state) const override {
-        auto column_size = ctx->get_num_args() + 1;
-        const Column* data_columns[column_size - 1];
-        ColumnPtr new_nullable_column;
-        update_help(ctx, chunk_size, columns, data_columns, new_nullable_column);
-        return _function->update_batch_single_state(ctx, chunk_size, data_columns, state);
+        auto rejected_rows = build_rejected_rows(chunk_size, columns[ctx->get_num_args()]);
+        if (_skips_null_rows) {
+            MaskedArguments masked(ctx, chunk_size, columns, std::move(rejected_rows));
+            _function->update_batch_single_state(ctx, chunk_size, masked.columns(), state);
+            return;
+        }
+        const Filter& filter = rejected_rows->get_data();
+        const size_t rejected = SIMD::count_nonzero(filter);
+        if (rejected == chunk_size) {
+            return;
+        }
+        if (rejected == 0) {
+            _function->update_batch_single_state(ctx, chunk_size, columns, state);
+        } else {
+            // Every row updates the one state. The copy drops __restrict, which a Buffer element can't bind to.
+            AggDataPtr single_state = state;
+            Buffer<AggDataPtr> states(chunk_size, single_state);
+            _function->update_batch_selectively(ctx, chunk_size, 0, columns, states.data(), filter);
+        }
     }
 
     // merge‘s logic is same with _function
@@ -211,5 +148,53 @@ public:
     }
 
     std::string get_name() const override { return "agg_state_if"; }
+
+private:
+    // Flags the rows whose predicate is false or NULL with 1 (the update_batch_selectively convention, where 0 means
+    // the row is aggregated), in a null column, ready to become an argument's.
+    static NullColumn::MutablePtr build_rejected_rows(size_t chunk_size, const Column* predicate) {
+        NullColumn::MutablePtr rejected_rows = NullColumn::create(chunk_size);
+        uint8_t* __restrict flags = rejected_rows->get_data().data();
+        if (predicate->only_null()) {
+            // A literal NULL predicate may carry a data column of another type: don't read it.
+            memset(flags, 1, chunk_size);
+            return rejected_rows;
+        }
+        ColumnPtr predicate_column = agg_helpers::unpack_const(chunk_size, predicate);
+        if (predicate_column->is_nullable()) {
+            const auto* nullable_predicate_column = down_cast<const NullableColumn*>(predicate_column.get());
+            const uint8_t* predicate_nulls = nullable_predicate_column->immutable_null_column_data().data();
+            const uint8_t* predicate_data =
+                    ColumnHelper::get_cpp_data<TYPE_BOOLEAN>(nullable_predicate_column->data_column());
+            for (size_t i = 0; i < chunk_size; ++i) {
+                flags[i] = static_cast<uint8_t>(!predicate_data[i] | predicate_nulls[i]);
+            }
+        } else {
+            const uint8_t* predicate_data = ColumnHelper::get_cpp_data<TYPE_BOOLEAN>(predicate_column);
+            for (size_t i = 0; i < chunk_size; ++i) {
+                flags[i] = static_cast<uint8_t>(!predicate_data[i]);
+            }
+        }
+        return rejected_rows;
+    }
+
+    // The arguments with the first one NULL in the rejected rows as well.
+    class MaskedArguments {
+    public:
+        MaskedArguments(FunctionContext* ctx, size_t chunk_size, const Column** columns,
+                        NullColumn::MutablePtr rejected_rows)
+                : _columns(columns, columns + ctx->get_num_args()) {
+            _masked_first = agg_helpers::add_nulls(chunk_size, columns[0], std::move(rejected_rows));
+            _columns[0] = _masked_first.get();
+        }
+
+        const Column** columns() { return _columns.data(); }
+
+    private:
+        std::vector<const Column*> _columns;
+        ColumnPtr _masked_first;
+    };
+
+    const bool _skips_null_rows = _function->skips_rows_with_null_first_argument();
 };
 } // namespace starrocks

@@ -10,10 +10,10 @@ SELECT g, array_sort(CAST(array_unique_agg(ad) AS ARRAY<VARCHAR>)) FROM t_d256 G
 1	[null,"1.50","2.50"]
 2	[null,"123456789012345678901234567890.99"]
 -- !result
-SELECT g, map_agg(d, k) FROM t_d256 WHERE d IS NOT NULL AND k != 2 GROUP BY g ORDER BY g;
+SELECT g, array_sort(array_map((mk, mv) -> concat(mk, ':', CAST(mv AS VARCHAR)), CAST(map_keys(m) AS ARRAY<VARCHAR>), map_values(m))) FROM (SELECT g, map_agg(d, k) AS m FROM t_d256 WHERE d IS NOT NULL AND k != 2 GROUP BY g) t ORDER BY g;
 -- result:
-1	{-2.25:3,1.50:1}
-2	{123456789012345678901234567890.99:5}
+1	["-2.25:3","1.50:1"]
+2	["123456789012345678901234567890.99:5"]
 -- !result
 SELECT g, array_sort(CAST(array_agg_distinct(d) AS ARRAY<VARCHAR>)) FROM t_d256 GROUP BY g ORDER BY g;
 -- result:

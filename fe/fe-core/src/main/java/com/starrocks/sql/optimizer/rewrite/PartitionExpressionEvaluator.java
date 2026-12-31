@@ -14,6 +14,8 @@
 
 package com.starrocks.sql.optimizer.rewrite;
 
+import com.starrocks.catalog.Function;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -49,9 +51,9 @@ import java.util.regex.Pattern;
  *
  * <p>The conjunct is folded with each referenced column bound to the partition's value as a constant of the column's
  * type, using the FE constant folding (the same semantics as the backend filter). Pruning is conservative: only a
- * definite {@code false} or {@code NULL} drops the partition; anything indeterminate (a NULL partition value, a value
- * that does not bind, a fold that does not reach a constant, a fold error) keeps it. The conjunct must still be
- * evaluated by the backend on the kept rows.
+ * definite {@code false} or {@code NULL} drops the partition; anything indeterminate (a NULL partition value the
+ * conjunct does not propagate, see {@link #propagatesNull}, a value that does not bind, a fold that does not reach a
+ * constant, a fold error) keeps it. The conjunct must still be evaluated by the backend on the kept rows.
  *
  * <p>{@link #mayMatch} drops a partition only for a conjunct whose FE folding is known to agree with the backend
  * ({@link #isFoldSafe}): an allow-list of operators, functions and casts, over ASCII strings only. Any other
@@ -225,11 +227,16 @@ public final class PartitionExpressionEvaluator {
         if (!isFoldSafe(conjunct)) {
             return null;
         }
+        boolean bindsNull = false;
         for (ColumnRefOperator ref : conjunct.getColumnRefs()) {
             ConstantOperator value = binding.get(ref);
-            if (value == null || value.isNull() || hasNonAsciiString(value)) {
+            if (value == null || hasNonAsciiString(value)) {
                 return null;
             }
+            bindsNull |= value.isNull();
+        }
+        if (bindsNull && !propagatesNull(conjunct)) {
+            return null;
         }
         try {
             ScalarOperator bound = new ReplaceColumnRefRewriter(binding).rewrite(conjunct);
@@ -289,6 +296,27 @@ public final class PartitionExpressionEvaluator {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether a NULL column value may be bound in {@code operator}: every function in it returns NULL for any NULL
+     * argument, on both sides. Functions with their own NULL handling (if, coalesce, concat_ws, ...) and CASE are
+     * excluded, as their FE folding of a NULL argument is not checked against the backend. Comparisons, IN, IS NULL
+     * and AND/OR/NOT follow the SQL three-valued logic.
+     */
+    public static boolean propagatesNull(ScalarOperator operator) {
+        if (operator instanceof CaseWhenOperator) {
+            return false;
+        }
+        // a cast is a CallOperator without a function; a NULL casts to NULL
+        if (operator instanceof CallOperator call && !(operator instanceof CastOperator)) {
+            Function fn = call.getFunction();
+            if (fn == null || fn.isUdf() || GlobalStateMgr.getCurrentState()
+                    .isNotAlwaysNullResultWithNullParamFunction(fn.getFunctionName().getFunction())) {
+                return false;
+            }
+        }
+        return operator.getChildren().stream().allMatch(PartitionExpressionEvaluator::propagatesNull);
     }
 
     /**

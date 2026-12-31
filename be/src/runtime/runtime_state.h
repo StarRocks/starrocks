@@ -55,6 +55,7 @@
 #include "gen_cpp/InternalService_types.h" // for TQueryOptions
 #include "gen_cpp/Types_types.h"           // for TUniqueId
 #include "runtime/arena_allocator.h"
+#include "runtime/async_precondition.h"
 #include "runtime/exec_env_fwd.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/query_context_lifetime.h"
@@ -157,6 +158,8 @@ public:
     const pipeline::FragmentRuntimeState* fragment_runtime_state() const { return _fragment_runtime_state; }
     void set_query_ctx_lifetime(QueryContextLifetimeWeakPtr lifetime) { _query_ctx_lifetime = std::move(lifetime); }
     QueryContextLifetimeWeakPtr query_ctx_lifetime() const { return _query_ctx_lifetime; }
+    // What this fragment's drivers wait for before they start, beside their operators' own preconditions.
+    AsyncPreconditions& async_preconditions() { return _async_preconditions; }
     pipeline::FragmentContext* fragment_ctx() { return _fragment_ctx; }
     const pipeline::FragmentContext* fragment_ctx() const { return _fragment_ctx; }
     void set_fragment_ctx(pipeline::FragmentContext* fragment_ctx,
@@ -710,6 +713,7 @@ private:
     TQueryOptions _query_options;
     const QueryExecutionServices* _query_execution_services = nullptr;
     QueryContextLifetimeWeakPtr _query_ctx_lifetime;
+    AsyncPreconditions _async_preconditions;
     ExecEnv* _exec_env = nullptr;
 
     // MemTracker that is shared by all fragment instances running on this host.

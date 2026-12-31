@@ -1093,6 +1093,39 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 是否允许安全集成用户把 JWT 当作 MySQL 登录的口令提交（`mysql_clear_password` 插件）。设为 `true` 后，这样的口令形状像一个 JWT 时，StarRocks 先把它当 token 交给 `authentication_chain` 中的 JWT 和 OAuth 2.0 安全集成验证，没有任何一个接受时才把它当口令交给 LDAP 安全集成。这样没有 `authentication_openid_connect_client` 插件的 MySQL 客户端也能通过与 LDAP 安全集成同在 `authentication_chain` 中的 JWT 安全集成登录。设为 `false` 时，这样的口令直接交给 LDAP 安全集成。该配置项只作用于 MySQL 协议：HTTP 和 Arrow Flight 以 `Bearer` 携带 token，它们的 `Basic` 口令不会被当作 token。一个碰巧长得像 token 的口令会在走口令路径之前多经历一次被拒绝的 token 校验；认证指标只按这次登录的最终结果计数。
 - 引入版本: v4.2.1
 
+:::product oss enterprise anywhere
+### `initial_root_password_mode`
+
+- 默认值: empty
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: `root` 用户使用本地身份验证且没有密码时，FE 如何为其设置密码。Leader FE 在接受连接之前执行该设置，不会替换已有的密码。所有 FE 上的取值需保持一致。操作步骤参见[设置 root 用户的初始密码](../../user_privs/authentication/native_authentication.md#设置-root-用户的初始密码)。有效值：
+  - `empty`：FE 不设置密码。
+  - `generate`：FE 生成随机密码，并写入 `meta_dir` 下的 `initial_root_password` 文件。
+  - `hash`：FE 使用 `initial_root_password_hash_file` 或 `initial_root_password_hash` 指定的密码哈希值。
+- 引入版本: -
+
+### `initial_root_password_hash_file`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: 保存 `root` 初始密码哈希值的文件路径。哈希值的格式与 `password()` 函数的返回值相同。仅当 `initial_root_password_mode` 为 `hash` 时生效。该配置项与 `initial_root_password_hash` 只能设置其中一个。
+- 引入版本: -
+
+### `initial_root_password_hash`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: `root` 初始密码的哈希值，格式与 `password()` 函数的返回值相同。仅当 `initial_root_password_mode` 为 `hash` 时生效。该配置项与 `initial_root_password_hash_file` 只能设置其中一个。`ADMIN SHOW FRONTEND CONFIG` 会对该值进行掩码处理。
+- 引入版本: -
+
+:::
+
 ### `http_web_page_display_hardware`
 
 - 默认值: true
@@ -1207,7 +1240,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 启用 FE 内存跟踪器子系统。当 `memory_tracker_enable` 设置为 `true` 时，`MemoryUsageTracker` 定期扫描注册的元数据模块，更新内存中的 `MemoryUsageTracker.MEMORY_USAGE` map，记录总计，并使 `MetricRepo` 在指标输出中暴露内存使用和对象计数 gauge。使用 `memory_tracker_interval_seconds` 控制采样间隔。启用此功能有助于监控和调试内存消耗，但会引入 CPU 和 I/O 开销以及额外的指标基数。
+- 描述: 是否启用 FE 内存跟踪器。启用后，FE 定期统计各模块的对象数量，并将对象数量和 JVM 内存使用情况写入日志。FE 可通过 `starrocks_fe_object_count` 导出对象数量，通过 `starrocks_fe_memory_usage` 导出已缓存的内存估算值。
 - 引入版本: v3.2.4
 
 ### `memory_tracker_interval_seconds`
@@ -1216,7 +1249,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: Yes
-- 描述: FE `MemoryUsageTracker` 守护程序轮询和记录 FE 进程和已注册 `MemoryTrackable` 模块内存使用情况的间隔（秒）。当 `memory_tracker_enable` 设置为 `true` 时，跟踪器以此频率运行，更新 `MEMORY_USAGE`，并记录聚合的 JVM 和跟踪模块使用情况。
+- 描述: 当 `memory_tracker_enable` 为 `true` 时，FE 内存跟踪器定期统计对象数量并记录 JVM 内存使用情况的时间间隔，单位为秒。该参数不控制各模块内存占用的估算频率。
 - 引入版本: v3.2.4
 
 ### `mysql_nio_backlog_num`
@@ -1645,6 +1678,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 获取全局锁的超时时长。
 - 引入版本: -
 
+### `checkpoint_busy_wait_timeout_seconds`
+
+- 默认值: 3600
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 一个 Checkpoint 等待正在执行另一类 Checkpoint 的 FE 的最长时间。FE 有两类 Checkpoint：FE 元数据（GlobalStateMgr）的 Checkpoint 和 StarMgr 的 Checkpoint。每类 Checkpoint 都要在内存中加载一份完整的元数据，因此同一个 FE 不会同时执行两类 Checkpoint。如果所有可以执行 Checkpoint 的 FE 都在执行另一类 Checkpoint，当前 Checkpoint 进入等待，在它被某个 FE 接收之前，Leader FE 不再发起新的另一类 Checkpoint。超过该时间后，Leader FE 不再错开两类 Checkpoint，同一个 FE 可以同时执行两类 Checkpoint。设置为 `0` 或负数时关闭该行为。无论该参数取值如何，如果尚未包含在镜像中的元数据日志条目相比开始等待时已经翻倍，并且条目数达到 `edit_log_roll_num` 的两倍，或者大小达到 `edit_log_roll_bytes` 的两倍（`edit_log_roll_bytes` 大于 0 时），Checkpoint 也会停止等待。
+- 引入版本: v26.4
+
 ### `checkpoint_only_on_leader`
 
 - 默认值: false
@@ -1865,6 +1907,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 启用后，FE 将在 `TaskRunsSystemTable.supportFeEvaluation` 中对系统表 `task_runs` 执行本地评估。FE 侧评估仅允许用于将列与常量进行比较的合取相等谓词，并且仅限于 `QUERY_ID` 和 `TASK_NAME` 列。启用此功能可提高定向查找的性能，避免更广泛的扫描或额外的远程处理；禁用它会强制规划器跳过对 `task_runs` 的 FE 评估，这可能会减少谓词剪枝并影响这些过滤器的查询延迟。
 - 引入版本: v3.3.13, v3.4.3, v3.5.0
 
+### `enable_wait_for_leader_journal_on_startup`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: 刚启动的 Follower 或 Observer FE 是否先回放完它连接到 Leader FE 时 Leader FE 已提交的全部元数据变更，再打开服务端口。在存算分离集群中，也包括 StarMgr 的元数据。这样可以保证在该 FE 上执行的查询不会漏掉重启之前已经可见的数据。如果该 FE 还没有收到这些变更，集群就失去了 Leader FE，该 FE 会一直等到选出新的 Leader FE。仅当 Leader FE 正常运行、而该 FE 一直不打开服务端口时，才将此项设置为 `false`。例如，在 Kubernetes 上，停机很久的 FE 可能在回放完这些变更之前被启动探针反复终止。此时请先调大 StarRocksCluster 资源中的 `startupProbeFailureSeconds`，仍然不够时再将此项设置为 `false`。设置为 `false` 后，只要该 FE 的元数据落后时间不超过 `meta_delay_toleration_second`，它就会打开服务端口；在回放完这些变更之前，在该 FE 上执行的查询可能漏掉数据，并且不报错。等待期间 HTTP 端口和 MySQL 端口都是关闭的，因此必须在 **fe.conf** 中设置此项，并重启该 FE。
+- 引入版本: v26.3.3, v26.4
+
 ### `heartbeat_mgr_blocking_queue_size`
 
 - 默认值: 1024
@@ -1994,7 +2045,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: Yes
-- 描述: Follower 和 Observer FE 上的元数据可以比 Leader FE 上的元数据落后最长时间。单位：秒。如果超过此持续时间，非 Leader FE 将停止提供服务。
+- 描述: Follower 和 Observer FE 上的元数据可以比 Leader FE 上的元数据落后最长时间。单位：秒。如果超过此持续时间，非 Leader FE 将停止提供服务。即使没有超过此持续时间，刚启动的 Follower 或 Observer FE 也可能暂不打开服务端口，请参见 `enable_wait_for_leader_journal_on_startup`。
 - 引入版本: -
 
 ### `meta_freshness_check_interval_ms`

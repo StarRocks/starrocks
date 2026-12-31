@@ -13,8 +13,10 @@
 // limitations under the License.
 package com.starrocks.sql.analyzer;
 
+import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.InternalCatalog;
@@ -37,6 +39,9 @@ import com.starrocks.sql.ast.CTERelation;
 import com.starrocks.sql.ast.DeleteStmt;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.MergeIntoStmt;
+import com.starrocks.sql.ast.MergeWhenClause;
+import com.starrocks.sql.ast.MergeWhenMatchedUpdateClause;
+import com.starrocks.sql.ast.MergeWhenNotMatchedInsertClause;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
@@ -102,6 +107,12 @@ public class PlannerMetaLocker implements AutoCloseable {
     private Map<Long, Set<Long>> tables = Maps.newTreeMap(Long::compareTo);
 
     /**
+     * The database to READ-lock as a whole, in its turn among {@link #tables}, instead of only its tables there; null
+     * for none. See {@link #forLoadUnderDatabaseLock}.
+     */
+    private Long wholeDbId = null;
+
+    /**
      * Stack of acquisitions still owed a matching {@code unlock()}. Each successful
      * {@link #lock()} / {@link #tryLock} pushes the list of {@code (dbId, tableIds)} entries it
      * acquired; each {@link #unlock()} pops the most recent frame and releases its entries in
@@ -124,6 +135,10 @@ public class PlannerMetaLocker implements AutoCloseable {
     private record WalkedView(TableName name, View view, String inlineViewDef, long sqlMode) {
     }
 
+    /** A dict_mapping dictionary table, as it resolved for the lock set; null if it did not. */
+    private record WalkedDict(TableName name, Table table) {
+    }
+
     /** A [_SYNC_MV_] relation, with the ids of the tables its index name resolved to for the lock set. */
     private record WalkedSyncMV(TableName indexName, Set<Long> baseTableIds) {
     }
@@ -132,6 +147,7 @@ public class PlannerMetaLocker implements AutoCloseable {
     private final ConnectContext session;
     private final List<WalkedView> walkedViews;
     private final List<WalkedSyncMV> walkedSyncMVs;
+    private final List<WalkedDict> walkedDicts;
     private boolean walkedViewsChecked = false;
     // Whether the statement reads an external table a policy may apply to; see mayReachExternalTablePolicy.
     private boolean mayReachExternalTablePolicy = false;
@@ -146,6 +162,7 @@ public class PlannerMetaLocker implements AutoCloseable {
         this.session = session;
         this.walkedViews = collector.walkedViews;
         this.walkedSyncMVs = collector.walkedSyncMVs;
+        this.walkedDicts = collector.walkedDicts;
         this.mayReachExternalTablePolicy = collector.mayReachExternalTablePolicy;
     }
 
@@ -159,12 +176,59 @@ public class PlannerMetaLocker implements AutoCloseable {
         return mayReachExternalTablePolicy;
     }
 
+    /**
+     * Locks what planning a load into {@code destTable} reads: the table itself, and the dictionary tables dict_mapping
+     * names in {@code exprs} (the load's column mappings and filter) or in the table's generated columns. Unlike the
+     * constructor, this leaves the session's statement databases alone.
+     *
+     * @param session the names in the expressions resolve in it, as they do when the load's expressions are analyzed
+     */
+    public static PlannerMetaLocker forLoad(ConnectContext session, Database db, OlapTable destTable,
+                                            Collection<Expr> exprs) {
+        return new PlannerMetaLocker(session, db, List.of(destTable), exprs);
+    }
+
+    /**
+     * {@link #forLoad} for a load into several tables of {@code db} that is planned under the READ lock of the whole
+     * database. The database is locked in its turn among those of the dictionary tables: taking it on its own, before
+     * or after them, would break the order by database id. Such a locker supports {@link #lock()} but not
+     * {@link #tryLock}.
+     */
+    public static PlannerMetaLocker forLoadUnderDatabaseLock(ConnectContext session, Database db,
+                                                             Collection<OlapTable> destTables,
+                                                             Collection<Expr> exprs) {
+        PlannerMetaLocker locker = new PlannerMetaLocker(session, db, destTables, exprs);
+        locker.wholeDbId = db.getId();
+        locker.dbs.put(db.getId(), db);
+        locker.tables.computeIfAbsent(db.getId(), id -> new HashSet<>());
+        return locker;
+    }
+
+    private PlannerMetaLocker(ConnectContext session, Database db, Collection<OlapTable> destTables,
+                              Collection<Expr> exprs) {
+        TableCollector collector = new TableCollector(session, dbs, tables);
+        for (OlapTable destTable : destTables) {
+            Pair<Database, Table> dest = new Pair<>(db, destTable);
+            collector.put(dest);
+            // The full schema: a load also computes the generated columns a running schema change is adding
+            // (Load#initColumns), which the base schema does not have yet.
+            collector.visitGeneratedColumns(destTable.getFullSchema());
+        }
+        exprs.forEach(collector::visit);
+        this.queryId = session.getQueryId();
+        this.session = session;
+        this.walkedViews = collector.walkedViews;
+        this.walkedSyncMVs = collector.walkedSyncMVs;
+        this.walkedDicts = collector.walkedDicts;
+    }
+
     private PlannerMetaLocker(UUID queryId, long acquireTimeoutMs) {
         this.queryId = queryId;
         this.acquireTimeoutMs = acquireTimeoutMs;
         this.session = null;
         this.walkedViews = List.of();
         this.walkedSyncMVs = List.of();
+        this.walkedDicts = List.of();
     }
 
     /**
@@ -203,6 +267,16 @@ public class PlannerMetaLocker implements AutoCloseable {
                 throw new StarRocksPlannerException(String.format("The base table of %s [_SYNC_MV_] was changed "
                         + "while the statement was being planned, please retry", walked.indexName()),
                         ErrorType.INTERNAL_ERROR);
+            }
+        }
+        // The analyzer looks a dict_mapping dictionary up by name again, under the lock: a table dropped and
+        // recreated, or first created, under that name between the walk and this lock would be read without it.
+        for (WalkedDict walked : walkedDicts) {
+            Pair<Database, Table> current = resolveTable(session, walked.name());
+            if ((current == null ? null : current.second) != walked.table()) {
+                unlock();
+                throw new StarRocksPlannerException(String.format("Dictionary table %s was changed while the "
+                        + "statement was being planned, please retry", walked.name()), ErrorType.INTERNAL_ERROR);
             }
         }
     }
@@ -271,6 +345,25 @@ public class PlannerMetaLocker implements AutoCloseable {
      * Try to acquire the lock, return false if the lock cannot be obtained.
      */
     public boolean tryLock(long timeout, TimeUnit unit) {
+        return tryLock((locker, dbId, tableIds) ->
+                locker.tryLockTablesWithIntensiveDbLock(dbId, tableIds, LockType.READ, timeout, unit));
+    }
+
+    /**
+     * {@link #tryLock}, where all the acquisitions together wait until {@code deadlineNs}, a {@link System#nanoTime}
+     * value, instead of each for the whole timeout.
+     */
+    public boolean tryLockUntil(long deadlineNs) {
+        return tryLock((locker, dbId, tableIds) ->
+                locker.tryLockTablesWithIntensiveDbLockUntil(dbId, tableIds, LockType.READ, deadlineNs));
+    }
+
+    private interface TablesAcquirer {
+        boolean tryLock(Locker locker, long dbId, List<Long> tableIds);
+    }
+
+    private boolean tryLock(TablesAcquirer acquirer) {
+        Preconditions.checkState(wholeDbId == null, "a whole database lock has no bounded wait");
         Locker locker = new Locker(queryId);
 
         boolean isLockSuccess = false;
@@ -278,8 +371,7 @@ public class PlannerMetaLocker implements AutoCloseable {
         try {
             for (Map.Entry<Long, Set<Long>> entry : tables.entrySet()) {
                 Database database = dbs.get(entry.getKey());
-                if (!locker.tryLockTablesWithIntensiveDbLock(database.getId(), new ArrayList<>(entry.getValue()),
-                        LockType.READ, timeout, unit)) {
+                if (!acquirer.tryLock(locker, database.getId(), new ArrayList<>(entry.getValue()))) {
                     return false;
                 }
                 lockedEntries.add(entry);
@@ -344,9 +436,12 @@ public class PlannerMetaLocker implements AutoCloseable {
         List<Map.Entry<Long, Set<Long>>> lockedEntries = new ArrayList<>(tables.size());
         try {
             for (Map.Entry<Long, Set<Long>> entry : tables.entrySet()) {
-                Database database = dbs.get(entry.getKey());
-                List<Long> tableIds = new ArrayList<>(entry.getValue());
-                locker.lockTablesWithIntensiveDbLock(database.getId(), tableIds, LockType.READ);
+                if (entry.getKey().equals(wholeDbId)) {
+                    locker.lockDatabase(wholeDbId, LockType.READ);
+                } else {
+                    locker.lockTablesWithIntensiveDbLock(entry.getKey(), new ArrayList<>(entry.getValue()),
+                            LockType.READ);
+                }
                 lockedEntries.add(entry);
             }
             // Record this acquisition so the matching unlock() releases exactly what it locked.
@@ -363,8 +458,7 @@ public class PlannerMetaLocker implements AutoCloseable {
             for (int i = lockedEntries.size() - 1; i >= 0; i--) {
                 Map.Entry<Long, Set<Long>> entry = lockedEntries.get(i);
                 try {
-                    locker.unLockTablesWithIntensiveDbLock(
-                            entry.getKey(), new ArrayList<>(entry.getValue()), LockType.READ);
+                    release(locker, entry);
                 } catch (Throwable releaseEx) {
                     LOG.warn("PlannerMetaLocker.lock partial rollback: db {} release failed, continuing",
                             entry.getKey(), releaseEx);
@@ -393,15 +487,21 @@ public class PlannerMetaLocker implements AutoCloseable {
         List<Map.Entry<Long, Set<Long>>> entriesToRelease = heldStack.pop();
         for (int i = entriesToRelease.size() - 1; i >= 0; i--) {
             Map.Entry<Long, Set<Long>> entry = entriesToRelease.get(i);
-            Database database = dbs.get(entry.getKey());
-            List<Long> tableIds = new ArrayList<>(entry.getValue());
             try {
-                locker.unLockTablesWithIntensiveDbLock(database.getId(), tableIds, LockType.READ);
+                release(locker, entry);
             } catch (Throwable t) {
                 // A fully-balanced lock state should never trigger this; if it does, log and
                 // continue so the remaining entries still get released.
-                LOG.warn("PlannerMetaLocker.unlock: db {} release failed, continuing", database.getId(), t);
+                LOG.warn("PlannerMetaLocker.unlock: db {} release failed, continuing", entry.getKey(), t);
             }
+        }
+    }
+
+    private void release(Locker locker, Map.Entry<Long, Set<Long>> entry) {
+        if (entry.getKey().equals(wholeDbId)) {
+            locker.unLockDatabase(wholeDbId, LockType.READ);
+        } else {
+            locker.unLockTablesWithIntensiveDbLock(entry.getKey(), new ArrayList<>(entry.getValue()), LockType.READ);
         }
     }
 
@@ -550,6 +650,16 @@ public class PlannerMetaLocker implements AutoCloseable {
         private int resolvedDepth = 0;
         // The views whose bodies are being walked, so that a definition rewritten into a cycle cannot recurse forever
         private final Set<Long> expandingViews = new HashSet<>();
+        // A table's policies read the same tables at every reference to it, so they are looked up
+        // once. A view body is walked once under each value of the inherited policy rewrite: bodies
+        // rather than views, because the pre-pass resolves external tables only so many views deep,
+        // and the body of a reference past that depth has them unresolved where the body of a
+        // shallower reference to the same view does not. Without these, the bodies the pre-pass
+        // filed for a view, one per reference, were walked at each reference, at every level of
+        // nesting, with a Ranger lookup per column at each external table reached.
+        private final Set<TableName> policiesWalked = new HashSet<>();
+        private final Set<QueryStatement> viewBodiesWalked = Sets.newIdentityHashSet();
+        private final Set<QueryStatement> viewBodiesWalkedRewritten = Sets.newIdentityHashSet();
         // The CTE names of the with clauses in scope, innermost first. A table of the same name stays unlocked only
         // where the analyzer would read the CTE instead, never more: that would leave a table it reads unlocked.
         private final Deque<Set<String>> cteNames = new ArrayDeque<>();
@@ -557,6 +667,7 @@ public class PlannerMetaLocker implements AutoCloseable {
         private boolean inRecursiveWithClause = false;
         private final List<WalkedView> walkedViews = new ArrayList<>();
         private final List<WalkedSyncMV> walkedSyncMVs = new ArrayList<>();
+        private final List<WalkedDict> walkedDicts = new ArrayList<>();
         // Whether the relations being walked get a policy injected by the analyzer, besides the ones the statement
         // flags itself: everything in the body of a view so flagged (see QueryAnalyzer#inheritPolicyRewriteFlag).
         private boolean inBodyRewrittenByPolicy = false;
@@ -581,6 +692,7 @@ public class PlannerMetaLocker implements AutoCloseable {
             TableName tableName = TableName.fromTableRef(tableRef);
             Pair<Database, Table> dbAndTable = resolveTable(session, tableName);
             put(dbAndTable);
+            visitGeneratedColumns(dbAndTable);
             return super.visitInsertStatement(node, context);
         }
 
@@ -590,6 +702,7 @@ public class PlannerMetaLocker implements AutoCloseable {
             TableName tableName = TableName.fromTableRef(tableRef);
             Pair<Database, Table> dbAndTable = resolveTable(session, tableName);
             put(dbAndTable);
+            visitGeneratedColumns(dbAndTable);
             // Same reason as the MERGE INTO override below: this runs before Analyzer.analyze, so
             // getQueryStatement() is null and super's traversal reaches nothing. Until the analyzer folds
             // them into one query, the tables an UPDATE reads live in the raw FROM clause, the CTEs, the
@@ -607,6 +720,7 @@ public class PlannerMetaLocker implements AutoCloseable {
             TableName tableName = TableName.fromTableRef(tableRef);
             Pair<Database, Table> dbAndTable = resolveTable(session, tableName);
             put(dbAndTable);
+            visitGeneratedColumns(dbAndTable);
             // See the UPDATE override: the raw USING clause, the CTEs and the where predicate's subqueries
             // are where a DELETE's other tables are before the analyzer builds its query statement.
             visitRawDmlClauses(node.getCommonTableExpressions(), node.getUsingRelations(),
@@ -644,6 +758,7 @@ public class PlannerMetaLocker implements AutoCloseable {
             TableName tableName = TableName.fromTableRef(tableRef);
             Pair<Database, Table> dbAndTable = resolveTable(session, tableName);
             put(dbAndTable);
+            visitGeneratedColumns(dbAndTable);
             // PlannerMetaLocker is constructed in StatementPlanner BEFORE
             // Analyzer.analyze runs, so node.getQueryStatement() is null at
             // this point. super's default traversal walks the analyzed
@@ -652,6 +767,18 @@ public class PlannerMetaLocker implements AutoCloseable {
             // the target before the analyzer resolves the join.
             if (node.getSourceRelation() != null) {
                 visit(node.getSourceRelation());
+            }
+            // The ON condition and the WHEN clauses are raw too, and may call dict_mapping or hold a subquery.
+            visitIfPresent(node.getMergeCondition());
+            if (node.getWhenClauses() != null) {
+                for (MergeWhenClause clause : node.getWhenClauses()) {
+                    visitIfPresent(clause.getOptionalCondition());
+                    if (clause instanceof MergeWhenMatchedUpdateClause update && update.getAssignments() != null) {
+                        update.getAssignments().forEach(assignment -> visitIfPresent(assignment.getExpr()));
+                    } else if (clause instanceof MergeWhenNotMatchedInsertClause insert && insert.getValues() != null) {
+                        insert.getValues().forEach(this::visitIfPresent);
+                    }
+                }
             }
             return super.visitMergeIntoStatement(node, context);
         }
@@ -688,7 +815,13 @@ public class PlannerMetaLocker implements AutoCloseable {
 
         @Override
         public Void visitSetOp(SetOperationRelation node, Void context) {
-            withCtes(node.getCteRelations(), node.isHasRecursiveCTE(), () -> super.visitSetOp(node, context));
+            withCtes(node.getCteRelations(), node.isHasRecursiveCTE(), () -> {
+                super.visitSetOp(node, context);
+                // the ORDER BY over the whole set operation, which the inherited traversal misses
+                if (node.getOrderBy() != null) {
+                    node.getOrderBy().forEach(element -> visitIfPresent(element.getExpr()));
+                }
+            });
             return null;
         }
 
@@ -806,6 +939,7 @@ public class PlannerMetaLocker implements AutoCloseable {
             if (dbAndTable == null) {
                 return null;
             }
+            visitGeneratedColumns(dbAndTable);
             boolean rewrittenByPolicy = (inBodyRewrittenByPolicy || node.isNeedRewrittenByPolicy())
                     && !node.isSyncMVQuery() && !node.isCacheStatsQuery();
             if (rewrittenByPolicy && !analyzed) {
@@ -842,6 +976,9 @@ public class PlannerMetaLocker implements AutoCloseable {
          * The analyzer does not apply policies to what a policy reads, so neither does this.
          */
         private void visitPolicyBodies(TableName name, Table table) {
+            if (!policiesWalked.add(name)) {
+                return;
+            }
             List<Expr> bodies = new ArrayList<>();
             try {
                 // The analyzer's own lookup is the one that counts (and, under Ranger, the one audited).
@@ -927,7 +1064,9 @@ public class PlannerMetaLocker implements AutoCloseable {
             try {
                 // The bodies the pre-pass parsed for this view, which expansion will take.
                 List<QueryStatement> bodies = session.getPreResolvedState().viewBodies().peek(view);
-                visitOutsideTheStatement(rewrittenByPolicy, () -> bodies.forEach(this::visit));
+                Set<QueryStatement> walked = rewrittenByPolicy ? viewBodiesWalkedRewritten : viewBodiesWalked;
+                List<QueryStatement> unwalked = bodies.stream().filter(walked::add).toList();
+                visitOutsideTheStatement(rewrittenByPolicy, () -> unwalked.forEach(this::visit));
             } finally {
                 expandingViews.remove(view.getId());
             }
@@ -974,10 +1113,35 @@ public class PlannerMetaLocker implements AutoCloseable {
                     name = new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, parts[0], parts[1]);
                 }
                 if (name != null) {
-                    put(resolveTable(session, name), false);
+                    Pair<Database, Table> dict = resolveTable(session, name);
+                    put(dict, false);
+                    walkedDicts.add(new WalkedDict(name, dict == null ? null : dict.second));
                 }
             }
             return visitExpression(node, context);
+        }
+
+        /**
+         * The analyzer analyzes the generated-column expressions of a table it scans or writes, and one may call
+         * dict_mapping: walk them for the tables they read. Their names resolve as the analyzer resolves them.
+         */
+        private void visitGeneratedColumns(Pair<Database, Table> dbAndTable) {
+            if (dbAndTable == null || !(dbAndTable.second instanceof OlapTable table) || !table.hasGeneratedColumn()) {
+                return;
+            }
+            visitGeneratedColumns(table.getBaseSchema());
+        }
+
+        private void visitGeneratedColumns(List<Column> columns) {
+            // Only the dictionary names, string literals, matter here: walk the stored expressions as they are. No lock
+            // is held, and getGeneratedColumnExpr would write the current column names into the table's own copy. Do
+            // not lock the table instead: this walk has no wait bound, and may run with other tables locked.
+            for (Column column : columns) {
+                Expr expr = column.getStoredGeneratedColumnExpr();
+                if (expr != null) {
+                    visitOutsideTheStatement(false, () -> visit(expr));
+                }
+            }
         }
 
         @Override

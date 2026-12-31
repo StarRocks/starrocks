@@ -24,13 +24,18 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.jdbc.MockedJDBCMetadata;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.scheduler.mv.pct.MVPCTRefreshProcessor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
+import com.starrocks.sql.ast.RefreshMaterializedViewStatement;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
+import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
 import org.jetbrains.annotations.NotNull;
@@ -160,7 +165,7 @@ public class PartitionBasedMvRefreshProcessorJdbcTest extends MVTestBase {
         List<List<String>> calls = Lists.newArrayList();
         List<Boolean> onlyCachedPartitions = Lists.newArrayList();
         Config.enable_materialized_view_external_table_precise_refresh = true;
-        try {
+        try (ConnectContext.ScopeGuard ignored = connectContext.bindScope()) {
             new MockUp<MetadataMgr>() {
                 @Mock
                 public void refreshTable(String catalogName, String srDbName, Table table,
@@ -172,8 +177,41 @@ public class PartitionBasedMvRefreshProcessorJdbcTest extends MVTestBase {
                 }
             };
 
-            starRocksAssert.refreshMvPartition("refresh materialized view " + mvName + " partition " +
-                    "start('20230801') end('20230803')");
+            String sql = "refresh materialized view " + mvName + " partition start('20230801') end('20230803')";
+            RefreshMaterializedViewStatement stmt =
+                    (RefreshMaterializedViewStatement) UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
+            MaterializedView mv = getMv(stmt.getDbName(), stmt.getMvName());
+            Map<String, String> properties = new HashMap<>();
+            properties.put(TaskRun.PARTITION_START, stmt.getPartitionRangeDesc().getPartitionStart());
+            properties.put(TaskRun.PARTITION_END, stmt.getPartitionRangeDesc().getPartitionEnd());
+            properties.put(TaskRun.FORCE, "true");
+            properties.put(TaskRun.IS_TEST, "true");
+            Task task = TaskBuilder.rebuildMvTask(mv, stmt.getDbName(), properties, null);
+            TaskRun taskRun = TaskRunBuilder.newBuilder(task).properties(properties).build();
+
+            // IS_TEST hands the next batch back to us instead of scheduling it. The first context never advances.
+            List<String> refreshed = Lists.newArrayList();
+            for (int batch = 0; batch < 2; batch++) {
+                // mv6 may already have the first partition. Count writes, not just partition creation.
+                Map<String, Long> before = mv.getPartitions().stream().collect(Collectors.toMap(
+                        Partition::getName, p -> p.getDefaultPhysicalPartition().getVisibleVersion()));
+                Assertions.assertNotNull(taskRun);
+                Assertions.assertEquals("true", taskRun.getProperties().get(TaskRun.IS_TEST));
+                Assertions.assertEquals("true", taskRun.getProperties().get(TaskRun.FORCE));
+                taskRun.initStatus(UUIDUtil.genUUID().toString(), System.currentTimeMillis());
+                Assertions.assertEquals(Constants.TaskRunState.SUCCESS, taskRun.executeTaskRun());
+                mv.getPartitions().stream()
+                        .filter(p -> p.getDefaultPhysicalPartition().getVisibleVersion()
+                                > before.getOrDefault(p.getName(), 1L))
+                        .map(Partition::getName).forEach(refreshed::add);
+                Assertions.assertEquals(batch + 1, refreshed.size());
+                MVPCTRefreshProcessor processor = getPartitionBasedRefreshProcessor(taskRun);
+                Assertions.assertEquals(batch == 0, processor.hasNextBatchRun());
+                taskRun = processor.getNextTaskRun();
+            }
+            Assertions.assertNull(taskRun);
+            refreshed.sort(String::compareTo);
+            Assertions.assertEquals(ImmutableList.of("p20230801_20230802", "p20230802_20230803"), refreshed);
             Assertions.assertFalse(calls.isEmpty());
             Assertions.assertTrue(calls.stream().allMatch(List::isEmpty));
             Assertions.assertTrue(onlyCachedPartitions.stream().allMatch(value -> !value));

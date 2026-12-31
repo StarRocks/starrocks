@@ -516,6 +516,28 @@ For detailed examples, see [Split or merge tablets](#split-or-merge-tablets).
 
 ### Modify columns (add/delete columns, change column order, modify column comment)
 
+#### Native GEO columns (experimental)
+
+With [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table)
+enabled on the FE, `ADD COLUMN` and `ADD COLUMN (...)` accept only nullable `GEOGRAPHY` and `GEOMETRY('CRS')` value columns
+in permanent internal OLAP `DUPLICATE KEY` and `AGGREGATE KEY` tables. You can use `AFTER` and either omit the default
+or specify `DEFAULT NULL`. Existing rows read as SQL `NULL` for the added columns.
+Temporary tables do not support `ALTER TABLE`.
+
+For `AGGREGATE KEY` tables, specify `REPLACE` or `REPLACE_IF_NOT_NULL` for a GEO value column.
+`CREATE TABLE` can declare a `REPLACE` column `NOT NULL`. `ADD COLUMN` requires a nullable declaration
+because historical rows read as SQL `NULL`. When you use `MODIFY COLUMN`, keep the existing aggregate
+method. The standard `REPLACE_IF_NOT_NULL` rules normalize the column to nullable on CREATE and MODIFY.
+
+Use `DROP COLUMN`, `RENAME COLUMN`, and column reordering with the usual rules for the table type.
+Use `MODIFY COLUMN` to change a GEO column's position or comment or to make an existing `NOT NULL`
+GEO column nullable. Keep the full GEO descriptor, including the type and CRS. In a full
+`MODIFY COLUMN` definition, both explicit `NULL` and omission of the nullability attribute make the
+column nullable. To keep `NOT NULL`, specify it and omit the default. `DEFAULT NULL` is allowed
+only for nullable columns. Changing a nullable GEO column to `NOT NULL`, converting its type, or
+changing its descriptor is rejected. CRS identifiers are case-insensitive.
+`EPSG:3857` and `EPSG:03857` are distinct.
+
 #### Add a column to the specified location of the specified index
 
 Syntax:

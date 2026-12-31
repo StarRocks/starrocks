@@ -121,6 +121,7 @@ starrocks_set_default_packages() {
         pprof
         benchgen
         paimon_cpp
+        lance
         libdeflate
         libnl
         nsjail
@@ -130,10 +131,6 @@ starrocks_set_default_packages() {
         STARROCKS_THIRDPARTY_ALL_PACKAGES+=(breakpad)
     fi
 
-    # Installing a verified binary does not enable the optional BE connector.
-    if [[ "${LANCE_SUPPORTED:-0}" == "1" ]]; then
-        STARROCKS_THIRDPARTY_ALL_PACKAGES+=(lance)
-    fi
     # Likewise, installing wasmtime does not enable WebAssembly UDFs (WITH_WASM_UDF).
     if [[ "${WASMTIME_SUPPORTED:-0}" == "1" ]]; then
         STARROCKS_THIRDPARTY_ALL_PACKAGES+=(wasmtime)

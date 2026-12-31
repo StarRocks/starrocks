@@ -498,9 +498,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## `starrocks_fe_memory_usage`
 
-- 单位：字节或计数
-- 类型：瞬时
-- 描述：表示特定仓库下各种模块的内存统计信息。对于存算一体集群，此项仅监控默认仓库。
+- 单位：字节
+- 类型：瞬时值（Gauge）
+- 标签：`module`、`className`
+- 描述：FE 最近一次估算的内存占用量，按模块和类分别统计。查询 `sys.fe_memory_usage` 或在 FE 本机访问 `/api/memory_usage` 时，FE 按需估算内存占用，也可能复用缓存结果。
+  - 首次估算前，FE 不导出该指标。抓取 `/metrics` 不会触发新的内存估算。
+  - 该指标与 [`starrocks_fe_object_count`](./i-p.md#object_count) 的采样时间可能不同。对象数量变化时，内存估算值可能保持不变。
 
 ## `starrocks_fe_meta_log_count`
 
@@ -648,6 +651,12 @@ products: [oss, enterprise, cloud, anywhere]
 - 类型：累计
 - 标签：无
 - 描述：有作用域的同步统计信息等待因单查询统计信息等待预算耗尽而无法继续，或因等待达到剩余预算超时时间而结束的总次数。没有单查询预算作用域时执行的单次调用等待不计入该指标。
+
+## `starrocks_fe_starmgr_meta_sync_registered_shard_kept_total`
+
+- 单位：计数
+- 类型：累积
+- 描述：仅适用于存算分离集群。StarMgr 元数据同步时，看似不再使用、但 Tablet 仍在 FE 中登记而被保留的 Shard 数量。只要 Shard Group 中有这样的 Shard，本次同步就不会删除该组的任何 Shard。该指标只统计 Tablet 仍有登记的 Shard，同一个 Shard 每次同步被保留时都会重复计数。正常情况下该值为 `0`；如果持续增长，请在 FE 日志中查找 `Skip deleting`。
 
 ## `starrocks_fe_statistics_cache_entries`
 

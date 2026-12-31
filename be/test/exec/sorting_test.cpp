@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -46,6 +48,64 @@
 #include "types/type_descriptor.h"
 
 namespace starrocks {
+
+template <typename T>
+class FloatingPointSorterComparatorTest : public testing::Test {};
+
+using FloatingPointSorterTypes = testing::Types<float, double>;
+TYPED_TEST_SUITE(FloatingPointSorterComparatorTest, FloatingPointSorterTypes);
+
+TYPED_TEST(FloatingPointSorterComparatorTest, CompareNaN) {
+    using T = TypeParam;
+    const T inf = std::numeric_limits<T>::infinity();
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    const std::vector<T> nans = {nan, -nan, static_cast<T>(std::nan("1"))};
+    const std::vector<T> numbers = {-inf, T{-2}, -T{0}, T{0}, T{2}, inf};
+
+    for (T lhs : nans) {
+        for (T rhs : nans) {
+            EXPECT_EQ(0, SorterComparator<T>::compare(lhs, rhs));
+        }
+        for (T rhs : numbers) {
+            EXPECT_EQ(1, SorterComparator<T>::compare(lhs, rhs));
+            EXPECT_EQ(-1, SorterComparator<T>::compare(rhs, lhs));
+        }
+    }
+
+    for (size_t i = 0; i < numbers.size(); ++i) {
+        for (size_t j = 0; j < numbers.size(); ++j) {
+            const int expected = (i == j || (i >= 2 && i <= 3 && j >= 2 && j <= 3)) ? 0 : (i < j ? -1 : 1);
+            EXPECT_EQ(expected, SorterComparator<T>::compare(numbers[i], numbers[j]));
+        }
+    }
+}
+
+TYPED_TEST(FloatingPointSorterComparatorTest, SortNaN) {
+    using T = TypeParam;
+    const T inf = std::numeric_limits<T>::infinity();
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    const std::vector<T> input = {nan, T{0}, inf, -nan, T{-2}, -inf, T{2}, -T{0}, static_cast<T>(std::nan("1"))};
+    const std::vector<T> ascending = {-inf, T{-2}, -T{0}, T{0}, T{2}, inf, nan, nan, nan};
+
+    for (bool is_asc : {true, false}) {
+        SCOPED_TRACE(is_asc ? "ascending" : "descending");
+        auto values = input;
+        ::pdqsort(values.begin(), values.end(), [is_asc](T lhs, T rhs) {
+            const int cmp = SorterComparator<T>::compare(lhs, rhs);
+            return is_asc ? cmp < 0 : cmp > 0;
+        });
+
+        for (size_t i = 0; i < values.size(); ++i) {
+            SCOPED_TRACE(i);
+            const T expected = ascending[is_asc ? i : ascending.size() - i - 1];
+            if (std::isnan(expected)) {
+                EXPECT_TRUE(std::isnan(values[i]));
+            } else {
+                EXPECT_EQ(expected, values[i]);
+            }
+        }
+    }
+}
 
 static MutableColumnPtr build_sorted_column(const TypeDescriptor& type_desc, int32_t start, int32_t count,
                                             int32_t step) {
@@ -980,6 +1040,59 @@ TEST(MergePathTest, matches_stable_merge) {
                 }
             }
         }
+    }
+}
+
+// The comparator of a floating-point sort key takes all NaNs as equal: rows tied on NaN are merged by the next key.
+TEST(SortingTest, merge_treats_nan_as_its_comparator_does) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    Chunk::SlotHashMap map;
+    map[0] = 0;
+    map[1] = 1;
+    auto make_run = [&map](const std::vector<double>& keys, const std::vector<int32_t>& values) {
+        MutableColumns columns;
+        columns.emplace_back(ColumnHelper::create_column(TYPE_DOUBLE_DESC, false));
+        columns.emplace_back(ColumnHelper::create_column(TYPE_INT_DESC, false));
+        for (size_t i = 0; i < keys.size(); i++) {
+            columns[0]->append_datum(Datum(keys[i]));
+            columns[1]->append_datum(Datum(values[i]));
+        }
+        auto chunk = std::make_shared<Chunk>(ColumnHelper::to_columns(std::move(columns)), map);
+        return SortedRun(chunk, chunk->columns());
+    };
+    SortDescs sort_descs(std::vector<bool>{true, true}, std::vector<bool>{false, false});
+    const SortedRun left = make_run({0, nan}, {1, 4});
+    const SortedRun right = make_run({nan, nan}, {2, 3});
+    const std::vector<int32_t> expected{1, 2, 3, 4};
+
+    Permutation perm;
+    ASSERT_OK(merge_sorted_chunks_two_way(sort_descs, left, right, &perm));
+    auto merged = left.chunk->clone_empty();
+    materialize_by_permutation(merged.get(), {left.chunk, right.chunk}, perm);
+    ASSERT_EQ(expected.size(), merged->num_rows());
+    for (size_t i = 0; i < expected.size(); i++) {
+        ASSERT_EQ(expected[i], merged->get_column_by_index(1)->get(i).get_int32()) << "row " << i;
+    }
+
+    // The same through a parallel merge path.
+    for (size_t processor_num : {1, 2, 3}) {
+        merge_path::InputSegment left_input(SortedRuns(left), 0, left.num_rows());
+        merge_path::InputSegment right_input(SortedRuns(right), 0, right.num_rows());
+        std::vector<merge_path::OutputSegment> dests;
+        for (size_t processor_idx = 0; processor_idx < processor_num; processor_idx++) {
+            SortedRun dest_run(left.chunk->clone_empty(),
+                               {left.orderby[0]->clone_empty(), left.orderby[1]->clone_empty()});
+            dests.emplace_back(std::move(dest_run), std::vector<int32_t>{0, 1}, expected.size());
+        }
+        std::vector<int32_t> values;
+        for (size_t processor_idx = 0; processor_idx < processor_num; processor_idx++) {
+            merge_path::merge(sort_descs, left_input, right_input, dests[processor_idx], processor_idx, processor_num);
+            const auto& chunk = dests[processor_idx].run.chunk;
+            for (size_t i = 0; i < chunk->num_rows(); i++) {
+                values.push_back(chunk->get_column_by_index(1)->get(i).get_int32());
+            }
+        }
+        ASSERT_EQ(expected, values) << "processors " << processor_num;
     }
 }
 

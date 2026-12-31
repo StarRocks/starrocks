@@ -31,8 +31,10 @@ import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.THiveTableSink;
+import com.starrocks.thrift.TTypeDesc;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static com.starrocks.connector.hive.HiveMetastoreApiConverter.toTextFileFormatDesc;
@@ -50,6 +52,7 @@ public class HiveTableSink extends DataSink {
     private final boolean isStaticPartitionSink;
     private final String tableIdentifier;
     private final CloudConfiguration cloudConfiguration;
+    private final Map<String, TTypeDesc> decimalColumnTypes;
 
     public HiveTableSink(HiveTable hiveTable, TupleDescriptor desc, boolean isStaticPartitionSink, SessionVariable sessionVariable) {
         this.desc = desc;
@@ -57,6 +60,7 @@ public class HiveTableSink extends DataSink {
         this.partitionColNames = hiveTable.getPartitionColumnNames();
         this.dataColNames = hiveTable.getDataColumnNames();
         this.tableIdentifier = hiveTable.getUUID();
+        this.decimalColumnTypes = getDecimalColumnTypes(hiveTable);
         this.isStaticPartitionSink = isStaticPartitionSink;
         HiveStorageFormat format = hiveTable.getStorageFormat();
         if (format != HiveStorageFormat.PARQUET && format != HiveStorageFormat.ORC
@@ -112,6 +116,9 @@ public class HiveTableSink extends DataSink {
         TCloudConfiguration tCloudConfiguration = new TCloudConfiguration();
         cloudConfiguration.toThrift(tCloudConfiguration);
         tHiveTableSink.setCloud_configuration(tCloudConfiguration);
+        if (!decimalColumnTypes.isEmpty()) {
+            tHiveTableSink.setDecimal_column_types(decimalColumnTypes);
+        }
         tDataSink.setHive_table_sink(tHiveTableSink);
 
         return tDataSink;

@@ -1,0 +1,104 @@
+-- name: test_string_null_text_default
+-- description: A string value column declared DEFAULT 'NULL' holds the four-character string "NULL", the value an
+-- INSERT that leaves the column out writes, wherever BE fills the default: rows in segments written before ADD COLUMN,
+-- and new or existing keys of row-mode and column-mode partial updates. A column declared DEFAULT NULL stays NULL.
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE t (
+    k INT NOT NULL,
+    v INT
+) PRIMARY KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+INSERT INTO t VALUES (1, 10), (2, 20);
+-- Rows 1 and 2 stay in a segment without these columns, so BE fills their defaults when it reads them.
+ALTER TABLE t ADD COLUMN (s_text VARCHAR(10) NULL DEFAULT 'NULL', n_text VARCHAR(10) NOT NULL DEFAULT 'NULL', j_text JSON NULL DEFAULT 'NULL', s_null VARCHAR(10) NULL DEFAULT NULL);
+function: wait_alter_table_finish()
+SELECT k, v, s_text, s_text IS NULL, s_text = 'NULL', n_text, j_text, j_text IS NULL, s_null, s_null IS NULL FROM t ORDER BY k;
+SELECT count(*) FROM t WHERE s_text = 'NULL';
+SELECT count(*) FROM t WHERE s_text IS NULL;
+SELECT count(*) FROM t WHERE s_null IS NULL;
+-- Row mode: key 3 is new, so BE fills the columns the row does not write from their defaults; key 1 exists, so BE
+-- copies them from its row, which is in the segment without them.
+SET partial_update_mode = 'row';
+INSERT INTO t (k, v) VALUES (3, 30);
+INSERT INTO t (k, v) VALUES (1, 11);
+-- Column mode: key 4 is new.
+SET partial_update_mode = 'column';
+INSERT INTO t (k, v) VALUES (4, 40);
+SET partial_update_mode = 'auto';
+-- Key 5 is written as a whole row, the defaults filled in by FE: the value every row above must match.
+SET enable_insert_partial_update = false;
+INSERT INTO t (k, v) VALUES (5, 50);
+SET enable_insert_partial_update = true;
+SELECT k, v, s_text, s_text IS NULL, n_text, j_text, s_null FROM t ORDER BY k;
+SELECT count(*) FROM t WHERE s_text = 'NULL' AND n_text = 'NULL' AND s_null IS NULL;
+-- A JSON subfield read from the default of a JSON column added later: "NULL" is a string to get_json_string, and
+-- get_json_int reads NULL for it, as for the same JSON stored in a row. Each query reads a subfield at one type, so
+-- FE serves it from an extended column, which takes its default from the JSON column's default.
+CREATE TABLE tj (
+    k INT NOT NULL,
+    v INT
+) PRIMARY KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+INSERT INTO tj VALUES (1, 10);
+ALTER TABLE tj ADD COLUMN j JSON NULL DEFAULT '{"a": "NULL", "b": 7}';
+function: wait_alter_table_finish()
+INSERT INTO tj VALUES (2, 20, '{"a": "NULL", "b": 7}');
+SELECT k, get_json_string(j, '$.a'), get_json_string(j, '$.a') IS NULL FROM tj ORDER BY k;
+SELECT k, get_json_int(j, '$.a'), get_json_int(j, '$.b') FROM tj ORDER BY k;
+
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_string_null_text_default_compaction @cloud
+-- description: A compaction that rewrites rows from before ADD COLUMN stores the default it filled in for them, so a
+-- string value column declared DEFAULT 'NULL' must still read the string "NULL" afterwards.
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE t (
+    k INT NOT NULL,
+    v INT
+) PRIMARY KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+INSERT INTO t VALUES (1, 10);
+INSERT INTO t VALUES (2, 20);
+ALTER TABLE t ADD COLUMN (s_text VARCHAR(10) NULL DEFAULT 'NULL', n_text VARCHAR(10) NOT NULL DEFAULT 'NULL', s_null VARCHAR(10) NULL DEFAULT NULL);
+function: wait_alter_table_finish()
+INSERT INTO t VALUES (3, 30, 'x', 'z', 'y');
+SELECT k, v, s_text, s_text IS NULL, n_text, s_null FROM t ORDER BY k;
+
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_string_null_text_default_key_column @cloud
+-- description: Adding a key column after the short key is full does not rewrite data in shared-data mode, so BE fills
+-- its default for older rows. A nullable key column declared DEFAULT 'NULL' keeps reading SQL NULL for them, because
+-- rows that an earlier version compacted store NULL and must still merge with the rest. A NOT NULL one reads "NULL".
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE t (
+    k1 INT NOT NULL,
+    k2 VARCHAR(20) NOT NULL,
+    v INT
+) UNIQUE KEY(k1, k2)
+DISTRIBUTED BY HASH(k1) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20);
+ALTER TABLE t ADD COLUMN k3 VARCHAR(10) KEY NULL DEFAULT 'NULL' AFTER k2;
+function: wait_alter_table_finish()
+SELECT k1, k2, k3, k3 IS NULL, v FROM t ORDER BY k1;
+-- A row that stores NULL replaces the older row with the same key.
+INSERT INTO t VALUES (1, 'a', NULL, 11);
+SELECT k1, k2, k3, k3 IS NULL, v FROM t ORDER BY k1, v;
+ALTER TABLE t ADD COLUMN k4 VARCHAR(10) KEY NOT NULL DEFAULT 'NULL' AFTER k3;
+function: wait_alter_table_finish()
+SELECT k1, k2, k3, k4, k4 = 'NULL', v FROM t ORDER BY k1, v;
+
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP

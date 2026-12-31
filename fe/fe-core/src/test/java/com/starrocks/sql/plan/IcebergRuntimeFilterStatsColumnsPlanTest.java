@@ -30,7 +30,7 @@ import java.util.Set;
  * An Iceberg scan learns, while it is set up, which of its columns a runtime filter of an enclosing hash join or
  * top-n may probe, so it can ask for their file bounds before the filters are assigned.
  */
-public class IcebergRuntimeFilterStatsColumnsPlanTest extends ConnectorPlanTestBase {
+public class IcebergRuntimeFilterStatsColumnsPlanTest extends IcebergOnlyPlanTestBase {
 
     private static List<IcebergScanNode> icebergScans(ExecPlan plan) {
         return plan.getScanNodes().stream()

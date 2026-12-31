@@ -77,6 +77,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -107,16 +108,11 @@ class PaimonGlobalIndexMetadataTest {
     }
 
     private PaimonGlobalIndexPlanner.Metadata metadata(PaimonGlobalIndexRequest value) {
-        return metadata(value, null);
-    }
-
-    private PaimonGlobalIndexPlanner.Metadata metadata(PaimonGlobalIndexRequest value,
-                                                       Map<PartitionBucket, List<Range>> visible) {
         binding().validate(origin);
         List<IndexManifestEntry> entries = value.isAnn() && !value.hasScalarPredicate()
                 ? handler.scan(snapshot, "lumina")
                 : handler.scan(snapshot, unused -> true);
-        var selection = new Selection(value, snapshot, table.schemaManager().schema(snapshot.schemaId()), entries, visible);
+        var selection = new Selection(value, snapshot, table.schemaManager().schema(snapshot.schemaId()), entries, null);
         return PaimonGlobalIndexPlanner.buildPlan(table, binding(), selection);
     }
 
@@ -176,7 +172,10 @@ class PaimonGlobalIndexMetadataTest {
     }
 
     private void indexes(List<IndexManifestEntry> entries) {
-        when(handler.scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any())).thenReturn(entries);
+        doAnswer(call -> {
+            Filter<IndexManifestEntry> filter = call.getArgument(1);
+            return entries.stream().filter(filter::test).toList();
+        }).when(handler).scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any());
     }
 
     private void splits(List<Split> splits) {
@@ -365,8 +364,8 @@ class PaimonGlobalIndexMetadataTest {
         assertEquals(2, shard.files().size());
 
         assertNotNull(plan(query, null, Map.of()));
-        var partial = Map.of(new PartitionBucket(first, 0), List.of(new Range(1, 511)));
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> metadata(request, partial))
+        splits(List.of(dataSplit(second, List.of(new Range(257, 511)))));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> plan(query, partitionFilter, names))
                 .getMessage().contains("does not match complete ANN shards"));
         var noPartition = new BinaryPredicateOperator(BinaryType.EQ, part, ConstantOperator.createInt(3));
         assertNull(plan(query, noPartition, names));
@@ -424,11 +423,8 @@ class PaimonGlobalIndexMetadataTest {
 
         verify(reader, times(1)).read();
 
-        // WHERE part = 1 is not eligible (no Lumina index in Partition 1), and direct metadata call fails.
+        // Discovery skips a partition without a Lumina index.
         assertNull(plan(query, filterPart1, names));
-        var selected = Map.of(new PartitionBucket(part1, 0), List.of(new Range(0, 255)));
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> metadata(request, selected))
-                .getMessage().contains("no Lumina index"));
 
         // An unfiltered query still needs full coverage of Partition 1.
         assertTrue(assertThrows(IllegalArgumentException.class, () -> plan(query, null, Map.of()))
@@ -452,7 +448,7 @@ class PaimonGlobalIndexMetadataTest {
         splits(List.of(dvSplit, dataSplit(part2, List.of(new Range(256, 511)))));
         var vector1 = inPartition(annIndex(0, 255, "l2"), part1);
         var vector2 = inPartition(annIndex(256, 511, "l2"), part2);
-        when(handler.scan(snapshot, "lumina")).thenReturn(List.of(vector1, vector2));
+        indexes(List.of(vector1, vector2));
 
         var reqPart2 = plan(query, filterPart2, names);
         assertNotNull(reqPart2);
@@ -465,7 +461,7 @@ class PaimonGlobalIndexMetadataTest {
         // Subcase 2: Partition 1 has unindexed appended rows [128, 255] beyond its Lumina shard [0, 127].
         splits(List.of(dataSplit(part1, List.of(new Range(0, 127), new Range(128, 255))),
                 dataSplit(part2, List.of(new Range(256, 511)))));
-        when(handler.scan(snapshot, "lumina")).thenReturn(
+        indexes(
                 List.of(inPartition(annIndex(0, 127, "l2"), part1), vector2));
 
         var reqPart2Appended = plan(query, filterPart2, names);
@@ -473,7 +469,7 @@ class PaimonGlobalIndexMetadataTest {
         assertEquals(1, reqPart2Appended.shards().size());
 
         assertTrue(assertThrows(IllegalArgumentException.class, () -> plan(query, filterPart1, names))
-                .getMessage().contains("does not match complete ANN shards"));
+                .getMessage().contains("do not exactly cover"));
     }
 
     @Test
@@ -512,10 +508,195 @@ class PaimonGlobalIndexMetadataTest {
         assertNull(plan(query, keyPredicate(), Map.of(11, "key")));
     }
 
+    private static final Map<Integer, String> PARTITION_COLUMNS = Map.of(11, "key", 12, "part");
+    private static final ColumnRefOperator PART = new ColumnRefOperator(12, IntegerType.INT, "part", true);
+
+    private static ScalarOperator partitionedKey(int partition) {
+        return Utils.compoundAnd(keyPredicate(),
+                new BinaryPredicateOperator(BinaryType.EQ, PART, ConstantOperator.createInt(partition)));
+    }
+
+    @Test
+    void testMissingLuminaKeepsScopedBTreeAfterPolicyCheck() {
+        annRequest(List.of("part"));
+        var first = BinaryRow.singleColumn(1);
+        var second = BinaryRow.singleColumn(2);
+        var other = dataSplit(first, List.of(new Range(0, 9)));
+        when(other.dataFiles().get(0).firstRowId()).thenReturn(null);
+        // Return both splits even when the reader is given a filter. Only the selected one has stable row IDs.
+        splits(List.of(other, dataSplit(second, List.of(new Range(10, 19), new Range(30, 39)))));
+        indexes(List.of(inPartition(annIndex(0, 9, "l2"), first),
+                inPartition(index(9, 0, 9, 10, "bitmap", new byte[9]), first),
+                inPartition(index(9, 10, 39, 50), second)));
+        var query = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3);
+        SnapshotReader reader = table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL);
+        clearInvocations(reader, handler);
+        assertThrows(IllegalStateException.class, () -> PaimonGlobalIndexPlanner.plan(
+                table, 42, query, partitionedKey(2), PARTITION_COLUMNS, () -> {
+                    throw new IllegalStateException("denied");
+                }));
+        verify(reader, never()).read();
+        clearInvocations(handler);
+        var completed = plan(query, partitionedKey(2), PARTITION_COLUMNS);
+        assertFalse(completed.request().isAnn());
+        var shard = completed.shards().get(0);
+        assertEquals(1, completed.shards().size());
+        assertEquals(10, shard.from());
+        assertEquals(39, shard.to());
+        assertEquals(1, shard.files().size());
+        verify(handler).scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any());
+        verify(reader).withPartitionFilter(any(Predicate.class));
+        verify(reader).read();
+    }
+
+    @Test
+    void testPartialBTreeCoverageCannotBorrowRowIdsFromAnotherPartition() {
+        annRequest(List.of("part"));
+        var first = BinaryRow.singleColumn(1);
+        var second = BinaryRow.singleColumn(2);
+        splits(List.of(dataSplit(first, List.of(new Range(0, 9), new Range(20, 29))),
+                dataSplit(second, List.of(new Range(10, 19)))));
+        var both = Utils.compoundAnd(keyPredicate(), new InPredicateOperator(false, PART,
+                ConstantOperator.createInt(1), ConstantOperator.createInt(2)));
+        for (int end : List.of(9, 29)) {
+            indexes(List.of(inPartition(index(9, 0, end, 10), first)));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> plan(null, both, PARTITION_COLUMNS))
+                    .getMessage().contains("completely cover"));
+        }
+        assertNull(plan(null, partitionedKey(2), PARTITION_COLUMNS));
+        indexes(List.of(inPartition(index(9, 0, 9, 10), first), inPartition(index(9, 20, 29, 10), first),
+                inPartition(index(9, 10, 19, 10), second)));
+        assertEquals(3, plan(null, both, PARTITION_COLUMNS).shards().size());
+    }
+
+    @Test
+    void testEmptyAnnSelectionDoesNotAttemptOrphanBTree() {
+        annRequest(List.of("part"));
+        var part = BinaryRow.singleColumn(1);
+        splits(List.of());
+        indexes(List.of(inPartition(annIndex(0, 9, "l2"), part), inPartition(index(9, 0, 9, 10), part)));
+        var query = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3);
+        SnapshotReader reader = table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL);
+        clearInvocations(reader);
+        var rejected = new IllegalStateException("policy denied");
+        assertSame(rejected, assertThrows(IllegalStateException.class, () ->
+                PaimonGlobalIndexPlanner.plan(table, 42, query, partitionedKey(1), PARTITION_COLUMNS, () -> {
+                    throw rejected;
+                })));
+        verify(reader, never()).read();
+
+        Runnable prepare = mock(Runnable.class);
+        assertNull(PaimonGlobalIndexPlanner.plan(table, 42, query, partitionedKey(1), PARTITION_COLUMNS, prepare));
+        verify(prepare).run();
+        verify(reader).read();
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> plan(null, partitionedKey(1), PARTITION_COLUMNS))
+                .getMessage().contains("completely cover"));
+    }
+
+    @Test
+    void testHistoricalPartitionSchemaAndMissingScalarField() {
+        annRequest(List.of("part"));
+        var first = BinaryRow.singleColumn(1);
+        var second = BinaryRow.singleColumn(2);
+        when(snapshot.schemaId()).thenReturn(0L);
+        splits(List.of(dataSplit(first, List.of(new Range(0, 9))), dataSplit(second, List.of(new Range(10, 19)))));
+        indexes(List.of(inPartition(index(9, 0, 9, 10), first), inPartition(index(9, 10, 19, 10), second),
+                inPartition(annIndex(0, 9, "l2"), first)));
+        var query = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3);
+        // Snapshot 0 has the same data fields but no partition key. It requires unpruned scalar coverage.
+        var all = plan(query, partitionedKey(1), PARTITION_COLUMNS);
+        assertFalse(all.request().isAnn());
+        assertEquals(2, all.shards().size());
+        var historical = new TableSchema(0, schema.fields(), 20, List.of("part"), List.of(), schema.options(), "");
+        when(table.schemaManager().schema(0)).thenReturn(historical);
+        assertEquals(1, plan(null, partitionedKey(1), PARTITION_COLUMNS).shards().size());
+        var noKey = new TableSchema(0, List.of(schema.fields().get(0), schema.fields().get(2)), 20, List.of("part"),
+                List.of(), schema.options(), "");
+        when(table.schemaManager().schema(0)).thenReturn(noKey);
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> plan(query, partitionedKey(1), PARTITION_COLUMNS))
+                .getMessage().contains("incompatible scalar schema"));
+    }
+
+    @Test
+    void testLargeExactAnnPartitionInDoesNotUseScalarTransportBudget() {
+        annRequest(List.of("part"));
+        var part = BinaryRow.singleColumn(1);
+        splits(List.of(dataSplit(part, List.of(new Range(0, 9)))));
+        indexes(List.of(inPartition(annIndex(0, 9, "l2"), part), inPartition(index(9, 0, 9, 10), part)));
+        var query = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3);
+        List<ScalarOperator> args = new ArrayList<>();
+        args.add(PART);
+        for (int i = 0; i < 3000; i++) {
+            args.add(ConstantOperator.createInt(i));
+        }
+        var partitionIn = new InPredicateOperator(false, args);
+        var result = plan(query, partitionIn, PARTITION_COLUMNS);
+        assertTrue(result.request().isAnn());
+        assertFalse(result.request().hasScalarPredicate());
+        assertEquals(1, result.shards().size());
+
+        // An equally large predicate on a BTree field must still respect the BE JSON limit.
+        args.set(0, new ColumnRefOperator(11, IntegerType.INT, "key", true));
+        var scalarIn = new InPredicateOperator(false, args);
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> PaimonGlobalIndexRequest.validateScalarConjunct(
+                schema, scalarIn, Map.of(11, schema.nameToFieldMap().get("key")))).getMessage().contains("too large"));
+        assertNull(plan(query, scalarIn, PARTITION_COLUMNS));
+
+        var widened = new BinaryPredicateOperator(BinaryType.EQ, PART, ConstantOperator.createBigint(1));
+        assertNull(plan(query, widened, PARTITION_COLUMNS));
+    }
+
+    @Test
+    void testNotInAndLargePartitionListStayOutOfBTreePayload() {
+        annRequest(List.of("part"));
+        var part = BinaryRow.singleColumn(0);
+        var selected = dataSplit(part, List.of(new Range(0, 399)));
+        when(selected.bucket()).thenReturn(3);
+        splits(List.of(selected));
+        List<IndexManifestEntry> entries = new ArrayList<>();
+        for (int i = 0; i < 400; i++) {
+            entries.add(inPartition(index(9, i, i, 10), part));
+        }
+        indexes(entries);
+        var plain = plan(null, keyPredicate(), PARTITION_COLUMNS);
+        entries.add(inPartition(index(9, 400, 409, 10, "bitmap", new byte[9]), BinaryRow.singleColumn(-1)));
+        indexes(entries);
+        for (int count : List.of(2, 3, 20, 21, 1500)) {
+            List<ScalarOperator> args = new ArrayList<>();
+            args.add(PART);
+            boolean notIn = count != 1500;
+            for (int i = 0; i < count; i++) {
+                args.add(ConstantOperator.createInt(notIn ? -i - 1 : i));
+            }
+            var filtered = plan(null, Utils.compoundAnd(keyPredicate(), new InPredicateOperator(notIn, args)),
+                    PARTITION_COLUMNS);
+            assertEquals(plain.request().toBeThrift(), filtered.request().toBeThrift());
+            assertEquals(400, filtered.shards().size());
+        }
+    }
+
+    @Test
+    void testOnlyPhysicalShardCountIsBounded() {
+        int count = PaimonGlobalIndexPlanner.MAX_SHARDS + 1;
+        List<Range> ranges = new ArrayList<>();
+        List<IndexManifestEntry> entries = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            ranges.add(new Range(2L * i, 2L * i));
+            entries.add(index(7, 2L * i, 2L * i, 10));
+        }
+        setData(ranges);
+        indexes(List.of(index(7, 0, 2L * count, 10)));
+        assertEquals(1, metadata(request).shards().size());
+        indexes(entries);
+        rejects("shard count");
+    }
+
     @Test
     void testAnnRejectsMissingOrExtraVisibilityAndOverlappingSegments() {
         annRequest();
         setData(List.of(new Range(50, 99)));
+        when(handler.scan(snapshot, "lumina")).thenReturn(List.of());
+        rejects("no Lumina index");
         when(handler.scan(snapshot, "lumina")).thenReturn(List.of(annIndex(0, 99, "l2")));
         rejects("do not exactly cover");
         when(handler.scan(snapshot, "lumina")).thenReturn(List.of(annIndex(50, 98, "l2")));

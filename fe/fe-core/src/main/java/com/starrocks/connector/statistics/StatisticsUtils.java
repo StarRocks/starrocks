@@ -237,7 +237,10 @@ public class StatisticsUtils {
         int sampledPartitionSize =
                 (int) Math.min(Integer.MAX_VALUE, connectorTableColumnStats.getCollectedPartitionCount());
         if (sampledPartitionSize <= 0) {
-            sampledPartitionSize = columnStatsMeta.getSampledPartitionsHashValue().size();
+            // or, for a column collected batch by batch, the number of partitions it still misses
+            Integer remaining = columnStatsMeta.getRemainingPartitionCount();
+            sampledPartitionSize = remaining != null ? columnStatsMeta.getAllPartitionSize() - remaining
+                    : columnStatsMeta.getSampledPartitionsHashValue().size();
         }
         int totalPartitionSize = columnStatsMeta.getAllPartitionSize();
 

@@ -17,6 +17,7 @@ package com.starrocks.authentication;
 import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.mysql.MysqlPassword;
 import com.starrocks.mysql.MysqlProto;
@@ -702,6 +703,81 @@ public class AuthenticationManagerTest {
                 "'sort_user'@'10.1.1.1'", "'sort_user'@'10.1.1.2'", "'sort_user'@['host01']", "'sort_user'@'%'"), l);
     }
 
+    private static void checkMostSpecificHost(AuthenticationMgr manager) {
+        Map<String, String> remoteToHost = Map.of(
+                "10.1.1.1", "10.1.1.1",
+                "10.1.1.2", "10.1.1._",
+                "10.1.1.20", "10.1.1.%",
+                "10.1.2.1", "10.1.%",
+                "10.2.1.9", "10.%.9",
+                "10.2.1.1", "10.%",
+                "11.1.1.1", "%");
+        remoteToHost.forEach((remote, host) -> Assertions.assertEquals(new UserIdentity("spec", host),
+                manager.getBestMatchedUserIdentity("spec", remote).getKey(), remote));
+    }
+
+    @Test
+    public void testMostSpecificHostFirst() throws Exception {
+        AuthenticationMgr manager = new AuthenticationMgr();
+        List<String> hosts = List.of("%", "10.%", "10.%.9", "10.1.%", "10.1.1.%", "10.1.1._", "10.1.1.1");
+        for (String host : hosts) {
+            manager.createUser((CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "create user 'spec'@'" + host + "'", ctx));
+        }
+        // every host stays a separate user
+        for (String host : hosts) {
+            Assertions.assertTrue(manager.doesUserExist(new UserIdentity("spec", host)), host);
+        }
+        checkMostSpecificHost(manager);
+
+        // the order also holds for users loaded from an image
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        manager.saveV2(image.getImageWriter());
+        AuthenticationMgr loaded = new AuthenticationMgr();
+        loaded.loadV2(image.getMetaBlockReader());
+        checkMostSpecificHost(loaded);
+    }
+
+    @Test
+    public void testNarrowerPatternFirst() throws Exception {
+        // {narrower, broader, a host that both match}: the first of each pair matches a strict subset
+        String[][] cases = {
+                {"10.%1%", "10._%", "10.1.1.2"},
+                {"10.1.1._", "10.1.1.%", "10.1.1.2"},
+                {"10.%.9", "10.%", "10.1.1.9"},
+                {"10.1.1.__", "10.1.1.%__", "10.1.1.20"},
+                {"10.%%%9", "10.%9%", "10.1.1.9"}};
+        for (String[] c : cases) {
+            for (List<String> order : List.of(List.of(c[0], c[1]), List.of(c[1], c[0]))) {
+                AuthenticationMgr manager = new AuthenticationMgr();
+                for (String host : order) {
+                    manager.createUser((CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(
+                            "create user 'pair'@'" + host + "'", ctx));
+                }
+                Assertions.assertEquals(new UserIdentity("pair", c[0]),
+                        manager.getBestMatchedUserIdentity("pair", c[2]).getKey(), c[0] + " vs " + c[1]);
+            }
+        }
+    }
+
+    @Test
+    public void testIpPatternBeforeDomain() throws Exception {
+        AuthenticationMgr manager = new AuthenticationMgr();
+        for (String host : List.of("'%'", "['host01']", "'10.%'", "'10.1.1.1'")) {
+            manager.createUser((CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "create user 'kind'@" + host, ctx));
+        }
+        manager.setHostnameToIpSet(Map.of("host01", Set.of("10.1.1.1", "10.1.1.2", "11.1.1.1")));
+        Assertions.assertEquals(new UserIdentity("kind", "10.1.1.1"),
+                manager.getBestMatchedUserIdentity("kind", "10.1.1.1").getKey());
+        Assertions.assertEquals(new UserIdentity("kind", "10.%"),
+                manager.getBestMatchedUserIdentity("kind", "10.1.1.2").getKey());
+        Assertions.assertEquals(new UserIdentity("kind", "host01", true),
+                manager.getBestMatchedUserIdentity("kind", "11.1.1.1").getKey());
+        Assertions.assertEquals(new UserIdentity("kind", "%"),
+                manager.getBestMatchedUserIdentity("kind", "12.1.1.1").getKey());
+    }
+
     @Test
     public void testIsRoleInSession() throws Exception {
         AuthenticationMgr masterManager = ctx.getGlobalStateMgr().getAuthenticationMgr();
@@ -828,5 +904,61 @@ public class AuthenticationManagerTest {
         finalManager.loadV2(srMetaBlockReader);
         Assertions.assertTrue(finalManager.doesUserExist(UserIdentity.ROOT));
         Assertions.assertEquals(555, finalManager.getMaxConn("root"));
+    }
+
+    private static AuthenticationMgr createUsers(String... sqls) throws Exception {
+        AuthenticationMgr manager = new AuthenticationMgr();
+        for (String sql : sqls) {
+            manager.createUser((CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx));
+        }
+        return manager;
+    }
+
+    private static void checkUnderscoreIsLiteral(AuthenticationMgr manager) {
+        // '_' sorts before lower-case letters, so a wildcard match would pick 'test__ta_user' for both.
+        for (String name : List.of("testdata_user", "test__ta_user")) {
+            Assertions.assertEquals(new UserIdentity(name, "%"),
+                    manager.getBestMatchedUserIdentity(name, "10.1.1.1").getKey());
+        }
+        Assertions.assertNull(manager.getBestMatchedUserIdentity("testxxta_user", "10.1.1.1"));
+        Assertions.assertNull(manager.getBestMatchedUserIdentity("testdataxuser", "10.1.1.1"));
+        Assertions.assertNull(manager.getBestMatchedUserIdentity("TESTDATA_USER", "10.1.1.1"));
+        Assertions.assertNull(manager.getBestMatchedUserIdentity(null, "10.1.1.1"));
+    }
+
+    @Test
+    public void testUnderscoreInUserNameIsNotWildcard() throws Exception {
+        AuthenticationMgr manager = createUsers(
+                "create user 'testdata_user'@'%' identified by 'StrongPassword@123'",
+                "create user 'test__ta_user'@'%' identified by 'StrongPassword@234'");
+        checkUnderscoreIsLiteral(manager);
+
+        // the matching state is rebuilt when users are loaded from an image
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        manager.saveV2(image.getImageWriter());
+        AuthenticationMgr loaded = new AuthenticationMgr();
+        loaded.loadV2(image.getMetaBlockReader());
+        checkUnderscoreIsLiteral(loaded);
+    }
+
+    @Test
+    public void testUnderscoreInLdapUserNameIsNotWildcard() throws Exception {
+        boolean saved = Config.authentication_ldap_case_insensitive;
+        try {
+            Config.authentication_ldap_case_insensitive = true;
+            AuthenticationMgr manager = createUsers(
+                    "create user 'ldapdata_user'@'%' identified with authentication_ldap_simple",
+                    "create user 'ldap__ta_user'@'%' identified with authentication_ldap_simple");
+            // Two different names are not an ambiguous spelling of one directory account.
+            Assertions.assertEquals("ldapdata_user",
+                    manager.getBestMatchedUserIdentityForLogin("LdapData_User", "10.1.1.1").getKey().getUser());
+            Assertions.assertEquals("ldap__ta_user",
+                    manager.getBestMatchedUserIdentityForLogin("LDAP__ta_user", "10.1.1.1").getKey().getUser());
+            Assertions.assertNull(manager.getBestMatchedUserIdentityForLogin("ldapxxta_user", "10.1.1.1"));
+            Assertions.assertNull(manager.getBestMatchedUserIdentityForLogin(null, "10.1.1.1"));
+            Assertions.assertTrue(manager.getLdapUsersCollidingByCase("ldapxxta_user").isEmpty());
+        } finally {
+            Config.authentication_ldap_case_insensitive = saved;
+        }
     }
 }

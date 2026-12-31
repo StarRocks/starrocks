@@ -43,6 +43,7 @@ public class CreateFunctionStmt extends DdlStmt {
     public static final String INTERMEDIATE_KEY = "intermediate";
     public static final String TYPE_STARROCKS_JAR = "StarrocksJar";
     public static final String TYPE_STARROCKS_PYTHON = "Python";
+    public static final String TYPE_STARROCKS_WASM = "Wasm";
     public static final String EVAL_METHOD_NAME = "evaluate";
     public static final String CREATE_METHOD_NAME = "create";
     public static final String DESTROY_METHOD_NAME = "destroy";

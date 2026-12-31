@@ -14,9 +14,12 @@
 
 #pragma once
 
+#include <optional>
+
 #include "common/runtime_profile.h"
 #include "compute_env/load_spill/load_chunk_spiller.h"
 #include "runtime/mem_tracker.h"
+#include "storage/lake/adaptive_load_spill_merge.h"
 #include "storage/lake/load_spill_pipeline_merge_context.h"
 #include "storage/memtable_sink.h"
 
@@ -38,7 +41,7 @@ public:
     // taken once by the DeltaWriter for the whole load, so the __op-keeping decision cannot change
     // mid-load (see keep_op_column()).
     SpillMemTableSink(LoadSpillBlockManager* block_manager, TabletWriter* writer, RuntimeProfile* profile,
-                      bool keep_op_column);
+                      bool keep_op_column, std::optional<AdaptiveLoadSpillMerge> adaptive_merge = std::nullopt);
     ~SpillMemTableSink() override;
 
     // Spill chunk to temporary storage or write directly if eos and no prior spills
@@ -83,6 +86,8 @@ private:
 
     // Per-load snapshot of the effective preserve-order decision (see keep_op_column()).
     const bool _keep_op_column;
+
+    const std::optional<AdaptiveLoadSpillMerge> _adaptive_merge;
 
     // Set once when flush_chunk_with_op() is first called, i.e. the memtable actually kept a hidden __op
     // column (PK load with an op slot + _keep_op_column). This is the authoritative op-aware signal

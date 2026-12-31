@@ -30,13 +30,16 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/compression/compression_context_pool_metrics.h"
-#include "base/concurrency/moodycamel/concurrentqueue.h"
 #include "base/status.h"
 #include "base/statusor.h"
 
@@ -90,9 +93,29 @@ public:
 
     StatusOr<Ref> get() {
         InternalRef ctx;
-        if (!_ctx_resources.try_dequeue(ctx)) {
+        const size_t start = shard_index();
+        {
+            std::lock_guard<std::mutex> lock(_shards[start].mu);
+            auto& contexts = _shards[start].contexts;
+            if (!contexts.empty()) {
+                ctx = std::move(contexts.back());
+                contexts.pop_back();
+            }
+        }
+        if (ctx == nullptr) {
+            for (size_t offset = 1; offset < kNumShards; ++offset) {
+                auto& shard = _shards[(start + offset) % kNumShards];
+                std::unique_lock<std::mutex> lock(shard.mu, std::try_to_lock);
+                if (lock.owns_lock() && !shard.contexts.empty()) {
+                    ctx = std::move(shard.contexts.back());
+                    shard.contexts.pop_back();
+                    break;
+                }
+            }
+        }
+        if (ctx == nullptr) {
             ASSIGN_OR_RETURN(T * t, _creator());
-            _created_counter++;
+            _created_counter.fetch_add(1, std::memory_order_relaxed);
             return Ref(t, get_deleter());
         }
         DCHECK(ctx != nullptr);
@@ -110,9 +133,22 @@ public:
     Resetter& get_resetter() { return _resetter; }
 
 private:
+    static constexpr size_t kNumShards = 16;
+
+    struct alignas(64) Shard {
+        std::mutex mu;
+        std::vector<InternalRef> contexts;
+    };
+
+    static size_t shard_index() {
+        static std::atomic<size_t> next_idx{0};
+        // Plain trivially-destructible integer avoids any thread-exit destructor race
+        // with static/global pool destruction (see #83981).
+        thread_local size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed) % kNumShards;
+        return idx;
+    }
+
     void add(InternalRef ptr) {
-        // Use explicit producer token to avoid the overhead of too many sub-queues
-        static thread_local ::moodycamel::ProducerToken producer_token(_ctx_resources);
         DCHECK(ptr);
         Status status = _resetter(ptr.get());
         // if reset fail, then delete this context
@@ -120,14 +156,21 @@ private:
             return;
         }
 
-        _ctx_resources.enqueue(producer_token, std::move(ptr));
+        const size_t idx = shard_index();
+        std::lock_guard<std::mutex> lock(_shards[idx].mu);
+        try {
+            _shards[idx].contexts.emplace_back(std::move(ptr));
+        } catch (const std::bad_alloc&) {
+            // Never let allocation failure escape ReturnToPoolDeleter (noexcept);
+            // emplace_back gives the strong guarantee so ptr is destroyed on exit.
+        }
     }
 
     Creator _creator;
     Deleter _deleter;
     Resetter _resetter;
 
-    moodycamel::ConcurrentQueue<InternalRef> _ctx_resources;
+    std::array<Shard, kNumShards> _shards;
 
     std::atomic<size_t> _created_counter;
 };

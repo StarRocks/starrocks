@@ -17,7 +17,9 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <numeric>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -262,6 +264,34 @@ TEST_F(EnforceUniqueRowLocatorOperatorTest, PrepareThenCloseReleasesState) {
     EXPECT_FALSE(op->get_name().empty());
     // close() reports the counters and force-deallocates the seen-set.
     op->close(&_state);
+}
+
+// Row positions are mostly consecutive and repeat across files. The seen-set hash must spread such keys over the
+// whole table, otherwise inserts degrade to long probe chains.
+TEST_F(EnforceUniqueRowLocatorOperatorTest, SeenSetProbesStayShort) {
+    auto avg_probes = [&](int num_files, int rows_per_file) {
+        auto factory = make_factory();
+        auto op = factory.create(1, 0);
+        std::vector<int64_t> positions(rows_per_file);
+        std::iota(positions.begin(), positions.end(), 0);
+        for (int i = 0; i < num_files; ++i) {
+            std::vector<std::string> files(rows_per_file, "file" + std::to_string(i) + ".parquet");
+            CHECK_OK(op->push_chunk(&_state, build_chunk(files, positions)));
+            CHECK_OK(op->pull_chunk(&_state).status());
+        }
+
+        const auto& seen = down_cast<EnforceUniqueRowLocatorOperator*>(op.get())->_seen;
+        using DebugAccess = phmap::priv::hashtable_debug_internal::HashtableDebugAccess<std::decay_t<decltype(seen)>>;
+        CHECK_EQ(seen.size(), num_files * rows_per_file);
+        size_t probes = 0;
+        for (const auto& key : seen) {
+            probes += DebugAccess::GetNumProbes(seen, key);
+        }
+        return static_cast<double>(probes) / seen.size();
+    };
+
+    EXPECT_LT(avg_probes(/*num_files=*/1, /*rows_per_file=*/32768), 1);
+    EXPECT_LT(avg_probes(/*num_files=*/32, /*rows_per_file=*/1024), 1);
 }
 
 // The _file key column must be a binary column; a wrong type must be rejected

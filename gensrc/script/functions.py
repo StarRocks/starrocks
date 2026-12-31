@@ -298,6 +298,12 @@ vectorized_functions = [
     [20074, 'bit_shift_right_logical', True, False, 'LARGEINT', ['LARGEINT', 'BIGINT'],
      "BitFunctions::bitShiftRightLogical<TYPE_LARGEINT>"],
 
+    [20080, 'bit_count', True, False, 'INT', ['TINYINT'], "BitFunctions::bitCount<TYPE_TINYINT>"],
+    [20081, 'bit_count', True, False, 'INT', ['SMALLINT'], "BitFunctions::bitCount<TYPE_SMALLINT>"],
+    [20082, 'bit_count', True, False, 'INT', ['INT'], "BitFunctions::bitCount<TYPE_INT>"],
+    [20083, 'bit_count', True, False, 'INT', ['BIGINT'], "BitFunctions::bitCount<TYPE_BIGINT>"],
+    [20084, 'bit_count', True, False, 'INT', ['LARGEINT'], "BitFunctions::bitCount<TYPE_LARGEINT>"],
+
     # 30xxx: string functions
     [30010, 'substr', True, False, 'VARCHAR', ['VARCHAR', 'INT'], 'StringFunctions::substring',
      'StringFunctions::sub_str_prepare', 'StringFunctions::sub_str_close'],
@@ -1009,6 +1015,7 @@ vectorized_functions = [
      "JsonFunctions::native_json_path_prepare", "JsonFunctions::native_json_path_close"],
     [110100, "to_json", False, False, "JSON", ["ANY_MAP"], "JsonFunctions::to_json"],
     [110101, "to_json", False, False, "JSON", ["ANY_STRUCT"], "JsonFunctions::to_json"],
+    [110102, "to_json", False, False, "JSON", ["ANY_ARRAY"], "JsonFunctions::to_json"],
     [110112, "json_contains", False, False, "BOOLEAN", ["JSON", "JSON"], "JsonFunctions::json_contains"],
     [110113, "is_json_scalar", False, False, "BOOLEAN", ["JSON"], "JsonFunctions::is_json_scalar"],
 

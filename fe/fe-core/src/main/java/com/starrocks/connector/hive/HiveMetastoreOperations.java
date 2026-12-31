@@ -209,7 +209,8 @@ public class HiveMetastoreOperations {
                 .setPartitionColumnNames(partitionColNames)
                 .setDataColumnNames(stmt.getColumns().stream()
                         .map(Column::getName)
-                        .collect(Collectors.toList()).subList(0, stmt.getColumns().size() - partitionColNames.size()))
+                        .filter(name -> partitionColNames.stream().noneMatch(name::equalsIgnoreCase))
+                        .collect(Collectors.toList()))
                 .setFullSchema(stmt.getColumns())
                 .setTableLocation(tablePath == null ? null : tablePath.toString())
                 .setProperties(stmt.getProperties())
@@ -255,10 +256,9 @@ public class HiveMetastoreOperations {
     }
 
     public boolean createTableLike(CreateTableLikeStmt stmt) throws DdlException {
-        String existedDbName = stmt.getExistedDbName();
-        String existedTableName = stmt.getExistedTableName();
-        Table likeTable = getTable(existedDbName, existedTableName);
-        return createTable(stmt.getCreateTableStmt(), likeTable.getPartitionColumns());
+        // The analyzer put the partition columns of the source table aside, or a user-written PARTITION BY on the
+        // CREATE TABLE it built; the former is passed directly, as `createTable` takes it.
+        return createTable(stmt.getCreateTableStmt(), stmt.getInheritedPartitionColumns());
     }
 
     public void dropTable(String dbName, String tableName) {
@@ -371,6 +371,22 @@ public class HiveMetastoreOperations {
         String dbName = table.getCatalogDBName();
         String tblName = table.getCatalogTableName();
         return metastore.getPartitionsByNames(dbName, tblName, partitionNames);
+    }
+
+    /** Whether the partitions come from the table's projection properties instead of the metastore. */
+    public boolean isPartitionProjected(Table table) {
+        return partitionProjectionService.isEnabled(table);
+    }
+
+    /** The partition names of the table, read from the metastore past its caches. */
+    public List<String> listPartitionNamesUncached(Table table) {
+        return metastore.uncached().getPartitionKeys(table.getCatalogDBName(), table.getCatalogTableName());
+    }
+
+    /** The partitions of {@code partitionNames}, read from the metastore past its caches. */
+    public Map<String, Partition> getPartitionsUncached(Table table, List<String> partitionNames) {
+        return metastore.uncached().getPartitionsByNames(table.getCatalogDBName(), table.getCatalogTableName(),
+                partitionNames);
     }
 
     public HivePartitionStats getTableStatistics(String dbName, String tblName) {

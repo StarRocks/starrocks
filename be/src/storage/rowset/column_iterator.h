@@ -277,6 +277,12 @@ public:
         return next_batch(range, dst);
     }
 
+    // Like `next_batch` with |path|: only the subfields in |path| are read, and the others are left unmaterialized
+    // until fetch_subfield_by_rowid() fills them in.
+    virtual Status fetch_values_by_rowid(const rowid_t* rowids, size_t size, Column* values, ColumnAccessPath* path) {
+        return fetch_values_by_rowid(rowids, size, values);
+    }
+
     // Fills in the subfields that were left unmaterialized in an already-populated column, so an
     // iterator without subfields of its own has nothing to do. Do NOT use it to read a column from
     // scratch: see fetch_values_by_rowid_for_predicate_evaluate.

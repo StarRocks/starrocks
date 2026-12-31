@@ -71,8 +71,8 @@ void set_all_data_files_shared(TxnLogPB* txn_log);
 // skip_delvecs=true is the MERGE source-tablet path: when marking the source
 // old tablets all-shared for ownership transfer to the merged new tablet,
 // delvecs are deliberately left as-is. Delvecs are per-tablet versioned
-// bitmaps that the merged tablet rebuilds independently; the source's delvec
-// files become unreferenced after merge and vacuum reclaims them, so marking
+// bitmaps that the merged tablet rebuilds independently. It records the
+// source's delvec files as its orphans for vacuum to reclaim, so marking
 // them shared would only inflate retention.
 void set_all_data_files_shared(TabletMetadataPB* tablet_metadata, bool skip_delvecs = false);
 

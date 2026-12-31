@@ -79,6 +79,11 @@ import com.starrocks.persist.AlterRoutineLoadJobOperationLog;
 import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.persist.RoutineLoadOperation;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoKinds;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.RoutineLoadJobCorePB;
+import com.starrocks.persist.proto.RoutineLoadJobPB;
 import com.starrocks.planner.StreamLoadPlanner;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DefaultCoordinator;
@@ -90,6 +95,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.LoadPlanner;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.ast.ColumnSeparator;
 import com.starrocks.sql.ast.CreateRoutineLoadStmt;
 import com.starrocks.sql.ast.ImportColumnDesc;
@@ -1087,11 +1093,11 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         StreamLoadMgr streamLoadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
         TExecPlanFragmentParams planParams = null;
         StreamLoadTask streamLoadTask;
-        Locker locker = new Locker();
-        locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+        StreamLoadInfo info = StreamLoadInfo.fromRoutineLoadJob(this);
+        info.setTxnId(txnId);
+        PlannerMetaLocker locker = Load.lockTablesToPlan(db, (OlapTable) table, info.getColumnExprDescs(),
+                info.getWhereExpr(), -1);
         try {
-            StreamLoadInfo info = StreamLoadInfo.fromRoutineLoadJob(this);
-            info.setTxnId(txnId);
 
             Coordinator coord = null;
             if (Config.enable_pipeline_routine_load && beId != RoutineLoadTaskInfo.INVALID_BE_ID) {
@@ -1186,7 +1192,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             planParams.setDb_name(db.getFullName());
             planParams.setLoad_job_id(txnId);
         } finally {
-            locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()), LockType.READ);
+            locker.unlock();
         }
 
         // Register the task after releasing the table lock. addLoadTask waits for the StreamLoadMgr write lock, whose
@@ -2840,5 +2846,208 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         if (streamLoadTask != null) {
             streamLoadTask.replayOnVisible(txnState);
         }
+    }
+
+    protected RoutineLoadJobCorePB toJobCoreProto() {
+        RoutineLoadJobCorePB.Builder builder = RoutineLoadJobCorePB.newBuilder();
+        builder.setId(id);
+        if (name != null) {
+            builder.setName(name);
+        }
+        builder.setDbId(dbId);
+        builder.setTableId(tableId);
+        builder.setDesireTaskConcurrentNum(desireTaskConcurrentNum);
+        if (state != null) {
+            builder.setState(RoutineLoadJobCorePB.State.valueOf(state.name()));
+        }
+        if (dataSourceType != null) {
+            builder.setDataSourceType(RoutineLoadJobCorePB.SourceType.valueOf(dataSourceType.name()));
+        }
+        builder.setMaxFilterRatio(maxFilterRatio);
+        builder.setMaxErrorNum(maxErrorNum);
+        if (jobProperties != null) {
+            builder.setJobProperties(ProtoMaps.toStringMapProto(jobProperties));
+        }
+        if (sessionVariables != null) {
+            builder.setSessionVariables(ProtoMaps.toStringMapProto(sessionVariables));
+        }
+        builder.setTaskSchedIntervalS(taskSchedIntervalS);
+        builder.setMaxBatchRows(maxBatchRows);
+        builder.setMaxBatchSizeBytes(maxBatchSizeBytes);
+        if (progress != null) {
+            builder.setProgress(progress.toProto());
+        }
+        if (timestampProgress != null) {
+            builder.setTimestampProgress(timestampProgress.toProto());
+        }
+        builder.setCreateTimestamp(createTimestamp);
+        builder.setPauseTimestamp(pauseTimestamp);
+        builder.setEndTimestamp(endTimestamp);
+        builder.setCurrentErrorRows(currentErrorRows);
+        builder.setCurrentTotalRows(currentTotalRows);
+        builder.setErrorRows(errorRows);
+        builder.setTotalRows(totalRows);
+        builder.setUnselectedRows(unselectedRows);
+        builder.setReceivedBytes(receivedBytes);
+        builder.setTotalTaskExcutionTimeMs(totalTaskExcutionTimeMs);
+        builder.setCommittedTaskNum(committedTaskNum);
+        builder.setAbortedTaskNum(abortedTaskNum);
+        builder.setTaskConsumeSecond(taskConsumeSecond);
+        builder.setTaskTimeoutSecond(taskTimeoutSecond);
+        if (origStmt != null) {
+            builder.setOrigStmt(origStmt.toProto());
+        }
+        builder.setWarehouseId(warehouseId);
+        if (computeResource != null) {
+            builder.setComputeResource(computeResource.toProto());
+        }
+        return builder.build();
+    }
+
+    protected void fillJobCoreFromProto(RoutineLoadJobCorePB pb) {
+        id = pb.getId();
+        if (pb.hasName()) {
+            name = pb.getName();
+        }
+        dbId = pb.getDbId();
+        tableId = pb.getTableId();
+        if (pb.hasDesireTaskConcurrentNum()) {
+            desireTaskConcurrentNum = pb.getDesireTaskConcurrentNum();
+        }
+        if (pb.hasState()) {
+            JobState fallback = pb.hasEndTimestamp() && pb.getEndTimestamp() >= 0
+                    ? JobState.CANCELLED : JobState.PAUSED;
+            state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(), JobState.class, fallback);
+        }
+        if (pb.hasDataSourceType()) {
+            dataSourceType = ProtoEnums.fromProto(pb.getDataSourceType(), pb.getDataSourceTypeValue(),
+                    LoadDataSourceType.class, dataSourceType);
+        }
+        if (pb.hasMaxFilterRatio()) {
+            maxFilterRatio = pb.getMaxFilterRatio();
+        }
+        if (pb.hasMaxErrorNum()) {
+            maxErrorNum = pb.getMaxErrorNum();
+        }
+        if (pb.hasJobProperties()) {
+            jobProperties = new HashMap<>(pb.getJobProperties().getValuesMap());
+        }
+        if (pb.hasSessionVariables()) {
+            sessionVariables = new HashMap<>(pb.getSessionVariables().getValuesMap());
+        }
+        if (pb.hasTaskSchedIntervalS()) {
+            taskSchedIntervalS = pb.getTaskSchedIntervalS();
+        }
+        if (pb.hasMaxBatchRows()) {
+            maxBatchRows = pb.getMaxBatchRows();
+        }
+        if (pb.hasMaxBatchSizeBytes()) {
+            maxBatchSizeBytes = pb.getMaxBatchSizeBytes();
+        }
+        if (pb.hasProgress()) {
+            progress = RoutineLoadProgress.fromProto(pb.getProgress());
+        }
+        if (pb.hasTimestampProgress()) {
+            timestampProgress = RoutineLoadProgress.fromProto(pb.getTimestampProgress());
+        }
+        if (pb.hasCreateTimestamp()) {
+            createTimestamp = pb.getCreateTimestamp();
+        }
+        if (pb.hasPauseTimestamp()) {
+            pauseTimestamp = pb.getPauseTimestamp();
+        }
+        if (pb.hasEndTimestamp()) {
+            endTimestamp = pb.getEndTimestamp();
+        }
+        if (pb.hasCurrentErrorRows()) {
+            currentErrorRows = pb.getCurrentErrorRows();
+        }
+        if (pb.hasCurrentTotalRows()) {
+            currentTotalRows = pb.getCurrentTotalRows();
+        }
+        if (pb.hasErrorRows()) {
+            errorRows = pb.getErrorRows();
+        }
+        if (pb.hasTotalRows()) {
+            totalRows = pb.getTotalRows();
+        }
+        if (pb.hasUnselectedRows()) {
+            unselectedRows = pb.getUnselectedRows();
+        }
+        if (pb.hasReceivedBytes()) {
+            receivedBytes = pb.getReceivedBytes();
+        }
+        if (pb.hasTotalTaskExcutionTimeMs()) {
+            totalTaskExcutionTimeMs = pb.getTotalTaskExcutionTimeMs();
+        }
+        if (pb.hasCommittedTaskNum()) {
+            committedTaskNum = pb.getCommittedTaskNum();
+        }
+        if (pb.hasAbortedTaskNum()) {
+            abortedTaskNum = pb.getAbortedTaskNum();
+        }
+        if (pb.hasTaskConsumeSecond()) {
+            taskConsumeSecond = pb.getTaskConsumeSecond();
+        }
+        if (pb.hasTaskTimeoutSecond()) {
+            taskTimeoutSecond = pb.getTaskTimeoutSecond();
+        }
+        if (pb.hasOrigStmt()) {
+            origStmt = OriginStatementInfo.fromProto(pb.getOrigStmt());
+        }
+        if (pb.hasWarehouseId()) {
+            warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasComputeResource()) {
+            computeResource = ComputeResource.fromProto(pb.getComputeResource());
+        }
+    }
+
+    public RoutineLoadJobPB toProto() {
+        RoutineLoadJobPB.Builder builder = RoutineLoadJobPB.newBuilder().setCore(toJobCoreProto());
+        fillProtoVariant(builder);
+        return builder.build();
+    }
+
+    protected void fillProtoVariant(RoutineLoadJobPB.Builder builder) {
+        throw new IllegalStateException("cannot persist " + getClass().getName());
+    }
+
+    protected void fillFromVariantProto(RoutineLoadJobPB pb) {
+        throw new IllegalStateException("cannot persist " + getClass().getName());
+    }
+
+    public static RoutineLoadJob fromProto(RoutineLoadJobPB pb) {
+        ProtoKinds.checkKnown(pb.getKind(), pb.getKindValue());
+        Preconditions.checkArgument(pb.hasCore(), "Missing core for %s routine load job", pb.getKind());
+        Preconditions.checkArgument(!pb.getCore().getName().isEmpty() && pb.getCore().hasState(),
+                "Missing name or state for routine load job %s", pb.getCore().getId());
+        RoutineLoadJob job;
+        switch (pb.getKind()) {
+            case KAFKA_ROUTINE_LOAD_JOB:
+                Preconditions.checkArgument(pb.hasKafka(), "Missing Kafka routine load job payload for job %s",
+                        pb.getCore().getId());
+                job = new KafkaRoutineLoadJob();
+                break;
+            case PULSAR_ROUTINE_LOAD_JOB:
+                Preconditions.checkArgument(pb.hasPulsar(), "Missing Pulsar routine load job payload for job %s",
+                        pb.getCore().getId());
+                job = new PulsarRoutineLoadJob();
+                break;
+            default:
+                throw ProtoKinds.unknown(pb.getKind(), pb.getKindValue());
+        }
+        LoadDataSourceType expectedType = job.dataSourceType;
+        job.fillJobCoreFromProto(pb.getCore());
+        Preconditions.checkArgument(job.dataSourceType == expectedType
+                        && (!pb.getCore().hasProgress() || job.progress.loadDataSourceType == expectedType)
+                        && (!pb.getCore().hasTimestampProgress()
+                        || job.timestampProgress.loadDataSourceType == expectedType),
+                "Incompatible progress or source for %s routine load job %s", pb.getKind(), job.id);
+        Preconditions.checkArgument(job.origStmt != null && job.origStmt.originStmt != null,
+                "Missing statement for routine load job %s", job.id);
+        job.fillFromVariantProto(pb);
+        job.setRoutineLoadDesc(CreateRoutineLoadStmt.getLoadDesc(job.origStmt, job.sessionVariables));
+        return job;
     }
 }

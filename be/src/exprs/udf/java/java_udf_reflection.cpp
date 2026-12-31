@@ -134,6 +134,17 @@ StatusOr<JVMClass> JavaUdfClassLoader::genCallStub(const std::string& stubClassN
     return res;
 }
 
+std::vector<size_t> JavaUdfMethodDescriptor::primitive_arguments(size_t first_arg) const {
+    // method_desc: [return, param 1, param 2, ...].
+    std::vector<size_t> args;
+    for (size_t i = first_arg; i < method_desc.size(); ++i) {
+        if (!method_desc[i].is_box) {
+            args.push_back(i - first_arg);
+        }
+    }
+    return args;
+}
+
 jmethodID JavaUdfMethodDescriptor::get_method_id() const {
     return JVMHelper::getInstance().getEnv()->FromReflectedMethod(method.handle());
 }

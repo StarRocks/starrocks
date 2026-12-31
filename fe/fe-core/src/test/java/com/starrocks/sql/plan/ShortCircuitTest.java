@@ -25,8 +25,12 @@ import com.starrocks.qe.scheduler.NonRecoverableException;
 import com.starrocks.qe.scheduler.dag.ExecutionFragment;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.StatementPlanner;
+import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TInternalScanRange;
 import com.starrocks.thrift.TNetworkAddress;
+import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.thrift.TScanRange;
 import com.starrocks.thrift.TScanRangeLocation;
 import com.starrocks.thrift.TScanRangeLocations;
@@ -124,6 +128,30 @@ public class ShortCircuitTest extends PlanTestBase {
     }
 
     @Test
+    public void testShortCircuitDoesNotPushDownHeavyExprs() throws Exception {
+        // The point lookup only fetches table columns, so an expression hoisted into the scan node is evaluated by
+        // nobody and the project above fails on its missing slot.
+        // regexp_extract is used twice, so it becomes a common sub expression, which is hoisted as well
+        String sql = "select regexp_replace(v3, 'a', 'b'), concat(regexp_extract(v3, '(a)', 1), 'x'), " +
+                "concat(regexp_extract(v3, '(a)', 1), 'y') from tprimary1 where pk1 = 20";
+        boolean oldShortCircuit = connectContext.getSessionVariable().isEnableShortCircuit();
+        boolean oldUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try {
+            for (boolean shortCircuit : new boolean[] {true, false}) {
+                connectContext.getSessionVariable().setEnableShortCircuit(shortCircuit);
+                ExecPlan plan = getExecPlan(sql);
+                Assertions.assertEquals(shortCircuit, plan.isShortCircuit());
+                OlapScanNode scan = (OlapScanNode) plan.getScanNodes().get(0);
+                Assertions.assertEquals(shortCircuit, scan.getHeavyExprs().isEmpty());
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableShortCircuit(oldShortCircuit);
+            FeConstants.runningUnitTest = oldUnitTest;
+        }
+    }
+
+    @Test
     public void testShortCircuitDeduplicatesRepeatedInLiterals() throws Exception {
         // An IN list is set membership, so a value repeated in it must still select the row once.
         // Each literal becomes a key tuple for the point lookup, and the lookup returns a row per
@@ -210,6 +238,35 @@ public class ShortCircuitTest extends PlanTestBase {
             FeConstants.runningUnitTest = oldUnitTest;
             starRocksAssert.dropTable("tprimary_vc");
         }
+    }
+
+    @Test
+    public void testShortCircuitByResultSink() throws Exception {
+        boolean oldShortCircuit = connectContext.getSessionVariable().isEnableShortCircuit();
+        boolean oldUseDBLock = connectContext.getSessionVariable().isCboUseDBLock();
+        connectContext.getSessionVariable().setEnableShortCircuit(true);
+        try {
+            // the two values take the two planning paths: under the lock, and off a snapshot with retry
+            for (boolean useDBLock : new boolean[] {true, false}) {
+                connectContext.getSessionVariable().setCboUseDBLock(useDBLock);
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.MYSQL_PROTOCAL));
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.HTTP_PROTOCAL));
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.STATISTIC));
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.VARIABLE));
+                Assertions.assertTrue(isShortCircuit(TResultSinkType.CUSTOMIZED));
+                Assertions.assertFalse(isShortCircuit(TResultSinkType.ARROW_FLIGHT_PROTOCAL));
+                Assertions.assertFalse(isShortCircuit(TResultSinkType.FILE));
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableShortCircuit(oldShortCircuit);
+            connectContext.getSessionVariable().setCboUseDBLock(oldUseDBLock);
+        }
+    }
+
+    private static boolean isShortCircuit(TResultSinkType sinkType) {
+        StatementBase stmt = SqlParser.parseOneWithStarRocksDialect("select * from tprimary1 where pk1 in (20, 30)",
+                connectContext.getSessionVariable());
+        return StatementPlanner.plan(stmt, connectContext, sinkType).isShortCircuit();
     }
 
     private void assertKeyTupleCount(String sql, int expected) throws Exception {

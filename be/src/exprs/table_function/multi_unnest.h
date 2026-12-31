@@ -70,6 +70,9 @@ public:
         const size_t input_rows = state->input_rows();
         const bool fn_result_required = state->is_required();
         const bool is_left_join = state->get_is_left_join();
+        // ClickHouse-style ARRAY JOIN requires the arrays joined together to have the same length in
+        // every row, rather than padding the shorter ones with NULLs as UNNEST does.
+        const bool is_array_join = state->get_is_array_join_mode();
         // At least one row per call, so that the operator cannot spin forever on a result that makes
         // no progress should chunk_size ever be configured as 0.
         const uint32_t max_output_rows = std::max<uint32_t>(1, runtime_state->chunk_size());
@@ -111,13 +114,20 @@ public:
             // row spanning k calls costs k extra offset lookups, against the O(elements) copy the
             // batching avoids. Caching it would add a second piece of cursor state to invalidate.
             uint32_t max_length_array_size = 0;
+            uint32_t min_length_array_size = UINT32_MAX;
             for (const auto& view : arg_views) {
                 if (view.column->is_null(cur_row)) {
                     // current row is null, ignore the offset.
+                    min_length_array_size = 0;
                     continue;
                 }
-                max_length_array_size =
-                        std::max(max_length_array_size, view.offsets[cur_row + 1] - view.offsets[cur_row]);
+                const uint32_t len = view.offsets[cur_row + 1] - view.offsets[cur_row];
+                max_length_array_size = std::max(max_length_array_size, len);
+                min_length_array_size = std::min(min_length_array_size, len);
+            }
+            if (is_array_join && max_length_array_size != min_length_array_size) {
+                state->set_status(Status::InvalidArgument("Sizes of ARRAY-JOIN-ed arrays do not match."));
+                return {};
             }
             // A LEFT JOIN keeps a row whose expansion is empty, as a single all-NULL row. Expressed
             // as an output length of 1 over arrays of length 0, the padding below emits exactly that
@@ -202,6 +212,9 @@ public:
         const auto& table_fn = fn.table_fn;
         if (table_fn.__isset.is_left_join) {
             (*state)->set_is_left_join(table_fn.is_left_join);
+        }
+        if (table_fn.__isset.is_array_join) {
+            (*state)->set_is_array_join_mode(table_fn.is_array_join);
         }
         return Status::OK();
     }

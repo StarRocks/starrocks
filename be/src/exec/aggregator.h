@@ -25,6 +25,7 @@
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/vectorized_fwd.h"
+#include "common/config_exec_flow_fwd.h"
 #include "common/object_pool.h"
 #include "common/statusor.h"
 #include "exec/aggregate/agg_hash_variant.h"
@@ -181,6 +182,12 @@ struct AggrAutoContext {
     void update_continuous_limit();
     bool is_high_reduction(const size_t agg_count, const size_t chunk_size);
     bool is_low_reduction(const size_t agg_count, const size_t chunk_size);
+    // Whether a hash table with all the groups is expected to stay below max_ht_bytes. If the table now gets agg_count
+    // hits out of chunk_size rows, it holds about that share of the groups, so the full one needs about
+    // ht_bytes * chunk_size / agg_count bytes. This only means something if the table holds the states completely, see
+    // Aggregator::has_only_pod_states().
+    bool can_hold_all_groups(const size_t agg_count, const size_t chunk_size, const size_t ht_bytes,
+                             const size_t max_ht_bytes);
     size_t init_preagg_count = 0;
     size_t adjust_count = 0;
     size_t pass_through_count = 0;
@@ -208,13 +215,22 @@ struct LimitedMemAggState {
     size_t limited_memory_size{};
     bool has_limited(const Aggregator& aggregator) const;
 
-    // Compute the LIMITED_MEM budget as min(memory_usage, cap), floored at 1. Both streaming
-    // pre-agg sinks cap by config::streaming_agg_limited_memory_size. The floor is essential:
-    // set_execute_mode() latches this budget exactly once (enter_low_memory_mode() is a
-    // one-shot latch) and has_limited() tests `limited_memory_size > 0 && ...`, so a 0 budget
-    // would make has_limited() permanently false, silently degrading LIMITED_MEM back to AUTO
-    // with no memory cap and reintroducing the streaming pre-aggregation OOM.
-    static size_t clamp_budget(int64_t memory_usage, int64_t cap);
+    // The smallest LIMITED_MEM budget of an aggregation whose states are all POD, unless the cap is lower or
+    // config::enable_spill_delayed_low_memory_mode is off.
+    static constexpr int64_t kMinBudgetBytes = 2 * 1024 * 1024;
+
+    // Compute the LIMITED_MEM budget: memory_usage, raised to a minimum, then capped. Both
+    // streaming pre-agg sinks cap by config::streaming_agg_limited_memory_size. The minimum is
+    // essential: set_execute_mode() latches this budget exactly once (enter_low_memory_mode() is a
+    // one-shot latch), often before the sink got any input.
+    // - A budget of the few bytes an empty table takes would make has_limited() true for every
+    //   chunk, so even a handful of groups would never be aggregated. With POD states the minimum
+    //   is therefore kMinBudgetBytes. Other states may own memory that memory_usage() misses (e.g.
+    //   the columns of array_agg), which could grow without limit below that budget.
+    // - A 0 budget would make has_limited() permanently false (it tests `limited_memory_size > 0
+    //   && ...`), silently degrading LIMITED_MEM back to AUTO with no memory cap and
+    //   reintroducing the streaming pre-aggregation OOM. So the minimum is never 0.
+    static size_t clamp_budget(int64_t memory_usage, int64_t cap, bool all_pod_states);
 };
 
 using AggregatorPtr = std::shared_ptr<Aggregator>;
@@ -225,6 +241,8 @@ struct AggregatorParams {
     int64_t limit;
     bool enable_pipeline_share_limit;
     TStreamingPreaggregationMode::type streaming_preaggregation_mode;
+    // Whether FORCE_PREAGGREGATION may hand an over-budget hash table to the source (see TAggregationNode).
+    bool bound_force_preaggregation = false;
     TupleId intermediate_tuple_id;
     TupleId output_tuple_id;
     std::string sql_grouping_keys;
@@ -277,6 +295,8 @@ public:
     const MemPool* mem_pool() const { return _mem_pool.get(); }
     bool is_none_group_by_exprs() { return _group_by_expr_ctxs.empty(); }
     bool only_group_by_exprs() { return _is_only_group_by_columns; }
+    // Whether all the aggregate states are plain data: they need no destroy(), and allocate nothing outside the table.
+    bool has_only_pod_states() const;
     const std::vector<ExprContext*>& conjunct_ctxs() { return _conjunct_ctxs; }
     const std::vector<ExprContext*>& group_by_expr_ctxs() { return _group_by_expr_ctxs; }
     const std::vector<FunctionContext*>& agg_fn_ctxs() { return _agg_fn_ctxs; }
@@ -319,6 +339,7 @@ public:
 
     TStreamingPreaggregationMode::type& streaming_preaggregation_mode() { return _streaming_preaggregation_mode; }
     TStreamingPreaggregationMode::type streaming_preaggregation_mode() const { return _streaming_preaggregation_mode; }
+    bool bound_force_preaggregation() const { return _params->bound_force_preaggregation; }
     const AggHashMapVariant& hash_map_variant() { return _hash_map_variant; }
     const AggHashSetVariant& hash_set_variant() { return _hash_set_variant; }
     std::any& it_hash() { return _it_hash; }
@@ -530,6 +551,9 @@ protected:
     bool _is_passthrough = false;
     bool _is_pending_reset_state = false;
     Filter _streaming_selection;
+    // scratch buffer for the row indexes selected by _streaming_selection, only valid inside
+    // _filter_columns_by_streaming_selection()
+    std::vector<uint32_t> _streaming_selection_indexes;
 
     // Agg functions whose state keeps only the first value it sees (AggregateFunction::is_first_value_only, e.g.
     // any_value). While there is one, build_hash_map marks the rows that created a group in `_new_group_selection`
@@ -636,6 +660,9 @@ protected:
 
     void _reset_exprs();
     Status _evaluate_group_by_exprs(Chunk* chunk);
+    // Replaces the group-by columns and the evaluated argument columns by new columns holding only the rows selected
+    // by _streaming_selection (rows passed through by streaming pre-aggregation); never changes them in place.
+    void _filter_columns_by_streaming_selection(size_t num_input_rows);
 
     // Choose different agg hash map/set by different group by column's count, type, nullable
     template <typename HashVariantType>
@@ -679,11 +706,9 @@ inline bool LimitedMemAggState::has_limited(const Aggregator& aggregator) const 
     return limited_memory_size > 0 && aggregator.memory_usage() >= limited_memory_size;
 }
 
-inline size_t LimitedMemAggState::clamp_budget(int64_t memory_usage, int64_t cap) {
-    if (memory_usage > cap) {
-        return cap;
-    }
-    return memory_usage > 0 ? static_cast<size_t>(memory_usage) : 1;
+inline size_t LimitedMemAggState::clamp_budget(int64_t memory_usage, int64_t cap, bool all_pod_states) {
+    const int64_t min_budget = config::enable_spill_delayed_low_memory_mode && all_pod_states ? kMinBudgetBytes : 1;
+    return std::min(std::max(memory_usage, min_budget), cap);
 }
 
 template <class T>
@@ -715,12 +740,18 @@ public:
 
     std::atomic<int64_t>& get_shared_limit_countdown() { return _shared_limit_countdown; }
 
+    // The sinks that share _shared_limit_countdown. When one of them uses the countdown up, the others have to
+    // finish too, but a sink that gets no more input never runs push_chunk to notice, and with the event scheduler
+    // its driver sleeps until something notifies it. See AggregateDistinctBlockingSinkOperator.
+    pipeline::Observable& shared_limit_observable() { return _shared_limit_observable; }
+
 private:
     const TPlanNode& _tnode;
     AggregatorParamsPtr _aggregator_param;
     std::unordered_map<size_t, Ptr> _aggregators;
     AggrMode _aggr_mode = AggrMode::AM_DEFAULT;
     std::atomic<int64_t> _shared_limit_countdown;
+    pipeline::Observable _shared_limit_observable;
 };
 
 } // namespace starrocks

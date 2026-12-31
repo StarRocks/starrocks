@@ -35,14 +35,18 @@ import com.starrocks.planner.ScanNode;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.SlotId;
 import com.starrocks.planner.TupleDescriptor;
+import com.starrocks.planner.UnionNode;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.ast.MergeIntoStmt;
+import com.starrocks.sql.ast.MergeWhenClause;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.SelectList;
 import com.starrocks.sql.ast.SelectListItem;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.Subquery;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Optimizer;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -51,6 +55,7 @@ import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.rule.transformation.MergeBroadcastSourceRule;
 import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.sql.optimizer.transformer.RelationTransformer;
 import com.starrocks.sql.plan.ExecPlan;
@@ -67,7 +72,7 @@ import java.util.Queue;
 
 public class MergeIntoPlanner {
 
-    private static final String OP_CODE_COLUMN_NAME = "op_code";
+    static final String OP_CODE_COLUMN_NAME = "op_code";
 
     /**
      * Append the analyzer-prepared routing Expr to the SELECT list as a sink-private
@@ -130,21 +135,37 @@ public class MergeIntoPlanner {
         // The required property only serves Iceberg WRITE CLUSTERING (partitioned
         // targets shuffle by partition columns so each sink instance writes few
         // partitions); it plays no role in duplicate-match correctness. The check is a
-        // LOCAL operation directly above the merge join — the join's shuffle
-        // distribution (hint set by MergeIntoAnalyzer) already co-locates all matches
+        // LOCAL operation in the fragment of the merge join, whose distribution (see
+        // validateMergeJoinKeepsTargetUnreplicated) already co-locates all matches
         // of one target row. (The 3-arg overload matches partition columns by the
         // saved output names — MERGE wraps data columns in CASE exprs, so
         // ColumnRefOperator names degrade to "case".)
+        // A target with salt buckets instead shuffles by data file.
+        if (IcebergPlannerUtils.hasFileShuffleKey(icebergTable, colNames)) {
+            // The LEFT JOIN emits a source row no clause matches with NULL _file; without NOT MATCHED it is a no-op
+            IcebergPlannerUtils.NullFileRows nullFileRows =
+                    mergeIntoStmt.getWhenClauses().stream().anyMatch(clause -> !clause.isMatched())
+                            ? IcebergPlannerUtils.NullFileRows.INSERT : IcebergPlannerUtils.NullFileRows.NO_OP;
+            IcebergPlannerUtils.FileShufflePlan fileShuffle = IcebergPlannerUtils.prepareFileShuffle(icebergTable,
+                    logicalPlan.getRootBuilder().getRoot(), outputColumns, colNames, nullFileRows, columnRefFactory,
+                    query, session);
+            return createMergePlan(mergeIntoStmt, session, fileShuffle.root(), columnRefFactory,
+                    fileShuffle.sinkColumns(), fileShuffle.sinkColumnNames(), fileShuffle.fileShuffleColumnCount(),
+                    fileShuffle.partitionSpread(), fileShuffle.requiredColumns(), icebergTable,
+                    fileShuffle.requiredProperty());
+        }
         PhysicalPropertySet requiredProperty =
                 IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns, colNames);
 
         return createMergePlan(mergeIntoStmt, session, logicalPlan.getRootBuilder().getRoot(),
-                columnRefFactory, outputColumns, colNames, icebergTable, requiredProperty);
+                columnRefFactory, outputColumns, colNames, 0, false, new ColumnRefSet(outputColumns), icebergTable,
+                requiredProperty);
     }
 
     private ExecPlan createMergePlan(MergeIntoStmt mergeIntoStmt, ConnectContext session,
                                      OptExpression logicalRoot, ColumnRefFactory columnRefFactory,
                                      List<ColumnRefOperator> outputColumns, List<String> colNames,
+                                     int fileShuffleColumnCount, boolean partitionSpread, ColumnRefSet requiredColumns,
                                      IcebergTable icebergTable, PhysicalPropertySet requiredProperty) {
         // Before planning, so the optimizer and the fragments see spill on.
         IcebergPlannerUtils.enableConnectorSinkSpill(session);
@@ -162,9 +183,13 @@ public class MergeIntoPlanner {
 
             // Optimize
             OptimizerContext optimizerContext = OptimizerFactory.initContext(session, columnRefFactory);
+            // CboTablePruneRule could remove the inner join, and with it the duplicate-match check.
+            if (mayUseInnerJoin(mergeIntoStmt) && !session.getSessionVariable().isEnableCboTablePrune()) {
+                optimizerContext.getRuleSet().getTransformRules()
+                        .add(new MergeBroadcastSourceRule(outputColumns.get(0)));
+            }
             Optimizer optimizer = OptimizerFactory.create(optimizerContext);
-            OptExpression optimizedPlan = optimizer.optimize(
-                    logicalRoot, requiredProperty, new ColumnRefSet(outputColumns));
+            OptExpression optimizedPlan = optimizer.optimize(logicalRoot, requiredProperty, requiredColumns);
 
             // Build physical plan
             ExecPlan execPlan = PlanFragmentBuilder.createPhysicalPlan(optimizedPlan, session,
@@ -172,8 +197,10 @@ public class MergeIntoPlanner {
 
             // Setup Iceberg sink and configure pipeline. plan() already rejected
             // non-pipeline sessions, so the sink always runs on the pipeline engine.
-            setupIcebergMergeSink(execPlan, mergeIntoStmt, colNames, icebergTable, session);
-            IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, true);
+            setupIcebergMergeSink(execPlan, mergeIntoStmt, colNames, fileShuffleColumnCount, partitionSpread, icebergTable,
+                    session);
+            IcebergPlannerUtils.configureRowDeltaSinkPipeline(execPlan, session, true, fileShuffleColumnCount,
+                    partitionSpread);
 
             return execPlan;
         } finally {
@@ -189,7 +216,8 @@ public class MergeIntoPlanner {
     }
 
     private void setupIcebergMergeSink(ExecPlan execPlan, MergeIntoStmt mergeIntoStmt, List<String> colNames,
-                                       IcebergTable icebergTable, ConnectContext session) {
+                                       int fileShuffleColumnCount, boolean partitionSpread, IcebergTable icebergTable,
+                                       ConnectContext session) {
         DescriptorTable descriptorTable = execPlan.getDescTbl();
         TupleDescriptor rowDeltaTuple = descriptorTable.createTupleDescriptor();
 
@@ -210,16 +238,21 @@ public class MergeIntoPlanner {
                 icebergTable, rowDeltaTuple, session.getSessionVariable(), TIcebergWriteMode.ROW_DELTA_MIXED);
         dataSink.init();
         dataSink.setTargetBranch(mergeIntoStmt.getTargetBranch());
+        dataSink.setFileShuffleColumnCount(fileShuffleColumnCount);
+        dataSink.setPartitionSpread(partitionSpread);
 
         IcebergMetadata.IcebergSinkExtra icebergSinkExtra = new IcebergMetadata.IcebergSinkExtra();
         // The BE partitions the output by the spec of the table descriptor built now.
         icebergSinkExtra.setWriteSpecId(icebergTable.getReadSpec().specId());
         icebergSinkExtra.setOperationType(IcebergMetadata.IcebergSinkExtra.OperationType.MERGE);
-        // For MERGE, the plan has source LEFT JOIN target — there may be multiple
-        // IcebergScanNodes (e.g., self-merge or USING another Iceberg table).
+        // For MERGE, the plan has source LEFT JOIN target, or target RIGHT JOIN source once
+        // the optimizer swaps the sides, or target INNER JOIN source (see
+        // MergeBroadcastSourceRule) — there may be multiple IcebergScanNodes (e.g.,
+        // self-merge or USING another Iceberg table).
         // Keep the target scan and merge join bound together so sink validation and
         // duplicate checking never fall back to scans/joins from the source subtree.
-        MergeTargetContext mergeTargetContext = findMergeTargetContext(execPlan, icebergTable);
+        MergeTargetContext mergeTargetContext =
+                findMergeTargetContext(execPlan, icebergTable, mayUseInnerJoin(mergeIntoStmt));
         if (mergeTargetContext != null) {
             // Reject join shapes the BE cannot execute (there is no MERGE_JOIN_NODE executor).
             validateMergeJoinIsExecutableByBackend(mergeTargetContext.mergeJoin);
@@ -254,9 +287,12 @@ public class MergeIntoPlanner {
      * <ul>
      *   <li>cross-BE: the join is a shuffle join (hint set by MergeIntoAnalyzer,
      *       validated below), so each target row is owned by exactly one instance and
-     *       all source rows matching it meet there;</li>
-     *   <li>within a BE: the hash join's probe side is locally shuffled by join key
-     *       across drivers, so all matches of one target row land on one driver.</li>
+     *       all source rows matching it meet there, or it broadcasts the source, so each
+     *       target row is probed by the one instance that scans it;</li>
+     *   <li>within a BE: with the target on the build side, the hash join's probe side
+     *       is locally shuffled by join key across drivers, so all matches of one target
+     *       row land on one driver; with the target on the probe side, all matches of one
+     *       target row are produced while probing that row, on one driver.</li>
      * </ul>
      * The MERGE join disables post-join passthrough so this local key distribution is
      * still intact when rows reach the check.
@@ -273,7 +309,7 @@ public class MergeIntoPlanner {
             return;
         }
         JoinNode joinNode = mergeTargetContext.mergeJoin;
-        validateMergeJoinKeepsTargetUnreplicated(joinNode);
+        validateMergeJoinKeepsTargetUnreplicated(joinNode, mergeTargetContext.targetChildIndex);
         // Keep the join's local key distribution intact for the duplicate check.
         // This gate only suppresses the post-join passthrough exchange; the join
         // input-side local shuffle is still controlled by the BE hash-join builder.
@@ -291,49 +327,87 @@ public class MergeIntoPlanner {
 
     /**
      * Locate the physical MERGE join from the row-locator slots. The analyzer emits
-     * source LEFT JOIN target, so the MERGE target lives in child 1 of that join.
-     * Source subqueries can contain their own joins and can even scan the same
-     * Iceberg table with _file/_pos projected; those must not be mistaken for the
-     * MERGE target side.
+     * source LEFT JOIN target and the optimizer may swap it to target RIGHT JOIN source,
+     * so the MERGE target lives on the side the outer join does not preserve: child 1 of
+     * a LEFT JOIN, child 0 of a RIGHT JOIN. If mayUseInnerJoin, it can also be child 0 of an
+     * INNER JOIN. Follow the row-locator slots down from the
+     * sink: joins planned above the MERGE join for subqueries in WHEN, SET or INSERT
+     * VALUES pass them up from the side that holds the MERGE join, and the MERGE join is
+     * the last join of its shape on the way to the target scan. Source
+     * subqueries and clause subqueries can contain their own joins and can even scan the
+     * target table, a source even with _file/_pos projected; their scans never produce
+     * the target row-locator slots, so their joins cannot be mistaken for the MERGE join.
      */
-    private static MergeTargetContext findMergeTargetContext(ExecPlan execPlan, IcebergTable targetTable) {
+    private static MergeTargetContext findMergeTargetContext(ExecPlan execPlan, IcebergTable targetTable,
+                                                             boolean mayUseInnerJoin) {
         RowLocatorSlotIds rowLocatorSlotIds = tryExtractRowLocatorSlotIds(execPlan);
         if (rowLocatorSlotIds == null) {
             return null;
         }
 
         DescriptorTable descTbl = execPlan.getDescTbl();
-        PlanNode root = execPlan.getFragments().get(0).getPlanRoot();
-        Queue<PlanNode> queue = new ArrayDeque<>();
-        queue.add(root);
-        while (!queue.isEmpty()) {
-            PlanNode node = queue.poll();
+        PlanNode node = execPlan.getFragments().get(0).getPlanRoot();
+        JoinNode mergeJoin = null;
+        int targetChildIndex = -1;
+        PlanNode rowLocatorChild;
+        while ((rowLocatorChild = findRowLocatorChild(node, rowLocatorSlotIds, descTbl)) != null) {
+            // MergeIntoAnalyzer constructs source LEFT JOIN target, and the optimizer
+            // may only swap its sides or apply MergeBroadcastSourceRule. If that contract
+            // changes, this MERGE-join locator must be updated too.
+            int childIndex = node.getChildren().indexOf(rowLocatorChild);
             if (node instanceof JoinNode joinNode
-                    && joinNode.getChildren().size() > 1
-                    && joinNode.getJoinOp().isAnyLeftOuterJoin()) {
-                // MergeIntoAnalyzer constructs source LEFT JOIN target. If that
-                // contract changes, this MERGE-join locator must be updated too.
-                // The target side is child 1; bind the check to that side rather
-                // than to a global scan list, where source self-scans are
-                // indistinguishable.
-                PlanNode targetSubtree = joinNode.getChild(1);
-                IcebergScanNode targetScan = findTargetScan(targetSubtree, targetTable);
-                if (targetScan != null) {
-                    return new MergeTargetContext(joinNode, targetScan, rowLocatorSlotIds);
-                }
-                if (producesRowLocatorSlots(targetSubtree, rowLocatorSlotIds, descTbl)) {
-                    // Defensive invariant, not a user error: child 1 emits the target
-                    // row-locator slots, so a target scan must exist below the join
-                    // (findTargetScan walks through exchanges to reach a shuffled-away scan).
-                    // Not finding it means an inconsistent physical plan; fail loud rather
-                    // than commit a row delta without a frozen base snapshot.
-                    throw new IllegalStateException("MERGE INTO physical plan emits target "
-                            + "row-locator slots but the target scan could not be located");
-                }
+                    && isMergeJoin(joinNode.getJoinOp(), childIndex, mayUseInnerJoin)) {
+                mergeJoin = joinNode;
+                targetChildIndex = childIndex;
             }
-            queue.addAll(node.getChildren());
+            node = rowLocatorChild;
         }
+        if (mergeJoin != null) {
+            // Bind the check to the target side rather than to a global scan list,
+            // where source self-scans are indistinguishable.
+            IcebergScanNode targetScan = findTargetScan(mergeJoin.getChild(targetChildIndex), targetTable);
+            if (targetScan == null) {
+                // Defensive invariant, not a user error: the target side emits the
+                // target row-locator slots, so a target scan must exist below the join
+                // (findTargetScan walks through exchanges to reach a shuffled-away scan).
+                // Not finding it means an inconsistent physical plan; fail loud rather
+                // than commit a row delta without a frozen base snapshot.
+                throw new IllegalStateException("MERGE INTO physical plan emits target "
+                        + "row-locator slots but the target scan could not be located");
+            }
+            return new MergeTargetContext(mergeJoin, targetChildIndex, targetScan, rowLocatorSlotIds);
+        }
+        // node produces the row-locator slots itself.
+        if (node instanceof ScanNode || node instanceof UnionNode) {
+            // The slots come from the target scan, or from the UNION an equality-delete read of
+            // the target is planned as, without passing the target side of a MERGE join, so the
+            // duplicate-match check cannot be bound to a join. Fail loud rather than commit a
+            // row delta without the check.
+            throw new IllegalStateException("MERGE INTO physical plan reads the target row-locator "
+                    + "slots without a MERGE join to bind the duplicate-match check to");
+        }
+        // The optimizer eliminated the target side of the MERGE join (for example, an empty
+        // source or a constant-false ON predicate): the slots are NULL projections, so no
+        // target row is matched.
         return null;
+    }
+
+    // Whether a join that takes the target row-locator slots from this child has the shape of the MERGE join.
+    private static boolean isMergeJoin(JoinOperator joinOp, int targetChildIndex, boolean mayUseInnerJoin) {
+        if (targetChildIndex == 1) {
+            return joinOp.isAnyLeftOuterJoin();
+        }
+        return joinOp.isRightOuterJoin() || (mayUseInnerJoin && joinOp.isInnerJoin());
+    }
+
+    // Whether the MERGE join may drop the source rows without a match. WHEN NOT MATCHED needs them, and so do window
+    // functions in the clauses, which are computed over the output of the MERGE join. A subquery in ON becomes a join
+    // between the MERGE join and the target scan, which could not be told from an inner MERGE join.
+    private static boolean mayUseInnerJoin(MergeIntoStmt stmt) {
+        SelectRelation mergeQuery = (SelectRelation) stmt.getQueryStatement().getQueryRelation();
+        return stmt.getWhenClauses().stream().allMatch(MergeWhenClause::isMatched)
+                && mergeQuery.getOutputAnalytic().isEmpty()
+                && !stmt.getMergeCondition().contains(Subquery.class);
     }
 
     private static boolean producesRowLocatorSlots(PlanNode root, RowLocatorSlotIds rowLocatorSlotIds,
@@ -341,6 +415,17 @@ public class MergeIntoPlanner {
         var slotIds = root.getSlotIds(descTbl);
         return slotIds.contains(rowLocatorSlotIds.fileSlotId.asInt())
                 && slotIds.contains(rowLocatorSlotIds.posSlotId.asInt());
+    }
+
+    // The child of node that passes the row-locator slots up to it; null when node produces them itself.
+    private static PlanNode findRowLocatorChild(PlanNode node, RowLocatorSlotIds rowLocatorSlotIds,
+                                                DescriptorTable descTbl) {
+        for (PlanNode child : node.getChildren()) {
+            if (producesRowLocatorSlots(child, rowLocatorSlotIds, descTbl)) {
+                return child;
+            }
+        }
+        return null;
     }
 
     private static IcebergScanNode findTargetScan(PlanNode root, IcebergTable targetTable) {
@@ -368,13 +453,16 @@ public class MergeIntoPlanner {
     /**
      * Fail-loud guard: the local per-driver duplicate-match check is sound only when
      * no target row can be matched by two source rows that end up on different drivers.
-     * Two plan shapes satisfy that:
+     * Three plan shapes satisfy that:
      * <ul>
      *   <li>a shuffle/bucket/colocate hash join — the join key owns each target row
-     *       on exactly one instance AND the probe side is locally shuffled by join
-     *       key, so all source rows matching one target row land on one driver (the
-     *       analyzer's SHUFFLE hint pins this);</li>
-     *   <li>a nestloop join whose probe (source) side is a constant relation yielding
+     *       on exactly one instance AND all source rows matching one target row land on
+     *       one driver there, whichever side the target is on (see
+     *       insertEnforceUniqueRowLocatorNode; the analyzer's shuffle hint pins this);</li>
+     *   <li>an inner hash join with the target as the left child, which a hash join never
+     *       replicates — each target row finds all its matches in the one driver that
+     *       probes it, also when the source is broadcast;</li>
+     *   <li>a nestloop join whose source side is a constant relation yielding
      *       AT MOST ONE ROW (no scans, cardinality &le; 1): one source row cannot
      *       match any target row twice, so no duplicate is possible regardless of how
      *       the broadcast target is replicated across drivers. This shape appears when
@@ -389,13 +477,16 @@ public class MergeIntoPlanner {
      * missed silently. Cardinality is only trusted for no-scan (constant) sources,
      * where it is exact; a scanned source is always rejected.
      */
-    private static void validateMergeJoinKeepsTargetUnreplicated(PlanNode joinNode) {
+    private static void validateMergeJoinKeepsTargetUnreplicated(PlanNode joinNode, int targetChildIndex) {
         // Reject join shapes the BE cannot execute (also enforced unconditionally in
         // setupIcebergMergeSink; redundant here but keeps this method self-contained).
         validateMergeJoinIsExecutableByBackend(joinNode);
         if (joinNode instanceof HashJoinNode) {
             JoinNode.DistributionMode mode = ((HashJoinNode) joinNode).getDistrMode();
-            Preconditions.checkState(mode == JoinNode.DistributionMode.PARTITIONED
+            boolean innerJoinProbedByTarget =
+                    ((HashJoinNode) joinNode).getJoinOp().isInnerJoin() && targetChildIndex == 0;
+            Preconditions.checkState(innerJoinProbedByTarget
+                            || mode == JoinNode.DistributionMode.PARTITIONED
                             || mode == JoinNode.DistributionMode.SHUFFLE_HASH_BUCKET
                             || mode == JoinNode.DistributionMode.COLOCATE,
                     "MERGE join must not broadcast/replicate the target side (shuffle hint should have "
@@ -405,13 +496,13 @@ public class MergeIntoPlanner {
         // NestLoopJoinNode: executability is already validated above. A constant single-row source
         // (no scans, cardinality <= 1) cannot match any target row twice, so the per-driver dedup
         // stays sound even though the broadcast target is replicated. A multi-row probe is rejected.
-        PlanNode source = joinNode.getChild(0);
+        PlanNode source = joinNode.getChild(1 - targetChildIndex);
         long sourceCardinality = source.getCardinality();
         if (!subtreeHasScanNode(source) && sourceCardinality >= 0 && sourceCardinality <= 1) {
             return;
         }
         throw new SemanticException(
-                "MERGE INTO requires the target-source join to run as a shuffle hash join (built from an "
+                "MERGE INTO requires the target-source join to run as a hash join (built from an "
                         + "equality predicate in the ON clause); got an unsupported join shape: "
                         + joinNode.getClass().getSimpleName());
     }
@@ -425,7 +516,7 @@ public class MergeIntoPlanner {
     private static void validateMergeJoinIsExecutableByBackend(PlanNode joinNode) {
         if (!(joinNode instanceof HashJoinNode) && !(joinNode instanceof NestLoopJoinNode)) {
             throw new SemanticException(
-                    "MERGE INTO requires the target-source join to run as a shuffle hash join (built from an "
+                    "MERGE INTO requires the target-source join to run as a hash join (built from an "
                             + "equality predicate in the ON clause); got an unsupported join shape: "
                             + joinNode.getClass().getSimpleName());
         }
@@ -485,12 +576,15 @@ public class MergeIntoPlanner {
 
     private static class MergeTargetContext {
         private final JoinNode mergeJoin;
+        // Child index of the target side of mergeJoin: 1 for source LEFT JOIN target, 0 for target RIGHT JOIN source.
+        private final int targetChildIndex;
         private final IcebergScanNode targetScan;
         private final RowLocatorSlotIds rowLocatorSlotIds;
 
-        private MergeTargetContext(JoinNode mergeJoin, IcebergScanNode targetScan,
+        private MergeTargetContext(JoinNode mergeJoin, int targetChildIndex, IcebergScanNode targetScan,
                                    RowLocatorSlotIds rowLocatorSlotIds) {
             this.mergeJoin = mergeJoin;
+            this.targetChildIndex = targetChildIndex;
             this.targetScan = targetScan;
             this.rowLocatorSlotIds = rowLocatorSlotIds;
         }

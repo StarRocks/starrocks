@@ -114,8 +114,8 @@ public class TaskRunScheduler {
     }
 
     boolean canTaskRunBeScheduled(TaskRun taskRun) {
-        // if the task is running, it can't be scheduled
-        return !runningTaskRunMap.containsKey(taskRun.getTaskId());
+        // if the task is running or already killed, it can't be scheduled
+        return !taskRun.isKilled() && !runningTaskRunMap.containsKey(taskRun.getTaskId());
     }
 
     /**

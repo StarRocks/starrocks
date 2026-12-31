@@ -392,6 +392,8 @@ public:
                            TLateMaterializeMode::type mode = TLateMaterializeMode::AUTO);
     const std::vector<ExprContext*>& sort_exprs() const { return _sort_exprs; }
     const SortDescs& sort_descs() const { return _sort_descs; }
+    // Whether merge nodes merge ordinal chunks, which hold only the position of each row, instead of the rows.
+    bool late_materialization() const { return _late_materialization; }
 
     size_t streaming_batch_size() { return _streaming_batch_size; }
 

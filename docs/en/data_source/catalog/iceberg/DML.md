@@ -22,6 +22,8 @@ For Parquet data files, StarRocks honors the Iceberg table properties `write.par
 
 For Parquet data files, set the Iceberg table property `write.parquet.compression-level` to an integer to control the selected codec's compression level. Accepted ranges are -131072 to 22 for ZSTD, -1 to 9 for GZIP, and 0 to 11 for Brotli. Other codecs do not support an explicit level. An invalid value rejects the write. If this property is absent, the Parquet writer uses its codec default. The level does not apply to position-delete files.
 
+For Parquet data files, StarRocks also honors Iceberg per-column compression properties `write.parquet.compression-codec.column.<col>` and `write.parquet.compression-level.column.<col>`. Valid codecs are `zstd`, `brotli`, `lz4`, `gzip`, `snappy`, and `uncompressed`. Columns without an override keep the table codec and level. An invalid codec or level rejects the write. These properties do not apply to position-delete files. If a column overrides the codec but not the level, `write.parquet.compression-level` is applied only when the column codec matches the table codec; otherwise the overriding codec's default level is used. Nested Iceberg names such as `items.element` and `attrs.value` are mapped to the Parquet leaf paths `items.list.element` and `attrs.key_value.value`.
+
 :::caution
 
 From v4.2.1 onwards, StarRocks encodes Iceberg `timestamptz` (`TIMESTAMP WITH TIME ZONE`) data columns and partition transforms in UTC using the session time zone. Because StarRocks represents `timestamptz` as offset-less `DATETIME`, distinct UTC instants in the repeated local hour of a daylight saving time (DST) fall-back transition (for example, `2026-11-01 05:30Z` and `06:30Z` in `America/New_York`) materialize as identical local `DATETIME` values during `INSERT ... SELECT` and are written as the earlier occurrence; set `time_zone = 'UTC'` if exact preservation across DST fall-back transitions is required. When performing a rolling upgrade to a version that includes this behavior, upgrade BE nodes before FE nodes; otherwise an upgraded FE can dispatch the `__iceberg_transform_timestamptz_identity` transform to an older BE and fail writes to `timestamptz`-partitioned Iceberg tables. If existing write jobs manually convert values using `CONVERT_TZ(..., 'UTC')` as a workaround for earlier versions, remove that workaround after upgrading to avoid double timezone conversion.
@@ -144,6 +146,18 @@ You cannot specify the `column_name` property if you have specified the PARTITIO
 ### Parquet data-page version
 
 For Parquet data files, the Iceberg table property `write.parquet.page-version` accepts `v1` or `v2` (case-insensitive). If absent, StarRocks writes DataPage V1. An invalid value rejects the write. DataPage V2 writes are rejected when the data-file schema contains a BOOLEAN column, including one nested in an array, map, or struct, because the StarRocks reader cannot currently decode its RLE-encoded values. This property does not configure position-delete files. Parquet data-page version is separate from Iceberg table format version.
+
+### Parquet dictionary encoding
+
+For Parquet data files, the Iceberg table property `write.parquet.dict-encoding-enabled.column.<col>` accepts `true` or `false` (case-insensitive). If absent, StarRocks uses dictionary encoding (falling back to PLAIN when the dictionary grows too large). An invalid value rejects the write. This property does not configure position-delete files. Nested Iceberg names such as `items.element` are mapped to the Parquet leaf path `items.list.element`.
+
+### Parquet value encoding
+
+For Parquet data files, the StarRocks-specific table property `write.parquet.encoding.column.<col>` selects the non-dictionary value encoding for that column. Allowed values are `PLAIN`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, and `BYTE_STREAM_SPLIT` (case-insensitive). Setting this property disables dictionary encoding for that column, because Arrow applies a chosen encoding only when the dictionary is off. An invalid encoding name, or an encoding that is not valid for the column's Parquet physical type, rejects the write. If absent, StarRocks keeps dictionary encoding with PLAIN as the fallback. This property does not configure position-delete files. Other engines ignore this property. Nested Iceberg names such as `items.element` are mapped to the Parquet leaf path `items.list.element`.
+
+### Parquet page row limit
+
+For Parquet data files, the Iceberg table property `write.parquet.page-row-limit` accepts a positive integer. A page closes at this row count or at `write.parquet.page-size-bytes`, whichever comes first. An invalid value rejects the write. If absent, StarRocks keeps the writer default of 20,000 rows. This property does not configure position-delete files.
 
 ## DELETE
 

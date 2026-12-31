@@ -426,7 +426,7 @@ public class StatisticUtils {
     // AnalyzeType as FULL so read-side estimation does not apply sample extrapolation to it.
     // Which columns qualify is up to the table (Table#isIdentityPartitionColumn): every partition column of
     // Hive/Hudi/Delta, and an Iceberg column used as an IDENTITY-transform partition field.
-    static boolean isDirectValuePartitionColumn(Table table, String columnName) {
+    public static boolean isDirectValuePartitionColumn(Table table, String columnName) {
         return table != null && table.isIdentityPartitionColumn(columnName);
     }
 

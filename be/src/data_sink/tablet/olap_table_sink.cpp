@@ -147,6 +147,12 @@ Status OlapTableSink::init(const TDataSink& t_sink, RuntimeState* state) {
         _has_flat_json_config = true;
     }
     _enable_tablet_write_log = table_sink.__isset.enable_tablet_write_log && table_sink.enable_tablet_write_log;
+    if (table_sink.__isset.adaptive_load_spill_merge) {
+        _adaptive_load_spill_merge = table_sink.adaptive_load_spill_merge;
+    }
+    if (table_sink.__isset.common_node_version) {
+        _common_node_version = table_sink.common_node_version;
+    }
     _enable_lake_per_partition_coordinator_txn_log = table_sink.enable_lake_per_partition_coordinator_txn_log;
     _keys_type = table_sink.keys_type;
     if (table_sink.__isset.null_expr_in_auto_increment) {

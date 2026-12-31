@@ -1,0 +1,14 @@
+--- a/src/roaring_array.c
++++ b/src/roaring_array.c
+@@ -779,8 +779,9 @@
+                 return false;
+             }
+             // it is now safe to read
+-
+-            run_container_t *c = run_container_create();
++
++            // run_container_read cannot report a failed allocation while growing.
++            run_container_t *c = run_container_create_given_capacity(n_runs);
+             if (c == NULL) {  // memory allocation failure
+                 // Failed to allocate memory for a run container.
+                 ra_clear(answer);  // we need to clear the containers already

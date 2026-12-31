@@ -9,7 +9,7 @@ Selector refactoring and local regression were rechecked on **2026-10-21**.
 
 | Component | Version / source |
 | --- | --- |
-| paimon-cpp | `0.4.0`; source archive MD5 `f62b384ccb9ad325acf5f248c2fe7877`, pinned in [vars.sh](../../../../../../../../../thirdparty/vars.sh) |
+| paimon-cpp | `0.4.0`; prebuilt packages from [starrocks-thirdparties](https://github.com/StarRocks/starrocks-thirdparties/releases/tag/paimon-cpp-0.4.0), pinned in [vars-x86_64.sh](../../../../../../../../../thirdparty/vars-x86_64.sh) / [vars-aarch64.sh](../../../../../../../../../thirdparty/vars-aarch64.sh) (Rocky 9 / Ubuntu, with Lumina) and [vars-centos7-x86_64.sh](../../../../../../../../../thirdparty/vars-centos7-x86_64.sh) / [vars-centos7-aarch64.sh](../../../../../../../../../thirdparty/vars-centos7-aarch64.sh) (CentOS 7, without Lumina) |
 | Java Paimon / fixture writer | `2.0.0`, pinned in [fe/pom.xml](../../../../../../../../pom.xml) |
 
 These findings apply to this dependency combination and the tested fixtures.

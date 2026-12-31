@@ -1,8 +1,8 @@
 -- name: test_hive_sink
 
-create external catalog hive_sink_test_${uuid0} PROPERTIES ("type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
+function: create_catalog("hive_sink_test_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 set catalog hive_sink_test_${uuid0};
-create database hive_db_${uuid0};
+function: create_hive_database("hive_db_${uuid0}")
 use hive_db_${uuid0};
 create table t1 (k1 int, k2 int, k3 date, k4 smallint) partition by (k3, k4);
 insert into t1 select 999,888,'9999-12-03', 3;
@@ -22,8 +22,11 @@ desc struct_index;
 
 insert into struct_index values ('20210101', '123', row(1,1.1), [row(1,1.1)]);
 select /*+ set_var(enable_prune_complex_types = false) */ outputs[1].`index`, input.`index` from struct_index;
-drop table struct_index force;
 
-drop database hive_db_${uuid0};
-drop catalog hive_sink_test_${uuid0};
+CLEANUP {
 set catalog default_catalog;
+drop table if exists hive_sink_test_${uuid0}.hive_db_${uuid0}.t1 force;
+drop table if exists hive_sink_test_${uuid0}.hive_db_${uuid0}.struct_index force;
+drop database if exists hive_sink_test_${uuid0}.hive_db_${uuid0} force;
+drop catalog if exists hive_sink_test_${uuid0};
+} END CLEANUP

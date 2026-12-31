@@ -245,7 +245,9 @@ TEST_F(PageIOTest, test_use_cache_hit) {
         ASSERT_OK(PageIO::read_and_decompress_page(read_opts, &handle, &body, &read_footer));
         ASSERT_EQ(_stats.uncompressed_bytes_read, uncompressed_size + footer.ByteSizeLong() + 4);
         ASSERT_EQ(_stats.cached_pages_num, 0);
+        ASSERT_GT(_stats.page_decode_ns, 0);
     }
+    const auto decode_ns = _stats.page_decode_ns;
 
     {
         PageHandle handle;
@@ -254,6 +256,8 @@ TEST_F(PageIOTest, test_use_cache_hit) {
         ASSERT_OK(PageIO::read_and_decompress_page(read_opts, &handle, &body, &read_footer));
         ASSERT_EQ(_stats.uncompressed_bytes_read, uncompressed_size + footer.ByteSizeLong() + 4);
         ASSERT_EQ(_stats.cached_pages_num, 1);
+        // The cached page is already decoded.
+        ASSERT_EQ(_stats.page_decode_ns, decode_ns);
 
         // check
         BitShufflePageDecoder<TYPE_INT> decoder(body);

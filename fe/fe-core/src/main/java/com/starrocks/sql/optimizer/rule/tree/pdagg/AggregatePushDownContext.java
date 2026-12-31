@@ -62,6 +62,13 @@ public class AggregatePushDownContext {
     // Whether targetPosition is below the probe side of a join that can broadcast its build side, so the plan
     // without the push down need not move the probe rows.
     public boolean belowBroadcastableJoinProbe = false;
+    // Like origAggReducedLocally, but only by HIGH_CARDINALITY_PUSH_DOWN_MIN_REDUCTION. Always false below a union.
+    public boolean origAggReducesSomewhat = false;
+    // At most how many times the joins between origAggregator and targetPosition multiply the rows of targetPosition.
+    // Infinity if that is not certain or if one of them shuffles the rows.
+    public double maxRowsMultiplied = 1;
+    // Whether targetPosition was refused because an aggregation there has more groups than an instance has rows
+    public boolean moreGroupsThanRows = false;
     public int rootToLeafPathIndex = 0;
 
     public boolean hasWindow = false;

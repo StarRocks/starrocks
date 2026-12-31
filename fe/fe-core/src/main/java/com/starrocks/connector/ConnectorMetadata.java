@@ -311,7 +311,8 @@ public interface ConnectorMetadata {
      * @param predicate         used to filter metadata for iceberg, etc
      * @param limit             scan limit if needed, default value is -1
      * @param tableVersionRange table version range in the query
-     * @return the table statistics for the table.
+     * @return the table statistics for the table; null when the connector has none, and the caller plans with the
+     *         default statistics
      */
     default Statistics getTableStatistics(OptimizerContext session,
                                           Table table,

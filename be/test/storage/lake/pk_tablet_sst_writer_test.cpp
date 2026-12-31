@@ -57,6 +57,7 @@
 #include "storage/lake/transactions.h"
 #include "storage/lake/txn_log.h"
 #include "storage/lake/vacuum_full.h"
+#include "storage/lake/vacuum_test_util.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/storage_engine.h"
@@ -441,6 +442,16 @@ TEST_F(PkTabletSSTWriterTest, test_full_vacuum_reclaims_sst_of_cancelled_load) {
         ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(index_sst_path));
         ASSERT_OK(wf->append("index sstable"));
         ASSERT_OK(wf->close());
+    }
+
+    // Only transaction IDs should distinguish active, abandoned and index-owned files.
+    ASSERT_NO_FATAL_FAILURE(set_vacuum_test_file_mtime(index_sst_path));
+    for (const auto& sst : txn_log->op_write().ssts()) {
+        ASSERT_NO_FATAL_FAILURE(set_vacuum_test_file_mtime(_tablet_mgr->sst_location(tablet_id, sst.name())));
+    }
+    for (const auto& segment : txn_log->op_write().rowset().segment_metas()) {
+        ASSERT_NO_FATAL_FAILURE(
+                set_vacuum_test_file_mtime(_tablet_mgr->segment_location(tablet_id, segment.filename())));
     }
 
     auto full_vacuum = [&](int64_t min_active_txn_id) {
@@ -1590,6 +1601,7 @@ TEST_F(PkTabletUnsortWriterE2ETest, test_load_spill_eager_build_distinct_keys) {
                                                .set_partition_id(_partition_id)
                                                .set_mem_tracker(_mem_tracker.get())
                                                .set_schema_id(_tablet_schema->id())
+                                               .set_allow_separate_sort_key_spill(true)
                                                .set_profile(&_dummy_runtime_profile)
                                                .build());
     ASSERT_OK(delta_writer->open());
@@ -1634,6 +1646,7 @@ TEST_F(PkTabletUnsortWriterE2ETest, test_load_spill_eager_build_duplicate_keys) 
                                                .set_partition_id(_partition_id)
                                                .set_mem_tracker(_mem_tracker.get())
                                                .set_schema_id(_tablet_schema->id())
+                                               .set_allow_separate_sort_key_spill(true)
                                                .set_profile(&_dummy_runtime_profile)
                                                .build());
     ASSERT_OK(delta_writer->open());
@@ -1658,6 +1671,51 @@ TEST_F(PkTabletUnsortWriterE2ETest, test_load_spill_eager_build_duplicate_keys) 
     }
 }
 
+// Without set_allow_separate_sort_key_spill, a load that writes a key in two flushes has a segment for each flush, and
+// its txn log has nothing that a node without TxnLogPB.OpWrite.seg_delvecs would publish wrong. The last row of a key
+// wins by the order of the segments, also when it comes first by the sort key.
+TEST_F(PkTabletUnsortWriterE2ETest, test_load_without_spill_duplicate_keys) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    ConfigResetGuard<bool> guard0(&config::enable_load_spill, true);
+    ConfigResetGuard<int64_t> guard1(&config::write_buffer_size, 1);
+
+    // Keys [0,100) and [50,150). The second chunk gives keys [50,100) a smaller sort key.
+    constexpr int32_t kBias = -1000000;
+    auto chunk0 = generate_data(100, 0);
+    auto chunk1 = generate_data(100, 50, kBias);
+    std::vector<uint32_t> indexes(chunk0.num_rows());
+    std::iota(indexes.begin(), indexes.end(), 0);
+
+    int64_t txn_id = next_id();
+    ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                               .set_tablet_manager(_tablet_mgr.get())
+                                               .set_tablet_id(tablet_id)
+                                               .set_txn_id(txn_id)
+                                               .set_partition_id(_partition_id)
+                                               .set_mem_tracker(_mem_tracker.get())
+                                               .set_schema_id(_tablet_schema->id())
+                                               .set_profile(&_dummy_runtime_profile)
+                                               .build());
+    ASSERT_OK(delta_writer->open());
+    ASSERT_OK(delta_writer->write(chunk0, indexes.data(), indexes.size()));
+    ASSERT_OK(delta_writer->write(chunk1, indexes.data(), indexes.size()));
+    ASSERT_OK(delta_writer->finish_with_txnlog());
+    delta_writer->close();
+
+    ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    EXPECT_EQ(2, txn_log->op_write().rowset().segment_metas_size());
+    EXPECT_EQ(0, txn_log->op_write().ssts_size());
+    EXPECT_EQ(0, txn_log->op_write().seg_delvecs_size());
+
+    ASSERT_OK(publish_single_version(tablet_id, 2, txn_id).status());
+    EXPECT_EQ(150, read_rows(tablet_id, 2));
+    auto kv = read_key_values(tablet_id, 2);
+    EXPECT_EQ(150u, kv.size());
+    for (int64_t k = 0; k < 150; k++) {
+        EXPECT_EQ(expected_val(k, k < 50 ? 0 : kBias), kv[fmt::format("key_{:10d}", k)]) << k;
+    }
+}
+
 // Regression for the delvec cardinality check: an unsort load whose incoming segment carries
 // duplicate primary keys that ALSO exist in a prior version. `_do_update(read_only=true)` probes
 // every physical row (including the duplicates), so the same historical rowid is collected multiple
@@ -1677,6 +1735,7 @@ TEST_F(PkTabletUnsortWriterE2ETest, test_load_spill_dup_keys_over_existing_data)
                                          .set_partition_id(_partition_id)
                                          .set_mem_tracker(_mem_tracker.get())
                                          .set_schema_id(_tablet_schema->id())
+                                         .set_allow_separate_sort_key_spill(true)
                                          .set_profile(&_dummy_runtime_profile)
                                          .build());
         ASSERT_OK(dw->open());
@@ -1772,6 +1831,7 @@ TEST_F(PkTabletUnsortWriterE2ETest, test_load_spill_op_aware_delete) {
                                          .set_mem_tracker(_mem_tracker.get())
                                          .set_schema_id(_tablet_schema->id())
                                          .set_slot_descriptors(&op_slot_ptrs)
+                                         .set_allow_separate_sort_key_spill(true)
                                          .set_profile(&_dummy_runtime_profile)
                                          .build());
         ASSERT_OK(dw->open());
@@ -1840,6 +1900,7 @@ TEST_F(PkTabletUnsortWriterE2ETest, test_vertical_compaction_orderby_eager_sst) 
                                          .set_partition_id(_partition_id)
                                          .set_mem_tracker(_mem_tracker.get())
                                          .set_schema_id(_tablet_schema->id())
+                                         .set_allow_separate_sort_key_spill(true)
                                          .set_profile(&_dummy_runtime_profile)
                                          .build());
         ASSERT_OK(dw->open());
@@ -1908,6 +1969,7 @@ TEST_F(PkTabletUnsortWriterE2ETest, test_horizontal_compaction_orderby_eager_sst
                                          .set_partition_id(_partition_id)
                                          .set_mem_tracker(_mem_tracker.get())
                                          .set_schema_id(_tablet_schema->id())
+                                         .set_allow_separate_sort_key_spill(true)
                                          .set_profile(&_dummy_runtime_profile)
                                          .build());
         ASSERT_OK(dw->open());

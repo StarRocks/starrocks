@@ -18,6 +18,7 @@ import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.FeConstants;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -41,19 +42,28 @@ import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-public class ScanResourceReleaseTest extends ConnectorPlanTestBase {
+public class ScanResourceReleaseTest extends PlanTestBase {
 
     private static final String HIVE_QUERY = "select * from hive0.partitioned_db.t1";
+
+    @BeforeAll
+    public static void beforeClass() throws Exception {
+        PlanTestBase.beforeClass();
+        FeConstants.runningUnitTest = true;
+        ConnectorPlanTestBase.mockScanResourceReleaseCatalogs(connectContext);
+    }
 
     @AfterEach
     public void restoreHiveMetadata() {
@@ -70,15 +80,18 @@ public class ScanResourceReleaseTest extends ConnectorPlanTestBase {
                 cleared.incrementAndGet();
             }
         };
+        AtomicBoolean failureInjected = new AtomicBoolean();
         new MockUp<ExecPlan>() {
             @Mock
             public void setPlanCount(int planCount) {
+                failureInjected.set(true);
                 throw new IllegalStateException("planning failed after the scan was registered");
             }
         };
 
         assertThrows(Exception.class, () -> getExecPlan(HIVE_QUERY));
         assertEquals(1, cleared.get());
+        assertTrue(failureInjected.get(), "Expected planning to reach setPlanCount");
     }
 
     @Test
@@ -152,9 +165,11 @@ public class ScanResourceReleaseTest extends ConnectorPlanTestBase {
     @Test
     public void testAnIcebergScanFailingBeforeRegistrationIsCleared() {
         AtomicInteger cleared = new AtomicInteger();
+        AtomicBoolean failureInjected = new AtomicBoolean();
         new MockUp<IcebergScanNode>() {
             @Mock
             public HDFSScanNodePredicates getScanNodePredicates() {
+                failureInjected.set(true);
                 throw new IllegalStateException("failed after setup");
             }
 
@@ -166,6 +181,7 @@ public class ScanResourceReleaseTest extends ConnectorPlanTestBase {
 
         assertThrows(Exception.class, () -> getExecPlan("select * from iceberg0.unpartitioned_db.t0"));
         assertEquals(1, cleared.get());
+        assertTrue(failureInjected.get(), "Expected planning to reach IcebergScanNode.getScanNodePredicates");
     }
 
     /** The same for a Delta Lake scan. */
@@ -179,6 +195,7 @@ public class ScanResourceReleaseTest extends ConnectorPlanTestBase {
                 return "deltalake_catalog.deltalake_db.tbl";
             }
         };
+        AtomicBoolean failureInjected = new AtomicBoolean();
         new MockUp<DeltaLakeScanNode>() {
             @Mock
             public void setupScanRangeSource(boolean enableIncrementalScanRanges) {
@@ -186,6 +203,7 @@ public class ScanResourceReleaseTest extends ConnectorPlanTestBase {
 
             @Mock
             public HDFSScanNodePredicates getScanNodePredicates() {
+                failureInjected.set(true);
                 throw new IllegalStateException("failed after setup");
             }
 
@@ -197,6 +215,7 @@ public class ScanResourceReleaseTest extends ConnectorPlanTestBase {
 
         assertThrows(Exception.class, () -> getExecPlan("select * from deltalake_catalog.deltalake_db.tbl"));
         assertEquals(1, cleared.get());
+        assertTrue(failureInjected.get(), "Expected planning to reach DeltaLakeScanNode.getScanNodePredicates");
     }
 
     /** A partition lookup failure keeps its cause instead of turning into a null descriptor. */

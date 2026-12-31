@@ -327,6 +327,14 @@ public class ConfigBase {
                             "milliseconds, current value: " + confVal);
                 }
                 break;
+            case "initial_root_password_mode":
+                if (!confVal.equalsIgnoreCase("empty")
+                        && !confVal.equalsIgnoreCase("generate")
+                        && !confVal.equalsIgnoreCase("hash")) {
+                    throw new InvalidConfException("'initial_root_password_mode' must be one of empty, generate, or "
+                            + "hash. Current value: " + confVal);
+                }
+                break;
             case "starmgr_grpc_server_max_worker_threads":
                 // The starmgr gRPC executor needs at least one thread: in fe.conf a smaller value would stop FE
                 // from starting, and a running pool ignores it, so ADMIN SET FRONTEND CONFIG must not accept it.

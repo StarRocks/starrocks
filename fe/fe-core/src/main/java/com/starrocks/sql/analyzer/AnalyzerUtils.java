@@ -151,6 +151,7 @@ import com.starrocks.type.StructField;
 import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.logging.log4j.LogManager;
@@ -661,6 +662,11 @@ public class AnalyzerUtils {
 
         @Override
         public Void visitCTE(CTERelation node, Void context) {
+            if (node.isRecursive() && !node.isAnchor()) {
+                // The recursive member reads the CTE through a non-anchor CTERelation that points back at the same
+                // query statement; expanding it again never ends
+                return null;
+            }
             return visit(node.getCteQueryStatement());
         }
 
@@ -1163,6 +1169,19 @@ public class AnalyzerUtils {
             throw new SemanticException("Do not support %s with time travel clause `%s` on table %s",
                     operation, queryPeriod, tableName);
         }
+    }
+
+    /** Describes the first TABLET or REPLICA clause on a table in an analyzed query or in the views it reads. */
+    public static Optional<String> findTabletClause(StatementBase statementBase) {
+        for (TableRelation tableRelation : collectTableRelations(statementBase)) {
+            if (CollectionUtils.isNotEmpty(tableRelation.getTabletIds())) {
+                return Optional.of("TABLET clause on table " + tableRelation.getName());
+            }
+            if (CollectionUtils.isNotEmpty(tableRelation.getReplicaIds())) {
+                return Optional.of("REPLICA clause on table " + tableRelation.getName());
+            }
+        }
+        return Optional.empty();
     }
 
     public static List<ViewRelation> collectViewRelations(StatementBase statementBase) {

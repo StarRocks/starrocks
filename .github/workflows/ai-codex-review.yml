@@ -60,7 +60,7 @@ env:
 
 jobs:
   review:
-    runs-on: [self-hosted, codex]
+    runs-on: ${{ fromJSON(vars.RUNNER_AI_CODEX || '["self-hosted","codex"]') }}
     if: >-
       github.repository == 'StarRocks/starrocks' &&
       (github.event_name == 'workflow_dispatch' ||

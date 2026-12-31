@@ -228,6 +228,15 @@ This topic introduces the following types of BE configurations:
 - Description: Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted into the hash set, instead of outputting the whole hash set after all input has arrived. It applies only when the aggregation has no LIMIT or HAVING predicate and does not use spill, query cache, or per-bucket processing. A running query keeps the value it read when it started. When it takes effect, the query profile of the aggregation shows `OutputNewKeys: true`.
 - Introduced in: -
 
+### streaming_agg_auto_grow_max_bytes
+
+- Default: 67108864
+- Type: Long
+- Unit: Bytes
+- Is mutable: Yes
+- Description: In the `auto` mode of streaming pre-aggregation, the hash table keeps growing while the estimated size of a table with all the groups is below this value. The limit applies to each pipeline driver. It is an estimate checked for every chunk, not a hard limit on the memory of the hash table. It applies only to aggregate functions with fixed-size states, for example, SUM on numbers. Values larger than `67108864` (64 MB) have the same effect as `67108864`. `0` disables this growth.
+- Introduced in: -
+
 ### enable_bitmap_index_memory_page_cache
 
 - Default: true 
@@ -274,6 +283,15 @@ This topic introduces the following types of BE configurations:
 - Description: Whether to prune data by constant-folding the value of a column that is physically absent from a segment. A column added by fast schema evolution (`ALTER TABLE ... ADD COLUMN`) is not written into pre-existing segments, so every row of it holds the column default (or `NULL`). When this is `true`, a predicate on such a column is evaluated against that constant and the segment is skipped entirely when nothing can match. When set to `false`, those segments are read in full and every batch is re-checked against the delete condition, which is the behavior before this option existed. Set it to `false` to roll back if a query returns unexpected results on a table that has had columns added. This option is deliberately separate from `enable_index_page_level_zonemap_filter`, which does not cover the runtime filter path.
 - Introduced in: v4.2.0
 
+### enable_exchange_eager_delivery_under_limit
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether an exchange below a LIMIT passes rows on as soon as they arrive. When this is `true`, an exchange whose rows a LIMIT above it can use directly (with only projections, UNION, global dictionary decoding, an aggregation that has its own LIMIT and no aggregate functions or HAVING, or the probe side of a join in between) hands each received chunk to the operator above it at once instead of waiting for several chunks to queue up. A query with a small LIMIT, such as `SELECT DISTINCT ... LIMIT 1`, then returns as soon as it has enough rows instead of after the scans below it finish. Set it to `false` to restore the previous behavior. The value is read when a fragment is prepared, so a change applies only to queries that start afterwards.
+- Introduced in: -
+
 ### enable_json_flat
 
 - Default: true
@@ -308,6 +326,15 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to convert a Roaring Bitmap to row ranges by reading the CRoaring containers directly. Scans perform this conversion when they apply the delete vector of a Primary Key table and when they read the rows matched by a bitmap, inverted, or vector index. When enabled, the conversion reads each container (runs, arrays, or bitset words) instead of decoding every row, which reduces the CPU cost of scanning segments that have deleted rows. When set to `false`, the conversion falls back to the public iterator of CRoaring, which returns the same rows but decodes them one by one. Set this item to `false` only if the container walk is suspected to return wrong rows, for example after CRoaring is upgraded.
+- Introduced in: -
+
+### enable_spill_delayed_low_memory_mode
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether a query with spill enabled enters low-memory mode later. When enabled, a query ignores the memory reserved for spilling by its own operators that have not processed any data yet, and in low-memory mode, streaming pre-aggregation can use at least 2 MB for the hash table of each operator if all its aggregate functions have fixed-size states. When set to `false`, the query counts the reservation of all operators, and streaming pre-aggregation can use only as much memory as its hash table takes when the mode starts. Set this item to `false` if queries with spill enabled use too much memory. The change takes effect immediately for running queries, but operators that are already in low-memory mode stay in it with the memory they were given.
 - Introduced in: -
 
 ### enable_spill_sort_events
@@ -1179,7 +1206,7 @@ This topic introduces the following types of BE configurations:
 - Type: Double
 - Unit: Ratio
 - Is mutable: Yes
-- Description: Selectivity threshold for routing a vector query with residual scalar filters to exact scoring instead of a filtered HNSW traversal. If the matched rows are no more than this fraction of the Segment, StarRocks scores the filtered candidates directly. Set to `0` to disable this ratio check. The separate short circuit for a candidate count no greater than the query `k` remains enabled.
+- Description: Selectivity threshold for routing a filtered vector query to exact scoring instead of a filtered HNSW traversal. It applies when scalar filters, delete conditions, or inverted index (full-text) filters narrow the candidates. If the matched rows are no more than this fraction of the Segment, StarRocks scores the filtered candidates directly. Set to `0` to disable this ratio check. The separate short circuit for a candidate count no greater than the query `k` remains enabled.
 - Introduced in: v4.2.0
 
 ### enable_vector_index_topk_underfill_fallback
@@ -1678,7 +1705,7 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Type: Int
 - Unit: Threads
 - Is mutable: Yes
-- Description: Maximum number of threads for the load-channel async RPC thread pool. When set to less than or equal to 0 (default `-1`) the pool size is auto-set to the number of CPU cores (`CpuInfo::num_cores()`). The configured value is used as ThreadPoolBuilder's max threads and the pool's min threads is set to min(5, max_threads). The pool queue size is controlled separately by `load_channel_rpc_thread_pool_queue_size`. This setting was introduced to align the async RPC pool size with brpc workers' default (`brpc_num_threads`) so behavior remains compatible after switching load RPC handling from synchronous to asynchronous. Changing this config at runtime triggers `ExecEnv::GetInstance()->load_channel_mgr()->async_rpc_pool()->update_max_threads(...)`.
+- Description: Maximum number of threads for the load-channel async RPC thread pool. When set to less than or equal to 0 (default `-1`) the pool size is auto-set to the number of CPU cores (`CpuInfo::num_cores()`). The configured value is used as ThreadPoolBuilder's max threads and the pool's min threads is set to min(5, max_threads). The pool queue size is controlled separately by `load_channel_rpc_thread_pool_queue_size`. This setting was introduced to align the async RPC pool size with brpc workers' default (`brpc_num_threads`) so behavior remains compatible after switching load RPC handling from synchronous to asynchronous. A runtime change takes effect immediately and sets both the max threads and the min threads by the same rules.
 - Introduced in: v3.5.0
 
 ### load_channel_rpc_thread_pool_queue_size

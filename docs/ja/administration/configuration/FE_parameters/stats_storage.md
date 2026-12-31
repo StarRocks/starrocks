@@ -90,6 +90,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：低基数グローバル辞書キャッシュ（`CacheDictManager`）の最大合計サイズ（バイト単位）。このキャッシュはエントリ数ではなくキャッシュされた辞書の合計バイトサイズで上限が設定されるため、メモリ使用量が直接制限されます（各辞書は最大約 1 MB）。上限に達すると、価値の低い辞書が退避され、影響を受ける列は再収集されるまで非辞書クエリプランにフォールバックします。変更は 1 回の設定リフレッシュサイクル内でライブキャッシュに適用されます。現在追跡されているサイズは `low_cardinality_dict_cache_bytes` メトリクスとしてエクスポートされます。
 - 導入時期：v4.2.0
 
+### `dict_collect_max_tablets`
+
+- デフォルト：50000
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：低カーディナリティのグローバル辞書を収集できるテーブルの最大 tablet 数です。辞書を収集する `[_META_]` MetaScan は、クエリが読むパーティションに関係なく常にテーブル全体を読むため、その計画（tablet の位置取得、スキャン範囲の構築）と実行のコストは tablet 数に応じて増加します。tablet 数がこの値を超えるテーブルでは辞書は収集されず、その文字列列では低カーディナリティ最適化がスキップされます。キャッシュ済みで有効な辞書は引き続き使用されます。最適化のみに影響し、正しさには影響しません。`0` または負の値に設定すると制限を無効にします。
+- 導入時期：v4.2.3
+
 ### `enable_dict_thrash_guard`
 
 - デフォルト：true
@@ -129,7 +138,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `min_max_stats_collect_max_tablets`
 
-- デフォルト：100000
+- デフォルト：50000
 - タイプ：Int
 - 単位：-
 - 変更可能：Yes
@@ -724,7 +733,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：秒
 - 変更可能：Yes
-- 説明：分割が完全な UNSHARE 再書き込みを伴うテーブルについて、直前の tablet reshard ジョブが完了してから自動分割が再度トリガーされるまでの待機期間。コンパクションスロットが占有されている間に蓄積した小さなファイルを size-tiered コンパクションが処理するための時間を確保します。`0` 以下の値では待機が無効になります。この間隔は直前のジョブが保持されている間、つまり最長で `tablet_reshard_history_job_keep_max_ms` までしか適用できない点に注意してください。
+- 説明：分割が完全な UNSHARE 再書き込みを伴うテーブルについて、直前の tablet reshard ジョブが完了してから自動分割が再度トリガーされるまでの待機期間。コンパクションスロットが占有されている間に蓄積した小さなファイルを size-tiered コンパクションが処理するための時間を確保します。`0` 以下の値では待機が無効になります。この間隔は直前のジョブが保持されている間しか適用できない点に注意してください（保持期間は `tablet_reshard_history_job_keep_max_ms` を参照）。
 - 導入時期：v4.2.0
 
 ### `tablet_reshard_min_split_size`
@@ -742,7 +751,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Milliseconds
 - 変更可能：Yes
-- 説明：過去のタブレット SPLIT/MERGE ジョブの最大保持期間。
+- 説明：完了したタブレット SPLIT/MERGE ジョブの保持期間。vacuum は最近完了したジョブを参照して削除してはならないバージョンを判断するため、この値の方が小さい場合でも、完了したジョブは少なくとも `lake_autovacuum_grace_period_minutes` の間、かつ full vacuum のメタデータ有効期限（デフォルトは 2 日）以上保持されます。
 - 導入時期：v4.1.0
 
 ### `tablet_reshard_colocate_checker_membership_batch_size`

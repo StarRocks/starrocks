@@ -16,6 +16,7 @@
 
 #include <memory>
 #include <numeric>
+#include <thread>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
@@ -132,6 +133,34 @@ TEST_F(LocalExchangeMemoryTest, passthrough_add_pull_accounting) {
     ASSERT_TRUE(pulled.value() != nullptr);
     EXPECT_EQ(rows, pulled.value()->num_rows());
     EXPECT_EQ(0, _memory_manager->get_memory_usage());
+}
+
+// Each way to buffer a chunk reports the first one, once, and a finished source buffers nothing.
+TEST_F(LocalExchangeMemoryTest, first_buffered_chunk_reported_once) {
+    std::vector<int> num_calls(_dop, 0);
+    for (size_t i = 0; i < _dop; i++) {
+        _source(i)->set_first_chunk_buffered_callback([&num_calls, i] { ++num_calls[i]; });
+    }
+    EXPECT_EQ((std::vector<int>{0, 0, 0}), num_calls);
+
+    auto indexes = std::make_shared<std::vector<uint32_t>>(std::vector<uint32_t>{0, 1, 2, 3});
+    for (int round = 0; round < 2; round++) {
+        _source(0)->add_chunk(_make_int_chunk(4));
+
+        auto chunk = _make_int_chunk(4);
+        auto entry = std::make_shared<ChunkBufferMemoryEntry>(_memory_manager.get(), chunk->memory_usage(), 4);
+        ASSERT_OK(_source(1)->add_chunk(chunk, indexes, 0, 4, entry));
+
+        ASSERT_OK(_source(2)->add_chunk({std::string("key")}, {}, _make_int_chunk(4)->clone_unique()));
+        EXPECT_EQ((std::vector<int>{1, 1, 1}), num_calls);
+    }
+
+    auto finished = _source_op_factory->create(_dop, 0);
+    auto* finished_source = down_cast<LocalExchangeSourceOperator*>(finished.get());
+    finished_source->set_first_chunk_buffered_callback([&num_calls] { ++num_calls[0]; });
+    ASSERT_OK(finished_source->set_finishing(_runtime_state.get()));
+    finished_source->add_chunk(_make_int_chunk(4));
+    EXPECT_EQ(1, num_calls[0]);
 }
 
 // Partition shuffle fan-out: a chunk shared across N source shards must add its memory
@@ -610,6 +639,69 @@ TEST_F(LocalExchangeMemoryTest, connector_sink_passthrough_scales_on_active_writ
     EXPECT_TRUE(source_at(1)->has_output());
     EXPECT_FALSE(source_at(2)->has_output());
     EXPECT_FALSE(source_at(3)->has_output());
+}
+
+// With scale_once, one writer takes everything up to the threshold. After that every sink driver feeds a writer of its
+// own, all of them at once, although the buffer is far from half full.
+TEST_F(LocalExchangeMemoryTest, connector_sink_passthrough_scales_once) {
+    const int64_t saved_min_mb = config::writer_scaling_min_size_mb;
+    config::writer_scaling_min_size_mb = 1;
+    DeferOp restore_cfg([saved_min_mb]() { config::writer_scaling_min_size_mb = saved_min_mb; });
+
+    constexpr size_t kDop = 4;
+    constexpr size_t kThreshold = 1024 * 1024;
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(kDop, /*per driver*/ 1024L * 1024 * 1024);
+    LocalExchangeSourceOperatorFactory source_factory(10, 1, mem_mgr);
+    source_factory.set_runtime_state(_runtime_state.get());
+    std::vector<OperatorPtr> sources;
+    for (size_t i = 0; i < kDop; ++i) {
+        sources.emplace_back(source_factory.create(kDop, i));
+    }
+    ConnectorSinkPassthroughExchanger exchanger(mem_mgr, &source_factory, /*scale_once=*/true);
+
+    // Drivers 1 to 3 cross the threshold together. Driver 0 stays idle, so writer 0 only has the rows below it.
+    constexpr size_t kChunksPerDriver = 100;
+    constexpr size_t kRowsPerChunk = 4096;
+    const size_t chunk_bytes = _make_int_chunk(kRowsPerChunk)->bytes_usage();
+    const size_t chunks_below_threshold = (kThreshold + chunk_bytes - 1) / chunk_bytes;
+    ASSERT_LT(chunks_below_threshold, kChunksPerDriver);
+    std::vector<std::thread> threads;
+    for (int driver = 1; driver < static_cast<int>(kDop); ++driver) {
+        threads.emplace_back([&, driver]() {
+            for (size_t i = 0; i < kChunksPerDriver; ++i) {
+                auto chunk = std::make_shared<Chunk>();
+                chunk->append_column(
+                        ColumnTestHelper::build_column<int32_t>(std::vector<int32_t>(kRowsPerChunk, driver)), 1);
+                CHECK(exchanger.accept(chunk, driver).ok());
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    ASSERT_FALSE(mem_mgr->is_half_full());
+
+    size_t total_rows = 0;
+    for (size_t i = 0; i < kDop; ++i) {
+        auto* source = down_cast<LocalExchangeSourceOperator*>(sources[i].get());
+        size_t rows = 0;
+        while (source->has_output()) {
+            ASSIGN_OR_ASSERT_FAIL(auto chunk, source->pull_chunk(_runtime_state.get()));
+            rows += chunk->num_rows();
+            if (i > 0) {
+                ASSERT_EQ(static_cast<int32_t>(i), chunk->get_column_by_index(0)->get(0).get_int32());
+                ASSERT_EQ(static_cast<int32_t>(i),
+                          chunk->get_column_by_index(0)->get(chunk->num_rows() - 1).get_int32());
+            }
+        }
+        if (i == 0) {
+            EXPECT_EQ(chunks_below_threshold * kRowsPerChunk, rows);
+        } else {
+            EXPECT_GT(rows, 0) << "writer " << i;
+        }
+        total_rows += rows;
+    }
+    EXPECT_EQ((kDop - 1) * kChunksPerDriver * kRowsPerChunk, total_rows);
 }
 
 // Verifies KeyPartitionExchanger single-partition & unsorted multi-partition routing (including NULL keys),

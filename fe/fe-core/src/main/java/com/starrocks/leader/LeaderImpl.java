@@ -223,6 +223,11 @@ public class LeaderImpl {
                 cn = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getComputeNodeWithBePort(host, bePort);
             }
             if (cn == null) {
+                if (taskType == TTaskType.ALTER && request.isSetAlter_job_id()) {
+                    // A dropped node may still finish a task of a job that was cancelled because of the drop. It has
+                    // no id any more.
+                    handleReportOfRemovedAlterTask(request, -1, signature);
+                }
                 tStatus.setStatus_code(TStatusCode.CANCELLED);
                 List<String> errorMsgs = new ArrayList<>();
                 errorMsgs.add("backend not exist.");
@@ -493,7 +498,7 @@ public class LeaderImpl {
             GlobalStateMgr.getCurrentState().getReplicationMgr().finishReplicateSnapshotTask(
                     (ReplicateSnapshotTask) task, request);
         } finally {
-            AgentTaskQueue.removeTask(task.getBackendId(), task.getTaskType(), task.getSignature());
+            AgentTaskQueue.removeTaskIfSame(task);
         }
     }
 

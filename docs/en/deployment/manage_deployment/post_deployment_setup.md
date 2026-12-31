@@ -15,7 +15,7 @@ Before getting your new StarRocks cluster into production, you must secure the i
 
 Upon the creation of a StarRocks cluster, the initial `root` user of the cluster is generated automatically. The `root` user is granted the `root` privileges, which are the collection of all privileges within the cluster. We recommend you secure this user account and avoid using it in production to prevent misuse.
 
-StarRocks automatically assigns an empty password to the `root` user when the cluster is created. Follow these procedures to set a new password for the `root` user:
+StarRocks automatically assigns an empty password to the `root` user when the cluster is created. Follow these procedures to set a new password for the `root` user. If you deploy a new cluster and want the FE to set the password before it accepts connections, see [Set the initial password of root](../../administration/user_privs/authentication/native_authentication.md#set-the-initial-password-of-root) instead.
 
 1. Connect to StarRocks via your MySQL client with the username `root` and an empty password.
 

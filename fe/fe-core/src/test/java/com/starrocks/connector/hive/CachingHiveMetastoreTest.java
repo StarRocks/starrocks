@@ -111,6 +111,16 @@ public class CachingHiveMetastoreTest {
     }
 
     @Test
+    public void testUncached() {
+        CachingHiveMetastore cachingHiveMetastore = new CachingHiveMetastore(
+                metastore, executor, executor,
+                expireAfterWriteSec, refreshAfterWriteSec, 1000, false);
+        Assertions.assertSame(metastore, cachingHiveMetastore.uncached());
+        Assertions.assertSame(metastore,
+                CachingHiveMetastore.createQueryLevelInstance(cachingHiveMetastore, 100).uncached());
+    }
+
+    @Test
     public void testGetAllDatabaseNames() {
         CachingHiveMetastore cachingHiveMetastore = new CachingHiveMetastore(
                 metastore, executor, executor,

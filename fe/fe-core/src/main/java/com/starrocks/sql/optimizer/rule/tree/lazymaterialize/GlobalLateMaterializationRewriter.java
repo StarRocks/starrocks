@@ -1365,8 +1365,11 @@ public class GlobalLateMaterializationRewriter {
 
             final ColumnRefFactory columnRefFactory = collectorContext.columnRefFactory;
 
-            final Map<ColumnRefOperator, ScalarOperator> commonSubOperatorMap = op.getCommonSubOperatorMap();
-            final Map<ColumnRefOperator, ScalarOperator> columnRefMap = op.getColumnRefMap();
+            // Edit order-preserving copies: the operator's own maps may be immutable, e.g. those of
+            // IcebergEqualityDeleteRewriteRule.
+            final Map<ColumnRefOperator, ScalarOperator> commonSubOperatorMap =
+                    Maps.newLinkedHashMap(op.getCommonSubOperatorMap());
+            final Map<ColumnRefOperator, ScalarOperator> columnRefMap = Maps.newLinkedHashMap(op.getColumnRefMap());
 
             final Map<RowLocator, UnMaterializedColumns> rowIds = Maps.newHashMap();
 
@@ -1426,7 +1429,9 @@ public class GlobalLateMaterializationRewriter {
             }
 
             context.rowIds = rowIds;
-            optExpression = OptExpression.builder().with(optExpression).setInputs(inputs).build();
+            optExpression = OptExpression.builder().with(optExpression)
+                    .setOp(new PhysicalProjectOperator(columnRefMap, commonSubOperatorMap))
+                    .setInputs(inputs).build();
 
             // This projection may be folded back into a scan. Keep its one-tablet decision.
             optExpression.setLogicalProperty(new LogicalProperty(optExpression.getLogicalProperty()));

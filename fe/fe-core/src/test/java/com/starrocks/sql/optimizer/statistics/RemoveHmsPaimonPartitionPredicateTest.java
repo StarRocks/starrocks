@@ -308,6 +308,84 @@ public class RemoveHmsPaimonPartitionPredicateTest {
         Assertions.assertEquals(List.of(idEq, Utils.compoundAnd(dtRange, idEq)), estimated);
     }
 
+    // Statistics counted with `applied`, over a table of 1000 rows where id has 950 rows spread over [0, 100] and 50 rows
+    // of 95: 145 rows are in id >= 90.
+    private Statistics countedWithHistogram(double rows, double nullsFraction, ScalarOperator... applied) {
+        Histogram histogram = new Histogram(List.of(new Bucket(0, 100, 950L, 0L)), Map.of("95", 50L));
+        return Statistics.builder().setOutputRowCount(rows)
+                .setStatsSource(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE)
+                .setAppliedConjuncts(List.of(applied))
+                .addColumnStatistic(id, ColumnStatistic.builder().setMinValue(0).setMaxValue(100)
+                        .setNullsFraction(nullsFraction).setAverageRowSize(4).setDistinctValuesCount(100)
+                        .setHistogram(histogram).build())
+                .build();
+    }
+
+    @Test
+    public void testKeptConjunctIsEstimatedWithinTheAppliedRange() {
+        ScanPredicateStatistics statistics =
+                new ScanPredicateStatistics(new StatisticsCalculator()::estimateStatistics, null);
+        ScalarOperator range = ge(id, ConstantOperator.createInt(90));
+        ScalarOperator notIn = new InPredicateOperator(true, id, ConstantOperator.createInt(95));
+        ScalarOperator predicate = Utils.compoundAnd(range, notIn);
+        LogicalHiveScanOperator scan = hiveScan(predicate);
+
+        // 50 of the 145 rows in the range hold 95; over the whole table it is 50 of 1000
+        Statistics estimated = statistics.estimate(predicate, scan, countedWithHistogram(145, 0, range));
+        Assertions.assertEquals(95, estimated.getOutputRowCount(), 1);
+
+        // the range dropped the NULLs of the column: they are not taken out of the counted rows again
+        estimated = statistics.estimate(predicate, scan, countedWithHistogram(145, 0.5, range));
+        Assertions.assertEquals(95, estimated.getOutputRowCount(), 1);
+
+        // the clipped histogram counts the rows of the scan: the 50 rows of 95 are among its 145
+        ScalarOperator in = new InPredicateOperator(false, id, ConstantOperator.createInt(95));
+        ScalarOperator inPredicate = Utils.compoundAnd(range, in);
+        estimated = statistics.estimate(inPredicate, hiveScan(inPredicate), countedWithHistogram(145, 0, range));
+        Assertions.assertEquals(50, estimated.getOutputRowCount(), 1);
+
+        // nothing applied: the whole predicate is estimated over the table
+        estimated = statistics.estimate(predicate, scan, countedWithHistogram(1000, 0));
+        Assertions.assertEquals(95, estimated.getOutputRowCount(), 1);
+    }
+
+    @Test
+    public void testAppliedRangeKeepsTheRepeatsOfABucketUpper() {
+        // id has 5000 rows spread over [0, 99] and 95000 rows of 100, which no most common value holds
+        Histogram histogram = new Histogram(List.of(new Bucket(0, 100, 100000L, 95000L)), Map.of());
+        // 500 rows of [90, 99] and the 95000 of 100; without 99 and 100, 450 are left
+        assertKeptNotIn(histogram, BinaryType.GE, 90, 95500, 450, 99, 100);
+        // the 95000 rows of 100 are in the range when its end is closed, and not when it is open
+        assertKeptNotIn(histogram, BinaryType.LE, 100, 100000, 4950, 99, 100);
+        assertKeptNotIn(histogram, BinaryType.LT, 100, 5000, 4950, 99, 100);
+
+        // 1000 rows of 50: they are the upper value of the first bucket
+        histogram = new Histogram(List.of(new Bucket(0, 50, 1500L, 1000L), new Bucket(51, 100, 2000L, 10L)), Map.of());
+        assertKeptNotIn(histogram, BinaryType.GE, 50, 1500, 500, 50, 0);
+        assertKeptNotIn(histogram, BinaryType.GT, 50, 500, 490, 100, 50);
+
+        // 100 rows of each of 97, 98, 99 and 100: an open end of an integer range is the integer next to it
+        histogram = new Histogram(List.of(new Bucket(97, 100, 400L, 100L)), Map.of());
+        assertKeptNotIn(histogram, BinaryType.LT, 100, 300, 100, 98, 99);
+    }
+
+    // The rows of `id op constant AND id NOT IN (notIn)` when `counted` rows were counted with the range.
+    private void assertKeptNotIn(Histogram histogram, BinaryType op, int constant, double counted, double expected,
+                                 int... notIn) {
+        ScalarOperator range = new BinaryPredicateOperator(op, id, ConstantOperator.createInt(constant));
+        ScalarOperator predicate = Utils.compoundAnd(range, new InPredicateOperator(true, id,
+                ConstantOperator.createInt(notIn[0]), ConstantOperator.createInt(notIn[1])));
+        Statistics scanStatistics = Statistics.builder().setOutputRowCount(counted)
+                .setStatsSource(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE)
+                .setAppliedConjuncts(List.of(range))
+                .addColumnStatistic(id, ColumnStatistic.builder().setMinValue(0).setMaxValue(100).setNullsFraction(0)
+                        .setAverageRowSize(4).setDistinctValuesCount(101).setHistogram(histogram).build())
+                .build();
+        Statistics estimated = new ScanPredicateStatistics(new StatisticsCalculator()::estimateStatistics, null)
+                .estimate(predicate, hiveScan(predicate), scanStatistics);
+        Assertions.assertEquals(expected, estimated.getOutputRowCount(), expected * 0.05, predicate.toString());
+    }
+
     private LogicalPaimonScanOperator paimonScan(ScalarOperator predicate) {
         org.apache.paimon.table.Table nativeTable = Mockito.mock(org.apache.paimon.table.Table.class);
         Mockito.when(nativeTable.rowType()).thenReturn(new RowType(List.of(

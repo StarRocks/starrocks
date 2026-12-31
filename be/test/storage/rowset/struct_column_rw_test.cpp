@@ -313,6 +313,58 @@ protected:
             }
         }
 
+        // One chunk is read by next_batch() and by rowid in turns: the sampling that orders the predicate columns
+        // reads all of them by next_batch(), and only the first one is read that way afterwards. next_batch() leaves
+        // a constant placeholder for f2, which the predicate on f1 does not need, and the caller just empties the
+        // column before it is read by rowid. That read leaves a placeholder for f2 too, with or without one there
+        // before, and f2 is read only when the subfields are filled in at the end.
+        {
+            ASSIGN_OR_ABORT(auto child_path, ColumnAccessPath::create(TAccessPathType::type::FIELD, "f1", 0));
+            ASSIGN_OR_ABORT(auto predicate_path, ColumnAccessPath::create(TAccessPathType::type::ROOT, "root", 0));
+            predicate_path->children().emplace_back(std::move(child_path));
+
+            ASSIGN_OR_ABORT(auto iter, reader->new_iterator());
+            ASSIGN_OR_ABORT(auto read_file, fs->new_random_access_file(fname));
+
+            ColumnIteratorOptions iter_opts;
+            OlapReaderStatistics stats;
+            iter_opts.stats = &stats;
+            iter_opts.read_file = read_file.get();
+            ASSERT_TRUE(iter->init(iter_opts).ok());
+
+            MutableColumns dst_columns;
+            dst_columns.emplace_back(Int32Column::create());
+            dst_columns.emplace_back(BinaryColumn::create());
+            auto dst_column = StructColumn::create(std::move(dst_columns), names);
+
+            auto rowid_column = FixedLengthColumn<rowid_t>::create();
+            rowid_column->append(0);
+
+            FillSubfieldIterator fill_iter(0, predicate_path.get(), iter.get());
+            for (bool sample_first : {false, true, true, false}) {
+                if (sample_first) {
+                    ASSERT_OK(fill_iter.seek_to_first());
+                    size_t rows_read = src_column->size();
+                    ASSERT_OK(fill_iter.next_batch(&rows_read, dst_column.get()));
+                    ASSERT_TRUE(dst_column->get_column_by_idx(1)->is_constant());
+                    dst_column->resize(0);
+                }
+
+                ASSERT_OK(fill_iter.fetch_values_by_rowid_for_predicate_evaluate(*rowid_column, dst_column.get()));
+                ASSERT_EQ(1, dst_column->size());
+                ASSERT_EQ(1, dst_column->get_column_by_idx(0)->size());
+                ASSERT_TRUE(dst_column->get_column_by_idx(1)->is_constant());
+                ASSERT_EQ(1, dst_column->get_column_by_idx(1)->size());
+
+                ASSERT_OK(fill_iter.fetch_values_by_rowid(rowid_column->immutable_data().data(), rowid_column->size(),
+                                                          dst_column.get()));
+                ASSERT_FALSE(dst_column->get_column_by_idx(1)->is_constant());
+                ASSERT_EQ(1, dst_column->size());
+                ASSERT_EQ("{f1:1,f2:'Column2'}", dst_column->debug_item(0));
+                dst_column->resize(0);
+            }
+        }
+
         // read and check
         {
             ASSIGN_OR_ABORT(auto child_path, ColumnAccessPath::create(TAccessPathType::type::FIELD, "f2", 1));

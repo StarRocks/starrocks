@@ -70,7 +70,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.StampedLock;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
@@ -94,7 +95,11 @@ public class StarOSAgent {
     protected Map<String, Long> workerToId;
     // The value of this map is the id of backends or compute nodes
     protected Map<Long, Long> workerToNode;
-    protected ReentrantReadWriteLock rwLock;
+    // Not a ReentrantReadWriteLock: its readLock().lock() counts the reader first and allocates the thread's hold counter
+    // afterwards. An OutOfMemoryError in between leaves a read lock that nobody owns and nobody can release, and every
+    // writer, then every reader, waits forever. StampedLock allocates nothing once the lock is taken.
+    // It is not reentrant: never take this lock while holding it.
+    protected final ReadWriteLock rwLock;
 
     // NOTE: a simple record to return shard group infos and next shard group id when listing shard groups.
     // This is used to avoid the difficulty of mocking an interface with returned type of `Pair`, throwing
@@ -106,7 +111,7 @@ public class StarOSAgent {
         serviceId = "";
         workerToId = Maps.newHashMap();
         workerToNode = Maps.newHashMap();
-        rwLock = new ReentrantReadWriteLock();
+        rwLock = new StampedLock().asReadWriteLock();
     }
 
     public boolean init(StarManagerServer server) {
@@ -540,9 +545,17 @@ public class StarOSAgent {
     }
 
     public void deleteShardGroup(List<Long> groupIds) {
+        deleteShardGroup(groupIds, true);
+    }
+
+    /**
+     * @param deleteShards whether to also delete the shards that are in the groups by the time StarMgr handles the
+     *                     request, which removes them from their other groups too
+     */
+    public void deleteShardGroup(List<Long> groupIds, boolean deleteShards) {
         prepare();
         try {
-            client.deleteShardGroup(serviceId, groupIds, true);
+            client.deleteShardGroup(serviceId, groupIds, deleteShards);
         } catch (StarClientException e) {
             LOG.warn("Failed to delete shard group. error: {}", e.getMessage());
         }
@@ -926,6 +939,13 @@ public class StarOSAgent {
     }
 
     public List<Long> listShard(long groupId) throws DdlException {
+        return listShardInfo(groupId).stream().map(ShardInfo::getShardId).collect(Collectors.toList());
+    }
+
+    /**
+     * Lists the shards of a shard group, without their replicas.
+     */
+    public List<ShardInfo> listShardInfo(long groupId) throws DdlException {
         prepare();
 
         List<List<ShardInfo>> shardInfo;
@@ -936,7 +956,7 @@ public class StarOSAgent {
             throw new DdlException(
                     String.format("Failed to list shards in group %d. error:%s", groupId, e.getMessage()), e);
         }
-        return shardInfo.get(0).stream().map(ShardInfo::getShardId).collect(Collectors.toList());
+        return shardInfo.get(0);
     }
 
     public void deleteShards(Set<Long> shardIds) throws DdlException {

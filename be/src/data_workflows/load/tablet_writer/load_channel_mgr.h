@@ -124,6 +124,9 @@ public:
 
     ThreadPool* async_rpc_pool() { return _async_rpc_pool.get(); }
 
+    // Resize the async rpc pool to the current load_channel_rpc_thread_pool_num, with the same limits as at startup.
+    Status refresh_async_rpc_pool_threads();
+
     std::shared_ptr<LoadChannel> TEST_get_load_channel(UniqueId load_id) {
         std::lock_guard l(_lock);
         auto it = _load_channels.find(load_id);

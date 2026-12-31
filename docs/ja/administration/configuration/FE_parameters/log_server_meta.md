@@ -1076,6 +1076,39 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：セキュリティインテグレーションのユーザーが、MySQL ログインのパスワード（`mysql_clear_password` プラグイン）として JWT を渡せるようにするかどうか。`true` に設定すると、そのパスワードが JWT の形をしている場合、StarRocks はまずそれをトークンとして `authentication_chain` 上の JWT および OAuth 2.0 セキュリティインテグレーションに渡し、どれも受け入れなかった場合にのみパスワードとして LDAP セキュリティインテグレーションに渡します。これにより、`authentication_openid_connect_client` プラグインを持たない MySQL クライアントでも、LDAP セキュリティインテグレーションと `authentication_chain` を共有する JWT セキュリティインテグレーションでログインできます。`false` の場合、そのようなパスワードはそのまま LDAP セキュリティインテグレーションに渡されます。この設定項目は MySQL プロトコルにのみ適用されます。HTTP と Arrow Flight はトークンを `Bearer` で運ぶため、`Basic` のパスワードがトークンとして扱われることはありません。たまたまトークンの形をしたパスワードは、パスワードの経路に入る前にトークン検証が 1 回拒否されるだけのコストがかかります。認証メトリクスにはそのログインの最終結果だけが計上されます。
 - 導入時期：v4.2.1
 
+:::product oss enterprise anywhere
+### `initial_root_password_mode`
+
+- デフォルト：empty
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：`root` ユーザーがネイティブ認証を使用していてパスワードを持たない場合に、FE がそのパスワードを設定する方法。Leader FE は接続を受け付ける前にこの設定を適用し、既存のパスワードを置き換えることはありません。すべての FE に同じ値を設定してください。手順については、[root の初期パスワードの設定](../../user_privs/authentication/native_authentication.md#root-の初期パスワードの設定) を参照してください。有効な値：
+  - `empty`：FE はパスワードを設定しません。
+  - `generate`：FE はランダムなパスワードを生成し、`meta_dir` 内のファイル `initial_root_password` に書き込みます。
+  - `hash`：FE は `initial_root_password_hash_file` または `initial_root_password_hash` で指定されたパスワードハッシュを使用します。
+- 導入時期：-
+
+### `initial_root_password_hash_file`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：`root` の初期パスワードのハッシュを保存したファイルのパス。ハッシュの形式は `password()` 関数の戻り値と同じです。`initial_root_password_mode` が `hash` の場合にのみ有効です。この項目と `initial_root_password_hash` は、どちらか一方のみを設定してください。
+- 導入時期：-
+
+### `initial_root_password_hash`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：`root` の初期パスワードのハッシュ。形式は `password()` 関数の戻り値と同じです。`initial_root_password_mode` が `hash` の場合にのみ有効です。この項目と `initial_root_password_hash_file` は、どちらか一方のみを設定してください。`ADMIN SHOW FRONTEND CONFIG` ではこの値がマスクされます。
+- 導入時期：-
+
+:::
+
 ### `http_web_page_display_hardware`
 
 - デフォルト：true
@@ -1190,7 +1223,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Boolean
 - 単位：-
 - 変更可能：Yes
-- 説明：FE メモリートラッカーサブシステムを有効にします。`memory_tracker_enable` が `true` に設定されている場合、`MemoryUsageTracker` は定期的に登録されたメタデータモジュールをスキャンし、メモリ内の `MemoryUsageTracker.MEMORY_USAGE` マップを更新し、合計をログに記録し、`MetricRepo` がメモリー使用量とオブジェクト数ゲージをメトリック出力に公開するようにします。サンプリング間隔を制御するには `memory_tracker_interval_seconds` を使用します。この機能を有効にすると、メモリー消費の監視とデバッグに役立ちますが、CPU と I/O のオーバーヘッド、および追加のメトリックカーディナリティが発生します。
+- 説明：FE のメモリトラッカーを有効にするかどうかを指定します。有効にすると、FE は各モジュールのオブジェクト数を定期的に集計し、オブジェクト数と JVM のメモリ使用量をログに記録します。オブジェクト数は `starrocks_fe_object_count` として、キャッシュされたメモリ使用量の推定値は `starrocks_fe_memory_usage` として出力できます。
 - 導入時期：v3.2.4
 
 ### `memory_tracker_interval_seconds`
@@ -1199,7 +1232,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Seconds
 - 変更可能：Yes
-- 説明：FE の `MemoryUsageTracker` デーモンが FE プロセスと登録された `MemoryTrackable` モジュールのメモリ使用量をポーリングして記録する間隔 (秒単位)。`memory_tracker_enable` が `true` に設定されている場合、トラッカーはこの周期で実行され、`MEMORY_USAGE` を更新し、集計された JVM および追跡対象モジュールの使用状況をログに記録します。
+- 説明：`memory_tracker_enable` が `true` の場合に、FE のメモリトラッカーがオブジェクト数を集計し、JVM のメモリ使用量をログに記録する間隔（秒）です。この設定は各モジュールのメモリ使用量の推定頻度には影響しません。
 - 導入時期：v3.2.4
 
 ### `mysql_nio_backlog_num`
@@ -1628,6 +1661,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：グローバルロックを取得するためのタイムアウト期間。
 - 導入時期：-
 
+### `checkpoint_busy_wait_timeout_seconds`
+
+- デフォルト：3600
+- タイプ：Long
+- 単位：Seconds
+- 変更可能：Yes
+- 説明：チェックポイントが、もう一方の種類のチェックポイントを実行中の FE を待つ最大時間。FE のチェックポイントには、FE メタデータ (GlobalStateMgr) のチェックポイントと StarMgr のチェックポイントの 2 種類があります。どちらのチェックポイントもメタデータの完全なコピーをメモリにロードするため、1 つの FE が 2 種類のチェックポイントを同時に実行することはありません。チェックポイントを実行できるすべての FE がもう一方の種類のチェックポイントを実行している場合、チェックポイントは待機し、待機中のチェックポイントがいずれかの FE に受け付けられるまで、リーダー FE はもう一方の種類の新しいチェックポイントを開始しません。この時間を超えると、リーダー FE は 2 種類のチェックポイントを分離しなくなり、1 つの FE が両方を同時に実行できます。`0` 以下の値を設定すると、この動作は無効になります。この項目の値にかかわらず、まだイメージに含まれていないメタデータログエントリが待機開始時の 2 倍になり、かつエントリ数が `edit_log_roll_num` の 2 倍、またはサイズが `edit_log_roll_bytes` の 2 倍 (`edit_log_roll_bytes` が 0 より大きい場合) に達すると、チェックポイントは待機をやめます。
+- 導入時期：v26.4
+
 ### `checkpoint_only_on_leader`
 
 - デフォルト：false
@@ -1848,6 +1890,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：有効にすると、FE は `TaskRunsSystemTable.supportFeEvaluation` でシステムテーブル `task_runs` のローカル評価を実行します。FE 側の評価は、列と定数を比較する結合等価述語にのみ許可され、列 `QUERY_ID` と `TASK_NAME` に制限されます。これを有効にすると、対象を絞ったルックアップのパフォーマンスが向上し、より広範なスキャンや追加のリモート処理が回避されます。無効にすると、プランナーは `task_runs` の FE 評価をスキップするため、述語のプルーニングが減少し、これらのフィルターのクエリレイテンシーに影響する可能性があります。
 - 導入時期：v3.3.13, v3.4.3, v3.5.0
 
+### `enable_wait_for_leader_journal_on_startup`
+
+- デフォルト：true
+- タイプ：Boolean
+- 単位：-
+- 変更可能：No
+- 説明：起動した直後のフォロワー FE またはオブザーバー FE が、リーダー FE に接続した時点でリーダー FE がコミット済みであったすべてのメタデータ変更を再生するまで待ってから、サービスポートを開くかどうか。共有データクラスターでは、これに StarMgr のメタデータも含まれます。この待機により、その FE で実行されるクエリが、再起動前にすでに可視であったデータを見落とすことを防ぎます。この FE がこれらの変更を受け取る前にリーダー FE が失われた場合、この FE は新しいリーダー FE が選出されるまで待機します。リーダー FE が稼働しているにもかかわらず、この FE がサービスポートを開かない場合にのみ、この項目を `false` に設定してください。たとえば、Kubernetes では、長時間停止していた FE が、これらの変更の再生を完了する前に起動プローブによって繰り返し終了されることがあります。その場合は、まず StarRocksCluster リソースの `startupProbeFailureSeconds` を大きくし、それでも不十分な場合にのみ、この項目を `false` に設定してください。`false` に設定すると、この FE は、メタデータの遅延が `meta_delay_toleration_second` で許容される範囲内になり次第、サービスポートを開きます。これらの変更の再生が完了するまで、この FE で実行されるクエリは、エラーを返さずにデータを見落とす可能性があります。待機中は HTTP ポートと MySQL ポートが閉じています。そのため、この項目は **fe.conf** で設定し、FE を再起動する必要があります。
+- 導入時期：v26.3.3, v26.4
+
 ### `heartbeat_mgr_blocking_queue_size`
 
 - デフォルト：1024
@@ -1977,7 +2028,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Seconds
 - 変更可能：Yes
-- 説明：フォロワー FE およびオブザーバー FE のメタデータがリーダー FE のメタデータよりも遅延できる最大期間。単位: 秒。この期間を超えると、非リーダー FE はサービスの提供を停止します。
+- 説明：フォロワー FE およびオブザーバー FE のメタデータがリーダー FE のメタデータよりも遅延できる最大期間。単位: 秒。この期間を超えると、非リーダー FE はサービスの提供を停止します。この期間内であっても、起動した直後のフォロワー FE またはオブザーバー FE は、サービスポートを開かないことがあります。詳細については、`enable_wait_for_leader_journal_on_startup` を参照してください。
 - 導入時期：-
 
 ### `meta_freshness_check_interval_ms`

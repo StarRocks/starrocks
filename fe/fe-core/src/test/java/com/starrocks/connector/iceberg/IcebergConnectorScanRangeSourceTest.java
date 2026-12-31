@@ -2106,6 +2106,54 @@ public class IcebergConnectorScanRangeSourceTest extends TableTestBase {
                 IcebergConnectorScanRangeSource.buildPartitionKey(byDoubleQ, partition(1.5d)));
     }
 
+    // Every split of a data file carries that file's shuffle key, so all its rows hash alike.
+    @Test
+    public void testFileShuffleKeyColumnsFilledPerFile() throws Exception {
+        Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "data", Types.StringType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).bucket("id", 16).build();
+        TestTables.TestTable nativeTable = create(schema, spec, "t_file_shuffle_key", 2);
+        org.apache.iceberg.PartitionKey bucket7 = new org.apache.iceberg.PartitionKey(spec, schema);
+        bucket7.set(0, 7);
+        nativeTable.newFastAppend().appendFile(DataFiles.builder(spec).withPath("/path/to/id_bucket=7/a.parquet")
+                .withFileSizeInBytes(2000).withPartition(bucket7).withRecordCount(10).build()).commit();
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog", "resource", "db",
+                "table", "", Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR)), nativeTable,
+                Maps.newHashMap());
+
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(6));
+        List<SlotDescriptor> keySlots = Lists.newArrayList();
+        int slotId = 1;
+        for (Column keyColumn : IcebergFileShuffleKey.buildKeyColumns(icebergTable)) {
+            SlotDescriptor slot = new SlotDescriptor(new SlotId(slotId++), desc);
+            slot.setType(keyColumn.getType());
+            slot.setColumn(keyColumn);
+            desc.addSlot(slot);
+            keySlots.add(slot);
+        }
+        IcebergConnectorScanRangeSource scanRangeSource = new IcebergConnectorScanRangeSource(icebergTable,
+                RemoteFileInfoDefaultSource.EMPTY, IcebergMORParams.EMPTY, desc, Optional.empty(),
+                PartitionIdGenerator.of(), false, false);
+
+        FileScanTask fileTask = Lists.newArrayList(nativeTable.newScan().planFiles()).get(0);
+        List<FileScanTask> splits = Lists.newArrayList(fileTask.split(1000));
+        Assertions.assertEquals(2, splits.size());
+        List<Map<Integer, TExpr>> keysBySplit = Lists.newArrayList();
+        for (FileScanTask split : splits) {
+            THdfsScanRange range = scanRangeSource.buildScanRange(split, split.file(), scanRangeSource.addPartition(split));
+            Map<Integer, TExpr> keys = Maps.newHashMap();
+            for (SlotDescriptor slot : keySlots) {
+                Assertions.assertTrue(range.getExtended_columns().containsKey(slot.getId().asInt()), slot.getColumn().getName());
+                keys.put(slot.getId().asInt(), range.getExtended_columns().get(slot.getId().asInt()));
+            }
+            keysBySplit.add(keys);
+        }
+        Assertions.assertEquals(keysBySplit.get(0), keysBySplit.get(1));
+        // the bucket value, not a NULL: the key values themselves are checked in IcebergFileShuffleKeyTest
+        Assertions.assertEquals(7, keysBySplit.get(0).get(keySlots.get(1).getId().asInt()).getNodes().get(0)
+                .getInt_literal().getValue());
+    }
+
     // Only the column the equality delete rewrite adds is the partition key; a real column of that name is not.
     @Test
     public void testIsPartitionKeyColumn() {

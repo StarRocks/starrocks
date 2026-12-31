@@ -18,6 +18,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <set>
 
 #include "base/failpoint/fail_point.h"
@@ -33,6 +34,7 @@
 #include "runtime/mem_pool.h"
 #include "runtime/mem_tracker.h"
 #include "storage/chunk_helper.h"
+#include "storage/data_dir.h"
 #include "storage/extends_column_utils.h"
 #include "storage/meta_reader.h"
 #include "storage/olap_common.h"
@@ -63,7 +65,41 @@ struct RowsetColumnPartialUpdateParam {
 
 class RowsetColumnPartialUpdateTest : public ::testing::Test,
                                       testing::WithParamInterface<RowsetColumnPartialUpdateParam> {
+    const decltype(config::enable_lazy_delta_column_compaction) _enable_lazy_delta_column_compaction =
+            config::enable_lazy_delta_column_compaction;
+    const decltype(config::enable_light_pk_compaction_publish) _enable_light_pk_compaction_publish =
+            config::enable_light_pk_compaction_publish;
+    const decltype(config::enable_pk_size_tiered_compaction_strategy) _enable_pk_size_tiered_compaction_strategy =
+            config::enable_pk_size_tiered_compaction_strategy;
+    const decltype(config::max_update_compaction_num_level_minus_one_rowsets)
+            _max_update_compaction_num_level_minus_one_rowsets =
+                    config::max_update_compaction_num_level_minus_one_rowsets;
+    const decltype(config::partial_update_memory_limit_per_worker) _partial_update_memory_limit_per_worker =
+            config::partial_update_memory_limit_per_worker;
+    const decltype(config::pk_vector_chunk_size) _pk_vector_chunk_size = config::pk_vector_chunk_size;
+    const decltype(config::primary_key_batch_get_index_memory_limit) _primary_key_batch_get_index_memory_limit =
+            config::primary_key_batch_get_index_memory_limit;
+    const decltype(config::retry_apply_timeout_second) _retry_apply_timeout_second = config::retry_apply_timeout_second;
+    const decltype(config::update_compaction_per_tablet_min_interval_seconds)
+            _update_compaction_per_tablet_min_interval_seconds =
+                    config::update_compaction_per_tablet_min_interval_seconds;
+    const decltype(config::vertical_compaction_max_columns_per_group) _vertical_compaction_max_columns_per_group =
+            config::vertical_compaction_max_columns_per_group;
+
 public:
+    ~RowsetColumnPartialUpdateTest() override {
+        config::enable_lazy_delta_column_compaction = _enable_lazy_delta_column_compaction;
+        config::enable_light_pk_compaction_publish = _enable_light_pk_compaction_publish;
+        config::enable_pk_size_tiered_compaction_strategy = _enable_pk_size_tiered_compaction_strategy;
+        config::max_update_compaction_num_level_minus_one_rowsets = _max_update_compaction_num_level_minus_one_rowsets;
+        config::partial_update_memory_limit_per_worker = _partial_update_memory_limit_per_worker;
+        config::pk_vector_chunk_size = _pk_vector_chunk_size;
+        config::primary_key_batch_get_index_memory_limit = _primary_key_batch_get_index_memory_limit;
+        config::retry_apply_timeout_second = _retry_apply_timeout_second;
+        config::update_compaction_per_tablet_min_interval_seconds = _update_compaction_per_tablet_min_interval_seconds;
+        config::vertical_compaction_max_columns_per_group = _vertical_compaction_max_columns_per_group;
+    }
+
     void SetUp() override {
         _compaction_mem_tracker = std::make_unique<MemTracker>(-1);
         _update_mem_tracker = std::make_unique<MemTracker>();
@@ -78,7 +114,6 @@ public:
                 tablet.reset();
             }
         }
-        config::enable_pk_size_tiered_compaction_strategy = true;
     }
 
     RowsetSharedPtr create_rowset(const TabletSharedPtr& tablet, const vector<int64_t>& keys, bool add_v3 = false) {
@@ -161,11 +196,6 @@ public:
         auto tablet = StorageEngine::instance()->tablet_manager()->get_tablet(tablet_id, false);
         _tablets.push_back(tablet);
         return tablet;
-    }
-
-    DataDir* get_stores() {
-        TCreateTabletReq request;
-        return StorageEngine::instance()->get_stores_for_create_tablet(request.storage_medium)[0];
     }
 
     RowsetSharedPtr create_partial_rowset(const TabletSharedPtr& tablet, const vector<int64_t>& keys,
@@ -971,7 +1001,7 @@ TEST_P(RowsetColumnPartialUpdateTest, TEST_Pull_clone2) {
 TEST_P(RowsetColumnPartialUpdateTest, test_dcg_gc) {
     // Only run one parameter here
     if (GetParam().primary_key_batch_get_index_memory_limit != 104857600) return;
-    fs::remove_all(get_stores()->path());
+    // The data directory belongs to the shared engine. This case creates a fresh tablet below.
     const int N = 100;
     auto tablet = create_tablet(rand(), rand());
     ASSERT_EQ(1, tablet->updates()->version_history_count());
@@ -1005,12 +1035,34 @@ TEST_P(RowsetColumnPartialUpdateTest, test_dcg_gc) {
         return (int16_t)(k1 % 100 + 3) == v1 && (int32_t)(k1 % 1000 + 4) == v2;
     }));
     // check delta column files gc
-    tablet->data_dir()->perform_path_scan();
+    // Path scans cover the whole store. Preserve pending work and run both GC passes
+    // only on paths belonging to this tablet, even when another case left files behind.
+    auto* dir = tablet->data_dir();
+    std::set<std::string> paths;
+    std::set<std::string> dcg_files;
+    std::set<std::string> schema_paths;
+    auto swap_scan = [&] {
+        std::lock_guard lock(dir->_check_path_mutex);
+        paths.swap(dir->_all_check_paths);
+        dcg_files.swap(dir->_all_check_dcg_files);
+        schema_paths.swap(dir->_all_tablet_schemahash_paths);
+    };
+    swap_scan();
+    DeferOp restore_scan(swap_scan);
+    const std::string prefix = tablet->schema_hash_path() + "/";
+    auto scan_tablet = [&] {
+        dir->perform_path_scan();
+        std::lock_guard lock(dir->_check_path_mutex);
+        auto outside_tablet = [&](const auto& path) { return !path.starts_with(prefix); };
+        std::erase_if(dir->_all_check_paths, outside_tablet);
+        std::erase_if(dir->_all_check_dcg_files, outside_tablet);
+    };
+    scan_tablet();
     ASSERT_EQ(tablet->data_dir()->get_all_check_dcg_files_cnt(), 2);
     // gc and check again
     tablet->data_dir()->perform_delta_column_files_gc();
     tablet->data_dir()->perform_path_gc_by_rowsetid();
-    tablet->data_dir()->perform_path_scan();
+    scan_tablet();
     ASSERT_EQ(tablet->data_dir()->get_all_check_dcg_files_cnt(), 2);
     ASSERT_TRUE(check_tablet(tablet, version, N, [](int64_t k1, int64_t v1, int32_t v2, int32_t v3) {
         return (int16_t)(k1 % 100 + 3) == v1 && (int32_t)(k1 % 1000 + 4) == v2;
@@ -1631,7 +1683,6 @@ TEST_P(RowsetColumnPartialUpdateTest, partial_update_with_fast_schema_evolution)
             tablet, version, N,
             [](int64_t k1, int64_t v1, int32_t v2, int32_t v3) { return (int32_t)(k1 % 1000 + 4) == v3; },
             true /* check v3 */));
-    config::enable_light_pk_compaction_publish = true;
 }
 
 TEST_P(RowsetColumnPartialUpdateTest, partial_update_with_compaction) {
@@ -1680,8 +1731,6 @@ TEST_P(RowsetColumnPartialUpdateTest, partial_update_with_compaction) {
     ASSERT_TRUE(check_tablet(tablet, version, N, [](int64_t k1, int64_t v1, int32_t v2, int32_t v3) {
         return (int16_t)(k1 % 100 + 3) == v1 && (int32_t)(k1 % 1000 + 2) == v2;
     }));
-
-    config::enable_light_pk_compaction_publish = true;
 }
 
 TEST_P(RowsetColumnPartialUpdateTest, partial_update_with_compaction_conflict_check) {
@@ -1743,8 +1792,6 @@ TEST_P(RowsetColumnPartialUpdateTest, partial_update_with_compaction_conflict_ch
     ASSERT_TRUE(check_tablet(tablet, version, N, [](int64_t k1, int64_t v1, int32_t v2, int32_t v3) {
         return (int16_t)(k1 % 100 + 3) == v1 && (int32_t)(k1 % 1000 + 2) == v2;
     }));
-
-    config::enable_light_pk_compaction_publish = true;
 }
 
 TEST_P(RowsetColumnPartialUpdateTest, test_dcg_file_size) {
@@ -2061,7 +2108,6 @@ static StatusOr<std::pair<int64_t, int64_t>> count_rows_with_pruned_str_eq(const
                                                                            const std::string& value, bool prune) {
     Schema schema = ChunkHelper::convert_schema(tablet->tablet_schema());
     TabletReader reader(tablet, Version(0, version), schema);
-    RETURN_IF_ERROR(reader.prepare());
     TabletReaderParams params;
     params.enable_gin_filter = true;
     params.prune_column_after_index_filter = prune;
@@ -2074,7 +2120,12 @@ static StatusOr<std::pair<int64_t, int64_t>> count_rows_with_pruned_str_eq(const
     PredicateAndNode and_node;
     and_node.add_child(PredicateColumnNode(pred.get()));
     params.pred_tree = PredicateTree::create(std::move(and_node));
+    // Like OlapChunkSource, project the reader's output too. open() only projects the inner iterator.
+    RETURN_IF_ERROR(reader.init_encoded_schema(*params.global_dictmaps));
+    RETURN_IF_ERROR(reader.init_output_schema(unused));
+    RETURN_IF_ERROR(reader.prepare());
     RETURN_IF_ERROR(reader.open(params));
+    EXPECT_EQ(schema.num_fields() - unused.size(), reader.output_schema().num_fields());
     auto chunk = ChunkFactory::new_chunk(reader.output_schema(), 4096);
     int64_t rows = 0;
     while (true) {

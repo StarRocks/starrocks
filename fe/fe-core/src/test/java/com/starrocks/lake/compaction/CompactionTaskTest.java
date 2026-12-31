@@ -17,7 +17,9 @@ package com.starrocks.lake.compaction;
 import com.starrocks.proto.AbortCompactionRequest;
 import com.starrocks.proto.CompactRequest;
 import com.starrocks.proto.CompactResponse;
+import com.starrocks.proto.StatusPB;
 import com.starrocks.rpc.LakeService;
+import com.starrocks.thrift.TStatusCode;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
@@ -25,6 +27,8 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 
 public class CompactionTaskTest {
@@ -90,5 +94,50 @@ public class CompactionTaskTest {
         };
 
         Assertions.assertEquals(100L, task.getSuccessCompactInputFileSize());
+    }
+
+    // A compute node that is shutting down rejects the whole request, and reports every tablet of it failed.
+    @Test
+    public void testRequestRejectedByStoppingNode(@Mocked LakeService lakeService) {
+        CompactRequest request = new CompactRequest();
+        request.tabletIds = Arrays.asList(1L, 2L);
+        CompactionTask task = new CompactionTask(10043, lakeService, request);
+        CompactResponse response = new CompactResponse();
+        response.status = new StatusPB();
+        response.status.statusCode = TStatusCode.ABORTED.getValue();
+        response.status.errorMsgs = List.of("shutdown in progress");
+        response.failedTablets = Arrays.asList(1L, 2L);
+        task.responseFuture = CompletableFuture.completedFuture(response);
+
+        Assertions.assertEquals(CompactionTask.TaskResult.NONE_SUCCESS, task.getResult());
+        Assertions.assertEquals("shutdown in progress", task.getFailMessage());
+    }
+
+    // An error status does not say which tablets succeeded when no failed tablet is named, so none is counted.
+    @Test
+    public void testErrorStatusWithoutFailedTablets(@Mocked LakeService lakeService) {
+        CompactRequest request = new CompactRequest();
+        request.tabletIds = Arrays.asList(1L, 2L);
+        CompactionTask task = new CompactionTask(10043, lakeService, request);
+        CompactResponse response = new CompactResponse();
+        response.status = new StatusPB();
+        response.status.statusCode = TStatusCode.ABORTED.getValue();
+        task.responseFuture = CompletableFuture.completedFuture(response);
+
+        for (List<Long> failedTablets : Arrays.asList(null, List.<Long>of())) {
+            response.failedTablets = failedTablets;
+            Assertions.assertEquals(CompactionTask.TaskResult.NONE_SUCCESS, task.getResult());
+            // The compaction scheduler requires a message for a failed compaction.
+            Assertions.assertEquals("compaction failed with status ABORTED", task.getFailMessage());
+        }
+
+        // The status is an error when only some tablets failed, too.
+        response.failedTablets = List.of(1L);
+        Assertions.assertEquals(CompactionTask.TaskResult.PARTIAL_SUCCESS, task.getResult());
+
+        response.status.statusCode = TStatusCode.OK.getValue();
+        response.failedTablets = null;
+        Assertions.assertEquals(CompactionTask.TaskResult.ALL_SUCCESS, task.getResult());
+        Assertions.assertNull(task.getFailMessage());
     }
 }

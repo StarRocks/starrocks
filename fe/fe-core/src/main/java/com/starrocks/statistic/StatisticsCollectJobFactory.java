@@ -18,13 +18,11 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
-import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
-import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.monitor.unit.ByteSizeUnit;
@@ -51,7 +49,6 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -280,9 +277,8 @@ public class StatisticsCollectJobFactory {
         // refresh table to get latest table/partition info
         GlobalStateMgr.getCurrentState().getMetadataMgr().refreshTable(catalogName,
                 db.getFullName(), table, Lists.newArrayList(), true);
-        // A plain Delta Lake job holds the table object its partition row counts and snapshot checks are based on;
-        // refreshTable above moved the cache to a newer snapshot, so read the refreshed table to keep them aligned.
-        table = reloadPlainDeltaTable(catalogName, db, table);
+        // refreshTable above may have moved the connector's cache past the snapshot this table object is bound to
+        table = ExternalStatsCollectTraits.build(table).reloadAfterRefresh(catalogName, db.getOriginName());
         final Table currentTable = table;
 
         if (columnNames == null || columnNames.isEmpty()) {
@@ -363,26 +359,6 @@ public class StatisticsCollectJobFactory {
                     new HashSet<>(tablePartitionNames).size());
         }
         return fullJob;
-    }
-
-    private static Table reloadPlainDeltaTable(String catalogName, Database db, Table table) {
-        if (table.getClass() != DeltaLakeTable.class) {
-            return table;
-        }
-        try {
-            Optional<ConnectorMetadata> metadata = GlobalStateMgr.getCurrentState().getMetadataMgr()
-                    .getOptionalMetadata(Optional.empty(), catalogName);
-            if (metadata.isPresent()) {
-                Table refreshed = metadata.get().getTable(ConnectContext.get(), db.getOriginName(), table.getName());
-                if (refreshed != null && refreshed.getClass() == DeltaLakeTable.class) {
-                    return refreshed;
-                }
-            }
-        } catch (Exception e) {
-            LOG.warn("Failed to reload Delta Lake table {}.{}.{} after refresh, using the passed table",
-                    catalogName, db.getOriginName(), table.getName(), e);
-        }
-        return table;
     }
 
     private static List<String> needCollectStatsColumns(ExternalBasicStatsMeta basicStatsMeta, Table table,

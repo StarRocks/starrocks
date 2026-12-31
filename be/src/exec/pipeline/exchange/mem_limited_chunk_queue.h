@@ -175,17 +175,9 @@ private:
 
     void _evict_loaded_block();
 
-    inline void _update_io_task_status(const Status& status) {
-        if (status.ok() || _io_task_status.load() != nullptr) {
-            return;
-        }
-        Status* old_status = nullptr;
-        if (_io_task_status.compare_exchange_strong(old_status, &_status)) {
-            _status = status;
-        }
-    }
+    void _update_io_task_status(const Status& status);
     Status _get_io_task_status() const {
-        auto* status = _io_task_status.load();
+        auto* status = _io_task_status.load(std::memory_order_acquire);
         return status == nullptr ? Status::OK() : *status;
     }
 
@@ -225,6 +217,7 @@ private:
     Options _opts;
 
     // @TODO we can use atomic shared_ptr directly after upgrading compiler
+    std::mutex _io_task_status_mutex;
     std::atomic<Status*> _io_task_status = nullptr;
     Status _status;
 

@@ -225,6 +225,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：DISTINCT 聚合的最终阶段是否在 key 首次插入哈希集合时就立即输出该 key，而不是等全部输入到达后再输出整个哈希集合。仅在聚合没有 LIMIT 和 HAVING 谓词、且不使用 Spill、Query Cache 和按 bucket 处理时生效。正在运行的查询使用其启动时读取到的值。生效时，该聚合的 Query Profile 中会显示 `OutputNewKeys: true`。
 - 引入版本：-
 
+### streaming_agg_auto_grow_max_bytes
+
+- 默认值：67108864
+- 类型：Long
+- 单位：Bytes
+- 是否动态：是
+- 描述：在流式预聚合的 `auto` 模式下，只要容纳全部分组的哈希表的预估大小低于该值，哈希表就会继续增长。该限制针对每个 Pipeline Driver。该值用于逐 Chunk 检查预估大小，并非哈希表内存的硬上限。仅对状态大小固定的聚合函数（例如数值类型的 SUM）生效。设置为大于 `67108864`（64 MB）的值时，效果与 `67108864` 相同。`0` 表示关闭该增长。
+- 引入版本：-
+
 ### enable_bitmap_index_memory_page_cache
 
 - 默认值：true
@@ -271,6 +280,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：是否通过常量折叠对 segment 中物理缺失的列进行数据裁剪。通过 fast schema evolution（`ALTER TABLE ... ADD COLUMN`）新增的列不会写入已有的 segment，因此该列的每一行都是列默认值（或 `NULL`）。取值为 `true` 时，针对该列的谓词会直接对这个常量求值，若不可能命中则整个 segment 被跳过。取值为 `false` 时，这些 segment 会被完整读取，且每个批次都会重新按删除条件检查，即该选项引入之前的行为。如果新增过列的表出现查询结果异常，可将其设为 `false` 回滚。该选项与 `enable_index_page_level_zonemap_filter` 相互独立，后者无法覆盖 runtime filter 路径。
 - 引入版本：v4.2.0
 
+### enable_exchange_eager_delivery_under_limit
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：LIMIT 下方的 Exchange 是否在数据到达后立即向上传递。取值为 `true` 时，如果上层的 LIMIT 可以直接使用某个 Exchange 的数据（中间只经过投影、UNION、全局字典解码、带有自身 LIMIT 且没有聚合函数和 HAVING 的聚合，或 Join 的 Probe 侧），该 Exchange 每收到一个 Chunk 就立即交给上层算子，而不再等待多个 Chunk 积攒后再输出。这样，带有较小 LIMIT 的查询（例如 `SELECT DISTINCT ... LIMIT 1`）在得到足够的行后即可返回，无需等待下方的扫描全部结束。设置为 `false` 可恢复之前的行为。该参数在 Fragment Prepare 时读取，修改后仅对之后开始的查询生效。
+- 引入版本：-
+
 ### enable_json_flat
 
 - 默认值：false
@@ -305,6 +323,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：将 Roaring Bitmap 转换为行区间时，是否直接读取 CRoaring 的 container。扫描时应用主键表的删除向量，以及读取 Bitmap 索引、倒排索引、向量索引命中的行时，都会做这一转换。开启时按 container（run、数组或 bitset）转换，不逐行解码，可以降低扫描含删除行的 Segment 的 CPU 开销。设为 `false` 时改用 CRoaring 的公开迭代器逐行解码，结果相同。仅在怀疑转换结果有误（例如升级 CRoaring 之后）时设为 `false`。
+- 引入版本：-
+
+### enable_spill_delayed_low_memory_mode
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：启用落盘的查询是否延后进入低内存模式。开启时，查询不计入自己那些尚未处理过数据的 Operator 为落盘预留的内存；进入低内存模式后，如果流式预聚合的聚合函数状态大小都固定，每个 Operator 的哈希表至少可使用 2 MB 内存。设为 `false` 时，查询计入所有 Operator 的预留内存，流式预聚合可使用的内存仅为进入该模式时哈希表的大小。如果启用落盘的查询占用内存过多，可设为 `false`。修改对正在运行的查询立即生效，但已进入低内存模式的 Operator 不会退出该模式，其可使用的内存也不变。
 - 引入版本：-
 
 ### enable_spill_sort_events
@@ -1176,7 +1203,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Double
 - 单位：比例
 - 是否动态：是
-- 描述：带残余标量过滤条件的向量查询从过滤式 HNSW 遍历切换为精确计算的选择率阈值。如果匹配行数不超过 Segment 总行数的该比例，StarRocks 会直接对过滤后的候选项计算距离。设置为 `0` 可禁用该比例判断；候选数量不大于查询 `k` 时的独立短路仍然生效。
+- 描述：带过滤条件的向量查询从过滤式 HNSW 遍历切换为精确计算的选择率阈值。标量过滤条件、删除条件或倒排索引（全文检索）过滤条件缩小候选集时生效。如果匹配行数不超过 Segment 总行数的该比例，StarRocks 会直接对过滤后的候选项计算距离。设置为 `0` 可禁用该比例判断；候选数量不大于查询 `k` 时的独立短路仍然生效。
 - 引入版本：v4.2.0
 
 ### enable_vector_index_topk_underfill_fallback
@@ -1637,7 +1664,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Int
 - 单位：Threads
 - 是否动态：是
-- 描述：异步处理 load channel Open RPC 的线程池大小。过小可能导致提交失败，过大增加线程开销。
+- 描述：异步处理 load channel Open RPC 的线程池的最大线程数。小于或等于 `0` 时取 CPU 核数。最小线程数为 `min(5, 最大线程数)`。动态修改立即生效，最大和最小线程数均按上述规则重新设置。过小可能导致提交失败，过大增加线程开销。
 - 引入版本：v3.5.0
 
 ### load_channel_rpc_thread_pool_queue_size

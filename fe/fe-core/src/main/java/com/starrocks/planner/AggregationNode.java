@@ -93,6 +93,9 @@ public class AggregationNode extends PlanNode implements RuntimeFilterBuildNode 
     private boolean useStreamingPreagg;
 
     private String streamingPreaggregationMode = "auto";
+    // Whether a forced pre-aggregation may hand an over-budget hash table to its parent and start a new one,
+    // which can send a group key to the parent more than once.
+    private boolean boundForcePreaggregation = false;
 
     private boolean useSortAgg = false;
     private boolean usePerBucketOptimize = false;
@@ -172,6 +175,10 @@ public class AggregationNode extends PlanNode implements RuntimeFilterBuildNode 
 
     public void setStreamingPreaggregationMode(String mode) {
         this.streamingPreaggregationMode = mode;
+    }
+
+    public void setBoundForcePreaggregation(boolean boundForcePreaggregation) {
+        this.boundForcePreaggregation = boundForcePreaggregation;
     }
 
     public void setUseSortAgg(boolean useSortAgg) {
@@ -339,6 +346,7 @@ public class AggregationNode extends PlanNode implements RuntimeFilterBuildNode 
             msg.agg_node.setStreaming_preaggregation_mode(TStreamingPreaggregationMode.FORCE_STREAMING);
         } else if (streamingPreaggregationMode.equalsIgnoreCase(FORCE_PREAGGREGATION)) {
             msg.agg_node.setStreaming_preaggregation_mode(TStreamingPreaggregationMode.FORCE_PREAGGREGATION);
+            msg.agg_node.setBound_force_preaggregation(boundForcePreaggregation);
         } else if (streamingPreaggregationMode.equalsIgnoreCase(LIMITED)) {
             msg.agg_node.setStreaming_preaggregation_mode(TStreamingPreaggregationMode.LIMITED_MEM);
         } else {

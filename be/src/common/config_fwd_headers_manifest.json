@@ -144,6 +144,7 @@
         "rpc_compress_ratio_threshold",
         "enable_rpc_compress_overflow_skip",
         "exchg_node_buffer_size_bytes",
+        "enable_exchange_eager_delivery_under_limit",
         "result_buffer_cancelled_interval_time",
         "es_scroll_keepalive",
         "es_http_timeout_ms",
@@ -179,6 +180,7 @@
         "spill_read_buffer_min_bytes",
         "mem_limited_chunk_queue_block_size",
         "enable_spill_sort_events",
+        "enable_spill_delayed_low_memory_mode",
         "exec_state_report_max_threads",
         "priority_exec_state_report_max_threads",
         "report_exec_rpc_request_retry_num",
@@ -186,6 +188,7 @@
         "local_exchange_buffer_mem_limit_per_driver",
         "local_exchange_buffer_mem_limit_by_consumer_dop",
         "streaming_agg_limited_memory_size",
+        "streaming_agg_auto_grow_max_bytes",
         "enable_distinct_agg_output_new_keys",
         "partition_hash_join_probe_limit_size",
         "streaming_agg_chunk_buffer_size",
@@ -418,7 +421,9 @@
         "python_worker_reuse",
         "python_worker_expire_time_sec",
         "python_worker_max_per_driver",
-        "python_udf_rpc_timeout_ms"
+        "python_udf_rpc_timeout_ms",
+        "wasm_udf_max_memory_mb",
+        "wasm_udf_call_timeout_ms"
       ]
     },
     {

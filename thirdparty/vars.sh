@@ -85,6 +85,12 @@ if [ -f /etc/lsb-release ]; then
     fi
 fi
 
+if [ -f /etc/os-release ]; then
+    if [[ "$(. /etc/os-release && echo "${ID}:${VERSION_ID}")" == "centos:7" && -f ${TP_DIR}/vars-centos7-${MACHINE_TYPE}.sh ]]; then
+        . ${TP_DIR}/vars-centos7-${MACHINE_TYPE}.sh
+    fi
+fi
+
 # libevent
 # the last release version of libevent is 2.1.8, which was released on 26 Jan 2017, that is too old.
 # so we use the master version of libevent, which is downloaded on 22 Jun 2018, with commit 24236aed01798303745470e6c498bf606e88724a
@@ -274,10 +280,10 @@ BITSHUFFLE_SOURCE=bitshuffle-0.5.1
 BITSHUFFLE_MD5SUM="b3bf6a9838927f7eb62214981c138e2f"
 
 # CROARINGBITMAP
-CROARINGBITMAP_DOWNLOAD="https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v4.2.1.tar.gz"
-CROARINGBITMAP_NAME=CRoaring-4.2.1.tar.gz
-CROARINGBITMAP_SOURCE=CRoaring-4.2.1
-CROARINGBITMAP_MD5SUM="00667266a60709978368cf867fb3a3aa"
+CROARINGBITMAP_DOWNLOAD="https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v5.7.1.tar.gz"
+CROARINGBITMAP_NAME=CRoaring-5.7.1.tar.gz
+CROARINGBITMAP_SOURCE=CRoaring-5.7.1
+CROARINGBITMAP_MD5SUM="ec38bb3b854a915a85194e4b2937816b"
 
 # jemalloc
 JEMALLOC_DOWNLOAD="https://github.com/jemalloc/jemalloc/releases/download/5.3.0/jemalloc-5.3.0.tar.bz2"
@@ -286,10 +292,10 @@ JEMALLOC_SOURCE="jemalloc-5.3.0"
 JEMALLOC_MD5SUM="09a8328574dab22a7df848eae6dbbf53"
 
 # CCTZ
-CCTZ_DOWNLOAD="https://github.com/google/cctz/archive/v2.3.tar.gz"
-CCTZ_NAME="cctz-2.3.tar.gz"
-CCTZ_SOURCE="cctz-2.3"
-CCTZ_MD5SUM="209348e50b24dbbdec6d961059c2fc92"
+CCTZ_DOWNLOAD="https://github.com/google/cctz/archive/v2.4.tar.gz"
+CCTZ_NAME="cctz-2.4.tar.gz"
+CCTZ_SOURCE="cctz-2.4"
+CCTZ_MD5SUM="dcae652e5a79c03b25da9561aba01aed"
 
 # FMT
 FMT_DOWNLOAD="https://github.com/fmtlib/fmt/releases/download/10.2.1/fmt-10.2.1.zip"
@@ -371,10 +377,11 @@ FAST_FLOAT_SOURCE="fast-float-8.2.10"
 FAST_FLOAT_MD5SUM="ddcf64ffe15f1e1ed964a355db7a04f3"
 
 # streamvbyte
-STREAMVBYTE_DOWNLOAD="https://github.com/lemire/streamvbyte/archive/refs/tags/v0.5.1.tar.gz"
-STREAMVBYTE_NAME="streamvbyte-0.5.1.tar.gz"
-STREAMVBYTE_SOURCE="streamvbyte-0.5.1"
-STREAMVBYTE_MD5SUM="251d9200d27dda9120653b4928a23a86"
+STREAMVBYTE_VERSION=3.3.2
+STREAMVBYTE_DOWNLOAD="https://github.com/lemire/streamvbyte/archive/refs/tags/v${STREAMVBYTE_VERSION}.tar.gz"
+STREAMVBYTE_NAME=streamvbyte-${STREAMVBYTE_VERSION}.tar.gz
+STREAMVBYTE_SOURCE=streamvbyte-${STREAMVBYTE_VERSION}
+STREAMVBYTE_MD5SUM="ee872ff05014144921d4c0832cc584c5"
 
 # jansson
 JANSSON_DOWNLOAD="https://github.com/akheron/jansson/releases/download/v2.14/jansson-2.14.tar.gz"
@@ -513,23 +520,6 @@ BENCHGEN_NAME=benchgen-26.03.11.tar.gz
 BENCHGEN_SOURCE=benchgen-26.03.11
 BENCHGEN_MD5SUM="fd97eb82eb4c629d7916b6d012c7e81d"
 
-# paimon-cpp
-# NOTE: its other third-party deps are BUNDLED and downloaded by its own cmake
-# at build time (network required when building this package); Lumina is fetched
-# here so download-thirdparty.sh handles mirror/retries before the build starts.
-PAIMON_CPP_DOWNLOAD="https://archive.apache.org/dist/paimon/paimon-cpp-0.4.0/apache-paimon-cpp-0.4.0-src.tgz"
-PAIMON_CPP_NAME="apache-paimon-cpp-0.4.0-src.tgz"
-PAIMON_CPP_SOURCE="paimon-cpp-0.4.0"
-PAIMON_CPP_MD5SUM="f62b384ccb9ad325acf5f248c2fe7877"
-
-# Prebuilt Lumina package for paimon-cpp (PAIMON_ENABLE_LUMINA=ON). Keep in sync
-# with paimon-cpp's third_party/versions.txt; passed to paimon-cpp via
-# PAIMON_LUMINA_URL without unpacking here.
-PAIMON_LUMINA_DOWNLOAD="https://paimon-cpp.oss-cn-beijing.aliyuncs.com/thirdparty/lumina/lumina_release-0.4.0.tar.gz"
-PAIMON_LUMINA_NAME="lumina_release-0.4.0.tar.gz"
-PAIMON_LUMINA_SOURCE=""
-PAIMON_LUMINA_MD5SUM="7a4800db31f6e58eb6f0f36bc404a187"
-
 # nsjail, the sandbox a deployment can launch Python UDF workers under (see the
 # PyWorkerManager launch hook in be/src/exprs/udf/python/env.h)
 NSJAIL_DOWNLOAD="https://github.com/google/nsjail/archive/refs/tags/3.6.tar.gz"
@@ -585,18 +575,7 @@ TP_ARCHIVES="CLUCENE LIBEVENT OPENSSL THRIFT PROTOBUF GFLAGS GLOG GTEST RAPIDJSO
             JEMALLOC CCTZ FMT RYU BREAK_PAD HADOOPSRC JDK RAGEL HYPERSCAN MARIADB JINDOSDK AWS_SDK_CPP VPACK OPENTELEMETRY \
             BENCHMARK FAST_FLOAT STARCACHE STREAMVBYTE JANSSON AVRO SERDES GCS_CONNECTOR LZO2 DATASKETCHES \
             FIU LIBDEFLATE LLVM ABSL CARES GRPC SIMDUTF TENANN POCO ICU XSIMD LIBXML2 AZURE LIBDIVIDE PPROF FLAMEGRAPH XXHASH \
-            BLAKE3 BENCHGEN PAIMON_CPP PAIMON_LUMINA LIBNL KAFEL NSJAIL PROMETHEUS_CPP CRC32C NLOHMANN_JSON GOOGLE_CLOUD_CPP"
-
-# Prebuilt Lance packages use the CentOS7 glibc floor for newer Linux distributions too.
-LANCE_SUPPORTED=0
-if [[ "$(uname -s)" == "Linux" ]]; then
-    lance_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
-    if [[ "${lance_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] && \
-            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17) )); then
-        LANCE_SUPPORTED=1
-        TP_ARCHIVES="${TP_ARCHIVES} LANCE"
-    fi
-fi
+            BLAKE3 BENCHGEN PAIMON_CPP LANCE LIBNL KAFEL NSJAIL PROMETHEUS_CPP CRC32C NLOHMANN_JSON GOOGLE_CLOUD_CPP"
 
 # The official wasmtime C API packages (x86_64 and aarch64) need only the CentOS7 glibc floor:
 # the symbols newer than glibc 2.17 that they use (statx, getrandom) are weak, with fallbacks.

@@ -11,9 +11,9 @@
 -- the uninitialized NULL slots may happen to hold benign values and the cast won't throw even
 -- without the fix.
 
-create external catalog hive_dict_null_${uuid0} PROPERTIES ("type"="hive", "hive.metastore.uris"="${hive_metastore_uris}");
+function: create_catalog("hive_dict_null_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
 set catalog hive_dict_null_${uuid0};
-create database hive_db_${uuid0};
+function: create_hive_database("hive_db_${uuid0}")
 use hive_db_${uuid0};
 
 -- Source: low cardinality (-> dictionary encoded) BIGINT with ~95% scattered NULLs
@@ -37,12 +37,11 @@ select count(*), count(val_col), min(val_col), max(val_col) from dst_${uuid0};
 -- explicit narrowing cast over the same data
 select count(cast(val_col as int)) from hive_dict_null_${uuid0}.hive_db_${uuid0}.src_${uuid0};
 
+CLEANUP {
 set sql_mode='';
-drop table dst_${uuid0} force;
-drop database db_${uuid0};
-set catalog hive_dict_null_${uuid0};
-use hive_db_${uuid0};
-drop table src_${uuid0} force;
-drop database hive_db_${uuid0};
-drop catalog hive_dict_null_${uuid0};
 set catalog default_catalog;
+drop database if exists default_catalog.db_${uuid0} force;
+drop table if exists hive_dict_null_${uuid0}.hive_db_${uuid0}.src_${uuid0} force;
+drop database if exists hive_dict_null_${uuid0}.hive_db_${uuid0} force;
+drop catalog if exists hive_dict_null_${uuid0};
+} END CLEANUP
