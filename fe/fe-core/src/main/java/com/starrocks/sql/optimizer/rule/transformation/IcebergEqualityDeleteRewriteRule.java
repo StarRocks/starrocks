@@ -156,7 +156,7 @@ public class IcebergEqualityDeleteRewriteRule extends TransformationRule {
                 .collect(Collectors.toList());
         // The scans split from this one share a planned file queue through the MOR id. The table id cannot serve as
         // the MOR id: the references of an inlined CTE scan the same table object and must not share a queue.
-        long morId = ConnectorTableId.CONNECTOR_ID_GENERATOR.getNextId().asLong();
+        long morId = ConnectorTableId.CONNECTOR_ID_GENERATOR.getNextId().asInt();
         IcebergTableMORParams icebergTableFullMorParams = new IcebergTableMORParams(morId, tableFullMorParams);
 
         scanOperator.setMORParam(IcebergMORParams.DATA_FILE_WITHOUT_EQ_DELETE);

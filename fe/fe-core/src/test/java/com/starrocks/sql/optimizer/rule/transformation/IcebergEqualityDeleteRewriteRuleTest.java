@@ -42,6 +42,7 @@ import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -277,11 +278,12 @@ public class IcebergEqualityDeleteRewriteRuleTest {
         Mockito.when(nativeTable.specs()).thenReturn(Map.of(0, byP));
         Mockito.when(nativeTable.properties()).thenReturn(Map.of());
         return new IcebergTable(1, "tb", "catalog", "resource", "db", "tb", "",
-                IcebergApiConverter.toFullSchemas(schema, nativeTable), nativeTable, Map.of());
+                List.of(new Column("id", Type.INT, true), new Column("p", Type.INT, true),
+                        new Column("v", Type.INT, true)), nativeTable, Map.of());
     }
 
     // returns the union that replaces the scan
-    private static OptExpression rewriteScanSelectingV(ConnectContext connectContext, IcebergTable table) {
+    private static OptExpression rewriteScanSelectingV(IcebergTable table) {
         ColumnRefFactory factory = new ColumnRefFactory();
         Map<ColumnRefOperator, Column> colRefToColumn = new LinkedHashMap<>();
         Map<Column, ColumnRefOperator> columnToColRef = new HashMap<>();
@@ -293,11 +295,11 @@ public class IcebergEqualityDeleteRewriteRuleTest {
             columnToColRef.put(column, ref);
         }
         LogicalIcebergScanOperator scan = new LogicalIcebergScanOperator(table, colRefToColumn,
-                columnToColRef, -1, null, TvrTableSnapshot.of(Optional.of(1L)));
+                columnToColRef, -1, null);
         scan.setDeleteSchemas(Set.of(IcebergDeleteSchema.of(List.of(1), 0)));
 
         List<OptExpression> result = new IcebergEqualityDeleteRewriteRule().transform(
-                OptExpression.create(scan), OptimizerFactory.mockContext(connectContext, factory));
+                OptExpression.create(scan), OptimizerFactory.mockContext(factory));
         return result.get(0);
     }
 
@@ -309,8 +311,8 @@ public class IcebergEqualityDeleteRewriteRuleTest {
                 Types.NestedField.optional(1, "id", Types.IntegerType.get()),
                 Types.NestedField.optional(2, "p", Types.IntegerType.get()),
                 Types.NestedField.optional(3, "v", Types.IntegerType.get())));
-        long firstMorId = sharedMorId(rewriteScanSelectingV(new ConnectContext(), table));
-        long secondMorId = sharedMorId(rewriteScanSelectingV(new ConnectContext(), table));
+        long firstMorId = sharedMorId(rewriteScanSelectingV(table));
+        long secondMorId = sharedMorId(rewriteScanSelectingV(table));
         Assertions.assertNotEquals(firstMorId, secondMorId);
     }
 
