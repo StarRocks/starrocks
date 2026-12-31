@@ -370,10 +370,7 @@ drop database iceberg_merge_part_${uuid0}.iceberg_merge_part_db_${uuid0};
 set catalog default_catalog;
 drop catalog iceberg_merge_part_${uuid0};
 
-<<<<<<< HEAD
 shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_merge_into_partitioned/${uuid0} >/dev/null || echo "exit 0" >/dev/null
-=======
-shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_merge_into_partitioned/${uuid0} >/dev/null || echo "exit 0" >/dev/null
 
 -- name: test_iceberg_v2_row_delta_shuffle_by_file
 -- V2 UPDATE / MERGE INTO of a partitioned table with iceberg_row_delta_salt_buckets above 1: the rows of a partition
@@ -383,7 +380,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_merge_into_partitioned
 function: create_catalog("iceberg_v2_file_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
 
 create database iceberg_v2_file_${uuid0}.db_${uuid0} properties (
-    "location" = "${storage_root}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/db_${uuid0}"
+    "location" = "oss://${oss_bucket}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/db_${uuid0}"
 );
 use iceberg_v2_file_${uuid0}.db_${uuid0};
 
@@ -443,6 +440,5 @@ drop table if exists iceberg_v2_file_${uuid0}.db_${uuid0}.t force;
 drop database if exists iceberg_v2_file_${uuid0}.db_${uuid0} force;
 set catalog default_catalog;
 drop catalog if exists iceberg_v2_file_${uuid0};
-shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/ > /dev/null
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/ > /dev/null
 } END CLEANUP
->>>>>>> ad327c0 ([Enhancement] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#89038))
