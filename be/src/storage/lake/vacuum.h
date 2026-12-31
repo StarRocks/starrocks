@@ -40,6 +40,10 @@ void delete_tablets(TabletManager* tablet_mgr, const DeleteTabletRequest& reques
 
 void delete_txn_log(TabletManager* tablet_mgr, const DeleteTxnLogRequest& request, DeleteTxnLogResponse* response);
 
+// Returns Status::Cancelled once the process is exiting. The exit waits for the running vacuum and delete_tablet tasks,
+// so they check this between reads of remote metadata.
+Status check_vacuum_process_exit();
+
 // Deleted paths may use another tablet's root as an anchor. Also evict the owning tablet's cache key.
 void erase_tablet_metadata_from_metacache(TabletManager* tablet_mgr, const std::vector<std::string>& metafiles);
 

@@ -1310,8 +1310,9 @@ public class StarMgrMetaSyncerTest {
         shards.add(222L);
         shards.add(333L);
         shards.add(555L);
-        Assertions.assertTrue(starMgrMetaSyncer.syncTableMetaInternal(db, (OlapTable) table, true));
-        Assertions.assertEquals(3, shards.size());
+        // no node can delete the data, so the shard stays for the next round
+        Assertions.assertFalse(starMgrMetaSyncer.syncTableMetaInternal(db, (OlapTable) table, true));
+        Assertions.assertEquals(4, shards.size());
 
         // test aggregator
         new MockUp<LakeAggregator>() {
@@ -1328,8 +1329,8 @@ public class StarMgrMetaSyncerTest {
         shards.add(555L);
         OlapTable olapTable = (OlapTable) table;
         olapTable.setFileBundling(true);
-        Assertions.assertTrue(starMgrMetaSyncer.syncTableMetaInternal(db, olapTable, true));
-        Assertions.assertEquals(3, shards.size());
+        Assertions.assertFalse(starMgrMetaSyncer.syncTableMetaInternal(db, olapTable, true));
+        Assertions.assertEquals(4, shards.size());
 
         shards.clear();
         shards.add(111L);
@@ -1359,6 +1360,129 @@ public class StarMgrMetaSyncerTest {
         Assertions.assertEquals(4, shards.size());
 
         table.setId(oldTblId);
+    }
+
+    @Test
+    public void testSyncTableMetaKeepsShardsWhoseDataIsNotDeleted() throws Exception {
+        long dbId = 100L;
+        long tableId = 1000L;
+        long computeNodeId = 10001L;
+        ComputeNode computeNode = new ComputeNode(computeNodeId, "127.0.0.1", 9060);
+
+        MaterializedIndex index = new MaterializedIndex();
+        index.setShardGroupId(200L);
+        index.getTablets().add(new LakeTablet(10));
+        DistributionInfo distributionInfo = new HashDistributionInfo();
+        Partition partition = new Partition(101, 201, "p", index, distributionInfo);
+        OlapTable table = new LakeTable(tableId, "lake_table", new ArrayList<>(), KeysType.DUP_KEYS,
+                new PartitionInfo(PartitionType.RANGE), distributionInfo);
+        table.addPartition(partition);
+        Database db = new Database(dbId, "db");
+
+        new Expectations(localMetastore) {
+            {
+                localMetastore.getTable(dbId, tableId);
+                minTimes = 0;
+                result = table;
+
+                localMetastore.getAllPartitionsIncludeRecycleBin(table);
+                minTimes = 0;
+                result = Lists.newArrayList(partition);
+            }
+        };
+
+        // 10 is still used by the table, 11 and 12 are left over
+        Set<Long> shards = new HashSet<>(Lists.newArrayList(10L, 11L, 12L));
+        new MockUp<StarOSAgent>() {
+            @Mock
+            public List<Long> listShard(long groupId) {
+                return new ArrayList<>(shards);
+            }
+
+            @Mock
+            public Map<Long, List<Long>> getAllNodeIdsByShards(List<Long> shardIds, long workerGroupId) {
+                return shardIds.stream().collect(Collectors.toMap(id -> id, id -> Lists.newArrayList(computeNodeId)));
+            }
+
+            @Mock
+            public void deleteShards(Set<Long> shardIds) {
+                shards.removeAll(shardIds);
+            }
+        };
+        new MockUp<SystemInfoService>() {
+            @Mock
+            public ComputeNode getBackendOrComputeNode(long nodeId) {
+                return computeNode;
+            }
+        };
+        new MockUp<BrpcProxy>() {
+            @Mock
+            public LakeService getLakeService(String host, int port) {
+                return new PseudoBackend.PseudoLakeService();
+            }
+        };
+        List<Set<Long>> requests = new ArrayList<>();
+        List<Future<DeleteTabletResponse>> responses = new ArrayList<>();
+        new MockUp<PseudoBackend.PseudoLakeService>() {
+            @Mock
+            Future<DeleteTabletResponse> deleteTablet(DeleteTabletRequest request) {
+                requests.add(new HashSet<>(request.tabletIds));
+                return responses.remove(0);
+            }
+        };
+
+        // The node is exiting and stops the deletion
+        DeleteTabletResponse cancelled = new DeleteTabletResponse();
+        cancelled.status = new StatusPB();
+        cancelled.status.statusCode = TStatusCode.CANCELLED.getValue();
+        cancelled.failedTablets = Lists.newArrayList(11L, 12L);
+        responses.add(CompletableFuture.completedFuture(cancelled));
+        Assertions.assertFalse(starMgrMetaSyncer.syncTableMetaInternal(db, table, true));
+        Assertions.assertEquals(Set.of(10L, 11L, 12L), shards);
+
+        // The node is killed before it answers
+        responses.add(CompletableFuture.failedFuture(new RpcException("127.0.0.1", "connection closed")));
+        Assertions.assertFalse(starMgrMetaSyncer.syncTableMetaInternal(db, table, true));
+        Assertions.assertEquals(Set.of(10L, 11L, 12L), shards);
+
+        // Only one of the tablets is deleted
+        DeleteTabletResponse partial = new DeleteTabletResponse();
+        partial.status = new StatusPB();
+        partial.status.statusCode = TStatusCode.INTERNAL_ERROR.getValue();
+        partial.failedTablets = Lists.newArrayList(12L);
+        responses.add(CompletableFuture.completedFuture(partial));
+        Assertions.assertTrue(starMgrMetaSyncer.syncTableMetaInternal(db, table, true));
+        Assertions.assertEquals(Set.of(10L, 12L), shards);
+
+        // The next round sends the rest again
+        DeleteTabletResponse ok = new DeleteTabletResponse();
+        ok.status = new StatusPB();
+        ok.status.statusCode = TStatusCode.OK.getValue();
+        responses.add(CompletableFuture.completedFuture(ok));
+        Assertions.assertTrue(starMgrMetaSyncer.syncTableMetaInternal(db, table, true));
+        Assertions.assertEquals(Set.of(10L), shards);
+        Assertions.assertEquals(
+                List.of(Set.of(11L, 12L), Set.of(11L, 12L), Set.of(11L, 12L), Set.of(12L)), requests);
+
+        // The config allows to delete the shard although its data is not deleted
+        shards.add(11L);
+        cancelled.failedTablets = Lists.newArrayList(11L);
+        responses.add(CompletableFuture.completedFuture(cancelled));
+        boolean oldValue = Config.meta_sync_force_delete_shard_meta;
+        Config.meta_sync_force_delete_shard_meta = true;
+        try {
+            Assertions.assertTrue(starMgrMetaSyncer.syncTableMetaInternal(db, table, true));
+        } finally {
+            Config.meta_sync_force_delete_shard_meta = oldValue;
+        }
+        Assertions.assertEquals(Set.of(10L), shards);
+        Assertions.assertEquals(5, requests.size());
+
+        // Without deleting data, the shards go without any request
+        shards.add(12L);
+        Assertions.assertTrue(starMgrMetaSyncer.syncTableMetaInternal(db, table, false));
+        Assertions.assertEquals(Set.of(10L), shards);
+        Assertions.assertEquals(5, requests.size());
     }
 
     @Test
