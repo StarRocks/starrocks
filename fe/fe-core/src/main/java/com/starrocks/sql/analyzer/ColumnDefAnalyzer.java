@@ -70,13 +70,14 @@ public class ColumnDefAnalyzer {
     }
 
     static void validateNativeGeoColumn(ColumnDef column, boolean internalOlap, KeysType keysType,
-                                        boolean allowAggregateKeys) {
+                                        boolean allowAggregateOrUniqueKeys) {
         if (!internalOlap) {
             throw new SemanticException("Native GEO columns require an internal OLAP table", column.getPos());
         }
-        if (keysType != KeysType.DUP_KEYS && (!allowAggregateKeys || keysType != KeysType.AGG_KEYS)) {
-            throw new SemanticException(allowAggregateKeys
-                    ? "Native GEO columns require a DUPLICATE KEY or AGGREGATE KEY table"
+        if (keysType != KeysType.DUP_KEYS
+                && (!allowAggregateOrUniqueKeys || (keysType != KeysType.AGG_KEYS && keysType != KeysType.UNIQUE_KEYS))) {
+            throw new SemanticException(allowAggregateOrUniqueKeys
+                    ? "Native GEO columns require a DUPLICATE KEY, AGGREGATE KEY, or UNIQUE KEY table"
                     : "Native GEO columns require a DUPLICATE KEY table", column.getPos());
         }
         if (column.isGeneratedColumn()) {
