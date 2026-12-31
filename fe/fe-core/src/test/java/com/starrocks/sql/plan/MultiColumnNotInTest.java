@@ -68,4 +68,16 @@ public class MultiColumnNotInTest extends PlanTestBase {
         assertContains(plan, "join op: LEFT SEMI JOIN");
         assertNotContains(plan, "other join predicates");
     }
+
+    @Test
+    public void testOnlyNullAwareKeyConjuncts() throws Exception {
+        String field = "only_null_aware_key_conjuncts:true";
+        assertContains(getThriftPlan("select * from nn_l where (k, b) not in (select k, b from nn_r)"), field);
+        // the correlated predicate is another condition
+        assertNotContains(getThriftPlan("select * from nn_l where (k, b) not in " +
+                "(select k, b from nn_r where nn_r.n = nn_l.n)"), field);
+        assertNotContains(getThriftPlan("select * from nn_l where (k, n) not in (select k, n from nn_r)"), field);
+        assertNotContains(getThriftPlan("select * from nn_l where b not in (select b from nn_r where nn_r.n = nn_l.n)"),
+                field);
+    }
 }

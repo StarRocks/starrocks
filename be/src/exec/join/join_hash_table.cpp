@@ -388,6 +388,10 @@ Status JoinHashTable::build(RuntimeState* state, bool allow_build_empty_table) {
     _hash_map->build_prepare(state);
     _hash_map->probe_prepare(state);
     _hash_map->build(state);
+    if (_table_items->join_type == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN && _table_items->with_other_conjunct &&
+        !_is_empty_map && join_key_count > 1 && join_key_count <= NullAwareKeyIndex::MAX_KEYS) {
+        _table_items->null_aware_key_index = std::make_shared<NullAwareKeyIndex>(*_table_items);
+    }
     FAIL_POINT_TRIGGER_EXECUTE(hash_join_build_bad_alloc, { throw std::bad_alloc(); });
     defer.cancel();
 
@@ -433,6 +437,7 @@ void JoinHashTable::create(const HashTableParam& param) {
 
     _table_items->build_chunk = std::make_shared<Chunk>();
     _table_items->with_other_conjunct = param.with_other_conjunct;
+    _table_items->only_null_aware_key_conjuncts = param.only_null_aware_key_conjuncts;
     _table_items->join_type = param.join_type;
     _table_items->enable_late_materialization = param.enable_late_materialization;
     _table_items->asof_join_condition_desc = param.asof_join_condition_desc;

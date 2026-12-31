@@ -131,3 +131,71 @@ select k,b from mix_o_${uuid0} where (k,b) not in (select 1,y from mix_i_${uuid0
 4	4
 5	5
 -- !result
+CREATE TABLE big_o_${uuid0} (k INT NOT NULL, a INT, b INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE big_i_${uuid0} (k INT NOT NULL, a INT, b INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO big_o_${uuid0} SELECT x, if(x % 100 = 0, NULL, x), if(x % 101 = 0, NULL, x % 7) FROM TABLE(generate_series(1, 20000)) t(x);
+-- result:
+-- !result
+INSERT INTO big_i_${uuid0} SELECT x, x, x % 7 FROM TABLE(generate_series(1, 10000)) t(x);
+-- result:
+-- !result
+select count(*), sum(k) from big_o_${uuid0} where (a,b) not in (select a,b from big_i_${uuid0});
+-- result:
+9900	148500000
+-- !result
+select count(*), sum(k) from big_o_${uuid0} o where (a,b) not in (select a,b from big_i_${uuid0} i where i.k <> o.k);
+-- result:
+19800	198000000
+-- !result
+select count(*), sum(k) from big_o_${uuid0} o where a not in (select a from big_i_${uuid0} i where i.k <> o.k + 1);
+-- result:
+9900	148500000
+-- !result
+INSERT INTO big_i_${uuid0} SELECT 0, if(x % 2 = 0, NULL, 15000), if(x % 2 = 0, 3, NULL) FROM TABLE(generate_series(1, 10000)) t(x);
+-- result:
+-- !result
+INSERT INTO big_i_${uuid0} SELECT 0, 15001, 0 FROM TABLE(generate_series(1, 10000)) t(x);
+-- result:
+-- !result
+select count(*), sum(k) from big_o_${uuid0} where (a,b) not in (select a,b from big_i_${uuid0});
+-- result:
+8401	126006655
+-- !result
+select count(*), sum(k) from big_o_${uuid0} o where (a,b) not in (select a,b from big_i_${uuid0} i where i.k <> o.k);
+-- result:
+16802	168006726
+-- !result
+CREATE TABLE dict_o_${uuid0} (k INT NOT NULL, b VARCHAR(10)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE dict_i_${uuid0} (k INT NOT NULL, b VARCHAR(10)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO dict_o_${uuid0} VALUES (1,'1'),(2,'2'),(3,NULL),(4,'1');
+-- result:
+-- !result
+INSERT INTO dict_i_${uuid0} VALUES (1,'1'),(2,NULL),(3,'3'),(4,'2');
+-- result:
+-- !result
+function: wait_global_dict_ready('b', 'dict_o_${uuid0}')
+-- result:
+
+-- !result
+function: wait_global_dict_ready('b', 'dict_i_${uuid0}')
+-- result:
+
+-- !result
+select k,b from dict_o_${uuid0} where k not in (select k from dict_i_${uuid0} i where i.b = dict_o_${uuid0}.b) order by k;
+-- result:
+2	2
+3	None
+4	1
+-- !result
+select k,b from dict_o_${uuid0} where (k,b) not in (select k,b from dict_i_${uuid0}) order by k;
+-- result:
+4	1
+-- !result
