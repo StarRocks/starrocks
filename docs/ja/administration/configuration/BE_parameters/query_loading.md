@@ -1512,6 +1512,42 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: チャンク割り当てに匿名mmap (`MAP_ANONYMOUS | MAP_PRIVATE`) を使用するかどうか。有効にすると、多くのVMマッピングが作成されます。`vm.max_map_count` (例: `echo 262144 > /proc/sys/vm/max_map_count`) を増やし、大きな`chunk_reserved_bytes_limit`を設定する必要があります。そうしないと、頻繁なマップ/アンマップ操作により深刻なパフォーマンス低下が発生します。
 - 導入バージョン: v3.2.0
 
+### wasm_udf_call_timeout_ms
+
+- デフォルト: 300000
+- タイプ: Int
+- 単位: ミリ秒
+- 変更可能: はい
+- 説明: [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) の 1 回の呼び出し（1 バッチの行の処理）の最大実行時間。これを超えた呼び出しは中止され、クエリは失敗します。`0` は制限なしを意味します。
+- 導入バージョン: -
+
+### wasm_udf_compile_thread_num
+
+- デフォルト: 2
+- タイプ: Int
+- 単位: -
+- 変更可能: いいえ
+- 説明: BE が同時にコンパイルできる [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) モジュールの数。まだコンパイルされていないモジュールを呼び出すクエリは、コンパイルの完了を待ってから実行を開始します。各モジュールの関数は、さらにそれ専用のスレッドで並列にコンパイルされます。
+- 導入バージョン: -
+
+### wasm_udf_max_memory_mb
+
+- デフォルト: 1024
+- タイプ: Int
+- 単位: MB
+- 変更可能: はい
+- 説明: [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) の 1 つのインスタンスが使用できる最大メモリ。WebAssembly UDF を評価する各パイプラインドライバーは、それぞれ専用のインスタンスを使用します。UDF がこれ以上のメモリを必要とすると、クエリは失敗します。変更はその後に作成されるインスタンスに適用されます。
+- 導入バージョン: -
+
+### wasm_udf_module_cache_mb
+
+- デフォルト: 1024
+- タイプ: Int
+- 単位: MB
+- 変更可能: はい
+- 説明: BE が後続のクエリのためにメモリに保持する [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) モジュールのコンパイル結果のサイズ。キャッシュがいっぱいになると、最も長く使用されていないモジュールが破棄されます。実行中のクエリが使用しているモジュールは、クエリが終了するまで保持されます。
+- 導入バージョン: -
+
 ### write_buffer_size
 
 - デフォルト: 104857600
