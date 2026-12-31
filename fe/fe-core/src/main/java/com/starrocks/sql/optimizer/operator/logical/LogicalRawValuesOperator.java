@@ -43,11 +43,11 @@ import java.util.stream.Collectors;
  * where N is large (hundreds or thousands of values).
  */
 public class LogicalRawValuesOperator extends LogicalOperator {
-    private final List<ColumnRefOperator> columnRefSet;
-    private final Type constantType;
-    private final String rawText;
-    private final List<Object> rawConstantList;
-    private final int constantCount;
+    private List<ColumnRefOperator> columnRefSet;
+    private Type constantType;
+    private String rawText;
+    private List<Object> rawConstantList;
+    private int constantCount;
 
     public LogicalRawValuesOperator(List<ColumnRefOperator> columnRefSet,
                                     Type constantType,
@@ -60,6 +60,10 @@ public class LogicalRawValuesOperator extends LogicalOperator {
         this.rawText = rawText;
         this.rawConstantList = rawConstantList;
         this.constantCount = constantCount;
+    }
+
+    private LogicalRawValuesOperator() {
+        super(OperatorType.LOGICAL_RAW_VALUES);
     }
 
     public List<ColumnRefOperator> getColumnRefSet() {
@@ -135,5 +139,27 @@ public class LogicalRawValuesOperator extends LogicalOperator {
         return String.format("LogicalRawValues{constantType=%s, count=%d, sample=%s}",
                 constantType, constantCount, rawText.length() > 50 ?
                 rawText.substring(0, 47) + "..." : rawConstantList);
+    }
+
+    public static class Builder
+            extends LogicalOperator.Builder<LogicalRawValuesOperator, LogicalRawValuesOperator.Builder> {
+
+        @Override
+        protected LogicalRawValuesOperator newInstance() {
+            return new LogicalRawValuesOperator();
+        }
+
+        @Override
+        public Builder withOperator(LogicalRawValuesOperator rawValuesOperator) {
+            super.withOperator(rawValuesOperator);
+
+            // The constants are shared rather than copied: the list can be very long, and it is never modified.
+            builder.columnRefSet = rawValuesOperator.columnRefSet;
+            builder.constantType = rawValuesOperator.constantType;
+            builder.rawText = rawValuesOperator.rawText;
+            builder.rawConstantList = rawValuesOperator.rawConstantList;
+            builder.constantCount = rawValuesOperator.constantCount;
+            return this;
+        }
     }
 }
