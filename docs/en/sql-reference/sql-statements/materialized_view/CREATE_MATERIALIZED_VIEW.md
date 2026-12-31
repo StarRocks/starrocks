@@ -493,6 +493,8 @@ Properties of the asynchronous materialized view. You can modify the properties 
 
 The query statement to create the asynchronous materialized view. From v3.1.6 onwards, StarRocks supports creating asynchronous materialized views with Common Table Expression (CTE).
 
+The query statement cannot name the tablets or replicas to read from a table, that is, a table in it cannot be followed by `TABLET (...)` or `REPLICA (...)`. This also applies to the views that the query statement reads. To materialize only a part of a base table, filter the rows with a WHERE clause.
+
 ### Query an asynchronous materialized view
 
 An asynchronous materialized view is a physical table. You can operate it as any regular table **except that you cannot directly load data into an asynchronous materialized view**.
