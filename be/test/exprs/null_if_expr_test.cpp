@@ -22,6 +22,7 @@
 #include "exprs/condition_expr.h"
 #include "exprs/expr_factory.h"
 #include "exprs/mock_vectorized_expr.h"
+#include "types/json_value.h"
 
 namespace starrocks {
 
@@ -83,6 +84,38 @@ TEST_F(VectorizedNullIfExprTest, nullIfArray) {
         ASSERT_TRUE(!ptr->is_null(1));
         ASSERT_TRUE(!ptr->is_null(2));
     }
+}
+
+TEST_F(VectorizedNullIfExprTest, nullIfJson) {
+    const TypeDescriptor desc(TYPE_JSON);
+    expr_node.type = desc.to_thrift();
+    auto make = [&](const std::vector<const char*>& docs) {
+        auto column = ColumnHelper::create_column(desc, true);
+        for (const char* doc : docs) {
+            if (doc == nullptr) {
+                column->append_nulls(1);
+            } else {
+                JsonValue value = JsonValue::parse(doc).value();
+                column->append_datum(Datum(&value));
+            }
+        }
+        return column;
+    };
+    std::unique_ptr<Expr> expr(VectorizedConditionExprFactory::create_null_if_expr(expr_node));
+    MockExpr lhs(desc, make({"1", R"({"x": 1})", R"("a")", nullptr, R"({"y": 2})"}));
+    MockExpr rhs(desc, make({"1", R"({"x": 1})", R"("b")", "1", nullptr}));
+    expr->_children.emplace_back(&lhs);
+    expr->_children.emplace_back(&rhs);
+
+    ColumnPtr result = expr->evaluate(nullptr, nullptr);
+    ASSERT_EQ(5, result->size());
+    EXPECT_TRUE(result->is_null(0));
+    EXPECT_TRUE(result->is_null(1));
+    ASSERT_FALSE(result->is_null(2));
+    EXPECT_EQ(R"("a")", result->get(2).get_json()->to_string().value());
+    EXPECT_TRUE(result->is_null(3));
+    ASSERT_FALSE(result->is_null(4));
+    EXPECT_EQ(R"({"y": 2})", result->get(4).get_json()->to_string().value());
 }
 
 TEST_F(VectorizedNullIfExprTest, nullIfEquals) {
