@@ -232,6 +232,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CloneOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil;
@@ -4738,6 +4739,22 @@ public class PlanFragmentBuilder {
             return commonSubExprMap;
         }
 
+        /**
+         * (a, b) NOT IN (select x, y ...): a row of the subquery removes the outer row if no comparison is false for it.
+         * With a NULL in any key, BE pairs the row with all rows of the other side, so the other keys of the pair have
+         * not been compared. They are checked again here, including the keys that cannot be NULL.
+         * <p>
+         * This is done after the join keys are fixed: in the ON predicate of the join, the condition of a key that cannot
+         * be NULL is the key itself.
+         */
+        private List<ScalarOperator> getNullAwareKeyConditions(List<ScalarOperator> keys) {
+            if (keys.size() < 2 || keys.stream().noneMatch(ScalarOperator::isNullable)) {
+                return List.of();
+            }
+            return keys.stream().map(key -> key.isNullable() ?
+                    Utils.compoundOr(key, new IsNullPredicateOperator(false, key)) : key).toList();
+        }
+
         private JoinExprInfo buildJoinExpr(OptExpression optExpr, ExecPlan context) {
             ScalarOperator onPredicate;
             JoinOperator joinType;
@@ -4769,6 +4786,9 @@ public class PlanFragmentBuilder {
 
             // other join predicates
             List<ScalarOperator> otherJoin = Utils.extractConjuncts(joinOnSplitPredicates.otherOnPredicate());
+            if (joinType.isNullAwareLeftAntiJoin()) {
+                otherJoin.addAll(getNullAwareKeyConditions(eqOnPredicates));
+            }
             List<Expr> otherJoinConjuncts = otherJoin.stream().map(e -> ScalarOperatorToExpr.buildExecExpression(e,
                             new ScalarOperatorToExpr.FormatterContext(context.getColRefToExpr())))
                     .collect(Collectors.toList());
