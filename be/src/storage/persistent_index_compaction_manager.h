@@ -41,6 +41,9 @@ public:
     void mark_running(int64_t tablet_id, DataDir* data_dir);
     // Mark tablet is no running and decrease disk concurrency
     void unmark_running(int64_t tablet_id, DataDir* data_dir);
+    // Max threads of the pool for the current pindex_major_compaction_num_threads: 0 or a negative value means twice the
+    // number of stores. Used both at startup and when the config is changed online.
+    static int calc_max_threads();
     // change the thread pool thread count
     Status update_max_threads(int max_threads);
     // Call pick algo function, and refresh ready tablet queue

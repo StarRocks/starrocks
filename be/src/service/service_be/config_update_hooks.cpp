@@ -343,8 +343,7 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
         PersistentIndexCompactionManager* mgr =
                 StorageEngine::instance()->update_manager()->get_pindex_compaction_mgr();
         if (mgr != nullptr) {
-            const int max_pk_index_compaction_thread_cnt = std::max(1, config::pindex_major_compaction_num_threads);
-            return mgr->update_max_threads(max_pk_index_compaction_thread_cnt);
+            return mgr->update_max_threads(PersistentIndexCompactionManager::calc_max_threads());
         }
         return Status::OK();
     });
@@ -405,8 +404,13 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
                              ->get_thread_pool(TTaskType::PUBLISH_VERSION)
                              ->update_max_threads(
                                      publish_version_max_threads(config::transaction_publish_version_worker_count));
-        Status st2 = runtime_env_ptr->put_aggregate_metadata_thread_pool()->update_max_threads(
-                put_aggregate_metadata_max_threads(config::transaction_publish_version_worker_count));
+        // The put_aggregate_metadata pool only exists in builds with shared-data support.
+        Status st2;
+        auto* put_aggregate_metadata_pool = runtime_env_ptr->put_aggregate_metadata_thread_pool();
+        if (put_aggregate_metadata_pool != nullptr) {
+            st2 = put_aggregate_metadata_pool->update_max_threads(
+                    put_aggregate_metadata_max_threads(config::transaction_publish_version_worker_count));
+        }
         if (!st1.ok() || !st2.ok()) {
             return Status::InvalidArgument("Failed to update transaction_publish_version_worker_count.");
         }
@@ -656,7 +660,7 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
         if (load_channel_mgr == nullptr) {
             return Status::InternalError("LoadChannelMgr is not initialized");
         }
-        return load_channel_mgr->async_rpc_pool()->update_max_threads(config::load_channel_rpc_thread_pool_num);
+        return load_channel_mgr->refresh_async_rpc_pool_threads();
     });
     registry->register_callback("exec_state_report_max_threads", [=]() -> Status {
         LOG(INFO) << "set exec_state_report_max_threads:" << config::exec_state_report_max_threads;
