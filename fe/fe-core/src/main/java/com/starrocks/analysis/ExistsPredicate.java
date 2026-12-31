@@ -56,7 +56,7 @@ public class ExistsPredicate extends Predicate {
     public ExistsPredicate(Subquery subquery, boolean notExists, NodePosition pos) {
         super(pos);
         Preconditions.checkNotNull(subquery);
-        children.add(subquery);
+        children.add(subquery.asExistential());
         this.notExists = notExists;
     }
 
