@@ -17,13 +17,16 @@ package com.starrocks.analysis;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.qe.StmtExecutor;
+import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.utframe.StarRocksAssert;
@@ -33,6 +36,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashSet;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -130,6 +134,25 @@ public class PreparedStmtTest{
         Assertions.assertEquals(false, stmt.getParameters().get(0).equals(stmt.getParameters().get(1)));
         Assertions.assertEquals(false, stmt.getParameters().get(1).equals(stmt.getParameters().get(2)));
         Assertions.assertEquals(false, stmt.getParameters().get(0).equals(stmt.getParameters().get(2)));
+    }
+
+    @Test
+    public void testParametersBindInSourceOrder() {
+        List<String> queries = List.of(
+                "select c0 from t where c0 = ? order by concat(c0, ?) limit 10",
+                "select c0 from t\nwhere c0 = ?\norder by concat(c0, ?)",
+                "select row_number() over (partition by concat(c0, ?) order by concat(c0, ?)) from t",
+                "select group_concat(concat(c0, ?) order by concat(c0, ?)) from t",
+                "select count(*) from t where c0 = ? group by concat(c0, ?)");
+        List<Expr> values = List.of(new StringLiteral("a"), new StringLiteral("b"));
+        for (String query : queries) {
+            String inlined = query.replaceFirst("\\?", "'a'").replaceFirst("\\?", "'b'");
+            String expected = AstToSQLBuilder.toSQL(SqlParser.parseSingleStatement(inlined, SqlModeHelper.MODE_DEFAULT));
+            for (String sql : List.of(query, "PREPARE stmt FROM " + query)) {
+                PrepareStmt stmt = (PrepareStmt) SqlParser.parseSingleStatement(sql, SqlModeHelper.MODE_DEFAULT);
+                assertEquals(expected, AstToSQLBuilder.toSQL(stmt.assignValues(values)), sql);
+            }
+        }
     }
 
     @Test
