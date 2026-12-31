@@ -31,9 +31,6 @@ INSERT INTO default_catalog.geo_unique_observer_${uuid0}.places (id, version, p)
     VALUES (1, 2, ST_GeomFromText('LINESTRING EMPTY', 'EPSG:03857'));
 -- result:
 -- !result
-observer: sync;
--- result:
--- !result
 observer: SELECT version, g IS NULL, HEX(ST_AsBinary(p)), ST_SRID(p)
     FROM default_catalog.geo_unique_observer_${uuid0}.places WHERE id = 1;
 -- result:
