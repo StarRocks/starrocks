@@ -33,6 +33,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/mem_tracker.h"
 #include "storage/chunk_helper.h"
+#include "storage/column_predicate.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
@@ -681,6 +682,129 @@ TEST_F(LakeDataSourceTest, query_use_page_cache_option_governs_lake_scan_page_ca
     EXPECT_FALSE(no_page_cache_state->use_page_cache());
     // Range still allows page cache (fill_data_cache=true, skip_page_cache=false); query option must win.
     EXPECT_FALSE(scan_use_page_cache(no_page_cache_state.get()));
+}
+
+TEST_F(LakeDataSourceTest, get_next_stops_after_cancellation) {
+    // Model cancellation during an already-open read, without timing or another thread. A second read
+    // reaches EOF, so the regression also terminates on an unfixed build.
+    class CancellingIterator final : public ChunkIterator {
+    public:
+        CancellingIterator(Schema schema, RuntimeState* state, OlapReaderStatistics* stats, bool cancel, bool fail)
+                : ChunkIterator(std::move(schema)), _state(state), _stats(stats), _cancel(cancel), _fail(fail) {}
+
+        void close() override { ++closes; }
+        int reads = 0;
+        int closes = 0;
+
+    protected:
+        Status do_get_next(Chunk* chunk) override {
+            if (++reads > 1) return Status::EndOfFile("test iterator exhausted");
+            ++_stats->raw_rows_read;
+            _stats->bytes_read += sizeof(int32_t);
+            if (_cancel) _state->set_is_cancelled(true);
+            if (_fail) return Status::IOError("injected read failure");
+            chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(int32_t{1}));
+            return Status::OK();
+        }
+
+    private:
+        RuntimeState* _state;
+        OlapReaderStatistics* _stats;
+        bool _cancel;
+        bool _fail;
+    };
+
+    auto metadata = *_tablet_metadata;
+    create_rowsets_for_testing(&metadata, 2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+    for (int mode = 0; mode < 4; ++mode) {
+        SCOPED_TRACE(mode);
+        const bool filtered = mode == 0;
+        const bool cancel = mode != 2;
+        const bool fail = mode == 3;
+        pipeline::FragmentContext fragment_ctx;
+        auto state = create_runtime_state();
+        state->set_fragment_ctx(&fragment_ctx);
+        TDescriptorTableBuilder desc_builder;
+        TTupleDescriptorBuilder tuple_builder;
+        TSlotDescriptorBuilder slot_builder;
+        tuple_builder.add_slot(slot_builder.type(TYPE_INT).column_name("c0").column_pos(0).nullable(false).build());
+        tuple_builder.build(&desc_builder);
+        DescriptorTbl* desc = nullptr;
+        ASSERT_OK(DescriptorTbl::create(state.get(), state->obj_pool(), desc_builder.desc_tbl(), &desc,
+                                        config::vector_chunk_size));
+        state->set_desc_tbl(desc);
+        TTableDescriptor table;
+        table.__set_id(0);
+        table.__set_tableType(TTableType::OLAP_TABLE);
+        table.__set_tableName("test_table");
+        table.__set_dbName("test_db");
+        desc->get_tuple_descriptor(0)->set_table_desc(state->obj_pool()->add(new OlapTableDescriptor(table)));
+
+        TLakeScanNode lake_scan_node;
+        lake_scan_node.__set_tuple_id(0);
+        TPlanNode plan;
+        plan.__set_node_id(0);
+        plan.__set_lake_scan_node(lake_scan_node);
+        connector::LakeDataSourceProvider provider(/*scan_node=*/nullptr, plan);
+        provider.set_lake_tablet_manager(_tablet_mgr);
+        TInternalScanRange internal_range;
+        internal_range.__set_tablet_id(metadata.id());
+        internal_range.__set_version(std::to_string(metadata.version()));
+        TScanRange range;
+        range.__set_internal_scan_range(internal_range);
+        ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(metadata.id(), metadata.version()));
+        std::vector<BaseRowsetSharedPtr> rowsets;
+        for (auto& rowset : tablet.get_rowsets()) {
+            rowsets.emplace_back(rowset);
+        }
+        pipeline::ScanMorsel morsel(plan.node_id, range);
+        morsel.set_rowsets(rowsets);
+        RuntimeProfile profile("LakeDataSourceCancellationTest");
+        connector::LakeDataSource source(&provider, range);
+        source.set_runtime_profile(&profile);
+        source.set_morsel(&morsel);
+        CancelableDefer close([&] { source.close(state.get()); });
+        ASSERT_OK(source.open(state.get()));
+
+        // Retain the real reader and its accounting/cleanup while controlling only the returned batches.
+        auto iter = std::make_shared<CancellingIterator>(source._prj_iter->output_schema(), state.get(),
+                                                         source._reader->mutable_stats(), cancel, fail);
+        source._prj_iter = iter;
+        *source._reader->mutable_stats() = OlapReaderStatistics{};
+        std::unique_ptr<ColumnPredicate> predicate(new_column_eq_predicate(get_type_info(TYPE_INT), 0, "0"));
+        if (filtered) {
+            PredicateAndNode root;
+            root.add_child(PredicateColumnNode{predicate.get()});
+            source._non_pushdown_pred_tree = PredicateTree::create(std::move(root));
+            // The predicate was installed after open(), so create its normally lazy counters here.
+            source._expr_filter_timer = ADD_TIMER(&profile, "ExprFilterTime");
+            source._expr_filter_counter = ADD_COUNTER(&profile, "ExprFilterRows", TUnit::UNIT);
+        }
+
+        ChunkPtr chunk;
+        auto status = source.get_next(state.get(), &chunk);
+        if (fail) {
+            EXPECT_TRUE(status.is_io_error()) << status;
+            EXPECT_EQ("injected read failure", status.message());
+        } else if (filtered) {
+            EXPECT_TRUE(status.is_cancelled()) << status;
+            EXPECT_EQ(1, source._expr_filter_counter->value());
+            EXPECT_EQ(0, chunk->num_rows());
+        } else {
+            ASSERT_OK(status);
+            EXPECT_EQ(1, chunk->num_rows());
+            status = source.get_next(state.get(), &chunk);
+            EXPECT_TRUE(cancel ? status.is_cancelled() : status.is_end_of_file()) << status;
+        }
+        EXPECT_EQ(cancel ? 1 : 2, iter->reads);
+        EXPECT_EQ(1, source.raw_rows_read());
+        EXPECT_EQ(sizeof(int32_t), source.num_bytes_read());
+        source.close(state.get());
+        close.cancel();
+        EXPECT_EQ(1, iter->closes);
+        EXPECT_EQ(nullptr, source._reader);
+    }
 }
 
 } // namespace starrocks::lake

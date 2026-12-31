@@ -1938,6 +1938,12 @@ Status SegmentIterator::_read_columns(const Schema& schema, Chunk* chunk, size_t
 
 inline Status SegmentIterator::_read(Chunk* chunk, vector<rowid_t>* rowids, size_t n,
                                      bool predicate_col_late_materialize_read) {
+    // A single output chunk may need many raw batches when predicates reject most rows.
+    // Check before advancing read-ahead or issuing the next read in either materialization mode.
+    if (UNLIKELY(_opts.is_cancelled != nullptr && _opts.is_cancelled->load(std::memory_order_acquire))) {
+        return Status::Cancelled("Cancelled");
+    }
+
     size_t read_num = 0;
     SparseRange<> range;
 
