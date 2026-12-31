@@ -89,13 +89,6 @@ public class AggregateFunctionRollupUtils {
             .put(FunctionSet.ARRAY_AGG, FunctionSet.ARRAY_UNIQUE_AGG)
             .build(); // array_agg is not supported to rollup yet.
 
-    // Functions that rollup function name is different from original function name.
-    public static final Map<String, String> TO_REWRITE_ROLLUP_FUNCTION_MAP = ImmutableMap.<String, String>builder()
-            .put(FunctionSet.COUNT, FunctionSet.SUM)
-            .put(FunctionSet.BITMAP_AGG, FunctionSet.BITMAP_UNION)
-            .put(FunctionSet.ARRAY_AGG_DISTINCT, FunctionSet.ARRAY_UNIQUE_AGG)
-            .build();
-
     /**
      * There is some difference between whether it's a mv union rewrite or not.
      * eg: count(distinct) is not supported to rollup in mv rewrite, but it's safe for mv union rewrite.
@@ -109,7 +102,9 @@ public class AggregateFunctionRollupUtils {
             return REWRITE_ROLLUP_FUNCTION_MAP.get(fn);
         }
 
-        if (aggFunc.isDistinct() && SUPPORTED_DISTINCT_ROLLUP_FUNCTIONS.containsKey(fn)) {
+        // array_agg(distinct a order by b) has more than one child: its rollup would lose the order.
+        if (aggFunc.isDistinct() && aggFunc.getChildren().size() == 1 &&
+                SUPPORTED_DISTINCT_ROLLUP_FUNCTIONS.containsKey(fn)) {
             return SUPPORTED_DISTINCT_ROLLUP_FUNCTIONS.get(fn);
         }
         return null;
@@ -208,7 +203,9 @@ public class AggregateFunctionRollupUtils {
         }
 
         String aggFuncName = aggCall.getFnName();
-        if (TO_REWRITE_ROLLUP_FUNCTION_MAP.containsKey(aggFuncName)) {
+        // array_agg_distinct(x) is parsed as array_agg(distinct x), whose rollup is array_unique_agg too: calling array_agg
+        // on the array column of the MV crashes BE.
+        if (!rollupFuncName.equalsIgnoreCase(aggFuncName)) {
             Type[] argTypes = { targetColumn.getType() };
             Function rollupFn = findArithmeticFunction(argTypes, rollupFuncName);
             if (rollupFn != null) {
