@@ -290,6 +290,7 @@ WITH_CONNECTOR_JDBC=ON
 WITH_CONNECTOR_KUDU=ON
 WITH_CONNECTOR_MYSQL=ON
 WITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE:-OFF}
+WITH_WASM_UDF=${WITH_WASM_UDF:-OFF}
 WITH_CLANG_TIDY=OFF
 WITH_GLIBC_COMPAT=OFF
 WITH_COMPRESS=ON
@@ -464,10 +465,11 @@ if [[ "${BUILD_TYPE}" == "ASAN" && "${WITH_GCOV}" == "ON" ]]; then
     exit 1
 fi
 
-# paimon-cpp and Lance are not supported on macOS
+# paimon-cpp, Lance and WebAssembly UDFs are not supported on macOS
 if starrocks_is_darwin; then
     WITH_PAIMON_CPP=OFF
     WITH_CONNECTOR_LANCE=OFF
+    WITH_WASM_UDF=OFF
 fi
 
 if [[ ${HELP} -eq 1 ]]; then
@@ -515,6 +517,7 @@ echo "Get params:
     THIN_ARCHIVE                -- $THIN_ARCHIVE
     WITH_STARCACHE              -- $WITH_STARCACHE
     WITH_PAIMON_CPP             -- $WITH_PAIMON_CPP
+    WITH_WASM_UDF               -- $WITH_WASM_UDF
     WITH_PCH                    -- $WITH_PCH
     ENABLE_SHARED_DATA          -- $USE_STAROS
     USE_AVX2                    -- $USE_AVX2
@@ -675,6 +678,7 @@ if [ ${BUILD_BE} -eq 1 ] || [ ${BUILD_FORMAT_LIB} -eq 1 ] ; then
                   -DWITH_CONNECTOR_KUDU=${WITH_CONNECTOR_KUDU}            \
                   -DWITH_CONNECTOR_MYSQL=${WITH_CONNECTOR_MYSQL}          \
                   -DWITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE}          \
+                  -DWITH_WASM_UDF=${WITH_WASM_UDF}                        \
                   -DENABLE_MULTI_DYNAMIC_LIBS=${ENABLE_MULTI_DYNAMIC_LIBS}\
                   -DWITH_CLANG_TIDY=${WITH_CLANG_TIDY}                  \
                   -DWITH_GLIBC_COMPAT=${WITH_GLIBC_COMPAT}              \

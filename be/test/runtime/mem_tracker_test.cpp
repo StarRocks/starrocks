@@ -113,6 +113,9 @@ TEST_F(MemTrackerTest, label_type_convert) {
 
     ASSERT_EQ(MemTracker::type_to_label(MemTrackerType::JVM), "jvm");
     ASSERT_EQ(MemTracker::label_to_type("jvm"), MemTrackerType::JVM);
+
+    ASSERT_EQ(MemTracker::type_to_label(MemTrackerType::WASM_UDF), "wasm_udf");
+    ASSERT_EQ(MemTracker::label_to_type("wasm_udf"), MemTrackerType::WASM_UDF);
 }
 
 TEST_F(MemTrackerTest, get_snapshot) {
