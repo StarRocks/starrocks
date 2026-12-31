@@ -1484,19 +1484,17 @@ void test_cast_nan_to_null(int precision, int scale) {
     const ColumnPtr from_column = std::move(data_column);
 
     const auto from_type = TypeDescriptor::from_logical_type(FromType);
-    const auto to_type = TypeDescriptor::from_logical_type(ToType, precision, scale);
-    for (bool check_precision : {false, true}) {
-        ColumnPtr result = cast<FromType>(from_column, from_type, to_type, check_precision);
-        ASSERT_EQ(3, result->size());
-        ASSERT_FALSE(result->is_null(0));
-        ASSERT_TRUE(result->is_null(1));
-        ASSERT_FALSE(result->is_null(2));
+    const auto to_type = TypeDescriptor::create_decimalv3_type(ToType, precision, scale);
+    ColumnPtr result = cast<FromType>(from_column, from_type, to_type);
+    ASSERT_EQ(3, result->size());
+    ASSERT_FALSE(result->is_null(0));
+    ASSERT_TRUE(result->is_null(1));
+    ASSERT_FALSE(result->is_null(2));
 
-        const auto unit = get_scale_factor<RunTimeCppType<ToType>>(scale - 1);
-        const auto* data = ColumnHelper::cast_to_raw<ToType>(ColumnHelper::get_data_column(result.get()));
-        ASSERT_TRUE(data->immutable_data()[0] == unit * 15);
-        ASSERT_TRUE(data->immutable_data()[2] == unit * -25);
-    }
+    const auto unit = get_scale_factor<RunTimeCppType<ToType>>(scale - 1);
+    const auto* data = ColumnHelper::cast_to_raw<ToType>(ColumnHelper::get_data_column(result.get()));
+    ASSERT_TRUE(data->immutable_data()[0] == unit * 15);
+    ASSERT_TRUE(data->immutable_data()[2] == unit * -25);
 }
 
 PARALLEL_TEST(VectorizedDecimalCastExprFloatTest, testCastNaNToDecimal) {
