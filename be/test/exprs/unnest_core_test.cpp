@@ -19,6 +19,7 @@
 #include "column/array_column.h"
 #include "column/column_helper.h"
 #include "column/nullable_column.h"
+#include "exprs/table_function/table_function_factory.h"
 #include "exprs/table_function/unnest.h"
 #include "gen_cpp/Types_types.h"
 #include "runtime/runtime_state.h"
@@ -223,6 +224,17 @@ GROUP_SLOW_TEST_F(UnnestCoreTest, offsets_across_int32_boundary) {
     for (uint32_t i = 1; i < kRowCount; ++i) {
         EXPECT_FALSE(result.columns[0]->is_null(i)) << "row " << i;
         EXPECT_EQ(static_cast<int8_t>(10 + i), data[i]) << "row " << i;
+    }
+}
+
+// Unnest never looks at the element type, so the single-argument form must resolve for every element type the FE
+// accepts, including the NULL element type of [] and [null].
+TEST(UnnestTest, every_element_type_resolves) {
+    const TableFunction* int_unnest = get_table_function("unnest", {TYPE_ARRAY}, {TYPE_INT});
+    ASSERT_NE(nullptr, int_unnest);
+    for (LogicalType type :
+         {TYPE_NULL, TYPE_VARBINARY, TYPE_TIME, TYPE_DECIMAL256, TYPE_HLL, TYPE_OBJECT, TYPE_PERCENTILE}) {
+        EXPECT_EQ(int_unnest, get_table_function("unnest", {TYPE_ARRAY}, {type})) << type_to_string(type);
     }
 }
 
