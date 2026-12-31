@@ -2373,4 +2373,33 @@ TEST_F(AggStateFunctionsTest, test_agg_state_if_null_keeping_aggregate) {
                              {ColumnHelper::create_const_null_column(values->size())}, predicate, "[NULL,NULL,NULL]");
 }
 
+// Only the first argument is materialized by the aggregator, the others may be a constant NULL.
+TEST_F(AggStateFunctionsTest, test_agg_state_if_constant_null_argument) {
+    const TypeDescriptor varbinary_type = TypeDescriptor::create_varbinary_type(64);
+    ColumnPtr doubles = ColumnTestHelper::build_column<double>({10, 20, 30, 40});
+    ColumnPtr nulls = ColumnHelper::create_const_null_column(4);
+    ColumnPtr predicate = build_predicate({1, 1, 0, 0}, {});
+    check_agg_state_if_paths("covar_pop", TYPE_DOUBLE_DESC, {TYPE_DOUBLE_DESC, TYPE_DOUBLE_DESC}, varbinary_type,
+                             {doubles, nulls}, predicate, "NULL");
+}
+
+// The caller turns off throwing on a failed allocation for a function that is not exception safe. It only sees the
+// combinator, which must answer for the function it wraps.
+TEST_F(AggStateFunctionsTest, test_combinators_forward_exception_safety) {
+    auto check = [](const std::string& name, const TypeDescriptor& ret_type, const TypeDescriptor& arg_type,
+                    bool expected) {
+        SCOPED_TRACE(name);
+        AggStateDesc desc(name, ret_type, {arg_type}, true, 7);
+        const AggregateFunction* func = get_aggregate_function(desc);
+        ASSERT_NE(func, nullptr);
+        ASSERT_EQ(expected, func->is_exception_safe());
+        EXPECT_EQ(expected, AggStateIf(desc, func).is_exception_safe());
+        EXPECT_EQ(expected, AggStateUnion(desc, func).is_exception_safe());
+        EXPECT_EQ(expected, AggStateMerge(desc, func).is_exception_safe());
+        EXPECT_EQ(expected, AggStateCombine(desc, func).is_exception_safe());
+    };
+    check("sum", TYPE_BIGINT_DESC, TYPE_BIGINT_DESC, true);
+    check("bitmap_agg", TypeDescriptor(TYPE_OBJECT), TYPE_BIGINT_DESC, false);
+}
+
 } // namespace starrocks
