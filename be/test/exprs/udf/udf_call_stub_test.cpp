@@ -14,6 +14,7 @@
 
 #include "exprs/udf/udf_call_stub.h"
 
+#include <arrow/array.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
 #include <arrow/util/byte_size.h>
@@ -101,6 +102,23 @@ public:
 protected:
     StatusOr<std::shared_ptr<RecordBatch>> do_evaluate(RecordBatch&& batch) override {
         return batch.Slice(0, batch.num_rows() - 1);
+    }
+};
+
+// Answers every call with an Arrow NullArray, in calls of at most 64 bytes of arguments.
+class NullResultArrowFuncCallStub final : public AbstractArrowFuncCallStub {
+public:
+    explicit NullResultArrowFuncCallStub(FunctionContext* ctx) : AbstractArrowFuncCallStub(ctx) {}
+
+    size_t num_calls = 0;
+
+protected:
+    size_t max_batch_bytes() const override { return 64; }
+
+    StatusOr<std::shared_ptr<RecordBatch>> do_evaluate(RecordBatch&& batch) override {
+        ++num_calls;
+        return arrow::RecordBatch::Make(arrow::schema({arrow::field("result", arrow::null())}), batch.num_rows(),
+                                        {std::make_shared<arrow::NullArray>(batch.num_rows())});
     }
 };
 
@@ -206,6 +224,20 @@ TEST(ArrowFuncCallStubTest, ResultWithWrongRowCountFails) {
     auto result = stub.evaluate({make_bigint_column(0, 10)}, 10);
     ASSERT_FALSE(result.ok());
     ASSERT_TRUE(result.status().message().find("expect 10 rows but found 9") != std::string::npos) << result.status();
+}
+
+// A NULL result of a later call is appended after the results of the earlier calls.
+TEST(ArrowFuncCallStubTest, NullResultsOfSlicesAreAppended) {
+    std::unique_ptr<FunctionContext> ctx(
+            FunctionContext::create_test_context({TypeDescriptor(TYPE_BIGINT)}, TypeDescriptor(TYPE_BIGINT)));
+    NullResultArrowFuncCallStub stub(ctx.get());
+    const size_t rows = 1000;
+    ASSIGN_OR_ABORT(auto result, stub.evaluate({make_bigint_column(0, rows)}, rows));
+    ASSERT_GT(stub.num_calls, 2);
+    ASSERT_EQ(rows, result->size());
+    for (size_t i = 0; i < rows; ++i) {
+        ASSERT_TRUE(result->is_null(i)) << i;
+    }
 }
 
 // The stub is pooled across ExprContext clones, so it must not depend on the FunctionContext it was
