@@ -80,6 +80,8 @@ public:
     }
 
 protected:
+    void check_native_geo_compaction(KeysType keys_type);
+
     void SetUp() override {
         config::enable_size_tiered_compaction_strategy = GetParam().enable_size_tiered_compaction_strategy;
         config::vertical_compaction_max_columns_per_group = GetParam().vertical_compaction_max_columns_per_group;
@@ -163,10 +165,11 @@ protected:
     int64_t _partition_id = next_id();
 };
 
-TEST_P(LakeDuplicateKeyCompactionTest, native_geo_compaction) {
+void LakeCompactionTest::check_native_geo_compaction(KeysType keys_type) {
     GeoCompactionTestData data;
-    auto metadata = generate_simple_tablet_metadata(DUP_KEYS, 0);
-    ASSERT_NO_FATAL_FAILURE(data.init(metadata->mutable_schema()));
+    const bool unique = keys_type == UNIQUE_KEYS;
+    auto metadata = generate_simple_tablet_metadata(keys_type, 0);
+    ASSERT_NO_FATAL_FAILURE(data.init(metadata->mutable_schema(), keys_type));
     auto schema = TabletSchema::create(metadata->schema());
     auto chunk_schema = ChunkHelper::convert_schema(schema);
     const auto saved_columns = config::vertical_compaction_max_columns_per_group;
@@ -177,8 +180,9 @@ TEST_P(LakeDuplicateKeyCompactionTest, native_geo_compaction) {
     const auto tablet_id = metadata->id();
     ASSERT_OK(_tablet_mgr->put_tablet_metadata(*metadata));
     int64_t version = metadata->version();
-    std::array<uint32_t, GeoCompactionTestData::kRowsPerSegment> indexes{};
+    std::array<uint32_t, GeoCompactionTestData::kMaxUniqueChunkRows> indexes{};
     std::iota(indexes.begin(), indexes.end(), 0);
+    const auto partition_id = next_id();
     // Keep each flush as a separate segment. Load spill merges these batches before publish.
     const bool saved_load_spill = config::enable_load_spill;
     DeferOp restore_load_spill([&] { config::enable_load_spill = saved_load_spill; });
@@ -189,14 +193,21 @@ TEST_P(LakeDuplicateKeyCompactionTest, native_geo_compaction) {
                                              .set_tablet_manager(_tablet_mgr.get())
                                              .set_tablet_id(tablet_id)
                                              .set_txn_id(txn_id)
-                                             .set_partition_id(_partition_id)
+                                             .set_partition_id(partition_id)
                                              .set_schema_id(schema->id())
                                              .set_mem_tracker(_mem_tracker.get())
                                              .set_profile(&_dummy_runtime_profile)
                                              .build());
         ASSERT_OK(writer->open());
         for (int segment = 0; segment < data.kSegmentsPerRowset; ++segment) {
-            ASSERT_OK(writer->write(*data.make_chunk(chunk_schema, rowset, segment), indexes.data(), indexes.size()));
+            if (unique) {
+                for (const auto& chunk : data.make_unique_chunks(chunk_schema, rowset, segment)) {
+                    ASSERT_OK(writer->write(*chunk, indexes.data(), chunk->num_rows()));
+                }
+            } else {
+                auto chunk = data.make_chunk(chunk_schema, rowset, segment);
+                ASSERT_OK(writer->write(*chunk, indexes.data(), chunk->num_rows()));
+            }
             ASSERT_OK(writer->flush());
         }
         ASSERT_OK(writer->finish_with_txnlog());
@@ -227,6 +238,17 @@ TEST_P(LakeDuplicateKeyCompactionTest, native_geo_compaction) {
         }
     }
 
+    if (unique) {
+        for (bool skip : {false, true}) {
+            TabletReader reader(_tablet_mgr.get(), before, chunk_schema);
+            ASSERT_OK(reader.prepare());
+            TabletReaderParams params;
+            params.chunk_size = 3; // An equal-key group spans several reader chunks.
+            params.skip_aggregation = skip;
+            ASSERT_OK(reader.open(params));
+            ASSERT_NO_FATAL_FAILURE(data.check_unique_rows(&reader, chunk_schema, skip));
+        }
+    }
     const auto txn_id = next_id();
     CompactionTaskContext context(txn_id, tablet_id, version, false, false, nullptr);
     ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(&context));
@@ -239,7 +261,7 @@ TEST_P(LakeDuplicateKeyCompactionTest, native_geo_compaction) {
     for (int i = 0; i < op.input_rowsets_size(); ++i) {
         ASSERT_EQ(before->rowsets(i).id(), op.input_rowsets(i));
     }
-    ASSERT_EQ(data.kRows, op.output_rowset().num_rows());
+    ASSERT_EQ(unique ? data.kUniqueRows : data.kRows, op.output_rowset().num_rows());
     ASSERT_GT(op.output_rowset().segment_metas_size(), 0);
     for (const auto& segment : op.output_rowset().segment_metas()) {
         ASSERT_EQ(0, input_segments.count(segment.filename()));
@@ -249,6 +271,7 @@ TEST_P(LakeDuplicateKeyCompactionTest, native_geo_compaction) {
     TabletManager reopened(_tablet_mgr->location_provider(), 0, 0);
     ASSIGN_OR_ABORT(auto after, reopened.get_tablet_metadata(tablet_id, version, false));
     ASSERT_EQ(version, after->version());
+    ASSERT_EQ(keys_type, after->schema().keys_type());
     ASSERT_EQ(1, after->rowsets_size());
     const auto& output = after->rowsets(0);
     ASSERT_EQ(before->next_rowset_id(), output.id());
@@ -267,7 +290,16 @@ TEST_P(LakeDuplicateKeyCompactionTest, native_geo_compaction) {
     params.lake_io_opts.fill_data_cache = false;
     params.lake_io_opts.fill_metadata_cache = false;
     ASSERT_OK(reader.open(params));
-    ASSERT_NO_FATAL_FAILURE(data.check_rows(&reader, persisted_chunk_schema));
+    if (unique) {
+        ASSERT_EQ(keys_type, persisted_schema->keys_type());
+        ASSERT_NO_FATAL_FAILURE(data.check_unique_rows(&reader, persisted_chunk_schema));
+    } else {
+        ASSERT_NO_FATAL_FAILURE(data.check_rows(&reader, persisted_chunk_schema));
+    }
+}
+
+TEST_P(LakeDuplicateKeyCompactionTest, native_geo_compaction) {
+    ASSERT_NO_FATAL_FAILURE(check_native_geo_compaction(DUP_KEYS));
 }
 
 TEST_P(LakeDuplicateKeyCompactionTest, test1) {
@@ -1174,6 +1206,10 @@ protected:
     std::shared_ptr<Schema> _schema;
     int64_t _partition_id = next_id();
 };
+
+TEST_P(LakeUniqueKeyCompactionTest, native_geo_unique_key_compaction) {
+    ASSERT_NO_FATAL_FAILURE(check_native_geo_compaction(UNIQUE_KEYS));
+}
 
 TEST_P(LakeUniqueKeyCompactionTest, test1) {
     // Prepare data for writing

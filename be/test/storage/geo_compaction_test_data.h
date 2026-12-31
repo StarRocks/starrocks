@@ -22,6 +22,7 @@
 #include "base/testutil/assert.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
+#include "column/column_helper.h"
 #include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "geo/wkb.h"
@@ -36,25 +37,32 @@ public:
     static constexpr int kSegmentsPerRowset = 2;
     static constexpr int kRowsPerSegment = 6;
     static constexpr int kRows = kRowsets * kSegmentsPerRowset * kRowsPerSegment;
+    static constexpr int kUniqueKeys = 8;
+    static constexpr int kWritesPerSegment = 3;
+    static constexpr int kUniqueRows = kUniqueKeys + 1;
+    static constexpr int kMaxUniqueChunkRows = 2 * kUniqueKeys + 1;
 
-    void init(TabletSchemaPB* schema) {
-        schema->set_keys_type(DUP_KEYS);
+    void init(TabletSchemaPB* schema, KeysType keys_type = DUP_KEYS) {
+        const bool unique = keys_type == UNIQUE_KEYS;
+        const int columns = 2 + kDescriptors.size() - (unique ? 0 : 1);
+        schema->set_keys_type(keys_type);
         schema->set_num_short_key_columns(1);
         schema->set_num_rows_per_row_block(1024);
-        schema->set_next_column_unique_id(2 + kDescriptors.size());
-        for (int i = 0; i < 2 + kDescriptors.size(); ++i) {
+        schema->set_next_column_unique_id(columns + (unique ? kUniqueUidBase : 0));
+        for (int i = 0; i < columns; ++i) {
             auto* col = schema->add_column();
-            col->set_unique_id(i);
+            col->set_unique_id(i + (unique ? kUniqueUidBase : 0));
             col->set_name("c" + std::to_string(i));
             col->set_is_key(i == 0);
-            col->set_is_nullable(i >= 2);
-            col->set_aggregation("NONE");
+            col->set_is_nullable(i >= 2 && (!unique || i < 5));
+            col->set_aggregation(unique && i != 0 ? "REPLACE" : "NONE");
             if (i < 2) {
                 col->set_type("INT");
                 col->set_length(sizeof(int32_t));
                 col->set_index_length(sizeof(int32_t));
             } else {
-                col->set_type(i == 2 ? "GEOGRAPHY" : "GEOMETRY");
+                col->set_type(kDescriptors[i - 2].logical_type == GEO_LOGICAL_TYPE_GEOGRAPHY ? "GEOGRAPHY"
+                                                                                             : "GEOMETRY");
                 *col->mutable_geo() = kDescriptors[i - 2].to_protobuf();
             }
         }
@@ -92,7 +100,7 @@ public:
             const int32_t id = rowset + (segment * kRowsPerSegment + row) * kRowsets;
             chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(id));
             chunk->get_column_raw_ptr_by_index(1)->append_datum(Datum(id * 17));
-            for (size_t i = 0; i < kDescriptors.size(); ++i) {
+            for (size_t i = 0; i < schema.num_fields() - 2; ++i) {
                 const auto* value = wkb(id, i);
                 chunk->get_column_raw_ptr_by_index(i + 2)->append_datum(value ? Datum(Slice(*value)) : Datum());
             }
@@ -113,7 +121,7 @@ public:
                 ASSERT_FALSE(seen[id]) << id;
                 seen[id] = true;
                 ASSERT_EQ(id * 17, chunk->get_column_raw_ptr_by_index(1)->get(row).get_int32());
-                for (size_t i = 0; i < kDescriptors.size(); ++i) {
+                for (size_t i = 0; i < schema.num_fields() - 2; ++i) {
                     SCOPED_TRACE(id);
                     SCOPED_TRACE(i);
                     ASSERT_EQ(i == 0 ? TYPE_GEOGRAPHY : TYPE_GEOMETRY, schema.field(i + 2)->type()->type());
@@ -134,17 +142,104 @@ public:
         ASSERT_TRUE(std::all_of(seen.begin(), seen.end(), [](bool present) { return present; }));
     }
 
+    std::array<ChunkUniquePtr, 2> make_unique_chunks(const Schema& schema, int rowset, int segment) const {
+        const int first = (rowset * kSegmentsPerRowset + segment) * kWritesPerSegment + 1;
+        std::array chunks{ChunkFactory::new_chunk(schema, kUniqueRows),
+                          ChunkFactory::new_chunk(schema, kMaxUniqueChunkRows)};
+        // The first version is in its own chunk. The next chunk contains two versions of each key.
+        for (int version = first; version < first + kWritesPerSegment; ++version) {
+            auto& chunk = chunks[version != first];
+            for (int key = 0; key < kUniqueKeys + (version == kWritesPerSegment); ++key) {
+                chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(key));
+                chunk->get_column_raw_ptr_by_index(1)->append_datum(Datum(version));
+                for (size_t i = 0; i < kDescriptors.size(); ++i) {
+                    const auto* value = unique_wkb(key, version, i);
+                    chunk->get_column_raw_ptr_by_index(i + 2)->append_datum(value ? Datum(Slice(*value)) : Datum());
+                }
+            }
+        }
+        return chunks;
+    }
+
+    void check_unique_rows(ChunkIterator* reader, const Schema& schema, bool skip_aggregation = false) const {
+        constexpr int last = kRowsets * kSegmentsPerRowset * kWritesPerSegment;
+        ASSERT_EQ(kDescriptors.size() + 2, schema.num_fields());
+        for (size_t i = 0; i < schema.num_fields(); ++i) {
+            const auto& field = schema.field(i);
+            ASSERT_EQ(i, field->id());
+            ASSERT_EQ(static_cast<ColumnUID>(kUniqueUidBase + i), field->uid());
+            ASSERT_EQ(i == 0 ? STORAGE_AGGREGATE_NONE : STORAGE_AGGREGATE_REPLACE, field->aggregate_method());
+        }
+        auto chunk = ChunkFactory::new_chunk(schema, reader->chunk_size());
+        std::array<std::array<bool, kUniqueRows>, last + 1> seen{};
+        int rows = 0;
+        auto status = reader->get_next(chunk.get());
+        for (; status.ok(); chunk->reset(), status = reader->get_next(chunk.get())) {
+            for (size_t row = 0; row < chunk->num_rows(); ++row) {
+                const int key = chunk->get_column_raw_ptr_by_index(0)->get(row).get_int32();
+                const int version = chunk->get_column_raw_ptr_by_index(1)->get(row).get_int32();
+                SCOPED_TRACE(testing::Message()
+                             << "key=" << key << ", version=" << version << ", skip=" << skip_aggregation);
+                ASSERT_GE(key, 0);
+                ASSERT_LT(key, kUniqueRows);
+                ASSERT_GE(version, kWritesPerSegment);
+                ASSERT_LE(version, last);
+                ASSERT_EQ(0, version % kWritesPerSegment);
+                if (!skip_aggregation || key == kUniqueKeys) {
+                    EXPECT_EQ(key == kUniqueKeys ? kWritesPerSegment : last, version);
+                }
+                ASSERT_FALSE(seen[version][key]);
+                seen[version][key] = true;
+                ++rows;
+                for (size_t i = 0; i < kDescriptors.size(); ++i) {
+                    SCOPED_TRACE(i);
+                    const auto& field = schema.field(i + 2);
+                    const bool is_geography = kDescriptors[i].logical_type == GEO_LOGICAL_TYPE_GEOGRAPHY;
+                    EXPECT_EQ(is_geography ? TYPE_GEOGRAPHY : TYPE_GEOMETRY, field->type()->type());
+                    const auto* column = chunk->get_column_raw_ptr_by_index(i + 2);
+                    ASSERT_EQ(i < 3, field->is_nullable());
+                    ASSERT_EQ(field->is_nullable(), column->is_nullable());
+                    const auto* geo = dynamic_cast<const GeoColumn*>(ColumnHelper::get_data_column(column));
+                    ASSERT_NE(nullptr, geo);
+                    EXPECT_EQ(GeoColumnDescriptor{kDescriptors[i]}, geo->descriptor());
+                    const auto* expected = unique_wkb(key, version, i);
+                    EXPECT_EQ(expected == nullptr, column->is_null(row));
+                    if (expected != nullptr) {
+                        EXPECT_EQ(Slice(*expected), geo->get_wkb(row));
+                    }
+                }
+            }
+        }
+        EXPECT_TRUE(status.is_end_of_file()) << status;
+        const int versions = skip_aggregation ? kRowsets * kSegmentsPerRowset : 1;
+        EXPECT_EQ(kUniqueKeys * versions + 1, rows);
+    }
+
 private:
+    const std::string* unique_wkb(int key, int version, size_t column) const {
+        if (column >= 3) {
+            return &_wkb[(key + version + column) % _wkb.size()];
+        }
+        constexpr int point = 0, line = 1, empty = 7, big_endian = 8, large = 9, null = -1;
+        // Odd/even versions exercise all eight transitions in each nullable GEO column.
+        constexpr int values[kUniqueKeys][2] = {{point, big_endian}, {big_endian, null}, {null, large}, {point, empty},
+                                                {empty, line},       {null, empty},      {empty, null}, {null, null}};
+        const int index = values[(key + column) % kUniqueKeys][version % 2 == 0];
+        return index == null ? nullptr : &_wkb[index];
+    }
+
     const std::string* wkb(int id, size_t column) const {
         const size_t index = (id + 3 * column) % (_wkb.size() + 1);
         return index == _wkb.size() ? nullptr : &_wkb[index];
     }
 
-    const std::array<GeoTypeDescriptor, 4> kDescriptors{{
+    static constexpr int kUniqueUidBase = 10;
+    const std::array<GeoTypeDescriptor, 5> kDescriptors{{
             {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84", 4326},
             {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857},
             {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857},
             {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "LOCAL:CITY", std::nullopt},
+            {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84", 4326},
     }};
     std::array<std::string, 10> _wkb;
 };
