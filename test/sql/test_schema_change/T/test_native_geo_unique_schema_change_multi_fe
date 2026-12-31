@@ -1,0 +1,18 @@
+-- name: test_native_geo_unique_schema_change_multi_fe @multi_fe
+CREATE DATABASE geo_uk_sc_observer_${uuid0};
+USE geo_uk_sc_observer_${uuid0};
+CREATE TABLE geo (id INT NOT NULL, version INT, g GEOGRAPHY NOT NULL)
+UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO geo VALUES (1, 1, ST_GeogFromText('POINT (1 2)'));
+observer: sync;
+ALTER TABLE geo ADD COLUMN p GEOMETRY('EPSG:03857');
+observer: SELECT version, HEX(ST_AsBinary(g)), p IS NULL FROM geo_uk_sc_observer_${uuid0}.geo WHERE id = 1;
+ALTER TABLE geo MODIFY COLUMN g GEOGRAPHY NOT NULL COMMENT 'required';
+observer: SELECT is_nullable, column_comment FROM information_schema.columns
+    WHERE table_schema = 'geo_uk_sc_observer_${uuid0}' AND table_name = 'geo' AND column_name = 'g';
+INSERT INTO geo VALUES (1, 2, ST_GeogFromText('POINT (3 4)'), ST_GeomFromText('POINT (5 6)', 'EPSG:03857'));
+observer: SELECT version, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p)
+    FROM geo_uk_sc_observer_${uuid0}.geo WHERE id = 1;
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_uk_sc_observer_${uuid0} FORCE;
+} END CLEANUP
