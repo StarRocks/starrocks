@@ -2304,6 +2304,15 @@ static StatusOr<std::map<std::string, DirEntry>> list_data_files(FileSystem* fs,
                                               !is_lcrm(entry.name)) {
                                               return true;
                                           }
+                                          // Without an expire window a file's age is not consulted. Comparing
+                                          // anyway could skip a file written moments ago: std::time() reads a
+                                          // coarse clock, while a file system may stamp mtime from a finer one,
+                                          // so a file written just after a second boundary can carry a later
+                                          // second than |now|.
+                                          if (expired_seconds <= 0) {
+                                              data_files.emplace(entry.name, entry);
+                                              return true;
+                                          }
                                           if (!entry.mtime.has_value()) {
                                               LOG(WARNING) << "Fail to get modified time of " << entry.name;
                                               return true;
