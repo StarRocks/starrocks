@@ -30,6 +30,8 @@ import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.io.Writable;
+import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.load.loadv2.LoadJobFinalOperation;
 import com.starrocks.load.loadv2.ManualLoadTxnCommitAttachment;
 import com.starrocks.load.routineload.RLTaskTxnCommitAttachment;
@@ -62,6 +64,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.BlockingQueue;
@@ -687,9 +690,18 @@ public class AnalyzeMgr implements Writable {
      * @throws RuntimeException if the existence could not be determined
      */
     private static boolean externalTableExists(StatsMetaKey tableKey) {
+        String catalogName = tableKey.getCatalogName();
+        Optional<ConnectorMetadata> metadata =
+                GlobalStateMgr.getCurrentState().getMetadataMgr().getOptionalMetadata(catalogName);
+        if (metadata.isEmpty()) {
+            // ALTER CATALOG removes the old connector before it adds the new one.
+            if (GlobalStateMgr.getCurrentState().getCatalogMgr().catalogExists(catalogName)) {
+                throw new StarRocksConnectorException("The connector of catalog " + catalogName + " is not available");
+            }
+            return false;
+        }
         try {
-            return GlobalStateMgr.getCurrentState().getMetadataMgr().tableExists(new ConnectContext(),
-                    tableKey.getCatalogName(), tableKey.getDbName(), tableKey.getTableName());
+            return metadata.get().tableExists(new ConnectContext(), tableKey.getDbName(), tableKey.getTableName());
         } catch (RuntimeException e) {
             if (isDatabaseMissing(e)) {
                 return false;

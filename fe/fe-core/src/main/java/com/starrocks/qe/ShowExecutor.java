@@ -3131,8 +3131,10 @@ public class ShowExecutor {
                     if (result != null) {
                         rows.add(result);
                     }
-                } catch (MetaNotFoundException e) {
-                    // pass
+                } catch (Exception e) {
+                    // The table may be unreadable (e.g. HMS/Glue is unavailable). Just skip it, like SHOW STATS META.
+                    LOG.debug("skip external histogram stats meta {}.{}.{} in show histogram meta",
+                            meta.getCatalogName(), meta.getDbName(), meta.getTableName(), e);
                 }
             }
 

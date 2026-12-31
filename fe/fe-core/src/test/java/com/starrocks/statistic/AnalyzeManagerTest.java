@@ -17,14 +17,22 @@ package com.starrocks.statistic;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HiveTable;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.HiveMetaClient;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ShowExecutor;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
+import com.starrocks.sql.ast.ShowHistogramStatsMetaStmt;
+import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.plan.PlanTestBase;
 import mockit.Mock;
 import mockit.MockUp;
@@ -46,7 +54,9 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 public class AnalyzeManagerTest extends PlanTestBase {
@@ -89,10 +99,6 @@ public class AnalyzeManagerTest extends PlanTestBase {
         assertExternalStatsKept(() -> {
             throw GlueException.builder().message("Rate exceeded").build();
         });
-        // The connector itself could not be initialized
-        assertExternalStatsKept(() -> {
-            throw new StarRocksConnectorException("Failed to init connector");
-        });
         assertExternalStatsKept(() -> true);
     }
 
@@ -122,16 +128,70 @@ public class AnalyzeManagerTest extends PlanTestBase {
     }
 
     @Test
+    public void testKeepExternalStatisticsWhenConnectorIsUnavailable() {
+        AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
+        addExternalStats(analyzeMgr, "catalog", "tbl");
+        // ALTER CATALOG is replacing the connector: the catalog is registered, but has no connector
+        new MockUp<CatalogMgr>() {
+            @Mock
+            public boolean catalogExists(String catalogName) {
+                return catalogName.equals("catalog");
+            }
+        };
+        analyzeMgr.clearStatisticFromExternalDroppedTable();
+        Assertions.assertTrue(hasExternalBasicStats(analyzeMgr, "catalog", "tbl"));
+        Assertions.assertTrue(hasExternalHistogramStats(analyzeMgr, "catalog", "tbl"));
+
+        // The connector could not be initialized. The missing database in the cause is not the one of the table.
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Optional<ConnectorMetadata> getOptionalMetadata(String catalogName) {
+                throw new StarRocksConnectorException("Failed to init connector", new UnknownDBException("default"));
+            }
+        };
+        analyzeMgr.clearStatisticFromExternalDroppedTable();
+        Assertions.assertTrue(hasExternalBasicStats(analyzeMgr, "catalog", "tbl"));
+        Assertions.assertTrue(hasExternalHistogramStats(analyzeMgr, "catalog", "tbl"));
+        assertExternalStatsAfterClear("tbl", () -> false, false);
+    }
+
+    @Test
+    public void testShowHistogramMetaSkipsUnreadableExternalTable() {
+        AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
+        addExternalStats(analyzeMgr, "catalog", "unreadable");
+        addExternalStats(analyzeMgr, "catalog", "readable");
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Database getDb(ConnectContext context, String catalogName, String dbName) {
+                return new Database(1, dbName);
+            }
+
+            @Mock
+            public Table getTable(ConnectContext context, String catalogName, String dbName, String tblName) {
+                if (tblName.equals("unreadable")) {
+                    throw new StarRocksConnectorException("Failed to get hive table");
+                }
+                HiveTable table = new HiveTable();
+                table.setName(tblName);
+                return table;
+            }
+        };
+        try {
+            List<List<String>> rows = ShowExecutor.execute(
+                    new ShowHistogramStatsMetaStmt(null, null, null, NodePosition.ZERO), connectContext).getResultRows();
+            Assertions.assertEquals(List.of("readable"), rows.stream().map(row -> row.get(1)).toList());
+        } finally {
+            assertExternalStatsAfterClear("unreadable", () -> false, false);
+            assertExternalStatsAfterClear("readable", () -> false, false);
+        }
+    }
+
+    @Test
     public void testUnknownExistenceDoesNotBlockClearingOtherTables() {
         AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
         addExternalStats(analyzeMgr, "catalog", "throttled");
         addExternalStats(analyzeMgr, "catalog", "dropped");
-        new MockUp<MetadataMgr>() {
-            @Mock
-            public boolean tableExists(ConnectContext context, String catalogName, String dbName, String tblName) {
-                return tblName.equals("throttled") && hiveTableExists(new MetaException("Rate exceeded"));
-            }
-        };
+        mockTableExists(table -> table.equals("throttled") && hiveTableExists(new MetaException("Rate exceeded")));
         analyzeMgr.clearStatisticFromExternalDroppedTable();
         Assertions.assertTrue(hasExternalBasicStats(analyzeMgr, "catalog", "throttled"));
         Assertions.assertFalse(hasExternalBasicStats(analyzeMgr, "catalog", "dropped"));
@@ -174,15 +234,25 @@ public class AnalyzeManagerTest extends PlanTestBase {
 
     private static void assertExternalStatsAfterClear(String table, Supplier<Boolean> tableExists, boolean kept) {
         AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
-        new MockUp<MetadataMgr>() {
-            @Mock
-            public boolean tableExists(ConnectContext context, String catalogName, String dbName, String tblName) {
-                return tableExists.get();
-            }
-        };
+        mockTableExists(name -> tableExists.get());
         analyzeMgr.clearStatisticFromExternalDroppedTable();
         Assertions.assertEquals(kept, hasExternalBasicStats(analyzeMgr, "catalog", table));
         Assertions.assertEquals(kept, hasExternalHistogramStats(analyzeMgr, "catalog", table));
+    }
+
+    private static void mockTableExists(Predicate<String> tableExists) {
+        ConnectorMetadata metadata = new ConnectorMetadata() {
+            @Override
+            public boolean tableExists(ConnectContext context, String dbName, String tblName) {
+                return tableExists.test(tblName);
+            }
+        };
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Optional<ConnectorMetadata> getOptionalMetadata(String catalogName) {
+                return Optional.of(metadata);
+            }
+        };
     }
 
     private static void addExternalStats(AnalyzeMgr analyzeMgr, String catalog, String table) {
