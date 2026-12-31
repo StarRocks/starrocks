@@ -143,7 +143,9 @@ public class ArrowFlightSqlConnectContext extends ConnectContext {
     @Override
     public void kill(boolean isKillConnection, String cancelledMessage) {
         if (hasPendingForwardRequest()) {
-            String killSQL = "KILL " + getConnectionId();
+            // Only cancel the statement on the leader. KILL CONNECTION would come back to this method to close the
+            // connection, which is done below.
+            String killSQL = "KILL QUERY " + getConnectionId();
             SimpleExecutor executor = new SimpleExecutor("ArrowFlightSQLCloseSession", TResultSinkType.MYSQL_PROTOCAL);
             try {
                 executor.executeControl(killSQL);
