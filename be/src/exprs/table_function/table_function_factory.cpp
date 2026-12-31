@@ -96,6 +96,20 @@ TableFunctionResolver::TableFunctionResolver() {
     add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_STRUCT}, func_unnest);
     add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_MAP}, func_unnest);
     add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_JSON}, func_unnest);
+<<<<<<< HEAD
+=======
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_VARIANT}, func_unnest);
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_GEOGRAPHY}, func_unnest);
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_GEOMETRY}, func_unnest);
+    // Unnest never looks at the element type, so every element type the FE lets through must be listed here
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_NULL}, func_unnest);
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_VARBINARY}, func_unnest);
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_TIME}, func_unnest);
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_DECIMAL256}, func_unnest);
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_HLL}, func_unnest);
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_OBJECT}, func_unnest);
+    add_function_mapping("unnest", {TYPE_ARRAY}, {TYPE_PERCENTILE}, func_unnest);
+>>>>>>> cf657b6 ([BugFix] Register unnest for every array element type and keep skew joins on the others (#88936))
 
     // Use special invalid as the parameter of multi_unnest, because multi_unnest is a variable parameter function,
     // and there is no special treatment for different types of input parameters,
