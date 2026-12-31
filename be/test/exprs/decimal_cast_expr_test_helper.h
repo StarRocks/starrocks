@@ -94,9 +94,10 @@ ColumnPtr create_column(RunTimeCppType<Type> value, size_t front_fill_size, size
     return std::move(column);
 }
 
-// vectorized cast
+// vectorized cast; keep_decimal_overflow: a cast to the type of a column whose sink checks its DECIMAL values
 template <LogicalType FromType>
-ColumnPtr cast(ColumnPtr from_column, TypeDescriptor const& from_type, TypeDescriptor const& to_type) {
+ColumnPtr cast(ColumnPtr from_column, TypeDescriptor const& from_type, TypeDescriptor const& to_type,
+               bool keep_decimal_overflow = false) {
     TExprNode from_node;
     from_node.node_type = TExprNodeType::CAST_EXPR;
     from_type.to_thrift(&from_node.type);
@@ -105,6 +106,9 @@ ColumnPtr cast(ColumnPtr from_column, TypeDescriptor const& from_type, TypeDescr
     cast_node.node_type = TExprNodeType::CAST_EXPR;
     to_type.to_thrift(&cast_node.type);
     cast_node.child_type = to_thrift(FromType);
+    if (keep_decimal_overflow) {
+        cast_node.__set_cast_keep_decimal_overflow(true);
+    }
     auto cast_expr = std::unique_ptr<Expr>(VectorizedCastExprFactory::from_thrift(cast_node));
     cast_expr->add_child(&from_expr);
     return cast_expr->evaluate(nullptr, nullptr);

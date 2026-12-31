@@ -27,7 +27,10 @@ import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
 import com.starrocks.thrift.TIcebergWriteMode;
+import com.starrocks.thrift.TTypeDesc;
 import org.apache.iceberg.Table;
+
+import java.util.Map;
 
 import static com.starrocks.sql.ast.OutFileClause.PARQUET_COMPRESSION_TYPE_MAP;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
@@ -211,6 +214,11 @@ public class IcebergRowDeltaSink extends DataSink {
         com.starrocks.thrift.TCloudConfiguration tCloudConfiguration = new com.starrocks.thrift.TCloudConfiguration();
         cloudConfiguration.toThrift(tCloudConfiguration);
         tIcebergTableSink.setCloud_configuration(tCloudConfiguration);
+
+        Map<String, TTypeDesc> decimalColumnTypes = getDecimalColumnTypes(icebergTable);
+        if (!decimalColumnTypes.isEmpty()) {
+            tIcebergTableSink.setDecimal_column_types(decimalColumnTypes);
+        }
 
         tDataSink.setIceberg_table_sink(tIcebergTableSink);
         return tDataSink;

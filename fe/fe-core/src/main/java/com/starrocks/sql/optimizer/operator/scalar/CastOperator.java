@@ -16,7 +16,10 @@
 package com.starrocks.sql.optimizer.operator.scalar;
 
 import com.google.common.collect.Lists;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.MapType;
 import com.starrocks.type.ScalarType;
+import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 
 import java.util.Objects;
@@ -24,14 +27,21 @@ import java.util.Objects;
 public class CastOperator extends CallOperator {
     private final boolean isImplicit;
 
+    // See CastExpr
+    private final boolean keepsDecimalOverflow;
+
     public CastOperator(Type returnType, ScalarOperator args) {
-        super("cast", returnType, Lists.newArrayList(args));
-        this.isImplicit = false;
+        this(returnType, args, false);
     }
 
     public CastOperator(Type returnType, ScalarOperator args, boolean isImplicit) {
+        this(returnType, args, isImplicit, false);
+    }
+
+    public CastOperator(Type returnType, ScalarOperator args, boolean isImplicit, boolean keepsDecimalOverflow) {
         super("cast", returnType, Lists.newArrayList(args));
         this.isImplicit = isImplicit;
+        this.keepsDecimalOverflow = keepsDecimalOverflow;
     }
 
     public Type fromType() {
@@ -42,8 +52,30 @@ public class CastOperator extends CallOperator {
         return isImplicit;
     }
 
+    public boolean keepsDecimalOverflow() {
+        return keepsDecimalOverflow;
+    }
+
     public boolean isTruncatingCharCast() {
         return !isImplicit && getType().isChar() && ((ScalarType) getType()).getLength() >= 0;
+    }
+
+    // Whether a type is a DECIMALV3 or an ARRAY, MAP or STRUCT with one in it
+    public static boolean containsDecimalV3(Type type) {
+        if (type.isDecimalV3()) {
+            return true;
+        }
+        if (type.isArrayType()) {
+            return containsDecimalV3(((ArrayType) type).getItemType());
+        }
+        if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsDecimalV3(mapType.getKeyType()) || containsDecimalV3(mapType.getValueType());
+        }
+        if (type.isStructType()) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsDecimalV3(field.getType()));
+        }
+        return false;
     }
 
     @Override
@@ -75,12 +107,13 @@ public class CastOperator extends CallOperator {
             return false;
         }
         CastOperator that = (CastOperator) o;
-        return isImplicit == that.isImplicit && type.equals(that.type);
+        return isImplicit == that.isImplicit && keepsDecimalOverflow == that.keepsDecimalOverflow
+                && type.equals(that.type);
     }
 
     @Override
     public int hashCodeSelf() {
-        return Objects.hash(super.hashCodeSelf(), isImplicit, type);
+        return Objects.hash(super.hashCodeSelf(), isImplicit, keepsDecimalOverflow, type);
     }
 
     @Override

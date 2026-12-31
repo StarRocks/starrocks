@@ -454,7 +454,7 @@ public class ScalarOperatorToExecExpr {
         public ExecExpr visitCastOperator(CastOperator operator, FormatterContext context) {
             ExecExpr child = buildExpr.build(operator.getChild(0), context);
             Type type = replaceNullType(operator.getType());
-            return new ExecCast(type, child, operator.isImplicit());
+            return new ExecCast(type, child, operator.isImplicit(), operator.keepsDecimalOverflow());
         }
 
         @Override

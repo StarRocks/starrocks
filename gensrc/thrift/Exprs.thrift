@@ -266,6 +266,11 @@ struct TExprNode {
 
   // Only explicit CAST(x AS CHAR(N)) truncates. Absent/false preserves assignment cast semantics.
   61: optional bool cast_char_truncate
+
+  // Set by the FE on a cast that fits a value to a column of a sink with decimal_column_types, also for the DECIMALs in
+  // an ARRAY, MAP or STRUCT: a value past the range of the storage type becomes one that no precision allows, for the
+  // sink to report, not NULL.
+  66: optional bool cast_keep_decimal_overflow
 }
 
 struct TPartitionLiteral {

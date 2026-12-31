@@ -347,6 +347,9 @@ struct TIcebergTableSink {
     12: optional TIcebergTableSinkExt ext
     // Parquet encryption info for encrypted Iceberg tables
     13: optional PlanNodes.TParquetEncryptionInfo parquet_encryption_info
+    // The declared type of each column with a DECIMAL in it. The BE fails a write of a value with more digits than it
+    // allows. Unset means no check.
+    24: optional map<string, Types.TTypeDesc> decimal_column_types
     // Row delta: the number of file shuffle columns after the data columns (before op_code). The sink hashes them in its
     // local exchange, so that all rows of a data file reach one driver, and does not write them.
     25: optional i32 row_delta_file_shuffle_column_count
@@ -362,6 +365,9 @@ struct THiveTableSink {
     7: optional CloudConfiguration.TCloudConfiguration cloud_configuration
     8: optional i64 target_max_file_size
     9: optional Descriptors.TTextFileDesc text_file_desc // for textfile format
+    // The declared type of each data column with a DECIMAL in it. The BE fails a write of a value with more digits than
+    // it allows. Unset means no check.
+    10: optional map<string, Types.TTypeDesc> decimal_column_types
 }
 
 struct TTableFunctionTableSink {

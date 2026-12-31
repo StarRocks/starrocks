@@ -45,6 +45,8 @@ struct HiveChunkSinkContext : public ConnectorSinkContext {
     std::string path;
     std::vector<std::string> data_column_names;
     std::vector<std::unique_ptr<ColumnEvaluator>> data_column_evaluators;
+    // The declared types to check DECIMAL values against, by column name. Empty means no check.
+    std::map<std::string, TTypeDesc> decimal_column_types;
     std::vector<std::string> partition_column_names;
     std::vector<std::unique_ptr<ColumnEvaluator>> partition_column_evaluators;
     int64_t max_file_size = 128L * 1024 * 1024;

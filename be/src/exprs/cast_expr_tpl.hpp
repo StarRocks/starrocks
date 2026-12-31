@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -1266,7 +1267,11 @@ class VectorizedCastExpr final : public Expr
 #endif
 {
 public:
-    DEFINE_CAST_CONSTRUCT(VectorizedCastExpr);
+    explicit VectorizedCastExpr(const TExprNode& node)
+            : Expr(node),
+              _keep_decimal_overflow(node.__isset.cast_keep_decimal_overflow && node.cast_keep_decimal_overflow) {}
+    Expr* clone(ObjectPool* pool) const override { return pool->add(new VectorizedCastExpr(*this)); }
+
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* ptr) override {
         ASSIGN_OR_RETURN(ColumnPtr column, _children[0]->evaluate_checked(context, ptr));
 
@@ -1274,7 +1279,6 @@ public:
         if (col_size != 0 && ColumnHelper::count_nulls(column) == col_size) {
             return ColumnHelper::create_const_null_column(col_size);
         }
-        const TypeDescriptor& to_type = this->type();
 
         ColumnPtr result_column;
         // NOTE
@@ -1298,13 +1302,7 @@ public:
             }
         } else if constexpr (FromType == TYPE_VARIANT || ToType == TYPE_VARIANT) {
             if constexpr (lt_is_decimal<ToType>) {
-                if (context != nullptr && context->error_if_overflow()) {
-                    return VectorizedUnaryFunction<DecimalFrom<OverflowMode::REPORT_ERROR>>::evaluate<FromType, ToType>(
-                            column, to_type.precision, to_type.scale);
-                } else {
-                    return VectorizedUnaryFunction<DecimalFrom<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
-                            column, to_type.precision, to_type.scale);
-                }
+                return _cast_to_decimal(context, column);
             } else if constexpr (FromType == TYPE_VARIANT) {
                 result_column =
                         cast_from_variant_fn<FromType, ToType, AllowThrowException>(column, session_zone(context))
@@ -1314,14 +1312,7 @@ public:
                         CastFn<FromType, ToType, AllowThrowException>::cast_fn(std::move(column))->as_mutable_ptr();
             }
         } else if constexpr (lt_is_decimal<FromType> && lt_is_decimal<ToType>) {
-            if (context != nullptr && context->error_if_overflow()) {
-                return VectorizedDecimalCastFunction<DecimalToDecimal, OverflowMode::REPORT_ERROR>::evaluate<FromType,
-                                                                                                             ToType>(
-                        column, to_type.precision, to_type.scale);
-            } else {
-                return VectorizedUnaryFunction<DecimalToDecimal<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
-                        column, to_type.precision, to_type.scale);
-            }
+            return _cast_to_decimal(context, column);
         } else if constexpr (lt_is_decimal<FromType>) {
             if (context != nullptr && context->error_if_overflow()) {
                 return VectorizedDecimalCastFunction<DecimalTo, OverflowMode::REPORT_ERROR>::evaluate<FromType, ToType>(
@@ -1331,14 +1322,7 @@ public:
                         column);
             }
         } else if constexpr (lt_is_decimal<ToType>) {
-            if (context != nullptr && context->error_if_overflow()) {
-                return VectorizedDecimalCastFunction<DecimalFrom, OverflowMode::REPORT_ERROR>::evaluate<FromType,
-                                                                                                        ToType>(
-                        column, to_type.precision, to_type.scale);
-            } else {
-                return VectorizedUnaryFunction<DecimalFrom<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
-                        column, to_type.precision, to_type.scale);
-            }
+            return _cast_to_decimal(context, column);
         } else if constexpr (lt_is_string<FromType> && lt_is_binary<ToType>) {
             result_column = Column::mutate(std::move(column));
         } else {
@@ -1442,6 +1426,119 @@ public:
         out << "VectorizedCastExpr ("
             << "from=" << _children[0]->type().debug_string() << ", to expr=" << expr_debug_string << ")";
         return out.str();
+    }
+
+private:
+    // Set by the FE on a cast to the type of a column whose sink checks its DECIMAL values: one past the range of the
+    // storage type becomes a value that no precision allows, not NULL, so that the sink reports it. The cast itself does
+    // not even report it if overflows are errors: a CASE may not select the value, and the sink names the column.
+    const bool _keep_decimal_overflow;
+
+    ColumnPtr _cast_to_decimal(ExprContext* context, const ColumnPtr& column) const {
+        const bool error_if_overflow = context != nullptr && context->error_if_overflow();
+        if (error_if_overflow && !_keep_decimal_overflow) {
+            return _cast_to_decimal<OverflowMode::REPORT_ERROR>(column);
+        }
+        ColumnPtr result = _cast_to_decimal<OverflowMode::OUTPUT_NULL>(column);
+        return _keep_decimal_overflow && result->has_null() ? _keep_overflow(column, result, error_if_overflow)
+                                                            : result;
+    }
+
+    template <OverflowMode overflow_mode>
+    ColumnPtr _cast_to_decimal(const ColumnPtr& column) const {
+        const TypeDescriptor& to_type = this->type();
+        if constexpr (FromType == TYPE_VARIANT) {
+            return VectorizedUnaryFunction<DecimalFrom<overflow_mode>>::template evaluate<FromType, ToType>(
+                    column, to_type.precision, to_type.scale);
+        } else if constexpr (lt_is_decimal<FromType>) {
+            return VectorizedDecimalCastFunction<DecimalToDecimal, overflow_mode>::template evaluate<FromType, ToType>(
+                    column, to_type.precision, to_type.scale);
+        } else {
+            return VectorizedDecimalCastFunction<DecimalFrom, overflow_mode>::template evaluate<FromType, ToType>(
+                    column, to_type.precision, to_type.scale);
+        }
+    }
+
+    ColumnPtr _keep_overflow(const ColumnPtr& from, const ColumnPtr& to, bool error_if_overflow) const {
+        if constexpr (FromType == TYPE_VARIANT) {
+            // A VARIANT holds a number of any type, or none: a JSON null, a string that is not a number
+            ColumnPtr variant = from;
+            return _keep_overflow<TYPE_VARCHAR>(cast_from_variant_fn<TYPE_VARIANT, TYPE_VARCHAR, false>(variant), to,
+                                                error_if_overflow);
+        } else {
+            return _keep_overflow<FromType>(from, to, error_if_overflow);
+        }
+    }
+
+    // Replaces the NULLs that an overflow gave in `to`, the result of the cast of `from`. If overflows are errors, so are
+    // values that are not a number.
+    template <LogicalType ValueType>
+    ColumnPtr _keep_overflow(const ColumnPtr& from, const ColumnPtr& to, bool error_if_overflow) const {
+        const bool is_const = to->is_constant();
+        const size_t num_rows = is_const ? 1 : to->size();
+        const ColumnViewer<ValueType> from_viewer(from);
+        const ColumnViewer<ToType> to_viewer(to);
+        ColumnBuilder<ToType> builder(num_rows, this->type().precision, this->type().scale);
+        for (size_t row = 0; row < num_rows; ++row) {
+            if (!to_viewer.is_null(row)) {
+                builder.append(to_viewer.value(row));
+            } else if (from_viewer.is_null(row)) {
+                builder.append_null();
+            } else if (const auto value = _overflowed<ValueType>(from_viewer.value(row)); value.has_value()) {
+                builder.append(*value);
+            } else if (error_if_overflow) {
+                builder.append(_past_limit(false));
+            } else {
+                builder.append_null();
+            }
+        }
+        auto result = builder.build(is_const);
+        result->resize(to->size());
+        return result;
+    }
+
+    // The least value past every precision of the storage type
+    static RunTimeCppType<ToType> _past_limit(bool negative) {
+        using ToCppType = RunTimeCppType<ToType>;
+        const auto past_limit = get_scale_factor<ToCppType>(decimal_precision_limit<ToCppType>);
+        return negative ? -past_limit : past_limit;
+    }
+
+    // What to keep of a value whose cast gave NULL: nothing if it is not a number, or else the value past the limit with
+    // its sign
+    template <LogicalType ValueType>
+    std::optional<RunTimeCppType<ToType>> _overflowed(const RunTimeCppType<ValueType>& value) const {
+        using ToCppType = RunTimeCppType<ToType>;
+        bool negative = false;
+        if constexpr (lt_is_string<ValueType>) {
+            auto result = StringParser::PARSE_SUCCESS;
+            const auto parsed = StringParser::string_to_decimal<ToCppType>(
+                    value.data, value.size, decimal_precision_limit<ToCppType>, this->type().scale, &result);
+            if (result == StringParser::PARSE_SUCCESS || result == StringParser::PARSE_UNDERFLOW) {
+                // Only past the declared precision, which the cast of a string in a VARIANT checks
+                return parsed;
+            }
+            // PARSE_FAILURE is not a number, or one with a large exponent, such as 1e30, that may not even fit in a DOUBLE.
+            // A zero may overflow by its exponent alone.
+            bool is_number = result == StringParser::PARSE_OVERFLOW;
+            const auto number = StringParser::string_to_float<double>(value.data, value.size, &result);
+            is_number |= result == StringParser::PARSE_OVERFLOW ||
+                         (result == StringParser::PARSE_SUCCESS && std::isfinite(number));
+            if (number == 0 || !is_number) {
+                return std::nullopt;
+            }
+            negative = value.data[StringParser::skip_leading_whitespace(value.data, value.size)] == '-';
+        } else if constexpr (lt_is_float<ValueType> || lt_is_time<ValueType>) {
+            if (std::isnan(value)) {
+                return std::nullopt;
+            }
+            negative = value < 0;
+        } else if constexpr (lt_is_decimalv2<ValueType>) {
+            negative = value.value() < 0;
+        } else if constexpr (lt_is_integer<ValueType> || lt_is_decimal<ValueType>) {
+            negative = value < RunTimeCppType<ValueType>(0);
+        }
+        return _past_limit(negative);
     }
 };
 

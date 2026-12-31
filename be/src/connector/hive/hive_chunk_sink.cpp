@@ -117,6 +117,8 @@ StatusOr<std::unique_ptr<ConnectorSink>> HiveChunkSinkProvider::create_sink(int3
     auto sink = std::make_unique<connector::HiveChunkSink>(ctx->partition_column_names,
                                                            std::move(partition_column_evaluators),
                                                            std::move(partition_chunk_writer_factory), runtime_state);
+    sink->set_decimal_range_checkers(DecimalRangeChecker::create(ctx->data_column_names, ctx->data_column_evaluators,
+                                                                 ctx->decimal_column_types));
     return sink;
 }
 
