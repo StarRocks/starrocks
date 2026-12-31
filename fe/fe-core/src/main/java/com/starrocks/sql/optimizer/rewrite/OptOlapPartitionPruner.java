@@ -33,34 +33,30 @@ import com.starrocks.catalog.PartitionNames;
 import com.starrocks.catalog.PartitionType;
 import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.common.AnalysisException;
-import com.starrocks.common.Pair;
 import com.starrocks.common.util.DebugUtil;
-import com.starrocks.planner.PartitionColumnFilter;
 import com.starrocks.planner.PartitionPruner;
 import com.starrocks.planner.RangePartitionPruner;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
-import com.starrocks.sql.ast.expression.LiteralExprFactory;
-import com.starrocks.sql.ast.expression.MaxLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.Utils;
+<<<<<<< HEAD
 import com.starrocks.sql.optimizer.operator.ColumnFilterConverter;
+=======
+import com.starrocks.sql.optimizer.operator.logical.LogicalChangesScanOperator;
+>>>>>>> 4b1beb0b358 ([Refactor][RB-2952] Decide in one place, step by step, which partition predicates a scan drops (#74833))
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
-import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
-import com.starrocks.type.PrimitiveType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -130,17 +126,17 @@ public class OptOlapPartitionPruner {
             throw new StarRocksPlannerException(e.getMessage(), ErrorType.USER_ERROR);
         }
 
-        final Pair<ScalarOperator, List<ScalarOperator>> prunePartitionPredicate =
-                prunePartitionPredicates(logicalOlapScanOperator, selectedPartitionIds);
+        final PartitionPredicateEliminator.Decision decision =
+                PartitionPredicateEliminator.decide(logicalOlapScanOperator, selectedPartitionIds);
 
         final LogicalOlapScanOperator.Builder builder = new LogicalOlapScanOperator.Builder();
         builder.withOperator(logicalOlapScanOperator)
                 .setSelectedPartitionId(selectedPartitionIds)
                 .setFullyAppliedPartitionConjuncts(fullyAppliedConjuncts);
 
-        if (prunePartitionPredicate != null) {
-            builder.setPredicate(Utils.compoundAnd(prunePartitionPredicate.first))
-                    .setPrunedPartitionPredicates(prunePartitionPredicate.second);
+        if (decision != null) {
+            builder.setPredicate(decision.remaining())
+                    .setPrunedPartitionPredicates(decision.covered());
         }
         return builder.build();
     }
@@ -199,6 +195,7 @@ public class OptOlapPartitionPruner {
         }
     }
 
+<<<<<<< HEAD
     private static boolean isEqualityPredicate(ScalarOperator predicate) {
         return predicate instanceof BinaryPredicateOperator
                 && ((BinaryPredicateOperator) predicate).getBinaryType().isEqual();
@@ -345,6 +342,8 @@ public class OptOlapPartitionPruner {
         return Pair.create(Utils.compoundAnd(scanPredicates), prunedPartitionPredicates);
     }
 
+=======
+>>>>>>> 4b1beb0b358 ([Refactor][RB-2952] Decide in one place, step by step, which partition predicates a scan drops (#74833))
     private static List<Long> listPartitionPrune(OlapTable olapTable, ListPartitionInfo listPartitionInfo,
                                                  LogicalScanOperator operator, PartitionNames partitionNames,
                                                  List<ScalarOperator> fullyAppliedConjuncts) {
@@ -505,6 +504,7 @@ public class OptOlapPartitionPruner {
         }
         return false;
     }
+<<<<<<< HEAD
 
     private static boolean containsNullValue(PartitionKey minRange) {
         PartitionKey nullValue = new PartitionKey();
@@ -553,4 +553,6 @@ public class OptOlapPartitionPruner {
 
         return newPredicateFilterNulls == predicateFilterNulls;
     }
+=======
+>>>>>>> 4b1beb0b358 ([Refactor][RB-2952] Decide in one place, step by step, which partition predicates a scan drops (#74833))
 }
