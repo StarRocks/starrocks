@@ -1714,4 +1714,192 @@ public class MvTransparentRewriteWithOlapTableTest extends MVTestBase {
                     });
         });
     }
+<<<<<<< HEAD
+=======
+
+    private static final String DAY_PARTITIONS = "PARTITION BY RANGE(dt)(" +
+            "PARTITION p1 VALUES [('2024-01-01'),('2024-01-02')), " +
+            "PARTITION p2 VALUES [('2024-01-02'),('2024-01-03'))) ";
+
+    private void withDayTables(StarRocksAssert.ExceptionRunnable runner) {
+        String props = " DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES('replication_num'='1')";
+        starRocksAssert.withTable("CREATE TABLE day_a(dt date, v int) " + DAY_PARTITIONS + props, () ->
+                starRocksAssert.withTable("CREATE TABLE day_b(dt date, v int) PARTITION BY RANGE(dt)(" +
+                        "PARTITION p1 VALUES [('2024-01-01'),('2024-01-02')))" + props, () ->
+                        starRocksAssert.withTable("CREATE TABLE no_part(dt date, v int)" + props, () -> {
+                            cluster.runSql("test", "insert into day_a partition(p1) values ('2024-01-01', 1)");
+                            cluster.runSql("test", "insert into day_b values ('2024-01-01', 1)");
+                            cluster.runSql("test", "insert into no_part values ('2024-01-01', 1)");
+                            runner.run();
+                        })));
+    }
+
+    private void withDayMv(String query, StarRocksAssert.ExceptionRunnable runner) {
+        String ddl = "CREATE MATERIALIZED VIEW day_mv PARTITION BY (dt) " +
+                " DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL " +
+                " PROPERTIES ('replication_num' = '1', 'transparent_mv_rewrite_mode' = 'true') AS " + query;
+        starRocksAssert.withMaterializedView(ddl, () -> {
+            starRocksAssert.refreshMV("REFRESH MATERIALIZED VIEW day_mv with sync mode");
+            boolean textMatch = connectContext.getSessionVariable().isEnableMaterializedViewTextMatchRewrite();
+            connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(true);
+            try {
+                runner.run();
+            } finally {
+                connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(textMatch);
+            }
+        });
+    }
+
+    @Test
+    public void testUnionBranchWithoutStalePartitionsIsNotReadAgain() {
+        withDayTables(() -> withDayMv("SELECT dt, v FROM day_a UNION ALL SELECT dt, v FROM day_b", () -> {
+            // only day_a has a partition behind the stale mv partition
+            cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+            for (String query : List.of("SELECT * FROM day_mv",
+                    "SELECT dt, v FROM day_a UNION ALL SELECT dt, v FROM day_b")) {
+                String plan = getFragmentPlan(query);
+                PlanTestBase.assertContains(plan, ": day_mv", ": day_a");
+                PlanTestBase.assertNotContains(plan, ": day_b");
+            }
+        }));
+    }
+
+    @Test
+    public void testUnionBranchWithoutRefBaseTableIsNotCompensated() {
+        withDayTables(() -> withDayMv("SELECT dt, v FROM day_a UNION ALL SELECT dt, v FROM no_part", () -> {
+            cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+            for (String query : List.of("SELECT * FROM day_mv",
+                    "SELECT dt, v FROM day_a UNION ALL SELECT dt, v FROM no_part")) {
+                String plan = getFragmentPlan(query);
+                PlanTestBase.assertContains(plan, ": day_a", ": no_part");
+                PlanTestBase.assertNotContains(plan, ": day_mv");
+            }
+        }));
+    }
+
+    @Test
+    public void testJoinWithNonRefBaseTableIsStillCompensated() {
+        withDayTables(() -> withDayMv("SELECT a.dt, a.v, b.v AS w FROM day_a a JOIN no_part b ON a.v = b.v", () -> {
+            cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+            String plan = getFragmentPlan("SELECT * FROM day_mv");
+            PlanTestBase.assertContains(plan, ": day_mv", ": day_a", ": no_part");
+        }));
+    }
+
+    @Test
+    public void testDroppedBasePartitionIsNotReturned() {
+        withDayTables(() -> {
+            cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+            withDayMv("SELECT dt, sum(v) AS s FROM day_a GROUP BY dt", () -> {
+                PlanTestBase.assertContains(getFragmentPlan("SELECT * FROM day_mv"), "partitions=2/2");
+                starRocksAssert.alterTable("ALTER TABLE day_a DROP PARTITION p1 FORCE");
+                String plan = getFragmentPlan("SELECT s + 1 FROM day_mv WHERE s > 0");
+                PlanTestBase.assertContains(plan, ": day_mv", "partitions=1/2");
+                PlanTestBase.assertNotContains(plan, ": day_a");
+            });
+        });
+    }
+
+    @Test
+    public void testOuterJoinWithoutStalePartitionsOnPreservedSideIsNotCompensated() {
+        withDayTables(() -> withDayMv("SELECT b.dt, b.v, a.v AS w FROM day_b b LEFT JOIN day_a a ON a.dt = b.dt", () -> {
+            // day_b has no partition behind the stale mv partition, so nothing would restrict it
+            cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+            String plan = getFragmentPlan("SELECT * FROM day_mv");
+            PlanTestBase.assertContains(plan, ": day_a", ": day_b");
+            PlanTestBase.assertNotContains(plan, ": day_mv");
+        }));
+    }
+
+    @Test
+    public void testTextMatchedTransparentMvIsCompensatedOnce() {
+        withDayTables(() -> withDayMv("SELECT dt, v + 1 AS w FROM day_a", () -> {
+            cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+            String plan = getFragmentPlan("SELECT dt, v + 1 AS w FROM day_a");
+            PlanTestBase.assertContains(plan, ": day_mv");
+            Assertions.assertEquals(2, plan.split("TABLE: day_a", -1).length, plan);
+        }));
+    }
+
+    @Test
+    public void testDroppedBasePartitionWithRowsOfOtherTables() {
+        for (String query : List.of("SELECT dt, v FROM day_a UNION ALL SELECT dt, v FROM no_part",
+                "SELECT a.dt, c.v FROM no_part c LEFT JOIN day_a a ON a.dt = c.dt")) {
+            withDayTables(() -> withDayMv(query, () -> {
+                starRocksAssert.alterTable("ALTER TABLE day_a DROP PARTITION p1 FORCE");
+                // the rows of no_part in the stale mv partition are still valid
+                String plan = getFragmentPlan("SELECT * FROM day_mv");
+                PlanTestBase.assertContains(plan, ": day_a", ": no_part");
+                PlanTestBase.assertNotContains(plan, ": day_mv");
+            }));
+        }
+    }
+
+    @Test
+    public void testUnionBranchWithRowsOutsideBasePartitionsIsNotSkipped() {
+        // the unmatched rows of an outer join and the total of a rollup are in the null partition of the mv, whatever
+        // partitions day_b has
+        for (String branch : List.of("SELECT b.dt, c.v FROM no_part c LEFT JOIN day_b b ON c.dt = b.dt",
+                "SELECT dt, sum(v) AS v FROM day_b GROUP BY ROLLUP(dt)")) {
+            withDayTables(() -> withDayMv("SELECT dt, v FROM day_a UNION ALL " + branch, () -> {
+                cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+                String plan = getFragmentPlan("SELECT * FROM day_mv");
+                PlanTestBase.assertContains(plan, ": day_a", ": day_b");
+                PlanTestBase.assertNotContains(plan, ": day_mv");
+            }));
+        }
+    }
+
+    @Test
+    public void testUnionBranchWithGroupByIsSkipped() {
+        withDayTables(() -> withDayMv("SELECT dt, v FROM day_a UNION ALL " +
+                "SELECT dt, sum(v) AS v FROM day_b WHERE v > 0 GROUP BY dt", () -> {
+                    cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+                    String plan = getFragmentPlan("SELECT * FROM day_mv");
+                    PlanTestBase.assertContains(plan, ": day_mv", ": day_a");
+                    PlanTestBase.assertNotContains(plan, ": day_b");
+                }));
+    }
+
+    // rewrites the defining query of the mv without text match or transparent rewrite, after a change of day_a
+    private void checkRewriteAfterBaseChange(String query, String change, boolean isRewritten) {
+        withDayTables(() -> {
+            cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+            String ddl = "CREATE MATERIALIZED VIEW day_mv PARTITION BY (dt) DISTRIBUTED BY HASH(dt) " +
+                    "REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1') AS " + query;
+            starRocksAssert.withMaterializedView(ddl, () -> {
+                starRocksAssert.refreshMV("REFRESH MATERIALIZED VIEW day_mv with sync mode");
+                boolean textMatch = connectContext.getSessionVariable().isEnableMaterializedViewTextMatchRewrite();
+                connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(false);
+                try {
+                    PlanTestBase.assertContains(getFragmentPlan(query), ": day_mv");
+                    cluster.runSql("test", change);
+                    String plan = getFragmentPlan(query);
+                    Assertions.assertEquals(isRewritten, plan.contains(": day_mv"), change + "\n" + plan);
+                } finally {
+                    connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(textMatch);
+                }
+            });
+        });
+    }
+
+    @Test
+    public void testNoRewriteAfterDropPartitionOfNullSuppliedTable() {
+        // the rows of no_part that matched the dropped partition have a null dt now, which the mv does not hold
+        checkRewriteAfterBaseChange("SELECT a.dt, c.v FROM no_part c LEFT JOIN day_a a ON a.dt = c.dt",
+                "ALTER TABLE day_a DROP PARTITION p1 FORCE", false);
+    }
+
+    @Test
+    public void testNoRewriteAfterTruncatePartitionOfNullSuppliedTable() {
+        checkRewriteAfterBaseChange("SELECT a.dt, c.v FROM no_part c LEFT JOIN day_a a ON a.dt = c.dt",
+                "TRUNCATE TABLE day_a PARTITION(p1)", false);
+    }
+
+    @Test
+    public void testRewriteAfterDropPartitionOfPreservedTable() {
+        checkRewriteAfterBaseChange("SELECT a.dt, a.v, c.v AS w FROM day_a a LEFT JOIN no_part c ON a.dt = c.dt",
+                "ALTER TABLE day_a DROP PARTITION p1 FORCE", true);
+    }
+>>>>>>> de199189050 ([BugFix][RB-1742][RB-1662] Fix missing Iceberg partitions, a planning failure and lost rows in MV refresh and rewrite (#76452))
 }

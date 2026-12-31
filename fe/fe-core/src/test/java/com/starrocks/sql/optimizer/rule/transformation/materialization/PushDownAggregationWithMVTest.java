@@ -164,4 +164,43 @@ public class PushDownAggregationWithMVTest extends MVTestBase {
                 "     rollup: mv1");
         testContext.getSessionVariable().setEnableMaterializedViewPushDownRewrite(true);
     }
+
+    @Test
+    public void testRewriteSubqueryWhenOuterAggregateFails() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE fact (\n" +
+                "    tenant_id INT NOT NULL,\n" +
+                "    dt DATE NOT NULL,\n" +
+                "    item VARCHAR(64) NOT NULL,\n" +
+                "    cnt INT\n" +
+                ") DUPLICATE KEY (tenant_id, dt)\n" +
+                "PARTITION BY date_trunc('month', dt)\n" +
+                "DISTRIBUTED BY HASH (tenant_id) BUCKETS 4\n" +
+                "PROPERTIES ('replication_num' = '1')");
+        starRocksAssert.withTable("CREATE TABLE dim (\n" +
+                "    item VARCHAR(64) NOT NULL,\n" +
+                "    name VARCHAR(255)\n" +
+                ") DUPLICATE KEY (item) DISTRIBUTED BY HASH (item) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1')");
+        executeInsertSql("INSERT INTO fact VALUES (2, '2026-05-29', 'a', 10), (2, '2026-06-02', 'b', 7), " +
+                "(3, '2026-06-02', 'c', 9)");
+        executeInsertSql("INSERT INTO dim VALUES ('a', 'Item A'), ('b', 'Item B'), ('c', 'Item C')");
+        createAndRefreshMv("CREATE MATERIALIZED VIEW fact_day\n" +
+                "PARTITION BY date_trunc('month', dt)\n" +
+                "DISTRIBUTED BY HASH (tenant_id) BUCKETS 4\n" +
+                "REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES ('replication_num' = '1')\n" +
+                "AS SELECT dt, tenant_id, item, sum(cnt) AS total, count(*) AS row_count\n" +
+                "FROM fact GROUP BY dt, tenant_id, item");
+        String plan = getFragmentPlan("SELECT name, DATE(dt) AS day, sum(cnt) AS total\n" +
+                "FROM fact LEFT JOIN dim ON dim.item = fact.item\n" +
+                "INNER JOIN (SELECT dim.name AS top_name, sum(cnt) AS s\n" +
+                "            FROM fact LEFT JOIN dim ON dim.item = fact.item\n" +
+                "            WHERE dt >= '2026-01-01' AND dt < '2026-11-12'\n" +
+                "            GROUP BY dim.name ORDER BY s DESC LIMIT 10) AS top ON name = top_name\n" +
+                "WHERE dt >= '2026-01-01' AND dt < '2026-11-12'\n" +
+                "GROUP BY name, DATE(dt)\n" +
+                "ORDER BY day, name");
+        // The outer aggregate cannot be pushed down by DATE(dt), the one of the top-N subquery can.
+        PlanTestBase.assertContains(plan, "TABLE: fact_day", "TABLE: fact\n");
+    }
 }

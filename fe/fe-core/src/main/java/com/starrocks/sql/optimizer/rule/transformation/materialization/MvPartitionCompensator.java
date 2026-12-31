@@ -148,6 +148,11 @@ public class MvPartitionCompensator {
         MVCompensationBuilder mvCompensationBuilder = new MVCompensationBuilder(mvContext, mvUpdateInfo);
         MVCompensation mvCompensation = mvCompensationBuilder.buildMvCompensation(Optional.of(queryPlan));
         logMVRewrite(mvContext, "MV compensation:{}", mvCompensation);
+        if (mvCompensation.isNoCompensate() && mvUpdateInfo.hasStalePartitionWithoutBasePartition()
+                && OptCompensator.isRefBaseTableNullSupplied(mvContext.getMv(), mvContext.getMvExpression())) {
+            logMVRewrite(mvContext, "A base partition on the null-supplying side of an outer join is dropped");
+            return MVCompensation.withState(sessionVariable, MVTransparentState.NO_REWRITE);
+        }
         return mvCompensation;
     }
 
