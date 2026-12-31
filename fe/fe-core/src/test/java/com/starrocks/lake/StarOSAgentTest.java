@@ -820,11 +820,14 @@ public class StarOSAgentTest {
             {
                 client.deleteShardGroup("1", Lists.newArrayList(1L, 2L), true);
                 result = null;
+                client.deleteShardGroup("1", Lists.newArrayList(3L), false);
+                result = null;
             }
         };
         Deencapsulation.setField(starosAgent, "serviceId", "1");
         // test delete shard group
         ExceptionChecker.expectThrowsNoException(() -> starosAgent.deleteShardGroup(Lists.newArrayList(1L, 2L)));
+        ExceptionChecker.expectThrowsNoException(() -> starosAgent.deleteShardGroup(Lists.newArrayList(3L), false));
     }
 
     @Test
