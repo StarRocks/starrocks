@@ -122,16 +122,24 @@ void LoadChannelMgr::close() {
     }
 }
 
+// Max threads of the async rpc pool for the current load_channel_rpc_thread_pool_num: 0 or a negative value means the
+// number of cores.
+static int async_rpc_pool_max_threads() {
+    const int num_threads = config::load_channel_rpc_thread_pool_num;
+    return num_threads > 0 ? num_threads : CpuInfo::num_cores();
+}
+
+static int async_rpc_pool_min_threads(int max_threads) {
+    return std::min(5, max_threads);
+}
+
 Status LoadChannelMgr::init(MemTracker* mem_tracker) {
     _mem_tracker = mem_tracker;
     RETURN_IF_ERROR(_start_bg_worker());
-    int num_threads = config::load_channel_rpc_thread_pool_num;
-    if (num_threads <= 0) {
-        num_threads = CpuInfo::num_cores();
-    }
+    const int max_threads = async_rpc_pool_max_threads();
     RETURN_IF_ERROR(ThreadPoolBuilder("load_channel")
-                            .set_min_threads(std::min(5, num_threads))
-                            .set_max_threads(num_threads)
+                            .set_min_threads(async_rpc_pool_min_threads(max_threads))
+                            .set_max_threads(max_threads)
                             .set_max_queue_size(config::load_channel_rpc_thread_pool_queue_size)
                             .set_idle_timeout(MonoDelta::FromMilliseconds(60000))
                             .build(&_async_rpc_pool));
@@ -139,6 +147,16 @@ Status LoadChannelMgr::init(MemTracker* mem_tracker) {
         REGISTER_THREAD_POOL_RUNTIME_METRICS(_metrics, load_channel, _async_rpc_pool.get());
     }
     return Status::OK();
+}
+
+Status LoadChannelMgr::refresh_async_rpc_pool_threads() {
+    const int max_threads = async_rpc_pool_max_threads();
+    const int min_threads = async_rpc_pool_min_threads(max_threads);
+    // The pool rejects a max below its min and a min above its max, so the min must go down before the max does, and can
+    // only go up after the max did.
+    RETURN_IF_ERROR(_async_rpc_pool->update_min_threads(std::min(min_threads, _async_rpc_pool->max_threads())));
+    RETURN_IF_ERROR(_async_rpc_pool->update_max_threads(max_threads));
+    return _async_rpc_pool->update_min_threads(min_threads);
 }
 
 void LoadChannelMgr::open(brpc::Controller* cntl, const PTabletWriterOpenRequest& request,

@@ -1664,7 +1664,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Int
 - 单位：Threads
 - 是否动态：是
-- 描述：异步处理 load channel Open RPC 的线程池大小。过小可能导致提交失败，过大增加线程开销。
+- 描述：异步处理 load channel Open RPC 的线程池的最大线程数。小于或等于 `0` 时取 CPU 核数。最小线程数为 `min(5, 最大线程数)`。动态修改立即生效，最大和最小线程数均按上述规则重新设置。过小可能导致提交失败，过大增加线程开销。
 - 引入版本：v3.5.0
 
 ### load_channel_rpc_thread_pool_queue_size
