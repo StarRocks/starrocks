@@ -77,6 +77,7 @@ add_executable(compute_env_test
         compute_env_test_main.cpp
         data_stream_mgr_test.cpp
         fragment_dict_state_test.cpp
+        global_dict/parser_test.cpp
         load/load_stream_mgr_test.cpp
         load/stream_context_mgr_test.cpp
         load/stream_load_context_test.cpp
