@@ -481,8 +481,9 @@ TEST_F(PosixFileSystemTest, close_after_failed_close_reports_sync_error) {
     EXPECT_TRUE(wf->close().is_io_error());
 }
 
+#if defined(__linux__)
 // A failed flush(FLUSH_SYNC) also uses up the write-back error of the kernel. sync_file_range() really fails on a
-// character device.
+// character device. Other platforms use fsync(), which may succeed there: it does on macOS.
 TEST_F(PosixFileSystemTest, failed_sync_flush_is_sticky) {
     auto fs = FileSystem::Default();
     WritableFileOptions opts{.mode = FileSystem::CREATE_OR_OPEN};
@@ -493,6 +494,7 @@ TEST_F(PosixFileSystemTest, failed_sync_flush_is_sticky) {
     EXPECT_EQ(first.message(), wf->sync().message());
     EXPECT_EQ(first.message(), wf->close().message());
 }
+#endif
 
 // The error belongs to the file handle. A file opened again after a failure starts clean, which is what
 // BinlogFileWriter::abort() relies on to go on writing.
