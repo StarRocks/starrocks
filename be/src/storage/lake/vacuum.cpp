@@ -19,6 +19,7 @@
 #include <bvar/bvar.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <set>
@@ -1866,6 +1867,15 @@ Status delete_tablets_impl(TabletManager* tablet_mgr, const std::string& root_di
             bundle_version_states[version] = bundle_meta_state;
         }
     }
+    const auto num_kept_bundles =
+            std::count_if(bundle_version_states.begin(), bundle_version_states.end(),
+                          [](const auto& e) { return !can_bundle_meta_file_to_be_deleted(e.second); });
+    // Normal while the partition is alive. If the partition is gone, the caller left out some of its tablets, and
+    // nothing deletes these files later: the caller forgets the tablets once this request succeeds.
+    LOG_IF(INFO, num_kept_bundles > 0) << "Keep " << num_kept_bundles << " of " << bundle_version_states.size()
+                                       << " bundle metadata files and the data files they share in " << root_dir
+                                       << ", because they contain tablets other than the " << tablet_ids.size()
+                                       << " tablets to delete";
     if (!bundle_version_states.empty()) {
         // Any tablet being deleted may be in a bundle, so every one of them is walked below.
         for (auto tablet_id : tablet_ids) {
