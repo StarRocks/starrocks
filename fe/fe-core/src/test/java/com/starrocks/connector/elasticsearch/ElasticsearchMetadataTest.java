@@ -29,4 +29,94 @@ public class ElasticsearchMetadataTest {
         Assertions.assertNull(metadata.getTable(new ConnectContext(), "default_db", "not_exist_index"));
         Assertions.assertNull(metadata.getTable(new ConnectContext(), "aaaa", "tbl"));
     }
+<<<<<<< HEAD
+=======
+
+    @Test
+    public void testGetTablePreservesCatalogProperties(@Mocked EsRestClient client) {
+        new Expectations() {
+            {
+                client.getMapping("table_a");
+                result = "{\"table_a\":{\"mappings\":{\"properties\":{\"id\":{\"type\":\"integer\"}}}}}";
+                client.version();
+                result = EsMajorVersion.V_7_X;
+                client.searchShards("table_a");
+                result = new EsShardPartitions("table_a");
+            }
+        };
+
+        Map<String, String> properties = new HashMap<>();
+        properties.put(EsTable.KEY_HOSTS, "http://127.0.0.1:9200");
+        ElasticsearchMetadata metadata = new ElasticsearchMetadata(client, properties, "catalog");
+
+        EsTable table = (EsTable) metadata.getTable(new ConnectContext(), "default_db", "table_a");
+        Assertions.assertNotNull(table);
+        Assertions.assertEquals("table_a", table.getIndexName());
+        Assertions.assertFalse(properties.containsKey(EsTable.KEY_INDEX));
+    }
+
+    @Test
+    public void testGetTableStatistics(@Mocked EsRestClient client, @Mocked EsTable esTable) {
+        new Expectations() {
+            {
+                esTable.getIndexName();
+                result = "my_index";
+                client.getRowCount("my_index");
+                result = 5_000_000L;
+            }
+        };
+
+        ElasticsearchMetadata metadata = new ElasticsearchMetadata(client, new HashMap<>(), "catalog");
+        ColumnRefOperator colRef = new ColumnRefOperator(0, IntegerType.INT, "col", true);
+        Map<ColumnRefOperator, Column> columns = new HashMap<>();
+        columns.put(colRef, new Column("col", IntegerType.INT));
+        Statistics stats = metadata.getTableStatistics(
+                null, esTable, columns, Collections.emptyList(), null, -1, TvrTableSnapshot.empty());
+        Assertions.assertEquals(5_000_000D, stats.getOutputRowCount(), 0.01);
+        Assertions.assertTrue(stats.getColumnStatistics().containsKey(colRef));
+    }
+
+    @Test
+    public void testGetTableStatisticsCacheHit(@Mocked EsRestClient client, @Mocked EsTable esTable) {
+        new Expectations() {
+            {
+                esTable.getIndexName();
+                result = "my_index";
+                client.getRowCount("my_index");
+                result = 1_000L;
+            }
+        };
+
+        ElasticsearchMetadata metadata = new ElasticsearchMetadata(client, new HashMap<>(), "catalog");
+        Map<ColumnRefOperator, Column> columns = Collections.emptyMap();
+        metadata.getTableStatistics(null, esTable, columns, Collections.emptyList(), null, -1, TvrTableSnapshot.empty());
+        metadata.getTableStatistics(null, esTable, columns, Collections.emptyList(), null, -1, TvrTableSnapshot.empty());
+
+        // getRowCount should be called only once due to cache
+        new Verifications() {
+            {
+                client.getRowCount(anyString);
+                times = 1;
+            }
+        };
+    }
+
+    @Test
+    public void testGetTableStatisticsFallback(@Mocked EsRestClient client, @Mocked EsTable esTable) {
+        new Expectations() {
+            {
+                esTable.getIndexName();
+                result = "my_index";
+                client.getRowCount("my_index");
+                result = -1L;
+            }
+        };
+
+        ElasticsearchMetadata metadata = new ElasticsearchMetadata(client, new HashMap<>(), "catalog");
+        Statistics stats = metadata.getTableStatistics(
+                null, esTable, Collections.emptyMap(), Collections.emptyList(), null, -1, TvrTableSnapshot.empty());
+        Assertions.assertEquals((double) Config.default_statistics_output_row_count,
+                stats.getOutputRowCount(), 0.01);
+    }
+>>>>>>> 34551d3 ([BugFix] Avoid modifying shared catalog properties when resolving Elasticsearch tables (#88975))
 }

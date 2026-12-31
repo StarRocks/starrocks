@@ -25,6 +25,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -82,9 +83,16 @@ public class ElasticsearchMetadata
                                     String tableName, String dbName, String catalogName) {
         try {
             List<Column> columns = EsUtil.convertColumnSchema(esRestClient, tableName);
+<<<<<<< HEAD
             properties.put(EsTable.KEY_INDEX, tableName);
             EsTable esTable = new EsTable(CONNECTOR_ID_GENERATOR.getNextId().asInt(),
                     catalogName, dbName, tableName, columns, properties, new SinglePartitionInfo());
+=======
+            Map<String, String> tableProperties = new HashMap<>(properties);
+            tableProperties.put(EsTable.KEY_INDEX, tableName);
+            EsTable esTable = new EsTable(CONNECTOR_ID_GENERATOR.getNextId().asLong(),
+                    catalogName, dbName, tableName, columns, tableProperties, new SinglePartitionInfo());
+>>>>>>> 34551d3 ([BugFix] Avoid modifying shared catalog properties when resolving Elasticsearch tables (#88975))
             esTable.setComment("created by external es catalog");
             esTable.syncTableMetaData(esRestClient);
             return esTable;
