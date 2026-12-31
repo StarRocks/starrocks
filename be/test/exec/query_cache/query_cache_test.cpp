@@ -20,6 +20,7 @@
 #include <thread>
 #include <utility>
 
+#include "base/testutil/assert.h"
 #include "column/fixed_length_column.h"
 #include "column/vectorized_fwd.h"
 #include "exec/pipeline/group_execution/execution_group_builder.h"
@@ -43,7 +44,14 @@ struct QueryCacheTest : public ::testing::Test {
     std::unique_ptr<pipeline::QueryContext> query_ctx = std::make_unique<pipeline::QueryContext>();
     query_cache::CacheManagerPtr cache_mgr = std::make_shared<query_cache::CacheManager>(10240);
 
+<<<<<<< HEAD
     void SetUp() override { state.set_query_ctx(query_ctx.get()); }
+=======
+    void SetUp() override {
+        state.set_query_ctx(query_ctx.get(), &query_ctx->query_runtime_state(), query_ctx->object_pool());
+        state.set_chunk_size(4096);
+    }
+>>>>>>> 7e90abe ([BugFix] Split cached query cache chunks that exceed chunk_size (#89197))
 };
 
 TEST_F(QueryCacheTest, testLaneArbiter) {
@@ -1186,6 +1194,7 @@ TEST_F(QueryCacheTest, testPartialHit) {
                    eq_validator_gen(801.0 * 801.0));
 }
 
+<<<<<<< HEAD
 TEST_F(QueryCacheTest, testTicketChecker) {
     auto test_func1 = [](int64_t id, int n) {
         auto ticket_checker = std::make_shared<query_cache::TicketChecker>();
@@ -1214,6 +1223,79 @@ TEST_F(QueryCacheTest, testTicketChecker) {
     test_func2(1L, 1);
     test_func2(1L, 10);
     test_func2(1L, 100);
+=======
+// Stands in for the multilane pre-cache agg and records the chunks a partial hit refills it with.
+class RefillRecorder final : public query_cache::CacheMultilaneOperator {
+public:
+    Status set_finished(RuntimeState* state) override { return Status::OK(); }
+    void set_lane_arbiter(const query_cache::LaneArbiterPtr& lane_arbiter) override {}
+    Status reset_lane(RuntimeState* state, query_cache::LaneOwnerType lane_owner,
+                      const std::vector<ChunkPtr>& chunks) override {
+        refill_chunks = chunks;
+        return Status::OK();
+    }
+    pipeline::OperatorPtr get_internal_op(size_t i) override { return nullptr; }
+
+    std::vector<ChunkPtr> refill_chunks;
+};
+
+// chunk_size is not part of the digest, so the cached chunks may come from a query with a larger chunk_size.
+TEST_F(QueryCacheTest, testCachedChunksExceedChunkSize) {
+    auto large_cache_mgr = std::make_shared<query_cache::CacheManager>(64 * 1024 * 1024);
+    const auto cache_param = create_test_cache_param(false, false, 4);
+    const std::string cache_key = cache_param.digest + cache_param.cache_key_prefixes.at(1);
+    large_cache_mgr->populate(cache_key, query_cache::CacheValue(0, 1,
+                                                                 {create_test_chunk(1, 0, 2500, false),
+                                                                  create_test_chunk(1, 2500, 2600, false),
+                                                                  create_test_chunk(1, 2600, 4700, true)}));
+    query_cache::CacheOperatorFactory factory(1, 2, large_cache_mgr.get(), cache_param);
+
+    auto check_chunks = [](const std::vector<ChunkPtr>& chunks, const std::vector<size_t>& expect_sizes) {
+        ASSERT_EQ(expect_sizes.size(), chunks.size());
+        double next_value = 0;
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            ASSERT_EQ(expect_sizes[i], chunks[i]->num_rows());
+            ASSERT_EQ(1, chunks[i]->owner_info().owner_id());
+            ASSERT_EQ(i + 1 == chunks.size(), chunks[i]->owner_info().is_last_chunk());
+            const auto column = chunks[i]->get_column_by_slot_id(SlotId(1));
+            for (double value : down_cast<const DoubleColumn*>(column.get())->immutable_data()) {
+                ASSERT_EQ(next_value, value);
+                ++next_value;
+            }
+        }
+    };
+
+    auto probe = [&](int chunk_size, int64_t version, const std::vector<size_t>& expect_sizes) {
+        state.set_chunk_size(chunk_size);
+        auto op = std::dynamic_pointer_cast<query_cache::CacheOperator>(factory.create(1, 0));
+        ASSERT_TRUE(op->prepare(&state).ok());
+        RefillRecorder recorder;
+        op->set_multilane_operators({&recorder});
+        ASSERT_EQ(query_cache::AcquireResult::AR_PROBE, op->lane_arbiter()->try_acquire_lane(1));
+        ASSERT_TRUE(op->probe_cache(1, version));
+        ASSERT_TRUE(op->reset_lane(&state, 1).ok());
+
+        std::vector<ChunkPtr> chunks = recorder.refill_chunks;
+        while (op->has_output()) {
+            ASSIGN_OR_ASSERT_FAIL(auto chunk, op->pull_chunk(&state));
+            ASSERT_TRUE(chunk != nullptr);
+            chunks.push_back(std::move(chunk));
+        }
+        // Only a partial hit refills the agg, and it emits nothing before the delta rowsets are read.
+        ASSERT_EQ(version > 1, !recorder.refill_chunks.empty());
+        check_chunks(chunks, expect_sizes);
+        op->close(&state);
+    };
+
+    const std::vector<size_t> split_sizes = {1000, 1000, 500, 100, 1000, 1000, 100};
+    // Total hit.
+    probe(1000, 1, split_sizes);
+    // Partial hit.
+    probe(1000, 2, split_sizes);
+    // Chunks within the limit are passed on as they are, which also shows that the cached chunks were not modified.
+    probe(4096, 1, {2500, 100, 2100});
+    probe(2500, 2, {2500, 100, 2100});
+>>>>>>> 7e90abe ([BugFix] Split cached query cache chunks that exceed chunk_size (#89197))
 }
 
 } // namespace starrocks

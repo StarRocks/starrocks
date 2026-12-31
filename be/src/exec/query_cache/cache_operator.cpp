@@ -16,8 +16,14 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <vector>
 
+<<<<<<< HEAD
+=======
+#include "base/time/time.h"
+#include "column/chunk_slice.h"
+>>>>>>> 7e90abe ([BugFix] Split cached query cache chunks that exceed chunk_size (#89197))
 #include "column/vectorized_fwd.h"
 #include "common/compiler_util.h"
 #include "exec/pipeline/pipeline_driver.h"
@@ -167,8 +173,50 @@ static inline Chunks remap_chunks(const Chunks& chunks, const SlotRemapping& slo
     }
     return new_chunks;
 }
+
+// The digest does not cover chunk_size, so a cached chunk may come from a query that ran with a larger one and exceed
+// the limit of this query. Such a chunk must not leave the cache operator: the pipeline driver rejects it, and an agg
+// refilled with it writes past the buffers it sized by chunk_size. Cutting copies the rows, so the cached chunks, which
+// other queries share, stay intact.
+static Chunks split_oversized_chunks(Chunks chunks, size_t max_rows) {
+    if (std::all_of(chunks.begin(), chunks.end(),
+                    [max_rows](const ChunkPtr& chunk) { return chunk->num_rows() <= max_rows; })) {
+        return chunks;
+    }
+    Chunks new_chunks;
+    for (auto& chunk : chunks) {
+        if (chunk->num_rows() <= max_rows) {
+            new_chunks.push_back(std::move(chunk));
+            continue;
+        }
+        const auto owner_info = chunk->owner_info();
+        ChunkSharedSlice slice;
+        slice.reset(std::move(chunk));
+        while (!slice.empty()) {
+            ChunkPtr piece = slice.cutoff(max_rows);
+            // Only the final piece may carry the last-chunk mark, which releases the lane.
+            piece->owner_info().set_owner_id(owner_info.owner_id(), owner_info.is_last_chunk() && slice.empty());
+            new_chunks.push_back(std::move(piece));
+        }
+    }
+    return new_chunks;
+}
+
+Chunks CacheOperator::_load_cached_chunks(const CacheValue& cache_value) const {
+    return split_oversized_chunks(remap_chunks(cache_value.result, _cache_param.reverse_slot_remapping), _chunk_size);
+}
+
 Status CacheOperator::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(Operator::prepare(state));
+<<<<<<< HEAD
+=======
+    _chunk_size = state->chunk_size();
+    DCHECK_GT(_chunk_size, 0);
+    if (_cache_param.is_lake) {
+        _lake_tablet_manager = StorageEnv::GetInstance()->lake_tablet_manager();
+        RETURN_IF(_lake_tablet_manager == nullptr, Status::InternalError("lake tablet manager is not initialized"));
+    }
+>>>>>>> 7e90abe ([BugFix] Split cached query cache chunks that exceed chunk_size (#89197))
     _push_chunk_num_counter = ADD_COUNTER(_unique_metrics, "PushChunkNum", TUnit::UNIT);
     _cache_probe_timer = ADD_TIMER(_unique_metrics, "CacheProbeTime");
     _cache_probe_chunks_counter = ADD_COUNTER(_unique_metrics, "CacheProbeChunkNum", TUnit::UNIT);
@@ -216,7 +264,7 @@ void CacheOperator::_handle_stale_cache_value(int64_t tablet_id, CacheValue& cac
         buffer->cached_version = cache_value.version;
         buffer->num_rows = 0;
         buffer->num_bytes = 0;
-        auto chunks = remap_chunks(cache_value.result, _cache_param.reverse_slot_remapping);
+        auto chunks = _load_cached_chunks(cache_value);
         buffer->chunks = std::move(chunks);
         for (const auto& chunk : buffer->chunks) {
             buffer->num_rows += chunk->num_rows();
@@ -302,7 +350,7 @@ void CacheOperator::_handle_stale_cache_value_for_non_pk(int64_t tablet_id, Cach
     }
 
     buffer->cached_version = cache_value.version;
-    auto chunks = remap_chunks(cache_value.result, _cache_param.reverse_slot_remapping);
+    auto chunks = _load_cached_chunks(cache_value);
     _update_probe_metrics(tablet_id, chunks);
     buffer->chunks = std::move(chunks);
     // case 2: all delta versions are empty rowsets, so the cache result is hit totally.
@@ -371,7 +419,7 @@ void CacheOperator::_handle_stale_cache_value_for_pk(int64_t tablet_id, starrock
     }
 
     buffer->cached_version = cache_value.version;
-    auto chunks = remap_chunks(cache_value.result, _cache_param.reverse_slot_remapping);
+    auto chunks = _load_cached_chunks(cache_value);
     _update_probe_metrics(tablet_id, chunks);
     buffer->chunks = std::move(chunks);
     buffer->state = PLBS_HIT_TOTAL;
@@ -421,7 +469,7 @@ bool CacheOperator::probe_cache(int64_t tablet_id, int64_t version) {
         // Cache HIT_TOTAL when cached version equals to required version
         buffer->state = PLBS_HIT_TOTAL;
         buffer->cached_version = cache_value.version;
-        auto chunks = remap_chunks(cache_value.result, _cache_param.reverse_slot_remapping);
+        auto chunks = _load_cached_chunks(cache_value);
         _update_probe_metrics(tablet_id, chunks);
         buffer->chunks = std::move(chunks);
     } else if (cache_value.version > version) {
