@@ -14,6 +14,7 @@
 
 package com.starrocks.load.streamload;
 
+import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -49,6 +50,8 @@ import com.starrocks.load.loadv2.LoadJob;
 import com.starrocks.load.loadv2.ManualLoadTxnCommitAttachment;
 import com.starrocks.load.routineload.RLTaskTxnCommitAttachment;
 import com.starrocks.memory.estimate.IgnoreMemoryTrack;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.StreamLoadTaskPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.QeProcessorImpl;
@@ -1948,5 +1951,168 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
 
     public ExplicitTxnState.ExplicitTxnStateItem getTxnStateItem() {
         return txnStateItem;
+    }
+
+    public StreamLoadTaskPB toProto() {
+        StreamLoadTaskPB.Builder builder = StreamLoadTaskPB.newBuilder();
+        builder.setId(id);
+        if (loadId != null) {
+            builder.setLoadIdHi(loadId.getHi());
+            builder.setLoadIdLo(loadId.getLo());
+        } else {
+            builder.setLoadIdHi(loadIdHi);
+            builder.setLoadIdLo(loadIdLo);
+        }
+        if (label != null) {
+            builder.setLabel(label);
+        }
+        builder.setDbId(dbId);
+        if (dbName != null) {
+            builder.setDbName(dbName);
+        }
+        builder.setTableId(tableId);
+        if (tableName != null) {
+            builder.setTableName(tableName);
+        }
+        if (user != null) {
+            builder.setUser(user);
+        }
+        if (clientIp != null) {
+            builder.setClientIp(clientIp);
+        }
+        if (errorMsg != null) {
+            builder.setErrorMsg(errorMsg);
+        }
+        if (trackingUrl != null) {
+            builder.setTrackingUrl(trackingUrl);
+        }
+        builder.setTimeoutMs(timeoutMs);
+        builder.setCreateTimeMs(createTimeMs);
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, StreamLoadTaskPB.State.class));
+        }
+        builder.setBeforeLoadTimeMs(beforeLoadTimeMs);
+        builder.setStartLoadingTimeMs(startLoadingTimeMs);
+        builder.setStartPreparingTimeMs(startPreparingTimeMs);
+        builder.setFinishPreparingTimeMs(finishPreparingTimeMs);
+        builder.setCommitTimeMs(commitTimeMs);
+        builder.setEndTimeMs(endTimeMs);
+        builder.setTxnId(txnId);
+        builder.setChannelNum(channelNum);
+        builder.setPreparedChannelNum(preparedChannelNum);
+        builder.setNumRowsNormal(numRowsNormal);
+        builder.setNumRowsAbnormal(numRowsAbnormal);
+        builder.setNumRowsUnselected(numRowsUnselected);
+        builder.setNumLoadBytesTotal(numLoadBytesTotal);
+        builder.setReceivedBytes(receivedBytes);
+        builder.setWarehouseId(warehouseId);
+        if (computeResource != null) {
+            builder.setComputeResource(computeResource.toProto());
+        }
+        builder.setBeginTxnTimeMs(beginTxnTimeMs);
+        builder.setPlanTimeMs(planTimeMs);
+        builder.setReceiveDataTimeMs(receiveDataTimeMs);
+        return builder.build();
+    }
+
+    public static StreamLoadTask fromProto(StreamLoadTaskPB pb) {
+        Preconditions.checkArgument(!pb.getLabel().isEmpty() && pb.hasState() && pb.getChannelNum() >= 0,
+                "Missing label, state or invalid channel count for stream load task %s", pb.getId());
+        StreamLoadTask result = new StreamLoadTask();
+        result.id = pb.getId();
+        result.loadIdHi = pb.getLoadIdHi();
+        result.loadIdLo = pb.getLoadIdLo();
+        if (pb.hasLabel()) {
+            result.label = pb.getLabel();
+        }
+        result.dbId = pb.getDbId();
+        if (pb.hasDbName()) {
+            result.dbName = pb.getDbName();
+        }
+        result.tableId = pb.getTableId();
+        if (pb.hasTableName()) {
+            result.tableName = pb.getTableName();
+        }
+        if (pb.hasUser()) {
+            result.user = pb.getUser();
+        }
+        if (pb.hasClientIp()) {
+            result.clientIp = pb.getClientIp();
+        }
+        if (pb.hasErrorMsg()) {
+            result.errorMsg = pb.getErrorMsg();
+        }
+        if (pb.hasTrackingUrl()) {
+            result.trackingUrl = pb.getTrackingUrl();
+        }
+        if (pb.hasTimeoutMs()) {
+            result.timeoutMs = pb.getTimeoutMs();
+        }
+        if (pb.hasCreateTimeMs()) {
+            result.createTimeMs = pb.getCreateTimeMs();
+        }
+        if (pb.hasState()) {
+            result.state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(), State.class, State.CANCELLED);
+        }
+        if (pb.hasBeforeLoadTimeMs()) {
+            result.beforeLoadTimeMs = pb.getBeforeLoadTimeMs();
+        }
+        if (pb.hasStartLoadingTimeMs()) {
+            result.startLoadingTimeMs = pb.getStartLoadingTimeMs();
+        }
+        if (pb.hasStartPreparingTimeMs()) {
+            result.startPreparingTimeMs = pb.getStartPreparingTimeMs();
+        }
+        if (pb.hasFinishPreparingTimeMs()) {
+            result.finishPreparingTimeMs = pb.getFinishPreparingTimeMs();
+        }
+        if (pb.hasCommitTimeMs()) {
+            result.commitTimeMs = pb.getCommitTimeMs();
+        }
+        if (pb.hasEndTimeMs()) {
+            result.endTimeMs = pb.getEndTimeMs();
+        }
+        if (pb.hasTxnId()) {
+            result.txnId = pb.getTxnId();
+        }
+        if (pb.hasChannelNum()) {
+            result.channelNum = pb.getChannelNum();
+        }
+        if (pb.hasPreparedChannelNum()) {
+            result.preparedChannelNum = pb.getPreparedChannelNum();
+        }
+        if (pb.hasNumRowsNormal()) {
+            result.numRowsNormal = pb.getNumRowsNormal();
+        }
+        if (pb.hasNumRowsAbnormal()) {
+            result.numRowsAbnormal = pb.getNumRowsAbnormal();
+        }
+        if (pb.hasNumRowsUnselected()) {
+            result.numRowsUnselected = pb.getNumRowsUnselected();
+        }
+        if (pb.hasNumLoadBytesTotal()) {
+            result.numLoadBytesTotal = pb.getNumLoadBytesTotal();
+        }
+        if (pb.hasReceivedBytes()) {
+            result.receivedBytes = pb.getReceivedBytes();
+        }
+        if (pb.hasWarehouseId()) {
+            result.warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasComputeResource()) {
+            result.computeResource = ComputeResource.fromProto(pb.getComputeResource());
+        }
+        if (pb.hasBeginTxnTimeMs()) {
+            result.beginTxnTimeMs = pb.getBeginTxnTimeMs();
+        }
+        if (pb.hasPlanTimeMs()) {
+            result.planTimeMs = pb.getPlanTimeMs();
+        }
+        if (pb.hasReceiveDataTimeMs()) {
+            result.receiveDataTimeMs = pb.getReceiveDataTimeMs();
+        }
+        result.loadId = new TUniqueId(result.loadIdHi, result.loadIdLo);
+        result.init();
+        return result;
     }
 }

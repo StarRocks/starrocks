@@ -14,6 +14,7 @@
 
 package com.starrocks.load.streamload;
 
+import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
@@ -25,6 +26,11 @@ import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.http.rest.ActionStatus;
 import com.starrocks.http.rest.TransactionResult;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.StreamLoadMultiStmtTaskPB;
+import com.starrocks.persist.proto.StreamLoadTaskMapPB;
+import com.starrocks.persist.proto.StreamLoadTaskPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
@@ -1161,5 +1167,124 @@ public class StreamLoadMultiStmtTask extends AbstractStreamLoadTask {
 
     public Collection<StreamLoadTask> getTasks() {
         return taskMaps.values();
+    }
+
+    public StreamLoadMultiStmtTaskPB toProto() {
+        StreamLoadMultiStmtTaskPB.Builder builder = StreamLoadMultiStmtTaskPB.newBuilder();
+        builder.setId(id);
+        if (loadId != null) {
+            builder.setLoadIdHi(loadId.getHi());
+            builder.setLoadIdLo(loadId.getLo());
+        } else {
+            builder.setLoadIdHi(loadIdHi);
+            builder.setLoadIdLo(loadIdLo);
+        }
+        if (label != null) {
+            builder.setLabel(label);
+        }
+        builder.setDbId(dbId);
+        if (dbName != null) {
+            builder.setDbName(dbName);
+        }
+        builder.setTxnId(txnId);
+        builder.setCreateTimeMs(createTimeMs);
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, StreamLoadMultiStmtTaskPB.State.class, "STATE_"));
+        }
+        builder.setWarehouseId(warehouseId);
+        if (computeResource != null) {
+            builder.setComputeResource(computeResource.toProto());
+        }
+        if (type != null) {
+            builder.setType(ProtoEnums.toProto(type, StreamLoadMultiStmtTaskPB.Type.class, "TYPE_"));
+        }
+        builder.setTimeoutMs(timeoutMs);
+        if (user != null) {
+            builder.setUser(user);
+        }
+        if (clientIp != null) {
+            builder.setClientIp(clientIp);
+        }
+        builder.setEndTimeMs(endTimeMs);
+        builder.setAbortRetryCount(abortRetryCount);
+        builder.setNextAbortRetryTimeMs(nextAbortRetryTimeMs);
+        if (abortReason != null) {
+            builder.setAbortReason(abortReason);
+        }
+        if (taskMaps != null) {
+            StreamLoadTaskMapPB.Builder tasks = StreamLoadTaskMapPB.newBuilder();
+            ProtoMaps.forEachNonNull(taskMaps, (name, task) -> tasks.putValues(name, task.toProto()));
+            builder.setTaskMaps(tasks);
+        }
+        return builder.build();
+    }
+
+    public static StreamLoadMultiStmtTask fromProto(StreamLoadMultiStmtTaskPB pb) {
+        Preconditions.checkArgument(!pb.getLabel().isEmpty() && pb.hasState(),
+                "Missing label or state for multi-statement stream load task %s", pb.getId());
+        return new StreamLoadMultiStmtTask(pb);
+    }
+
+    private StreamLoadMultiStmtTask(StreamLoadMultiStmtTaskPB pb) {
+        // Match v2 recovery: no session is restored for rollback, and no runtime error is persisted.
+        context = null;
+        errorMsg = null;
+        this.id = pb.getId();
+        this.loadIdHi = pb.getLoadIdHi();
+        this.loadIdLo = pb.getLoadIdLo();
+        if (pb.hasLabel()) {
+            this.label = pb.getLabel();
+        }
+        this.dbId = pb.getDbId();
+        if (pb.hasDbName()) {
+            this.dbName = pb.getDbName();
+        }
+        if (pb.hasTxnId()) {
+            this.txnId = pb.getTxnId();
+        }
+        if (pb.hasCreateTimeMs()) {
+            this.createTimeMs = pb.getCreateTimeMs();
+        }
+        if (pb.hasState()) {
+            this.state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(),
+                    State.class, "STATE_", State.CANCELLED);
+        }
+        if (pb.hasWarehouseId()) {
+            this.warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasComputeResource()) {
+            this.computeResource = ComputeResource.fromProto(pb.getComputeResource());
+        }
+        if (pb.hasType()) {
+            this.type = ProtoEnums.fromProto(pb.getType(), pb.getTypeValue(), StreamLoadTask.Type.class, "TYPE_", type);
+        }
+        if (pb.hasTimeoutMs()) {
+            this.timeoutMs = pb.getTimeoutMs();
+        }
+        if (pb.hasUser()) {
+            this.user = pb.getUser();
+        }
+        if (pb.hasClientIp()) {
+            this.clientIp = pb.getClientIp();
+        }
+        if (pb.hasEndTimeMs()) {
+            this.endTimeMs = pb.getEndTimeMs();
+        }
+        if (pb.hasAbortRetryCount()) {
+            this.abortRetryCount = pb.getAbortRetryCount();
+        }
+        if (pb.hasNextAbortRetryTimeMs()) {
+            this.nextAbortRetryTimeMs = pb.getNextAbortRetryTimeMs();
+        }
+        if (pb.hasAbortReason()) {
+            this.abortReason = pb.getAbortReason();
+        }
+        if (pb.hasTaskMaps()) {
+            for (Map.Entry<String, StreamLoadTaskPB> entry : pb.getTaskMaps().getValuesMap().entrySet()) {
+                this.taskMaps.put(entry.getKey(), StreamLoadTask.fromProto(entry.getValue()));
+            }
+        }
+        this.loadId = new TUniqueId(loadIdHi, loadIdLo);
+        init();
     }
 }
