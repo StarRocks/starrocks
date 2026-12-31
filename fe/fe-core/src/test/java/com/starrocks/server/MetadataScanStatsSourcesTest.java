@@ -63,7 +63,24 @@ public class MetadataScanStatsSourcesTest {
         Map<ColumnRefOperator, Column> columns = new LinkedHashMap<>();
         columns.put(c1, new Column("c1", IntegerType.INT));
         columns.put(count, new Column("___count___", IntegerType.BIGINT));
-        assertEquals(List.of(c1), MetadataScanStatsSources.analyzedColumnRefs(columns));
+        assertEquals(List.of(c1), MetadataScanStatsSources.analyzedColumnRefs(mock(Table.class), columns));
+    }
+
+    @Test
+    public void testAnalyzedColumnsSkipIcebergFileShuffleKey() {
+        Map<ColumnRefOperator, Column> columns = new LinkedHashMap<>();
+        for (String name : List.of("k", "$file_spec_id", "$file_partition_value_0", "$file_old_partition_key")) {
+            columns.put(new ColumnRefOperator(columns.size() + 1, IntegerType.INT, name, true),
+                    new Column(name, IntegerType.INT));
+        }
+        assertEquals(List.of("k"), MetadataScanStatsSources.analyzedColumnRefs(mock(Table.class), columns).stream()
+                .map(ColumnRefOperator::getName).toList());
+
+        // a real column of that name has statistics like any other
+        Table table = mock(Table.class);
+        when(table.getColumn("$file_spec_id")).thenReturn(new Column("$file_spec_id", IntegerType.INT));
+        assertEquals(List.of("k", "$file_spec_id"), MetadataScanStatsSources.analyzedColumnRefs(table, columns).stream()
+                .map(ColumnRefOperator::getName).toList());
     }
 
     @Test
@@ -74,7 +91,7 @@ public class MetadataScanStatsSourcesTest {
         Map<ColumnRefOperator, Column> columns = new LinkedHashMap<>();
         columns.put(k, new Column("k", IntegerType.INT));
         columns.put(path, new Column("data.id", IntegerType.BIGINT));
-        assertEquals(List.of(k), MetadataScanStatsSources.analyzedColumnRefs(columns));
+        assertEquals(List.of(k), MetadataScanStatsSources.analyzedColumnRefs(mock(Table.class), columns));
     }
 
     @Test

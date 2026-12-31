@@ -33,6 +33,7 @@
 #include "exec/pipeline/empty_set_operator.h"
 #include "exec/pipeline/exchange/local_exchange.h"
 #include "exec/pipeline/exchange/local_exchange_sink_operator.h"
+#include "exec/pipeline/exchange/row_delta_file_shuffle_exchanger.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/pipeline_builder.h"
 #include "exec/pipeline/sink/connector_sink_operator.h"
@@ -1331,6 +1332,137 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     EXPECT_EQ(created_sink->op_mem_mgr(), nullptr);
     ASSERT_OK(created_sink->init(&poller, nullptr, &mgr));
     EXPECT_NE(created_sink->op_mem_mgr(), nullptr);
+}
+
+// A MERGE into a table partitioned by c1. Without file shuffle columns the local exchange hands the sink one
+// partition per chunk; with them it shuffles by the file shuffle columns, so several drivers write one partition and the
+// sink splits the chunks itself.
+TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_shuffles_by_file) {
+    TIcebergTable t_iceberg_table;
+    TColumn t_column;
+    t_column.__set_column_name("c1");
+    t_iceberg_table.__set_columns({t_column});
+    TIcebergSchemaField c1_field;
+    c1_field.__set_field_id(1);
+    c1_field.__set_name("c1");
+    TIcebergSchema iceberg_schema;
+    iceberg_schema.__set_fields({c1_field});
+    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
+    TIcebergPartitionInfo part_info;
+    part_info.__set_source_column_name("c1");
+    part_info.__set_partition_column_name("c1");
+    part_info.__set_transform_expr("identity");
+    part_info.__set_partition_expr(make_slot_ref_expr(0, TYPE_INT_DESC));
+    t_iceberg_table.__set_partition_info({part_info});
+    TTableDescriptor tdesc;
+    tdesc.__set_icebergTable(t_iceberg_table);
+
+    // sink DOP 1: the rows of a file still have to leave the 4 upstream drivers for one
+    for (const auto& [file_shuffle, sink_dop] :
+         std::vector<std::pair<bool, size_t>>{{false, 6}, {true, 6}, {true, 1}}) {
+        SCOPED_TRACE(testing::Message() << "file shuffle " << file_shuffle << ", sink DOP " << sink_dop);
+        std::vector<std::pair<std::string, TypeDescriptor>> columns = {
+                {"_file", TYPE_VARCHAR_DESC}, {"_pos", TYPE_BIGINT_DESC}, {"c1", TYPE_INT_DESC}};
+        if (file_shuffle) {
+            columns.emplace_back("$file_shuffle_0", TYPE_INT_DESC);
+            columns.emplace_back("$file_shuffle_1", TYPE_BIGINT_DESC);
+        }
+        columns.emplace_back("op_code", TYPE_TINYINT_DESC);
+
+        TDescriptorTableBuilder table_desc_builder;
+        TTupleDescriptorBuilder tuple_desc_builder;
+        std::vector<TExpr> exprs;
+        for (int i = 0; i < columns.size(); ++i) {
+            TSlotDescriptorBuilder slot_desc_builder;
+            tuple_desc_builder.add_slot(slot_desc_builder.type(columns[i].second)
+                                                .column_name(columns[i].first)
+                                                .column_pos(i)
+                                                .nullable(true)
+                                                .build());
+            exprs.push_back(make_slot_ref_expr(i, columns[i].second));
+        }
+        tuple_desc_builder.build(&table_desc_builder);
+        DescriptorTbl* tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
+                                        config::vector_chunk_size));
+        _runtime_state->set_desc_tbl(tbl);
+        IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
+        tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
+        tbl->_tbl_desc_map[0] = ice_table_desc;
+
+        TDataSink data_sink;
+        data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
+        TIcebergTableSink iceberg_table_sink;
+        iceberg_table_sink.__set_location("/path/to/table");
+        iceberg_table_sink.__set_data_location("/path/to/table/data");
+        iceberg_table_sink.__set_tuple_id(0);
+        iceberg_table_sink.__set_file_format(formats::PARQUET);
+        iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_MIXED);
+        iceberg_table_sink.__set_target_max_file_size(128LL * 1024 * 1024);
+        if (file_shuffle) {
+            iceberg_table_sink.__set_row_delta_file_shuffle_column_count(2);
+        }
+        data_sink.__set_iceberg_table_sink(iceberg_table_sink);
+
+        IcebergTableSink sink(&_pool, exprs);
+        auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 4, sink_dop);
+        auto source = std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11);
+        source->set_degree_of_parallelism(4);
+        pipeline::OpFactories prev_operators{source};
+        ASSERT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
+
+        pipeline::LocalExchanger* exchanger = nullptr;
+        for (const auto& pl : context->_pipelines) {
+            auto* local_sink = dynamic_cast<pipeline::LocalExchangeSinkOperatorFactory*>(pl->sink_operator_factory());
+            if (local_sink != nullptr) {
+                exchanger = local_sink->_exchanger.get();
+            }
+        }
+        ASSERT_NE(exchanger, nullptr);
+        auto* last_pipeline = const_cast<pipeline::Pipeline*>(context->last_pipeline());
+        EXPECT_EQ(last_pipeline->source_operator_factory()->degree_of_parallelism(), sink_dop);
+        // the buffer grows with the drivers that fill it, not with those of the sink
+        EXPECT_EQ(exchanger->_memory_manager->get_max_input_dop(), 4);
+        if (file_shuffle) {
+            auto* shuffle_exchanger = dynamic_cast<pipeline::RowDeltaFileShuffleExchanger*>(exchanger);
+            ASSERT_NE(shuffle_exchanger, nullptr);
+            EXPECT_EQ(shuffle_exchanger->_num_drivers, sink_dop);
+            ASSERT_EQ(shuffle_exchanger->_file_ctxs.size(), 1);
+            std::vector<SlotId> file_slots;
+            shuffle_exchanger->_file_ctxs[0]->root()->get_slot_ids(&file_slots);
+            EXPECT_EQ(file_slots, std::vector<SlotId>{0});
+            ASSERT_EQ(shuffle_exchanger->_file_shuffle_ctxs.size(), 2);
+            EXPECT_EQ(shuffle_exchanger->_file_shuffle_ctxs[0]->root()->type().type, TYPE_INT);
+            EXPECT_EQ(shuffle_exchanger->_file_shuffle_ctxs[1]->root()->type().type, TYPE_BIGINT);
+        } else {
+            EXPECT_NE(dynamic_cast<pipeline::KeyPartitionExchanger*>(exchanger), nullptr);
+        }
+
+        auto connector_sink_factory =
+                dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(last_pipeline->sink_operator_factory());
+        ASSERT_NE(connector_sink_factory, nullptr);
+        auto* row_delta_provider = get_iceberg_row_delta_sink_provider(connector_sink_factory);
+        ASSERT_NE(row_delta_provider, nullptr);
+        auto* row_delta_ctx = row_delta_provider->_ctx.get();
+        ASSERT_NE(row_delta_ctx->delete_sink_ctx, nullptr);
+        EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.count("$file_shuffle_0"), 0);
+        EXPECT_EQ(row_delta_ctx->op_code_slot_id, columns.size() - 1);
+        // the data part writes c1 only
+        EXPECT_EQ(row_delta_ctx->data_sink_ctx->column_names, std::vector<std::string>{"c1"});
+
+        auto sink_or = row_delta_provider->create_sink(/*driver_id=*/0);
+        ASSERT_OK(sink_or.status());
+        auto* row_delta_sink = dynamic_cast<connector::IcebergRowDeltaSink*>(sink_or.value().get());
+        ASSERT_NE(row_delta_sink, nullptr);
+        EXPECT_EQ(row_delta_sink->_split_partition_evaluators.size(), file_shuffle ? 1 : 0);
+
+        // a negative count is refused
+        data_sink.iceberg_table_sink.__set_row_delta_file_shuffle_column_count(-1);
+        auto rejected_context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
+        pipeline::OpFactories rejected_prev{std::make_shared<pipeline::EmptySetOperatorFactory>(12, 12)};
+        auto status = decompose_iceberg_table_sink_to_pipeline(sink, rejected_prev, data_sink, rejected_context.get());
+        EXPECT_NE(status.message().find("file shuffle column count"), std::string::npos) << status.message();
+    }
 }
 
 // Tuple too short to be a row-delta layout. With only [_file, _pos]

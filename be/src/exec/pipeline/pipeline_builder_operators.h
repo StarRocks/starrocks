@@ -96,6 +96,14 @@ OpFactories interpolate_local_forced_shuffle_exchange(PipelineBuilderContext* co
                                                       TPartitionType::type part_type,
                                                       const std::vector<TBucketProperty>& bucket_properties);
 
+/// Shuffles the rows of an Iceberg V2 row delta to the `sink_dop` drivers of its sink, see RowDeltaFileShuffleExchanger.
+/// `file_ctx` is the _file of a row, `file_shuffle_ctxs` are the file shuffle columns of the FE.
+OpFactories interpolate_local_row_delta_file_shuffle_exchange(PipelineBuilderContext* context, RuntimeState* state,
+                                                              int32_t plan_node_id, OpFactories& pred_operators,
+                                                              ExprContext* file_ctx,
+                                                              const std::vector<ExprContext*>& file_shuffle_ctxs,
+                                                              size_t sink_dop);
+
 /// Whether `shuffled`, an input reporting could_local_shuffle() == true, ends up on the same drivers as
 /// `received` when each is left to maybe_interpolate_local_shuffle_exchange on its own, with its own
 /// corresponding key exprs -- i.e. whether the pair needs no interpolate_local_forced_shuffle_exchange.
