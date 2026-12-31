@@ -105,6 +105,11 @@ public class SPMUpdateExprVisitor<C> implements AstVisitorExtendInterface<ParseN
 
     @Override
     public ParseNode visitCTE(CTERelation stmt, C context) {
+        if (stmt.isRecursive() && !stmt.isAnchor()) {
+            // The recursive member reads the CTE through a non-anchor CTERelation that points back at the same
+            // query statement; expanding it again never ends
+            return stmt;
+        }
         visit(stmt.getCteQueryStatement());
         return stmt;
     }
