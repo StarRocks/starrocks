@@ -241,4 +241,47 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
                     "once for the lock set, once by the analyzer: " + key + " in " + lookups);
         }
     }
+
+    /**
+     * What a policy reads depends on the table, not on the reference: the lock-set walk looks a table's policies up
+     * once however many times the statement reaches it, through Ranger a lookup per column each time. The analyzer
+     * still applies them at every reference.
+     */
+    @Test
+    public void testLockSetLooksPoliciesUpOncePerTable() throws Exception {
+        Thread planner = Thread.currentThread();
+        Map<String, Integer> lookups = new ConcurrentHashMap<>();
+        new MockUp<Authorizer>() {
+            @Mock
+            public Expr getRowAccessPolicy(Invocation invocation, ConnectContext session, TableName name) {
+                if (Thread.currentThread() == planner) {
+                    lookups.merge("analyzer:" + name.getTbl(), 1, Integer::sum);
+                }
+                return invocation.proceed(session, name);
+            }
+
+            @Mock
+            public Expr getRowAccessPolicyWithoutAudit(Invocation invocation, ConnectContext session, TableName name) {
+                if (Thread.currentThread() == planner) {
+                    lookups.merge("lockSet:" + name.getTbl(), 1, Integer::sum);
+                }
+                return invocation.proceed(session, name);
+            }
+        };
+        starRocksAssert.withView("CREATE VIEW test.v_policy_lock_2 AS "
+                + "SELECT * FROM " + VIEW + " UNION ALL SELECT * FROM " + VIEW);
+        starRocksAssert.withView("CREATE VIEW test.v_policy_lock_4 AS "
+                + "SELECT * FROM test.v_policy_lock_2 UNION ALL SELECT * FROM test.v_policy_lock_2");
+        try {
+            connectContext.getSessionVariable().setCboUseDBLock(true);
+            planWithPolicies("SELECT * FROM test.v_policy_lock_4");
+        } finally {
+            starRocksAssert.dropView("test.v_policy_lock_4");
+            starRocksAssert.dropView("test.v_policy_lock_2");
+        }
+        Assertions.assertEquals(1, lookups.getOrDefault("lockSet:t_policy_lock", 0), lookups.toString());
+        Assertions.assertEquals(4, lookups.getOrDefault("analyzer:t_policy_lock", 0), lookups.toString());
+        Assertions.assertTrue(pruned.contains("t_map"), "the policy's mapping table was not planned: " + pruned);
+        Assertions.assertTrue(prunedWithoutLock.isEmpty(), "planned on without its read lock: " + prunedWithoutLock);
+    }
 }
