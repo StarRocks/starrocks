@@ -373,6 +373,7 @@ Status RowsetUpdateState::_prepare_auto_increment_partial_update_states(uint32_t
 
     _auto_increment_partial_update_states[segment_id].init(
             modified_columns_schema, txn_meta.auto_increment_partial_update_column_id(), segment_id);
+    _auto_increment_partial_update_states[segment_id].physical_rowid_base = _upserts[segment_id]->physical_rowid_base();
     _auto_increment_partial_update_states[segment_id].src_rss_rowids.resize(
             _upserts[segment_id]->standalone_pk_column()->size());
     read_column.resize(1);
