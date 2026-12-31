@@ -8743,6 +8743,7 @@ TEST_P(LakeVacuumTest, test_vacuum_commit_checks_process_exit_for_each_tablet) {
 // Full vacuum stops at any exit check without deleting a data file, and the next one finishes the work.
 TEST_P(LakeVacuumTest, test_vacuum_full_stops_when_process_exits) {
     const std::string orphan = "0000000000000001_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat";
+    const auto orphan_path = join_path(join_path(kTestDir, kSegmentDirectoryName), orphan);
     VacuumFullRequest request;
     request.set_partition_id(10);
     request.set_tablet_id(500);
@@ -8756,7 +8757,10 @@ TEST_P(LakeVacuumTest, test_vacuum_full_stops_when_process_exits) {
         clear_and_init_test_dir();
         ASSERT_NO_FATAL_FAILURE(put_empty_metadata({500}, 3, 4));
         ASSERT_NO_FATAL_FAILURE(put_cached_bundles({501, 502}, 3, 4));
-        ASSERT_NO_FATAL_FAILURE(create_gc_data_files({orphan}));
+        ASSERT_NO_FATAL_FAILURE(create_data_file(orphan));
+        // The orphan scan of vacuum_full() compares the mtime with the current time.
+        std::filesystem::last_write_time(orphan_path,
+                                         std::filesystem::last_write_time(orphan_path) - std::chrono::seconds(60));
         _tablet_mgr->prune_metacache();
         VacuumFullResponse response;
         bool stopped = run_with_exit_at(stops, [&] { vacuum_full(_tablet_mgr.get(), request, &response); });
