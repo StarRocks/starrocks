@@ -241,6 +241,8 @@ TEST_F(JniScannerTest, test_create_hudi_jni_scanner) {
             {"time_zone", "Asia/Shanghai"},
     };
     check_jni_scanner_params(scanner->_jni_scanner_params, expected);
+    // the storage options carry the access key and the secret key: never logged
+    ASSERT_EQ(1, scanner->_skipped_log_jni_scanner_params.count("fs_options_props"));
 }
 
 TEST_F(JniScannerTest, test_create_hive_jni_scanner) {
