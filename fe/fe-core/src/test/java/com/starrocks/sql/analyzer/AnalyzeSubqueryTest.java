@@ -14,15 +14,14 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.analysis.ExistsPredicate;
+import com.starrocks.analysis.Expr;
+import com.starrocks.analysis.Subquery;
+import com.starrocks.catalog.ArrayType;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
-import com.starrocks.sql.ast.expression.ExistsPredicate;
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.ExprNegateFunction;
-import com.starrocks.sql.ast.expression.Subquery;
-import com.starrocks.type.ArrayType;
-import com.starrocks.type.BooleanType;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -111,7 +110,7 @@ public class AnalyzeSubqueryTest {
         ExistsPredicate exists = (ExistsPredicate) select.getWhereClause();
         Subquery subquery = (Subquery) exists.getChild(0);
         Assertions.assertTrue(subquery.isExistential());
-        Assertions.assertEquals(BooleanType.BOOLEAN, subquery.getType());
+        Assertions.assertEquals(Type.BOOLEAN, subquery.getType());
 
         // EXISTS takes an existential copy of a plain subquery and leaves the plain one as it is.
         Subquery plain = new Subquery(subquery.getQueryStatement());
@@ -123,7 +122,7 @@ public class AnalyzeSubqueryTest {
 
         // A copy of the predicate, or its negation, still owns an existential subquery.
         Assertions.assertTrue(((Subquery) exists.clone().getChild(0)).isExistential());
-        Expr negated = ExprNegateFunction.negate(exists);
+        Expr negated = exists.negate();
         Assertions.assertTrue(((ExistsPredicate) negated).isNotExists());
         Assertions.assertTrue(((Subquery) negated.getChild(0)).isExistential());
 

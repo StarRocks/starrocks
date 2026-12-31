@@ -1575,7 +1575,7 @@ public class ExpressionAnalyzer {
             queryAnalyzer.analyze(node.getQueryStatement(), context);
             if (node.isExistential()) {
                 // EXISTS reads no value from its subquery, only whether it returns a row.
-                node.setType(BooleanType.BOOLEAN);
+                node.setType(Type.BOOLEAN);
             } else {
                 node.setType(
                         node.getQueryStatement().getQueryRelation().getRelationFields().getFieldByIndex(0).getType());
