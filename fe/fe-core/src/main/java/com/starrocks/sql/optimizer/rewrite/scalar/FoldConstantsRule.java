@@ -41,6 +41,7 @@ import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
+import com.starrocks.type.IntegerType;
 import com.starrocks.type.NullType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -187,7 +188,16 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             }
         };
         return arrayUnaryFun(call, (elements) -> elements.stream().filter(elem -> !elem.isConstantNull())
-                .map(elem -> (ConstantOperator) elem).reduce(add).orElse(ConstantOperator.NULL));
+                .map(elem -> widenForSum((ConstantOperator) elem)).reduce(add).orElse(ConstantOperator.NULL));
+    }
+
+    // The BE adds up BOOLEAN and integer elements as BIGINT. [100, 100] is an ARRAY<TINYINT>: its sum is not a TINYINT.
+    private static ConstantOperator widenForSum(ConstantOperator element) {
+        Type type = element.getType();
+        if (type.isBoolean() || type.isTinyint() || type.isSmallint() || type.isInt()) {
+            return element.castTo(IntegerType.BIGINT).orElseThrow(IllegalArgumentException::new);
+        }
+        return element;
     }
 
     private Optional<ScalarOperator> constArrayMinMax(CallOperator call, boolean lessThan) {

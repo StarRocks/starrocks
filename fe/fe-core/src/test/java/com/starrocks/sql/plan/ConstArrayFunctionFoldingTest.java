@@ -65,7 +65,13 @@ public class ConstArrayFunctionFoldingTest extends PlanTestBase {
                 {"array_max([NULL, 4, 7, 11, NULL])", "<slot 2> : 11"}, {"array_max(NULL)", "<slot 2> : NULL"},
                 {"array_avg([1, 2, 3, 4])", "<slot 2> : 2.5"}, {"array_avg([NULL,1, 2, 3, 4])", "<slot 2> : 2"},
                 {"array_avg([])", "<slot 2> : NULL"}, {"array_avg(NULL)", "<slot 2> : NULL"},
-                {"array_avg([NULL, NULL])", "<slot 2> : NULL"}
+                {"array_avg([NULL, NULL])", "<slot 2> : NULL"},
+                // the sum does not fit in the type of the elements
+                {"array_sum([100, 100])", "<slot 2> : 200"}, {"array_sum([-100, NULL, -100])", "<slot 2> : -200"},
+                {"array_sum([30000, 30000])", "<slot 2> : 60000"},
+                {"array_sum([2000000000, 2000000000])", "<slot 2> : 4000000000"},
+                {"array_sum([true, true, false])", "<slot 2> : 2"},
+                {"array_avg([100, 100])", "<slot 2> : 100"}, {"array_avg([30000, 30001])", "<slot 2> : 30000.5"}
         };
         String sqlFmt = "select {FUNC}";
         for (String[] tc : cases) {
