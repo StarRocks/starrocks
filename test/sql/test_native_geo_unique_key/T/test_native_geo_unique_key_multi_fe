@@ -1,0 +1,19 @@
+-- name: test_native_geo_unique_key_multi_fe @multi_fe
+CREATE DATABASE geo_unique_observer_${uuid0};
+CREATE TABLE default_catalog.geo_unique_observer_${uuid0}.places (
+    id INT NOT NULL, version INT, g GEOGRAPHY, p GEOMETRY('EPSG:03857') NOT NULL
+) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO default_catalog.geo_unique_observer_${uuid0}.places
+    VALUES (1, 1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (1 2)', 'EPSG:03857'));
+observer: sync;
+observer: [ORDER]SELECT column_name, column_type, is_nullable FROM default_catalog.information_schema.columns
+    WHERE table_schema = 'geo_unique_observer_${uuid0}' AND table_name = 'places' ORDER BY ordinal_position;
+observer: SELECT version, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p))
+    FROM default_catalog.geo_unique_observer_${uuid0}.places WHERE id = 1;
+INSERT INTO default_catalog.geo_unique_observer_${uuid0}.places (id, version, p)
+    VALUES (1, 2, ST_GeomFromText('LINESTRING EMPTY', 'EPSG:03857'));
+observer: SELECT version, g IS NULL, HEX(ST_AsBinary(p)), ST_SRID(p)
+    FROM default_catalog.geo_unique_observer_${uuid0}.places WHERE id = 1;
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_unique_observer_${uuid0} FORCE;
+} END CLEANUP
