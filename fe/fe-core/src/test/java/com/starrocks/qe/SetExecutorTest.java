@@ -22,7 +22,9 @@ import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.Status;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
@@ -39,6 +41,7 @@ import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
+import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.IntLiteral;
@@ -47,7 +50,9 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.thrift.TResultBatch;
 import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
@@ -68,6 +73,7 @@ import org.junit.jupiter.api.MethodOrderer.MethodName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 
+import java.nio.ByteBuffer;
 import java.util.List;
 
 @TestMethodOrder(MethodName.class)
@@ -315,6 +321,58 @@ public class SetExecutorTest {
         Type type = JsonType.JSON;
         String sql = String.format("set @var = cast(%s as %s)", json, type.toSql());
         UtFrameUtils.parseStmtWithNewParser(sql, starRocksAssert.getCtx());
+    }
+
+    @Test
+    public void testUserVariableNullResultKeepsSubqueryType() throws Exception {
+        ConnectContext ctx = starRocksAssert.getCtx();
+        ctxToRoot();
+        // A different test can leave the error state and its user variables in the shared context.
+        ctx.getState().reset();
+        ctx.getUserVariables().clear();
+        starRocksAssert.withDatabase("user_var_null_db");
+        starRocksAssert.withTable("create table user_var_null_db.t (pk bigint, activity string, amount int) " +
+                "distributed by hash(pk) buckets 1 properties('replication_num' = '1')");
+        // An aggregate without GROUP BY on an empty table returns one row with a NULL value.
+        // In the MySQL protocol, the byte 251 is a NULL value.
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public Pair<List<TResultBatch>, Status> executeStmtWithExecPlan(ConnectContext context, ExecPlan plan) {
+                TResultBatch batch = new TResultBatch();
+                batch.addToRows(ByteBuffer.wrap(new byte[] {(byte) 251}));
+                return Pair.create(Lists.newArrayList(batch), Status.OK);
+            }
+        };
+        try {
+            // array type: the variable must be a NULL array, not a NULL varchar
+            new SetExecutor(ctx, (SetStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "set @arr_var = (select array_agg(activity) from user_var_null_db.t)", ctx)).execute();
+            Expr arrValue = ctx.getUserVariable("arr_var").getEvaluatedExpression();
+            Assertions.assertInstanceOf(NullLiteral.class, arrValue);
+            Assertions.assertTrue(arrValue.getType().isArrayType(), arrValue.getType().toSql());
+            // the analyzer must accept the variable where it needs an array argument
+            Assertions.assertNotNull(UtFrameUtils.getPlanAndFragment(ctx,
+                    "select array_contains(array_concat(@arr_var), 'a'), array_length(@arr_var)").second);
+
+            // scalar type
+            new SetExecutor(ctx, (SetStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "set @int_var = (select max(amount) from user_var_null_db.t)", ctx)).execute();
+            Expr intValue = ctx.getUserVariable("int_var").getEvaluatedExpression();
+            Assertions.assertInstanceOf(NullLiteral.class, intValue);
+            Assertions.assertTrue(intValue.getType().matchesType(IntegerType.INT), intValue.getType().toSql());
+
+            // JSON type: the variable keeps the varchar type, as for a non-NULL result
+            new SetExecutor(ctx, (SetStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "set @json_var = (select parse_json(max(activity)) from user_var_null_db.t)", ctx)).execute();
+            Expr jsonValue = ctx.getUserVariable("json_var").getEvaluatedExpression();
+            Assertions.assertInstanceOf(NullLiteral.class, jsonValue);
+            Assertions.assertTrue(jsonValue.getType().isVarchar(), jsonValue.getType().toSql());
+        } finally {
+            ctx.getUserVariables().remove("arr_var");
+            ctx.getUserVariables().remove("int_var");
+            ctx.getUserVariables().remove("json_var");
+            starRocksAssert.dropDatabase("user_var_null_db");
+        }
     }
 
     @Test
