@@ -1,0 +1,63 @@
+-- name: test_unnest_element_types
+CREATE TABLE t_unnest_vb (k INT NOT NULL, vb VARBINARY, d DECIMAL(50, 5)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_unnest_vb VALUES (1, X'', 1.5), (2, X'', 1.5), (3, X'01', 2.5);
+-- result:
+-- !result
+SELECT * FROM (VALUES (1)) AS a(c) JOIN LATERAL unnest([]);
+-- result:
+-- !result
+SELECT * FROM (VALUES (1)) AS a(c) JOIN LATERAL unnest([null]);
+-- result:
+1	None
+-- !result
+SELECT * FROM (VALUES (1)) AS a(c) LEFT JOIN LATERAL unnest([]) u ON true;
+-- result:
+1	None
+-- !result
+SELECT c, hex(unnest) FROM (VALUES (1)) AS a(c) JOIN LATERAL unnest([X'01', X'ABCD']);
+-- result:
+1	01
+1	ABCD
+-- !result
+SELECT c, unnest FROM (VALUES (1)) AS a(c) JOIN LATERAL unnest([CAST('10:11:12' AS TIME)]);
+-- result:
+1	10:11:12
+-- !result
+SELECT c, unnest FROM (VALUES (1)) AS a(c) JOIN LATERAL unnest([CAST(1.1 AS DECIMAL(50,5)), CAST(-2.25 AS DECIMAL(50,5))]);
+-- result:
+1	1.10000
+1	-2.25000
+-- !result
+SELECT c, hll_cardinality(unnest) FROM (VALUES (1)) AS a(c) JOIN LATERAL unnest([hll_hash('a')]);
+-- result:
+1	1
+-- !result
+SELECT bitmap_to_string(unnest) FROM (SELECT array_agg(to_bitmap(k)) AS a FROM t_unnest_vb) s JOIN LATERAL unnest(s.a) ORDER BY 1;
+-- result:
+1
+2
+3
+-- !result
+SELECT k, hex(unnest) FROM t_unnest_vb, unnest([vb, X'FF']) ORDER BY k, 2;
+-- result:
+1	
+1	FF
+2	
+2	FF
+3	01
+3	FF
+-- !result
+SELECT count(*) FROM t_unnest_vb JOIN [skew|t_unnest_vb.vb(X'')] t_unnest_vb tj ON t_unnest_vb.vb = tj.vb;
+-- result:
+5
+-- !result
+SELECT count(*) FROM t_unnest_vb JOIN [skew|t_unnest_vb.d(1.5)] t_unnest_vb tj ON t_unnest_vb.d = tj.d;
+-- result:
+5
+-- !result
+SELECT count(*) FROM t_unnest_vb JOIN [skew|t_unnest_vb.k(1)] t_unnest_vb tj ON t_unnest_vb.k = tj.k;
+-- result:
+3
+-- !result

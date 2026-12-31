@@ -259,6 +259,9 @@ public class SkewJoinOptimizeRule extends TransformationRule {
         } else if (otherSideSkewColumn == null) {
             return Lists.newArrayList();
         }
+        if (!isUnnestableSkewValueType(oldJoinOperator.getSkewValues())) {
+            return Lists.newArrayList();
+        }
 
         // 1. add salt for skew child and other child
         OptExpression newLeftChild;
@@ -379,6 +382,19 @@ public class SkewJoinOptimizeRule extends TransformationRule {
 
         LogicalProjectOperator projectOperator = new LogicalProjectOperator(projectMaps);
         return OptExpression.create(projectOperator, input);
+    }
+
+    // The salt table unnests ARRAY<common type of the skew values>. Backends older than the ones that unnest these
+    // element types fail such a plan, so a join on them is kept as it is: a hint must never break a working query
+    private static boolean isUnnestableSkewValueType(List<ScalarOperator> skewValues) {
+        if (skewValues == null || skewValues.isEmpty()) {
+            return true;
+        }
+        Type[] types = skewValues.stream().map(ScalarOperator::getType).toArray(Type[]::new);
+        Type elementType = Type.getCommonType(types, 0, types.length);
+        return !(elementType.isNull() || elementType.isBinaryType() || elementType.isTime() ||
+                elementType.isDecimal256() || elementType.isHllType() || elementType.isBitmapType() ||
+                elementType.isPercentile());
     }
 
     private OptExpression createSkewValueSaltTable(List<ScalarOperator> skewValues, OptimizerContext context) {
