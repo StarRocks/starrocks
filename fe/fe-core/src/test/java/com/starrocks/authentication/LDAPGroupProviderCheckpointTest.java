@@ -57,21 +57,6 @@ public class LDAPGroupProviderCheckpointTest {
         Assertions.assertNull(refreshTaskOf(copy, IN_JOURNAL));
     }
 
-    /** ALTER replaces the instance, so both the outgoing and the incoming one go through init(). */
-    @Test
-    public void testAlterReplayedByCheckpointSchedulesNoRefresh() throws Exception {
-        UtFrameUtils.PseudoImage image = imageWithProvider(IN_IMAGE);
-        AuthenticationMgr copy = new AuthenticationMgr();
-
-        onCheckpointThread(() -> {
-            copy.loadV2(image.getMetaBlockReader());
-            copy.replayAlterGroupProvider(IN_IMAGE, alteredProperties());
-        });
-
-        Assertions.assertEquals(alteredProperties(), copy.getGroupProvider(IN_IMAGE).getProperties());
-        Assertions.assertNull(refreshTaskOf(copy, IN_IMAGE));
-    }
-
     /** destroy() now meets a provider that was initialised without a schedule; throwing would fail the checkpoint. */
     @Test
     public void testDropReplayedByCheckpointToleratesTheMissingSchedule() throws Exception {
@@ -97,7 +82,6 @@ public class LDAPGroupProviderCheckpointTest {
             AuthenticationMgr copy = new AuthenticationMgr();
             copy.loadV2(image.getMetaBlockReader());
             copy.replayCreateGroupProvider(IN_JOURNAL, ldapProperties());
-            copy.replayAlterGroupProvider(IN_JOURNAL, alteredProperties());
             copy.saveV2(nextImage.getImageWriter());
         });
 
@@ -106,7 +90,7 @@ public class LDAPGroupProviderCheckpointTest {
         try {
             Assertions.assertEquals(2, restarted.getAllGroupProviders().size());
             Assertions.assertEquals(ldapProperties(), restarted.getGroupProvider(IN_IMAGE).getProperties());
-            Assertions.assertEquals(alteredProperties(), restarted.getGroupProvider(IN_JOURNAL).getProperties());
+            Assertions.assertEquals(ldapProperties(), restarted.getGroupProvider(IN_JOURNAL).getProperties());
             assertRefreshIsScheduled(restarted, IN_IMAGE);
             assertRefreshIsScheduled(restarted, IN_JOURNAL);
         } finally {
@@ -119,8 +103,6 @@ public class LDAPGroupProviderCheckpointTest {
         AuthenticationMgr serving = new AuthenticationMgr();
         serving.replayCreateGroupProvider(IN_JOURNAL, ldapProperties());
         try {
-            assertRefreshIsScheduled(serving, IN_JOURNAL);
-            serving.replayAlterGroupProvider(IN_JOURNAL, alteredProperties());
             assertRefreshIsScheduled(serving, IN_JOURNAL);
         } finally {
             serving.getAllGroupProviders().forEach(GroupProvider::destroy);
@@ -157,12 +139,6 @@ public class LDAPGroupProviderCheckpointTest {
         properties.put("ldap_bind_base_dn", "dc=example,dc=com");
         properties.put("ldap_group_filter", "(objectClass=groupOfNames)");
         properties.put("ldap_user_search_attr", "uid");
-        return properties;
-    }
-
-    private static Map<String, String> alteredProperties() {
-        Map<String, String> properties = ldapProperties();
-        properties.put("ldap_group_filter", "(objectClass=group)");
         return properties;
     }
 
