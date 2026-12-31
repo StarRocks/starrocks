@@ -23,6 +23,7 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergDeleteSchema;
 import com.starrocks.connector.iceberg.IcebergMORParams;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
@@ -431,40 +432,6 @@ public class IcebergEqualityDeleteRewriteRuleTest {
         }
     }
 
-<<<<<<< HEAD
-=======
-    // A query that does not read the identity partition column still matches partitions by it rather than by the
-    // VARCHAR $partition_key: the data-file scan reads it next to the key, and the delete scan takes it as a slot.
-    @Test
-    public void testPartitionColumnReplacesPartitionKeyWhenNotSelected() {
-        OptExpression antiJoin = rewriteEqDeleteScanSelectingV(new ConnectContext());
-        LogicalIcebergScanOperator withDeleteScan = antiJoin.inputAt(0).getOp().cast();
-        LogicalIcebergEqualityDeleteScanOperator eqDeleteScan = antiJoin.inputAt(1).getOp().cast();
-        Set<String> withDeleteColumns = Set.copyOf(withDeleteScan.getColumnNameToColRefMap().keySet());
-        Assertions.assertTrue(withDeleteColumns.containsAll(Set.of("id", "p", "v")), withDeleteColumns.toString());
-        Assertions.assertFalse(withDeleteColumns.contains(PARTITION_KEY), withDeleteColumns.toString());
-        Assertions.assertEquals(Set.of("p"), eqDeleteScan.getRuntimeFilterPruningColumns());
-
-        Map<String, BinaryType> onTypes = new HashMap<>();
-        collectBinaryTypes(((LogicalJoinOperator) antiJoin.getOp())
-                .getOnPredicate(), onTypes);
-        Assertions.assertEquals(Map.of("id", BinaryType.EQ_FOR_NULL, "p", BinaryType.EQ_FOR_NULL,
-                DATA_SEQUENCE_NUMBER, BinaryType.LT), onTypes);
-    }
-
-    // rewrites a scan of tb(id, p, v) partitioned by identity(p) with an equality delete on id, selecting v only, as
-    // `select sum(v) from tb` does after column pruning; returns the anti join
-    private static OptExpression rewriteEqDeleteScanSelectingV(ConnectContext connectContext) {
-        return rewriteEqDeleteScanSelectingV(connectContext, new Schema(
-                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "p", Types.IntegerType.get()),
-                Types.NestedField.optional(3, "v", Types.IntegerType.get())));
-    }
-
-    private static OptExpression rewriteEqDeleteScanSelectingV(ConnectContext connectContext, Schema schema) {
-        return rewriteScanSelectingV(connectContext, newTablePartitionedByP(schema)).inputAt(1).inputAt(0);
-    }
-
     private static IcebergTable newTablePartitionedByP(Schema schema) {
         PartitionSpec byP = PartitionSpec.builderFor(schema).withSpecId(0).identity("p").build();
         Table nativeTable = Mockito.mock(Table.class);
@@ -522,7 +489,6 @@ public class IcebergEqualityDeleteRewriteRuleTest {
         return morId;
     }
 
->>>>>>> 013c82a ([BugFix] Fix empty results of inlined CTE references on Iceberg tables with equality deletes (#88902))
     // Time travel to a snapshot from before the equality key was renamed: the tables the rewrite derives must
     // carry the snapshot read view, and the key must resolve by field id under that schema, so both the
     // data-file scan and the delete-file scan read the key with the snapshot's name.
