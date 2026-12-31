@@ -15,7 +15,7 @@
 package com.starrocks.sql.optimizer.operator.logical;
 
 import com.google.common.base.Preconditions;
-import com.google.common.collect.Lists;
+import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.EsTable;
 import com.starrocks.catalog.Table;
@@ -34,7 +34,8 @@ public class LogicalEsScanOperator extends LogicalScanOperator {
     // Taken once when the scan is built, so that pruning, the shard locations and the field mappings sent to the
     // BEs all come from one sync of the index metadata.
     private EsTable.MetaSnapshot metaSnapshot;
-    private List<EsShardPartitions> selectedIndex = Lists.newArrayList();
+    // Immutable: copies of the scan share it, so partition pruning replaces it rather than changing it in place.
+    private List<EsShardPartitions> selectedIndex = ImmutableList.of();
 
     public LogicalEsScanOperator(Table table,
                                  Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
@@ -65,6 +66,10 @@ public class LogicalEsScanOperator extends LogicalScanOperator {
 
     public List<EsShardPartitions> getSelectedIndex() {
         return this.selectedIndex;
+    }
+
+    public void setSelectedIndex(List<EsShardPartitions> selectedIndex) {
+        this.selectedIndex = ImmutableList.copyOf(selectedIndex);
     }
 
     @Override
