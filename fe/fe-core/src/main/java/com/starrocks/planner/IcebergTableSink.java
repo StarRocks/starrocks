@@ -26,7 +26,10 @@ import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
+import com.starrocks.thrift.TTypeDesc;
 import org.apache.iceberg.Table;
+
+import java.util.Map;
 
 import static com.starrocks.sql.ast.OutFileClause.PARQUET_COMPRESSION_TYPE_MAP;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
@@ -46,6 +49,7 @@ public class IcebergTableSink extends DataSink {
     private final String tableIdentifier;
     private final CloudConfiguration cloudConfiguration;
     private String targetBranch;
+    private Map<String, TTypeDesc> decimalColumnTypes;
 
     public IcebergTableSink(IcebergTable icebergTable, TupleDescriptor desc, boolean isStaticPartitionSink,
                             SessionVariable sessionVariable, String targetBranch) {
@@ -63,9 +67,14 @@ public class IcebergTableSink extends DataSink {
                 sessionVariable.getConnectorSinkCompressionCodec());
         this.targetMaxFileSize = IcebergUtil.resolveTargetMaxFileSize(nativeTable, sessionVariable);
         this.targetBranch = targetBranch;
+        this.decimalColumnTypes = getDecimalColumnTypes(icebergTable);
 
         String catalogName = icebergTable.getCatalogName();
         this.cloudConfiguration = IcebergUtil.getVendedCloudConfiguration(catalogName, icebergTable);
+    }
+
+    public void skipValueCheck() {
+        decimalColumnTypes = Map.of();
     }
 
     public String getTargetBranch() {
@@ -99,6 +108,10 @@ public class IcebergTableSink extends DataSink {
         TCloudConfiguration tCloudConfiguration = new TCloudConfiguration();
         cloudConfiguration.toThrift(tCloudConfiguration);
         tIcebergTableSink.setCloud_configuration(tCloudConfiguration);
+
+        if (!decimalColumnTypes.isEmpty()) {
+            tIcebergTableSink.setDecimal_column_types(decimalColumnTypes);
+        }
 
         tDataSink.setIceberg_table_sink(tIcebergTableSink);
         return tDataSink;

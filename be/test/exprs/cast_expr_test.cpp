@@ -2457,6 +2457,22 @@ static ColumnPtr cast_string_to_array_ptr(TExprNode& cast_expr, LogicalType elem
     return expr->evaluate(nullptr, nullptr);
 }
 
+TEST_F(VectorizedCastExprTest, string_to_decimal_array_keeps_overflow) {
+    TExprNode cast_expr;
+    cast_expr.opcode = TExprOpcode::CAST;
+    cast_expr.node_type = TExprNodeType::CAST_EXPR;
+    cast_expr.num_children = 2;
+    cast_expr.__isset.opcode = true;
+    cast_expr.__isset.child_type = true;
+    TTypeDesc type_desc =
+            TypeDescriptor::create_array_type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)).to_thrift();
+
+    // An element past the range of DECIMAL32
+    EXPECT_EQ("[NULL,999]", cast_string_to_array(cast_expr, type_desc, "[99999999999,999]"));
+    cast_expr.__set_cast_keep_decimal_overflow(true);
+    EXPECT_EQ("[1000000000,999,NULL]", cast_string_to_array(cast_expr, type_desc, "[99999999999,999,a]"));
+}
+
 TEST_F(VectorizedCastExprTest, string_to_array) {
     TExprNode cast_expr;
     cast_expr.opcode = TExprOpcode::CAST;
@@ -2890,7 +2906,7 @@ static ColumnPtr cast_to_variant(const TypeDescriptor& from_type, const ColumnPt
 }
 
 static ColumnPtr cast_from_variant(const TTypeDesc& to_type_desc, const ColumnPtr& column,
-                                   bool allow_throw_exception = false) {
+                                   bool allow_throw_exception = false, bool keep_decimal_overflow = false) {
     TExprNode cast_expr;
     cast_expr.opcode = TExprOpcode::CAST;
     cast_expr.node_type = TExprNodeType::CAST_EXPR;
@@ -2900,6 +2916,9 @@ static ColumnPtr cast_from_variant(const TTypeDesc& to_type_desc, const ColumnPt
     cast_expr.child_type = to_thrift(TYPE_VARIANT);
     cast_expr.type = to_type_desc;
     cast_expr.__set_child_type_desc(TypeDescriptor(TYPE_VARIANT).to_thrift());
+    if (keep_decimal_overflow) {
+        cast_expr.__set_cast_keep_decimal_overflow(true);
+    }
 
     ObjectPool pool;
     std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, cast_expr, allow_throw_exception));
@@ -3251,6 +3270,52 @@ TEST_F(VectorizedCastExprTest, struct_to_struct_same_order) {
     EXPECT_EQ(indices[1], 1);
 }
 
+// Evaluates a cast under sql_mode ERROR_IF_OVERFLOW
+static StatusOr<ColumnPtr> evaluate_with_error_if_overflow(Expr* expr) {
+    TQueryOptions query_options;
+    query_options.__set_overflow_mode(TOverflowMode::REPORT_ERROR);
+    RuntimeState state(TUniqueId(), query_options, TQueryGlobals(), nullptr);
+    ExprContext context(expr);
+    RETURN_IF_ERROR(context.prepare(&state));
+    CHECK(context.error_if_overflow());
+    return expr->evaluate_checked(&context, nullptr);
+}
+
+static ColumnPtr make_nullable_column(MutableColumnPtr data, const std::vector<uint8_t>& is_null) {
+    auto nulls = NullColumn::create();
+    for (auto n : is_null) {
+        nulls->get_data().push_back(n);
+    }
+    auto column = NullableColumn::create(std::move(data), std::move(nulls));
+    column->update_has_null();
+    return column;
+}
+
+// A cast that leaves overflows to the sink does so under ERROR_IF_OVERFLOW too, as a CASE may not select the value. A
+// string that is not a number is an error of the cast in this mode, so the sink gets a value to report as well.
+TEST_F(VectorizedCastExprTest, cast_keeps_decimal_overflow_under_error_if_overflow) {
+    ObjectPool pool;
+    auto expr = VectorizedCastExprFactory::create_cast_expr(
+            &pool, TYPE_VARCHAR_DESC, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 7, 2), false,
+            /*cast_by_name=*/false, /*keep_decimal_overflow=*/true);
+    ASSERT_TRUE(expr.ok()) << expr.status();
+    pool.add(expr.value());
+    auto data = BinaryColumn::create();
+    for (const char* value : {"45447405.68", "-1e30", "abc", "", "123456.78"}) {
+        data->append(Slice(value));
+    }
+    MockExpr child(TYPE_VARCHAR_DESC, make_nullable_column(std::move(data), {0, 0, 0, 1, 0}));
+    expr.value()->add_child(&child);
+
+    StatusOr<ColumnPtr> result;
+    ASSERT_NO_THROW(result = evaluate_with_error_if_overflow(expr.value()));
+    ASSERT_TRUE(result.ok()) << result.status();
+    const std::vector<std::string> expected = {"10000000.00", "-10000000.00", "10000000.00", "NULL", "123456.78"};
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i], result.value()->debug_item(i)) << "row " << i;
+    }
+}
+
 TEST_F(VectorizedCastExprTest, const_struct_to_struct_keeps_row_count) {
     constexpr size_t kInputSize = 3;
     TypeDescriptor from_type =
@@ -3441,6 +3506,45 @@ TEST_F(VectorizedCastExprTest, variant_string_cast_constants_and_nullable_rows) 
     auto variants = cast_to_variant(TYPE_VARCHAR_DESC, NullableColumn::create(std::move(strings), std::move(nulls)));
     auto result = cast_from_variant(gen_type_desc(TPrimitiveType::TINYINT), variants);
     ASSERT_EQ("[35, NULL, NULL, NULL, 0]", result->debug_string());
+}
+
+TEST_F(VectorizedCastExprTest, variant_to_decimal_keeps_overflow) {
+    const TTypeDesc type_desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 7, 2).to_thrift();
+    // Unlike make_variant_row_from_json(), which makes a string of a scalar
+    const auto make_variant = [](const std::string& json_text) {
+        auto json = JsonValue::parse_json_text(json_text);
+        CHECK(json.ok()) << json.status();
+        auto encoded = VariantEncoder::encode_json_to_variant(json.value());
+        CHECK(encoded.ok()) << encoded.status();
+        return encoded.value();
+    };
+    auto variants = VariantColumn::create();
+    // The cast of a string in a VARIANT gives NULL past the declared precision. A JSON null and a string that is not a
+    // number do not overflow.
+    for (const char* json : {"45447405", "-45447405.68", "1e30", "\"45447405.68\"", "\"-1e30\"", "\"123456.78\"",
+                             "123456.78", "123456", "null", "\"abc\"", "\"true\""}) {
+        variants->append(make_variant(json));
+    }
+    const VariantRowValue number = make_variant("45447405");
+    ASSERT_NE(VariantType::STRING, number.get_value().type());
+    const ColumnPtr column = std::move(variants);
+    const std::vector<std::string> expected = {"10000000.00",  "-10000000.00", "10000000.00", "10000000.00",
+                                               "-10000000.00", "123456.78",    "123456.78",   "123456.00",
+                                               "NULL",         "NULL",         "NULL"};
+    ColumnPtr result = cast_from_variant(type_desc, column, false, true);
+    ASSERT_EQ(expected.size(), result->size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i], result->debug_item(i)) << "row " << i;
+    }
+
+    result = cast_from_variant(type_desc, column);
+    for (size_t i : {0, 1, 2, 3, 4, 8, 9, 10}) {
+        EXPECT_TRUE(result->is_null(i)) << "row " << i;
+    }
+
+    result = cast_from_variant(type_desc, make_const_variant_column_from_json("45447405.68", 3), false, true);
+    ASSERT_EQ(3, result->size());
+    EXPECT_EQ("CONST: 10000000.00", result->debug_item(2));
 }
 
 TEST_F(VectorizedCastExprTest, variant_string_cast_in_array) {

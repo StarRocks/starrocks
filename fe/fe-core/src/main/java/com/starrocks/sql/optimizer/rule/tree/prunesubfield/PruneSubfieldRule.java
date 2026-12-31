@@ -228,7 +228,7 @@ public class PruneSubfieldRule extends TransformationRule {
                 } else if (SUPPORT_CAST_TYPE.containsKey(cast.getType().getPrimitiveType())) {
                     Function func = SUPPORT_CAST_TYPE.get(cast.getType().getPrimitiveType());
                     return new CastOperator(cast.getType(), new CallOperator(func.functionName(), func.getReturnType(),
-                            childCall.getChildren(), func));
+                            childCall.getChildren(), func), cast.isImplicit(), cast.keepsDecimalOverflow());
                 }
             }
             return cast;

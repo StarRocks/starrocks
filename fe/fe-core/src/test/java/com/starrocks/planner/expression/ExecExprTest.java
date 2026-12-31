@@ -45,7 +45,9 @@ import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.MapType;
+import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Test;
 
@@ -359,6 +361,20 @@ public class ExecExprTest {
         ExecSlotRef nullable = makeSlotRef(1, 0, IntegerType.INT, true);
         ExecCast castNullable = new ExecCast(IntegerType.BIGINT, nullable, false);
         assertTrue(castNullable.isNullable());
+    }
+
+    @Test
+    public void testExecCastKeepsDecimalOverflow() {
+        Type decimal52 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 5, 2);
+        ExecSlotRef bigint = makeSlotRef(1, 0, IntegerType.BIGINT, true);
+
+        TExprNode implicit = new TExprNode();
+        new ExecCast(decimal52, bigint, true).toThrift(implicit);
+        assertFalse(implicit.isSetCast_keep_decimal_overflow());
+
+        TExprNode keepsOverflow = new TExprNode();
+        new ExecCast(decimal52, bigint, true, true).clone().toThrift(keepsOverflow);
+        assertTrue(keepsOverflow.isCast_keep_decimal_overflow());
     }
 
     @Test

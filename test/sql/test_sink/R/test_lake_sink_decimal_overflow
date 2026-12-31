@@ -1,0 +1,376 @@
+-- name: test_iceberg_sink_decimal_overflow
+function: create_catalog("iceberg_dec_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table src (k int, d9 decimal(9, 2), n bigint, d38 decimal(38, 2), dbl double, s varchar(40), a array<decimal(38, 2)>)
+duplicate key(k) distributed by hash(k) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into src values
+    (1, 123.45, 123, 123.45, 123.45, '123.45', [1, 123.45]),
+    (2, 123456.78, 123456, 123456.78, 123456.78, '123456.78', [1, 123456.78]),
+    (3, null, 45447405, 45447405.68, 45447405.68, '45447405.68', [1, 45447405.68]),
+    (4, null, -45447405, -45447405.68, 1e30, '-1e30', null),
+    (5, null, null, null, null, 'abc', null);
+-- result:
+-- !result
+create database iceberg_dec_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+create table iceberg_dec_${uuid0}.db_${uuid0}.t (id int, d decimal(7, 2), a array<decimal(7, 2)>)
+properties ("format-version" = "2", "location" = "${storage_root}/test_iceberg_sink_decimal_overflow/${uuid0}/t");
+-- result:
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, d38, a from src where k = 1;
+-- result:
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, d9, null from src where k = 2;
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, n, null from src where k = 2;
+-- result:
+[REGEX].*Decimal '123456\.00' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, n, null from src where k = 3;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, n, null from src where k = 4;
+-- result:
+[REGEX].*Decimal '-10000000\.00' or less is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, d38, null from src where k = 2;
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, d38, null from src where k = 3;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, dbl, null from src where k = 4;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, s, null from src where k = 3;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, s, null from src where k = 4;
+-- result:
+[REGEX].*Decimal '-10000000\.00' or less is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, null, a from src where k = 2;
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'a' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, null, a from src where k = 3;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'a' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select 1, 123456.78, null;
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select 1, 45447405.68, null;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select 1, null, [1, 45447405.68];
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'a' is DECIMAL\(7,2\).*
+-- !result
+select * from iceberg_dec_${uuid0}.db_${uuid0}.t order by id;
+-- result:
+1	123.45	[1.00,123.45]
+-- !result
+update iceberg_dec_${uuid0}.db_${uuid0}.t set d = id + 123455.78 where id = 1;
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+update iceberg_dec_${uuid0}.db_${uuid0}.t set d = id + 45447404.68 where id = 1;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+update iceberg_dec_${uuid0}.db_${uuid0}.t set a = [d, id + 45447404.68] where id = 1;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'a' is DECIMAL\(7,2\).*
+-- !result
+select * from iceberg_dec_${uuid0}.db_${uuid0}.t order by id;
+-- result:
+1	123.45	[1.00,123.45]
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t t using (select k - 1 as k, d38 from src where k = 2) s on t.id = s.k when matched then update set d = s.d38;
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t t using (select k - 2 as k, d38 from src where k = 3) s on t.id = s.k when matched then update set d = s.d38;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t t using (select k, d9 from src where k = 2) s on t.id = s.k when not matched then insert (id, d) values (s.k, s.d9);
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t t using (select k, n from src where k = 3) s on t.id = s.k when not matched then insert (id, d) values (s.k, s.n);
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+select * from iceberg_dec_${uuid0}.db_${uuid0}.t order by id;
+-- result:
+1	123.45	[1.00,123.45]
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, n, null from (select k, n from src order by k limit 1) x;
+-- result:
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t t using (select k, d38 from src) s on t.id = s.k when matched then update set d = s.d38 when not matched and s.k = 5 then insert (id, d) values (s.k, s.d38);
+-- result:
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k + 10, cast(if(k = 3, d38, null) as decimal(7, 2)), null from src where k in (2, 3);
+-- result:
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k + 10, s, null from src where k = 5;
+-- result:
+-- !result
+select * from iceberg_dec_${uuid0}.db_${uuid0}.t order by id, d, array_length(a);
+-- result:
+1	123.45	None
+1	123.45	[1.00,123.45]
+5	None	None
+12	None	None
+13	None	None
+15	None	None
+-- !result
+create table iceberg_dec_${uuid0}.db_${uuid0}.t23 (id int, d decimal(23, 1))
+properties ("format-version" = "2", "location" = "${storage_root}/test_iceberg_sink_decimal_overflow/${uuid0}/t23");
+-- result:
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t23 select 1, cast('9999999999999999999999.9' as decimal(23, 1));
+-- result:
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t23 t using (select k, cast('1234567890123456789012' as decimal(38, 0)) as v from src) s on t.id = s.k when matched and s.k = 5 then update set d = s.v when not matched and s.k = 2 then insert (id, d) values (s.k, s.v);
+-- result:
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t23 t using (select k, cast('10000000000000000000000' as decimal(38, 0)) as v from src) s on t.id = s.k when matched and s.k = 5 then update set d = s.v when not matched and s.k = 3 then insert (id, d) values (s.k, s.v);
+-- result:
+[REGEX].*Decimal '10000000000000000000000\.0' is out of range\. The type of 'd' is DECIMAL\(23,1\).*
+-- !result
+select * from iceberg_dec_${uuid0}.db_${uuid0}.t23 order by id;
+-- result:
+1	9999999999999999999999.9
+2	1234567890123456789012.0
+-- !result
+set enable_insert_strict = false;
+-- result:
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t select k, d9, null from src where k = 2;
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into iceberg_dec_${uuid0}.db_${uuid0}.t properties ("strict_mode" = "false") select k, n, null from src where k = 3;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+update iceberg_dec_${uuid0}.db_${uuid0}.t set d = id + 45447404.68 where id = 1;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t t using (select k - 1 as k, d38 from src where k = 2) s on t.id = s.k when matched then update set d = s.d38;
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+set enable_insert_strict = true;
+-- result:
+-- !result
+select * from iceberg_dec_${uuid0}.db_${uuid0}.t order by id, d, array_length(a);
+-- result:
+1	123.45	None
+1	123.45	[1.00,123.45]
+5	None	None
+12	None	None
+13	None	None
+15	None	None
+-- !result
+set sql_mode = 'ERROR_IF_OVERFLOW';
+-- result:
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t t using (select if(k = 3, 12, k) as k, n from src where k in (1, 3)) s on t.id = s.k when matched and s.k = 1 then update set d = s.n when matched then delete;
+-- result:
+-- !result
+merge into iceberg_dec_${uuid0}.db_${uuid0}.t t using (select if(k = 3, 13, k) as k, n from src where k in (1, 3)) s on t.id = s.k when matched then update set d = s.n;
+-- result:
+[REGEX].*Decimal '10000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+select * from iceberg_dec_${uuid0}.db_${uuid0}.t order by id, d, array_length(a);
+-- result:
+1	123.00	None
+1	123.00	[1.00,123.45]
+5	None	None
+13	None	None
+15	None	None
+-- !result
+CLEANUP {
+set catalog default_catalog;
+drop table if exists iceberg_dec_${uuid0}.db_${uuid0}.t force;
+drop table if exists iceberg_dec_${uuid0}.db_${uuid0}.t23 force;
+drop database if exists iceberg_dec_${uuid0}.db_${uuid0} force;
+drop catalog if exists iceberg_dec_${uuid0};
+drop database if exists default_catalog.db_${uuid0} force;
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_sink_decimal_overflow/${uuid0}/ > /dev/null
+} END CLEANUP
+
+-- name: test_iceberg_dml_on_file_with_wider_decimal
+function: create_catalog("iceberg_wide_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_wide_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+create table iceberg_wide_${uuid0}.db_${uuid0}.t (id int, d decimal(7, 2))
+properties ("format-version" = "2", "location" = "${storage_root}/test_iceberg_dml_on_file_with_wider_decimal/${uuid0}/t");
+-- result:
+-- !result
+insert into files("path" = "${storage_root}/test_iceberg_dml_on_file_with_wider_decimal/${uuid0}/src/", "format" = "parquet", ${storage_props})
+select * from (values (1, cast(123456.78 as decimal(9, 2))), (6, cast(123456.78 as decimal(9, 2)))) v (id, d);
+-- result:
+-- !result
+alter table iceberg_wide_${uuid0}.db_${uuid0}.t execute add_files(location = "${storage_root}/test_iceberg_dml_on_file_with_wider_decimal/${uuid0}/src", file_format = "parquet");
+-- result:
+-- !result
+insert into iceberg_wide_${uuid0}.db_${uuid0}.t values (2, 1);
+-- result:
+-- !result
+select * from iceberg_wide_${uuid0}.db_${uuid0}.t order by id;
+-- result:
+1	123456.78
+2	1.00
+6	123456.78
+-- !result
+[UC]alter table iceberg_wide_${uuid0}.db_${uuid0}.t execute rewrite_data_files("rewrite_all" = "true");
+select * from iceberg_wide_${uuid0}.db_${uuid0}.t order by id;
+-- result:
+1	123456.78
+2	1.00
+6	123456.78
+-- !result
+update iceberg_wide_${uuid0}.db_${uuid0}.t set id = 4 where id = 1;
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+update iceberg_wide_${uuid0}.db_${uuid0}.t set d = 5 where id = 1;
+-- result:
+-- !result
+merge into iceberg_wide_${uuid0}.db_${uuid0}.t t using (select id + 4 as k from iceberg_wide_${uuid0}.db_${uuid0}.t where id = 2) s on t.id = s.k when matched then delete;
+-- result:
+-- !result
+select * from iceberg_wide_${uuid0}.db_${uuid0}.t order by id;
+-- result:
+1	5.00
+2	1.00
+-- !result
+CLEANUP {
+drop table if exists iceberg_wide_${uuid0}.db_${uuid0}.t force;
+drop database if exists iceberg_wide_${uuid0}.db_${uuid0} force;
+drop catalog if exists iceberg_wide_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_dml_on_file_with_wider_decimal/${uuid0}/ > /dev/null
+} END CLEANUP
+
+-- name: test_hive_sink_decimal_overflow
+function: create_catalog("hive_dec_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+-- result:
+None
+-- !result
+set catalog hive_dec_${uuid0};
+-- result:
+-- !result
+function: create_hive_database("hive_dec_db_${uuid0}")
+-- result:
+None
+-- !result
+use hive_dec_db_${uuid0};
+-- result:
+-- !result
+create table t_parquet (id int, d decimal(7, 2)) properties ("file_format" = "parquet");
+-- result:
+-- !result
+create table t_orc (id int, d decimal(7, 2)) properties ("file_format" = "orc");
+-- result:
+-- !result
+create table t_text (id int, d decimal(7, 2)) properties ("file_format" = "textfile");
+-- result:
+-- !result
+insert into t_parquet select 1, cast(123.45 as decimal(9, 2));
+-- result:
+-- !result
+insert into t_orc select 1, cast(123.45 as decimal(9, 2));
+-- result:
+-- !result
+insert into t_text select 1, cast(123.45 as decimal(9, 2));
+-- result:
+-- !result
+insert into t_parquet select 2, cast(123456.78 as decimal(9, 2));
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into t_orc select 2, cast(123456.78 as decimal(9, 2));
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into t_text select 2, cast(123456.78 as decimal(9, 2));
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into t_parquet select 3, cast(45447405.68 as decimal(38, 2));
+-- result:
+[REGEX].*Decimal '45447405\.68' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into t_orc select 3, cast(45447405.68 as decimal(38, 2));
+-- result:
+[REGEX].*Decimal '45447405\.68' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+insert into t_text select 3, cast(45447405.68 as decimal(38, 2));
+-- result:
+[REGEX].*Decimal '45447405\.68' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+set enable_insert_strict = false;
+-- result:
+-- !result
+insert into t_parquet select 5, cast(123456.78 as decimal(9, 2));
+-- result:
+[REGEX].*Decimal '123456\.78' is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+set enable_insert_strict = true;
+-- result:
+-- !result
+insert into t_parquet select 4, cast('123456789012345678901.5' as decimal(38, 2));
+-- result:
+[REGEX].*Decimal '10000000000000000\.00' or greater is out of range\. The type of 'd' is DECIMAL\(7,2\).*
+-- !result
+select * from t_parquet order by id;
+-- result:
+1	123.45
+-- !result
+select * from t_orc order by id;
+-- result:
+1	123.45
+-- !result
+select * from t_text order by id;
+-- result:
+1	123.45
+-- !result
+CLEANUP {
+set catalog default_catalog;
+drop table if exists hive_dec_${uuid0}.hive_dec_db_${uuid0}.t_parquet force;
+drop table if exists hive_dec_${uuid0}.hive_dec_db_${uuid0}.t_orc force;
+drop table if exists hive_dec_${uuid0}.hive_dec_db_${uuid0}.t_text force;
+drop database if exists hive_dec_${uuid0}.hive_dec_db_${uuid0} force;
+drop catalog if exists hive_dec_${uuid0};
+} END CLEANUP

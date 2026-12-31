@@ -29,15 +29,22 @@ import java.util.List;
  */
 public class ExecCast extends ExecExpr {
     private final boolean isImplicit;
+    private final boolean keepsDecimalOverflow;
 
     public ExecCast(Type targetType, ExecExpr child, boolean isImplicit) {
+        this(targetType, child, isImplicit, false);
+    }
+
+    public ExecCast(Type targetType, ExecExpr child, boolean isImplicit, boolean keepsDecimalOverflow) {
         super(targetType, List.of(child));
         this.isImplicit = isImplicit;
+        this.keepsDecimalOverflow = keepsDecimalOverflow;
     }
 
     private ExecCast(ExecCast other) {
         super(other.type, other.cloneChildren());
         this.isImplicit = other.isImplicit;
+        this.keepsDecimalOverflow = other.keepsDecimalOverflow;
         this.originType = other.originType;
         this.isIndexOnlyFilter = other.isIndexOnlyFilter;
     }
@@ -85,6 +92,9 @@ public class ExecCast extends ExecExpr {
                     SqlModeHelper.MODE_STRUCT_CAST_BY_NAME)) {
                 node.setCast_struct_by_name(true);
             }
+        }
+        if (keepsDecimalOverflow) {
+            node.setCast_keep_decimal_overflow(true);
         }
     }
 

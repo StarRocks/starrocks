@@ -347,6 +347,9 @@ struct TIcebergTableSink {
     12: optional TIcebergTableSinkExt ext
     // Parquet encryption info for encrypted Iceberg tables
     13: optional PlanNodes.TParquetEncryptionInfo parquet_encryption_info
+    // The declared type of each column with a DECIMAL in it. The BE fails a write of a value with more digits than it
+    // allows. Unset means no check.
+    24: optional map<string, Types.TTypeDesc> decimal_column_types
 }
 
 struct THiveTableSink {
@@ -359,6 +362,9 @@ struct THiveTableSink {
     7: optional CloudConfiguration.TCloudConfiguration cloud_configuration
     8: optional i64 target_max_file_size
     9: optional Descriptors.TTextFileDesc text_file_desc // for textfile format
+    // The declared type of each data column with a DECIMAL in it. The BE fails a write of a value with more digits than
+    // it allows. Unset means no check.
+    10: optional map<string, Types.TTypeDesc> decimal_column_types
 }
 
 struct TTableFunctionTableSink {
