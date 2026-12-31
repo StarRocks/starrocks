@@ -218,6 +218,22 @@ protected:
         }
     }
 
+    // Runs |run| in a process that starts to exit at the |n|-th exit check, counted from 0. Returns whether |run| got
+    // that far.
+    template <class Run>
+    bool run_with_exit_at(int n, Run run) {
+        int checks = 0;
+        SyncPoint::GetInstance()->SetCallBack("vacuum:check_process_exit",
+                                              [&](void* arg) { *static_cast<bool*>(arg) = checks++ >= n; });
+        SyncPoint::GetInstance()->EnableProcessing();
+        run();
+        SyncPoint::GetInstance()->ClearCallBack("vacuum:check_process_exit");
+        SyncPoint::GetInstance()->DisableProcessing();
+        // A stopped run may leave a batch of deletions behind.
+        StorageEngine::instance()->wait_storage_cleanup_tasks();
+        return checks > n;
+    }
+
     std::vector<std::string> _tablet_aliases;
 };
 
@@ -8566,6 +8582,206 @@ TEST_P(LakeVacuumTest, test_vacuum_bundle_keeps_v1_metadata_when_range_empty) {
         EXPECT_TRUE(file_exist(tablet_metadata_filename(700, 2)));
         EXPECT_TRUE(file_exist(tablet_metadata_filename(701, 2)));
     }
+}
+
+// Dropping tablets stops at any exit check without deleting metadata, so that the next drop can finish the work.
+TEST_P(LakeVacuumTest, test_delete_tablets_stops_when_process_exits) {
+    const std::string segment = "0000000000000064_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat";
+    auto prepare = [&] {
+        clear_and_init_test_dir();
+        put_cached_bundles({700, 701}, 2, 4);
+        create_data_file(segment);
+        auto log = std::make_shared<TxnLog>();
+        log->set_tablet_id(700);
+        log->set_txn_id(100);
+        log->mutable_op_write()->mutable_rowset()->add_segment_metas()->set_filename(segment);
+        ASSERT_OK(_tablet_mgr->put_txn_log(log));
+        // The version log of one transaction in both formats.
+        ASSERT_OK(_tablet_mgr->put_txn_vlog(log, 5));
+        ASSERT_OK(_tablet_mgr->put_txn_vlog_group({log, log}, 5));
+        CombinedTxnLogPB combined;
+        for (auto tablet_id : {700, 701}) {
+            auto* tablet_log = combined.add_txn_logs();
+            tablet_log->set_tablet_id(tablet_id);
+            tablet_log->set_txn_id(101);
+            tablet_log->set_partition_id(10);
+        }
+        ASSERT_OK(_tablet_mgr->put_combined_txn_log(combined));
+        _tablet_mgr->prune_metacache();
+    };
+    DeleteTabletRequest request;
+    request.add_tablet_ids(700);
+    request.add_tablet_ids(701);
+    int stops = 0;
+    for (;; stops++) {
+        SCOPED_TRACE(stops);
+        ASSERT_NO_FATAL_FAILURE(prepare());
+        DeleteTabletResponse response;
+        bool stopped = run_with_exit_at(stops, [&] { delete_tablets(_tablet_mgr.get(), request, &response); });
+        if (stopped) {
+            ASSERT_EQ(TStatusCode::CANCELLED, response.status().status_code()) << response.status().DebugString();
+            for (auto version : {2, 3, 4}) {
+                ASSERT_TRUE(file_exist(tablet_metadata_filename(0, version)));
+            }
+            response.Clear();
+            delete_tablets(_tablet_mgr.get(), request, &response);
+        }
+        ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+        for (auto version : {2, 3, 4}) {
+            ASSERT_FALSE(file_exist(tablet_metadata_filename(0, version)));
+        }
+        ASSERT_FALSE(file_exist(segment));
+        ASSERT_FALSE(file_exist(txn_log_filename(700, 100)));
+        ASSERT_FALSE(file_exist(txn_vlog_filename(700, 5)));
+        ASSERT_FALSE(file_exist(txn_vlog_group_filename(700, 5)));
+        ASSERT_FALSE(file_exist(combined_txn_log_filename(101)));
+        if (!stopped) {
+            break;
+        }
+    }
+    // The entry, 3 bundles, 3 versions of each of the 2 tablets, the version log in both formats, 3 logs and the
+    // combined log.
+    EXPECT_EQ(1 + 3 + 3 * 2 + 1 + 3 + 1, stops);
+}
+
+// Vacuum stops at any exit check before it deletes metadata or after it deleted all of the range, so that the next
+// round can finish the work.
+TEST_P(LakeVacuumTest, test_vacuum_stops_when_process_exits) {
+    for (bool incremental : {false, true}) {
+        SCOPED_TRACE(incremental);
+        VacuumRequest request;
+        request.set_partition_id(10);
+        request.set_min_retain_version(4);
+        request.set_grace_timestamp(2000);
+        request.set_enable_file_bundling(true);
+        for (auto tablet_id : {500, 501}) {
+            auto* info = request.add_tablet_infos();
+            info->set_tablet_id(tablet_id);
+            info->set_min_version(2);
+        }
+        if (incremental) {
+            request.set_max_versions_per_round(100);
+        }
+        // The first round of the incremental protocol proposes a range, the second one deletes it.
+        for (int round = 0; round < (incremental ? 2 : 1); round++) {
+            SCOPED_TRACE(round);
+            const bool deletes = !incremental || round == 1;
+            VacuumResponse response;
+            int stops_before_deletion = 0;
+            for (int stops = 0;; stops++) {
+                SCOPED_TRACE(stops);
+                clear_and_init_test_dir();
+                ASSERT_NO_FATAL_FAILURE(put_cached_bundles({500, 501}, 2, 4));
+                _tablet_mgr->prune_metacache();
+                response.Clear();
+                // The exit is reported even though the deadline has passed as well.
+                const int64_t deadline_ms = stops == 0 ? 1 : 0;
+                bool stopped =
+                        run_with_exit_at(stops, [&] { vacuum(_tablet_mgr.get(), request, &response, deadline_ms); });
+                if (stopped) {
+                    ASSERT_EQ(TStatusCode::CANCELLED, response.status().status_code())
+                            << response.status().DebugString();
+                    const bool kept = file_exist(tablet_metadata_filename(0, 2));
+                    ASSERT_EQ(kept, file_exist(tablet_metadata_filename(0, 3)));
+                    ASSERT_TRUE(file_exist(tablet_metadata_filename(0, 4)));
+                    // Only the second round goes on after the deletion, to propose the next range.
+                    ASSERT_TRUE(kept || round == 1);
+                    stops_before_deletion += kept;
+                    response.Clear();
+                    vacuum(_tablet_mgr.get(), request, &response);
+                }
+                ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+                ASSERT_EQ(!deletes, file_exist(tablet_metadata_filename(0, 2)));
+                ASSERT_EQ(!deletes, file_exist(tablet_metadata_filename(0, 3)));
+                ASSERT_TRUE(file_exist(tablet_metadata_filename(0, 4)));
+                if (!stopped) {
+                    break;
+                }
+            }
+            // The entry and at least 2 checks for each of the 2 tablets.
+            EXPECT_GE(stops_before_deletion, 1 + 2 * 2);
+            request.mutable_vacuum_state()->CopyFrom(response.vacuum_state());
+        }
+    }
+}
+
+// The commit round reads the retained version of every tablet, even of those with nothing to walk below it.
+TEST_P(LakeVacuumTest, test_vacuum_commit_checks_process_exit_for_each_tablet) {
+    for (auto tablet_id : {500, 501, 502}) {
+        auto metadata = std::make_shared<TabletMetadataPB>();
+        metadata->set_id(tablet_id);
+        metadata->set_version(4);
+        metadata->set_commit_time(1000);
+        metadata->set_prev_garbage_version(1);
+        ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+    }
+    _tablet_mgr->prune_metacache();
+    VacuumRequest request;
+    request.set_partition_id(10);
+    request.set_min_retain_version(4);
+    request.set_grace_timestamp(2000);
+    request.set_max_versions_per_round(100);
+    auto* state = request.mutable_vacuum_state();
+    state->set_to_delete_low(2);
+    state->set_to_delete_high(4);
+    state->set_pass_start_version(4);
+    for (auto tablet_id : {500, 501, 502}) {
+        auto* info = request.add_tablet_infos();
+        info->set_tablet_id(tablet_id);
+        info->set_min_version(2);
+    }
+    int reads = 0;
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::load_tablet_metadata:path", [&](void*) { reads++; });
+    DeferOp defer([] { SyncPoint::GetInstance()->ClearCallBack("TabletManager::load_tablet_metadata:path"); });
+    VacuumResponse response;
+    // The entry and the first tablet pass, the second tablet does not.
+    ASSERT_TRUE(run_with_exit_at(2, [&] { vacuum(_tablet_mgr.get(), request, &response); }));
+    EXPECT_EQ(TStatusCode::CANCELLED, response.status().status_code()) << response.status().DebugString();
+    EXPECT_EQ(1, reads);
+}
+
+// Full vacuum stops at any exit check without deleting a data file, and the next one finishes the work.
+TEST_P(LakeVacuumTest, test_vacuum_full_stops_when_process_exits) {
+    const std::string orphan = "0000000000000001_27dc159f-6bfc-4a3a-9d9c-c97c10bb2e1d.dat";
+    const auto orphan_path = join_path(join_path(kTestDir, kSegmentDirectoryName), orphan);
+    VacuumFullRequest request;
+    request.set_partition_id(10);
+    request.set_tablet_id(500);
+    request.set_min_active_txn_id(100);
+    request.set_grace_timestamp(2000);
+    request.set_min_check_version(1);
+    request.set_max_check_version(4);
+    int stops = 0;
+    for (;; stops++) {
+        SCOPED_TRACE(stops);
+        clear_and_init_test_dir();
+        ASSERT_NO_FATAL_FAILURE(put_empty_metadata({500}, 3, 4));
+        ASSERT_NO_FATAL_FAILURE(put_cached_bundles({501, 502}, 3, 4));
+        ASSERT_NO_FATAL_FAILURE(create_data_file(orphan));
+        // The orphan scan of vacuum_full() compares the mtime with the current time.
+        std::filesystem::last_write_time(orphan_path,
+                                         std::filesystem::last_write_time(orphan_path) - std::chrono::seconds(60));
+        _tablet_mgr->prune_metacache();
+        VacuumFullResponse response;
+        bool stopped = run_with_exit_at(stops, [&] { vacuum_full(_tablet_mgr.get(), request, &response); });
+        if (stopped) {
+            ASSERT_EQ(TStatusCode::CANCELLED, response.status().status_code()) << response.status().DebugString();
+            ASSERT_TRUE(file_exist(orphan));
+            response.Clear();
+            vacuum_full(_tablet_mgr.get(), request, &response);
+        }
+        ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+        ASSERT_FALSE(file_exist(orphan));
+        for (auto tablet_id : {500, 0}) {
+            ASSERT_FALSE(file_exist(tablet_metadata_filename(tablet_id, 3)));
+            ASSERT_TRUE(file_exist(tablet_metadata_filename(tablet_id, 4)));
+        }
+        if (!stopped) {
+            break;
+        }
+    }
+    // The entry, 1 expired version and 1 retained version in each of the 2 layouts, and the orphan files.
+    EXPECT_EQ(1 + 2 + 2 + 1, stops);
 }
 
 } // namespace starrocks::lake

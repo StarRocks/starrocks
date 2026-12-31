@@ -164,11 +164,13 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
     // |isRangeDistribution| tells BE these tablets share physical files with the tablets a reshard
     // produced, so it must not delete their data files. BE can otherwise only infer that from a dropped
     // tablet's own metadata, which vacuum removes -- and then it deleted files a split child still read.
-    public static void dropTabletAndDeleteShard(ComputeResource computeResource,
-                                                List<Long> shardIds, StarOSAgent starOSAgent,
-                                                boolean isFileBundling, boolean isRangeDistribution) {
+    //
+    // Returns the shards deleted from StarMgr. The others stay there, so that the caller can try them again.
+    public static Set<Long> dropTabletAndDeleteShard(ComputeResource computeResource,
+                                                     List<Long> shardIds, StarOSAgent starOSAgent,
+                                                     boolean isFileBundling, boolean isRangeDistribution) {
         if (shardIds.isEmpty()) {
-            return;
+            return Set.of();
         }
         Preconditions.checkNotNull(starOSAgent);
         Map<Long, Set<Long>> shardIdsByBeMap = new HashMap<>();
@@ -299,8 +301,10 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                 SHARD_DELETE_COUNTER.increase((long) shardToDelete.size());
             } catch (DdlException e) {
                 LOG.info("Failed to delete shard: {} from starMgr, error: {}", shardToDelete, e.getMessage());
+                return Set.of();
             }
         }
+        return shardToDelete;
     }
 
     private boolean isSafeToDelete(long shardGroupId, ShardGroupInfo shardInfo) {
@@ -651,24 +655,26 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
         redundantGroupToShards.keySet().removeAll(snapshotProtectedShardGroups);
         redundantGroupToShards.values().removeIf(Set::isEmpty);
 
-        // try to delete data, if fail, still delete redundant shard meta in starmgr
-        Set<Long> shardToDelete = new HashSet<>();
-        for (Map.Entry<Long, Set<Long>> entry : redundantGroupToShards.entrySet()) {
-            if (forceDeleteData) {
+        if (forceDeleteData) {
+            boolean deleted = false;
+            for (Set<Long> shardIds : redundantGroupToShards.values()) {
                 try {
-                    List<Long> shardIds = new ArrayList<>();
-                    shardIds.addAll(entry.getValue());
-                    dropTabletAndDeleteShard(computeResource, shardIds, starOSAgent, table.isFileBundling(),
-                            table.isRangeDistribution());
+                    deleted |= !dropTabletAndDeleteShard(computeResource, new ArrayList<>(shardIds), starOSAgent,
+                            table.isFileBundling(), table.isRangeDistribution()).isEmpty();
                 } catch (Exception e) {
                     // ignore exception
                     LOG.info(e.getMessage());
                 }
             }
-            shardToDelete.addAll(entry.getValue());
+            // A shard whose data is not deleted stays in starmgr for the next round: without it nothing would refer to
+            // the data any more. The config allows to delete it anyway.
+            if (!Config.meta_sync_force_delete_shard_meta) {
+                return deleted;
+            }
         }
 
-        // do final meta delete, regardless whether above tablet deleted or not
+        Set<Long> shardToDelete = new HashSet<>();
+        redundantGroupToShards.values().forEach(shardToDelete::addAll);
         if (!shardToDelete.isEmpty()) {
             starOSAgent.deleteShards(shardToDelete);
             SHARD_DELETE_COUNTER.increase((long) shardToDelete.size());
