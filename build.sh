@@ -152,9 +152,9 @@ Usage: $0 <options>
      --without-connector-jdbc
                         build Backend without the JDBC connector
      --with-connector-kudu
-                        build Frontend and Backend with Kudu support (default)
+                        build Frontend and Backend with Kudu support
      --without-connector-kudu
-                        build Frontend and Backend without Kudu support
+                        build Frontend and Backend without Kudu support (default)
      --without-connector-mysql
                         build Backend without the MySQL connector
      --with-connector-lance
@@ -287,7 +287,7 @@ WITH_BENCH=OFF
 WITH_CONNECTOR_BENCHMARK=ON
 WITH_CONNECTOR_ELASTICSEARCH=ON
 WITH_CONNECTOR_JDBC=ON
-WITH_CONNECTOR_KUDU=ON
+WITH_CONNECTOR_KUDU=OFF
 WITH_CONNECTOR_MYSQL=ON
 WITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE:-OFF}
 WITH_CLANG_TIDY=OFF
@@ -593,8 +593,9 @@ if [ "x$DISABLE_JAVA_CHECK_STYLE" = "xON" ] ; then
 fi
 
 java_ext_mvn_opts=()
-if [ "${WITH_CONNECTOR_KUDU}" = "OFF" ]; then
-    addon_mvn_opts="${addon_mvn_opts} -Dkudu.dependency.scope=provided"
+if [ "${WITH_CONNECTOR_KUDU}" = "ON" ]; then
+    addon_mvn_opts="${addon_mvn_opts} -Dkudu.dependency.scope=compile"
+else
     java_ext_mvn_opts=(-pl '!kudu-reader')
 fi
 

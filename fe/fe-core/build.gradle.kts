@@ -22,7 +22,7 @@ plugins {
     id("com.baidu.jprotobuf") version "1.2.1"
 }
 
-val kuduDependencyScope = providers.gradleProperty("kudu.dependency.scope").orElse("compile").get()
+val kuduDependencyScope = providers.gradleProperty("kudu.dependency.scope").orElse("provided").get()
 require(kuduDependencyScope in setOf("compile", "provided")) {
     "kudu.dependency.scope must be compile or provided"
 }

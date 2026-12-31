@@ -12,6 +12,8 @@ import Experimental from '../../_assets/commonMarkdown/_experimental.mdx'
 
 StarRocks 从 v3.3 开始支持 Kudu catalog。
 
+从 v4.3 开始，StarRocks 的发布包和 Docker 镜像不再包含 Kudu 支持。如需查询 Kudu 数据，请使用 `./build.sh --fe --be --with-connector-kudu` 从源码构建 FE 和 BE。
+
 Kudu catalog 是一种 external catalog，允许您在不导入数据的情况下查询 Apache Kudu 的数据。
 
 此外，您还可以基于 Kudu catalog 使用 [INSERT INTO](../../sql-reference/sql-statements/loading_unloading/INSERT.md) 直接转换和导入 Kudu 的数据。
