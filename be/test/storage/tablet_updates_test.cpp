@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <numeric>
 #include <random>
 #include <set>
 #include <thread>
@@ -23,6 +24,7 @@
 
 #include "base/concurrency/countdown_latch.h"
 #include "base/failpoint/fail_point.h"
+#include "base/testutil/id_generator.h"
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
@@ -36,9 +38,11 @@
 #include "runtime/runtime_state.h"
 #include "script/script.h"
 #include "storage/chunk_helper.h"
+#include "storage/delta_writer.h"
 #include "storage/local_primary_key_recover.h"
 #include "storage/manual_compaction.h"
 #include "storage/primary_key_dump.h"
+#include "storage/primary_key_geo_test_data.h"
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/rowset_update_state.h"
 #include "storage/storage_metrics.h"
@@ -352,6 +356,113 @@ static ssize_t read_tablet_and_compare_nullable_sort_key(const TabletSharedPtr& 
         }
     }
     return count;
+}
+
+TEST_F(TabletUpdatesTest, native_geo_primary_key_lifecycle) {
+    PrimaryKeyGeoTestData data;
+    TCreateTabletReq request;
+    request.tablet_id = next_id();
+    request.__set_version(1);
+    request.tablet_schema.schema_hash = 1;
+    request.tablet_schema.short_key_column_count = 1;
+    request.tablet_schema.keys_type = TKeysType::PRIMARY_KEYS;
+    request.tablet_schema.storage_type = TStorageType::COLUMN;
+    request.tablet_schema.columns = data.columns();
+    auto* engine = StorageEngine::instance();
+    ASSERT_OK(engine->create_tablet(request));
+    _tablet = engine->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(nullptr, _tablet);
+    _tablet->set_enable_persistent_index(true);
+
+    auto schema = ChunkHelper::convert_schema(_tablet->tablet_schema());
+    auto descriptors = data.slots();
+    std::vector<SlotDescriptor*> slots;
+    for (auto& slot : descriptors) slots.push_back(&slot);
+    auto publish = [&](int version, const PrimaryKeyGeoTestData::Batches& batches, bool deleting) {
+        DeltaWriterOptions options{};
+        options.tablet_id = request.tablet_id;
+        options.schema_hash = request.tablet_schema.schema_hash;
+        options.txn_id = next_id();
+        options.partition_id = request.tablet_id;
+        options.slots = &slots;
+        options.replica_state = ReplicaState::Primary;
+        ASSIGN_OR_ABORT(auto writer, DeltaWriter::open(options, _compaction_mem_tracker.get()));
+        for (size_t i = 0; i < batches.size(); ++i) {
+            auto chunk = data.chunk(schema, batches[i], deleting);
+            std::vector<uint32_t> indexes(chunk->num_rows());
+            std::iota(indexes.begin(), indexes.end(), 0);
+            ASSERT_OK(writer->write(*chunk, indexes.data(), 0, indexes.size()));
+            if (i == 1 && batches.size() == 3) ASSERT_OK(writer->manual_flush());
+        }
+        ASSERT_OK(writer->close());
+        ASSERT_OK(writer->commit());
+        if (batches.size() == 3) {
+            ASSERT_EQ(2, writer->committed_rowset()->num_segments());
+            EXPECT_EQ(5, writer->committed_rowset()->num_rows());
+        }
+        if (deleting) {
+            EXPECT_GT(writer->committed_rowset()->num_delete_files(), 0);
+        }
+        std::map<TabletInfo, std::pair<RowsetSharedPtr, bool>> committed;
+        engine->txn_manager()->get_txn_related_tablets(options.txn_id, options.partition_id, &committed);
+        ASSERT_EQ(1, committed.size());
+        ASSERT_OK(engine->txn_manager()->publish_txn(options.partition_id, _tablet, options.txn_id, version,
+                                                     committed.begin()->second.first));
+    };
+    auto read = [&](int version, const PrimaryKeyGeoTestData::Expected& expected) {
+        ASSERT_NO_FATAL_FAILURE(data.check_schema(*_tablet->tablet_schema()));
+        TabletReader reader(_tablet, Version(0, version), schema);
+        auto iter = create_tablet_iterator(reader, schema);
+        ASSERT_NE(nullptr, iter);
+        DeferOp close([&] { iter->close(); });
+        auto result = ChunkFactory::new_chunk(schema, expected.size());
+        auto chunk = ChunkFactory::new_chunk(schema, expected.size());
+        for (auto status = iter->get_next(chunk.get()); !status.is_end_of_file();
+             chunk->reset(), status = iter->get_next(chunk.get())) {
+            ASSERT_OK(status);
+            result->append(*chunk);
+        }
+        data.check_rows(*result, expected);
+    };
+    ASSERT_NO_FATAL_FAILURE(data.write_history(publish, read));
+
+    std::vector<RowsetSharedPtr> original, inputs, output;
+    ASSERT_OK(_tablet->updates()->get_applied_rowsets(2, &original));
+    ASSERT_FALSE(original.empty());
+    DelVectorPtr deleted;
+    ASSERT_OK(engine->update_manager()->get_del_vec(
+            _tablet->data_dir()->get_meta(), {request.tablet_id, original.back()->rowset_meta()->get_rowset_seg_id()},
+            3, &deleted));
+    ASSERT_EQ(1, deleted->cardinality());
+    ASSERT_TRUE(deleted->roaring()->contains(0));
+
+    constexpr int version = PrimaryKeyGeoTestData::kLastWriteVersion;
+    ASSERT_OK(_tablet->updates()->get_applied_rowsets(version, &inputs));
+    ASSERT_GT(std::count_if(inputs.begin(), inputs.end(), [](const auto& rowset) { return rowset->num_rows() > 0; }),
+              1);
+    std::vector<uint32_t> ids;
+    for (const auto& rowset : inputs) ids.push_back(rowset->rowset_meta()->get_rowset_seg_id());
+    ASSERT_OK(_tablet->updates()->compaction(_compaction_mem_tracker.get(), ids));
+    _tablet->updates()->wait_apply_done();
+    ASSERT_OK(_tablet->updates()->get_applied_rowsets(version, &output));
+    ASSERT_EQ(1, output.size());
+    ASSERT_GT(output.front()->num_segments(), 0);
+    EXPECT_EQ(ids.end(), std::ranges::find(ids, output.front()->rowset_meta()->get_rowset_seg_id()));
+    ASSERT_NO_FATAL_FAILURE(read(version, data.final_rows(data.kReinserted)));
+
+    _tablet->save_meta();
+    PersistentIndexMetaPB index_meta;
+    ASSERT_OK(TabletMetaManager::get_persistent_index_meta(_tablet->data_dir(), request.tablet_id, &index_meta));
+    EXPECT_EQ(version, index_meta.version().major_number());
+    EXPECT_EQ(1, index_meta.version().minor_number());
+    ASSERT_TRUE(engine->update_manager()->index_cache().try_remove_by_key(request.tablet_id));
+
+    auto reopened = load_same_tablet_from_store(_tablet);
+    _tablet.swap(reopened);
+    ASSERT_NO_FATAL_FAILURE(read(version, data.final_rows(data.kReinserted)));
+    _tablet.swap(reopened);
+    ASSERT_NO_FATAL_FAILURE(publish(version + 1, {{data.kUpdated}}, false));
+    ASSERT_NO_FATAL_FAILURE(read(version + 1, data.final_rows(data.kUpdated)));
 }
 
 void TabletUpdatesTest::test_writeread(bool enable_persistent_index) {

@@ -70,6 +70,7 @@
 #include "storage/lake/tablet_write_log_manager.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
+#include "storage/primary_key_geo_test_data.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_iterator.h"
@@ -81,6 +82,7 @@
 #include "storage/types.h"
 #include "storage/variant_tuple.h"
 #include "storage_primitive/primary_key_encoder.h"
+#include "storage_primitive/tablet_column_util.h"
 #include "testutil/chunk_assert.h"
 #include "testutil/column_test_helper.h"
 
@@ -5516,6 +5518,92 @@ TEST_P(LakePrimaryKeyPublishTest, test_same_cache_second_upsert_preserves_old_ro
     EXPECT_EQ(visible.row_count, visible.distinct_keys.size());
     EXPECT_EQ(std::optional<int32_t>(kNewLowValue), visible.target_value);
     EXPECT_EQ(expected_new_value, cached_point_get(tablet_id, kLowKey));
+}
+
+TEST_P(LakePrimaryKeyPublishTest, native_geo_primary_key_lifecycle) {
+    PrimaryKeyGeoTestData data;
+    ConfigResetGuard<bool> spill(&config::enable_load_spill, false);
+    _tablet_metadata = generate_simple_tablet_metadata(PRIMARY_KEYS, 0);
+    _tablet_metadata->set_enable_persistent_index(true);
+    _tablet_metadata->set_persistent_index_type(PersistentIndexTypePB::CLOUD_NATIVE);
+    auto* schema = _tablet_metadata->mutable_schema();
+    schema->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+    schema->set_next_column_unique_id(PrimaryKeyGeoTestData::kColumns);
+    const auto columns = data.columns();
+    for (int i = 0; i < columns.size(); ++i) ASSERT_OK(t_column_to_pb_column(i, columns[i], schema->add_column()));
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    _tablet_schema = TabletSchema::create(*schema);
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+    const auto tablet_id = _tablet_metadata->id();
+    auto descriptors = data.slots();
+    std::vector<SlotDescriptor*> slots;
+    for (auto& slot : descriptors) slots.push_back(&slot);
+
+    auto publish = [&](int version, const PrimaryKeyGeoTestData::Batches& batches, bool deleting) {
+        const auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
+                                             .set_tablet_manager(_tablet_mgr.get())
+                                             .set_tablet_id(tablet_id)
+                                             .set_txn_id(txn_id)
+                                             .set_partition_id(_partition_id)
+                                             .set_mem_tracker(_mem_tracker.get())
+                                             .set_schema_id(_tablet_schema->id())
+                                             .set_slot_descriptors(&slots)
+                                             .set_profile(&_dummy_runtime_profile)
+                                             .build());
+        ASSERT_OK(writer->open());
+        for (size_t i = 0; i < batches.size(); ++i) {
+            auto chunk = data.chunk(*_schema, batches[i], deleting);
+            std::vector<uint32_t> indexes(chunk->num_rows());
+            std::iota(indexes.begin(), indexes.end(), 0);
+            ASSERT_OK(writer->write(*chunk, indexes.data(), indexes.size()));
+            if (i == 1 && batches.size() == 3) ASSERT_OK(writer->flush());
+        }
+        ASSIGN_OR_ABORT(auto log, writer->finish_with_txnlog());
+        writer->close();
+        if (batches.size() == 3) {
+            ASSERT_EQ(2, log->op_write().rowset().segment_metas_size());
+            EXPECT_EQ(5, log->op_write().rowset().num_rows());
+        }
+        ASSERT_OK(publish_single_version(tablet_id, version, txn_id).status());
+    };
+    auto read_version = [&](int version, const PrimaryKeyGeoTestData::Expected& expected) {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        ASSERT_NO_FATAL_FAILURE(data.check_schema(*TabletSchema::create(metadata->schema())));
+        ASSIGN_OR_ABORT(auto chunk, read(tablet_id, version));
+        data.check_rows(*chunk, expected);
+    };
+    ASSERT_NO_FATAL_FAILURE(data.write_history(publish, read_version));
+
+    ASSIGN_OR_ABORT(auto original, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
+    ASSERT_EQ(1, original->rowsets_size());
+    DelVector deleted;
+    ASSERT_OK(_primary_key_mgr->get_del_vec_in_meta({tablet_id, original->rowsets(0).id()}, 3, true, &deleted));
+    ASSERT_EQ(1, deleted.cardinality());
+    ASSERT_TRUE(deleted.roaring()->contains(0));
+
+    constexpr int version = PrimaryKeyGeoTestData::kLastWriteVersion;
+    const auto txn_id = next_id();
+    ASSIGN_OR_ABORT(auto before, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    auto inputs = Rowset::get_rowsets(_tablet_mgr.get(), before);
+    ASSERT_GT(std::count_if(inputs.begin(), inputs.end(), [](const auto& rowset) { return rowset->num_rows() > 0; }),
+              1);
+    CompactionTaskContext context(txn_id, tablet_id, version, false, false, nullptr);
+    ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(&context, std::move(inputs)));
+    ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+    ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+    ASSERT_GT(log->op_compaction().input_rowsets_size(), 1);
+    ASSERT_GT(log->op_compaction().output_rowset().segment_metas_size(), 0);
+    ASSIGN_OR_ABORT(auto compacted, publish_single_version(tablet_id, version + 1, txn_id));
+    ASSERT_EQ(1, compacted->rowsets_size());
+    EXPECT_GT(compacted->rowsets(0).id(), before->rowsets(before->rowsets_size() - 1).id());
+    ASSERT_NO_FATAL_FAILURE(read_version(version + 1, data.final_rows(data.kReinserted)));
+
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+    _tablet_mgr->metacache()->prune();
+    ASSERT_NO_FATAL_FAILURE(read_version(version + 1, data.final_rows(data.kReinserted)));
+    ASSERT_NO_FATAL_FAILURE(publish(version + 2, {{data.kUpdated}}, false));
+    ASSERT_NO_FATAL_FAILURE(read_version(version + 2, data.final_rows(data.kUpdated)));
 }
 
 INSTANTIATE_TEST_SUITE_P(LakePrimaryKeyPublishTest, LakePrimaryKeyPublishTest,
