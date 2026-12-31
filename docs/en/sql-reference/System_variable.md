@@ -1881,7 +1881,7 @@ Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical u
 
 ### pipeline_sink_dop
 
-* **Description**: The parallelism of sink for loading data into Iceberg tables and Hive tables, and unloading data using INSERT INTO FILES(). It is used to adjust the concurrency of these loading jobs. Default value: 0, indicating the system automatically adjusts the parallelism. You can also set this variable to a value greater than 0.
+* **Description**: The parallelism of sink for loading data into Iceberg tables and Hive tables, updating Iceberg tables using UPDATE and MERGE INTO, and unloading data using INSERT INTO FILES(). It is used to adjust the concurrency of these jobs. Default value: 0, indicating the system automatically adjusts the parallelism. You can also set this variable to a value greater than 0. `pipeline_dop` does not limit the parallelism of these sinks. The exception is UPDATE and MERGE INTO that do not distribute rows by partition, for example, on unpartitioned Iceberg tables, when this variable is 0. To limit the parallelism, set this variable.
 * **Default**: 0
 * **Data type**: Int
 
