@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <numeric>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
@@ -34,6 +35,8 @@
 #include "storage/compaction_utils.h"
 #include "storage/geo_compaction_test_data.h"
 #include "storage/horizontal_compaction_task.h"
+#include "storage/memtable.h"
+#include "storage/memtable_rowset_writer_sink.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer.h"
@@ -206,6 +209,8 @@ public:
     }
 
 protected:
+    void check_native_geo_compaction(KeysType keys_type);
+
     StorageEngine* _engine = nullptr;
     std::shared_ptr<TabletSchema> _tablet_schema;
     std::string _schema_hash_path;
@@ -218,14 +223,18 @@ protected:
     int64_t _version;
 };
 
-TEST_F(CompactionParallelizationTest, native_geo_compaction) {
+void CompactionParallelizationTest::check_native_geo_compaction(KeysType keys_type) {
     const auto saved_columns = config::vertical_compaction_max_columns_per_group;
     DeferOp restore_config([&] { config::vertical_compaction_max_columns_per_group = saved_columns; });
     GeoCompactionTestData data;
     TabletSchemaPB schema_pb;
-    ASSERT_NO_FATAL_FAILURE(data.init(&schema_pb));
+    ASSERT_NO_FATAL_FAILURE(data.init(&schema_pb, keys_type));
     _tablet_schema = TabletSchema::create(schema_pb);
     const auto schema = ChunkHelper::convert_schema(_tablet_schema);
+    const bool unique = keys_type == UNIQUE_KEYS;
+    std::array<uint32_t, GeoCompactionTestData::kMaxUniqueChunkRows> indexes{};
+    std::iota(indexes.begin(), indexes.end(), 0);
+    const Version output_version(0, data.kRowsets - 1);
 
     for (bool vertical : {false, true}) {
         SCOPED_TRACE(vertical);
@@ -240,11 +249,22 @@ TEST_F(CompactionParallelizationTest, native_geo_compaction) {
         for (int rowset = 0; rowset < data.kRowsets; ++rowset) {
             RowsetWriterContext context;
             create_rowset_writer_context(&context, rowset);
-            context.segments_overlap = NONOVERLAPPING;
+            context.segments_overlap = unique ? OVERLAPPING : NONOVERLAPPING;
             std::unique_ptr<RowsetWriter> writer;
             ASSERT_OK(RowsetFactory::create_rowset_writer(context, &writer));
             for (int segment = 0; segment < data.kSegmentsPerRowset; ++segment) {
-                ASSERT_OK(writer->flush_chunk(*data.make_chunk(schema, rowset, segment)));
+                if (unique) {
+                    MemTableRowsetWriterSink sink(writer.get());
+                    MemTable memtable(tablet->tablet_id(), &schema, nullptr, &sink, _metadata_mem_tracker.get());
+                    ASSERT_OK(memtable.prepare(_tablet_schema->primary_key_encoding_type()));
+                    for (const auto& chunk : data.make_unique_chunks(schema, rowset, segment)) {
+                        ASSERT_OK(memtable.insert(*chunk, indexes.data(), 0, chunk->num_rows()).status());
+                    }
+                    ASSERT_OK(memtable.finalize());
+                    ASSERT_OK(memtable.flush());
+                } else {
+                    ASSERT_OK(writer->flush_chunk(*data.make_chunk(schema, rowset, segment)));
+                }
             }
             ASSIGN_OR_ABORT(auto input, writer->build());
             ASSERT_EQ(data.kSegmentsPerRowset, input->num_segments());
@@ -253,6 +273,17 @@ TEST_F(CompactionParallelizationTest, native_geo_compaction) {
             ASSERT_OK(tablet->add_inc_rowset(input, rowset));
         }
 
+        if (unique) {
+            for (bool skip : {false, true}) {
+                TabletReader reader(tablet, output_version, schema);
+                ASSERT_OK(reader.prepare());
+                TabletReaderParams params;
+                params.chunk_size = 3; // An equal-key group spans several reader chunks.
+                params.skip_aggregation = skip;
+                ASSERT_OK(reader.open(params));
+                ASSERT_NO_FATAL_FAILURE(data.check_unique_rows(&reader, schema, skip));
+            }
+        }
         ASSERT_TRUE(tablet->need_compaction());
         auto task = tablet->create_compaction_task();
         ASSERT_NE(nullptr, task);
@@ -265,7 +296,6 @@ TEST_F(CompactionParallelizationTest, native_geo_compaction) {
         task->run();
         ASSERT_EQ(COMPACTION_SUCCESS, task->compaction_task_state()) << task->get_task_info();
         ASSERT_FALSE(task->is_shortcut_compaction());
-        const Version output_version(0, data.kRowsets - 1);
         ASSERT_EQ(1, tablet->tablet_meta()->all_rs_metas().size());
         auto output = tablet->get_rowset_by_version(output_version);
         ASSERT_NE(nullptr, output);
@@ -282,6 +312,7 @@ TEST_F(CompactionParallelizationTest, native_geo_compaction) {
         ASSERT_NE(nullptr, persisted);
         ASSERT_EQ(output->rowset_id(), persisted->rowset_id());
         ASSERT_EQ(output->num_segments(), persisted->num_segments());
+        ASSERT_EQ(keys_type, persisted->schema()->keys_type());
         OlapReaderStatistics stats;
         RowsetReadOptions options;
         options.stats = &stats;
@@ -290,9 +321,22 @@ TEST_F(CompactionParallelizationTest, native_geo_compaction) {
         options.tablet_schema = persisted->schema();
         auto persisted_schema = ChunkHelper::convert_schema(options.tablet_schema);
         ASSIGN_OR_ABORT(auto reader, persisted->new_iterator(persisted_schema, options));
-        ASSERT_NO_FATAL_FAILURE(data.check_rows(reader.get(), persisted_schema));
-        EXPECT_GT(persisted->segments().front()->column_with_uid(2)->num_data_pages(), 1);
+        if (unique) {
+            ASSERT_EQ(data.kUniqueRows, persisted->num_rows());
+            ASSERT_NO_FATAL_FAILURE(data.check_unique_rows(reader.get(), persisted_schema));
+        } else {
+            ASSERT_NO_FATAL_FAILURE(data.check_rows(reader.get(), persisted_schema));
+            EXPECT_GT(persisted->segments().front()->column_with_uid(2)->num_data_pages(), 1);
+        }
     }
+}
+
+TEST_F(CompactionParallelizationTest, native_geo_compaction) {
+    ASSERT_NO_FATAL_FAILURE(check_native_geo_compaction(DUP_KEYS));
+}
+
+TEST_F(CompactionParallelizationTest, native_geo_unique_key_compaction) {
+    ASSERT_NO_FATAL_FAILURE(check_native_geo_compaction(UNIQUE_KEYS));
 }
 
 TEST_F(CompactionParallelizationTest, horizontal_chunk_size_uses_total_row_size) {
