@@ -452,6 +452,12 @@ public class MaterializedViewAnalyzer {
             AnalyzerUtils.checkNondeterministicFunction(queryStatement);
             AnalyzerUtils.prohibitTimeTravelQuery(queryStatement, "create materialized view");
 
+            AnalyzerUtils.findTabletClause(queryStatement).ifPresent(clause -> {
+                throw new SemanticException("Do not support create materialized view with %s: refresh and query rewrite "
+                        + "do not keep to the tablets it names. Filter the rows with a WHERE clause instead, in the query "
+                        + "or in the view that has the clause", clause);
+            });
+
             boolean hasTemporaryTable = AnalyzerUtils.hasTemporaryTables(queryStatement);
             if (hasTemporaryTable) {
                 throw new SemanticException("Materialized view can't base on temporary table");
