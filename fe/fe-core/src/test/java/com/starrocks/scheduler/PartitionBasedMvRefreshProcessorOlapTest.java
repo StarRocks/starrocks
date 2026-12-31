@@ -1416,6 +1416,57 @@ public class PartitionBasedMvRefreshProcessorOlapTest extends MVTestBase {
         refreshMVRange(materializedView.getName(), false);
     }
 
+    /**
+     * A CTE joined with itself reads its table twice though the table is written once. The partition predicate of the
+     * refresh holds only for the side the MV's partition column comes from: pushed into the body both sides share, it
+     * would drop the other side's rows of every other partition, and the refreshed partition would miss them.
+     */
+    @Test
+    public void testRefreshOfSelfJoinedCteReadsEveryPartitionOfTheOtherSide() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE test.cte_self_join_tbl (k1 date, k2 int, v1 int)\n" +
+                "DUPLICATE KEY(k1)\n" +
+                "PARTITION BY RANGE(k1) (\n" +
+                "    PARTITION p1 values [('2022-01-01'),('2022-02-01')),\n" +
+                "    PARTITION p2 values [('2022-02-01'),('2022-03-01'))\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(k2) BUCKETS 3\n" +
+                "PROPERTIES('replication_num' = '1')");
+        String[] queries = {
+                "with c as (select k1, k2, v1 from cte_self_join_tbl) " +
+                        "select a.k1, a.k2, b.v1 from c a join c b on a.k2 = b.k2",
+                "with c as (select k1, k2, v1 from cte_self_join_tbl), d as (select k1, k2, v1 from c) " +
+                        "select a.k1, a.k2, b.v1 from d a join d b on a.k2 = b.k2",
+                // the same join without a CTE, for comparison
+                "select a.k1, a.k2, b.v1 from cte_self_join_tbl a join cte_self_join_tbl b on a.k2 = b.k2"
+        };
+        for (int i = 0; i < queries.length; i++) {
+            String mvName = "cte_self_join_mv" + i;
+            starRocksAssert.withMaterializedView("create materialized view " + mvName + "\n" +
+                    "partition by k1 distributed by hash(k2) buckets 3 refresh deferred manual\n" +
+                    "properties('replication_num' = '1')\n" +
+                    "as " + queries[i]);
+            Database testDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+            MaterializedView mv = (MaterializedView) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable(testDb.getFullName(), mvName);
+            TaskRun taskRun = TaskRunBuilder.newBuilder(TaskBuilder.buildMvTask(mv, testDb.getFullName())).build();
+            executeInsertSql(connectContext,
+                    "insert into cte_self_join_tbl values('2022-01-10', 1, 1), ('2022-02-10', 1, 2)");
+            initAndExecuteTaskRun(taskRun);
+
+            // only p1 has new data, so only p1 of the MV is refreshed
+            executeInsertSql(connectContext,
+                    "insert into cte_self_join_tbl partition(p1) values('2022-01-11', 1, 3)");
+            initAndExecuteTaskRun(taskRun);
+            MvTaskRunContext mvContext = getPartitionBasedRefreshProcessor(taskRun).getMvContext();
+            Assertions.assertEquals(Set.of("p1"),
+                    mvContext.getStatus().getMvTaskRunExtraMessage().getMvPartitionsToRefresh(), queries[i]);
+            String plan = mvContext.getExecPlan().getExplainString(TExplainLevel.NORMAL);
+            PlanTestBase.assertContains(plan, "partitions=2/2");
+            starRocksAssert.dropMaterializedView(mvName);
+        }
+        starRocksAssert.dropTable("cte_self_join_tbl");
+    }
+
     @Test
     public void testMVOnListPartitionTables1() throws Exception {
         Database testDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");

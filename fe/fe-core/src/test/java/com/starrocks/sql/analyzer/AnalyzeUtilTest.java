@@ -25,9 +25,11 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.common.Pair;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.CTERelation;
 import com.starrocks.sql.ast.CreateViewStmt;
+import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.ListPartitionDesc;
 import com.starrocks.sql.ast.MultiItemListPartitionDesc;
 import com.starrocks.sql.ast.PartitionDesc;
@@ -42,6 +44,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -751,6 +754,123 @@ public class AnalyzeUtilTest {
         } else {
             // If not alphabetic, just continue to the next character
             generateHelper(chars, index + 1, results);
+        }
+    }
+
+    // c1 reads t0, and every further CTE and the query joins the one before it with itself, four times over.
+    private static String chainedCtes(int levels) {
+        StringBuilder sql = new StringBuilder("with c1 as (select v1, v2 from test.t0)");
+        for (int i = 2; i <= levels; i++) {
+            sql.append(", c").append(i).append(" as (").append(selfJoin("c" + (i - 1))).append(")");
+        }
+        return sql.append(" ").append(selfJoin("c" + levels)).toString();
+    }
+
+    private static String nestedCtes(int levels) {
+        String sql = "select v1, v2 from test.t0";
+        for (int i = 1; i <= levels; i++) {
+            sql = "with c" + i + " as (" + sql + ") " + selfJoin("c" + i);
+        }
+        return sql;
+    }
+
+    private static String selfJoin(String from) {
+        return String.format("select r0.v1, r0.v2 from %1$s r0 join %1$s r1 on r0.v1 = r1.v1 " +
+                "join %1$s r2 on r0.v1 = r2.v1 join %1$s r3 on r0.v1 = r3.v1", from);
+    }
+
+    /**
+     * The walks of an analyzed statement made while the meta lock is held, or by the thread that checks timeouts, stay
+     * linear in the number of CTEs. Expanding each reference, these statements would take more than 4^20 visits.
+     */
+    @Test
+    public void testWalksOfCtesReadingCtesAreLinear() {
+        ConnectContext session = AnalyzeTestUtil.getConnectContext();
+        for (String sql : List.of(chainedCtes(20), nestedCtes(20))) {
+            StatementBase stmt = SqlParser.parse(sql, session.getSessionVariable()).get(0);
+            PlannerMetaLocker locker = new PlannerMetaLocker(session, stmt);
+            com.starrocks.sql.analyzer.Analyzer.analyze(stmt, session);
+            Assertions.assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
+                Assertions.assertTrue(AnalyzerUtils.areTablesCopySafe(stmt));
+                Assertions.assertEquals(1, AnalyzerUtils.collectAllTable(stmt).size());
+                Assertions.assertFalse(AnalyzerUtils.hasExternalTables(stmt));
+                Assertions.assertEquals(1, AnalyzerUtils.collectOlapTablesToCopy(stmt).size());
+                Assertions.assertTrue(locker.forTablesNotLockedOf(session, stmt).isEmpty());
+                Assertions.assertTrue(AnalyzerUtils.collectAllTableRelation(stmt).size() > 1);
+                Assertions.assertTrue(StatementPlanner.collectSourceTablesCount(session, stmt) > 1);
+                // what running the statement adds: classifying it, checking its functions, auditing it
+                Assertions.assertFalse(AnalyzerUtils.isStatisticsJob(session, stmt));
+                Assertions.assertEquals(Set.of("test"), AnalyzerUtils.collectAllDatabase(session, stmt).keySet());
+                Assertions.assertFalse(ResolvedAIFunctionDetector.contains(stmt));
+                Assertions.assertFalse(Authorizer.containsGetQueryProfile(stmt));
+                Assertions.assertEquals(1, AnalyzerUtils.collectAllTableAndViewRelationNamesForAudit(stmt).size());
+            });
+        }
+    }
+
+    /** The same for the walks only an INSERT makes, some of them with the lock held, and those of creating an MV. */
+    @Test
+    public void testInsertAndMvWalksOfCtesReadingCtesAreLinear() {
+        ConnectContext session = AnalyzeTestUtil.getConnectContext();
+        for (String sql : List.of(chainedCtes(20), nestedCtes(20))) {
+            StatementBase insert = SqlParser.parse("insert into test.t0(v1, v2) " + sql, session.getSessionVariable()).get(0);
+            PlannerMetaLocker locker = new PlannerMetaLocker(session, insert);
+            Assertions.assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
+                com.starrocks.sql.analyzer.Analyzer.analyze(insert, session);
+                QueryStatement query = ((InsertStmt) insert).getQueryStatement();
+                InsertSourceRefresher.refreshRemaining(query, session);
+                locker.addTablesReadByExternalTablePolicies(session, insert);
+                Assertions.assertTrue(locker.forTablesNotLockedOf(session, insert).isEmpty());
+
+                Assertions.assertTrue(AnalyzerUtils.collectViewRelations(query).isEmpty());
+                AgentBaseRelations.rejectContextObjects(query, "A materialized view");
+                AnalyzerUtils.checkNondeterministicFunction(query);
+                Assertions.assertFalse(AnalyzerUtils.containsNonDeterministicFunction(query).first);
+                Assertions.assertFalse(AnalyzerUtils.containsFunction(query, fn -> true));
+
+                // the INSERT of a CTAS is planned with its query analyzed already
+                Assertions.assertTrue(new PlannerMetaLocker(session, insert).forTablesNotLockedOf(session, insert).isEmpty());
+                new QueryAnalyzer(session).analyzeExternalTablesOnly(insert);
+            });
+        }
+    }
+
+    /**
+     * MV refresh reads the number of relations of a table as "is it self joined", which a CTE read twice is although
+     * the table is written once; walking the body a bounded number of times must not hide that.
+     */
+    @Test
+    public void testTableReadThroughRepeatedCteIsStillCollectedMoreThanOnce() {
+        ConnectContext session = AnalyzeTestUtil.getConnectContext();
+        StatementBase stmt = analyzeSuccess("select v1 from test.t0");
+        Assertions.assertEquals(1, AnalyzerUtils.collectTableRelations(stmt).size());
+        Assertions.assertEquals(1, AnalyzerUtils.collectAllTableRelation(stmt).size());
+        Assertions.assertEquals(1, StatementPlanner.collectSourceTablesCount(session, stmt));
+
+        for (String sql : List.of(
+                "with c as (select v1 from test.t0) select a.v1 from c a join c b on a.v1 = b.v1",
+                "with c as (select v1 from test.t0), d as (select v1 from c) select a.v1 from d a join d b on a.v1 = b.v1",
+                "with d as (with c as (select v1 from test.t0) select v1 from c) " +
+                        "select a.v1 from d a join d b on a.v1 = b.v1")) {
+            stmt = analyzeSuccess(sql);
+            Assertions.assertTrue(AnalyzerUtils.collectTableRelations(stmt).size() > 1, sql);
+            Assertions.assertTrue(AnalyzerUtils.collectAllTableRelation(stmt).size() > 1, sql);
+            Assertions.assertTrue(StatementPlanner.collectSourceTablesCount(session, stmt) > 1, sql);
+        }
+    }
+
+    /** A table only one CTE reads is found wherever the CTE is defined, referenced or not. */
+    @Test
+    public void testTablesOfEveryCteAreCollected() {
+        for (String sql : List.of(
+                "with a as (select v1 from db1.t0), b as (select v1 from db2.t0) select a.v1 from a join a x on a.v1 = x.v1",
+                "with a as (select v1 from db1.t0), b as (select a.v1 from a join db2.t0 t on a.v1 = t.v1) " +
+                        "select v1 from a union all select v1 from b union all select v1 from b",
+                "with a as (select v1 from db1.t0) select v1 from a where v1 in " +
+                        "(with b as (select v1 from db2.t0) select b.v1 from b join a on a.v1 = b.v1)")) {
+            Set<String> names = AnalyzerUtils.collectAllTable(analyzeSuccess(sql)).keySet().stream()
+                    .map(TableName::toString).collect(Collectors.toSet());
+            Assertions.assertEquals(Set.of("db1.t0", "db2.t0"), names, sql);
         }
     }
 }

@@ -464,6 +464,131 @@ public class InsertPlanner {
                 watch.elapsed(TimeUnit.MILLISECONDS)), ErrorType.INTERNAL_ERROR);
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * Takes the planner's lock back after an attempt planned off it. A bounded re-acquire that runs out must not hide
+     * why planning failed: that failure is thrown, as the caller would have seen it had the lock come back, with the
+     * timeout attached. One that is not a {@link RuntimeException} is left to the caller to rethrow.
+     */
+    private void lockAfterPlanning(Throwable planFailure) {
+        try (Timer ignore = Tracers.watchScope("Lock")) {
+            StatementPlanner.lock(plannerMetaLocker);
+        } catch (PlannerMetaLocker.AcquireTimeoutException e) {
+            if (planFailure == null) {
+                throw e;
+            }
+            planFailure.addSuppressed(e);
+            if (planFailure instanceof RuntimeException runtimeFailure) {
+                throw runtimeFailure;
+            }
+        }
+    }
+
+    /**
+     * Whether the INSERT, as analyzed now, reads and writes internal tables only: native tables, MVs and views over
+     * them. Not an external table, a table whose data lives elsewhere, a system table, files read by FILES(), or a
+     * context table function resolved to a connector scan.
+     */
+    @VisibleForTesting
+    static boolean readsAndWritesInternalTablesOnly(InsertStmt insertStmt) {
+        if (!isInternalTable(insertStmt.getTargetTable())) {
+            return false;
+        }
+        NonInternalReadFinder finder = new NonInternalReadFinder();
+        finder.visit(insertStmt.getQueryStatement());
+        return !finder.found;
+    }
+
+    private static boolean isInternalTable(Table table) {
+        return table != null && (table.isNativeTableOrMaterializedView() || table.isOlapView());
+    }
+
+    private static final class NonInternalReadFinder extends AstTraverser<Void, Void> {
+        private boolean found;
+
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
+
+        @Override
+        public Void visitTable(TableRelation node, Void context) {
+            found |= !isInternalTable(node.getTable());
+            return null;
+        }
+
+        @Override
+        public Void visitFileTableFunction(FileTableFunctionRelation node, Void context) {
+            found = true;
+            return null;
+        }
+
+        /** A lateral table function, or a context table function and the scan it resolved to: both sides read. */
+        @Override
+        public Void visitNormalizedTableFunction(NormalizedTableFunctionRelation node, Void context) {
+            return visitJoin(node, context);
+        }
+    }
+
+    /**
+     * Whether what the sink of this attempt took from its copy of the target still holds for the published target,
+     * checked under the re-acquired lock. Two things change without moving the schema version
+     * {@link OptimisticVersion} checks, and planning under the lock kept both out of its window:
+     * <ul>
+     *   <li><b>The indexes the load writes.</b> An ALTER publishes the shadow index of a schema change, or the index
+     *   of a rollup, when it starts. The sink describes the indexes of the copy but routes to those of the live
+     *   partitions it shares with it, and BE refuses a load whose two lists differ. An index published and dropped
+     *   again while the sink was built, as by a rollup cancelled right after it started, leaves the table with the
+     *   indexes it had, but not the sink: its partitions list the index and its schema does not.</li>
+     *   <li><b>The partitions the load writes.</b> A TRUNCATE replaces one and a DROP removes it. Rows routed to it
+     *   land on tablets the commit no longer knows, and the commit skips them.</li>
+     * </ul>
+     */
+    private boolean writeTargetStillMatches(InsertStmt insertStmt) {
+        if (!(insertStmt.getTargetTable() instanceof OlapTable copy)
+                || !(originalInsertTarget instanceof OlapTable live) || copy == live) {
+            return true;
+        }
+        if (!copy.getIndexMetaIdToMeta().keySet().equals(live.getIndexMetaIdToMeta().keySet())) {
+            return false;
+        }
+        if (olapTableSinkOfAttempt != null && !olapTableSinkOfAttempt.listsTheIndexesOfItsSchema()) {
+            return false;
+        }
+        List<Long> partitionIds = insertStmt.getTargetPartitionIds();
+        return partitionIds == null || partitionIds.stream().allMatch(id -> live.getPartition(id) != null);
+    }
+
+    /**
+     * Fails the INSERT when the name it writes no longer names the table its transaction was opened on, as after a
+     * SWAP, RENAME or DROP of the target while it planned off the lock. Re-analysis keeps that table as the target but
+     * resolves the sources by name again: after a SWAP of the target with a source, the source would name the target's
+     * table, and the INSERT would read the table it writes, which neither order of the two statements does. Runs under
+     * the lock re-analysis takes, which keeps the names from moving until it is done.
+     */
+    private void checkTheTargetIsStillNamed(InsertStmt insertStmt, ConnectContext session) {
+        if (!(originalInsertTarget instanceof OlapTable target) || target.isOlapExternalTable()) {
+            return;
+        }
+        TableName tableName = TableName.fromTableRef(insertStmt.getTableRef());
+        tableName.normalization(session);
+        Database db = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                .getDb(session, tableName.getCatalog(), tableName.getDb());
+        Table named;
+        try {
+            named = db == null ? null : MetaUtils.getSessionAwareTable(session, db, tableName);
+        } catch (SemanticException e) {
+            // The name names no table any more.
+            named = null;
+        }
+        if (named == null || named.getId() != target.getId()) {
+            throw new StarRocksPlannerException(String.format("Table %s was dropped, renamed or swapped while the "
+                    + "INSERT was being planned, please retry", tableName.getTbl()), ErrorType.INTERNAL_ERROR);
+        }
+    }
+
+>>>>>>> 529c66c8cc4 ([BugFix][RB-2134] Walk each CTE body a bounded number of times when collecting what a statement reads (#74861))
     private ExecPlan doPlan(InsertStmt insertStmt, ConnectContext session) {
         QueryRelation queryRelation = insertStmt.getQueryStatement().getQueryRelation();
         List<ColumnRefOperator> outputColumns = new ArrayList<>();

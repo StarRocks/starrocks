@@ -168,6 +168,11 @@ public final class InsertSourceRefresher {
         private final List<TableRelation> relations = new ArrayList<>();
 
         @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
+
+        @Override
         public Void visitTable(TableRelation node, Void context) {
             Table table = node.getTable();
             if (table != null && table.isExternalTableWithFileSystem()) {

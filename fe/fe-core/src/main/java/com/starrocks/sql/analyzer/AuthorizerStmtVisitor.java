@@ -482,6 +482,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
         Set<Table> sourceTables = new HashSet<>();
         new AstTraverser<Void, Void>() {
             @Override
+            protected int maxWalksPerCteBody() {
+                return 1;
+            }
+
+            @Override
             public Void visitTable(TableRelation node, Void context) {
                 Table t = node.getTable();
                 if (t != null) {
@@ -525,6 +530,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
 
         private NativeQueryCatalogCollector(Set<String> catalogs) {
             this.catalogs = catalogs;
+        }
+
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
         }
 
         @Override

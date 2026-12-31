@@ -69,6 +69,11 @@ public final class ResolvedAIFunctionDetector {
         }
 
         @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
+
+        @Override
         public Void visitCreateViewStatement(CreateViewStmt node, Void context) {
             return visit(node.getQueryStatement(), context);
         }
