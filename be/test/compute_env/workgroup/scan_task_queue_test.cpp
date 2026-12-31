@@ -26,6 +26,9 @@
 #include "base/metrics.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
+#include "compute_env/workgroup/lock_free_work_group_scan_task_queue.h"
 #include "compute_env/workgroup/priority_scan_task_queue.h"
 #include "compute_env/workgroup/scan_executor.h"
 #include "compute_env/workgroup/work_group.h"
@@ -113,6 +116,60 @@ PARALLEL_TEST(ScanExecutorTest, test_yield) {
     std::unique_lock lock(mutex);
     cv.wait(lock, [&]() { return submit_tasks == finished_tasks.load(); });
     ASSERT_EQ(submit_tasks, finished_tasks.load());
+}
+
+TEST(ScanExecutorResizeTest, grow_past_startup_limit_and_regrow) {
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("scan_resize").set_min_threads(0).set_max_threads(1).build(&pool));
+    auto* workers = pool.get();
+    pipeline::ScanExecutorMetrics metrics;
+    ScanExecutor executor(std::move(pool), std::make_unique<PriorityScanTaskQueue>(100), &metrics);
+    DeferOp close([&] { executor.close(); });
+
+    // Count live worker loops, not just the configured target or submitted work.
+    auto wait_for_workers = [&](int count) {
+        for (int i = 0; i < 500; ++i) {
+            if (workers->active_threads() == count && workers->num_queued_tasks() == 0) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    executor.initialize(1);
+    ASSERT_TRUE(wait_for_workers(1));
+    executor.change_num_threads(3);
+    ASSERT_TRUE(wait_for_workers(3));
+
+    // Workers blocked in take() check for retirement after completing a task.
+    executor.change_num_threads(1);
+    for (int i = 0; i < 500 && workers->active_threads() > 1; ++i) {
+        ASSERT_TRUE(executor.submit(ScanTask([](auto&) {})));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(wait_for_workers(1));
+
+    // A rejected submission must not consume a worker slot on the next resize.
+    {
+        auto* sync = SyncPoint::GetInstance();
+        sync->SetCallBack("ThreadPool::do_submit:1", [](void* capacity) { *static_cast<int64_t*>(capacity) = 0; });
+        sync->EnableProcessing();
+        DeferOp reset([&] {
+            sync->ClearCallBack("ThreadPool::do_submit:1");
+            sync->DisableProcessing();
+        });
+        executor.change_num_threads(2);
+        EXPECT_EQ(1, workers->active_threads());
+    }
+    executor.change_num_threads(3);
+    ASSERT_TRUE(wait_for_workers(3));
+}
+
+PARALLEL_TEST(ScanExecutorTest, close_after_growth_signals_all_workers) {
+    FakeWorkGroupSchedulePolicy policy;
+    LockFreeWorkGroupScanTaskQueue queue(ScanSchedEntityType::CONNECTOR, 1, policy);
+    queue.close_for_workers(3);
+    EXPECT_EQ(3, queue.available_wakeup_permits_for_test());
 }
 
 PARALLEL_TEST(ScanExecutorTest, test_thread_pool_metrics) {

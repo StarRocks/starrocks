@@ -34,6 +34,8 @@ public:
     virtual ~ScanTaskQueue() = default;
 
     virtual void close() = 0;
+    // Queues that signal individual waiters need the pool's current upper bound at shutdown.
+    virtual void close_for_workers(int /*max_workers*/) { close(); }
 
     virtual StatusOr<ScanTask> take() = 0;
     virtual StatusOr<ScanTask> take(int worker_id) { return take(); }

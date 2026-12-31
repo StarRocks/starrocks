@@ -16,6 +16,7 @@
 
 #include <algorithm>
 
+#include "common/logging.h"
 #include "common/thread/thread.h"
 #include "compute_env/workgroup/scan_task_queue.h"
 #include "exec_primitive/pipeline/primitives/pipeline_metrics.h"
@@ -27,9 +28,7 @@ ScanExecutor::ScanExecutor(std::unique_ptr<ThreadPool> thread_pool, std::unique_
                            pipeline::ScanExecutorMetrics* metrics)
         : _task_queue(std::move(task_queue)), _thread_pool(std::move(thread_pool)), _metrics(metrics) {
     _metrics->thread_pool.monitor(this, [this] {
-        // The target follows configuration changes right away, whereas the pool was sized once at
-        // startup; workers submitted beyond that size only queue up and never become live threads,
-        // so the target is capped by it.
+        // The target changes immediately, while workers retire at task boundaries.
         const int32_t expected = std::min(_num_threads_setter.expect_num(), _thread_pool->max_threads());
         return pipeline::ScanThreadPoolMetrics::Sample{static_cast<uint64_t>(std::max(0, expected)),
                                                        static_cast<uint64_t>(std::max(0, _thread_pool->num_threads()))};
@@ -43,7 +42,7 @@ ScanExecutor::~ScanExecutor() {
 }
 
 void ScanExecutor::close() {
-    _task_queue->close();
+    _task_queue->close_for_workers(_thread_pool->max_threads());
     _thread_pool->shutdown();
     _stop_monitoring();
 }
@@ -63,13 +62,26 @@ void ScanExecutor::initialize(int num_threads) {
 }
 
 void ScanExecutor::change_num_threads(int32_t num_threads) {
-    int32_t old_num_threads = 0;
-    if (!_num_threads_setter.adjust_expect_num(num_threads, &old_num_threads)) {
-        return;
+    // Each worker occupies a thread for its lifetime. Without growing the pool first, new
+    // workers queue behind the existing ones indefinitely. Shrinking is handled by the workers.
+    if (num_threads > _thread_pool->max_threads()) {
+        auto st = _thread_pool->update_max_threads(num_threads);
+        if (!st.ok()) {
+            LOG(WARNING) << "Failed to grow scan thread pool to " << num_threads << ": " << st;
+            return;
+        }
     }
-    for (int i = old_num_threads; i < num_threads; ++i) {
-        if (_num_threads_setter.should_expand()) {
-            (void)_thread_pool->submit_func([this]() { this->worker_thread(); });
+
+    // Resizes are serialized, but a worker can still be retiring from a previous shrink.
+    int32_t old_target = 0;
+    while (!_num_threads_setter.adjust_expect_num(num_threads, &old_target)) {
+    }
+    while (_num_threads_setter.should_expand()) {
+        auto st = _thread_pool->submit_func([this]() { this->worker_thread(); });
+        if (!st.ok()) {
+            _num_threads_setter.cancel_expand();
+            LOG(WARNING) << "Failed to submit scan worker for target " << num_threads << ": " << st;
+            return;
         }
     }
 }

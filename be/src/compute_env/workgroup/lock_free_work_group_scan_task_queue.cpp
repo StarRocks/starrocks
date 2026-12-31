@@ -14,6 +14,7 @@
 
 #include "compute_env/workgroup/lock_free_work_group_scan_task_queue.h"
 
+#include <algorithm>
 #include <limits>
 
 #include "compute_env/workgroup/work_group.h"
@@ -136,9 +137,10 @@ bool LockFreeWorkGroupScanTaskQueue::should_yield(const WorkGroupScanSchedEntity
            min_entity->vruntime_ns() < wg_entity->vruntime_ns() + unaccounted_runtime_ns / wg_entity->cpu_weight();
 }
 
-void LockFreeWorkGroupScanTaskQueue::close() {
+void LockFreeWorkGroupScanTaskQueue::close_for_workers(int max_workers) {
     _closed.store(true, std::memory_order_release);
-    _sema.signal(_num_workers);
+    // The token array stays at its initial size. Extra workers also wait on the semaphore.
+    _sema.signal(std::max(_num_workers, max_workers));
 }
 
 size_t LockFreeWorkGroupScanTaskQueue::size() const {
