@@ -5920,4 +5920,20 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
         String sql = "select count(distinct lo_orderkey) from lineorder where lo_orderkey = 1";
         testRewriteOK(mv, sql);
     }
+
+    @Test
+    public void testDifferentJoinTypeBelowOuterJoin() {
+        String from = " from emps %s join depts on emps.deptno = depts.deptno " +
+                "%s join dependents on emps.empid = dependents.empid";
+        String columns = "select dependents.empid as x, emps.empid as y, depts.deptno as d";
+        for (String filter : new String[] {"", " where dependents.empid < 10"}) {
+            // a row of dependents without a match has to be returned with NULLs
+            testRewriteFail(columns + String.format(from, "left", "right") + filter,
+                    columns + String.format(from, "inner", "right"));
+            testRewriteFail(columns + String.format(from, "left", "full") + filter,
+                    columns + String.format(from, "inner", "full"));
+        }
+        testRewriteOK(columns + String.format(from, "left", "left"), columns + String.format(from, "inner", "left"));
+        testRewriteOK(columns + String.format(from, "left", "inner"), columns + String.format(from, "inner", "inner"));
+    }
 }
