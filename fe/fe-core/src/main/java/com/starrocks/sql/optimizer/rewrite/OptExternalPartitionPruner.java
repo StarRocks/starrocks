@@ -102,19 +102,22 @@ public class OptExternalPartitionPruner {
                 LOG.warn("Es Table partition prune failed. ", e);
             }
 
+            // A scan can be pruned more than once, so build the selection from scratch instead of adding to the last one.
+            List<EsShardPartitions> selectedIndex = Lists.newArrayList();
             ArrayList<String> unPartitionedIndices = Lists.newArrayList();
             ArrayList<String> partitionedIndices = Lists.newArrayList();
             for (EsShardPartitions esShardPartitions : esTablePartitions.getUnPartitionedIndexStates().values()) {
-                operator.getSelectedIndex().add(esShardPartitions);
+                selectedIndex.add(esShardPartitions);
                 unPartitionedIndices.add(esShardPartitions.getIndexName());
             }
             if (partitionIds != null) {
                 for (Long partitionId : partitionIds) {
                     EsShardPartitions indexState = esTablePartitions.getEsShardPartitions(partitionId);
-                    operator.getSelectedIndex().add(indexState);
+                    selectedIndex.add(indexState);
                     partitionedIndices.add(indexState.getIndexName());
                 }
             }
+            operator.setSelectedIndex(selectedIndex);
             if (LOG.isDebugEnabled()) {
                 LOG.debug("partition prune finished, unpartitioned index [{}], " + "partitioned index [{}]",
                         String.join(",", unPartitionedIndices), String.join(",", partitionedIndices));
