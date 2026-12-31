@@ -44,12 +44,12 @@ StatusOr<int64_t> try_to_read_from_file(io::InputStreamWrapper* readable, void* 
 
     if (at_least_length > 0) {
         RETURN_IF(total_read < at_least_length,
-                  Status::InternalError(fmt::format("block's length is mismatched, actual[{}], at least[{}]",
-                                                    total_read, at_least_length)));
+                  Status::IOError(fmt::format("block's length is mismatched, actual[{}], at least[{}]", total_read,
+                                              at_least_length)));
     } else {
         RETURN_IF(total_read != expected_length,
-                  Status::InternalError(fmt::format("block's length is mismatched, actual[{}], expected[{}]",
-                                                    total_read, expected_length)));
+                  Status::IOError(fmt::format("block's length is mismatched, actual[{}], expected[{}]", total_read,
+                                              expected_length)));
     }
     return total_read;
 }

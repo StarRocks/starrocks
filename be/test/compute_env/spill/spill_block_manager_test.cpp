@@ -608,16 +608,14 @@ TEST_F(SpillBlockManagerTest, truncated_block_is_not_end_of_file) {
             // Nothing can be read at all.
             TruncatedBlock empty(16, 0);
             auto st = empty.get_reader(options)->read_fully(buf, sizeof(buf));
-            EXPECT_FALSE(st.ok());
-            EXPECT_FALSE(st.is_end_of_file()) << st;
+            EXPECT_TRUE(st.is_io_error()) << st;
 
             // The file ends after the first read.
             TruncatedBlock half(16, 8);
             auto reader = half.get_reader(options);
             ASSERT_OK(reader->read_fully(buf, sizeof(buf)));
             st = reader->read_fully(buf, sizeof(buf));
-            EXPECT_FALSE(st.ok());
-            EXPECT_FALSE(st.is_end_of_file()) << st;
+            EXPECT_TRUE(st.is_io_error()) << st;
 
             // A complete block still ends with EndOfFile.
             TruncatedBlock full(16, 16);
