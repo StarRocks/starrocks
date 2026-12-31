@@ -128,7 +128,7 @@ public class LakeDecimalWritePlanTest extends ConnectorPlanTestBase {
     }
 
     @Test
-    public void testExplicitCastGivesNull() {
+    public void testExplicitCastKeepsNoOverflow() {
         assertFalse(keepsOverflow(
                 plan("INSERT INTO " + TARGET + " SELECT id, CAST(n AS DECIMAL32(7, 2)), NULL FROM decimal_source")));
     }
@@ -189,7 +189,7 @@ public class LakeDecimalWritePlanTest extends ConnectorPlanTestBase {
     }
 
     @Test
-    public void testExplicitCastInMergeGivesNull() {
+    public void testExplicitCastInMergeKeepsNoOverflow() {
         ExecPlan plan = plan("MERGE INTO " + TARGET + " t USING decimal_source s ON t.id = s.id " +
                 "WHEN MATCHED THEN UPDATE SET d = CAST(s.n AS DECIMAL32(7, 2))");
         assertFalse(keepsOverflow(plan), plan.getExplainString(TExplainLevel.VERBOSE));

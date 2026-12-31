@@ -27,12 +27,10 @@ import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TIcebergTableSink;
 import com.starrocks.thrift.TIcebergWriteMode;
-<<<<<<< HEAD
-=======
 import com.starrocks.thrift.TTypeDesc;
-import org.apache.iceberg.Schema;
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 import org.apache.iceberg.Table;
+
+import java.util.Map;
 
 import static com.starrocks.sql.ast.OutFileClause.PARQUET_COMPRESSION_TYPE_MAP;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;

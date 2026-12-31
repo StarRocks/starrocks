@@ -266,27 +266,11 @@ struct TExprNode {
 
   // Only explicit CAST(x AS CHAR(N)) truncates. Absent/false preserves assignment cast semantics.
   61: optional bool cast_char_truncate
-<<<<<<< HEAD
-=======
-
-  // For MATCH_EXPR: the properties of the GIN index on the matched column, so a MATCH that the scan cannot
-  // answer from the index (e.g. one above a join or in a projection) is evaluated row by row with the
-  // same tokenizer. Absent when the matched column could not be traced to an indexed base column.
-  62: optional map<string, string> match_gin_properties
-
-  // Set by the FE on an explicit cast that may give NULL: a DECIMAL value with more digits than its precision,
-  // also in an ARRAY, MAP or STRUCT, becomes NULL (or an error). Absent/false keeps it for the sink to check.
-  63: optional bool cast_decimal_check_precision
-
-  // Which expression an EXT_EXPR node is. Set only for EXT_EXPR.
-  64: optional ExprsExt.TExprEnumExt ext_type
-  65: optional ExprsExt.TExprNodeExt ext
 
   // Set by the FE on a cast that fits a value to a column of a sink with decimal_column_types, also for the DECIMALs in
   // an ARRAY, MAP or STRUCT: a value past the range of the storage type becomes one that no precision allows, for the
   // sink to report, not NULL.
   66: optional bool cast_keep_decimal_overflow
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 }
 
 struct TPartitionLiteral {

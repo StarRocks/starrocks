@@ -93,15 +93,9 @@ public class ExecCast extends ExecExpr {
                 node.setCast_struct_by_name(true);
             }
         }
-<<<<<<< HEAD
-=======
-        if (CastOperator.checksDecimalPrecision(childType, type, isImplicit, node.isCast_struct_by_name())) {
-            node.setCast_decimal_check_precision(true);
-        }
         if (keepsDecimalOverflow) {
             node.setCast_keep_decimal_overflow(true);
         }
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
     }
 
     @Override

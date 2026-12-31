@@ -2457,10 +2457,7 @@ static ColumnPtr cast_string_to_array_ptr(TExprNode& cast_expr, LogicalType elem
     return expr->evaluate(nullptr, nullptr);
 }
 
-<<<<<<< HEAD
-=======
-// An explicit cast checks the DECIMAL elements it parses from a string against their precision
-TEST_F(VectorizedCastExprTest, string_to_decimal_array_past_precision) {
+TEST_F(VectorizedCastExprTest, string_to_decimal_array_keeps_overflow) {
     TExprNode cast_expr;
     cast_expr.opcode = TExprOpcode::CAST;
     cast_expr.node_type = TExprNodeType::CAST_EXPR;
@@ -2470,18 +2467,12 @@ TEST_F(VectorizedCastExprTest, string_to_decimal_array_past_precision) {
     TTypeDesc type_desc =
             TypeDescriptor::create_array_type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)).to_thrift();
 
-    EXPECT_EQ("[9999,999]", cast_string_to_array(cast_expr, type_desc, "[9999,999]"));
-    cast_expr.__set_cast_decimal_check_precision(true);
-    EXPECT_EQ("[NULL,999]", cast_string_to_array(cast_expr, type_desc, "[9999,999]"));
-
     // An element past the range of DECIMAL32
-    cast_expr.__set_cast_decimal_check_precision(false);
     EXPECT_EQ("[NULL,999]", cast_string_to_array(cast_expr, type_desc, "[99999999999,999]"));
     cast_expr.__set_cast_keep_decimal_overflow(true);
     EXPECT_EQ("[1000000000,999,NULL]", cast_string_to_array(cast_expr, type_desc, "[99999999999,999,a]"));
 }
 
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 TEST_F(VectorizedCastExprTest, string_to_array) {
     TExprNode cast_expr;
     cast_expr.opcode = TExprOpcode::CAST;
@@ -2915,12 +2906,7 @@ static ColumnPtr cast_to_variant(const TypeDescriptor& from_type, const ColumnPt
 }
 
 static ColumnPtr cast_from_variant(const TTypeDesc& to_type_desc, const ColumnPtr& column,
-<<<<<<< HEAD
-                                   bool allow_throw_exception = false) {
-=======
-                                   bool allow_throw_exception = false, bool check_decimal_precision = false,
-                                   bool keep_decimal_overflow = false) {
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                   bool allow_throw_exception = false, bool keep_decimal_overflow = false) {
     TExprNode cast_expr;
     cast_expr.opcode = TExprOpcode::CAST;
     cast_expr.node_type = TExprNodeType::CAST_EXPR;
@@ -2930,15 +2916,9 @@ static ColumnPtr cast_from_variant(const TTypeDesc& to_type_desc, const ColumnPt
     cast_expr.child_type = to_thrift(TYPE_VARIANT);
     cast_expr.type = to_type_desc;
     cast_expr.__set_child_type_desc(TypeDescriptor(TYPE_VARIANT).to_thrift());
-<<<<<<< HEAD
-=======
-    if (check_decimal_precision) {
-        cast_expr.__set_cast_decimal_check_precision(true);
-    }
     if (keep_decimal_overflow) {
         cast_expr.__set_cast_keep_decimal_overflow(true);
     }
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 
     ObjectPool pool;
     std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, cast_expr, allow_throw_exception));
@@ -3290,8 +3270,6 @@ TEST_F(VectorizedCastExprTest, struct_to_struct_same_order) {
     EXPECT_EQ(indices[1], 1);
 }
 
-<<<<<<< HEAD
-=======
 // Evaluates a cast under sql_mode ERROR_IF_OVERFLOW
 static StatusOr<ColumnPtr> evaluate_with_error_if_overflow(Expr* expr) {
     TQueryOptions query_options;
@@ -3316,12 +3294,10 @@ static ColumnPtr make_nullable_column(MutableColumnPtr data, const std::vector<u
 // A cast that leaves overflows to the sink does so under ERROR_IF_OVERFLOW too, as a CASE may not select the value. A
 // string that is not a number is an error of the cast in this mode, so the sink gets a value to report as well.
 TEST_F(VectorizedCastExprTest, cast_keeps_decimal_overflow_under_error_if_overflow) {
-    TExprNode parent;
-    parent.__set_cast_keep_decimal_overflow(true);
     ObjectPool pool;
     auto expr = VectorizedCastExprFactory::create_cast_expr(
             &pool, TYPE_VARCHAR_DESC, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 7, 2), false,
-            /*cast_by_name=*/false, &parent);
+            /*cast_by_name=*/false, /*keep_decimal_overflow=*/true);
     ASSERT_TRUE(expr.ok()) << expr.status();
     pool.add(expr.value());
     auto data = BinaryColumn::create();
@@ -3340,82 +3316,6 @@ TEST_F(VectorizedCastExprTest, cast_keeps_decimal_overflow_under_error_if_overfl
     }
 }
 
-// An explicit cast raises the overflow error for a value past the precision under ERROR_IF_OVERFLOW, not for one
-// under a NULL row
-TEST_F(VectorizedCastExprTest, explicit_decimal_cast_past_precision_under_error_if_overflow) {
-    TypeDescriptor decimal3 = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0);
-    TExprNode parent;
-    parent.__set_cast_decimal_check_precision(true);
-    auto make_expr = [&](ObjectPool* pool, MockExpr* child) {
-        auto expr = VectorizedCastExprFactory::create_cast_expr(pool, TYPE_INT_DESC, decimal3, false,
-                                                                /*cast_by_name=*/false, &parent);
-        CHECK(expr.ok()) << expr.status();
-        pool->add(expr.value());
-        expr.value()->add_child(child);
-        return expr.value();
-    };
-    {
-        auto data = Int32Column::create();
-        data->append(9999);
-        MockExpr child(TYPE_INT_DESC, std::move(data));
-        ObjectPool pool;
-        EXPECT_THROW((void)evaluate_with_error_if_overflow(make_expr(&pool, &child)), std::overflow_error);
-    }
-    {
-        auto data = Int32Column::create();
-        data->append(9999);
-        data->append(999);
-        MockExpr child(TYPE_INT_DESC, make_nullable_column(std::move(data), {1, 0}));
-        ObjectPool pool;
-        StatusOr<ColumnPtr> result;
-        ASSERT_NO_THROW(result = evaluate_with_error_if_overflow(make_expr(&pool, &child)));
-        ASSERT_TRUE(result.ok()) << result.status();
-        EXPECT_TRUE(result.value()->is_null(0));
-        EXPECT_EQ(999, result.value()->get(1).get_int32());
-    }
-}
-
-// The field of a NULL struct row holds a value the field cast would reject: it is not part of the result, so it
-// raises no error
-TEST_F(VectorizedCastExprTest, struct_field_cast_ignores_null_struct_rows_under_error_if_overflow) {
-    TypeDescriptor from_type = TypeDescriptor::create_struct_type({"a"}, {TYPE_INT_DESC});
-    TypeDescriptor to_type =
-            TypeDescriptor::create_struct_type({"a"}, {TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)});
-    auto make_input = [&](const std::vector<uint8_t>& is_null) {
-        auto data = ColumnHelper::create_column(from_type, false);
-        data->append_datum(Datum(DatumStruct{Datum(int32_t(9999))}));
-        data->append_datum(Datum(DatumStruct{Datum(int32_t(999))}));
-        return make_nullable_column(std::move(data), is_null);
-    };
-    TExprNode parent;
-    parent.__set_cast_decimal_check_precision(true);
-    auto make_expr = [&](ObjectPool* pool, MockExpr* child) {
-        auto expr = VectorizedCastExprFactory::create_cast_expr(pool, from_type, to_type, false,
-                                                                /*cast_by_name=*/false, &parent);
-        CHECK(expr.ok()) << expr.status();
-        pool->add(expr.value());
-        expr.value()->add_child(child);
-        return expr.value();
-    };
-    {
-        MockExpr child(from_type, make_input({1, 0}));
-        ObjectPool pool;
-        StatusOr<ColumnPtr> result;
-        ASSERT_NO_THROW(result = evaluate_with_error_if_overflow(make_expr(&pool, &child)));
-        ASSERT_TRUE(result.ok()) << result.status();
-        EXPECT_TRUE(result.value()->is_null(0));
-        const auto fields = result.value()->get(1).get_struct();
-        ASSERT_EQ(1, fields.size());
-        EXPECT_EQ(999, fields[0].get_int32());
-    }
-    {
-        MockExpr child(from_type, make_input({0, 0}));
-        ObjectPool pool;
-        EXPECT_THROW((void)evaluate_with_error_if_overflow(make_expr(&pool, &child)), std::overflow_error);
-    }
-}
-
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 TEST_F(VectorizedCastExprTest, const_struct_to_struct_keeps_row_count) {
     constexpr size_t kInputSize = 3;
     TypeDescriptor from_type =
@@ -3608,8 +3508,6 @@ TEST_F(VectorizedCastExprTest, variant_string_cast_constants_and_nullable_rows) 
     ASSERT_EQ("[35, NULL, NULL, NULL, 0]", result->debug_string());
 }
 
-<<<<<<< HEAD
-=======
 TEST_F(VectorizedCastExprTest, variant_to_decimal_keeps_overflow) {
     const TTypeDesc type_desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 7, 2).to_thrift();
     // Unlike make_variant_row_from_json(), which makes a string of a scalar
@@ -3621,8 +3519,8 @@ TEST_F(VectorizedCastExprTest, variant_to_decimal_keeps_overflow) {
         return encoded.value();
     };
     auto variants = VariantColumn::create();
-    // The cast of a string in a VARIANT gives NULL past the declared precision too. A JSON null and a string that is not
-    // a number do not overflow.
+    // The cast of a string in a VARIANT gives NULL past the declared precision. A JSON null and a string that is not a
+    // number do not overflow.
     for (const char* json : {"45447405", "-45447405.68", "1e30", "\"45447405.68\"", "\"-1e30\"", "\"123456.78\"",
                              "123456.78", "123456", "null", "\"abc\"", "\"true\""}) {
         variants->append(make_variant(json));
@@ -3633,7 +3531,7 @@ TEST_F(VectorizedCastExprTest, variant_to_decimal_keeps_overflow) {
     const std::vector<std::string> expected = {"10000000.00",  "-10000000.00", "10000000.00", "10000000.00",
                                                "-10000000.00", "123456.78",    "123456.78",   "123456.00",
                                                "NULL",         "NULL",         "NULL"};
-    ColumnPtr result = cast_from_variant(type_desc, column, false, false, true);
+    ColumnPtr result = cast_from_variant(type_desc, column, false, true);
     ASSERT_EQ(expected.size(), result->size());
     for (size_t i = 0; i < expected.size(); ++i) {
         EXPECT_EQ(expected[i], result->debug_item(i)) << "row " << i;
@@ -3644,22 +3542,11 @@ TEST_F(VectorizedCastExprTest, variant_to_decimal_keeps_overflow) {
         EXPECT_TRUE(result->is_null(i)) << "row " << i;
     }
 
-    result = cast_from_variant(type_desc, make_const_variant_column_from_json("45447405.68", 3), false, false, true);
+    result = cast_from_variant(type_desc, make_const_variant_column_from_json("45447405.68", 3), false, true);
     ASSERT_EQ(3, result->size());
     EXPECT_EQ("CONST: 10000000.00", result->debug_item(2));
 }
 
-// An explicit cast checks the DECIMAL elements it reads from a VARIANT against their precision
-TEST_F(VectorizedCastExprTest, variant_to_decimal_array_past_precision) {
-    constexpr size_t kInputSize = 2;
-    TTypeDesc type_desc =
-            TypeDescriptor::create_array_type(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0)).to_thrift();
-    auto variants = make_const_variant_column_from_json(R"([9999,999])", kInputSize);
-    assert_const_or_expanded_result(cast_from_variant(type_desc, variants), kInputSize, "[9999,999]");
-    assert_const_or_expanded_result(cast_from_variant(type_desc, variants, false, true), kInputSize, "[NULL,999]");
-}
-
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 TEST_F(VectorizedCastExprTest, variant_string_cast_in_array) {
     auto variants = make_const_variant_column_from_json(R"(["35","-2","bad",null])", 2);
     auto result = cast_from_variant(gen_array_type_desc(TPrimitiveType::INT), variants);

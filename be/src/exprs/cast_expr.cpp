@@ -46,20 +46,12 @@ static std::unique_ptr<Expr> create_slot_ref(const TypeDescriptor& type) {
     return std::make_unique<ColumnRef>(ref_node);
 }
 
-<<<<<<< HEAD
-=======
-// What a cast does with a DECIMAL past its precision or its storage type. The casts of the elements of an ARRAY, MAP or
-// STRUCT that it builds do as it does.
-static void copy_decimal_options(const TExprNode& from, TExprNode* to) {
-    if (from.__isset.cast_decimal_check_precision) {
-        to->__set_cast_decimal_check_precision(from.cast_decimal_check_precision);
-    }
-    if (from.__isset.cast_keep_decimal_overflow) {
-        to->__set_cast_keep_decimal_overflow(from.cast_keep_decimal_overflow);
-    }
+// Whether a cast keeps an overflow of a DECIMAL. The casts that it builds for the elements of an ARRAY, MAP or STRUCT
+// do the same.
+static bool keeps_decimal_overflow(const TExprNode& node) {
+    return node.__isset.cast_keep_decimal_overflow && node.cast_keep_decimal_overflow;
 }
 
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
 StatusOr<ColumnPtr> MustNullExpr::evaluate_checked(ExprContext* context, Chunk* ptr) {
     // only null
     auto column = ColumnHelper::create_column(_type, true);
@@ -164,10 +156,9 @@ Expr* VectorizedCastExprFactory::create_json_to_complex_type_cast(ObjectPool* po
         cast.child_type = to_thrift(from_type);
         cast.slot_ref.slot_id = 0;
         cast.slot_ref.tuple_id = 0;
-<<<<<<< HEAD
-=======
-        copy_decimal_options(node, &cast);
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+        if (keeps_decimal_overflow(node)) {
+            cast.__set_cast_keep_decimal_overflow(true);
+        }
 
         Expr* cast_element_expr = VectorizedCastExprFactory::from_thrift(pool, cast, allow_throw_exception);
         if (cast_element_expr == nullptr) {
@@ -200,12 +191,8 @@ Expr* VectorizedCastExprFactory::create_json_to_complex_type_cast(ObjectPool* po
         std::vector<Expr*> field_casts(cast_to.children.size());
         for (int i = 0; i < cast_to.children.size(); ++i) {
             TypeDescriptor json_type = TypeDescriptor::create_json_type();
-<<<<<<< HEAD
-            auto ret = create_cast_expr(pool, json_type, cast_to.children[i], allow_throw_exception);
-=======
             auto ret = create_cast_expr(pool, json_type, cast_to.children[i], allow_throw_exception,
-                                        /*cast_by_name=*/false, &node);
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                        /*cast_by_name=*/false, keeps_decimal_overflow(node));
             if (!ret.ok()) {
                 LOG(WARNING) << "Not support cast from type: " << json_type << ", to type: " << cast_to.children[i];
                 return nullptr;
@@ -226,12 +213,8 @@ Expr* VectorizedCastExprFactory::create_json_to_complex_type_cast(ObjectPool* po
         Expr* key_cast_expr = nullptr;
         auto& key_desc = cast_to.children[0];
         if (key_desc.type != TYPE_VARCHAR) {
-<<<<<<< HEAD
-            auto result = create_cast_expr(pool, TYPE_VARCHAR_DESC, key_desc, allow_throw_exception);
-=======
             auto result = create_cast_expr(pool, TYPE_VARCHAR_DESC, key_desc, allow_throw_exception,
-                                           /*cast_by_name=*/false, &node);
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                           /*cast_by_name=*/false, keeps_decimal_overflow(node));
             if (!result.ok()) {
                 LOG(ERROR) << "Fail to create cast expr from json to map, map key type: " << key_desc
                            << ", status: " << result.status();
@@ -248,12 +231,8 @@ Expr* VectorizedCastExprFactory::create_json_to_complex_type_cast(ObjectPool* po
         auto& value_desc = cast_to.children[1];
         if (value_desc.type != TYPE_JSON) {
             TypeDescriptor json_type = TypeDescriptor::create_json_type();
-<<<<<<< HEAD
-            auto result = create_cast_expr(pool, json_type, value_desc, allow_throw_exception);
-=======
-            auto result = create_cast_expr(pool, json_type, value_desc, allow_throw_exception,
-                                           /*cast_by_name=*/false, &node);
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+            auto result = create_cast_expr(pool, json_type, value_desc, allow_throw_exception, /*cast_by_name=*/false,
+                                           keeps_decimal_overflow(node));
             if (!result.ok()) {
                 LOG(ERROR) << "Fail to create cast expr from json to map, map value type: " << value_desc
                            << ", status: " << result.status();
@@ -288,10 +267,9 @@ Expr* VectorizedCastExprFactory::create_variant_to_complex_type_cast(ObjectPool*
         cast.child_type = to_thrift(from_type);
         cast.slot_ref.slot_id = 0;
         cast.slot_ref.tuple_id = 0;
-<<<<<<< HEAD
-=======
-        copy_decimal_options(node, &cast);
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+        if (keeps_decimal_overflow(node)) {
+            cast.__set_cast_keep_decimal_overflow(true);
+        }
 
         Expr* cast_element_expr = from_thrift(pool, cast, allow_throw_exception);
         if (cast_element_expr == nullptr) {
@@ -313,12 +291,8 @@ Expr* VectorizedCastExprFactory::create_variant_to_complex_type_cast(ObjectPool*
         Expr* key_cast_expr = nullptr;
         auto& key_desc = expected_type.children[0];
         if (key_desc.type != TYPE_VARCHAR) {
-<<<<<<< HEAD
-            auto result = create_cast_expr(pool, TYPE_VARCHAR_DESC, key_desc, allow_throw_exception);
-=======
             auto result = create_cast_expr(pool, TYPE_VARCHAR_DESC, key_desc, allow_throw_exception,
-                                           /*cast_by_name=*/false, &node);
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                           /*cast_by_name=*/false, keeps_decimal_overflow(node));
             if (!result.ok()) {
                 LOG(ERROR) << "Fail to create cast expr from variant to map, map key type: " << key_desc
                            << ", status: " << result.status();
@@ -335,12 +309,8 @@ Expr* VectorizedCastExprFactory::create_variant_to_complex_type_cast(ObjectPool*
         auto& value_desc = expected_type.children[1];
         if (value_desc.type != TYPE_VARIANT) {
             TypeDescriptor variant_type = TypeDescriptor::create_variant_type();
-<<<<<<< HEAD
-            auto result = create_cast_expr(pool, variant_type, value_desc, allow_throw_exception);
-=======
             auto result = create_cast_expr(pool, variant_type, value_desc, allow_throw_exception,
-                                           /*cast_by_name=*/false, &node);
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                           /*cast_by_name=*/false, keeps_decimal_overflow(node));
             if (!result.ok()) {
                 LOG(ERROR) << "Fail to create cast expr from variant to map, map value type: " << value_desc
                            << ", status: " << result.status();
@@ -361,12 +331,8 @@ Expr* VectorizedCastExprFactory::create_variant_to_complex_type_cast(ObjectPool*
         std::vector<Expr*> field_casts(expected_type.children.size());
         for (int i = 0; i < expected_type.children.size(); ++i) {
             TypeDescriptor variant_type = TypeDescriptor::create_variant_type();
-<<<<<<< HEAD
-            auto ret = create_cast_expr(pool, variant_type, expected_type.children[i], allow_throw_exception);
-=======
             auto ret = create_cast_expr(pool, variant_type, expected_type.children[i], allow_throw_exception,
-                                        /*cast_by_name=*/false, &node);
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                        /*cast_by_name=*/false, keeps_decimal_overflow(node));
             if (!ret.ok()) {
                 LOG(WARNING) << "Fail to create cast expr from variant to struct, field type: "
                              << expected_type.children[i] << ", status: " << ret.status();
@@ -412,10 +378,9 @@ Expr* VectorizedCastExprFactory::create_primitive_cast(ObjectPool* pool, const T
         cast.child_type = to_thrift(from_type);
         cast.slot_ref.slot_id = 0;
         cast.slot_ref.tuple_id = 0;
-<<<<<<< HEAD
-=======
-        copy_decimal_options(node, &cast);
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+        if (keeps_decimal_overflow(node)) {
+            cast.__set_cast_keep_decimal_overflow(true);
+        }
 
         Expr* cast_element_expr = VectorizedCastExprFactory::from_thrift(pool, cast, allow_throw_exception);
         if (cast_element_expr == nullptr) {
@@ -593,14 +558,11 @@ Expr* VectorizedCastExprFactory::create_primitive_cast(ObjectPool* pool, const T
 StatusOr<Expr*> VectorizedCastExprFactory::create_cast_expr(ObjectPool* pool, const TExprNode& node,
                                                             const TypeDescriptor& from_type,
                                                             const TypeDescriptor& to_type, bool allow_throw_exception) {
+    const bool keep_decimal_overflow = keeps_decimal_overflow(node);
     if (from_type.is_array_type() && to_type.is_array_type()) {
         ASSIGN_OR_RETURN(auto* child_cast,
-<<<<<<< HEAD
-                         create_cast_expr(pool, from_type.children[0], to_type.children[0], allow_throw_exception));
-=======
                          create_cast_expr(pool, from_type.children[0], to_type.children[0], allow_throw_exception,
-                                          /*cast_by_name=*/false, &node));
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                          /*cast_by_name=*/false, keep_decimal_overflow));
         pool->add(child_cast);
         auto child_input = create_slot_ref(from_type.children[0]);
         child_cast->add_child(child_input.get());
@@ -610,24 +572,16 @@ StatusOr<Expr*> VectorizedCastExprFactory::create_cast_expr(ObjectPool* pool, co
     }
     if (from_type.is_map_type() && to_type.is_map_type()) {
         ASSIGN_OR_RETURN(auto* key_cast,
-<<<<<<< HEAD
-                         create_cast_expr(pool, from_type.children[0], to_type.children[0], allow_throw_exception));
-=======
                          create_cast_expr(pool, from_type.children[0], to_type.children[0], allow_throw_exception,
-                                          /*cast_by_name=*/false, &node));
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                          /*cast_by_name=*/false, keep_decimal_overflow));
         pool->add(key_cast);
         auto key_input = create_slot_ref(from_type.children[0]);
         key_cast->add_child(key_input.get());
         pool->add(key_input.release());
 
         ASSIGN_OR_RETURN(auto* value_cast,
-<<<<<<< HEAD
-                         create_cast_expr(pool, from_type.children[1], to_type.children[1], allow_throw_exception));
-=======
                          create_cast_expr(pool, from_type.children[1], to_type.children[1], allow_throw_exception,
-                                          /*cast_by_name=*/false, &node));
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                          /*cast_by_name=*/false, keep_decimal_overflow));
         pool->add(value_cast);
         auto value_input = create_slot_ref(from_type.children[1]);
         value_cast->add_child(value_input.get());
@@ -659,15 +613,9 @@ StatusOr<Expr*> VectorizedCastExprFactory::create_cast_expr(ObjectPool* pool, co
                 }
                 int source_idx = it->second;
                 source_field_indices[i] = source_idx;
-<<<<<<< HEAD
                 ASSIGN_OR_RETURN(field_casts[i],
                                  create_cast_expr(pool, from_type.children[source_idx], to_type.children[i],
-                                                  allow_throw_exception, /*cast_by_name=*/true));
-=======
-                ASSIGN_OR_RETURN(field_casts[i], create_cast_expr(pool, from_type.children[source_idx],
-                                                                  to_type.children[i], allow_throw_exception,
-                                                                  /*cast_by_name=*/true, &node));
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                                  allow_throw_exception, /*cast_by_name=*/true, keep_decimal_overflow));
                 pool->add(field_casts[i]);
                 auto cast_input = create_slot_ref(from_type.children[source_idx]);
                 field_casts[i]->add_child(cast_input.get());
@@ -684,14 +632,9 @@ StatusOr<Expr*> VectorizedCastExprFactory::create_cast_expr(ObjectPool* pool, co
             std::vector<int> source_field_indices(to_type.children.size());
             for (int i = 0; i < (int)to_type.children.size(); ++i) {
                 source_field_indices[i] = i;
-<<<<<<< HEAD
                 ASSIGN_OR_RETURN(field_casts[i], create_cast_expr(pool, from_type.children[i], to_type.children[i],
-                                                                  allow_throw_exception));
-=======
-                ASSIGN_OR_RETURN(field_casts[i],
-                                 create_cast_expr(pool, from_type.children[i], to_type.children[i],
-                                                  allow_throw_exception, /*cast_by_name=*/false, &node));
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                                                  allow_throw_exception, /*cast_by_name=*/false,
+                                                                  keep_decimal_overflow));
                 pool->add(field_casts[i]);
                 auto cast_input = create_slot_ref(from_type.children[i]);
                 field_casts[i]->add_child(cast_input.get());
@@ -739,11 +682,7 @@ Expr* VectorizedCastExprFactory::from_thrift(ObjectPool* pool, const TExprNode& 
 // Need add result to pool by caller.
 StatusOr<Expr*> VectorizedCastExprFactory::create_cast_expr(ObjectPool* pool, const TypeDescriptor& from_type,
                                                             const TypeDescriptor& to_type, bool allow_throw_exception,
-<<<<<<< HEAD
-                                                            bool cast_by_name) {
-=======
-                                                            bool cast_by_name, const TExprNode* parent) {
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
+                                                            bool cast_by_name, bool keep_decimal_overflow) {
     TExprNode cast_node;
     cast_node.node_type = TExprNodeType::CAST_EXPR;
     cast_node.type = to_type.to_thrift();
@@ -752,12 +691,9 @@ StatusOr<Expr*> VectorizedCastExprFactory::create_cast_expr(ObjectPool* pool, co
     if (cast_by_name) {
         cast_node.__set_cast_struct_by_name(true);
     }
-<<<<<<< HEAD
-=======
-    if (parent != nullptr) {
-        copy_decimal_options(*parent, &cast_node);
+    if (keep_decimal_overflow) {
+        cast_node.__set_cast_keep_decimal_overflow(true);
     }
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
     return create_cast_expr(pool, cast_node, from_type, to_type, allow_throw_exception);
 }
 

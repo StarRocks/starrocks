@@ -45,7 +45,9 @@ import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.MapType;
+import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Test;
 
@@ -362,18 +364,12 @@ public class ExecExprTest {
     }
 
     @Test
-<<<<<<< HEAD
-=======
-    public void testExecCastChecksDecimalPrecisionOnlyWhenExplicit() {
-        DecimalType decimal52 = new DecimalType(com.starrocks.type.PrimitiveType.DECIMAL32, 5, 2);
+    public void testExecCastKeepsDecimalOverflow() {
+        Type decimal52 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 5, 2);
         ExecSlotRef bigint = makeSlotRef(1, 0, IntegerType.BIGINT, true);
-        TExprNode explicit = new TExprNode();
-        new ExecCast(decimal52, bigint, false).toThrift(explicit);
-        assertTrue(explicit.isCast_decimal_check_precision());
 
         TExprNode implicit = new TExprNode();
         new ExecCast(decimal52, bigint, true).toThrift(implicit);
-        assertFalse(implicit.isSetCast_decimal_check_precision());
         assertFalse(implicit.isSetCast_keep_decimal_overflow());
 
         TExprNode keepsOverflow = new TExprNode();
@@ -382,7 +378,6 @@ public class ExecExprTest {
     }
 
     @Test
->>>>>>> 0efefc9 ([BugFix] Check the declared precision of DECIMAL columns when writing Iceberg and Hive tables (#88763))
     public void testExecCastIsSelfMonotonic() {
         // Cast is NOT self-monotonic: narrowing casts can overflow to NULL, breaking order
         ExecLiteral child = makeIntLiteral(1);

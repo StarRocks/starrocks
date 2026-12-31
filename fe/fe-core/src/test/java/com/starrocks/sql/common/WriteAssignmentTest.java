@@ -15,10 +15,9 @@
 package com.starrocks.sql.common;
 
 import com.starrocks.catalog.HiveTable;
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PaimonTable;
-import com.starrocks.catalog.Table;
-import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.Expr;
@@ -33,7 +32,6 @@ import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
-import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -56,16 +54,11 @@ public class WriteAssignmentTest {
     }
 
     @Test
-    public void testFollowsTheTraitOfTheTable() {
+    public void testOnlyIcebergAndHiveTablesAreChecked() {
         assertTrue(CHECKED.isChecked());
+        assertTrue(WriteAssignment.to(new IcebergTable()).isChecked());
         assertFalse(NOT_CHECKED.isChecked());
         assertFalse(WriteAssignment.to(new PaimonTable()).isChecked());
-        assertTrue(WriteAssignment.to(new Table(Table.TableType.DELTALAKE) {
-            @Override
-            public Set<TableWriteTrait> getWriteTraits() {
-                return Set.of(TableWriteTrait.CHECKED_ASSIGNMENT);
-            }
-        }).isChecked());
     }
 
     @Test
