@@ -18,7 +18,12 @@ import com.google.common.collect.ImmutableList;
 import com.starrocks.analysis.FunctionName;
 import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Function;
+<<<<<<< HEAD
 import com.starrocks.catalog.Type;
+=======
+import com.starrocks.catalog.FunctionName;
+import com.starrocks.catalog.FunctionSet;
+>>>>>>> 4e5f005 ([BugFix] Fix count-distinct _merge functions returning NULL instead of 0 (#88901))
 import com.starrocks.thrift.TFunctionBinaryType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -62,8 +67,10 @@ public final class AggStateMergeCombinator extends AggregateFunction {
                 aggStateDesc = new AggStateDesc(aggFunc);
             }
             aggStateMergeFunc.setAggStateDesc(aggStateDesc);
-            // use agg state desc's nullable as `agg_state` function's nullable
-            aggStateMergeFunc.setIsNullable(aggStateDesc.getResultNullable());
+            // The desc's nullable describes the stored state, while `_merge` returns the final result: it must be as
+            // nullable as the aggregate function itself, e.g. ndv_merge returns 0 rather than NULL if all states are NULL.
+            aggStateMergeFunc.setIsNullable(
+                    !FunctionSet.alwaysReturnNonNullableFunctions.contains(aggFunc.functionName()));
             return Optional.of(aggStateMergeFunc);
         } catch (Exception e) {
             LOG.warn("Failed to create AggStateMergeCombinator for function: {}", aggFunc.functionName(), e);
