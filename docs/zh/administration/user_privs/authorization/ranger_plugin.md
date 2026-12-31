@@ -198,12 +198,42 @@ StarRocks 集成 Apache Ranger 后可以实现以下权限控制方式：
 
 2. （可选）如果您希望使用 Ranger 的 Audit Log 功能，则需要在 StarRocks 集群每一台 FE 机器的 `fe/conf` 文件夹内创建 [ranger-starrocks-audit.xml](https://github.com/StarRocks/starrocks/blob/main/conf/ranger/ranger-starrocks-audit.xml)。将内容拷贝，**修改 `xasecure.audit.solr.solr_url` 中的 `solr_url` 为自己的 `solr_url`**，并保存文件。
 
-   StarRocks 支持两种 Ranger 审计日志目的地，同一时间只能使用其中一种：
+   StarRocks 支持以下 Ranger 审计日志目的地：
 
-   - Solr：使用模板中的 `xasecure.audit.solr.*` 配置项。不支持用 `xasecure.audit.destination.solr` 配置 Solr。
+   - Solr（逐条写入）：使用模板中的 `xasecure.audit.solr.*` 配置项。按模板的设置，查询会等待 Solr 收到该查询的审计事件。
+   - Solr（批量写入）：使用 `xasecure.audit.destination.solr.*` 配置项。查询不会等待 Solr。请参考下面的示例。
    - 本地文件：把 `xasecure.audit.destination.file` 设为 `true`，并把 `xasecure.audit.destination.file.dir` 设为审计文件所在的目录。
 
-   只要启用了任何一个 `xasecure.audit.destination.*` 配置项，Ranger 就会忽略所有 `xasecure.audit.<destination>.*` 配置项，包括 Solr 的配置项。`ranger-hive-audit.xml` 同样如此。
+   只要启用了任何一个 `xasecure.audit.destination.*` 配置项，Ranger 就会忽略所有 `xasecure.audit.<destination>.*` 配置项，包括 Solr 的配置项。如果需要同时写入 Solr 和本地文件，请同时启用 `xasecure.audit.destination.solr` 和 `xasecure.audit.destination.file`。
+
+   如果需要把审计事件批量写入 Solr，请添加以下配置项：
+
+   ```xml
+   <property>
+       <name>xasecure.audit.destination.solr</name>
+       <value>true</value>
+   </property>
+   <property>
+       <name>xasecure.audit.destination.solr.urls</name>
+       <value>http://solr_host:8983/solr/ranger_audits</value>
+   </property>
+   <!-- 可选：Solr 不可用时，把审计事件保存在磁盘上。 -->
+   <property>
+       <name>xasecure.audit.destination.solr.batch.filespool.enable</name>
+       <value>true</value>
+   </property>
+   <property>
+       <name>xasecure.audit.destination.solr.batch.filespool.dir</name>
+       <value>/path/to/ranger_audit_spool</value>
+   </property>
+   ```
+
+   - `xasecure.audit.destination.solr.urls`：Solr collection 的 URL。多个 URL 之间用逗号分隔。如果使用 SolrCloud，请填写各节点的 URL。不支持通过 `xasecure.audit.destination.solr.zookeepers` 配置 ZooKeeper 地址。
+   - `xasecure.audit.destination.solr.batch.filespool.*`：如果不启用，无法写入 Solr 的审计事件会被丢弃。如果启用，这些事件会保存在 FE 机器的指定目录中，待 Solr 恢复后重新发送；即使期间 FE 发生重启，也会重新发送。
+   - `xasecure.audit.destination.solr.classname`：请勿设置。StarRocks 会自动将其设为自己的实现，因为 Ranger 自带的实现依赖 Jetty，而 FE 不包含 Jetty。
+   - 批量写入不支持需要 Kerberos 认证的 Solr。此外，请勿在 FE 的 JVM 参数中设置 `java.security.auth.login.config`，否则即使 Solr 不使用 Kerberos，审计事件也无法批量写入 Solr。
+
+   以上规则同样适用于 `ranger-hive-audit.xml`。
 
 3. 修改所有 FE 的配置文件，添加 `access_control=ranger`。
 

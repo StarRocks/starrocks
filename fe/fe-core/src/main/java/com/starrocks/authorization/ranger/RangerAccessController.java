@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.starrocks.authorization.ranger;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import com.starrocks.analysis.Expr;
 import com.starrocks.analysis.TableName;
@@ -84,7 +85,7 @@ public abstract class RangerAccessController extends ExternalAccessController im
             return;
         }
         try {
-            factory.init(properties, plugin.getAppId());
+            factory.init(useJettyFreeSolrAudit(properties), plugin.getAppId());
         } catch (Exception | LinkageError e) {
             auditInitFailed = true;
             LOG.error("Failed to initialize Ranger audit for service type {}. Authorization keeps working, but this FE "
@@ -92,6 +93,33 @@ public abstract class RangerAccessController extends ExternalAccessController im
                     + "enabled xasecure.audit.* destinations in ranger-{}-audit.xml: this FE ships only the 'file' and "
                     + "'solr' Ranger audit destinations.", plugin.getServiceType(), plugin.getServiceType(), e);
         }
+    }
+
+    /**
+     * Makes an enabled {@code xasecure.audit.destination.solr} use
+     * {@link JettyFreeSolrAuditDestination}, because Ranger's own class needs Jetty, which the
+     * FE does not ship. A {@code xasecure.audit.destination.solr.classname} the user set is
+     * kept. Returns a copy when it changes anything; {@code props} is not modified.
+     */
+    @VisibleForTesting
+    static Properties useJettyFreeSolrAudit(Properties props) {
+        for (String name : props.stringPropertyNames()) {
+            // Ranger compares the destination name and the "enabled" value without case.
+            if (!name.equalsIgnoreCase("xasecure.audit.destination.solr")
+                    || !List.of("true", "enable", "enabled").contains(props.getProperty(name).toLowerCase(ENGLISH))) {
+                continue;
+            }
+            String classNameKey = name + ".classname";
+            if (StringUtils.isNotEmpty(props.getProperty(classNameKey))) {
+                return props;
+            }
+            Properties ret = new Properties();
+            ret.putAll(props);
+            ret.setProperty(classNameKey, JettyFreeSolrAuditDestination.class.getName());
+            LOG.info("Using {} for Ranger audit destination {}", JettyFreeSolrAuditDestination.class.getName(), name);
+            return ret;
+        }
+        return props;
     }
 
     public static boolean isAuditInitFailed() {
