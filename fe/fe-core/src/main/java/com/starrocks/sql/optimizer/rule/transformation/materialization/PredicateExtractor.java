@@ -191,12 +191,14 @@ public class PredicateExtractor extends ScalarOperatorVisitor<RangePredicate, Pr
             if (predicate.isOr()) {
                 if (childRange instanceof ColumnRangePredicate) {
                     rangePredicates.add(childRange);
-                    mergeColumnRange(rangePredicates,
-                            (columnRange1, columnRange2) -> ColumnRangePredicate.orRange(columnRange1, columnRange2));
+                    if (!mergeColumnRange(rangePredicates, ColumnRangePredicate::orRange)) {
+                        return null;
+                    }
                 } else if (childRange instanceof OrRangePredicate) {
                     rangePredicates.addAll(childRange.childPredicates);
-                    mergeColumnRange(rangePredicates,
-                            (columnRange1, columnRange2) -> ColumnRangePredicate.orRange(columnRange1, columnRange2));
+                    if (!mergeColumnRange(rangePredicates, ColumnRangePredicate::orRange)) {
+                        return null;
+                    }
                 } else {
                     rangePredicates.add(childRange);
                 }
@@ -227,7 +229,12 @@ public class PredicateExtractor extends ScalarOperatorVisitor<RangePredicate, Pr
         }
     }
 
-    private void mergeColumnRange(
+    /**
+     * Merge the ranges of the same expression.
+     * @return false if a merged range has no bound, for example of `a <= 10 or a > 5`. It is still not TRUE but
+     * `a is not null`, which is no range.
+     */
+    private boolean mergeColumnRange(
             List<RangePredicate> rangePredicates,
             BiFunction<ColumnRangePredicate, ColumnRangePredicate, ColumnRangePredicate> mergeOp) {
         Map<ScalarOperator, ColumnRangePredicate> columnRangePredicateMap = Maps.newHashMap();
@@ -241,13 +248,12 @@ public class PredicateExtractor extends ScalarOperatorVisitor<RangePredicate, Pr
                     newRangePredicate = mergeOp.apply(newRangePredicate, columnRangePredicate);
                     if (newRangePredicate.equals(ColumnRangePredicate.FALSE)) {
                         rangePredicates.add(newRangePredicate);
-                        return;
+                        return true;
                     }
                     if (newRangePredicate.isUnbounded()) {
-                        columnRangePredicateMap.remove(columnRangePredicate.getExpression());
-                    } else {
-                        columnRangePredicateMap.put(columnRangePredicate.getExpression(), newRangePredicate);
+                        return false;
                     }
+                    columnRangePredicateMap.put(columnRangePredicate.getExpression(), newRangePredicate);
                 } else {
                     columnRangePredicateMap.put(columnRangePredicate.getExpression(), columnRangePredicate);
                 }
@@ -263,6 +269,7 @@ public class PredicateExtractor extends ScalarOperatorVisitor<RangePredicate, Pr
                 visited.add(expr);
             }
         }
+        return true;
     }
 
     private static TreeRangeSet<ConstantOperator> range(BinaryType type, ConstantOperator value) {
