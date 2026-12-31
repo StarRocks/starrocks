@@ -16,17 +16,22 @@ package com.starrocks.scheduler;
 
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.authentication.AuthenticationMgr;
+import com.starrocks.authentication.UserIdentityUtils;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.cluster.ClusterNamespace;
 import com.starrocks.common.io.Writable;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.TaskCorePB;
 import com.starrocks.scheduler.persist.TaskSchedule;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -306,5 +311,113 @@ public class Task implements Writable, GsonPostProcessable {
         }
         // Images and edit logs written by older versions carry the default_cluster prefix.
         dbName = ClusterNamespace.getNameFromFullName(dbName);
+    }
+
+    /** Image v3 form of the Task fields. A subclass embeds it in its own message. */
+    public TaskCorePB toTaskCoreProto() {
+        TaskCorePB.Builder builder = TaskCorePB.newBuilder()
+                .setId(id)
+                .setCreateTime(createTime)
+                .setExpireTime(expireTime)
+                .setLastScheduleTime(lastScheduleTime)
+                .setNextScheduleTime(nextScheduleTime);
+        if (name != null) {
+            builder.setName(name);
+        }
+        if (type != null) {
+            builder.setType(ProtoEnums.toProto(type, TaskCorePB.Type.class, "TYPE_"));
+        }
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, TaskCorePB.State.class, "STATE_"));
+        }
+        if (schedule != null) {
+            builder.setSchedule(schedule.toProto());
+        }
+        if (catalogName != null) {
+            builder.setCatalogName(catalogName);
+        }
+        if (dbName != null) {
+            builder.setDbName(dbName);
+        }
+        if (definition != null) {
+            builder.setDefinition(definition);
+        }
+        if (postRun != null) {
+            builder.setPostRun(postRun);
+        }
+        if (properties != null) {
+            builder.setProperties(ProtoMaps.toStringMapProto(properties));
+        }
+        if (source != null) {
+            builder.setSource(ProtoEnums.toProto(source, TaskCorePB.Source.class, "SOURCE_"));
+        }
+        if (createUser != null) {
+            builder.setCreateUser(createUser);
+        }
+        if (userIdentity != null) {
+            builder.setCreateUserIdentity(UserIdentityUtils.toProto(userIdentity));
+        }
+        return builder.build();
+    }
+
+    public void fillFromTaskCoreProto(TaskCorePB pb) {
+        id = pb.getId();
+        if (pb.hasName()) {
+            name = pb.getName();
+        }
+        if (pb.hasType()) {
+            type = ProtoEnums.fromProto(pb.getType(), pb.getTypeValue(), Constants.TaskType.class, "TYPE_", type);
+        }
+        if (pb.hasState()) {
+            state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(),
+                    Constants.TaskState.class, "STATE_", Constants.TaskState.UNKNOWN);
+        }
+        if (pb.hasSchedule()) {
+            schedule = TaskSchedule.fromProto(pb.getSchedule());
+        }
+        if (pb.hasCreateTime()) {
+            createTime = pb.getCreateTime();
+        }
+        if (pb.hasCatalogName()) {
+            catalogName = pb.getCatalogName();
+        }
+        if (pb.hasDbName()) {
+            dbName = pb.getDbName();
+        }
+        if (pb.hasDefinition()) {
+            definition = pb.getDefinition();
+        }
+        if (pb.hasPostRun()) {
+            postRun = pb.getPostRun();
+        }
+        if (pb.hasProperties()) {
+            properties = new HashMap<>(pb.getProperties().getValuesMap());
+        }
+        if (pb.hasExpireTime()) {
+            expireTime = pb.getExpireTime();
+        }
+        if (pb.hasSource()) {
+            source = ProtoEnums.fromProto(pb.getSource(), pb.getSourceValue(),
+                    Constants.TaskSource.class, "SOURCE_", Constants.TaskSource.UNKNOWN);
+        }
+        if (pb.hasCreateUser()) {
+            createUser = pb.getCreateUser();
+        }
+        if (pb.hasCreateUserIdentity()) {
+            userIdentity = UserIdentityUtils.fromProto(pb.getCreateUserIdentity());
+        }
+        if (pb.hasLastScheduleTime()) {
+            lastScheduleTime = pb.getLastScheduleTime();
+        }
+        if (pb.hasNextScheduleTime()) {
+            nextScheduleTime = pb.getNextScheduleTime();
+        }
+    }
+
+    public static Task fromTaskCoreProto(TaskCorePB pb) {
+        Task task = new Task();
+        task.fillFromTaskCoreProto(pb);
+        task.dbName = ClusterNamespace.getNameFromFullName(task.dbName);
+        return task;
     }
 }

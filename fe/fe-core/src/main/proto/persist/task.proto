@@ -1,0 +1,165 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package starrocks.persist;
+
+import "persist/common.proto";
+
+option java_package = "com.starrocks.persist.proto";
+option java_multiple_files = true;
+option java_outer_classname = "TaskProto";
+
+enum TaskRunStatePB {
+  TASK_RUN_STATE_UNSPECIFIED = 0;
+  TASK_RUN_STATE_PENDING = 1;
+  TASK_RUN_STATE_RUNNING = 2;
+  TASK_RUN_STATE_FAILED = 3;
+  TASK_RUN_STATE_SUCCESS = 4;
+  TASK_RUN_STATE_MERGED = 5;
+  TASK_RUN_STATE_SKIPPED = 6;
+}
+
+message TaskCorePB {
+  // com.starrocks.scheduler.Constants.TaskType.
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    TYPE_MANUAL = 1;
+    TYPE_PERIODICAL = 2;
+    TYPE_EVENT_TRIGGERED = 3;
+  }
+  // com.starrocks.scheduler.Constants.TaskState.
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_UNKNOWN = 1;
+    STATE_ACTIVE = 2;
+    STATE_PAUSE = 3;
+  }
+  // com.starrocks.scheduler.Constants.TaskSource.
+  enum Source {
+    SOURCE_UNSPECIFIED = 0;
+    SOURCE_UNKNOWN = 1;
+    SOURCE_CTAS = 2;
+    SOURCE_MV = 3;
+    SOURCE_INSERT = 4;
+    SOURCE_PIPE = 5;
+    SOURCE_DATACACHE_SELECT = 6;
+  }
+  int64 id = 1;
+  optional string name = 2;
+  optional Type type = 3;
+  optional State state = 4;
+  TaskSchedulePB schedule = 5;
+  optional int64 create_time = 6;
+  optional string catalog_name = 7;
+  optional string db_name = 8;
+  optional string definition = 9;
+  optional string post_run = 10;
+  StringMapPB properties = 11;
+  optional int64 expire_time = 12;
+  optional Source source = 13;
+  // Deprecated in Java in favour of create_user_identity, still persisted.
+  optional string create_user = 14;
+  UserIdentityPB create_user_identity = 15;
+  optional int64 last_schedule_time = 16;
+  optional int64 next_schedule_time = 17;
+}
+
+message TaskSchedulePB {
+  // java.util.concurrent.TimeUnit.
+  enum TimeUnit {
+    UNSPECIFIED = 0;
+    NANOSECONDS = 1;
+    MICROSECONDS = 2;
+    MILLISECONDS = 3;
+    SECONDS = 4;
+    MINUTES = 5;
+    HOURS = 6;
+    DAYS = 7;
+  }
+  optional int64 start_time = 1;
+  optional int64 period = 2;
+  optional TimeUnit time_unit = 3;
+}
+
+message TaskRunStatusPB {
+  optional string start_task_run_id = 1;
+  optional string task_run_id = 2;
+  optional string query_id = 3;
+  int64 task_id = 4;
+  optional string task_name = 5;
+  optional int64 create_time = 6;
+  optional string catalog_name = 7;
+  optional string db_name = 8;
+  optional string definition = 9;
+  optional string post_run = 10;
+  optional string user = 11;
+  UserIdentityPB user_identity = 12;
+  optional string submit_user = 13;
+  optional int64 expire_time = 14;
+  optional int32 priority = 15;
+  optional bool merge_redundant = 16;
+  optional TaskCorePB.Source source = 17;
+  optional int32 error_code = 18;
+  optional string error_message = 19;
+  optional int64 finish_time = 20;
+  optional int64 process_start_time = 21;
+  optional TaskRunStatePB state = 22;
+  optional int32 progress = 23;
+  MVTaskRunExtraMessagePB mv_task_run_extra_message = 24;
+  optional string data_cache_select_extra_message = 25;
+  StringMapPB properties = 26;
+}
+
+message ExecuteOptionPB {
+  optional int32 priority = 1;
+  StringMapPB task_run_properties = 2;
+  optional bool is_merge_redundant = 3;
+  optional bool is_manual = 4;
+  optional bool is_sync = 5;
+  optional bool is_replay = 6;
+}
+
+message MVTaskRunExtraMessagePB {
+  optional bool force_refresh = 1;
+  optional string partition_start = 2;
+  optional string partition_end = 3;
+  StringListPB mv_partitions_to_refresh = 4;
+  MVPartitionMapPB ref_base_partitions_to_refresh_map = 5;
+  MVPartitionMapPB base_partitions_to_refresh_map = 6;
+  optional string next_partition_start = 7;
+  optional string next_partition_end = 8;
+  optional string next_partition_values = 9;
+  optional int64 process_start_time = 10;
+  ExecuteOptionPB execute_option = 11;
+  StringMapPB plan_builder_message = 12;
+  optional int32 adaptive_partition_refresh_number = 13;
+  optional string refresh_mode = 14;
+  MVSnapshotMapPB pinned_snapshot_id_map = 15;
+  MVSourceRangeMapPB imv_source_version_range = 16;
+  MVSourceRangeMapPB imv_source_timestamp_range = 17;
+}
+
+message MVPartitionMapPB {
+  map<string, StringListPB> values = 1;
+}
+
+message MVSnapshotMapPB {
+  map<string, int64> values = 1;
+}
+
+message MVSourceRangeMapPB {
+  map<string, StringMapPB> values = 1;
+}

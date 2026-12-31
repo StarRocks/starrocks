@@ -14,15 +14,24 @@
 
 package com.starrocks.catalog;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.util.NetUtils;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.proto.ResourceGroupClassifierPB;
+import com.starrocks.persist.proto.ResourceGroupCostRangePB;
+import com.starrocks.persist.proto.ResourceGroupQueryTypesPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TQueryType;
 import org.apache.commons.collections.CollectionUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -30,6 +39,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class ResourceGroupClassifier {
+    private static final Logger LOG = LogManager.getLogger(ResourceGroupClassifier.class);
+
     public static final Pattern USE_ROLE_PATTERN = Pattern.compile("^\\w+$");
     public static final ImmutableSet<String> SUPPORTED_QUERY_TYPES =
             ImmutableSet.of(QueryType.SELECT.name(), QueryType.INSERT.name());
@@ -54,6 +65,9 @@ public class ResourceGroupClassifier {
 
     @SerializedName(value = "planMemCostRange")
     private CostRange planMemCostRange;
+
+    public ResourceGroupClassifier() {
+    }
 
     public long getResourceGroupId() {
         return resourceGroupId;
@@ -306,5 +320,92 @@ public class ResourceGroupClassifier {
         public String toString() {
             return "[" + min + ", " + max + ")";
         }
+    }
+
+    public ResourceGroupClassifierPB toProto() {
+        ResourceGroupClassifierPB.Builder builder = ResourceGroupClassifierPB.newBuilder();
+        builder.setId(id);
+        if (user != null) {
+            builder.setUser(user);
+        }
+        if (role != null) {
+            builder.setRole(role);
+        }
+        if (sourceIp != null) {
+            builder.setSourceIp(sourceIp);
+        }
+        builder.setResourceGroupId(resourceGroupId);
+        if (databaseIds != null) {
+            builder.setDatabaseIds(ProtoLists.int64List(databaseIds));
+        }
+        if (queryTypes != null) {
+            builder.setQueryTypes(ResourceGroupQueryTypesPB.newBuilder().addAllValues(queryTypes.stream().filter(Objects::nonNull)
+                    .map(value -> ProtoEnums.toProto(value, ResourceGroupQueryTypesPB.Type.class))
+                    .collect(Collectors.toList())));
+        }
+        if (planCpuCostRange != null) {
+            builder.setPlanCpuCostRange(costRangeToProto(planCpuCostRange));
+        }
+        if (planMemCostRange != null) {
+            builder.setPlanMemCostRange(costRangeToProto(planMemCostRange));
+        }
+        return builder.build();
+    }
+
+    private ResourceGroupClassifier(ResourceGroupClassifierPB pb) {
+        if (pb.hasId()) {
+            id = pb.getId();
+        }
+        if (pb.hasUser()) {
+            user = pb.getUser();
+        }
+        if (pb.hasRole()) {
+            role = pb.getRole();
+        }
+        if (pb.hasSourceIp()) {
+            sourceIp = pb.getSourceIp();
+        }
+        if (pb.hasResourceGroupId()) {
+            resourceGroupId = pb.getResourceGroupId();
+        }
+        if (pb.hasDatabaseIds()) {
+            databaseIds = new HashSet<>(ProtoLists.toLongs(pb.getDatabaseIds()));
+        }
+        if (pb.hasQueryTypes()) {
+            ResourceGroupQueryTypesPB types = pb.getQueryTypes();
+            queryTypes = new HashSet<>();
+            for (int i = 0; i < types.getValuesCount(); i++) {
+                QueryType type = ProtoEnums.fromProto(types.getValues(i), types.getValuesValue(i), QueryType.class, null);
+                if (type != null) {
+                    queryTypes.add(type);
+                }
+            }
+        }
+        if (pb.hasPlanCpuCostRange()) {
+            planCpuCostRange = costRangeFromProto(pb.getPlanCpuCostRange());
+        }
+        if (pb.hasPlanMemCostRange()) {
+            planMemCostRange = costRangeFromProto(pb.getPlanMemCostRange());
+        }
+    }
+
+    public static ResourceGroupClassifier fromProto(ResourceGroupClassifierPB pb) {
+        ResourceGroupClassifier classifier = new ResourceGroupClassifier(pb);
+        // Empty restrictions match every query. Discard an unreadable restriction with its classifier.
+        if (pb.getQueryTypes().getValuesCount() > 0 && classifier.queryTypes.isEmpty()) {
+            LOG.warn("Skipping unreadable classifier {} of resource group {}", classifier.id, classifier.resourceGroupId);
+            return null;
+        }
+        return classifier;
+    }
+
+    private static ResourceGroupCostRangePB costRangeToProto(CostRange range) {
+        return ResourceGroupCostRangePB.newBuilder().setMin(range.min).setMax(range.max).build();
+    }
+
+    private static CostRange costRangeFromProto(ResourceGroupCostRangePB pb) {
+        Preconditions.checkArgument(pb.hasMin() && pb.hasMax() && Double.isFinite(pb.getMin())
+                && Double.isFinite(pb.getMax()) && pb.getMin() < pb.getMax(), "invalid resource group cost range");
+        return new CostRange(pb.getMin(), pb.getMax());
     }
 }

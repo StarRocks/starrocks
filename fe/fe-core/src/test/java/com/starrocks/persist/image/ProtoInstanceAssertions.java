@@ -28,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public final class ProtoInstanceAssertions {
     // Each list follows the stable nonzero Kind numbers, starting at 1; empty names mean no subtype fields.
     static final Map<String, List<String>> INSTANCES_BY_KIND = Map.ofEntries(
+            Map.entry("AnalyzeJobPB", List.of("native", "external")),
+            Map.entry("AnalyzeStatusPB", List.of("native", "external")),
             Map.entry("ComputeResourcePB", List.of(
                     "warehouse")),
             Map.entry("DistributionInfoPB", List.of("hash", "random", "")),

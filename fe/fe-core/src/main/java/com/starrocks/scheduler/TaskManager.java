@@ -28,6 +28,7 @@ import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.ResourceGroupClassifier;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.Pair;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.UUIDUtil;
@@ -36,11 +37,17 @@ import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.persist.AlterTaskInfo;
 import com.starrocks.persist.ImageWriter;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.TaskCorePB;
+import com.starrocks.persist.proto.TaskRunStatusPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.qe.ShowResultSetMetaData;
@@ -1760,5 +1767,46 @@ public class TaskManager implements MemoryTrackable {
         }
         String taskName = TaskBuilder.getMvTaskName(mv.getId());
         return getTask(taskName);
+    }
+
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        taskRunManager.getTaskRunHistory().forceGC();
+        List<TaskRunStatus> runStatusList = getMatchedTaskRunStatus(null);
+        LOG.info("saveTasksV3, nameToTaskMap size:{}, runStatusList size: {}", nameToTaskMap.size(), runStatusList.size());
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.TASK)) {
+            for (Task task : nameToTaskMap.values()) {
+                writer.writeEntry(task.toTaskCoreProto());
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.TASK_RUN_STATUS)) {
+            for (TaskRunStatus status : runStatusList) {
+                writer.writeEntry(status.toProto());
+            }
+        }
+    }
+
+    private void restoreImageTask(Task task) {
+        Preconditions.checkArgument(!Strings.isNullOrEmpty(task.getName()), "missing name for task %s", task.getId());
+        if (task.getType() == Constants.TaskType.PERIODICAL) {
+            TaskSchedule schedule = task.getSchedule();
+            Preconditions.checkArgument(schedule != null, "missing schedule for task %s", task.getId());
+            Utils.getDatetimeFromLong(schedule.getStartTime());
+            if (schedule.getTimeUnit() == null) {
+                // An older FE cannot schedule a unit introduced by a newer writer.
+                task.setState(Constants.TaskState.PAUSE);
+            }
+        }
+        replayCreateTask(task);
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(
+                Pair.create(SectionId.TASK, reader ->
+                        reader.readEntries(TaskCorePB.parser(), pb -> restoreImageTask(Task.fromTaskCoreProto(pb)))),
+                Pair.create(SectionId.TASK_RUN_STATUS, reader ->
+                        reader.readEntries(TaskRunStatusPB.parser(), pb -> {
+                            Preconditions.checkArgument(pb.hasState(), "missing state for task run %s", pb.getQueryId());
+                            replayCreateTaskRun(TaskRunStatus.fromProto(pb));
+                        })));
     }
 }

@@ -17,6 +17,7 @@ package com.starrocks.persist.image;
 import com.google.gson.JsonObject;
 import com.google.gson.annotations.SerializedName;
 import com.google.protobuf.Message;
+import com.google.protobuf.UnknownFieldSet;
 import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.common.Pair;
 import com.starrocks.persist.EditLog;
@@ -41,7 +42,10 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 
+import static com.starrocks.common.jmockit.Deencapsulation.getField;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Shared file and global-state fixtures for manager image tests. */
@@ -158,5 +162,25 @@ final class LoadImageTestSupport {
                 }
             }
         }
+    }
+
+    static <T> T gson(T value, Class<T> type) {
+        return GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(value, type), type);
+    }
+
+    static <K, V> void assertMap(Map<K, V> expected, Map<K, V> actual) {
+        assertEquals(expected.keySet(), actual.keySet());
+        expected.forEach((key, value) -> GsonEquivalence.assertEquivalent(value, actual.get(key)));
+    }
+
+    static void assertMaps(Object expected, Object actual, String... fields) {
+        for (String field : fields) {
+            assertMap(getField(expected, field), getField(actual, field));
+        }
+    }
+
+    static UnknownFieldSet unknownFields() {
+        return UnknownFieldSet.newBuilder().addField(1000,
+                UnknownFieldSet.Field.newBuilder().addVarint(91).build()).build();
     }
 }
