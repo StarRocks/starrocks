@@ -429,3 +429,19 @@ public class FragmentInstance {
                 && (sessionVariable == null || sessionVariable.getPipelineSinkDop() <= 0)) {
             // Every sink driver may write a file for the table or for each partition, so more drivers write more
             // small files.
+            return dop;
+        } else if (dataSink instanceof IcebergDeleteSink icebergDeleteSink && icebergDeleteSink.isUnpartitionedTable()) {
+            if (sessionVariable == null) {
+                return dop;
+            }
+            int sinkDop = sessionVariable.getPipelineSinkDop();
+            if (sinkDop > 0) {
+                return sinkDop;
+            }
+            return sessionVariable.getSinkDegreeOfParallelism(connectContext.getCurrentWarehouseId());
+        } else {
+            return Math.max(0, sessionVariable.getPipelineSinkDop());
+        }
+    }
+
+}
