@@ -146,7 +146,7 @@ public:
             }
             return x;
         };
-        // Rows are equal as the comparator sees them, which takes all NaNs as equal, not as operator== does.
+        // Rows are equal as the comparator sees them, which takes NaN as 0, not as operator== does.
         auto cmp_left = [&](size_t lhs_index, size_t rhs_index) {
             return SorterComparator<ValueType>::compare(left_data[lhs_index], left_data[rhs_index]) == 0;
         };
