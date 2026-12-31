@@ -92,6 +92,9 @@ public:
             line.coordinates.push_back({(i % 161) * 0.25, (i % 181) * 0.25});
         }
         ASSERT_OK(WkbCodec::to_wkb(line, &_wkb[9]));
+        if (unique) {
+            ASSERT_NO_FATAL_FAILURE(init_unique_wkb(line));
+        }
     }
 
     ChunkUniquePtr make_chunk(const Schema& schema, int rowset, int segment) const {
@@ -162,7 +165,6 @@ public:
     }
 
     void check_unique_rows(ChunkIterator* reader, const Schema& schema, bool skip_aggregation = false) const {
-        constexpr int last = kRowsets * kSegmentsPerRowset * kWritesPerSegment;
         ASSERT_EQ(kDescriptors.size() + 2, schema.num_fields());
         for (size_t i = 0; i < schema.num_fields(); ++i) {
             const auto& field = schema.field(i);
@@ -171,7 +173,7 @@ public:
             ASSERT_EQ(i == 0 ? STORAGE_AGGREGATE_NONE : STORAGE_AGGREGATE_REPLACE, field->aggregate_method());
         }
         auto chunk = ChunkFactory::new_chunk(schema, reader->chunk_size());
-        std::array<std::array<bool, kUniqueRows>, last + 1> seen{};
+        std::array<std::array<bool, kUniqueRows>, kUniqueVersions + 1> seen{};
         int rows = 0;
         auto status = reader->get_next(chunk.get());
         for (; status.ok(); chunk->reset(), status = reader->get_next(chunk.get())) {
@@ -183,10 +185,10 @@ public:
                 ASSERT_GE(key, 0);
                 ASSERT_LT(key, kUniqueRows);
                 ASSERT_GE(version, kWritesPerSegment);
-                ASSERT_LE(version, last);
+                ASSERT_LE(version, kUniqueVersions);
                 ASSERT_EQ(0, version % kWritesPerSegment);
                 if (!skip_aggregation || key == kUniqueKeys) {
-                    EXPECT_EQ(key == kUniqueKeys ? kWritesPerSegment : last, version);
+                    EXPECT_EQ(key == kUniqueKeys ? kWritesPerSegment : kUniqueVersions, version);
                 }
                 ASSERT_FALSE(seen[version][key]);
                 seen[version][key] = true;
@@ -216,16 +218,47 @@ public:
     }
 
 private:
+    static constexpr int kUniqueVersions = kRowsets * kSegmentsPerRowset * kWritesPerSegment;
+    enum UniqueValue { kPoint, kLine, kBigEndianPoint, kLargeLine, kEmpty, kNull };
+
+    void init_unique_wkb(WkbGeometry& large_line) {
+        WkbGeometry point;
+        point.coordinates.push_back({0, 2});
+        WkbGeometry line;
+        line.type = WkbGeometryType::LINESTRING;
+        line.coordinates = {{0, 0}, {1, 1}};
+        // All non-empty nullable payloads carry the version as their first X coordinate.
+        constexpr size_t point_x_offset = 1 + sizeof(uint32_t); // Byte order and type precede X.
+        for (int version = 1; version <= kUniqueVersions; ++version) {
+            const auto x = static_cast<double>(version);
+            auto& wkb = _unique_wkb[version - 1];
+            point.coordinates.front().x = x;
+            ASSERT_OK(WkbCodec::to_wkb(point, &wkb[kPoint]));
+            wkb[kBigEndianPoint] = _wkb[8];
+            const auto x_bytes = wkb[kPoint].begin() + point_x_offset;
+            std::reverse_copy(x_bytes, x_bytes + sizeof(double), wkb[kBigEndianPoint].begin() + point_x_offset);
+            if (version % 2 == 0) {
+                line.coordinates.front().x = x;
+                large_line.coordinates.front().x = x;
+                ASSERT_OK(WkbCodec::to_wkb(line, &wkb[kLine]));
+                ASSERT_OK(WkbCodec::to_wkb(large_line, &wkb[kLargeLine]));
+            }
+        }
+    }
+
     const std::string* unique_wkb(int key, int version, size_t column) const {
         if (column >= 3) {
             return &_wkb[(key + version + column) % _wkb.size()];
         }
-        constexpr int point = 0, line = 1, empty = 7, big_endian = 8, large = 9, null = -1;
-        // Odd/even versions exercise all eight transitions in each nullable GEO column.
-        constexpr int values[kUniqueKeys][2] = {{point, big_endian}, {big_endian, null}, {null, large}, {point, empty},
-                                                {empty, line},       {null, empty},      {empty, null}, {null, null}};
-        const int index = values[(key + column) % kUniqueKeys][version % 2 == 0];
-        return index == null ? nullptr : &_wkb[index];
+        // Parity selects the transition, while the version selects the non-empty bytes.
+        constexpr UniqueValue values[kUniqueKeys][2] = {
+                {kPoint, kBigEndianPoint}, {kBigEndianPoint, kNull}, {kNull, kLargeLine}, {kPoint, kEmpty},
+                {kEmpty, kLine},           {kNull, kEmpty},          {kEmpty, kNull},     {kNull, kNull}};
+        const auto index = values[(key + column) % kUniqueKeys][version % 2 == 0];
+        if (index == kNull) {
+            return nullptr;
+        }
+        return index == kEmpty ? &_wkb[7] : &_unique_wkb[version - 1][index];
     }
 
     const std::string* wkb(int id, size_t column) const {
@@ -242,6 +275,7 @@ private:
             {GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84", 4326},
     }};
     std::array<std::string, 10> _wkb;
+    std::array<std::array<std::string, kEmpty>, kUniqueVersions> _unique_wkb;
 };
 
 } // namespace starrocks
