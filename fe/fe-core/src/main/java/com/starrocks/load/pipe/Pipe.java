@@ -37,7 +37,11 @@ import com.starrocks.load.pipe.filelist.FileListRepo;
 import com.starrocks.persist.AlterPipeLog;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonUtils;
-<<<<<<< HEAD
+import com.starrocks.persist.image.ProtoDateTimes;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.PipeLoadStatusPB;
+import com.starrocks.persist.proto.PipePB;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.ExecuteOption;
 import com.starrocks.scheduler.SubmitResult;
@@ -46,13 +50,6 @@ import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskManager;
 import com.starrocks.scheduler.TaskRunManager;
 import com.starrocks.scheduler.persist.TaskRunStatus;
-=======
-import com.starrocks.persist.image.ProtoDateTimes;
-import com.starrocks.persist.image.ProtoEnums;
-import com.starrocks.persist.image.ProtoMaps;
-import com.starrocks.persist.proto.PipeLoadStatusPB;
-import com.starrocks.persist.proto.PipePB;
->>>>>>> 91241c2 ([Enhancement] Persist FE load, export, pipe and small file managers with protobuf (#89123))
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.PipeAnalyzer;
 import com.starrocks.sql.ast.pipe.AlterPipeClauseRetry;

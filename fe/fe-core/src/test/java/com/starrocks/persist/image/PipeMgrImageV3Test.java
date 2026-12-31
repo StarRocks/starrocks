@@ -20,6 +20,7 @@ import com.starrocks.load.pipe.FilePipeSource;
 import com.starrocks.load.pipe.Pipe;
 import com.starrocks.load.pipe.PipeId;
 import com.starrocks.load.pipe.PipeManager;
+import com.starrocks.load.pipe.PipeScheduler;
 import com.starrocks.load.pipe.PipeTaskDesc;
 import com.starrocks.load.pipe.filelist.FileListRepo;
 import com.starrocks.persist.gson.GsonUtils;
@@ -39,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 
 import static com.starrocks.common.jmockit.Deencapsulation.getField;
+import static com.starrocks.common.jmockit.Deencapsulation.invoke;
 import static com.starrocks.common.jmockit.Deencapsulation.setField;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -126,9 +128,9 @@ public class PipeMgrImageV3Test {
             assertEquals(120, actual.getPollIntervalSecond());
             assertEquals("123", actual.getTaskProperties().get("query_timeout"));
             assertEquals("default_warehouse", actual.getTaskProperties().get("warehouse"));
-            assertFalse(actual.getFileRunner().isRecovered());
-            assertFalse(actual.getFileRunner().isRunnable());
-            assertTrue(actual.getFileRunner().getRunningTasks().isEmpty());
+            assertFalse(actual.isRecovered());
+            assertFalse(actual.isRunnable());
+            assertTrue(actual.getRunningTasks().isEmpty());
             assertEquals(value.getState(), actual.getState());
         }
         Map<Pair<Long, String>, PipeId> names = getField(restored, "nameToId");
@@ -161,19 +163,19 @@ public class PipeMgrImageV3Test {
     @Test
     public void testTransientTaskStateIsRebuiltWithoutJournalWrites() {
         Pipe source = pipe(1, Pipe.State.RUNNING);
-        Map<Long, PipeTaskDesc> tasks = getField(source.getFileRunner(), "runningTasks");
+        Map<Long, PipeTaskDesc> tasks = getField(source, "runningTasks");
         tasks.put(9L, mock(PipeTaskDesc.class));
-        setField(source.getFileRunner(), "recovered", true);
-        setField(source.getFileRunner(), "failedTaskExecutionCount", 8);
-        source.getFileRunner().setLastPolledTime(1234);
+        setField(source, "recovered", true);
+        setField(source, "failedTaskExecutionCount", 8);
+        source.setLastPolledTime(1234);
         source.getLastErrorInfo().errorMessage = "previous leader error";
         source.getLastErrorInfo().errorTime = LocalDateTime.now();
         Pipe restored = Pipe.fromProto(source.toProto());
-        assertNotSame(source.getFileRunner(), restored.getFileRunner());
-        assertTrue(restored.getFileRunner().getRunningTasks().isEmpty());
-        assertFalse(restored.getFileRunner().isRecovered());
-        assertEquals(0, restored.getFileRunner().getFailedTaskExecutionCount());
-        assertEquals(0, restored.getFileRunner().getLastPolledTime());
+        assertNotSame(tasks, getField(restored, "runningTasks"));
+        assertTrue(restored.getRunningTasks().isEmpty());
+        assertFalse(restored.isRecovered());
+        assertEquals(0, restored.getFailedTaskExecutionCount());
+        assertEquals(0, restored.getLastPolledTime());
         assertNull(restored.getLastErrorInfo().errorMessage);
         assertNull(restored.getLastErrorInfo().errorTime);
         assertNotSame(source.getLastErrorInfo(), restored.getLastErrorInfo());
@@ -232,14 +234,14 @@ public class PipeMgrImageV3Test {
             FileListRepo repo = mock(FileListRepo.class);
             when(repo.listFilesByState(FileListRepo.PipeFileState.LOADING, -1)).thenReturn(List.of());
             setField(restored.getPipeSource(), "fileListRepo", repo);
-            assertFalse(restored.getFileRunner().isRunnable());
-            restored.getFileRunner().recovery();
-            assertTrue(restored.getFileRunner().isRecovered());
-            assertEquals(state == Pipe.State.RUNNING, restored.getFileRunner().isRunnable());
-            restored.getFileRunner().recovery();
+            assertFalse(restored.isRunnable());
+            restored.recovery();
+            assertTrue(restored.isRecovered());
+            assertEquals(state == Pipe.State.RUNNING, restored.isRunnable());
+            restored.recovery();
             verify(repo).listFilesByState(FileListRepo.PipeFileState.LOADING, -1);
-            restored.getFileRunner().resetForLeaderHandoff();
-            assertFalse(restored.getFileRunner().isRecovered());
+            restored.resetForLeaderHandoff();
+            assertFalse(restored.isRecovered());
         }
     }
 
@@ -286,11 +288,11 @@ public class PipeMgrImageV3Test {
         Path file = LoadImageTestSupport.entries(tempDir, SectionId.PIPE_MGR, List.of(unknown, healthy));
         PipeManager restored = new PipeManager();
         LoadImageTestSupport.load(file, restored.getRepo().getImageV3Loaders());
-        assertEquals(1, restored.getFileRunners().size());
+        assertEquals(1, restored.getAllPipes().size());
         Pipe valid = restored.getPipeById(new PipeId(8, 2));
         setField(valid.getPipeSource(), "fileListRepo", mock(FileListRepo.class));
-        restored.getScheduleHandlers().get(0).runCycle(1);
-        assertTrue(valid.getFileRunner().isRecovered());
+        invoke(new PipeScheduler(restored), "process");
+        assertTrue(valid.isRecovered());
     }
 
     @Test
