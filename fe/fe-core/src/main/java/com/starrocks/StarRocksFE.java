@@ -41,11 +41,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Log4jConfig;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.Version;
-<<<<<<< HEAD:fe/fe-core/src/main/java/com/starrocks/StarRocksFE.java
-=======
 import com.starrocks.common.netty.NettyOomPolicy;
-import com.starrocks.extension.ExtensionManager;
->>>>>>> 5c5536f ([BugFix] Keep netty event loops running after an OutOfMemoryError (#88957)):fe/fe-core/src/main/java/com/starrocks/StarRocksFEServer.java
 import com.starrocks.failpoint.FailPoint;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.ha.StateChangeExecutor;
