@@ -620,6 +620,10 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                             throw e;
                         }
                         starmgrShardIdsSet = new HashSet<>(starmgrShardIds);
+                        // Remember the group even once nothing is left of it. Another index can share the group while
+                        // its own shards are already gone from StarMgr (a superseded split parent); listing the group
+                        // again for that index alone would make the live shards of the other indexes look redundant.
+                        redundantGroupToShards.put(groupId, starmgrShardIdsSet);
                     }
 
                     for (Tablet tablet : materializedIndex.getTablets()) {
@@ -636,11 +640,6 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                                     physicalPartition.getId(), groupId);
                     if (indexInSnapshot || shardGroupInSnapshot) {
                         snapshotProtectedShardGroups.add(groupId);
-                        continue;
-                    }
-                    // collect shard in starmgr but not in fe
-                    if (!starmgrShardIdsSet.isEmpty()) {
-                        redundantGroupToShards.put(materializedIndex.getShardGroupId(), starmgrShardIdsSet);
                     }
                 }
             } finally {
@@ -648,7 +647,9 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             }
         }
 
+        // what remains is in starmgr but not on any index in fe
         redundantGroupToShards.keySet().removeAll(snapshotProtectedShardGroups);
+        redundantGroupToShards.values().removeIf(Set::isEmpty);
 
         // try to delete data, if fail, still delete redundant shard meta in starmgr
         Set<Long> shardToDelete = new HashSet<>();
