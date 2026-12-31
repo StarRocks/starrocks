@@ -937,12 +937,13 @@ static void check_multi_distinct_merge_formats(FunctionContext* ctx, const char*
     ASSERT_NE(nullptr, count);
     ASSERT_NE(nullptr, sum);
 
-    auto check = [&](const Column* serde, int64_t expected_count, const SumType& expected_sum) {
+    auto check = [&](const Column* serde, const Column* sum_serde, int64_t expected_count,
+                     const SumType& expected_sum) {
         auto count_state = ManagedAggrState::create(ctx, count);
         auto sum_state = ManagedAggrState::create(ctx, sum);
         for (size_t i = 0; i < serde->size(); ++i) {
             count->merge(ctx, serde, count_state->state(), i);
-            sum->merge(ctx, serde, sum_state->state(), i);
+            sum->merge(ctx, sum_serde, sum_state->state(), i);
         }
         auto count_result = Int64Column::create();
         count->finalize_to_column(ctx, count_state->state(), count_result.get());
@@ -963,30 +964,36 @@ static void check_multi_distinct_merge_formats(FunctionContext* ctx, const char*
         SCOPED_TRACE("raw value #" + std::to_string(i));
         MutableColumnPtr serde = BinaryColumn::create();
         count->convert_to_serialize_format(ctx, {make_column({values[i]})}, 1, serde);
-        ASSERT_NO_FATAL_FAILURE(check(serde.get(), 1, SumType(values[i])));
+        ASSERT_NO_FATAL_FAILURE(check(serde.get(), serde.get(), 1, SumType(values[i])));
     }
 
     // an empty hash set, a one-element hash set, the hash set of all values, then every raw value again
     SCOPED_TRACE("hash sets and raw values");
     MutableColumnPtr serde = BinaryColumn::create();
+    MutableColumnPtr sum_serde = BinaryColumn::create();
+    // Count and decimal sum can use different serialized hash set formats on this branch.
     for (const auto& input : {std::vector<RunTimeCppType<LT>>{}, {values[0]}, values}) {
         auto state = ManagedAggrState::create(ctx, count);
+        auto sum_state = ManagedAggrState::create(ctx, sum);
         auto column = make_column(input);
         const Column* raw_column = column.get();
         for (size_t i = 0; i < input.size(); ++i) {
             count->update(ctx, &raw_column, state->state(), i);
+            sum->update(ctx, &raw_column, sum_state->state(), i);
         }
         count->serialize_to_column(ctx, state->state(), serde.get());
+        sum->serialize_to_column(ctx, sum_state->state(), sum_serde.get());
     }
     MutableColumnPtr raw = BinaryColumn::create();
     count->convert_to_serialize_format(ctx, {make_column(values)}, values.size(), raw);
     serde->append(*raw, 0, raw->size());
+    sum_serde->append(*raw, 0, raw->size());
 
     SumType expected_sum{};
     for (const auto& value : values) {
         expected_sum += value;
     }
-    ASSERT_NO_FATAL_FAILURE(check(serde.get(), values.size(), expected_sum));
+    ASSERT_NO_FATAL_FAILURE(check(serde.get(), sum_serde.get(), values.size(), expected_sum));
 }
 
 TEST_F(AggregateTest, test_multi_distinct_merge_decimal256_raw_value) {
