@@ -1,0 +1,44 @@
+-- name: test_exists_complex_select_item
+CREATE DATABASE test_exists_complex_select_item_${uuid0};
+-- result:
+-- !result
+USE test_exists_complex_select_item_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (k INT, m MAP<STRING, INT>, a ARRAY<INT>, s STRUCT<x INT, y STRING>) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1, map{'a': 1}, [1, 2], row(1, 'x')), (2, map{'b': 2}, [3], row(2, 'y'));
+-- result:
+-- !result
+SELECT k FROM t1 WHERE EXISTS (SELECT m FROM t1 t2) ORDER BY k;
+-- result:
+1
+2
+-- !result
+SELECT k FROM t1 WHERE EXISTS (SELECT a FROM t1 t2) ORDER BY k;
+-- result:
+1
+2
+-- !result
+SELECT k FROM t1 WHERE EXISTS (SELECT s FROM t1 t2) ORDER BY k;
+-- result:
+1
+2
+-- !result
+SELECT k FROM t1 WHERE NOT EXISTS (SELECT m FROM t1 t2 WHERE t2.k = 99) ORDER BY k;
+-- result:
+1
+2
+-- !result
+SELECT k FROM t1 WHERE EXISTS (SELECT a FROM t1 t2 WHERE t2.k = t1.k AND t2.k > 1) ORDER BY k;
+-- result:
+2
+-- !result
+SELECT k FROM t1 WHERE NOT EXISTS (SELECT s FROM t1 t2 WHERE t2.k = t1.k AND t2.k > 1) ORDER BY k;
+-- result:
+1
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS test_exists_complex_select_item_${uuid0} FORCE;
+} END CLEANUP
