@@ -116,6 +116,16 @@ public class AstToSQLBuilderTest {
                         "\"aws.s3.secret_key\" = \"***\", \"format\" = \"parquet\", \"path\" = \"s3://xxx/zzz\")",
                 AstToSQLBuilder.toSQL(stmt));
     }
+
+    @Test
+    public void testTabletAndReplicaClausesRoundTrip() {
+        String sql = "select v1 from t0 partition (p1) tablet (1, 2) replica (3) as a";
+        String generated = AstToSQLBuilder.toSQL(SqlParser.parseSingleStatement(sql, SqlModeHelper.MODE_DEFAULT));
+        Assertions.assertTrue(generated.contains("`t0` PARTITION (`p1`) TABLET (1, 2) REPLICA (3) AS `a`"), generated);
+        Assertions.assertEquals(generated,
+                AstToSQLBuilder.toSQL(SqlParser.parseSingleStatement(generated, SqlModeHelper.MODE_DEFAULT)));
+    }
+
     @Test
     public void testSelectStarExcludeToSQL() throws Exception {
         String sql = "SELECT * EXCLUDE (name, email) FROM test_exclude;";

@@ -321,6 +321,11 @@ public class CreateMaterializedViewStmt extends DdlStmt {
             context.getSessionVariable().setSqlSelectLimit(originSelectLimit);
         }
 
+        // A synchronous materialized view is built from, and maintained for, all tablets of its base table.
+        AnalyzerUtils.findTabletClause(queryStatement).ifPresent(clause -> {
+            throw new SemanticException("Do not support create synchronous materialized view with %s", clause);
+        });
+
         boolean hasTemporaryTable = AnalyzerUtils.hasTemporaryTables(queryStatement);
         if (hasTemporaryTable) {
             throw new SemanticException(("Materialized view can't base on temporary table"));

@@ -42,6 +42,9 @@ struct TNormalOlapScanNode {
   // which were never altered keep the digest they had before this field existed. See the note in
   // OlapScanNode.toNormalForm().
   17: optional i64 schema_id;
+  // The tablets that a scan outside the leftmost path reads, set only when it does not read all the tablets of
+  // its partitions. A TABLET or REPLICA clause limits the scan to some tablets and leaves no other trace here.
+  18: optional list<i64> selected_tablet_ids;
 }
 
 struct TNormalProjectNode {

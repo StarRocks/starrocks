@@ -231,6 +231,10 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         if (scanOperator.getPredicate() != null) {
             return false;
         }
+        // no REPLICA clause, neither the folded constant nor the meta scan is limited to the named replicas
+        if (CollectionUtils.isNotEmpty(scanOperator.getHintsReplicaIds())) {
+            return false;
+        }
         List<ColumnRefOperator> groupingKeys = aggregationOperator.getGroupingKeys();
         if (groupingKeys != null && !groupingKeys.isEmpty()) {
             return false;

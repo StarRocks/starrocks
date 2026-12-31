@@ -270,6 +270,9 @@ public class AggregateMetaTest extends PlanTestBase {
             String plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_tab TABLET (" + tabletId + ")");
             assertContains(plan, "MetaScan", "TabletIds: [" + tabletId + "]");
             assertNotContains(plan, "constant exprs");
+            plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_tab REPLICA (999999999)");
+            assertContains(plan, "OlapScanNode");
+            assertNotContains(plan, "constant exprs");
 
             plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_tab");
             assertFoldedCount(plan, folded);
