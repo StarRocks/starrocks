@@ -1751,6 +1751,30 @@ TEST_F(VectorizedCastExprTest, BigIntCastToInt2) {
     }
 }
 
+// The conversion goes through __wrap___floattidf, which the linker must pull out of the Runtime archive.
+TEST_F(VectorizedCastExprTest, largeintCastToDouble) {
+    const __int128 wide = static_cast<__int128>(1) << 100;
+    const std::vector<std::pair<__int128, double>> cases = {
+            {0, 0.0}, {10, 10.0}, {-10, -10.0}, {wide, 0x1p100}, {-wide, -0x1p100}};
+    for (const auto& [input, expected] : cases) {
+        expr_node.child_type = TPrimitiveType::LARGEINT;
+        expr_node.type = gen_type_desc(TPrimitiveType::DOUBLE);
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+
+        expr_node.type = gen_type_desc(expr_node.child_type);
+        MockVectorizedExpr<TYPE_LARGEINT> col1(expr_node, 10, input);
+        expr->_children.push_back(&col1);
+
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+        auto v = DoubleColumn::dynamic_pointer_cast(ptr);
+        ASSERT_NE(nullptr, v);
+        ASSERT_EQ(10, v->size());
+        for (int j = 0; j < v->size(); ++j) {
+            ASSERT_EQ(expected, v->immutable_data()[j]);
+        }
+    }
+}
+
 TEST_F(VectorizedCastExprTest, IntCastToBigInt3) {
     expr_node.child_type = TPrimitiveType::INT;
     expr_node.type = gen_type_desc(TPrimitiveType::BIGINT);

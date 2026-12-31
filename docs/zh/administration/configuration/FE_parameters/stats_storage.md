@@ -82,6 +82,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 引入版本: v3.2.12
 
 
+### `dict_collect_max_tablets`
+
+- 默认值: 50000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 允许采集低基数全局字典的表的最大 tablet 数。无论查询读取哪些分区，采集字典的 `[_META_]` MetaScan 总是扫描整张表，其规划（获取 tablet 位置、构造扫描范围）和执行开销随 tablet 数增长。tablet 数超过该值的表不采集字典，其字符串列跳过低基数优化；已缓存且仍有效的字典会继续使用。只影响优化、不影响正确性。设置为 `0` 或负数可取消该限制。
+- 引入版本: v4.2.3
+
 ### `enable_dict_thrash_guard`
 
 - 默认值: true
@@ -121,7 +130,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `min_max_stats_collect_max_tablets`
 
-- 默认值: 100000
+- 默认值: 50000
 - 类型: Int
 - 单位: -
 - 是否可变: Yes

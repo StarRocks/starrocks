@@ -82,6 +82,15 @@ This topic introduces the following types of FE configurations:
 - Introduced in: v3.2.12
 
 
+### `dict_collect_max_tablets`
+
+- Default: 50000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: Maximum number of tablets a table can have for its low-cardinality global dictionaries to be collected. The `[_META_]` MetaScan that collects a dictionary always reads the whole table, whatever partitions the query reads, so its planning (tablet locations, scan ranges) and execution cost grow with the tablet count. For a table with more tablets than this value, dictionaries are not collected, and the low-cardinality optimization is skipped for its string columns; a dictionary that is already cached and valid is still used. This only affects the optimization, never correctness. Set to `0` or a negative value to disable the limit.
+- Introduced in: v4.2.3
+
 ### `enable_dict_thrash_guard`
 
 - Default: true
@@ -121,7 +130,7 @@ This topic introduces the following types of FE configurations:
 
 ### `min_max_stats_collect_max_tablets`
 
-- Default: 100000
+- Default: 50000
 - Type: Int
 - Unit: -
 - Is mutable: Yes
