@@ -68,6 +68,7 @@ class CreateTableGeoColumnTest {
     private static final String HASH = " DISTRIBUTED BY HASH(id) BUCKETS 1";
     private static final String DUPLICATE = " DUPLICATE KEY(id)" + HASH;
     private static final String AGGREGATE = " AGGREGATE KEY(id)";
+    private static final String UNIQUE = " UNIQUE KEY(id)" + HASH;
     private static final String REPLICATION = " PROPERTIES('replication_num'='1')";
     private static final String CREATE = "CREATE TABLE %s (id BIGINT NOT NULL, location GEOGRAPHY NOT NULL,"
             + " shape GEOMETRY('EpSg:03857') NOT NULL, custom_shape GEOMETRY('Local:City') NOT NULL,"
@@ -132,6 +133,51 @@ class CreateTableGeoColumnTest {
         Table table = table("crs_identity");
         assertNotEquals(table.getColumn("shape").getType(), table.getColumn("without_zero").getType());
         assertNotEquals(table.getColumn("epsg4326").getType(), table.getColumn("crs84").getType());
+    }
+
+    @Test
+    void createsNativeGeoUniqueValueColumns() throws Exception {
+        sql.withTable("CREATE TABLE unique_geo (id BIGINT NOT NULL, version INT, g GEOGRAPHY DEFAULT NULL,"
+                + " m GEOMETRY('EPSG:03857') REPLACE NOT NULL)" + UNIQUE + REPLICATION);
+        String ddl = show("SHOW CREATE TABLE unique_geo").get(0).get(1);
+        assertTrue(ddl.contains("UNIQUE KEY(`id`)"), ddl);
+        assertFalse(ddl.contains(" REPLACE"), ddl);
+        sql.withTable(ddl.replaceFirst("^CREATE TABLE `unique_geo`", "CREATE TABLE `unique_geo_copy`"));
+        for (String name : List.of("unique_geo", "unique_geo_copy")) {
+            OlapTable created = assertInstanceOf(OlapTable.class, table(name));
+            assertEquals(KeysType.UNIQUE_KEYS, created.getKeysType());
+            checkColumn(created.getColumn("g"), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326), true);
+            checkColumn(created.getColumn("m"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857), false);
+            for (String value : List.of("version", "g", "m")) {
+                Column column = created.getColumn(value);
+                assertEquals(AggregateType.REPLACE, column.getAggregationType());
+                assertTrue(column.isAggregationTypeImplicit());
+                assertEquals(AggregateType.REPLACE, Column.fromProto(column.toProto()).getAggregationType());
+            }
+        }
+
+        String alter = "ALTER TABLE unique_geo ";
+        String error = "Native GEO columns require a DUPLICATE KEY table";
+        rejectAnalysis(alter + "ADD COLUMN extra GEOGRAPHY", error);
+        rejectAnalysis(alter + "ADD COLUMN (extra INT, p GEOMETRY('EPSG:03857'))", error);
+        rejectAnalysis(alter + "MODIFY COLUMN m GEOMETRY('EPSG:03857') NOT NULL COMMENT 'same type'", error);
+        for (String create : List.of("CREATE TABLE", "CREATE TEMPORARY TABLE")) {
+            rejectAnalysis(create + " rejected" + UNIQUE + " AS SELECT id, g FROM unique_geo",
+                    "CTAS does not support UNIQUE_KEYS table");
+        }
+        rejectAnalysis("CREATE TABLE rejected LIKE unique_geo", "CREATE TABLE LIKE does not support native GEO columns");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"shared_nothing", "shared_data"})
+    void analyzesTemporaryNativeGeoUniqueTable(String mode) throws Exception {
+        setRunMode(mode);
+        String ddl = CREATE_TEMPORARY.formatted("temp_unique_geo").replace(DUPLICATE, UNIQUE);
+        CreateTemporaryTableStmt statement = assertInstanceOf(CreateTemporaryTableStmt.class,
+                UtFrameUtils.parseStmtWithNewParser(ddl, context));
+        assertEquals(KeysType.UNIQUE_KEYS, statement.getKeysDesc().getKeysType());
+        assertEquals(context.getSessionId(), statement.getSessionId());
+        checkGeoColumns(statement.getColumns());
     }
 
     @ParameterizedTest
@@ -254,9 +300,12 @@ class CreateTableGeoColumnTest {
         Config.enable_experimental_geo_table = false;
         for (String type : List.of("GEOGRAPHY", "GEOMETRY('EPSG:03857')")) {
             for (String modifier : List.of("", " NOT NULL")) {
-                String definition = " rejected (id BIGINT NOT NULL, g " + type + modifier + ")" + DUPLICATE + REPLICATION;
-                rejectCreate(AnalysisException.class, "CREATE TABLE" + definition, "Unsupported data type: " + type);
-                rejectCreate(AnalysisException.class, "CREATE TEMPORARY TABLE" + definition, "Unsupported data type: " + type);
+                for (String keys : List.of(DUPLICATE, UNIQUE)) {
+                    String definition = " rejected (id BIGINT NOT NULL, g " + type + modifier + ")" + keys + REPLICATION;
+                    rejectCreate(AnalysisException.class, "CREATE TABLE" + definition, "Unsupported data type: " + type);
+                    rejectCreate(AnalysisException.class, "CREATE TEMPORARY TABLE" + definition,
+                            "Unsupported data type: " + type);
+                }
             }
         }
         rejectAnalysis("CREATE TEMPORARY TABLE rejected AS SELECT 1 AS id, CAST(NULL AS GEOGRAPHY) AS g",
@@ -266,9 +315,13 @@ class CreateTableGeoColumnTest {
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
             "(id BIGINT NOT NULL, g GEOGRAPHY) PRIMARY KEY(id) DISTRIBUTED BY HASH(id)"
-                    + " | require a DUPLICATE KEY or AGGREGATE KEY table",
-            "(id BIGINT NOT NULL, g GEOGRAPHY) UNIQUE KEY(id) DISTRIBUTED BY HASH(id)"
-                    + " | require a DUPLICATE KEY or AGGREGATE KEY table",
+                    + " | require a DUPLICATE KEY, AGGREGATE KEY, or UNIQUE KEY table",
+            "(g GEOGRAPHY, id BIGINT) UNIQUE KEY(g) DISTRIBUTED BY HASH(g) | Invalid data type of key column 'g'",
+            "(id BIGINT, g GEOGRAPHY) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) ORDER BY(g) | same with key columns",
+            "(id BIGINT, g GEOGRAPHY REPLACE_IF_NOT_NULL) UNIQUE KEY(id) DISTRIBUTED BY HASH(id)"
+                    + " | should not specify aggregate type",
+            "(id BIGINT, g GEOGRAPHY NOT NULL DEFAULT NULL) UNIQUE KEY(id) DISTRIBUTED BY HASH(id)"
+                    + " | Invalid default value for 'g'",
             "(g GEOGRAPHY NOT NULL, id BIGINT) DUPLICATE KEY(g) DISTRIBUTED BY HASH(id) | Invalid data type of key column 'g'",
             "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) ORDER BY(g) | Sort key column[g]",
             "(id BIGINT, g GEOGRAPHY) DUPLICATE KEY(id) PARTITION BY (g) DISTRIBUTED BY HASH(id) | Invalid partition column 'g'",
