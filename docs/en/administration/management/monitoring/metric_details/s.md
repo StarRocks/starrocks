@@ -630,6 +630,12 @@ All transaction metrics share the following labels:
 - Labels: None
 - Description: Total number of scoped synchronous statistics waits that could not continue because the per-query stats wait budget was exhausted, or because a scoped wait reached its remaining budget timeout. Per-call waits that run without a per-query budget scope are not counted.
 
+## `starrocks_fe_starmgr_meta_sync_registered_shard_kept_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. The number of unused-looking shards that the StarMgr metadata sync kept because their tablets are still registered in FE. When a shard group contains such a shard, none of its shards is deleted in that sync. Only the shards with registered tablets are counted, and a shard is counted again in every sync that keeps it. The expected value is `0`. If it keeps increasing, check the FE log for `Skip deleting`.
+
 ## `starrocks_fe_statistics_cache_entries`
 
 - Unit: Count
