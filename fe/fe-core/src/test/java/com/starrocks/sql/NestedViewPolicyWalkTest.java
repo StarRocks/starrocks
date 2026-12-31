@@ -17,11 +17,9 @@ package com.starrocks.sql;
 import com.starrocks.catalog.View;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.PlannerMetaLocker;
-import com.starrocks.sql.analyzer.PreResolvedState;
 import com.starrocks.sql.analyzer.PreResolvedViewBodies;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
-import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.plan.PlanTestBase;
 import mockit.Invocation;
 import mockit.Mock;
@@ -37,15 +35,11 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Before the lock is taken, the planner walks the statement for what the policies of its external
  * tables read (PlannerMetaLocker#addTablesReadByExternalTablePolicies), following each view
- * reference into a body: the one parsed for that reference, else every body the pre-pass filed for
- * the view, one per reference to it in the statement. Walking all of those at each reference, and
- * again at each level of nesting, grew faster than the references: five levels of a view named
- * twice in the next one walked over a million bodies for 63 references. The walk is to reach no
- * more view references than the statement has.
- *
- * Only the case falling back to the pre-pass's bodies reproduces that growth, and fails without the
- * fix. With a body per reference, the walk already reached each reference once before the fix: that
- * case guards against a regression. That each table's policies are looked up once is tested in
+ * reference into every body the pre-pass filed for the view, one per reference to it in the
+ * statement. Walking all of those at each reference, and again at each level of nesting, grew
+ * faster than the references: five levels of a view named twice in the next one walked over a
+ * million bodies for 63 references. The walk is to reach no more view references than the
+ * statement has. That each table's policies are looked up once is tested in
  * WholePhaseLockPolicyTest#testLockSetLooksPoliciesUpOncePerTable.
  */
 public class NestedViewPolicyWalkTest extends PlanTestBase {
@@ -65,20 +59,7 @@ public class NestedViewPolicyWalkTest extends PlanTestBase {
     }
 
     @Test
-    public void testWalkReachesEachViewReferenceOnce() throws Exception {
-        assertWalkReachesEachViewReferenceOnce(true);
-    }
-
-    /**
-     * As on a branch without per-reference bodies: every reference falls back to all the bodies of
-     * the view.
-     */
-    @Test
     public void testWalkReachesEachViewReferenceOnceWithoutPerReferenceBodies() throws Exception {
-        assertWalkReachesEachViewReferenceOnce(false);
-    }
-
-    private void assertWalkReachesEachViewReferenceOnce(boolean perReferenceBodies) throws Exception {
         AtomicBoolean inWalk = new AtomicBoolean();
         AtomicLong viewBodyLookups = new AtomicLong();
         Thread planner = Thread.currentThread();
@@ -94,28 +75,11 @@ public class NestedViewPolicyWalkTest extends PlanTestBase {
                 }
             }
         };
-        // The walk asks for the bodies of a view at each reference it reaches: the one parsed for
-        // the reference, else the pre-pass's.
-        new MockUp<PreResolvedState>() {
-            @Mock
-            public QueryStatement parsedViewBody(Invocation invocation, TableRelation reference, View view) {
-                if (Thread.currentThread() != planner) {
-                    return invocation.proceed(reference, view);
-                }
-                if (!perReferenceBodies) {
-                    // then the pre-pass files the bodies it parses, and the walk takes them all
-                    return null;
-                }
-                if (inWalk.get()) {
-                    viewBodyLookups.incrementAndGet();
-                }
-                return invocation.proceed(reference, view);
-            }
-        };
+        // The walk asks for the bodies of a view at each reference it reaches.
         new MockUp<PreResolvedViewBodies>() {
             @Mock
             public List<QueryStatement> peek(Invocation invocation, View view) {
-                if (inWalk.get() && Thread.currentThread() == planner && !perReferenceBodies) {
+                if (inWalk.get() && Thread.currentThread() == planner) {
                     viewBodyLookups.incrementAndGet();
                 }
                 return invocation.proceed(view);

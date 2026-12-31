@@ -1062,20 +1062,11 @@ public class PlannerMetaLocker implements AutoCloseable {
                 return;
             }
             try {
-<<<<<<< HEAD
                 // The bodies the pre-pass parsed for this view, which expansion will take.
                 List<QueryStatement> bodies = session.getPreResolvedState().viewBodies().peek(view);
-                visitOutsideTheStatement(rewrittenByPolicy, () -> bodies.forEach(this::visit));
-=======
-                // The body parsed for this reference when the lock set was built, which the pre-pass walked in place
-                // (see #parseViewBody); else the ones the pre-pass parsed itself.
-                PreResolvedState state = session.getPreResolvedState();
-                QueryStatement parsed = state.parsedViewBody(node, view);
-                List<QueryStatement> bodies = parsed != null ? List.of(parsed) : state.viewBodies().peek(view);
                 Set<QueryStatement> walked = rewrittenByPolicy ? viewBodiesWalkedRewritten : viewBodiesWalked;
                 List<QueryStatement> unwalked = bodies.stream().filter(walked::add).toList();
-                visitOutsideTheStatement(name, rewrittenByPolicy, () -> unwalked.forEach(this::visit));
->>>>>>> 7e2b97a2ff8 ([BugFix][RB-3327] Walk each view body and look up each table's policies once in the planner lock walk (#75841))
+                visitOutsideTheStatement(rewrittenByPolicy, () -> unwalked.forEach(this::visit));
             } finally {
                 expandingViews.remove(view.getId());
             }
