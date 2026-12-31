@@ -161,30 +161,6 @@ public class CompactionTask {
         return request.tabletIds.size();
     }
 
-<<<<<<< HEAD
-=======
-    // The tablets of the request that the compute node did not report failed, none when the RPC itself failed. They are
-    // counted as getResult() counts them.
-    public List<Long> succeededTabletIds() {
-        if (!isDone() || getResult() == TaskResult.NONE_SUCCESS) {
-            return List.of();
-        }
-        try {
-            CompactResponse response = responseFuture.get();
-            Set<Long> failedTabletIds = new HashSet<>();
-            if (response.failedTablets != null) {
-                failedTabletIds.addAll(response.failedTablets);
-            }
-            return request.tabletIds.stream().filter(id -> !failedTabletIds.contains(id)).collect(Collectors.toList());
-        } catch (ExecutionException e) {
-            return List.of();
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-            return List.of();
-        }
-    }
-
->>>>>>> 173404b1e4e ([Enhancement][RB-3404] Do not take a compact response with an error status and no failed tablets as successful (#76246))
     public List<CompactStat> getCompactStats() {
         if (!isDone()) {
             return null;

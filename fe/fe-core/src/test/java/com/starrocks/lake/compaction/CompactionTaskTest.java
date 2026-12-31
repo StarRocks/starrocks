@@ -127,7 +127,6 @@ public class CompactionTaskTest {
         for (List<Long> failedTablets : Arrays.asList(null, List.<Long>of())) {
             response.failedTablets = failedTablets;
             Assertions.assertEquals(CompactionTask.TaskResult.NONE_SUCCESS, task.getResult());
-            Assertions.assertEquals(List.of(), task.succeededTabletIds());
             // The compaction scheduler requires a message for a failed compaction.
             Assertions.assertEquals("compaction failed with status ABORTED", task.getFailMessage());
         }
@@ -135,12 +134,10 @@ public class CompactionTaskTest {
         // The status is an error when only some tablets failed, too.
         response.failedTablets = List.of(1L);
         Assertions.assertEquals(CompactionTask.TaskResult.PARTIAL_SUCCESS, task.getResult());
-        Assertions.assertEquals(List.of(2L), task.succeededTabletIds());
 
         response.status.statusCode = TStatusCode.OK.getValue();
         response.failedTablets = null;
         Assertions.assertEquals(CompactionTask.TaskResult.ALL_SUCCESS, task.getResult());
-        Assertions.assertEquals(List.of(1L, 2L), task.succeededTabletIds());
         Assertions.assertNull(task.getFailMessage());
     }
 }
