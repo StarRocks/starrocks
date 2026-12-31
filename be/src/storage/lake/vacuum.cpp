@@ -19,11 +19,7 @@
 #include <bvar/bvar.h>
 #include <fmt/format.h>
 
-<<<<<<< HEAD
-=======
 #include <algorithm>
-#include <map>
->>>>>>> e923e0b ([BugFix] Delete the files of a dropped temporary partition with a synchronous MV (#89183))
 #include <optional>
 #include <set>
 #include <string_view>
