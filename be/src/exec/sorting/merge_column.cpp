@@ -146,11 +146,12 @@ public:
             }
             return x;
         };
+        // Rows are equal as the comparator sees them, which takes NaN as 0, not as operator== does.
         auto cmp_left = [&](size_t lhs_index, size_t rhs_index) {
-            return left_data[lhs_index] == left_data[rhs_index];
+            return SorterComparator<ValueType>::compare(left_data[lhs_index], left_data[rhs_index]) == 0;
         };
         auto cmp_right = [&](size_t lhs_index, size_t rhs_index) {
-            return right_data[lhs_index] == right_data[rhs_index];
+            return SorterComparator<ValueType>::compare(right_data[lhs_index], right_data[rhs_index]) == 0;
         };
         return do_merge(cmp, cmp_left, cmp_right);
     }

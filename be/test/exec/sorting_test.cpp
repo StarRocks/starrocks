@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 #include <random>
 #include <utility>
@@ -817,6 +818,59 @@ TEST(MergePathTest, test1) {
                 }
             }
         }
+    }
+}
+
+// The comparator of a floating-point sort key takes NaN as 0: rows tied on NaN and 0 are merged by the next key.
+TEST(SortingTest, merge_treats_nan_as_its_comparator_does) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    Chunk::SlotHashMap map;
+    map[0] = 0;
+    map[1] = 1;
+    auto make_run = [&map](const std::vector<double>& keys, const std::vector<int32_t>& values) {
+        MutableColumns columns;
+        columns.emplace_back(ColumnHelper::create_column(TYPE_DOUBLE_DESC, false));
+        columns.emplace_back(ColumnHelper::create_column(TYPE_INT_DESC, false));
+        for (size_t i = 0; i < keys.size(); i++) {
+            columns[0]->append_datum(Datum(keys[i]));
+            columns[1]->append_datum(Datum(values[i]));
+        }
+        auto chunk = std::make_shared<Chunk>(ColumnHelper::to_columns(std::move(columns)), map);
+        return SortedRun(chunk, chunk->columns());
+    };
+    SortDescs sort_descs(std::vector<bool>{true, true}, std::vector<bool>{false, false});
+    const SortedRun left = make_run({nan, 0}, {1, 2});
+    const SortedRun right = make_run({0, 0}, {0, 3});
+    const std::vector<int32_t> expected{0, 1, 2, 3};
+
+    Permutation perm;
+    ASSERT_OK(merge_sorted_chunks_two_way(sort_descs, left, right, &perm));
+    auto merged = left.chunk->clone_empty();
+    materialize_by_permutation(merged.get(), {left.chunk, right.chunk}, perm);
+    ASSERT_EQ(expected.size(), merged->num_rows());
+    for (size_t i = 0; i < expected.size(); i++) {
+        ASSERT_EQ(expected[i], merged->get_column_by_index(1)->get(i).get_int32()) << "row " << i;
+    }
+
+    // The same through a parallel merge path.
+    for (size_t processor_num : {1, 2, 3}) {
+        merge_path::InputSegment left_input(SortedRuns(left), 0, left.num_rows());
+        merge_path::InputSegment right_input(SortedRuns(right), 0, right.num_rows());
+        std::vector<merge_path::OutputSegment> dests;
+        for (size_t processor_idx = 0; processor_idx < processor_num; processor_idx++) {
+            SortedRun dest_run(left.chunk->clone_empty(),
+                               {left.orderby[0]->clone_empty(), left.orderby[1]->clone_empty()});
+            dests.emplace_back(std::move(dest_run), std::vector<int32_t>{0, 1}, expected.size());
+        }
+        std::vector<int32_t> values;
+        for (size_t processor_idx = 0; processor_idx < processor_num; processor_idx++) {
+            merge_path::merge(sort_descs, left_input, right_input, dests[processor_idx], processor_idx, processor_num);
+            const auto& chunk = dests[processor_idx].run.chunk;
+            for (size_t i = 0; i < chunk->num_rows(); i++) {
+                values.push_back(chunk->get_column_by_index(1)->get(i).get_int32());
+            }
+        }
+        ASSERT_EQ(expected, values) << "processors " << processor_num;
     }
 }
 
