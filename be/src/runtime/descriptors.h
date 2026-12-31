@@ -37,6 +37,7 @@
 #include <google/protobuf/repeated_field.h>
 #include <google/protobuf/stubs/common.h>
 
+#include <mutex>
 #include <ostream>
 #include <shared_mutex>
 #include <unordered_map>
@@ -448,6 +449,7 @@ public:
     std::vector<SlotDescriptor*>& slots() { return _slots; }
     const std::vector<SlotDescriptor*>& decoded_slots() const { return _decoded_slots; }
     std::vector<SlotDescriptor*>& decoded_slots() { return _decoded_slots; }
+    std::once_flag& decoded_slots_rewrite_flag() { return _decoded_slots_rewrite_flag; }
     const TableDescriptor* table_desc() const { return _table_desc; }
     void set_table_desc(TableDescriptor* table_desc) { _table_desc = table_desc; }
 
@@ -477,6 +479,8 @@ private:
     // For a low cardinality string column with global dict,
     // The type in _slots is int, in _decode_slots is varchar
     std::vector<SlotDescriptor*> _decoded_slots;
+    // The scans that share this tuple rewrite _decoded_slots once, under this flag.
+    std::once_flag _decoded_slots_rewrite_flag;
 
     TupleDescriptor(const TTupleDescriptor& tdesc);
     TupleDescriptor(const PTupleDescriptor& tdesc);

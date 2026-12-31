@@ -14,8 +14,14 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.analysis.ExistsPredicate;
+import com.starrocks.analysis.Expr;
+import com.starrocks.analysis.Subquery;
+import com.starrocks.catalog.ArrayType;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -85,6 +91,47 @@ public class AnalyzeSubqueryTest {
         analyzeSuccess("select v1 from t0 where exists (select v4 from t1 where v3 = v5)");
         analyzeSuccess("select v1 from t0 where exists ((select v4 from t1 where v3 = v5))");
         analyzeSuccess("select v1 from t0 where exists (((select v4 from t1 where v3 = v5)))");
+    }
+
+    @Test
+    public void testExistsSubqueryOverComplexOrMetricColumn() {
+        // EXISTS reads no value from its subquery, so the type of the first select item does not matter.
+        analyzeSuccess("select v1 from t0 where exists (select v3 from tarray)");
+        analyzeSuccess("select v1 from t0 where not exists (select v3 from tarray where tarray.v1 = t0.v1)");
+        analyzeSuccess("select v1 from t0 where exists (select b1 from test_object where test_object.v1 = t0.v1)");
+        analyzeSuccess("select v1, count(*) from t0 group by v1 having exists (select v3 from tarray)");
+        analyzeSuccess("select exists (select v3 from tarray) or v1 > 1 from t0");
+    }
+
+    @Test
+    public void testExistsSubqueryIsTypedByRowExistence() {
+        SelectRelation select = (SelectRelation) ((QueryStatement) analyzeSuccess(
+                "select v1 from t0 where exists (select v3 from tarray)")).getQueryRelation();
+        ExistsPredicate exists = (ExistsPredicate) select.getWhereClause();
+        Subquery subquery = (Subquery) exists.getChild(0);
+        Assertions.assertTrue(subquery.isExistential());
+        Assertions.assertEquals(Type.BOOLEAN, subquery.getType());
+
+        // EXISTS takes an existential copy of a plain subquery and leaves the plain one as it is.
+        Subquery plain = new Subquery(subquery.getQueryStatement());
+        ExistsPredicate built = new ExistsPredicate(plain, false);
+        Assertions.assertFalse(plain.isExistential());
+        Assertions.assertNotSame(plain, built.getChild(0));
+        Assertions.assertTrue(((Subquery) built.getChild(0)).isExistential());
+        Assertions.assertSame(subquery, subquery.asExistential());
+
+        // A copy of the predicate, or its negation, still owns an existential subquery.
+        Assertions.assertTrue(((Subquery) exists.clone().getChild(0)).isExistential());
+        Expr negated = exists.negate();
+        Assertions.assertTrue(((ExistsPredicate) negated).isNotExists());
+        Assertions.assertTrue(((Subquery) negated.getChild(0)).isExistential());
+
+        // A scalar subquery still yields its select item.
+        select = (SelectRelation) ((QueryStatement) analyzeSuccess(
+                "select (select v3 from tarray limit 1) from t0")).getQueryRelation();
+        Subquery scalar = (Subquery) select.getOutputExpression().get(0);
+        Assertions.assertFalse(scalar.isExistential());
+        Assertions.assertTrue(scalar.getType() instanceof ArrayType);
     }
 
     @Test

@@ -14,13 +14,8 @@
 
 package com.starrocks.qe;
 
-<<<<<<< HEAD
-=======
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
-import com.starrocks.catalog.UserIdentity;
-import com.starrocks.common.ErrorCode;
->>>>>>> 94e1060 ([BugFix] Close the connection on KILL CONNECTION while its statement runs on the leader (#89035))
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.rpc.ThriftRPCRequestExecutor;

@@ -1500,23 +1500,7 @@ public class StmtExecutor {
             // Suicide
             context.setKilled();
         } else {
-<<<<<<< HEAD
-            if (!Objects.equals(killCtx.getQualifiedUser(), context.getQualifiedUser())) {
-                try {
-                    Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
-                } catch (AccessDeniedException e) {
-                    AccessDeniedException.reportAccessDenied(
-                            InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
-                            context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
-                            PrivilegeType.OPERATE.name(), ObjectType.SYSTEM.name(), null);
-                }
-=======
             checkKillPrivilege(killCtx);
-            if (!killConnection) {
-                // Expose a structured cancellation signal for query-level kill.
-                killCtx.getState().setErrorCode(ErrorCode.ERR_QUERY_INTERRUPTED);
->>>>>>> 94e1060 ([BugFix] Close the connection on KILL CONNECTION while its statement runs on the leader (#89035))
-            }
             killCtx.kill(killConnection, "killed manually: " + originStmt.getOrigStmt());
         }
         context.getState().setOk();
@@ -1696,7 +1680,8 @@ public class StmtExecutor {
 
         RowBatch batch = null;
         if (context instanceof HttpConnectContext) {
-            batch = httpResultSender.sendQueryResult(coord, execPlan, parsedStmt.getOrigStmt().getOrigStmt());
+            batch = httpResultSender.sendQueryResult(coord, execPlan,
+                    SqlCredentialRedactor.redact(parsedStmt.getOrigStmt().getOrigStmt()));
         } else {
             final boolean isArrowFlight = context.isArrowFlightSql() && deploymentFinished != null;
             if (isArrowFlight && !isExplainAnalyze && !isOutfileQuery) {

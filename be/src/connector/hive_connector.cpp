@@ -658,7 +658,7 @@ Status HiveDataSource::_init_global_dicts(HdfsScannerParams* params) {
     auto global_dict = _pool.add(new ColumnIdToGlobalDictMap());
     // mapping column id to storage column ids
     TupleDescriptor* tuple_desc = _runtime_state->desc_tbl().get_tuple_descriptor(hdfs_scan_node.tuple_id);
-    DictOptimizeParser::rewrite_descriptor(_runtime_state, {}, {}, &tuple_desc->decoded_slots());
+    DictOptimizeParser::rewrite_descriptor(_runtime_state, tuple_desc);
     for (auto slot : tuple_desc->slots()) {
         if (!slot->is_materialized()) {
             continue;

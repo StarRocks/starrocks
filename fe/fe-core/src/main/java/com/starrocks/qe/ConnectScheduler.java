@@ -45,6 +45,7 @@ import com.starrocks.common.CloseableLock;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.ThreadPoolManager;
+import com.starrocks.common.util.SqlCredentialRedactor;
 import com.starrocks.mysql.MysqlCommand;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectContext;
@@ -380,7 +381,8 @@ public class ConnectScheduler {
                                 ctx.getCurrentThreadAllocatedMemory();
                     }
                     LOG.warn("FE ShutDown! Running Query:{},  QueryFEAllocatedMemory: {}",
-                            ctx.getExecutor().getParsedStmt().getOrigStmt().getOrigStmt(), theadAllocatedBytes);
+                            SqlCredentialRedactor.redact(ctx.getExecutor().getParsedStmt().getOrigStmt().getOrigStmt()),
+                            theadAllocatedBytes);
                 }
             }
         });

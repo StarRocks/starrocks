@@ -18,6 +18,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.UserIdentity;
 import org.apache.commons.lang3.StringUtils;
@@ -133,12 +134,21 @@ public class LDAPGroupProvider extends GroupProvider {
 
     @Override
     public void init() throws DdlException {
+        // The checkpoint thread builds a throwaway copy of the metadata to write the next image. SCHEDULER is
+        // shared by the whole FE and nothing destroys the providers of that copy, so a refresh scheduled here
+        // would outlive the copy and keep querying the directory until the FE restarts - one more per checkpoint.
+        // Only the schedule is skipped: the provider has to stay in the copy, the new image is written from it.
+        if (GlobalStateMgr.isCheckpointThread()) {
+            return;
+        }
         scheduleTask = SCHEDULER.scheduleAtFixedRate(this::refreshGroups, 0, getLdapCacheRefreshInterval(), TimeUnit.SECONDS);
     }
 
     @Override
     public void destroy() {
-        scheduleTask.cancel(true);
+        if (scheduleTask != null) {
+            scheduleTask.cancel(true);
+        }
     }
 
     @Override

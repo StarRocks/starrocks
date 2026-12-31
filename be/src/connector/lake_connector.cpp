@@ -78,8 +78,7 @@ Status LakeDataSource::open(RuntimeState* state) {
 
     // eval const conjuncts
     RETURN_IF_ERROR(ScanConjunctsManager::eval_const_conjuncts(_conjunct_ctxs, &_status));
-    DictOptimizeParser::rewrite_descriptor(state, _conjunct_ctxs, thrift_lake_scan_node.dict_string_id_to_int_ids,
-                                           &(tuple_desc->decoded_slots()));
+    DictOptimizeParser::rewrite_descriptor(state, tuple_desc);
 
     // Init _conjuncts_manager.
     const TQueryOptions& query_options = state->query_options();
