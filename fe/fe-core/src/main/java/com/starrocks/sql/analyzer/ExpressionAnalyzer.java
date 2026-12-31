@@ -1573,7 +1573,13 @@ public class ExpressionAnalyzer {
         public Void visitSubqueryExpr(Subquery node, Scope context) {
             QueryAnalyzer queryAnalyzer = new QueryAnalyzer(session);
             queryAnalyzer.analyze(node.getQueryStatement(), context);
-            node.setType(node.getQueryStatement().getQueryRelation().getRelationFields().getFieldByIndex(0).getType());
+            if (node.isExistential()) {
+                // EXISTS reads no value from its subquery, only whether it returns a row.
+                node.setType(BooleanType.BOOLEAN);
+            } else {
+                node.setType(
+                        node.getQueryStatement().getQueryRelation().getRelationFields().getFieldByIndex(0).getType());
+            }
             return null;
         }
 
