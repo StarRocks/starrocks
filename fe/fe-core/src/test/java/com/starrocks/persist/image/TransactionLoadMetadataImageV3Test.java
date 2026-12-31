@@ -16,16 +16,25 @@ package com.starrocks.persist.image;
 
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.ColumnId;
+import com.starrocks.catalog.Database;
+import com.starrocks.catalog.MaterializedView;
+import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersion;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.load.loadv2.IVMRefreshCommitInfo;
+import com.starrocks.load.loadv2.InsertLoadJob;
+import com.starrocks.load.loadv2.JobState;
+import com.starrocks.load.loadv2.LoadJob;
+import com.starrocks.load.loadv2.LoadJobScheduler;
+import com.starrocks.load.loadv2.LoadMgr;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.persist.gson.SubtypeNotFoundException;
 import com.starrocks.persist.proto.IVMRefreshCommitInfoPB;
 import com.starrocks.persist.proto.PartitionCommitInfoPB;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.InsertTxnCommitAttachment;
 import com.starrocks.transaction.PartitionCommitInfo;
@@ -54,6 +63,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -61,10 +71,19 @@ public class TransactionLoadMetadataImageV3Test {
     @TempDir
     Path tempDir;
     private GlobalStateMgr global;
+    private MaterializedView.MvRefreshScheme refreshScheme;
 
     @BeforeEach
     public void setUp() {
         global = LoadImageTestSupport.global(false);
+        LocalMetastore metastore = Mockito.mock(LocalMetastore.class);
+        Mockito.when(global.getLocalMetastore()).thenReturn(metastore);
+        Database db = new Database(7, "ivm_db");
+        Mockito.when(metastore.getDb(7L)).thenReturn(db);
+        MaterializedView mv = Mockito.mock(MaterializedView.class);
+        refreshScheme = new MaterializedView.MvRefreshScheme();
+        Mockito.when(mv.getRefreshScheme()).thenReturn(refreshScheme);
+        Mockito.when(metastore.getTable(7L, 501L)).thenReturn(mv);
     }
 
     private static Map<BaseTableInfo, TvrVersionRange> committedVersions() {
@@ -83,7 +102,7 @@ public class TransactionLoadMetadataImageV3Test {
     }
 
     @Test
-    public void testIvmAndDictionaryCommitMetadataMatchV2() throws Exception {
+    public void testImageMetadataAndIvmJournalContinuation() throws Exception {
         Map<BaseTableInfo, TvrVersionRange> expectedVersions = committedVersions();
         TransactionState ivm = TransactionStateProtoTest.transaction(7, 601, TransactionStatus.PREPARED, -1, -1);
         setField(ivm, "tableIdList", List.of(501L));
@@ -115,18 +134,34 @@ public class TransactionLoadMetadataImageV3Test {
         for (TransactionState txn : List.of(ivm, dictionary)) {
             invoke(sourceTransactions.getDatabaseTransactionMgr(7), "unprotectUpsertTransactionState", txn);
         }
+        InsertLoadJob insert = LoadJobProtoTest.insert(91, JobState.LOADING);
+        setField(insert, "dbId", 7L);
+        setField(insert, "tableId", 501L);
+        setField(insert, "warehouseId", 17L);
+        setField(insert, "computeResource", new WarehouseComputeResource(17));
+        LoadMgr sourceLoads = LoadMgrImageV3Test.manager(List.of(insert));
 
         UtFrameUtils.PseudoImage txnImage = new UtFrameUtils.PseudoImage();
         sourceTransactions.saveTransactionStateV2(txnImage.getImageWriter());
-        Path path = LoadImageTestSupport.save(tempDir, sourceTransactions::save);
+        UtFrameUtils.PseudoImage loadImage = new UtFrameUtils.PseudoImage();
+        sourceLoads.saveLoadJobsV2JsonFormat(loadImage.getImageWriter());
+        Path path = LoadImageTestSupport.save(tempDir, writer -> {
+            sourceTransactions.save(writer);
+            sourceLoads.save(writer);
+        });
 
         List<TransactionState> loadedIvm = new ArrayList<>();
+        long committedTime = System.currentTimeMillis();
         for (boolean v3 : List.of(false, true)) {
             GlobalTransactionMgr restoredTransactions = transactions();
+            LoadMgr restoredLoads = new LoadMgr(new LoadJobScheduler());
             if (v3) {
-                LoadImageTestSupport.load(path, restoredTransactions.getImageV3Loaders());
+                List<Pair<SectionId, SectionLoader>> loaders = new ArrayList<>(restoredTransactions.getImageV3Loaders());
+                loaders.addAll(restoredLoads.getImageV3Loaders());
+                LoadImageTestSupport.load(path, loaders);
             } else {
                 restoredTransactions.loadTransactionStateV2(txnImage.getMetaBlockReader());
+                restoredLoads.loadLoadJobsV2JsonFormat(loadImage.getMetaBlockReader());
             }
             TransactionState restoredIvm = restoredTransactions.getTransactionState(7, 601);
             loadedIvm.add(restoredIvm);
@@ -145,6 +180,20 @@ public class TransactionLoadMetadataImageV3Test {
                     .get(301L).isDoubleWrite());
             assertEquals(identities, restoredDictionary.getTableCommitInfo(101).getIdToPartitionCommitInfo()
                     .get(301L).getDictContentIdentities());
+            LoadJob restoredInsert = restoredLoads.getLoadJob(91);
+            assertInstanceOf(InsertLoadJob.class, restoredInsert);
+            GsonEquivalence.assertEquivalent(insert, restoredInsert);
+            assertInstanceOf(WarehouseComputeResource.class, getField(restoredInsert, "computeResource"));
+            assertSame(restoredInsert, restoredTransactions.getCallbackFactory().getCallback(91));
+
+            // A later COMMITTED journal record must reach the restored load job and promote the recorded IVM bookmark.
+            refreshScheme.getAsyncRefreshContext().getBaseTableInfoTvrVersionRangeMap().clear();
+            TransactionState journal = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(restoredIvm), TransactionState.class);
+            setField(journal, "transactionStatus", TransactionStatus.COMMITTED);
+            journal.setCommitTime(committedTime);
+            restoredTransactions.replayUpsertTransactionState(journal);
+            assertEquals(expectedVersions, refreshScheme.getAsyncRefreshContext().getBaseTableInfoTvrVersionRangeMap());
+            assertEquals(journal.getCommitTime(), (long) getField(restoredLoads.getLoadJob(91), "loadCommittedTimestamp"));
         }
         GsonEquivalence.assertEquivalent(loadedIvm.get(0), loadedIvm.get(1), Set.of(),
                 Set.of("^\\$\\.ta\\.ivmRefreshCommitInfo\\.committedTvrMap$"));

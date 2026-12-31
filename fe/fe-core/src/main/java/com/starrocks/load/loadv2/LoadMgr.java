@@ -46,6 +46,7 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.LabelAlreadyUsedException;
 import com.starrocks.common.LoadException;
 import com.starrocks.common.MetaNotFoundException;
+import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.TimeoutException;
 import com.starrocks.common.util.LogBuilder;
@@ -61,11 +62,19 @@ import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.AlterLoadJobOperationLog;
 import com.starrocks.persist.ImageWriter;
+import com.starrocks.persist.image.ImageFormatException;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.LoadJobPB;
+import com.starrocks.persist.proto.LoadMgrPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
@@ -965,18 +974,8 @@ public class LoadMgr implements MemoryTrackable {
         // Adding a job copies its label's list, so the jobs of each label are collected first, in image order, and go
         // into the list together.
         Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToImageJobs = new HashMap<>();
-        reader.readCollection(LoadJob.class, loadJob -> {
-            // discard expired job right away
-            if (isJobExpired(loadJob, now)) {
-                LOG.info("discard expired job: {}", loadJob);
-                return;
-            }
-
-            dbIdToLabelToImageJobs.computeIfAbsent(loadJob.getDbId(), k -> new HashMap<>())
-                    .computeIfAbsent(loadJob.getLabel(), k -> new ArrayList<>()).add(loadJob);
-        });
-        dbIdToLabelToImageJobs.forEach((dbId, labelToJobs) -> labelToJobs.forEach(
-                (label, jobs) -> putLoadJobs(dbId, label, jobs)));
+        reader.readCollection(LoadJob.class, job -> collectImageLoadJob(job, now, dbIdToLabelToImageJobs));
+        putImageLoadJobs(dbIdToLabelToImageJobs);
     }
 
     public Map<Long, WarehouseLoadStatusInfo> getWarehouseLoadInfo() {
@@ -1035,5 +1034,48 @@ public class LoadMgr implements MemoryTrackable {
             readUnlock();
         }
         return result;
+    }
+
+    private void putImageLoadJobs(Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToImageJobs) {
+        dbIdToLabelToImageJobs.forEach((dbId, labelToJobs) -> labelToJobs.forEach(
+                (label, jobs) -> putLoadJobs(dbId, label, jobs)));
+    }
+
+    private void collectImageLoadJob(LoadJob loadJob, long now,
+                                     Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToImageJobs) {
+        if (isJobExpired(loadJob, now)) {
+            LOG.info("discard expired job: {}", loadJob);
+            return;
+        }
+        dbIdToLabelToImageJobs.computeIfAbsent(loadJob.getDbId(), k -> new HashMap<>())
+                .computeIfAbsent(loadJob.getLabel(), k -> new ArrayList<>()).add(loadJob);
+    }
+
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.LOAD_MGR)) {
+            writer.writeManager(LoadMgrPB.getDefaultInstance());
+            for (LoadJob job : idToLoadJob.values()) {
+                if (needSave(job)) {
+                    writer.writeEntry(job.toProto());
+                }
+            }
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(Pair.create(SectionId.LOAD_MGR, this::loadSection));
+    }
+
+    private void loadSection(SectionReader reader) throws IOException {
+        reader.readManager(LoadMgrPB.parser());
+        long now = System.currentTimeMillis();
+        Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToImageJobs = new HashMap<>();
+        try {
+            reader.readEntries(LoadJobPB.parser(),
+                    pb -> collectImageLoadJob(LoadJob.fromProto(pb), now, dbIdToLabelToImageJobs));
+            putImageLoadJobs(dbIdToLabelToImageJobs);
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid LOAD_MGR entry", e);
+        }
     }
 }
