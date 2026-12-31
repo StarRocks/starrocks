@@ -20,13 +20,13 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Type;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.connector.TableVersionRange;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergDeleteSchema;
 import com.starrocks.connector.iceberg.IcebergMORParams;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
-import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -40,7 +40,6 @@ import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.OptExpressionDuplicator;
-import com.starrocks.type.IntegerType;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -60,6 +59,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static com.starrocks.catalog.IcebergTable.DATA_SEQUENCE_NUMBER;
@@ -81,15 +81,15 @@ public class IcebergEqualityDeleteRewriteRuleTest {
         Mockito.when(snapshot.summary()).thenReturn(Map.of("total-equality-deletes", "1"));
         Mockito.when(nativeTable.snapshot(1L)).thenReturn(snapshot);
 
-        Column id = new Column("id", IntegerType.INT, true);
+        Column id = new Column("id", Type.INT, true);
         IcebergTable table = new IcebergTable(1, "source", "iceberg", null, "db", "source",
                 "", List.of(id), nativeTable, Map.of());
         ColumnRefFactory factory = new ColumnRefFactory();
-        ColumnRefOperator idRef = factory.create("id", IntegerType.INT, true);
+        ColumnRefOperator idRef = factory.create("id", Type.INT, true);
         factory.updateColumnRefToColumns(idRef, id, table);
         factory.updateColumnToRelationIds(idRef.getId(), factory.getNextRelationId());
         LogicalIcebergScanOperator original = new LogicalIcebergScanOperator(table,
-                Map.of(idRef, id), Map.of(id, idRef), -1, null, TvrTableSnapshot.of(1L));
+                Map.of(idRef, id), Map.of(id, idRef), -1, null, TableVersionRange.withEnd(Optional.of(1L)));
         OptimizerContext context = Mockito.mock(OptimizerContext.class);
         Mockito.when(context.getColumnRefFactory()).thenReturn(factory);
         Mockito.when(context.getSessionVariable()).thenReturn(new SessionVariable());
