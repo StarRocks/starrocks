@@ -134,8 +134,7 @@ Status OlapScanPrepareOperatorFactory::prepare(RuntimeState* state) {
     const auto& tolap_scan_node = _scan_node->thrift_olap_scan_node();
     auto tuple_desc = state->desc_tbl().get_tuple_descriptor(tolap_scan_node.tuple_id);
 
-    DictOptimizeParser::rewrite_descriptor(state, conjunct_ctxs, tolap_scan_node.dict_string_id_to_int_ids,
-                                           &(tuple_desc->decoded_slots()));
+    DictOptimizeParser::rewrite_descriptor(state, tuple_desc);
     DictOptimizeParser::disable_open_rewrite(&conjunct_ctxs);
 
     RETURN_IF_ERROR(ExprExecutor::prepare(conjunct_ctxs, state));
