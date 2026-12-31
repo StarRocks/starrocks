@@ -45,11 +45,13 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.NavigableMap;
+import java.util.Set;
 import java.util.concurrent.ConcurrentSkipListMap;
 
 // only used for AUTOMATED snapshot for now
@@ -359,6 +361,12 @@ public class ClusterSnapshotMgr implements GsonPostProcessable {
     public long getLastSuccessTimeMs() {
         ClusterSnapshotJob job = getLastFinishedAutomatedClusterSnapshotJob();
         return job == null ? 0L : job.getSnapshot().getFinishedTimeMs();
+    }
+
+    // The tables which already have shard groups and files, but are registered in the catalog only after their data is
+    // restored.
+    public Set<Long> getRestoringTableIds() {
+        return Collections.emptySet();
     }
 
     public boolean isTableSafeToDeleteTablet(long tableId) {
