@@ -62,7 +62,10 @@ struct AutoIncrementPartialUpdateState {
     // but not in full tablet schema
     uint32_t id;
     uint32_t segment_id;
+    // Rows without an old row, as positions among the rows the publish iterator emitted.
     std::vector<uint32_t> rowids;
+    // Where those rows start in the segment file: not 0 when a split child reads its slice of a shared segment.
+    uint32_t physical_rowid_base{0};
     bool skip_rewrite;
 
     AutoIncrementPartialUpdateState() : schema(nullptr), id(0), segment_id(0), skip_rewrite(false) {}
