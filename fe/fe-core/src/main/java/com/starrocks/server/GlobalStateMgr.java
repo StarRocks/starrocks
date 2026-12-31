@@ -1359,7 +1359,16 @@ public class GlobalStateMgr {
 
             MetricRepo.init();
 
+<<<<<<< HEAD
             isReady.set(true);
+=======
+        if (!MetricRepo.hasInit) {
+            MetricRepo.init();
+        }
+        // Rebuild backend/CN tablet metrics from the latest replayed metadata
+        // (e.g. when MetricRepo.init() already ran as a follower or concurrently).
+        MetricRepo.generateBackendsTabletMetrics();
+>>>>>>> b1380a1 ([BugFix] Regenerate backend tablet metrics after FE leader transfer (#87415))
 
             String msg = "leader finished to replay journal, can write now.";
             Util.stdoutWithTime(msg);
@@ -1411,7 +1420,8 @@ public class GlobalStateMgr {
     }
 
     // start all daemon threads only running on Master
-    private void startLeaderOnlyDaemonThreads() {
+    @VisibleForTesting
+    void startLeaderOnlyDaemonThreads() {
         if (RunMode.isSharedDataMode()) {
             // register service to starMgr
             if (!getStarOSAgent().registerAndBootstrapService()) {
@@ -1521,7 +1531,8 @@ public class GlobalStateMgr {
     }
 
     // start threads that should run on all FE
-    private void startAllNodeTypeDaemonThreads() {
+    @VisibleForTesting
+    void startAllNodeTypeDaemonThreads() {
         if (!checkpointWorkerStarted) {
             checkpointWorker = new GlobalStateCheckpointWorker(journal);
             // set "checkpointThreadId" before the checkpoint thread start, because the thread
