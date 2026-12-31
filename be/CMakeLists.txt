@@ -1066,6 +1066,22 @@ else()
     message(FATAL_ERROR "Unknown build type: ${CMAKE_BUILD_TYPE}")
 endif()
 
+if (APPLE)
+    set(WRAP_LINKER_FLAGS "")
+    set(WRAP_FORCE_UNDEFINED_FLAGS "")
+else()
+    set(WRAP_LINKER_FLAGS "-Wl,-wrap,__cxa_throw -Wl,-wrap,__floattidf")
+    # The __wrap_* reference that -wrap adds can be a WEAK undefined symbol (lld copies the binding
+    # of the wrapped symbol), and a weak reference never pulls the defining member out of a static
+    # archive. The wrapper then resolves to address 0 and every call to it jumps to null:
+    # - __wrap___cxa_throw (util/stack_util.cpp): every throw from the binary's own objects.
+    # - __wrap___floattidf (runtime/int128_to_double.cpp): every __int128 to double conversion, once an
+    #   archive with a weak __floattidf is linked, e.g. the Rust compiler builtins in libwasmtime.a.
+    # Force both references so the definitions are always linked. Only valid where Util and Runtime
+    # are on the link line.
+    set(WRAP_FORCE_UNDEFINED_FLAGS "-Wl,-u,__wrap___cxa_throw -Wl,-u,__wrap___floattidf")
+endif()
+
 if (NOT ("${MAKE_TEST}" STREQUAL "ON" AND "${BUILD_FOR_SANITIZE}" STREQUAL "ON"))
     # In other words, turn to dynamic link when MAKE_TEST and BUILD_TYPE == *SAN
     # otherwise do static link gcc's lib
@@ -1074,7 +1090,7 @@ endif()
 
 set(STARROCKS_LINK_LIBS ${STARROCKS_LINK_LIBS}
     ${WL_LINK_STATIC} -lgomp -lbfd
-    ${WL_LINK_DYNAMIC} -lresolv -liberty -lc -lm -ldl -rdynamic -pthread -Wl,-wrap,__cxa_throw -Wl,-wrap,__floattidf
+    ${WL_LINK_DYNAMIC} -lresolv -liberty -lc -lm -ldl -rdynamic -pthread ${WRAP_LINKER_FLAGS} ${WRAP_FORCE_UNDEFINED_FLAGS}
 )
 
 # link gcov if WITH_GCOV is on
