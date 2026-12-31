@@ -1,0 +1,20 @@
+-- name: test_native_geo_aggregate_schema_change_multi_fe @multi_fe
+CREATE DATABASE geo_agg_sc_observer_${uuid0};
+USE geo_agg_sc_observer_${uuid0};
+CREATE TABLE geo (id INT NOT NULL, n INT SUM, g GEOGRAPHY REPLACE NOT NULL) AGGREGATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1', 'fast_schema_evolution'='true');
+INSERT INTO geo VALUES (1, 10, ST_GeogFromText('POINT (1 2)'));
+observer: sync;
+observer: ALTER TABLE geo ADD COLUMN (gr GEOGRAPHY REPLACE, mi GEOMETRY('EPSG:3857') REPLACE_IF_NOT_NULL);
+observer: SELECT id, n, gr IS NULL, mi IS NULL FROM geo ORDER BY id;
+observer: INSERT INTO geo VALUES (1, 3, ST_GeogFromText('POINT (1 2)'), ST_GeogFromText('POINT (2 3)'),
+    ST_GeomFromText('POINT (3 4)', 'EPSG:3857'));
+observer: INSERT INTO geo VALUES (1, 4, ST_GeogFromText('POINT (1 2)'), NULL, NULL);
+observer: ALTER TABLE geo MODIFY COLUMN g GEOGRAPHY REPLACE NOT NULL COMMENT 'replayed';
+observer: SELECT id, n, gr IS NULL, HEX(ST_AsBinary(mi)) FROM geo ORDER BY id;
+observer: [ORDER]SELECT column_name, is_nullable, column_comment FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' AND column_name = 'g';
+
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_agg_sc_observer_${uuid0} FORCE;
+} END CLEANUP
