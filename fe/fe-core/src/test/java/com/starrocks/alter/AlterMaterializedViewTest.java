@@ -22,6 +22,7 @@ import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.scheduler.mv.ivm.MVIVMTestBase;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.AlterMaterializedViewStmt;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
@@ -30,6 +31,8 @@ import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashSet;
 import java.util.List;
@@ -363,6 +366,52 @@ public class AlterMaterializedViewTest extends MVTestBase {
             Assertions.assertEquals(mv1.getColumns().size(), 4);
         }
 
+    }
+
+    // Before CREATE rejected the TABLET and REPLICA clauses, a materialized view kept them in its original definition
+    // only and read the whole table.
+    @ParameterizedTest
+    @ValueSource(strings = {"TABLET(1) REPLICA(2)", "TABLETS (1)", "tablet 1, 2", "REPLICA /* a\n b */ -- c\n (2)",
+            "TABLET \u3000(1)", "TABLET -- c\r(1)"})
+    public void testAlterColumnOfMVCreatedWithTabletClause(String clause) throws Exception {
+        starRocksAssert.withTable("CREATE TABLE base_tbl_tablet_clause (k1 int, v1 int) DUPLICATE KEY(k1)" +
+                " DISTRIBUTED BY HASH(k1) BUCKETS 3 PROPERTIES ('replication_num' = '1')");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW mv_tablet_clause DISTRIBUTED BY HASH(k1) BUCKETS 3" +
+                " ORDER BY (k1) REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1')" +
+                " AS SELECT k1, sum(v1) AS s, count(v1) AS c FROM base_tbl_tablet_clause GROUP BY k1");
+        MaterializedView mv = (MaterializedView) starRocksAssert.getTable("test", "mv_tablet_clause");
+        // The text match rewrite compares this text with the query.
+        String text = AstToSQLBuilder.toSQL(mv.getDefineQueryParseNode());
+        mv.setOriginalViewDefineSql("SELECT k1, sum(v1) AS s, count(v1) AS c FROM base_tbl_tablet_clause " +
+                clause + " GROUP BY k1");
+        mv.resetDefinedQueryParseNode();
+        Assertions.assertEquals(text, AstToSQLBuilder.toSQL(mv.getDefineQueryParseNode()));
+
+        // SHOW CREATE shows a definition that can be run again.
+        String showCreate = mv.getMaterializedViewDdlStmt(true);
+        Assertions.assertFalse(showCreate.contains(clause), showCreate);
+        starRocksAssert.withMaterializedView(showCreate.replace("`mv_tablet_clause`", "`mv_tablet_clause_copy`"));
+
+        alterMVAddColumn("alter materialized view mv_tablet_clause add column mx as max(v1)", false);
+        waitSchemaChangeJobDone(false, mv);
+        assertNoTabletClause(mv);
+        alterMVDropColumn("alter materialized view mv_tablet_clause drop column c", false);
+        waitSchemaChangeJobDone(false, mv);
+        assertNoTabletClause(mv);
+
+        starRocksAssert.ddl("alter materialized view mv_tablet_clause inactive");
+        starRocksAssert.ddl("alter materialized view mv_tablet_clause active");
+        Assertions.assertTrue(mv.isActive(), mv.getInactiveReason());
+
+        starRocksAssert.dropMaterializedView("mv_tablet_clause_copy");
+        starRocksAssert.dropMaterializedView("mv_tablet_clause");
+        starRocksAssert.dropTable("base_tbl_tablet_clause");
+    }
+
+    private static void assertNoTabletClause(MaterializedView mv) {
+        for (String sql : List.of(mv.getViewDefineSql(), mv.getSimpleDefineSql(), mv.getOriginalViewDefineSql())) {
+            Assertions.assertFalse(sql.contains("TABLET") || sql.contains("REPLICA"), sql);
+        }
     }
 
     @Test

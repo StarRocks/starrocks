@@ -53,7 +53,9 @@ public class LimitPruneTabletsRule extends TransformationRule {
         // represent the true number of rows of data (need sorted aggregation)
         return olapTable.getKeysType() == KeysType.DUP_KEYS && olapScanOperator.getPredicate() == null &&
                 olapScanOperator.hasLimit() &&
-                olapScanOperator.getHintsTabletIds().isEmpty() && !olapTable.hasDelete();
+                olapScanOperator.getHintsTabletIds().isEmpty() &&
+                // A REPLICA clause leaves out the tablets that have none of its replicas, whatever their row count.
+                olapScanOperator.getHintsReplicaIds().isEmpty() && !olapTable.hasDelete();
     }
 
     // Whether the selected tablets of the scan hold at least as many rows as its limit, i.e. the set is one this rule

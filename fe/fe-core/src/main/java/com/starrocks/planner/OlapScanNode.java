@@ -1705,6 +1705,15 @@ public class OlapScanNode extends AbstractOlapTableScanNode {
                     partitionVersionAndIds.stream().map(p -> p.second).collect(Collectors.toList()));
             scanNode.setSelected_partition_versions(
                     partitionVersionAndIds.stream().map(p -> p.first).collect(Collectors.toList()));
+
+            // See the note on TNormalOlapScanNode.selected_tablet_ids. Taken from the scan ranges, because a REPLICA
+            // clause drops tablets only when the ranges are built.
+            List<Long> tabletIds = result.stream()
+                    .map(locations -> locations.getScan_range().getInternal_scan_range().getTablet_id())
+                    .distinct().sorted().collect(Collectors.toList());
+            if (tabletIds.size() < totalTabletsNum) {
+                scanNode.setSelected_tablet_ids(tabletIds);
+            }
         }
 
         scanNode.setTablet_id(olapTable.getId());
