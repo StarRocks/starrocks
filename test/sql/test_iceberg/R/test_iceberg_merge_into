@@ -483,7 +483,7 @@ function: create_catalog("iceberg_v2_file_${uuid0}", {"type": "iceberg", "iceber
 None
 -- !result
 create database iceberg_v2_file_${uuid0}.db_${uuid0} properties (
-    "location" = "${storage_root}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/db_${uuid0}"
+    "location" = "oss://${oss_bucket}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/db_${uuid0}"
 );
 -- result:
 -- !result
@@ -686,5 +686,5 @@ drop table if exists iceberg_v2_file_${uuid0}.db_${uuid0}.t force;
 drop database if exists iceberg_v2_file_${uuid0}.db_${uuid0} force;
 set catalog default_catalog;
 drop catalog if exists iceberg_v2_file_${uuid0};
-shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/ > /dev/null
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/ > /dev/null
 } END CLEANUP
