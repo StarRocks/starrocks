@@ -1066,10 +1066,6 @@ else()
     message(FATAL_ERROR "Unknown build type: ${CMAKE_BUILD_TYPE}")
 endif()
 
-<<<<<<< HEAD
-if (NOT ("${MAKE_TEST}" STREQUAL "ON" AND "${BUILD_FOR_SANITIZE}" STREQUAL "ON"))
-    # In other words, turn to dynamic link when MAKE_TEST and BUILD_TYPE == *SAN
-=======
 if (APPLE)
     set(WRAP_LINKER_FLAGS "")
     set(WRAP_FORCE_UNDEFINED_FLAGS "")
@@ -1078,57 +1074,23 @@ else()
     # The __wrap_* reference that -wrap adds can be a WEAK undefined symbol (lld copies the binding
     # of the wrapped symbol), and a weak reference never pulls the defining member out of a static
     # archive. The wrapper then resolves to address 0 and every call to it jumps to null:
-    # - __wrap___cxa_throw (runtime/exception_stack.cpp): every throw from the binary's own objects.
-    # - __wrap___floattidf (types/int128_to_double.cpp): every __int128 to double conversion, once an
+    # - __wrap___cxa_throw (util/stack_util.cpp): every throw from the binary's own objects.
+    # - __wrap___floattidf (runtime/int128_to_double.cpp): every __int128 to double conversion, once an
     #   archive with a weak __floattidf is linked, e.g. the Rust compiler builtins in libwasmtime.a.
-    # Force both references so the definitions are always linked. Only valid where Runtime and Types
+    # Force both references so the definitions are always linked. Only valid where Util and Runtime
     # are on the link line.
     set(WRAP_FORCE_UNDEFINED_FLAGS "-Wl,-u,__wrap___cxa_throw -Wl,-u,__wrap___floattidf")
 endif()
 
-FUNCTION(ADD_BE_LIB LIB_NAME)
-    IF(ENABLE_MULTI_DYNAMIC_LIBS)
-        # support build and install component 
-        # ${CMAKE_CMD} -DCOMPONENT=$LIB_NAME -P cmake_install.cmake
-        ADD_LIBRARY(${LIB_NAME} SHARED ${ARGN})
-        target_link_libraries(${LIB_NAME} PRIVATE ${WRAP_LINKER_FLAGS} ${DEP_SANITIZE_LIBS})
-        install(TARGETS ${LIB_NAME}
-            LIBRARY DESTINATION ${OUTPUT_DIR}/lib COMPONENT ${LIB_NAME} 
-            ARCHIVE DESTINATION ${OUTPUT_DIR}/lib COMPONENT ${LIB_NAME} 
-        )
-    ELSE()
-        ADD_LIBRARY(${LIB_NAME} STATIC ${ARGN})
-        if (WITH_PCH)
-            target_link_libraries(${LIB_NAME} PRIVATE StarRocksPCH)
-        endif()
-    ENDIF()
-    set(ALL_BE_LIBS "${ALL_BE_LIBS};${LIB_NAME}" CACHE INTERNAL "All BE libraries")
-ENDFUNCTION()
-
-function(STARROCKS_FORCE_LOAD_LIBS TARGET_NAME)
-    if (APPLE)
-        foreach(FORCE_LOAD_TARGET IN LISTS ARGN)
-            target_link_options(${TARGET_NAME} PRIVATE "LINKER:-force_load,$<TARGET_FILE:${FORCE_LOAD_TARGET}>")
-        endforeach()
-    endif()
-endfunction()
-
-
-set(STARROCKS_STATIC_LINK_LIBS ${WL_LINK_STATIC})
-if (NOT APPLE)
-    set(STARROCKS_STATIC_LINK_LIBS ${STARROCKS_STATIC_LINK_LIBS} -lgomp)
-endif()
-
-if (NOT APPLE AND NOT ${ENABLE_MULTI_DYNAMIC_LIBS} AND NOT ("${MAKE_TEST}" STREQUAL "ON" AND "${BUILD_FOR_SANITIZE}" STREQUAL "ON"))
-    # In other words, turn to dynamic link when ENABLE_MULTI_DYNAMIC_LIBS or MAKE_TEST and BUILD_TYPE == *SAN
->>>>>>> 77cbaa0 ([BugFix] Always link the __int128 to double wrapper into BE (#88946))
+if (NOT ("${MAKE_TEST}" STREQUAL "ON" AND "${BUILD_FOR_SANITIZE}" STREQUAL "ON"))
+    # In other words, turn to dynamic link when MAKE_TEST and BUILD_TYPE == *SAN
     # otherwise do static link gcc's lib
     set(STARROCKS_LINK_LIBS ${STARROCKS_LINK_LIBS} -static-libstdc++ -static-libgcc)
 endif()
 
 set(STARROCKS_LINK_LIBS ${STARROCKS_LINK_LIBS}
     ${WL_LINK_STATIC} -lgomp -lbfd
-    ${WL_LINK_DYNAMIC} -lresolv -liberty -lc -lm -ldl -rdynamic -pthread -Wl,-wrap,__cxa_throw -Wl,-wrap,__floattidf
+    ${WL_LINK_DYNAMIC} -lresolv -liberty -lc -lm -ldl -rdynamic -pthread ${WRAP_LINKER_FLAGS} ${WRAP_FORCE_UNDEFINED_FLAGS}
 )
 
 # link gcov if WITH_GCOV is on
