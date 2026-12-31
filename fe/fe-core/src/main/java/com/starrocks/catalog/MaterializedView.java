@@ -96,11 +96,8 @@ import com.starrocks.sql.optimizer.rule.mv.MVUtils;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
 import com.starrocks.sql.parser.CaseInsensitiveStream;
 import com.starrocks.sql.parser.SqlParser;
-<<<<<<< HEAD
-import com.starrocks.sql.plan.ExecPlan;
-=======
 import com.starrocks.sql.parser.StarRocksLexer;
->>>>>>> 743d82f ([BugFix] Keep the TABLET and REPLICA clauses in view definitions (#89176))
+import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.thrift.TTableDescriptor;
 import com.starrocks.thrift.TTableType;

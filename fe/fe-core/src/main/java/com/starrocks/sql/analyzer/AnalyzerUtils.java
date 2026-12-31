@@ -931,27 +931,6 @@ public class AnalyzerUtils {
         return tableRelations;
     }
 
-<<<<<<< HEAD
-=======
-    public static void prohibitTimeTravelQuery(StatementBase statementBase, String operation) {
-        for (TableRelation tableRelation : collectTableRelations(statementBase)) {
-            if (tableRelation.getQueryPeriod() == null && Strings.isNullOrEmpty(tableRelation.getQueryPeriodString())) {
-                continue;
-            }
-
-            String tableName = tableRelation.getResolveTableName() != null
-                    ? tableRelation.getResolveTableName().toSql()
-                    : tableRelation.getName().toSql();
-            String queryPeriod = Strings.nullToEmpty(tableRelation.getQueryPeriodString()).trim();
-            if (queryPeriod.isEmpty()) {
-                throw new SemanticException("Do not support %s with time travel clause on table %s",
-                        operation, tableName);
-            }
-            throw new SemanticException("Do not support %s with time travel clause `%s` on table %s",
-                    operation, queryPeriod, tableName);
-        }
-    }
-
     /** Describes the first TABLET or REPLICA clause on a table in an analyzed query or in the views it reads. */
     public static Optional<String> findTabletClause(StatementBase statementBase) {
         for (TableRelation tableRelation : collectTableRelations(statementBase)) {
@@ -965,7 +944,6 @@ public class AnalyzerUtils {
         return Optional.empty();
     }
 
->>>>>>> 743d82f ([BugFix] Keep the TABLET and REPLICA clauses in view definitions (#89176))
     public static List<ViewRelation> collectViewRelations(StatementBase statementBase) {
         List<ViewRelation> viewRelations = Lists.newArrayList();
         new AnalyzerUtils.ViewRelationsCollector(viewRelations).visit(statementBase);

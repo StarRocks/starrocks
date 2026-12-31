@@ -231,17 +231,10 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         if (scanOperator.getPredicate() != null) {
             return false;
         }
-<<<<<<< HEAD
-=======
-        // no sample, segment metadata covers all the rows
-        if (scanOperator.getSample() != null) {
-            return false;
-        }
         // no REPLICA clause, neither the folded constant nor the meta scan is limited to the named replicas
         if (CollectionUtils.isNotEmpty(scanOperator.getHintsReplicaIds())) {
             return false;
         }
->>>>>>> 743d82f ([BugFix] Keep the TABLET and REPLICA clauses in view definitions (#89176))
         List<ColumnRefOperator> groupingKeys = aggregationOperator.getGroupingKeys();
         if (groupingKeys != null && !groupingKeys.isEmpty()) {
             return false;
