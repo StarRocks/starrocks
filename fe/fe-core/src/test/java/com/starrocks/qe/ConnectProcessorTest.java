@@ -597,7 +597,7 @@ public class ConnectProcessorTest extends DDLTestBase {
             }
         };
 
-        MysqlChannel channel = mockChannel(changeUserPacket);
+        MysqlChannel channel = mockChangeUserChannel(changeUserPacket);
         ConnectContext ctx = initMockContext(channel, GlobalStateMgr.getCurrentState());
 
         ConnectProcessor processor = new ConnectProcessor(ctx);
@@ -606,6 +606,14 @@ public class ConnectProcessorTest extends DDLTestBase {
         Assertions.assertTrue(myContext.getState().toResponsePacket() instanceof MysqlOkPacket);
         Assertions.assertFalse(myContext.isKilled());
         Mockito.verify(channel, Mockito.times(1)).sendAndFlush(Mockito.any(ByteBuffer.class));
+    }
+
+    private static MysqlChannel mockChangeUserChannel(ByteBuffer packet) throws IOException {
+        MysqlChannel channel = Mockito.mock(MysqlChannel.class);
+        Mockito.when(channel.fetchOnePacket()).thenReturn(packet);
+        Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+        Mockito.when(channel.getRemoteHostPortString()).thenReturn("127.0.0.1:12345");
+        return channel;
     }
 
     private static ByteBuffer buildChangeUserPayload(String user, String password, String db) {
@@ -661,8 +669,7 @@ public class ConnectProcessorTest extends DDLTestBase {
         for (boolean viaRequestPackage : new boolean[] {false, true}) {
             String targetUser = viaRequestPackage ? AuthenticationMgr.ROOT_USER : "u2";
             ByteBuffer payload = buildChangeUserPayload(targetUser, "wrong_password", "");
-            MysqlChannel channel = mockChannel(payload);
-            Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+            MysqlChannel channel = mockChangeUserChannel(payload);
             ConnectContext ctx = createRealChangeUserContext(channel, originalUser);
             ctx.setThreadLocalInfo();
             try {
@@ -711,8 +718,7 @@ public class ConnectProcessorTest extends DDLTestBase {
         {
             MysqlSerializer malformed = MysqlSerializer.newInstance();
             malformed.writeInt1(MysqlCommand.COM_CHANGE_USER.getCommandCode());
-            MysqlChannel channel = mockChannel(malformed.toByteBuffer());
-            Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+            MysqlChannel channel = mockChangeUserChannel(malformed.toByteBuffer());
             ConnectContext ctx = createRealChangeUserContext(channel, originalUser);
             ctx.setThreadLocalInfo();
             try {
@@ -731,8 +737,7 @@ public class ConnectProcessorTest extends DDLTestBase {
         // 2. Database switch failure -> single ERR packet and rollback
         {
             ByteBuffer payload = buildChangeUserPayload(AuthenticationMgr.ROOT_USER, "", "no_such_db");
-            MysqlChannel channel = mockChannel(payload);
-            Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+            MysqlChannel channel = mockChangeUserChannel(payload);
             ConnectContext ctx = createRealChangeUserContext(channel, originalUser);
             ctx.setThreadLocalInfo();
             try {
@@ -767,8 +772,7 @@ public class ConnectProcessorTest extends DDLTestBase {
             };
 
             ByteBuffer payload = buildChangeUserPayload(AuthenticationMgr.ROOT_USER, "", "");
-            MysqlChannel channel = mockChannel(payload);
-            Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
+            MysqlChannel channel = mockChangeUserChannel(payload);
             ConnectContext ctx = createRealChangeUserContext(channel, originalUser);
             ctx.setThreadLocalInfo();
             try {
