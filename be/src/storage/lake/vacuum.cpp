@@ -406,6 +406,7 @@ static Status collect_alive_shared_files(TabletManager* tablet_mgr, const std::v
                                          int64_t anchor_tablet_id, AsyncSharedFileDeleter* deleter) {
     auto data_dir = join_path(root_dir, kSegmentDirectoryName);
     for (const auto& tablet_info : tablet_infos) {
+        RETURN_IF_ERROR(check_vacuum_process_exit());
         auto tablet_id = tablet_info.tablet_id();
         int64_t v = version;
         // fill data cache to avoid read bundle meta file from remote storage repeatedly.
@@ -432,6 +433,7 @@ static Status collect_alive_shared_files(TabletManager* tablet_mgr, const std::v
                     deleter->clear();
                     return Status::OK();
                 }
+                RETURN_IF_ERROR(check_vacuum_process_exit());
                 res = get_tablet_metadata_for_vacuum(tablet_mgr, anchor_tablet_id, tablet_id, ++v,
                                                      true /* fill_data */);
             }
