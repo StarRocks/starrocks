@@ -16,11 +16,8 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD:be/test/runtime/decimalv3_test.cpp
-=======
 #include <iostream>
 #include <limits>
->>>>>>> 8653809 ([BugFix] Return NULL when casting NaN to DECIMAL128 and DECIMAL256 (#88669)):be/test/types/decimalv3_test.cpp
 #include <string>
 #include <tuple>
 #include <vector>
