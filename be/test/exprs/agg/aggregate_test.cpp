@@ -1235,8 +1235,8 @@ static void check_multi_distinct_merge_formats(FunctionContext* ctx, const char*
     // one raw value
     for (size_t i = 0; i < values.size(); ++i) {
         SCOPED_TRACE("raw value #" + std::to_string(i));
-        MutableColumnPtr serde = BinaryColumn::create();
-        count->convert_to_serialize_format(ctx, {make_column({values[i]})}, 1, serde);
+        ColumnPtr serde = BinaryColumn::create();
+        count->convert_to_serialize_format(ctx, {make_column({values[i]})}, 1, &serde);
         ASSERT_NO_FATAL_FAILURE(check(serde.get(), 1, SumType(values[i])));
     }
 
@@ -1252,8 +1252,8 @@ static void check_multi_distinct_merge_formats(FunctionContext* ctx, const char*
         }
         count->serialize_to_column(ctx, state->state(), serde.get());
     }
-    MutableColumnPtr raw = BinaryColumn::create();
-    count->convert_to_serialize_format(ctx, {make_column(values)}, values.size(), raw);
+    ColumnPtr raw = BinaryColumn::create();
+    count->convert_to_serialize_format(ctx, {make_column(values)}, values.size(), &raw);
     serde->append(*raw, 0, raw->size());
 
     SumType expected_sum{};
