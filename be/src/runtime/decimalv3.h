@@ -248,7 +248,10 @@ public:
         } else if constexpr (is_decimal128<To> || is_decimal256<To>) {
             // std::abs(value)<1.0 -> 0: Acceptable
             // std::abs(value)>=1.0 -> 0 or different sign: Overflow!!
-            return std::abs(value) >= From(1) && (*dec_value == To(0) || ((value < From(0)) ^ (*dec_value < To(0))));
+            // NaN: Overflow!! Every comparison with NaN is false, so `!(x < 1)` lets it in while `x >= 1` would not.
+            // An early return for NaN at the top of this function makes the cast loop about 50% slower.
+            return !(std::abs(value) < From(1)) &&
+                   (*dec_value == To(0) || ((value < From(0)) ^ (*dec_value < To(0))) || std::isnan(value));
         } else {
             static_assert(is_decimal<To>, "invalid decimal type");
         }

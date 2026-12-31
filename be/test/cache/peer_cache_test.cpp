@@ -19,6 +19,7 @@
 #include "cache/disk_cache/local_disk_cache_engine.h"
 #include "cache/peer_cache_engine.h"
 #include "common/statusor.h"
+#include "runtime/exec_env.h"
 
 namespace starrocks {
 
@@ -55,6 +56,29 @@ TEST_F(PeerCacheTest, io_adaptor) {
     IOBuffer buf;
     st = peer_cache.read("test_key", 0, 100, &buf, &read_options);
     ASSERT_TRUE(st.is_resource_busy());
+}
+
+// When the peer node's host cannot be resolved (e.g. it is restarting during a rolling upgrade),
+// BrpcStubCache::get_stub() returns nullptr. PeerCacheEngine::read must return an error instead of
+// dereferencing the null stub, so the caller can fall back to remote storage. Before the guard was
+// added this path crashed with SIGSEGV.
+TEST_F(PeerCacheTest, read_returns_error_when_peer_stub_unavailable) {
+    ASSERT_NE(ExecEnv::GetInstance()->brpc_stub_cache(), nullptr);
+
+    PeerCacheEngine peer_cache;
+    RemoteCacheOptions options;
+    options.skip_read_factor = 1.0;
+    ASSERT_TRUE(peer_cache.init(options).ok());
+
+    DiskCacheReadOptions read_options;
+    read_options.use_adaptor = false;
+    // An unresolvable host makes BrpcStubCache::get_stub() return nullptr.
+    read_options.remote_host = "invalid.cm.invalid";
+    read_options.remote_port = 8060;
+
+    IOBuffer buf;
+    Status st = peer_cache.read("test_key", 0, 100, &buf, &read_options);
+    ASSERT_TRUE(st.is_internal_error());
 }
 
 } // namespace starrocks
