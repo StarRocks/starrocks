@@ -45,6 +45,8 @@ import com.starrocks.catalog.PartitionType;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletInvertedIndex;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
@@ -73,6 +75,7 @@ import com.starrocks.system.Backend;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.transaction.GtidGenerator;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
@@ -133,6 +136,7 @@ public class StarMgrMetaSyncerTest {
     private ClusterSnapshotMgr clusterSnapshotMgr = new ClusterSnapshotMgr();
     private TabletReshardJobMgr tabletReshardJobMgr = new TabletReshardJobMgr();
     private StorageVolumeMgr storageVolumeMgr = new SharedDataStorageVolumeMgr();
+    private TabletInvertedIndex tabletInvertedIndex = new TabletInvertedIndex();
 
     // PACK shard group ids surfaced by ColocateRangeMgr. Tests mutate this to register
     // live PACK groups that must not be reaped.
@@ -202,6 +206,10 @@ public class StarMgrMetaSyncerTest {
                 globalStateMgr.getColocateTableIndex();
                 minTimes = 0;
                 result = colocateTableIndex;
+
+                globalStateMgr.getTabletInvertedIndex();
+                minTimes = 0;
+                result = tabletInvertedIndex;
 
                 // StarMgrMetaSyncer.runAfterLeaseValid() only runs the destructive shard/worker deletion when
                 // the captured leader lease is still valid; keep it valid so tests exercise that path.
@@ -1469,6 +1477,21 @@ public class StarMgrMetaSyncerTest {
             syncAndCheckDeletedShards(Set.of(98L), Map.of(200L, List.of(11L, 12L), 201L, List.of(3L, 98L)),
                     order.toArray(new PhysicalPartition[0]));
         }
+    }
+
+    // A shard that no visited index holds, while its tablet is still registered, means the comparison missed a live
+    // index. Nothing of that shard group may be deleted; other groups are not affected.
+    @Test
+    public void testSyncTableMetaKeepsShardGroupWithRegisteredTablet() throws Exception {
+        PhysicalPartition[] partitions = {newPhysicalPartition(101L, newIndex(300L, 200L, 1L)),
+                newPhysicalPartition(102L, newIndex(300L, 201L, 2L))};
+        Map<Long, List<Long>> groupToShards = Map.of(200L, List.of(1L, 11L, 12L), 201L, List.of(2L, 98L));
+
+        tabletInvertedIndex.addTablet(11L, new TabletMeta(100L, 1000L, 101L, 301L, TStorageMedium.HDD, true));
+        syncAndCheckDeletedShards(Set.of(98L), groupToShards, partitions);
+
+        tabletInvertedIndex.deleteTablet(11L);
+        syncAndCheckDeletedShards(Set.of(11L, 12L, 98L), groupToShards, partitions);
     }
 
     @Test

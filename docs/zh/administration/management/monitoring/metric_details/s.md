@@ -652,6 +652,12 @@ products: [oss, enterprise, cloud, anywhere]
 - 标签：无
 - 描述：有作用域的同步统计信息等待因单查询统计信息等待预算耗尽而无法继续，或因等待达到剩余预算超时时间而结束的总次数。没有单查询预算作用域时执行的单次调用等待不计入该指标。
 
+## `starrocks_fe_starmgr_meta_sync_registered_shard_kept_total`
+
+- 单位：计数
+- 类型：累积
+- 描述：仅适用于存算分离集群。StarMgr 元数据同步时，看似不再使用、但 Tablet 仍在 FE 中登记而被保留的 Shard 数量。只要 Shard Group 中有这样的 Shard，本次同步就不会删除该组的任何 Shard。该指标只统计 Tablet 仍有登记的 Shard，同一个 Shard 每次同步被保留时都会重复计数。正常情况下该值为 `0`；如果持续增长，请在 FE 日志中查找 `Skip deleting`。
+
 ## `starrocks_fe_statistics_cache_entries`
 
 - 单位：计数
