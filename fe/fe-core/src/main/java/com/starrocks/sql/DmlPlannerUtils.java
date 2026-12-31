@@ -37,13 +37,7 @@ public final class DmlPlannerUtils {
             return;
         }
         PlanFragment sinkFragment = execPlan.getFragments().get(0);
-        SessionVariable sv = session.getSessionVariable();
-        if (sv.getEnableAdaptiveSinkDop()) {
-            long warehouseId = session.getCurrentComputeResource().getWarehouseId();
-            sinkFragment.setPipelineDop(sv.getSinkDegreeOfParallelism(warehouseId));
-        } else {
-            sinkFragment.setPipelineDop(sv.getParallelExecInstanceNum());
-        }
+        sinkFragment.setPipelineDop(getSinkFragmentDop(session));
         if (setSinkTypeFlag != null) {
             setSinkTypeFlag.accept(sinkFragment);
         }
@@ -52,5 +46,13 @@ public final class DmlPlannerUtils {
         if (forceAssignScanRangesPerDriverSeq) {
             sinkFragment.setForceAssignScanRangesPerDriverSeq();
         }
+    }
+
+    // The DOP that configureSinkPipeline gives the fragment of the sink
+    public static int getSinkFragmentDop(ConnectContext session) {
+        SessionVariable sv = session.getSessionVariable();
+        return sv.getEnableAdaptiveSinkDop()
+                ? sv.getSinkDegreeOfParallelism(session.getCurrentComputeResource().getWarehouseId())
+                : sv.getParallelExecInstanceNum();
     }
 }

@@ -425,9 +425,10 @@ public class FragmentInstance {
             }
             return dop;
         } else if (dataSink instanceof IcebergRowDeltaSink rowDeltaSink
-                && rowDeltaSink.isUnpartitionedTable()
+                && (rowDeltaSink.isUnpartitionedTable() || rowDeltaSink.isPartitionSpread())
                 && (sessionVariable == null || sessionVariable.getPipelineSinkDop() <= 0)) {
-            // Every sink driver may write a file for the table, so more drivers write more small files.
+            // Every sink driver may write a file for the table or for each partition, so more drivers write more
+            // small files.
             return dop;
         } else if (dataSink instanceof IcebergDeleteSink icebergDeleteSink && icebergDeleteSink.isUnpartitionedTable()) {
             if (sessionVariable == null) {

@@ -128,6 +128,7 @@ set(PIPELINE_OPERATORS_BATCH_SRCS
     pipeline/exchange/multi_cast_local_exchange_sink_operator.cpp
     pipeline/exchange/multi_cast_local_exchange_source_operator.cpp
     pipeline/exchange/split_local_exchange.cpp
+    pipeline/exchange/row_delta_file_shuffle_exchanger.cpp
     pipeline/exchange/sink_buffer.cpp
     pipeline/limit_operator.cpp
     pipeline/offset_operator.cpp

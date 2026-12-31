@@ -1152,6 +1152,15 @@ public class QueryAnalyzer {
                     columns.put(field, column);
                     fields.add(field);
                 }
+
+                // Columns a DML analyzer added to this reference only, such as the Iceberg file shuffle key
+                for (Column column : node.getExtraHiddenColumns()) {
+                    SlotRef slot = new SlotRef(tableName, column.getName(), column.getName());
+                    Field field = new Field(column.getName(), column.getType(), tableName, slot, false,
+                            column.isAllowNull());
+                    columns.put(field, column);
+                    fields.add(field);
+                }
             }
 
             node.setColumns(columns.build());

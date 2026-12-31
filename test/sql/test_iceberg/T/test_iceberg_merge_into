@@ -370,4 +370,79 @@ drop database iceberg_merge_part_${uuid0}.iceberg_merge_part_db_${uuid0};
 set catalog default_catalog;
 drop catalog iceberg_merge_part_${uuid0};
 
+<<<<<<< HEAD
 shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_merge_into_partitioned/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+=======
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_merge_into_partitioned/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+
+-- name: test_iceberg_v2_row_delta_shuffle_by_file
+-- V2 UPDATE / MERGE INTO of a partitioned table with iceberg_row_delta_salt_buckets above 1: the rows of a partition
+-- are shuffled by data file, so one sink driver gets several partitions and one partition goes to several drivers.
+-- iceberg_row_delta_segment_rows sends the rows of one data file to several drivers too.
+
+function: create_catalog("iceberg_v2_file_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
+
+create database iceberg_v2_file_${uuid0}.db_${uuid0} properties (
+    "location" = "${storage_root}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/db_${uuid0}"
+);
+use iceberg_v2_file_${uuid0}.db_${uuid0};
+
+create table t (id int, v string, p string) partition by (p) properties ("format-version" = "2");
+-- four data files in each of the partitions a, b and NULL
+insert into t select g, 's', if(g % 3 = 0, null, if(g % 3 = 1, 'a', 'b')) from table(generate_series(1, 300)) x(g);
+insert into t select g, 's', if(g % 3 = 0, null, if(g % 3 = 1, 'a', 'b')) from table(generate_series(301, 600)) x(g);
+insert into t select g, 's', if(g % 3 = 0, null, if(g % 3 = 1, 'a', 'b')) from table(generate_series(601, 900)) x(g);
+insert into t select g, 's', if(g % 3 = 0, null, if(g % 3 = 1, 'a', 'b')) from table(generate_series(901, 1200)) x(g);
+select count(*) from t$files;
+
+set iceberg_row_delta_salt_buckets = 64;
+set iceberg_row_delta_segment_rows = 10;
+
+-- more delete files than the twelve data files: the segments of a file go to several of the four sink drivers of a node
+set pipeline_sink_dop = 4;
+update t set v = 'u' where id % 2 = 0;
+set pipeline_sink_dop = 0;
+select count(*) > 12 from t$files where content = 1;
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+
+-- update, delete and insert, also of rows the UPDATE moved to new files; c is a new partition
+merge into t using (select g as id from table(generate_series(1001, 1400)) x(g)) s on t.id = s.id
+when matched and s.id % 5 = 0 then delete
+when matched then update set v = 'm'
+when not matched then insert values (s.id, 'i', if(s.id % 4 = 0, null, if(s.id % 4 = 1, 'a', 'c')));
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+
+set enable_iceberg_merge_insert_spread = true;
+merge into t using (select g as id from table(generate_series(1301, 1500)) x(g)) s on t.id = s.id
+when matched then update set v = 'm2'
+when not matched then insert values (s.id, 'i2', 'a');
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+set enable_iceberg_merge_insert_spread = false;
+
+-- without NOT MATCHED, the source rows no clause matches are dropped
+merge into t using (select g as id from table(generate_series(1491, 1600)) x(g)) s on t.id = s.id
+when matched then update set v = 'm3';
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+
+-- the planner decides the buckets, and partitions as small as these get none
+set iceberg_row_delta_salt_buckets = 0;
+update t set v = 'z' where p in (select distinct p from t where p > 'b') and id % 2 = 0;
+merge into t using (select g as id from table(generate_series(1391, 1500)) x(g)) s on t.id = s.id and t.p = 'c'
+when matched then update set v = 'z2'
+when not matched then insert values (s.id, 'i3', 'c');
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+
+-- the files of the older spec are updated into partitions of the current one
+set iceberg_row_delta_salt_buckets = 64;
+alter table t add partition column bucket(id, 3);
+update t set v = 'e' where id <= 600;
+select p, v, count(*), sum(id) from t group by p, v order by p, v;
+
+CLEANUP {
+drop table if exists iceberg_v2_file_${uuid0}.db_${uuid0}.t force;
+drop database if exists iceberg_v2_file_${uuid0}.db_${uuid0} force;
+set catalog default_catalog;
+drop catalog if exists iceberg_v2_file_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_v2_row_delta_shuffle_by_file/${uuid0}/ > /dev/null
+} END CLEANUP
+>>>>>>> ad327c0 ([Enhancement] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#89038))

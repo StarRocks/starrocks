@@ -45,6 +45,7 @@ set(EXEC_FILES
         ./exec/pipeline/local_exchange_memory_test.cpp
         ./exec/pipeline/data_stream_recvr_accounting_test.cpp
         ./exec/pipeline/ordered_partition_exchanger_test.cpp
+        ./exec/pipeline/row_delta_file_shuffle_exchanger_test.cpp
         ./exec/pipeline/mem_limited_chunk_queue_test.cpp
         ./exec/pipeline/exec_group_test.cpp
         ./exec/pipeline/glm_manager_tablet_adaptor_test.cpp

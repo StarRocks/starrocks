@@ -22,6 +22,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.connector.iceberg.IcebergFileShuffleKey;
 import com.starrocks.planner.IcebergRowDeltaSink;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.ColumnAssignment;
@@ -232,8 +233,17 @@ public class MergeIntoAnalyzer {
             selectList.addItem(new SelectListItem(dataExpr, col.getName()));
         }
 
+        // The planner shuffles on the file shuffle key and drops it before the sink. A NOT MATCHED row reads it as
+        // NULL from the outer-joined target.
+        List<Column> fileShuffleKeyColumns =
+                IcebergFileShuffleKey.buildRowDeltaKeyColumns(icebergTable, session.getSessionVariable());
+        for (Column keyColumn : fileShuffleKeyColumns) {
+            selectList.addItem(new SelectListItem(
+                    new SlotRef(targetSlotTableName, keyColumn.getName()), keyColumn.getName()));
+        }
+
         // op_code CASE expression — kept OUT of the SELECT list. The analyzer's output
-        // is data-only [_file, _pos, data_cols...]; the planner injects op_code as a
+        // is [_file, _pos, data_cols..., file shuffle key]; the planner injects op_code as a
         // sink-private physical projection so the routing protocol does not ride on
         // the user-facing SELECT output (mirrors UPDATE PR #73203 routing-decoupling).
         Expr opCodeExpr = buildOpCodeCaseExpr(stmt, targetSlotTableName);
@@ -246,7 +256,7 @@ public class MergeIntoAnalyzer {
         // made to the iceberg catalog from inside the critical section. QueryAnalyzer takes a pre-set table
         // for an external catalog, which is the same door the unlocked pre-pass uses for tables on the read
         // side.
-        TableRelation targetRelation = new TableRelation(tableName);
+        TableRelation targetRelation = new TableRelation(tableName, fileShuffleKeyColumns);
         targetRelation.setTable(icebergTable);
         AnalyzerUtils.setIcebergWriteBranch(targetRelation, icebergTable, stmt.getTargetBranch());
         if (stmt.getTargetAlias() != null) {
@@ -290,7 +300,7 @@ public class MergeIntoAnalyzer {
                 opCodeExpr, new AnalyzeState(), joinRelation.getScope(), session);
 
         // Cast data columns to target schema types (same as UpdateAnalyzer)
-        // Layout: [_file, _pos, data_cols...] — op_code is sink-private, added by planner.
+        // Layout: [_file, _pos, data_cols..., file shuffle key] — op_code is sink-private, added by planner.
         List<Expr> outputExprs = queryStatement.getQueryRelation().getOutputExpression();
         int dataColumnStart = 2;
         List<Expr> castOutputExprs = Lists.newArrayList(outputExprs);

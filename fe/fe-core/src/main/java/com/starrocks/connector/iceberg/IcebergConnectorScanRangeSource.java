@@ -15,6 +15,7 @@
 package com.starrocks.connector.iceberg;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.HashBiMap;
 import com.google.common.collect.Lists;
@@ -27,7 +28,6 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
-import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.BucketProperty;
 import com.starrocks.connector.ConnectorScanRangeSource;
 import com.starrocks.connector.PartitionUtil;
@@ -82,8 +82,6 @@ import org.apache.logging.log4j.Logger;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -144,6 +142,8 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     private final List<Integer> extendedColumnSlotIds = new ArrayList<>();
     // index -> field pos & bucket num
     private final List<Pair<Integer, Integer>> bucketInfo = new ArrayList<>();
+    // built once, by the first scan range that asks for the file shuffle key
+    private IcebergFileShuffleKey fileShuffleKey;
 
     private final Set<DataFile> scannedDataFiles;
     private final Set<DeleteFile> appliedPosDeleteFiles;
@@ -602,6 +602,7 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
         Map<Integer, TExpr> extendedColumns = new HashMap<>();
         Long firstRowId = task.file() == null ? null : task.file().firstRowId();
         Long dataSequenceNumber = file.dataSequenceNumber();
+        Map<String, LiteralExpr> fileShuffleKeyValues = null;
         for (SlotDescriptor slot : slots) {
             String name = slot.getColumn().getName();
             // _row_id is handled as a reserved field in BE (not an extended column).
@@ -635,6 +636,16 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
                 setExtendedColumns(slot, extendedColumns, value);
             } else if (name.equalsIgnoreCase(SAMPLE_WEIGHT)) {
                 value = new FloatLiteral(IcebergSampledScanTask.weightOf(task), FloatType.DOUBLE);
+                setExtendedColumns(slot, extendedColumns, value);
+            } else if (IcebergFileShuffleKey.isFileShuffleKeyColumn(name, table.getNativeTable().schema())) {
+                if (fileShuffleKeyValues == null) {
+                    if (fileShuffleKey == null) {
+                        fileShuffleKey = new IcebergFileShuffleKey(table);
+                    }
+                    fileShuffleKeyValues = fileShuffleKey.buildKeyValues(file);
+                }
+                value = fileShuffleKeyValues.get(name);
+                Preconditions.checkState(value != null, "no value for Iceberg file shuffle key column %s", name);
                 setExtendedColumns(slot, extendedColumns, value);
             }
         }
@@ -883,8 +894,7 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
                 if (value == null) {
                     partitionValue = "null";
                 } else {
-                    partitionValue = ChronoUnit.MICROS.addTo(Instant.ofEpochSecond(0).atZone(
-                            TimeUtils.getTimeZone().toZoneId()), value).toLocalDateTime().toString();
+                    partitionValue = IcebergUtil.timestampTzPartitionValueToLocalString(value);
                 }
             } else {
                 partitionValue = field.transform().toHumanString(type, PartitionUtil.getPartitionValue(

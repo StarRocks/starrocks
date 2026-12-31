@@ -19,6 +19,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.connector.iceberg.IcebergFileShuffleKey;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
@@ -74,7 +75,7 @@ class MetadataScanStatsSources implements ScanStatsSources {
             return Map.of();
         }
         try {
-            List<ColumnRefOperator> refs = analyzedColumnRefs(request.columns());
+            List<ColumnRefOperator> refs = analyzedColumnRefs(request.table(), request.columns());
             List<String> names = refs.stream().map(ref -> request.columns().get(ref).getName()).toList();
             List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()
                     .getConnectorTableStatistics(request.table(), names, request.isQueryTriggerAnalyzeEnabled());
@@ -97,18 +98,20 @@ class MetadataScanStatsSources implements ScanStatsSources {
 
     // The columns that can have ANALYZE statistics: a placeholder column such as the one count(*) scans with is not
     // a table column, and asking the statistics cache for it fails a load query on every plan.
-    static List<ColumnRefOperator> analyzedColumnRefs(Map<ColumnRefOperator, Column> columns) {
+    static List<ColumnRefOperator> analyzedColumnRefs(Table table, Map<ColumnRefOperator, Column> columns) {
         return columns.keySet().stream()
-                .filter(MetadataScanStatsSources::canHaveAnalyzedStatistics)
+                .filter(ref -> canHaveAnalyzedStatistics(table, ref))
                 .toList();
     }
 
-    // Whether the statistics cache may be asked for the column of a scan. Two kinds of scan column are not in the
-    // table: the placeholder column count(*) scans with, and the column the VARIANT path rewrite makes for a path
-    // (named like data.id). The cache resolves the type of every name of a load before it queries, so one such name
-    // fails the whole load - the table's real columns in it get no statistics and are not triggered for analyze.
-    static boolean canHaveAnalyzedStatistics(ColumnRefOperator ref) {
+    // Whether the statistics cache may be asked for the column of a scan. Three kinds of scan column are not in the
+    // table: the placeholder column count(*) scans with, the column the VARIANT path rewrite makes for a path (named
+    // like data.id), and the file shuffle key of an Iceberg UPDATE or MERGE INTO. The cache resolves the type of every
+    // name of a load before it queries, so one such name fails the whole load - the table's real columns in it get no
+    // statistics and are not triggered for analyze.
+    static boolean canHaveAnalyzedStatistics(Table table, ColumnRefOperator ref) {
         return !FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(ref.getName())
+                && !(IcebergFileShuffleKey.isFileShuffleKeyName(ref.getName()) && table.getColumn(ref.getName()) == null)
                 && !ref.getHints().contains(VariantPathRewriteRule.COLUMN_REF_HINT);
     }
 

@@ -85,6 +85,10 @@ public class IcebergRowDeltaSink extends DataSink {
     private final long targetMaxFileSize;
     private final String tableIdentifier;
     private final TIcebergWriteMode writeMode;
+    // the file shuffle columns right before op_code (or last), which the BE hashes and does not write
+    private int fileShuffleColumnCount = 0;
+    // the shuffle can send the rows of a partition to all sink drivers
+    private boolean partitionSpread = false;
     private CloudConfiguration cloudConfiguration;
     private com.starrocks.connector.iceberg.IcebergMetadata.IcebergSinkExtra sinkExtraInfo;
     // the branch the commit goes to, or null for the main branch
@@ -201,6 +205,21 @@ public class IcebergRowDeltaSink extends DataSink {
         tIcebergTableSink.setCompression_type(dataCompression);
         tIcebergTableSink.setDelete_compression_type(deleteCompression);
         tIcebergTableSink.setTarget_max_file_size(targetMaxFileSize);
+<<<<<<< HEAD
+=======
+        if (parquetPageSizeBytes != null) {
+            tIcebergTableSink.setParquet_page_size_bytes(parquetPageSizeBytes);
+        }
+        if (parquetDictSizeBytes != null) {
+            tIcebergTableSink.setParquet_dict_size_bytes(parquetDictSizeBytes);
+        }
+        if (parquetRowGroupSizeBytes != null) {
+            tIcebergTableSink.setParquet_row_group_size_bytes(parquetRowGroupSizeBytes);
+        }
+        if (fileShuffleColumnCount > 0) {
+            tIcebergTableSink.setRow_delta_file_shuffle_column_count(fileShuffleColumnCount);
+        }
+>>>>>>> ad327c0 ([Enhancement] Spread an Iceberg V2 UPDATE or MERGE INTO of few partitions over more sink drivers (#89038))
         com.starrocks.thrift.TCloudConfiguration tCloudConfiguration = new com.starrocks.thrift.TCloudConfiguration();
         cloudConfiguration.toThrift(tCloudConfiguration);
         tIcebergTableSink.setCloud_configuration(tCloudConfiguration);
@@ -248,6 +267,18 @@ public class IcebergRowDeltaSink extends DataSink {
 
     public void setTargetBranch(String targetBranch) {
         this.targetBranch = targetBranch;
+    }
+
+    public void setFileShuffleColumnCount(int fileShuffleColumnCount) {
+        this.fileShuffleColumnCount = fileShuffleColumnCount;
+    }
+
+    public void setPartitionSpread(boolean partitionSpread) {
+        this.partitionSpread = partitionSpread;
+    }
+
+    public boolean isPartitionSpread() {
+        return partitionSpread;
     }
 
     public boolean isUnpartitionedTable() {

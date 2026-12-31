@@ -54,6 +54,7 @@ Status LocalExchangeSinkOperator::set_finishing(RuntimeState* state) {
         COUNTER_SET(_peak_memory_usage_counter, (int64_t)_exchanger->get_peak_memory_usage());
         COUNTER_SET(_peak_num_rows_counter, (int64_t)_exchanger->get_peak_num_rows());
     }
+    _exchanger->update_metrics(_driver_sequence, _unique_metrics.get());
     return Status::OK();
 }
 

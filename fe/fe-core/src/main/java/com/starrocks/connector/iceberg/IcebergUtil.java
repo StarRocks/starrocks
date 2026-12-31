@@ -50,6 +50,7 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.time.zone.ZoneOffsetTransition;
 import java.time.zone.ZoneRules;
 import java.util.HashMap;
@@ -360,6 +361,12 @@ public final class IcebergUtil {
         ZoneId zoneId = TimeUtils.getTimeZone().toZoneId();
         ZoneOffset offset = zoneId.getRules().getOffset(Instant.ofEpochSecond(seconds, nanos));
         return micros + offset.getTotalSeconds() * 1_000_000L;
+    }
+
+    // A timestamp with time zone partition value as session-local time: a StarRocks DATETIME literal has no zone
+    public static String timestampTzPartitionValueToLocalString(long micros) {
+        return ChronoUnit.MICROS.addTo(Instant.ofEpochSecond(0).atZone(TimeUtils.getTimeZone().toZoneId()), micros)
+                .toLocalDateTime().toString();
     }
 
     public static Map<Integer, TExprMinMaxValue> toThriftMinMaxValueBySlots(Schema schema,
