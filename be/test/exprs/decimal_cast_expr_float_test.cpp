@@ -14,6 +14,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "exprs/decimal_cast_expr_test_helper.h"
 #include "types/logical_type.h"
 
@@ -1470,4 +1472,36 @@ PARALLEL_TEST(VectorizedDecimalCastExprFloatTest, testCastFromDoubleToDecimal128
             {-1, -1, "0.28365040966259847", 35, 30, "0.283650409662598470000000000000", "false"}};
     test_cast_all<TYPE_DOUBLE, TYPE_DECIMAL128>(test_cases);
 }
+
+// NaN has no decimal value, so the cast gives NULL and leaves the other rows alone.
+template <LogicalType FromType, LogicalType ToType>
+void test_cast_nan_to_null(int precision, int scale) {
+    using CppType = RunTimeCppType<FromType>;
+    auto data_column = RunTimeColumnType<FromType>::create();
+    data_column->append(CppType(1.5));
+    data_column->append(std::numeric_limits<CppType>::quiet_NaN());
+    data_column->append(CppType(-2.5));
+    const ColumnPtr from_column = std::move(data_column);
+
+    const auto from_type = TypeDescriptor::from_logical_type(FromType);
+    const auto to_type = TypeDescriptor::create_decimalv3_type(ToType, precision, scale);
+    ColumnPtr result = cast<FromType>(from_column, from_type, to_type);
+    ASSERT_EQ(3, result->size());
+    ASSERT_FALSE(result->is_null(0));
+    ASSERT_TRUE(result->is_null(1));
+    ASSERT_FALSE(result->is_null(2));
+
+    const auto unit = get_scale_factor<RunTimeCppType<ToType>>(scale - 1);
+    const auto* data = ColumnHelper::cast_to_raw<ToType>(ColumnHelper::get_data_column(result.get()));
+    ASSERT_TRUE(data->get_data()[0] == unit * 15);
+    ASSERT_TRUE(data->get_data()[2] == unit * -25);
+}
+
+PARALLEL_TEST(VectorizedDecimalCastExprFloatTest, testCastNaNToDecimal) {
+    test_cast_nan_to_null<TYPE_FLOAT, TYPE_DECIMAL128>(38, 9);
+    test_cast_nan_to_null<TYPE_DOUBLE, TYPE_DECIMAL128>(38, 9);
+    test_cast_nan_to_null<TYPE_FLOAT, TYPE_DECIMAL256>(76, 9);
+    test_cast_nan_to_null<TYPE_DOUBLE, TYPE_DECIMAL256>(76, 9);
+}
+
 } // namespace starrocks
