@@ -133,7 +133,7 @@ public:
     // Load `segment_id`-th segment file's state. Requires prepare() called first.
     // Thread-safe for concurrent calls with DIFFERENT segment_id values.
     Status load_segment(uint32_t segment_id, const RowsetUpdateStateParams& params, int64_t base_version,
-                        bool need_resolve_conflict, bool need_lock);
+                        bool need_lock);
 
     // Handle `segment_id`-th segment file's partial update request.
     // Thread-safe for concurrent calls with DIFFERENT segment_id values,
@@ -200,27 +200,16 @@ private:
     // Load segment state
     Status _do_load_upserts(uint32_t segment_id, const RowsetUpdateStateParams& params);
 
-    Status _prepare_partial_update_states(uint32_t segment_id, const RowsetUpdateStateParams& params, bool need_lock);
+    Status _prepare_partial_update_states(uint32_t segment_id, const RowsetUpdateStateParams& params,
+                                          int64_t base_version, bool need_lock);
 
     Status _prepare_auto_increment_partial_update_states(uint32_t segment_id, const RowsetUpdateStateParams& params,
-                                                         bool need_lock);
+                                                         int64_t base_version, bool need_lock);
 
     // Widen the merged columns of segment |segment_id| to one value per row of the SOURCE segment, which
     // is what the rewriters demand and what a cross publish's narrowed publish iterator does not give.
     // A no-op on every tablet that was never resharded -- see the definition.
     //
-
-    // resolve conflict when publish transaction
-    Status _resolve_conflict(uint32_t segment_id, const RowsetUpdateStateParams& params, int64_t base_version);
-
-    Status _resolve_conflict_partial_update(const RowsetUpdateStateParams& params,
-                                            const std::vector<uint64_t>& new_rss_rowids,
-                                            std::vector<uint32_t>& read_column_ids, uint32_t segment_id,
-                                            size_t& total_conflicts);
-
-    Status _resolve_conflict_auto_increment(const RowsetUpdateStateParams& params,
-                                            const std::vector<uint64_t>& new_rss_rowids, uint32_t segment_id,
-                                            size_t& total_conflicts);
 
     // Flexible partial update in row mode: merges the update file of segment |segment_id| into the current
     // values of |value_column_ids| (already in the partial update state) through each row's column set,
@@ -230,8 +219,6 @@ private:
                                      const std::shared_ptr<FlatJsonConfig>& flat_json_config,
                                      const std::vector<ColumnId>& value_column_ids,
                                      RewriteVectorIndexOptions vector_index_opts, SegmentFileInfo* file_info);
-
-    void _reset();
 
     // one for each segment file
     // Built once per rowset by prepare(); nullptr unless this is a SPLIT child cross-publishing a
@@ -243,9 +230,6 @@ private:
     MutableColumns _deletes;
     std::atomic<size_t> _memory_usage{0};
     int64_t _tablet_id = 0;
-    // Because we can load partial segments when preload, so need vector to track their version.
-    std::vector<int64_t> _base_versions;
-    int64_t _schema_version = 0;
 
     // TODO: dump to disk if memory usage is too large
     std::vector<PartialUpdateState> _partial_update_states;
