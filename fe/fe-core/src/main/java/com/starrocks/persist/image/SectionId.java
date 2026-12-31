@@ -36,11 +36,17 @@ public class SectionId {
     public static final SectionId CATALOG_RECYCLE_BIN_PARTITION = new SectionId(42, "CATALOG_RECYCLE_BIN_PARTITION");
     public static final SectionId CATALOG_RECYCLE_BIN_INDEX = new SectionId(43, "CATALOG_RECYCLE_BIN_INDEX");
     public static final SectionId RESOURCE_MGR = new SectionId(60, "RESOURCE_MGR");
+    public static final SectionId GLOBAL_TRANSACTION_MGR = new SectionId(90, "GLOBAL_TRANSACTION_MGR");
     public static final SectionId COLOCATE_TABLE_INDEX = new SectionId(100, "COLOCATE_TABLE_INDEX");
+    public static final SectionId DELETE_MGR = new SectionId(150, "DELETE_MGR");
     public static final SectionId CATALOG_MGR = new SectionId(210, "CATALOG_MGR");
+    public static final SectionId INSERT_OVERWRITE_JOB = new SectionId(220, "INSERT_OVERWRITE_JOB");
+    public static final SectionId INSERT_OVERWRITE_TABLE_JOBS = new SectionId(221, "INSERT_OVERWRITE_TABLE_JOBS");
+    public static final SectionId COMPACTION_MGR = new SectionId(230, "COMPACTION_MGR");
     public static final SectionId GLOBAL_FUNCTION_MGR = new SectionId(260, "GLOBAL_FUNCTION_MGR");
     public static final SectionId DICTIONARY_MGR = new SectionId(280, "DICTIONARY_MGR");
     public static final SectionId DICTIONARY_NAME = new SectionId(281, "DICTIONARY_NAME");
+    public static final SectionId GTID_GENERATOR = new SectionId(400, "GTID_GENERATOR");
 
     private final int value;
     private final String name;

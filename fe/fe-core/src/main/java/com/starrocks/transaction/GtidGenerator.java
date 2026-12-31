@@ -16,7 +16,17 @@ package com.starrocks.transaction;
 
 import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.common.Pair;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
+import com.starrocks.persist.proto.GtidGeneratorPB;
 import com.starrocks.server.GlobalStateMgr;
+
+import java.io.IOException;
+import java.util.List;
 
 public class GtidGenerator {
     // |-- 1bit --|-- 42bit --|-- 8bit --|-- 13bit --|
@@ -84,5 +94,22 @@ public class GtidGenerator {
     protected long timeGen() {
         return System.currentTimeMillis();
     }
-}
 
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.GTID_GENERATOR)) {
+            // This branch has no batch reservation; persist the last issued GTID as the consumed bound.
+            writer.writeManager(GtidGeneratorPB.newBuilder().setBatchEndGtid(lastGtid()).build());
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(Pair.create(SectionId.GTID_GENERATOR, this::load));
+    }
+
+    private void load(SectionReader reader) throws IOException {
+        GtidGeneratorPB state = reader.readManager(GtidGeneratorPB.parser());
+        if (state.hasBatchEndGtid()) {
+            setLastGtid(state.getBatchEndGtid());
+        }
+    }
+}
