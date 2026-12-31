@@ -34,11 +34,8 @@ class ExprContext;
 class Expr;
 class TExpr;
 class SlotDescriptor;
-<<<<<<< HEAD:be/src/runtime/global_dict/parser.h
 class DictMappingExpr;
-=======
 class TupleDescriptor;
->>>>>>> e4644bd ([BugFix] Rewrite a scan tuple's decoded slots once (#88218)):be/src/compute_env/global_dict/parser.h
 
 struct DictOptimizeContext {
     bool could_apply_dict_optimize = false;

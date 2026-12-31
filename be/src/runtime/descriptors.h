@@ -37,18 +37,9 @@
 #include <google/protobuf/repeated_field.h>
 #include <google/protobuf/stubs/common.h>
 
-<<<<<<< HEAD
+#include <mutex>
 #include <ostream>
 #include <shared_mutex>
-=======
-#include <cstdint>
-#include <memory_resource>
-#include <mutex>
-#include <optional>
-#include <ranges>
-#include <string>
-#include <string_view>
->>>>>>> e4644bd ([BugFix] Rewrite a scan tuple's decoded slots once (#88218))
 #include <unordered_map>
 #include <vector>
 
