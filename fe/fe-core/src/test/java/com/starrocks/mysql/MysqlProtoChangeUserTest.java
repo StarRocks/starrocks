@@ -14,7 +14,6 @@
 
 package com.starrocks.mysql;
 
-import com.starrocks.authentication.AuthCredentials;
 import com.starrocks.authentication.AuthenticationException;
 import com.starrocks.authentication.AuthenticationHandler;
 import com.starrocks.authentication.AuthenticationMgr;
@@ -22,11 +21,7 @@ import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.MockedLocalMetaStore;
 import com.starrocks.authorization.RBACMockedMetadataMgr;
 import com.starrocks.common.ErrorCode;
-<<<<<<< HEAD
 import com.starrocks.persist.EditLog;
-=======
-import com.starrocks.mysql.privilege.AuthPlugin;
->>>>>>> 8658f33 ([BugFix] Fix failed COM_CHANGE_USER returning OK and sending duplicate replies (#88890))
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.server.GlobalStateMgr;
@@ -39,11 +34,7 @@ import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
-<<<<<<< HEAD
-=======
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
->>>>>>> 8658f33 ([BugFix] Fix failed COM_CHANGE_USER returning OK and sending duplicate replies (#88890))
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -70,16 +61,13 @@ public class MysqlProtoChangeUserTest {
 
     @BeforeEach
     public void setUp() throws Exception {
-<<<<<<< HEAD
         // Mock EditLog to prevent NullPointerException
         EditLog editLog = spy(new EditLog(null));
         doNothing().when(editLog).logEdit(anyShort(), any());
         GlobalStateMgr.getCurrentState().setEditLog(editLog);
-        
-=======
+
         sendAndFlushCount = 0;
 
->>>>>>> 8658f33 ([BugFix] Fix failed COM_CHANGE_USER returning OK and sending duplicate replies (#88890))
         // Initialize test context
         context = UtFrameUtils.initCtxForNewPrivilege(UserIdentity.ROOT);
         context.setQualifiedUser("root");
@@ -215,21 +203,22 @@ public class MysqlProtoChangeUserTest {
 
     @Test
     public void testChangeUserAuthExceptionWithoutErrorCodeFallsBackToAuthFail() throws IOException {
-        MysqlSerializer serializer = MysqlSerializer.newInstance();
-        serializer.writeInt1(MysqlCommand.COM_CHANGE_USER.getCommandCode());
-        serializer.writeNulTerminateString("user1");
-        // Empty payload under OIDC plugin causes handshakeCredentials() to throw AuthenticationException without ErrorCode
-        serializer.writeInt1(0);
-        serializer.writeInt1(0);
-        serializer.writeInt2(33);
-        serializer.writeNulTerminateString(AuthPlugin.Client.AUTHENTICATION_OPENID_CONNECT_CLIENT.toString());
+        // This branch authenticates directly without handshakeCredentials().
+        new MockUp<AuthenticationHandler>() {
+            @Mock
+            public UserIdentity authenticate(ConnectContext ctx, String user, String remoteHost, byte[] authResponse)
+                    throws AuthenticationException {
+                throw new AuthenticationException("Authentication failed without error code");
+            }
+        };
 
-        boolean result = MysqlProto.changeUser(context, serializer.toByteBuffer());
+        ByteBuffer changeUserPacket = createChangeUserPacket("user1", "password1", null);
+        boolean result = MysqlProto.changeUser(context, changeUserPacket);
 
         Assertions.assertFalse(result);
         Assertions.assertTrue(context.getState().isError());
         Assertions.assertEquals(ErrorCode.ERR_AUTHENTICATION_FAIL, context.getState().getErrorCode());
-        Assertions.assertEquals("Malformed JWT", context.getState().getErrorMessage());
+        Assertions.assertEquals("Authentication failed without error code", context.getState().getErrorMessage());
         Assertions.assertEquals(0, sendAndFlushCount);
         Assertions.assertEquals("root", context.getQualifiedUser());
         Assertions.assertEquals(UserIdentity.ROOT, context.getCurrentUserIdentity());
@@ -242,7 +231,8 @@ public class MysqlProtoChangeUserTest {
 
         new MockUp<AuthenticationHandler>() {
             @Mock
-            public UserIdentity authenticate(ConnectContext ctx, AuthCredentials cred) throws AuthenticationException {
+            public UserIdentity authenticate(ConnectContext ctx, String user, String remoteHost, byte[] authResponse)
+                    throws AuthenticationException {
                 ctx.setQualifiedUser("user1");
                 ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("user1", "%"));
                 ctx.setCurrentRoleIds(Set.of(99L));

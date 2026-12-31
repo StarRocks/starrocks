@@ -41,6 +41,7 @@ import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.common.Config;
+import com.starrocks.common.ErrorCode;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -54,6 +55,8 @@ import com.starrocks.mysql.MysqlEofPacket;
 import com.starrocks.mysql.MysqlErrPacket;
 import com.starrocks.mysql.MysqlOkPacket;
 import com.starrocks.mysql.MysqlPackageDecoder;
+import com.starrocks.mysql.MysqlPassword;
+import com.starrocks.mysql.MysqlProto;
 import com.starrocks.mysql.MysqlSerializer;
 import com.starrocks.mysql.RequestPackage;
 import com.starrocks.plugin.AuditEvent;
@@ -61,11 +64,7 @@ import com.starrocks.plugin.AuditEvent.AuditEventBuilder;
 import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
-<<<<<<< HEAD
-=======
-import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.ExecuteEnv;
->>>>>>> 8658f33 ([BugFix] Fix failed COM_CHANGE_USER returning OK and sending duplicate replies (#88890))
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectProcessor;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.DDLTestBase;
@@ -579,8 +578,6 @@ public class ConnectProcessorTest extends DDLTestBase {
         ctx.setDatabase("testDb1");
         ctx.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
         ctx.getSerializer().setCapability(MysqlCapability.DEFAULT_CAPABILITY);
-        ctx.getAccessControlContext().setAuthenticationProvider(
-                new PlainPasswordAuthenticationProvider(MysqlPassword.EMPTY_PASSWORD));
         return ctx;
     }
 
@@ -593,7 +590,6 @@ public class ConnectProcessorTest extends DDLTestBase {
             MysqlChannel channel = mockChannel(payload);
             Mockito.when(channel.getRemoteIp()).thenReturn("127.0.0.1");
             ConnectContext ctx = createRealChangeUserContext(channel, originalUser);
-            ctx.addWarning(new QueryWarning("Warning", "1265", "previous session warning"));
             ctx.setThreadLocalInfo();
             try {
                 ConnectProcessor processor = new ConnectProcessor(ctx);
@@ -614,11 +610,6 @@ public class ConnectProcessorTest extends DDLTestBase {
                 Assertions.assertEquals(originalUser, ctx.getCurrentUserIdentity());
                 Assertions.assertEquals("testDb1", ctx.getDatabase());
                 Assertions.assertFalse(ctx.isKilled());
-                Assertions.assertEquals(1, ctx.getWarnings().size());
-                Assertions.assertEquals("Error", ctx.getWarnings().get(0).getLevel());
-                Assertions.assertEquals(String.valueOf(ErrorCode.ERR_AUTHENTICATION_FAIL.getCode()),
-                        ctx.getWarnings().get(0).getCode());
-                Assertions.assertEquals(ctx.getState().getErrorMessage(), ctx.getWarnings().get(0).getMessage());
 
                 // Follow-up command on the same connection stays in sync and sends one OK packet.
                 Mockito.clearInvocations(channel);
@@ -734,80 +725,6 @@ public class ConnectProcessorTest extends DDLTestBase {
         Assertions.assertFalse(myContext.isKilled());
     }
 
-<<<<<<< HEAD
-=======
-    // A pooled connection handed back out must not expose the previous unit of work's diagnostics:
-    // statements that preserve the diagnostics area (SHOW, SET, transaction control) would
-    // otherwise let the next user read them.
-    @Test
-    public void testResetConnectionClearsSessionWarnings() throws IOException {
-        ConnectContext ctx = initMockContext(mockChannel(resetConnectionPacket), GlobalStateMgr.getCurrentState());
-        ctx.addWarning(new QueryWarning("Error", "1064", "leftover error from the previous session"));
-
-        ConnectProcessor processor = new ConnectProcessor(ctx);
-        processor.processOnce();
-
-        Assertions.assertEquals(MysqlCommand.COM_RESET_CONNECTION, myContext.getCommand());
-        Assertions.assertTrue(ctx.getWarnings().isEmpty());
-    }
-
-    // COM_CHANGE_USER re-authenticates a different user on the same ConnectContext
-    // (MysqlProto.changeUser mutates it in place) and then falls through to the reset path, so the
-    // previous user's error text and load tracking URL must not survive into the new user's session.
-    // changeUserPacket cannot authenticate against the test catalog, so stub a successful
-    // change-user to reach handleResetConnection.
-    @Test
-    public void testChangeUserClearsSessionWarnings() throws IOException {
-        new MockUp<MysqlProto>() {
-            @Mock
-            public boolean changeUser(ConnectContext context, ByteBuffer buffer) {
-                return true;
-            }
-        };
-
-        ConnectContext ctx = initMockContext(mockChannel(changeUserPacket), GlobalStateMgr.getCurrentState());
-        ctx.addWarning(new QueryWarning("Warning", "1265",
-                "1 row(s) filtered or substituted to NULL during load; "
-                        + "tracking_url=http://127.0.0.1:8040/api/_load_error_log?file=previous_user"));
-
-        ConnectProcessor processor = new ConnectProcessor(ctx);
-        processor.processOnce();
-
-        Assertions.assertEquals(MysqlCommand.COM_CHANGE_USER, myContext.getCommand());
-        Assertions.assertTrue(myContext.getState().toResponsePacket() instanceof MysqlOkPacket);
-        Assertions.assertTrue(ctx.getWarnings().isEmpty());
-    }
-
-    // A rejected COM_CHANGE_USER leaves the error on ctx.getState() for finalizeCommand() to send
-    // and returns before resetConnectionSession() runs, so the error the client receives has to be
-    // recorded on the way out of handleChangeUser.
-    @Test
-    public void testChangeUserFailureReplacesSessionWarnings() throws IOException {
-        new MockUp<MysqlProto>() {
-            @Mock
-            public boolean changeUser(ConnectContext context, ByteBuffer buffer) {
-                // Mirrors the real rejection paths: MysqlProto leaves the error on the state.
-                context.getState().setError("Unknown database(no_such_db)");
-                return false;
-            }
-        };
-
-        MysqlChannel channel = mockChannel(changeUserPacket);
-        ConnectContext ctx = initMockContext(channel, GlobalStateMgr.getCurrentState());
-        ctx.addWarning(new QueryWarning("Warning", "1265", "left over from the previous statement"));
-
-        ConnectProcessor processor = new ConnectProcessor(ctx);
-        processor.processOnce();
-
-        Assertions.assertTrue(ctx.getState().isError());
-        Assertions.assertEquals(1, ctx.getWarnings().size());
-        QueryWarning diagnostic = ctx.getWarnings().get(0);
-        Assertions.assertEquals("Error", diagnostic.getLevel());
-        Assertions.assertEquals(ctx.getState().getErrorMessage(), diagnostic.getMessage());
-        Mockito.verify(channel, Mockito.times(1)).sendAndFlush(Mockito.any(ByteBuffer.class));
-    }
-
->>>>>>> 8658f33 ([BugFix] Fix failed COM_CHANGE_USER returning OK and sending duplicate replies (#88890))
     @Test
     public void testPing() throws IOException {
         ConnectContext ctx = initMockContext(mockChannel(pingPacket), GlobalStateMgr.getCurrentState());
