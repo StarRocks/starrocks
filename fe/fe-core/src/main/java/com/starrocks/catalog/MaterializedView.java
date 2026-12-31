@@ -3695,20 +3695,6 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         this.defineQueryParseNode = null;
     }
 
-    public synchronized ParseNode initDefineQueryParseNode() {
-        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
-        if (db == null) {
-            return null;
-        }
-<<<<<<< HEAD
-        ParseNode defineQueryParseNode = null;
-        ConnectContext connectContext = ConnectContext.buildInner();
-        connectContext.setOnlyReadIcebergCache(true);
-        if (!Strings.isNullOrEmpty(originalViewDefineSql)) {
-=======
-        return MVDefinitionAnalysis.derive(this, () -> parseDefineQuery(db));
-    }
-
     // CREATE rejects the TABLET and REPLICA clauses now. A materialized view created before that reads the whole table:
     // only its original definition has the clause, the rendered one (viewDefineSql) does not and is used instead.
     private boolean originalDefinitionHasTabletClause() {
@@ -3733,14 +3719,15 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         return false;
     }
 
-    private ParseNode parseDefineQuery(Database db) {
+    public synchronized ParseNode initDefineQueryParseNode() {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
+        if (db == null) {
+            return null;
+        }
         ParseNode defineQueryParseNode = null;
         ConnectContext connectContext = ConnectContext.buildInner();
         connectContext.setOnlyReadIcebergCache(true);
-        // The definition is StarRocks SQL, whatever dialect is set globally.
-        connectContext.getSessionVariable().setSqlDialect("StarRocks");
         if (!Strings.isNullOrEmpty(originalViewDefineSql) && !originalDefinitionHasTabletClause()) {
->>>>>>> 328fa4599b3 ([BugFix][RB-2998] Keep the TABLET and REPLICA clauses in view definitions (#75305))
             try {
                 String currentDBName = Strings.isNullOrEmpty(originalDBName) ? db.getOriginName() : originalDBName;
                 connectContext.setDatabase(currentDBName);

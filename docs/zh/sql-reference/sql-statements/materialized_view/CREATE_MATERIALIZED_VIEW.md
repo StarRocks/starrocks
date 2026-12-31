@@ -492,13 +492,8 @@ ALTER MATERIALIZED VIEW <mv_name> SET ("bloom_filter_columns" = "");
 
 创建异步物化视图的查询语句，其结果即为异步物化视图中的数据。从 v3.1.6 版本开始，StarRocks 支持使用 Common Table Expression (CTE) 创建异步物化视图。
 
-<<<<<<< StarRocks
-=======
-查询语句不能指定读取某张表的哪些分区、Tablet 或副本，即表名后不能带 `PARTITION (...)`、`TEMPORARY PARTITION (...)`、`TABLET (...)` 或 `REPLICA (...)`。查询语句引用的视图同样受此限制。如果只需要物化基表的部分数据，请使用 WHERE 子句对分区列进行过滤，例如 `WHERE dt >= '2026-01-01'`。
+查询语句不能指定读取某张表的哪些 Tablet 或副本，即表名后不能带 `TABLET (...)` 或 `REPLICA (...)`。查询语句引用的视图同样受此限制。如果只需要物化基表的部分数据，请使用 WHERE 子句进行过滤。
 
-对于查询语句中带有 `PARTITION` 或 `TEMPORARY PARTITION` 子句的已有异步物化视图，您仍然可以刷新和直接查询，但它不会用于查询自动改写。如需将其用于查询改写，请使用 WHERE 子句重新创建该物化视图。
-
->>>>>>> celerdata-enterprise
 ### 查询异步物化视图
 
 异步物化视图本质是一张实体表。您可以将其作为普通表进行任何**除直接导入数据**以外的操作。

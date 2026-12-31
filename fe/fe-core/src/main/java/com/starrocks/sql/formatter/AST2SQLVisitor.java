@@ -383,31 +383,6 @@ public class AST2SQLVisitor extends AST2StringVisitor {
         return sqlBuilder.toString();
     }
 
-<<<<<<< HEAD
-=======
-    /**
-     * A DELETE with its hints, table, PARTITION, TABLET and WHERE, in the order its grammar takes them. The audit log,
-     * the query history and the profile record this SQL for a DELETE sent along with other statements, and its digest
-     * form for any DELETE once SQL is desensitized in logs; the SQL digest is computed from that form too. PARTITION is
-     * written as for a table in a FROM clause. Tablet ids stay in the digest form, as partition names do: they name
-     * what the DELETE deletes from. USING, WITH and an Iceberg branch (FOR VERSION AS OF) are not written.
-     */
-    @Override
-    public String visitDeleteStatement(DeleteStmt delete, Void context) {
-        StringBuilder sb = new StringBuilder("DELETE ");
-        if (options.isEnableHints() && delete.getHintNodes() != null) {
-            sb.append(extractHintStr(delete.getHintNodes()));
-        }
-        sb.append("FROM ").append(TableName.fromTableRef(delete.getTableRef()).toSql());
-        sb.append(partitionClause(delete.getPartitionNames()));
-        sb.append(idListClause("TABLET", delete.getTabletIds()));
-        if (delete.getWherePredicate() != null) {
-            sb.append(" WHERE ").append(visit(delete.getWherePredicate()));
-        }
-        return sb.toString();
-    }
-
->>>>>>> 328fa4599b3 ([BugFix][RB-2998] Keep the TABLET and REPLICA clauses in view definitions (#75305))
     @Override
     public String visitSubqueryRelation(SubqueryRelation node, Void context) {
         StringBuilder sqlBuilder = new StringBuilder("(" + visit(node.getQueryStatement()) + ")");
@@ -463,7 +438,6 @@ public class AST2SQLVisitor extends AST2StringVisitor {
             sqlBuilder.append(" ").append(buildQueryPeriod(node.getQueryPeriod()));
         }
 
-<<<<<<< HEAD
         if (node.getPartitionNames() != null) {
             List<String> partitionNames = node.getPartitionNames().getPartitionNames();
             if (partitionNames != null && !partitionNames.isEmpty()) {
@@ -478,12 +452,10 @@ public class AST2SQLVisitor extends AST2StringVisitor {
                 sqlBuilder.append(")");
             }
         }
-=======
-        sqlBuilder.append(partitionClause(node.getPartitionNames()));
+
         // Without these, a view would store a definition that reads the whole table.
         sqlBuilder.append(idListClause("TABLET", node.getTabletIds()));
         sqlBuilder.append(idListClause("REPLICA", node.getReplicaIds()));
->>>>>>> 328fa4599b3 ([BugFix][RB-2998] Keep the TABLET and REPLICA clauses in view definitions (#75305))
 
         for (TableRelation.TableHint hint : CollectionUtils.emptyIfNull(node.getTableHints())) {
             sqlBuilder.append(" [");
@@ -503,8 +475,6 @@ public class AST2SQLVisitor extends AST2StringVisitor {
         return sqlBuilder.toString();
     }
 
-<<<<<<< HEAD
-=======
     private static String idListClause(String keyword, List<Long> ids) {
         if (CollectionUtils.isEmpty(ids)) {
             return "";
@@ -512,56 +482,6 @@ public class AST2SQLVisitor extends AST2StringVisitor {
         return " " + keyword + " (" + ids.stream().map(String::valueOf).collect(Collectors.joining(", ")) + ")";
     }
 
-    /**
-     * The PARTITION clause of a table in a FROM clause or of a DELETE, led by a space, or "" without one. Temporary and
-     * formal partitions are separate namespaces, so dropping the qualifier does not merely lose formatting: it names a
-     * different partition.
-     */
-    private static String partitionClause(PartitionRef partitionRef) {
-        if (partitionRef == null || CollectionUtils.isEmpty(partitionRef.getPartitionNames())) {
-            return "";
-        }
-        return (partitionRef.isTemp() ? " TEMPORARY" : "") + " PARTITION ("
-                + partitionRef.getPartitionNames().stream().map(AST2SQLVisitor::quote).collect(Collectors.joining(", "))
-                + ")";
-    }
-
-    /** {@code <Type>} as written after a relation name, or "" for a relation written without one. */
-    public static String formatTypeSuffix(String typeSuffix) {
-        return typeSuffix == null ? "" : "<" + ParseUtil.backquote(typeSuffix) + ">";
-    }
-
-    /** An object of a contextbase written in full: its catalog, contextbase and name, and its Type if it has one. */
-    public static String formatContextObject(TableRelation object) {
-        return formatTableName(object.getName(), true) + formatTypeSuffix(object.getTypeSuffix());
-    }
-
-    /** The name a relation is written with; a subclass may rename it without rewriting its alias or modifiers. */
-    protected String renderTableName(TableRelation relation) {
-        return relation.getName().toSql();
-    }
-
-    /** The qualifier of a qualified star; a subclass may rename the relation it refers to. */
-    protected String renderStarQualifier(TableName name) {
-        return name.toString();
-    }
-
-    @Override
-    protected String renderPivotIdentifier(String identifier) {
-        return renderIdentifier(identifier);
-    }
-
-    @Override
-    protected String renderPivotAggregationExpression(PivotAggregation aggregation) {
-        return legacyExprToSqlOr(aggregation.getFunctionCallExpr(), () -> visit(aggregation.getFunctionCallExpr()));
-    }
-
-    /** The normalized table-function name; a subclass may write the name as parsed instead. */
-    protected String renderTableFunctionName(TableFunctionRelation relation) {
-        return relation.getFunctionName().toString();
-    }
-
->>>>>>> 328fa4599b3 ([BugFix][RB-2998] Keep the TABLET and REPLICA clauses in view definitions (#75305))
     @Override
     public String visitTableFunction(TableFunctionRelation node, Void scope) {
         StringBuilder sqlBuilder = new StringBuilder();

@@ -495,13 +495,8 @@ Properties of the asynchronous materialized view. You can modify the properties 
 
 The query statement to create the asynchronous materialized view. From v3.1.6 onwards, StarRocks supports creating asynchronous materialized views with Common Table Expression (CTE).
 
-<<<<<<< StarRocks
-=======
-The query statement cannot name the partitions, tablets, or replicas to read from a table, that is, a table in it cannot be followed by `PARTITION (...)`, `TEMPORARY PARTITION (...)`, `TABLET (...)`, or `REPLICA (...)`. This also applies to the views that the query statement reads. To materialize only a part of a base table, filter the rows with a WHERE clause on the partitioning column, for example, `WHERE dt >= '2026-01-01'`.
+The query statement cannot name the tablets or replicas to read from a table, that is, a table in it cannot be followed by `TABLET (...)` or `REPLICA (...)`. This also applies to the views that the query statement reads. To materialize only a part of a base table, filter the rows with a WHERE clause.
 
-An existing asynchronous materialized view whose query statement has a `PARTITION` or `TEMPORARY PARTITION` clause can still be refreshed and queried directly, but it is not used for automatic query rewrite. To use it for query rewrite, recreate it with a WHERE clause.
-
->>>>>>> celerdata-enterprise
 ### Query an asynchronous materialized view
 
 An asynchronous materialized view is a physical table. You can operate it as any regular table **except that you cannot directly load data into an asynchronous materialized view**.
