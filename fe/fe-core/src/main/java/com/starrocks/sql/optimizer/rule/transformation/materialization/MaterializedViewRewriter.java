@@ -1345,30 +1345,35 @@ public class MaterializedViewRewriter implements IMaterializedViewRewriter {
                 return null;
             }
             if (!compensationPredicate.isTrue()) {
-                // NOTE: Keep mv's original predicates which have been already rewritten.
-                ScalarOperator finalCompensationPredicate = compensationPredicate;
-                if (mvScanOptExpression.getOp().getPredicate() != null) {
-                    finalCompensationPredicate = Utils.compoundAnd(finalCompensationPredicate,
-                            mvScanOptExpression.getOp().getPredicate());
-                }
-                final Operator.Builder newScanOpBuilder = OperatorBuilderFactory.build(mvScanOptExpression.getOp());
-                newScanOpBuilder.withOperator(mvScanOptExpression.getOp());
-                mvScanOptExpression = OptExpression.create(newScanOpBuilder.build(), mvScanOptExpression.getInputs());
-
-                ScalarOperator normalizedPredicate = normalizePredicate(finalCompensationPredicate);
-                // Canonize predicates to make uts more stable.
-                if (optimizerContext.getSessionVariable().getQueryDebugOptions().isEnableNormalizePredicateAfterMVRewrite()) {
-                    normalizedPredicate = MvUtils.canonizePredicateForRewrite(queryMaterializationContext, normalizedPredicate);
-                }
-                mvScanOptExpression = MvUtils.addExtraPredicate(mvScanOptExpression, normalizedPredicate);
-
-                mvScanOptExpression.setLogicalProperty(null);
-                deriveLogicalProperty(mvScanOptExpression);
+                mvScanOptExpression = addCompensationPredicate(mvScanOptExpression, compensationPredicate);
             }
 
             // add projection
             return viewBasedRewrite(rewriteContext, mvScanOptExpression);
         }
+    }
+
+    private OptExpression addCompensationPredicate(OptExpression mvScanOptExpression, ScalarOperator compensationPredicate) {
+        // NOTE: Keep mv's original predicates which have been already rewritten.
+        ScalarOperator finalCompensationPredicate = compensationPredicate;
+        if (mvScanOptExpression.getOp().getPredicate() != null) {
+            finalCompensationPredicate = Utils.compoundAnd(finalCompensationPredicate,
+                    mvScanOptExpression.getOp().getPredicate());
+        }
+        final Operator.Builder newScanOpBuilder = OperatorBuilderFactory.build(mvScanOptExpression.getOp());
+        newScanOpBuilder.withOperator(mvScanOptExpression.getOp());
+        OptExpression result = OptExpression.create(newScanOpBuilder.build(), mvScanOptExpression.getInputs());
+
+        ScalarOperator normalizedPredicate = normalizePredicate(finalCompensationPredicate);
+        // Canonize predicates to make uts more stable.
+        if (optimizerContext.getSessionVariable().getQueryDebugOptions().isEnableNormalizePredicateAfterMVRewrite()) {
+            normalizedPredicate = MvUtils.canonizePredicateForRewrite(queryMaterializationContext, normalizedPredicate);
+        }
+        result = MvUtils.addExtraPredicate(result, normalizedPredicate);
+
+        result.setLogicalProperty(null);
+        deriveLogicalProperty(result);
+        return result;
     }
 
     private ScalarOperator normalizePredicate(ScalarOperator predicate) {
@@ -1808,8 +1813,19 @@ public class MaterializedViewRewriter implements IMaterializedViewRewriter {
         }
         final Map<ColumnRefOperator, ScalarOperator> mvColumnRefToScalarOp = rewriteContext.getMVColumnRefToScalarOp();
         // return directly if it is not transparent rewrite
-        final OptExpression mvScanOptExpression = buildMVScanOptExpression(materializationContext,
+        OptExpression mvScanOptExpression = buildMVScanOptExpression(materializationContext,
                 rewriteContext, columnRewriter, mvColumnRefToScalarOp);
+        // If the join types differ, the mv has rows that the query's join does not return, for example the rows of a left
+        // join without a match when the query has an inner join.
+        final ScalarOperator joinDerivePredicate = addJoinDerivePredicate(rewriteContext, columnRewriter,
+                mvColumnRefToScalarOp, ConstantOperator.TRUE);
+        if (joinDerivePredicate == null) {
+            logMVRewrite(mvRewriteContext, "Rewrite union failed: cannot compensate the join type of mv");
+            return null;
+        }
+        if (mvScanOptExpression != null && !joinDerivePredicate.isTrue()) {
+            mvScanOptExpression = addCompensationPredicate(mvScanOptExpression, joinDerivePredicate);
+        }
         return doUnionRewrite(rewriteContext, mvScanOptExpression);
     }
 
