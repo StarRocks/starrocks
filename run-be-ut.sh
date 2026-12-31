@@ -65,8 +65,8 @@ Usage: $0 <options>
      --without-connector-elasticsearch
                                     build without the Elasticsearch connector
      --without-connector-jdbc       build without the JDBC connector
-     --with-connector-kudu          build with Kudu support (default)
-     --without-connector-kudu       build without Kudu support
+     --with-connector-kudu          build with Kudu support
+     --without-connector-kudu       build without Kudu support (default)
      --without-connector-mysql
                                     build without the MySQL connector
      --with-connector-lance         build the Lance Rust connector (disabled by default)
@@ -184,7 +184,7 @@ WITH_GCOV=OFF
 WITH_CONNECTOR_BENCHMARK=ON
 WITH_CONNECTOR_ELASTICSEARCH=ON
 WITH_CONNECTOR_JDBC=ON
-WITH_CONNECTOR_KUDU=ON
+WITH_CONNECTOR_KUDU=OFF
 WITH_CONNECTOR_MYSQL=ON
 WITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE:-OFF}
 if starrocks_is_darwin; then

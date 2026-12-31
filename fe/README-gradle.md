@@ -45,18 +45,18 @@ This repository still ships a Maven build, but you can use the included Gradle s
 
 ## Optional Kudu support
 
-Kudu is enabled by default. To omit `kudu-client` from the FE runtime libraries,
+Kudu is disabled by default. To include `kudu-client` in the FE runtime libraries,
 use the same dependency scope property as Maven:
 
 ```sh
-./gradlew :fe-server:build -x test -Pkudu.dependency.scope=provided
+./gradlew :fe-server:build -x test -Pkudu.dependency.scope=compile
 ```
 
-The client remains available for compiling FE and running its tests. Kudu table,
+Without it, the client remains available for compiling FE and running its tests. Kudu table,
 operator, and planner classes remain in the FE core JAR. Runtime metadata access
 reports that Kudu is unavailable, while other unified catalog formats still work.
 The `copyDependencies` task removes stale jars when switching settings without a
-clean build. Omit the property, or set it to `compile`, to include Kudu again.
+clean build. Omit the property, or set it to `provided`, to exclude Kudu again.
 
 Gradle builds FE only. Build BE with the matching `build.sh` option:
 `--without-connector-kudu` for `provided`, or `--with-connector-kudu` for `compile`.
