@@ -88,6 +88,7 @@ PARALLEL_TEST(ArrayColumnTest, test_byte_size) {
     // elements 1 with 12 + 3(null) bytes.
     // offset 1 with 4 bytes.
     ASSERT_EQ(19, column->byte_size(1, 1));
+    ASSERT_EQ(19, column->byte_size(1));
 }
 
 // NOLINTNEXTLINE

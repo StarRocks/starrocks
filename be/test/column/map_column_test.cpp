@@ -109,6 +109,7 @@ PARALLEL_TEST(MapColumnTest, test_byte_size) {
     // values 0 null with 3 bytes.
     // offset 0 with 4 bytes.
     ASSERT_EQ(34, column->byte_size(0, 1));
+    ASSERT_EQ(34, column->byte_size(0));
 
     // keys 1 data with 12 bytes.
     // keys 1 null with 3 bytes.
@@ -116,6 +117,7 @@ PARALLEL_TEST(MapColumnTest, test_byte_size) {
     // values 1 null with 3 bytes.
     // offset 1 with 4 bytes.
     ASSERT_EQ(34, column->byte_size(1, 1));
+    ASSERT_EQ(34, column->byte_size(1));
 }
 
 // NOLINTNEXTLINE

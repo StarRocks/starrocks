@@ -93,7 +93,8 @@ size_t MapColumn::byte_size(size_t from, size_t size) const {
 
 size_t MapColumn::byte_size(size_t idx) const {
     const auto offsets = _offsets->immutable_data();
-    return _keys->byte_size(offsets[idx], offsets[idx + 1]) + _values->byte_size(offsets[idx], offsets[idx + 1]) +
+    const size_t num_entries = offsets[idx + 1] - offsets[idx];
+    return _keys->byte_size(offsets[idx], num_entries) + _values->byte_size(offsets[idx], num_entries) +
            sizeof(offsets[idx]);
 }
 
