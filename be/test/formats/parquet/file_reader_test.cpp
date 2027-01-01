@@ -4801,6 +4801,9 @@ TEST_F(FileReaderTest, TestSplitTasksWithEmptyRowGroup) {
         ctx->options.enable_split_tasks = true;
         // one split task per row group
         ctx->options.connector_max_split_size = 1;
+        std::vector<ExprContext*> conjuncts;
+        TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        ParquetUTBase::setup_conjuncts_manager(conjuncts, nullptr, tuple_desc, _runtime_state, ctx);
         auto file_reader = _create_file_reader(path);
         ASSERT_OK(file_reader->init(ctx));
         // 4 non-empty row groups, the empty one is skipped
