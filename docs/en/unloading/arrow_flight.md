@@ -726,6 +726,57 @@ dtypes: int16(48), int32(19), int64(6), object(32)
 memory usage: 2.4 GB
 ```
 
+### Parallel result retrieval from multiple nodes
+
+By default, a query's result is gathered onto a single BE or CN node, and the `FlightInfo` returned to the client contains a single endpoint. For large result sets, that single node limits the read throughput. When the session variable `enable_arrow_flight_multi_endpoint` is set to `true`, StarRocks skips the final gather and returns one endpoint per result-producing node, so that a client can read the result shards from all of these nodes in parallel.
+
+:::important
+
+Parallel retrieval requires direct access from the client to the BE or CN nodes. Disable the Arrow Flight proxy with `SET GLOBAL arrow_flight_proxy_enabled = false;` (see [Configure Arrow Flight Proxy](#configure-arrow-flight-proxy-optional)). With the proxy enabled, which is the default, every endpoint points to the FE, so all shards still pass through one node.
+
+:::
+
+Enable it for a session, or for a single statement with a hint:
+
+```sql
+SET enable_arrow_flight_multi_endpoint = true;
+
+SELECT /*+ SET_VAR(enable_arrow_flight_multi_endpoint=true) */ * FROM my_table;
+```
+
+With the ADBC driver, read every partition returned by `adbc_execute_partitions`, and read them concurrently:
+
+```Python
+from concurrent.futures import ThreadPoolExecutor
+
+cursor = conn.cursor()
+cursor.execute("SET enable_arrow_flight_multi_endpoint = true")
+partitions, schema = cursor.adbc_execute_partitions(sql)
+
+def read_partition(partition):
+    c = conn.cursor()
+    c.adbc_read_partition(partition)
+    return c.fetchallarrow()
+
+with ThreadPoolExecutor(max_workers=len(partitions)) as pool:
+    tables = list(pool.map(read_partition, partitions))
+```
+
+The number of endpoints equals the number of result-producing fragment instances, which depends on the query plan and data layout:
+
+- Large scans and high-cardinality `GROUP BY` queries keep their results distributed and return multiple endpoints.
+- Queries that produce their result on a single node, such as a global `ORDER BY`, `LIMIT`, or an aggregation without `GROUP BY`, return a single endpoint. Enabling the variable has no effect on them.
+- Rows from different endpoints are returned in no particular order.
+
+In basic tests on large result sets, parallel retrieval increased the read throughput by roughly 2x to 4x compared with a single endpoint. The gain grows with the number of result-producing nodes. A single client process is itself a limit on how fast it can receive and decode data, so distributing the endpoints across several readers, for example across the workers of a Spark job, increases the total throughput further. Small results do not benefit.
+
+:::note
+
+- Read every endpoint returned by the query. The query keeps running on the nodes whose endpoints are not read, until `query_timeout` is reached.
+- Enable the variable only after all FE nodes are upgraded to a version that supports it. During a rolling upgrade, a query forwarded between FE nodes of different versions can return only one of the endpoints.
+
+:::
+
 ### Arrow Flight SQL JDBC Driver
 
 The Arrow Flight SQL protocol provides an open-source JDBC driver that is compatible with the standard JDBC interface. You can easily integrate it into various BI tools (such as Tableau, Power BI, DBeaver, etc.) to access the StarRocks database, just as you would with a traditional JDBC driver. A significant advantage of this driver is its support for high-speed data transfer based on Apache Arrow, which greatly improves the efficiency of query and data transmission. The usage is almost identical to that of a traditional MySQL JDBC driver. You only need to replace `jdbc:mysql` with `jdbc:arrow-flight-sql` in the connection URL to seamlessly switch. The query results are still returned in the standard `ResultSet` format, ensuring compatibility with existing JDBC processing logic.
