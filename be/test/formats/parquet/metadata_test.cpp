@@ -127,7 +127,7 @@ TEST(ApplicationVersion, Basics) {
     ASSERT_TRUE(version.HasCorrectStatistics(column_metadata, SortOrder::SIGNED));
     column_metadata.__set_type(tparquet::Type::BYTE_ARRAY);
     ASSERT_FALSE(version.HasCorrectStatistics(column_metadata, SortOrder::SIGNED));
-    ASSERT_TRUE(version1.HasCorrectStatistics(column_metadata, SortOrder::SIGNED));
+    ASSERT_FALSE(version1.HasCorrectStatistics(column_metadata, SortOrder::SIGNED));
     ASSERT_FALSE(version1.HasCorrectStatistics(column_metadata, SortOrder::UNSIGNED));
     column_metadata.__set_type(tparquet::Type::FIXED_LEN_BYTE_ARRAY);
     ASSERT_TRUE(version3.HasCorrectStatistics(column_metadata, SortOrder::SIGNED));
@@ -153,6 +153,40 @@ TEST(ApplicationVersion, Basics) {
     statistics.__set_max(std::string(reinterpret_cast<const char*>(&int_min), 4));
     column_metadata.__set_statistics(statistics);
     ASSERT_TRUE(version1.HasCorrectStatistics(column_metadata, SortOrder::UNSIGNED));
+}
+
+// Decimals are the BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY columns with SIGNED order. Old writers did not compare their
+// bytes as numbers, so min/max can only be used when they are equal.
+TEST(ApplicationVersion, LegacyBinaryDecimalStatistics) {
+    const std::string one("\x00\x64", 2);
+    const std::string two("\x00\xC8", 2);
+
+    auto trusted = [](const std::string& created_by, tparquet::Type::type type, const std::string& min,
+                      const std::string& max) {
+        tparquet::Statistics statistics;
+        statistics.__set_min(min);
+        statistics.__set_max(max);
+        tparquet::ColumnMetaData column_metadata;
+        column_metadata.__set_type(type);
+        column_metadata.__set_statistics(statistics);
+        return ApplicationVersion(created_by).HasCorrectStatistics(column_metadata, SortOrder::SIGNED);
+    };
+
+    for (auto type : {tparquet::Type::BYTE_ARRAY, tparquet::Type::FIXED_LEN_BYTE_ARRAY}) {
+        EXPECT_FALSE(trusted("parquet-mr version 1.8.2", type, one, two));
+        EXPECT_FALSE(trusted("parquet-mr version 1.9.0", type, one, two));
+        EXPECT_FALSE(trusted("parquet-cpp version 1.2.0", type, one, two));
+        EXPECT_TRUE(trusted("parquet-mr version 1.8.2", type, one, one));
+        // PARQUET-251: binary statistics can be corrupt before 1.8.0 even when they are equal.
+        EXPECT_FALSE(trusted("parquet-mr version 1.7.0", type, one, one));
+        // Fixed writers keep min/max pruning.
+        EXPECT_TRUE(trusted("parquet-mr version 1.10.0", type, one, two));
+        EXPECT_TRUE(trusted("parquet-cpp version 1.3.0", type, one, two));
+    }
+    // INT32 / INT64 decimals were always compared as numbers.
+    for (auto type : {tparquet::Type::INT32, tparquet::Type::INT64}) {
+        EXPECT_TRUE(trusted("parquet-mr version 1.8.2", type, one, two));
+    }
 }
 
 TEST(ApplicationVersion, Empty) {
