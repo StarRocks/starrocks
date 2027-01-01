@@ -2219,16 +2219,12 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                     throw new DdlException("Database has been dropped when creating table/mv/view");
                 }
 
-<<<<<<< HEAD
                 if (!db.registerTableUnlocked(table)) {
-=======
-                if (db.isTableExist(table)) {
                     // The table is deleted in the outer finally, after the lock is released, because for an OlapTable
                     // TabletTaskExecutor.deleteAllReplicas() can be slow due to batching and sleeping. For a lake
                     // table, the recycle bin deletes the shards later, in the background.
                     // See: https://github.com/StarRocks/starrocks/issues/85718
                     cleanupRejectedTable = true;
->>>>>>> e7580b8 ([BugFix] Clean up orphan tablets on concurrent CREATE TABLE IF NOT EXISTS (#85877))
                     if (!isSetIfNotExists) {
                         ErrorReport.reportDdlException(ErrorCode.ERR_CANT_CREATE_TABLE, table.getName(),
                                 "table already exists");
@@ -2237,12 +2233,8 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                     }
                     return;
                 }
-<<<<<<< HEAD
 
                 // NOTE: The table has been added to the database. From the journal record below onwards a
-=======
-                // NOTE: The table metadata has been prepared. From the journal record below onwards a
->>>>>>> e7580b8 ([BugFix] Clean up orphan tablets on concurrent CREATE TABLE IF NOT EXISTS (#85877))
                 // failure is no longer free -- it has to be rolled back, see rollbackJournaledCreate.
                 LOG.info("Successfully create table: {}-{}, in database: {}-{}",
                         table.getName(), table.getId(), db.getFullName(), db.getId());
