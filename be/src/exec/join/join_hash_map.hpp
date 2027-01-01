@@ -1676,6 +1676,7 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
     // With several keys, the index finds the build rows to be checked because of a NULL key.
     const auto& null_aware_key_index = _table_items->null_aware_key_index;
     auto& null_aware_key_state = _probe_state->null_aware_key_state;
+    const uint8_t* probe_nulls = _probe_state->null_array.has_value() ? _probe_state->null_array->data() : nullptr;
     // The other build rows with the same keys give the same result.
     const bool match_once = is_collision_free_and_unique || _table_items->only_null_aware_key_conjuncts;
 
@@ -1700,10 +1701,8 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
                 null_aware_key_state = {};
                 null_aware_key_state.owner = null_aware_key_index;
             }
-            null_aware_key_index->prepare_probe(
-                    *_probe_state->key_columns, _probe_state->probe_row_count,
-                    _probe_state->null_array.has_value() ? _probe_state->null_array->data() : nullptr,
-                    &null_aware_key_state);
+            null_aware_key_index->prepare_probe(*_probe_state->key_columns, _probe_state->probe_row_count, probe_nulls,
+                                                &null_aware_key_state);
         }
     }
 
@@ -1713,7 +1712,8 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
         if (null_aware_key_index != nullptr) {
             if (null_aware_key_state.active) {
                 if (_probe_state->cur_nullaware_build_index == 1) {
-                    null_aware_key_index->find_candidates(i, &null_aware_key_state);
+                    null_aware_key_index->find_candidates(*_probe_state->key_columns, probe_nulls, i,
+                                                          &null_aware_key_state);
                 }
                 const auto& candidates = null_aware_key_state.candidates;
                 for (size_t c = _probe_state->cur_nullaware_build_index; c <= candidates.size(); c++) {
@@ -1734,18 +1734,6 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
             for (size_t j = _probe_state->cur_nullaware_build_index; j < _table_items->row_count + 1; j++) {
                 MATCH_RIGHT_TABLE_ROWS()
                 RETURN_IF_CHUNK_FULL_FOR_NULLAWARE_OTHER_CONJUCTS()
-            }
-        } else if (!_table_items->build_key_nulls.empty()) {
-            // Several keys: build_key_nulls[j] tells whether any key of build row j is NULL. Pair the probe row with
-            // all of these rows, the other conjuncts of the join compare the remaining keys.
-            const auto& null_array = _table_items->build_key_nulls;
-            size_t j = _probe_state->cur_nullaware_build_index;
-            while (j < _table_items->row_count + 1) {
-                j = SIMD::find_nonzero(null_array, j);
-                if (j >= _table_items->row_count + 1) break;
-                MATCH_RIGHT_TABLE_ROWS()
-                RETURN_IF_CHUNK_FULL_FOR_NULLAWARE_OTHER_CONJUCTS()
-                ++j;
             }
         } else if (_table_items->key_columns[0]->is_nullable()) {
             // when left table col value not hits in hash table needs match all null value rows in right table

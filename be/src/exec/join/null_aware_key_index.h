@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
+#pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -28,82 +30,83 @@ struct JoinHashTableItems;
 
 // Finds the build rows that a null aware left anti join with several keys has to check because of a NULL key.
 //
-// (a, b) NOT IN (SELECT x, y ...): a pair of rows with a NULL key is a match if its other keys are equal, so neither row
-// can be found in the hash table of the join. Pairing such a row with all rows of the other side is right but quadratic.
-// Instead, the build rows are grouped by the set of their NULL keys, and each group is indexed by the keys that are not
-// NULL on both sides.
+// (a, b) NOT IN (SELECT x, y ...): NULL may be equal to anything, so (1, NULL) of the subquery also removes the outer
+// row (1, 1). The hash table of the join cannot find such pairs, because it compares all keys. There are two cases:
 //
-// The result is a superset: only hash values are compared, and some key types are not compared at all. The other
-// conjuncts of the join decide.
+// 1. The probe row has no NULL. All build rows with a NULL are in one hash table on all keys, with NULL as an ordinary
+//    value. If the build side has rows like (x, NULL) and (NULL, y), look up (1, NULL) and (NULL, 1) for (1, 1).
+//    This table is created together with the hash table of the join.
+// 2. The probe row has a NULL, like (3, NULL). It can match (3, anything), so another table without the second key is
+//    needed, with all build rows. Which keys are NULL is only known when the probe rows arrive, so such a table is
+//    created when it is needed for the first time.
 //
-// The index is shared by all probers of the hash table. Its parts are built when they are needed for the first time.
+// The result is a superset of the matching rows: only hash values are compared, and some key types are not compared at
+// all. The other conjuncts of the join decide.
 class NullAwareKeyIndex {
 public:
-    // Bit i stands for join key i.
+    // Bit i stands for join key i. Keys from 64 on are not compared.
     using KeyMask = uint64_t;
-    static constexpr size_t MAX_KEYS = 64;
 
-    // Build rows with the same values of the compared keys, chained by hash value.
-    struct HashIndex {
-        std::vector<uint32_t> first;
-        std::vector<uint32_t> next;
-        std::vector<uint32_t> rows;
-        std::vector<uint32_t> hashes;
-    };
-
-    struct Lookup {
-        KeyMask compared_keys = 0;
-        KeyMask build_nulls = 0;
-        // nullptr: too many indexes, take all rows of the group.
-        const HashIndex* index = nullptr;
-    };
+    struct KeyTable;
 
     // State of one prober.
     struct ProbeState {
+        // The index the state belongs to.
         std::shared_ptr<NullAwareKeyIndex> owner;
+        // Whether the probe chunk needs the index.
         bool active = false;
-        // NULL keys of each probe row, empty if there is no NULL.
-        std::vector<KeyMask> null_masks;
-        std::vector<std::vector<uint32_t>> key_hashes;
-        std::unordered_map<KeyMask, const std::vector<Lookup>*> lookups;
+        // Hash values of the probe chunk for each key.
+        std::vector<Buffer<uint32_t>> key_hashes;
+        // Tables for the probe rows with a NULL, by the NULL keys.
+        std::unordered_map<KeyMask, const KeyTable*> tables;
         // Result of find_candidates().
-        std::vector<uint32_t> candidates;
+        Buffer<uint32_t> candidates;
     };
 
+    // The hash table of the join must be ready.
     explicit NullAwareKeyIndex(const JoinHashTableItems& table_items);
+    ~NullAwareKeyIndex();
 
-    // Called once for each probe chunk. `null_array` tells which probe rows have a NULL key, nullptr if none has.
-    void prepare_probe(const Columns& key_columns, size_t row_count, const uint8_t* null_array,
-                       ProbeState* state) const;
+    // Called once for each probe chunk. `is_nulls` tells which probe rows have a NULL key, nullptr if none has.
+    void prepare_probe(const Columns& key_columns, size_t row_count, const uint8_t* is_nulls, ProbeState* state) const;
 
     // Puts the build rows to be checked for a probe row into state->candidates.
-    void find_candidates(size_t probe_row, ProbeState* state);
+    void find_candidates(const Columns& key_columns, const uint8_t* is_nulls, size_t probe_row, ProbeState* state);
+
+    size_t memory_usage() const { return _memory_usage; }
 
 private:
-    KeyMask _null_mask(const Columns& key_columns, size_t row) const;
-    void _init_groups();
-    const std::vector<Lookup>* _get_lookups(KeyMask probe_nulls);
-    const HashIndex* _get_index(KeyMask build_nulls, KeyMask compared_keys);
-    void _build_index(KeyMask build_nulls, KeyMask compared_keys, HashIndex* index) const;
-    bool _equals(KeyMask compared_keys, uint32_t left, uint32_t right) const;
-    size_t _group_size(KeyMask build_nulls) const;
+    // A table for the probe rows with the same NULL keys.
+    struct LazyTable {
+        std::mutex mutex;
+        std::unique_ptr<const KeyTable> table;
+    };
+
+    KeyMask _null_keys(const Columns& key_columns, size_t row) const;
+    // Hash value of a row. `key_hash(i)` returns the hash value of key i.
     template <class F>
-    void _for_each_row(KeyMask build_nulls, F&& f) const;
+    uint32_t _hash_row(KeyMask keys, KeyMask null_keys, F&& key_hash) const;
+    std::unique_ptr<const KeyTable> _create_table(KeyMask ignored_keys, bool only_null_rows);
+    bool _same_keys(KeyMask keys, uint32_t left, uint32_t right) const;
+    // Returns nullptr if there are too many tables.
+    const KeyTable* _get_lazy_table(KeyMask probe_nulls);
 
     const JoinHashTableItems& _table_items;
+    KeyMask _all_keys = 0;
     // Keys that can be compared by hash value.
     KeyMask _hashable_keys = 0;
-    KeyMask _all_keys = 0;
-    bool _has_null_rows = false;
+    // Keys for which NULL is not an ordinary value.
+    KeyMask _null_aware_keys = 0;
+    // Build rows with the same keys give the same result, one of them is enough.
+    bool _distinct = false;
 
-    // Protects the members below. An index does not change after it is built.
+    // Case 1, nullptr if the build side has no NULL.
+    std::unique_ptr<const KeyTable> _null_rows;
+    // Case 2. The mutex only protects the map, not the creation of a table.
     std::mutex _mutex;
-    bool _groups_ready = false;
-    std::map<KeyMask, std::vector<uint32_t>> _null_groups;
-    size_t _num_null_rows = 0;
-    size_t _num_indexed_rows = 0;
-    std::map<std::pair<KeyMask, KeyMask>, std::unique_ptr<HashIndex>> _indexes;
-    std::map<KeyMask, std::unique_ptr<std::vector<Lookup>>> _lookups;
+    std::map<KeyMask, LazyTable> _lazy_tables;
+
+    std::atomic<size_t> _memory_usage{0};
 };
 
 } // namespace starrocks

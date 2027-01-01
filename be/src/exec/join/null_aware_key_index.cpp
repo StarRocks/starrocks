@@ -11,21 +11,44 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 #include "exec/join/null_aware_key_index.h"
 
 #include <algorithm>
 
+#include "base/phmap/phmap.h"
 #include "base/simd/simd.h"
 #include "column/column_helper.h"
 #include "column/nullable_column.h"
+#include "exec/join/join_hash_map_helper.h"
 #include "exec/join/join_hash_table_descriptor.h"
 
 namespace starrocks {
 
+// A chained hash table like the one of the join, but on some of the keys and with NULL as an ordinary value.
+// Entry 0 is the end of a chain.
+struct NullAwareKeyIndex::KeyTable {
+    KeyMask keys = 0;
+    // The different sets of NULL keys of the rows. Each of them needs one lookup.
+    std::vector<KeyMask> null_key_sets;
+
+    Buffer<uint32_t> first;
+    Buffer<uint32_t> next;
+    Buffer<uint32_t> hashes;
+    Buffer<uint32_t> rows;
+
+    uint32_t bucket(uint32_t hash) const { return hash & (first.size() - 1); }
+
+    size_t memory_usage() const {
+        return (first.capacity() + next.capacity() + hashes.capacity() + rows.capacity()) * sizeof(uint32_t);
+    }
+};
+
 namespace {
 
-// An index of all build rows is needed for each set of NULL keys on the probe side. Limit the memory they take.
-constexpr size_t MAX_INDEXED_ROWS_FACTOR = 8;
+// Limits the memory, each table may contain all build rows.
+constexpr size_t MAX_LAZY_TABLES = 8;
+constexpr size_t MAX_MASK_KEYS = 64;
 constexpr uint32_t HASH_BATCH_SIZE = 4096;
 
 // Types whose values are equal if and only if their hash inputs are the same. Not so for FLOAT and DOUBLE (0.0 = -0.0).
@@ -50,12 +73,8 @@ bool is_hashable(LogicalType type) {
     }
 }
 
-const Column* data_column_of(const ColumnPtr& column) {
-    return ColumnHelper::get_data_column(column.get());
-}
-
 uint32_t combine_hash(uint32_t seed, uint32_t hash) {
-    uint64_t h = (static_cast<uint64_t>(seed) ^ hash) * 0x9E3779B97F4A7C15ULL;
+    const uint64_t h = (static_cast<uint64_t>(seed) ^ hash) * 0x9E3779B97F4A7C15ULL;
     return static_cast<uint32_t>(h >> 32);
 }
 
@@ -70,234 +89,180 @@ void for_each_key(NullAwareKeyIndex::KeyMask keys, F&& f) {
 
 NullAwareKeyIndex::NullAwareKeyIndex(const JoinHashTableItems& table_items) : _table_items(table_items) {
     const size_t num_keys = table_items.join_keys.size();
-    DCHECK_LE(num_keys, MAX_KEYS);
-    for (size_t i = 0; i < num_keys; i++) {
+    for (size_t i = 0; i < std::min(num_keys, MAX_MASK_KEYS); i++) {
         const auto& key = table_items.join_keys[i];
-        _all_keys |= KeyMask(1) << i;
-        if (!key.is_null_safe_equal && is_hashable(key.type->type)) {
-            _hashable_keys |= KeyMask(1) << i;
-        }
-    }
-    const auto& nulls = table_items.build_key_nulls;
-    _has_null_rows = !nulls.empty() && SIMD::find_nonzero(nulls, 1) < nulls.size();
-}
-
-NullAwareKeyIndex::KeyMask NullAwareKeyIndex::_null_mask(const Columns& key_columns, size_t row) const {
-    KeyMask mask = 0;
-    for (size_t i = 0; i < key_columns.size(); i++) {
-        if (!_table_items.join_keys[i].is_null_safe_equal && key_columns[i]->is_null(row)) {
-            mask |= KeyMask(1) << i;
-        }
-    }
-    return mask;
-}
-
-void NullAwareKeyIndex::prepare_probe(const Columns& key_columns, size_t row_count, const uint8_t* null_array,
-                                      ProbeState* state) const {
-    state->active = _has_null_rows || null_array != nullptr;
-    state->null_masks.clear();
-    if (!state->active) {
-        return;
-    }
-
-    if (null_array != nullptr) {
-        state->null_masks.resize(row_count, 0);
-        for (size_t i = 0; i < row_count; i++) {
-            if (null_array[i] != 0) {
-                state->null_masks[i] = _null_mask(key_columns, i);
+        const KeyMask bit = KeyMask(1) << i;
+        _all_keys |= bit;
+        if (!key.is_null_safe_equal) {
+            _null_aware_keys |= bit;
+            if (is_hashable(key.type->type)) {
+                _hashable_keys |= bit;
             }
         }
     }
+    _distinct = table_items.only_null_aware_key_conjuncts && num_keys <= MAX_MASK_KEYS;
 
-    state->key_hashes.resize(key_columns.size());
-    for_each_key(_hashable_keys, [&](size_t key) {
-        auto& hashes = state->key_hashes[key];
-        hashes.assign(row_count, 0);
-        data_column_of(key_columns[key])->crc32_hash(hashes.data(), 0, row_count);
-    });
+    const auto& is_nulls = table_items.build_key_nulls;
+    if (!is_nulls.empty() && SIMD::find_nonzero(is_nulls, 1) < is_nulls.size()) {
+        _null_rows = _create_table(0, true);
+    }
 }
 
-void NullAwareKeyIndex::find_candidates(size_t probe_row, ProbeState* state) {
-    state->candidates.clear();
-    const KeyMask probe_nulls = state->null_masks.empty() ? 0 : state->null_masks[probe_row];
+NullAwareKeyIndex::~NullAwareKeyIndex() = default;
 
-    auto [it, inserted] = state->lookups.try_emplace(probe_nulls, nullptr);
-    if (it->second == nullptr) {
-        it->second = _get_lookups(probe_nulls);
-    }
-
-    for (const auto& lookup : *it->second) {
-        if (lookup.index == nullptr) {
-            _for_each_row(lookup.build_nulls, [&](uint32_t row) { state->candidates.emplace_back(row); });
-            continue;
-        }
-        const auto& index = *lookup.index;
-        uint32_t hash = 0;
-        for_each_key(lookup.compared_keys & _hashable_keys,
-                     [&](size_t key) { hash = combine_hash(hash, state->key_hashes[key][probe_row]); });
-        for (uint32_t e = index.first[hash & (index.first.size() - 1)]; e != 0; e = index.next[e]) {
-            if (index.hashes[e] == hash) {
-                state->candidates.emplace_back(index.rows[e]);
-            }
-        }
-    }
+NullAwareKeyIndex::KeyMask NullAwareKeyIndex::_null_keys(const Columns& key_columns, size_t row) const {
+    KeyMask null_keys = 0;
+    for_each_key(_null_aware_keys,
+                 [&](size_t key) { null_keys |= static_cast<KeyMask>(key_columns[key]->is_null(row)) << key; });
+    return null_keys;
 }
 
 template <class F>
-void NullAwareKeyIndex::_for_each_row(KeyMask build_nulls, F&& f) const {
-    if (build_nulls != 0) {
-        for (uint32_t row : _null_groups.at(build_nulls)) {
-            f(row);
-        }
-        return;
-    }
-    const auto& nulls = _table_items.build_key_nulls;
-    for (uint32_t row = 1; row <= _table_items.row_count; row++) {
-        if (nulls.empty() || nulls[row] == 0) {
-            f(row);
-        }
-    }
+uint32_t NullAwareKeyIndex::_hash_row(KeyMask keys, KeyMask null_keys, F&& key_hash) const {
+    // Key i and key i + 32 must give different values, so mix the lower half first.
+    uint32_t hash = combine_hash(0, static_cast<uint32_t>(null_keys));
+    hash = combine_hash(hash, static_cast<uint32_t>(null_keys >> 32));
+    for_each_key(keys & _hashable_keys & ~null_keys, [&](size_t key) { hash = combine_hash(hash, key_hash(key)); });
+    return hash;
 }
 
-size_t NullAwareKeyIndex::_group_size(KeyMask build_nulls) const {
-    return build_nulls != 0 ? _null_groups.at(build_nulls).size() : _table_items.row_count - _num_null_rows;
-}
-
-void NullAwareKeyIndex::_init_groups() {
-    if (_groups_ready) {
-        return;
-    }
-    // Start again if an earlier call failed to allocate memory.
-    _null_groups.clear();
-    _num_null_rows = 0;
-    if (_has_null_rows) {
-        const auto& nulls = _table_items.build_key_nulls;
-        const size_t end = _table_items.row_count + 1;
-        for (size_t row = SIMD::find_nonzero(nulls, 1); row < end; row = SIMD::find_nonzero(nulls, row + 1)) {
-            _null_groups[_null_mask(_table_items.key_columns, row)].emplace_back(row);
-            _num_null_rows++;
-        }
-    }
-    _groups_ready = true;
-}
-
-const std::vector<NullAwareKeyIndex::Lookup>* NullAwareKeyIndex::_get_lookups(KeyMask probe_nulls) {
-    std::lock_guard guard(_mutex);
-    if (auto it = _lookups.find(probe_nulls); it != _lookups.end()) {
-        return it->second.get();
-    }
-    _init_groups();
-
-    auto lookups = std::make_unique<std::vector<Lookup>>();
-    auto add = [&](KeyMask build_nulls) {
-        const KeyMask compared_keys = _all_keys & ~(probe_nulls | build_nulls);
-        lookups->push_back({compared_keys, build_nulls, _get_index(build_nulls, compared_keys)});
-    };
-    // Without a NULL on both sides, the hash table of the join finds the rows.
-    if (probe_nulls != 0 && _group_size(0) > 0) {
-        add(0);
-    }
-    for (const auto& [build_nulls, _] : _null_groups) {
-        add(build_nulls);
-    }
-    return _lookups.emplace(probe_nulls, std::move(lookups)).first->second.get();
-}
-
-const NullAwareKeyIndex::HashIndex* NullAwareKeyIndex::_get_index(KeyMask build_nulls, KeyMask compared_keys) {
-    const auto id = std::make_pair(build_nulls, compared_keys);
-    if (auto it = _indexes.find(id); it != _indexes.end()) {
-        return it->second.get();
-    }
-    if (_num_indexed_rows > MAX_INDEXED_ROWS_FACTOR * _table_items.row_count) {
-        return nullptr;
-    }
-    auto index = std::make_unique<HashIndex>();
-    _build_index(build_nulls, compared_keys, index.get());
-    _num_indexed_rows += index->rows.size();
-    return _indexes.emplace(id, std::move(index)).first->second.get();
-}
-
-bool NullAwareKeyIndex::_equals(KeyMask compared_keys, uint32_t left, uint32_t right) const {
-    bool equal = true;
-    for_each_key(compared_keys, [&](size_t key) {
-        const auto* column = data_column_of(_table_items.key_columns[key]);
-        equal = equal && column->compare_at(left, right, *column, -1) == 0;
+bool NullAwareKeyIndex::_same_keys(KeyMask keys, uint32_t left, uint32_t right) const {
+    bool same = true;
+    for_each_key(keys, [&](size_t key) {
+        const auto& column = _table_items.key_columns[key];
+        same = same && column->compare_at(left, right, *column, -1) == 0;
     });
-    return equal;
+    return same;
 }
 
-void NullAwareKeyIndex::_build_index(KeyMask build_nulls, KeyMask compared_keys, HashIndex* index) const {
-    // Rows with the same compared keys give the same result if there is no other condition, one of them is enough.
-    const bool distinct = _table_items.only_null_aware_key_conjuncts && (compared_keys & ~_hashable_keys) == 0;
+std::unique_ptr<const NullAwareKeyIndex::KeyTable> NullAwareKeyIndex::_create_table(KeyMask ignored_keys,
+                                                                                    bool only_null_rows) {
+    const auto& key_columns = _table_items.key_columns;
+    const uint8_t* is_nulls = _table_items.build_key_nulls.empty() ? nullptr : _table_items.build_key_nulls.data();
+    const uint32_t end = _table_items.row_count + 1;
 
-    // Entry 0 is the end of a chain.
-    index->first.assign(16, 0);
-    index->next.assign(1, 0);
-    index->rows.assign(1, 0);
-    index->hashes.assign(1, 0);
+    auto table = std::make_unique<KeyTable>();
+    table->keys = _all_keys & ~ignored_keys;
+    // Keys that are not hashed cannot be told apart by the lookup, keep all rows then.
+    const bool distinct = _distinct && (table->keys & ~_hashable_keys) == 0;
+
+    const size_t num_rows = only_null_rows ? SIMD::count_nonzero(is_nulls + 1, end - 1) : _table_items.row_count;
+    table->first.assign(JoinHashMapHelper::calc_bucket_size(num_rows + 1), 0);
+    table->next.assign(1, 0);
+    table->hashes.assign(1, 0);
+    table->rows.assign(1, 0);
 
     auto insert = [&](uint32_t row, uint32_t hash) {
+        uint32_t& head = table->first[table->bucket(hash)];
         if (distinct) {
-            for (uint32_t e = index->first[hash & (index->first.size() - 1)]; e != 0; e = index->next[e]) {
-                if (index->hashes[e] == hash && _equals(compared_keys, index->rows[e], row)) {
+            for (uint32_t entry = head; entry != 0; entry = table->next[entry]) {
+                if (table->hashes[entry] == hash && _same_keys(table->keys, table->rows[entry], row)) {
                     return;
                 }
             }
         }
-        if (index->rows.size() > index->first.size()) {
-            index->first.assign(index->first.size() * 2, 0);
-            for (uint32_t e = 1; e < index->rows.size(); e++) {
-                auto& head = index->first[index->hashes[e] & (index->first.size() - 1)];
-                index->next[e] = head;
-                head = e;
-            }
-        }
-        auto& head = index->first[hash & (index->first.size() - 1)];
-        index->next.emplace_back(head);
-        head = index->rows.size();
-        index->rows.emplace_back(row);
-        index->hashes.emplace_back(hash);
+        table->next.emplace_back(head);
+        head = table->rows.size();
+        table->hashes.emplace_back(hash);
+        table->rows.emplace_back(row);
     };
 
-    std::vector<uint32_t> rows;
-    std::vector<uint32_t> hashes;
-    std::vector<uint32_t> key_hashes;
-    auto flush = [&]() {
-        if (rows.empty()) {
+    phmap::flat_hash_set<KeyMask> null_key_sets;
+    std::vector<Buffer<uint32_t>> key_hashes(key_columns.size());
+    for (uint32_t from = 1; from < end; from += HASH_BATCH_SIZE) {
+        const uint32_t to = std::min(end, from + HASH_BATCH_SIZE);
+        if (only_null_rows && !SIMD::contain_nonzero(_table_items.build_key_nulls, from, to - from)) {
+            continue;
+        }
+        for_each_key(table->keys & _hashable_keys, [&](size_t key) {
+            key_hashes[key].assign(to - from, 0);
+            ColumnHelper::get_data_column(key_columns[key].get())->crc32_hash(key_hashes[key].data() - from, from, to);
+        });
+        for (uint32_t row = from; row < to; row++) {
+            const bool has_null = is_nulls != nullptr && is_nulls[row] != 0;
+            if (only_null_rows && !has_null) {
+                continue;
+            }
+            const KeyMask null_keys = has_null ? _null_keys(key_columns, row) & table->keys : 0;
+            if (null_key_sets.insert(null_keys).second) {
+                table->null_key_sets.emplace_back(null_keys);
+            }
+            insert(row, _hash_row(table->keys, null_keys, [&](size_t key) { return key_hashes[key][row - from]; }));
+        }
+    }
+    _memory_usage += table->memory_usage();
+    return table;
+}
+
+const NullAwareKeyIndex::KeyTable* NullAwareKeyIndex::_get_lazy_table(KeyMask probe_nulls) {
+    LazyTable* lazy_table = nullptr;
+    {
+        std::lock_guard guard(_mutex);
+        auto it = _lazy_tables.find(probe_nulls);
+        if (it == _lazy_tables.end()) {
+            if (_lazy_tables.size() >= MAX_LAZY_TABLES) {
+                return nullptr;
+            }
+            it = _lazy_tables.try_emplace(probe_nulls).first;
+        }
+        lazy_table = &it->second;
+    }
+    // Only the probers that need the same table wait for it.
+    std::lock_guard guard(lazy_table->mutex);
+    if (lazy_table->table == nullptr) {
+        lazy_table->table = _create_table(probe_nulls, false);
+    }
+    return lazy_table->table.get();
+}
+
+void NullAwareKeyIndex::prepare_probe(const Columns& key_columns, size_t row_count, const uint8_t* is_nulls,
+                                      ProbeState* state) const {
+    state->active = _null_rows != nullptr || is_nulls != nullptr;
+    if (!state->active) {
+        return;
+    }
+    state->key_hashes.resize(key_columns.size());
+    for_each_key(_hashable_keys, [&](size_t key) {
+        auto& hashes = state->key_hashes[key];
+        hashes.assign(row_count, 0);
+        ColumnHelper::get_data_column(key_columns[key].get())->crc32_hash(hashes.data(), 0, row_count);
+    });
+}
+
+void NullAwareKeyIndex::find_candidates(const Columns& key_columns, const uint8_t* is_nulls, size_t probe_row,
+                                        ProbeState* state) {
+    auto& candidates = state->candidates;
+    candidates.clear();
+
+    const KeyTable* table = _null_rows.get();
+    if (is_nulls != nullptr && is_nulls[probe_row] != 0) {
+        const KeyMask probe_nulls = _null_keys(key_columns, probe_row);
+        auto [it, inserted] = state->tables.try_emplace(probe_nulls, nullptr);
+        if (inserted) {
+            it->second = _get_lazy_table(probe_nulls);
+        }
+        table = it->second;
+        if (table == nullptr) {
+            // Too many tables, check all build rows.
+            for (uint32_t row = 1; row <= _table_items.row_count; row++) {
+                candidates.emplace_back(row);
+            }
             return;
         }
-        const uint32_t from = rows.front();
-        const uint32_t to = rows.back() + 1;
-        // Hash the whole range if the rows are close together.
-        const bool dense = to - from <= 2 * rows.size();
-        hashes.assign(rows.size(), 0);
-        for_each_key(compared_keys & _hashable_keys, [&](size_t key) {
-            const auto* column = data_column_of(_table_items.key_columns[key]);
-            key_hashes.assign(dense ? to - from : rows.size(), 0);
-            if (dense) {
-                column->crc32_hash(key_hashes.data() - from, from, to);
-            }
-            for (size_t i = 0; i < rows.size(); i++) {
-                if (!dense) {
-                    column->crc32_hash_at(&key_hashes[i], rows[i]);
-                }
-                hashes[i] = combine_hash(hashes[i], key_hashes[dense ? rows[i] - from : i]);
-            }
-        });
-        for (size_t i = 0; i < rows.size(); i++) {
-            insert(rows[i], hashes[i]);
-        }
-        rows.clear();
-    };
+    }
+    if (table == nullptr) {
+        return;
+    }
 
-    rows.reserve(HASH_BATCH_SIZE);
-    _for_each_row(build_nulls, [&](uint32_t row) {
-        rows.emplace_back(row);
-        if (rows.size() == HASH_BATCH_SIZE) {
-            flush();
+    for (const KeyMask null_keys : table->null_key_sets) {
+        const uint32_t hash =
+                _hash_row(table->keys, null_keys, [&](size_t key) { return state->key_hashes[key][probe_row]; });
+        for (uint32_t entry = table->first[table->bucket(hash)]; entry != 0; entry = table->next[entry]) {
+            if (table->hashes[entry] == hash) {
+                candidates.emplace_back(table->rows[entry]);
+            }
         }
-    });
-    flush();
+    }
 }
 
 } // namespace starrocks

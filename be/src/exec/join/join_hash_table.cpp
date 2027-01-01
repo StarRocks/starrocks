@@ -389,7 +389,7 @@ Status JoinHashTable::build(RuntimeState* state, bool allow_build_empty_table) {
     _hash_map->probe_prepare(state);
     _hash_map->build(state);
     if (_table_items->join_type == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN && _table_items->with_other_conjunct &&
-        !_is_empty_map && join_key_count > 1 && join_key_count <= NullAwareKeyIndex::MAX_KEYS) {
+        !_is_empty_map && join_key_count > 1) {
         _table_items->null_aware_key_index = std::make_shared<NullAwareKeyIndex>(*_table_items);
     }
     FAIL_POINT_TRIGGER_EXECUTE(hash_join_build_bad_alloc, { throw std::bad_alloc(); });
@@ -641,6 +641,9 @@ int64_t JoinHashTable::mem_usage() const {
         usage += _table_items->build_key_column->memory_usage();
     }
     usage += _table_items->build_slice.size() * sizeof(Slice);
+    if (_table_items->null_aware_key_index != nullptr) {
+        usage += _table_items->null_aware_key_index->memory_usage();
+    }
     return usage;
 }
 

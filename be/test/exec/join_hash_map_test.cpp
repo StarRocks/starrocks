@@ -18,8 +18,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -3225,15 +3227,17 @@ TEST_F(JoinHashMapTest, NullAwareKeyIndexTest) {
 
                 auto index = std::make_shared<NullAwareKeyIndex>(items);
                 NullAwareKeyIndex::ProbeState state;
-                index->prepare_probe(probe_keys, probe_rows, probe_null_percent == 0 ? nullptr : probe_nulls.data(),
-                                     &state);
+                const uint8_t* is_nulls = probe_null_percent == 0 ? nullptr : probe_nulls.data();
+                index->prepare_probe(probe_keys, probe_rows, is_nulls, &state);
+                // The table for the build rows with a NULL is created at once.
+                ASSERT_EQ(index->memory_usage() != 0, build_null_percent != 0);
                 ASSERT_EQ(state.active, build_null_percent != 0 || probe_null_percent != 0);
                 if (!state.active) {
                     continue;
                 }
 
                 for (uint32_t i = 0; i < probe_rows; i++) {
-                    std::vector<uint32_t> expected;
+                    Buffer<uint32_t> expected;
                     for (uint32_t j = 1; j <= build_rows; j++) {
                         bool has_null = false;
                         bool match = true;
@@ -3251,7 +3255,7 @@ TEST_F(JoinHashMapTest, NullAwareKeyIndexTest) {
                         }
                     }
 
-                    index->find_candidates(i, &state);
+                    index->find_candidates(probe_keys, is_nulls, i, &state);
                     auto actual = state.candidates;
                     std::sort(actual.begin(), actual.end());
                     if (only_key_conjuncts) {
@@ -3266,6 +3270,89 @@ TEST_F(JoinHashMapTest, NullAwareKeyIndexTest) {
             }
         }
     }
+}
+
+// There is a limit for the number of tables, and only 64 keys are compared. No match may be lost because of that.
+// NOLINTNEXTLINE
+TEST_F(JoinHashMapTest, NullAwareKeyIndexManyKeysTest) {
+    constexpr size_t num_keys = 70;
+    constexpr uint32_t num_rows = num_keys;
+    for (bool build_nulls : {false, true}) {
+        JoinHashTableItems items;
+        items.row_count = num_rows;
+        items.only_null_aware_key_conjuncts = true;
+        items.build_key_nulls.assign(num_rows + 1, build_nulls);
+        Columns probe_keys;
+        const Buffer<uint8_t> probe_nulls(num_rows, !build_nulls);
+        // Key i is NULL in row i of one side, all other keys have the row number as value.
+        for (size_t k = 0; k < num_keys; k++) {
+            items.join_keys.emplace_back(JoinKeyDesc{&_int_type, false, nullptr});
+            auto build_column = create_nullable_column(TYPE_INT);
+            auto probe_column = create_nullable_column(TYPE_INT);
+            build_column->append_default();
+            for (uint32_t i = 0; i < num_rows; i++) {
+                const Datum value(static_cast<int32_t>(i));
+                build_column->append_datum(build_nulls && i == k ? Datum() : value);
+                probe_column->append_datum(!build_nulls && i == k ? Datum() : value);
+            }
+            items.key_columns.emplace_back(std::move(build_column));
+            probe_keys.emplace_back(std::move(probe_column));
+        }
+
+        auto index = std::make_shared<NullAwareKeyIndex>(items);
+        NullAwareKeyIndex::ProbeState state;
+        const uint8_t* is_nulls = build_nulls ? nullptr : probe_nulls.data();
+        index->prepare_probe(probe_keys, num_rows, is_nulls, &state);
+        for (uint32_t i = 0; i < num_rows; i++) {
+            index->find_candidates(probe_keys, is_nulls, i, &state);
+            ASSERT_EQ(std::count(state.candidates.begin(), state.candidates.end(), i + 1), 1) << i;
+        }
+    }
+}
+
+// Several probers use the index at the same time.
+// NOLINTNEXTLINE
+TEST_F(JoinHashMapTest, NullAwareKeyIndexConcurrentTest) {
+    constexpr size_t num_keys = 3;
+    constexpr uint32_t num_rows = 5000;
+    JoinHashTableItems items;
+    items.row_count = num_rows;
+    Columns probe_keys;
+    Buffer<uint8_t> probe_nulls(num_rows + 1, 0);
+    for (size_t k = 0; k < num_keys; k++) {
+        items.join_keys.emplace_back(JoinKeyDesc{&_int_type, false, nullptr});
+        auto build_column = create_nullable_column(TYPE_INT);
+        auto probe_column = create_nullable_column(TYPE_INT);
+        for (uint32_t i = 0; i <= num_rows; i++) {
+            const Datum value(static_cast<int32_t>(i));
+            const bool is_null = ((i % 7) >> k) & 1;
+            build_column->append_datum(value);
+            probe_column->append_datum(is_null ? Datum() : value);
+            probe_nulls[i] |= is_null;
+        }
+        items.key_columns.emplace_back(std::move(build_column));
+        probe_keys.emplace_back(std::move(probe_column));
+    }
+
+    auto index = std::make_shared<NullAwareKeyIndex>(items);
+    std::atomic<size_t> num_errors = 0;
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < 8; t++) {
+        threads.emplace_back([&]() {
+            NullAwareKeyIndex::ProbeState state;
+            index->prepare_probe(probe_keys, num_rows + 1, probe_nulls.data(), &state);
+            for (uint32_t i = 1; i <= num_rows; i++) {
+                index->find_candidates(probe_keys, probe_nulls.data(), i, &state);
+                const bool ok = probe_nulls[i] == 0 ? state.candidates.empty()
+                                                    : state.candidates.size() == 1 && state.candidates[0] == i;
+                num_errors += !ok;
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    ASSERT_EQ(num_errors, 0);
 }
 
 // Runs NOT IN with an other conjunct from build to probe. The rows with a NULL key have more pairs than a chunk can hold.
