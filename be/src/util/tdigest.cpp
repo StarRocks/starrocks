@@ -342,6 +342,13 @@ Value TDigest::quantileProcessed(Value q) const {
     }
 
     auto iter = std::lower_bound(_cumulative.cbegin(), _cumulative.cend(), index);
+    // _processed_weight is summed apart from _cumulative, so rounding, or a corrupted digest, can put index outside it.
+    if (iter == _cumulative.cbegin()) {
+        return _min;
+    }
+    if (iter == _cumulative.cend()) {
+        return _max;
+    }
 
     if (iter + 1 != _cumulative.cend()) {
         auto i = std::distance(_cumulative.cbegin(), iter);
@@ -398,6 +405,11 @@ uint64_t TDigest::serialize_size() const {
            _unprocessed.size() * sizeof(Centroid) + _cumulative.size() * sizeof(Weight);
 }
 
+size_t TDigest::heap_usage() const {
+    return (_processed.capacity() + _unprocessed.capacity()) * sizeof(Centroid) +
+           _cumulative.capacity() * sizeof(Weight);
+}
+
 size_t TDigest::serialize(uint8_t* writer) const {
     memcpy(writer, &_compression, sizeof(Value));
     writer += sizeof(Value);
@@ -441,45 +453,46 @@ size_t TDigest::serialize(uint8_t* writer) const {
     return serialize_size();
 }
 
-void TDigest::deserialize(const char* type_reader) {
-    memcpy(&_compression, type_reader, sizeof(Value));
-    type_reader += sizeof(Value);
-    memcpy(&_min, type_reader, sizeof(Value));
-    type_reader += sizeof(Value);
-    memcpy(&_max, type_reader, sizeof(Value));
-    type_reader += sizeof(Value);
+bool TDigest::deserialize(const char* data, size_t size) {
+    const char* const end = data + size;
+    const auto remaining = [&] { return static_cast<size_t>(end - data); };
+    const auto read_field = [&](auto* field) {
+        memcpy(field, data, sizeof(*field));
+        data += sizeof(*field);
+    };
+    // Check the length against the bytes that are left before allocating for it.
+    const auto read_array = [&](auto* array) {
+        uint32_t length;
+        if (remaining() < sizeof(length)) return false;
+        read_field(&length);
+        if (length > remaining() / sizeof((*array)[0])) return false;
+        array->resize(length);
+        for (auto& element : *array) {
+            read_field(&element);
+        }
+        return true;
+    };
 
-    memcpy(&_max_processed, type_reader, sizeof(Index));
-    type_reader += sizeof(Index);
-    memcpy(&_max_unprocessed, type_reader, sizeof(Index));
-    type_reader += sizeof(Index);
-    memcpy(&_processed_weight, type_reader, sizeof(Value));
-    type_reader += sizeof(Value);
-    memcpy(&_unprocessed_weight, type_reader, sizeof(Value));
-    type_reader += sizeof(Value);
-
-    uint32_t size;
-    memcpy(&size, type_reader, sizeof(uint32_t));
-    type_reader += sizeof(uint32_t);
-    _processed.resize(size);
-    for (int i = 0; i < size; i++) {
-        memcpy(&_processed[i], type_reader, sizeof(Centroid));
-        type_reader += sizeof(Centroid);
+    // Only the layout is checked. The values are not: infinite ones are legal. Nor are the padding bytes at the end
+    // required: ObjectColumn::build_slices() writes slices to disk that are one byte short of serialize_size().
+    if (size >= sizeof(Value) * 5 + sizeof(Index) * 2) {
+        read_field(&_compression);
+        read_field(&_min);
+        read_field(&_max);
+        read_field(&_max_processed);
+        read_field(&_max_unprocessed);
+        read_field(&_processed_weight);
+        read_field(&_unprocessed_weight);
+        if (read_array(&_processed) && read_array(&_unprocessed) && read_array(&_cumulative)) {
+            // quantile() and cdf() use positions in _cumulative to index _processed.
+            if (!_processed.empty() && _cumulative.size() != _processed.size() + 1) {
+                updateCumulative();
+            }
+            return true;
+        }
     }
-    memcpy(&size, type_reader, sizeof(uint32_t));
-    type_reader += sizeof(uint32_t);
-    _unprocessed.resize(size);
-    for (int i = 0; i < size; i++) {
-        memcpy(&_unprocessed[i], type_reader, sizeof(Centroid));
-        type_reader += sizeof(Centroid);
-    }
-    memcpy(&size, type_reader, sizeof(uint32_t));
-    type_reader += sizeof(uint32_t);
-    _cumulative.resize(size);
-    for (int i = 0; i < size; i++) {
-        memcpy(&_cumulative[i], type_reader, sizeof(Weight));
-        type_reader += sizeof(Weight);
-    }
+    *this = TDigest();
+    return false;
 }
 
 Value TDigest::mean(int i) const noexcept {

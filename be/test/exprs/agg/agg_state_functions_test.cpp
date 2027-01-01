@@ -1843,7 +1843,9 @@ void test_state_combinators_keep_constant_args(const AggStateDesc& desc, Functio
 
 double serialized_compression(const ColumnPtr& states, size_t row, size_t digest_offset) {
     // Skip the PercentileValue type tag.
-    return TDigest(serialized_state(states, row).data + digest_offset + 1).compression();
+    Slice digest = serialized_state(states, row);
+    digest.remove_prefix(digest_offset + 1);
+    return TDigest(digest).compression();
 }
 
 // Values spread wide enough for a compression of 2048 to merge centroids.

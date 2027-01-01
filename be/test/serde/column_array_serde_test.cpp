@@ -23,6 +23,7 @@
 #include "column/fixed_length_column.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
+#include "column/object_column.h"
 #include "column/variant_column.h"
 #include "common/config.h"
 #include "common/statusor.h"
@@ -30,10 +31,12 @@
 #include "testutil/assert.h"
 #include "testutil/parallel_test.h"
 #include "types/hll.h"
+#include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/failpoint/fail_point.h"
 #include "util/hash_util.hpp"
 #include "util/json.h"
+#include "util/percentile_value.h"
 #include "util/variant.h"
 
 namespace starrocks::serde {
@@ -242,6 +245,28 @@ PARALLEL_TEST(ColumnArraySerdeTest, hll_column_failed_deserialize) {
     fp->setMode(mode);
 }
 #endif
+
+// NOLINTNEXTLINE
+PARALLEL_TEST(ColumnArraySerdeTest, percentile_column_corrupted_digest) {
+    auto column = PercentileColumn::create();
+    PercentileValue value;
+    value.add(1);
+    column->append(&value);
+    std::vector<uint8_t> buffer(ColumnArraySerde::max_serialized_size(*column));
+    const uint8_t* end = buffer.data() + buffer.size();
+    ASSERT_OK(ColumnArraySerde::serialize(*column, buffer.data()));
+    auto dst = PercentileColumn::create();
+    ASSERT_OK(ColumnArraySerde::deserialize(buffer.data(), end, dst.get()));
+    ASSERT_EQ(1, dst->size());
+    EXPECT_EQ(1, dst->get_object(0)->quantile(0.5));
+
+    // Row count, digest size, type tag, then the digest header that precedes the number of processed centroids.
+    const size_t offset = sizeof(uint32_t) + sizeof(uint64_t) + 1 + 5 * sizeof(float) + 2 * sizeof(size_t);
+    encode_fixed32_le(buffer.data() + offset, 1000);
+    auto st = ColumnArraySerde::deserialize(buffer.data(), end, dst.get());
+    ASSERT_FALSE(st.ok());
+    ASSERT_TRUE(st.status().is_corruption()) << st.status();
+}
 
 // NOLINTNEXTLINE
 PARALLEL_TEST(ColumnArraySerdeTest, decimal_column) {

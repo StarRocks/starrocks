@@ -36,6 +36,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <cstring>
 #include <random>
 
 #include "common/logging.h"
@@ -192,6 +194,33 @@ TEST_F(TDigestTest, MergeTest) {
     TDigest digest2(1000);
 
     digest2.add(std::vector<const TDigest*>{&digest1});
+}
+
+static std::vector<uint8_t> serialize_digest(const TDigest& digest) {
+    std::vector<uint8_t> bytes(digest.serialize_size());
+    digest.serialize(bytes.data());
+    return bytes;
+}
+
+TEST_F(TDigestTest, QuantileStaysInBoundsWhenWeightsDisagree) {
+    TDigest digest(1000);
+    for (int i = 1; i <= 10; ++i) {
+        digest.add(static_cast<Value>(i));
+    }
+    digest.compress();
+    const std::vector<uint8_t> bytes = serialize_digest(digest);
+    const size_t processed_weight_offset = 3 * sizeof(Value) + 2 * sizeof(Index);
+
+    const auto quantile_with_weight = [&](Value weight) {
+        std::vector<uint8_t> corrupted = bytes;
+        memcpy(corrupted.data() + processed_weight_offset, &weight, sizeof(weight));
+        TDigest restored;
+        EXPECT_TRUE(restored.deserialize(reinterpret_cast<const char*>(corrupted.data()), corrupted.size()));
+        return restored.quantile(0.5);
+    };
+    EXPECT_FLOAT_EQ(5.5, quantile_with_weight(10));
+    EXPECT_FLOAT_EQ(10, quantile_with_weight(1e9));
+    EXPECT_FLOAT_EQ(1, quantile_with_weight(NAN));
 }
 
 TEST_F(TDigestTest, TestSorted) {
