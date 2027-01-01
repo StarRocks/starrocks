@@ -16,6 +16,7 @@
 
 #include "column/runtime_type_traits.h"
 #include "column/vectorized_fwd.h"
+#include "common/compiler_util.h"
 
 namespace starrocks {
 
@@ -43,9 +44,9 @@ public:
 
     explicit ColumnViewer(const ColumnPtr& column);
 
-    const RunTimeCppType<Type> value(const size_t idx) const { return _data[idx & _not_const_mask]; }
+    ALWAYS_INLINE const RunTimeCppType<Type> value(const size_t idx) const { return _data[idx & _not_const_mask]; }
 
-    const bool is_null(const size_t idx) const { return _null_data[idx & _null_mask]; }
+    ALWAYS_INLINE const bool is_null(const size_t idx) const { return _null_data[idx & _null_mask]; }
 
     size_t size() const { return _column->size(); }
 

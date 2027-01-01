@@ -450,31 +450,41 @@ protected:
             }
 
             size_t view_size = when_viewers.size();
-            if (!when_columns_has_null) {
-                for (int row = 0; row < size; ++row) {
-                    int i = 0;
-                    while (i < view_size && !(when_viewers[i].value(row))) {
-                        i += 1;
+            auto select_rows = [&](auto& out) {
+                if (!when_columns_has_null) {
+                    for (int row = 0; row < size; ++row) {
+                        int i = 0;
+                        while (i < view_size && !(when_viewers[i].value(row))) {
+                            i += 1;
+                        }
+                        if (!then_viewers[i].is_null(row)) {
+                            out.append(then_viewers[i].value(row));
+                        } else {
+                            out.append_null();
+                        }
                     }
-                    if (!then_viewers[i].is_null(row)) {
-                        builder.append(then_viewers[i].value(row));
-                    } else {
-                        builder.append_null();
-                    }
-                }
-            } else {
-                for (int row = 0; row < size; ++row) {
-                    int i = 0;
-                    while ((i < view_size) && (when_viewers[i].is_null(row) || !when_viewers[i].value(row))) {
-                        i += 1;
-                    }
+                } else {
+                    for (int row = 0; row < size; ++row) {
+                        int i = 0;
+                        while ((i < view_size) && (when_viewers[i].is_null(row) || !when_viewers[i].value(row))) {
+                            i += 1;
+                        }
 
-                    if (!then_viewers[i].is_null(row)) {
-                        builder.append(then_viewers[i].value(row));
-                    } else {
-                        builder.append_null();
+                        if (!then_viewers[i].is_null(row)) {
+                            out.append(then_viewers[i].value(row));
+                        } else {
+                            out.append_null();
+                        }
                     }
                 }
+            };
+            if constexpr (std::is_same_v<RunTimeColumnType<ResultType>, BinaryColumn>) {
+                // The strings are slices of the columns the viewers read, which outlive the collector.
+                BinaryResultCollector collector(size);
+                select_rows(collector);
+                collector.flush_to(&builder);
+            } else {
+                select_rows(builder);
             }
 
             return builder.build(ColumnHelper::is_all_const(when_columns) && ColumnHelper::is_all_const(then_columns));

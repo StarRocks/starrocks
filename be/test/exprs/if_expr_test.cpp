@@ -12,8 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <fmt/format.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+
+#include <optional>
+#include <string>
+#include <vector>
 
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
@@ -23,6 +28,53 @@
 #include "testutil/column_test_helper.h"
 
 namespace starrocks {
+
+using OptString = std::optional<std::string>;
+
+// A VARCHAR column of |values|; nullable when |nullable|, else none of them may be NULL.
+static ColumnPtr strings_column(const std::vector<OptString>& values, bool nullable) {
+    auto data = BinaryColumn::create();
+    auto nulls = NullColumn::create();
+    for (const auto& v : values) {
+        data->append(Slice(v.value_or("")));
+        nulls->append(v.has_value() ? 0 : 1);
+    }
+    if (!nullable) {
+        return data;
+    }
+    return NullableColumn::create(std::move(data), std::move(nulls));
+}
+
+// |rows| strings of varied lengths, NULL on the rows that null_every > 0 divides.
+static std::vector<OptString> strings_of(size_t rows, size_t seed, size_t null_every) {
+    std::vector<OptString> values;
+    for (size_t i = 0; i < rows; ++i) {
+        if (null_every > 0 && i % null_every == 0) {
+            values.emplace_back(std::nullopt);
+        } else {
+            values.emplace_back(std::string((i * seed) % 23, static_cast<char>('a' + (i + seed) % 26)) +
+                                std::to_string(i % 7));
+        }
+    }
+    return values;
+}
+
+static ColumnPtr const_string_column(const std::string& value, size_t rows) {
+    auto data = BinaryColumn::create();
+    data->append(Slice(value));
+    return ConstColumn::create(std::move(data), rows);
+}
+
+static void assert_strings_eq(const std::vector<OptString>& expected, const ColumnPtr& actual) {
+    ASSERT_EQ(expected.size(), actual->size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        OptString value;
+        if (!actual->is_null(i)) {
+            value = actual->get(i).get_slice().to_string();
+        }
+        ASSERT_EQ(expected[i], value) << "row " << i;
+    }
+}
 
 class VectorizedIfExprTest : public ::testing::Test {
 public:
@@ -205,6 +257,102 @@ TEST_F(VectorizedIfExprTest, ifNullRightConst) {
                 }
             }
         }
+    }
+}
+
+// if, ifnull and nullif collect a string result as slices of their inputs and append it at once: check them row by
+// row over nullable and constant inputs.
+TEST_F(VectorizedIfExprTest, stringResultsMatchRowByRow) {
+    constexpr size_t kRows = 4096;
+    TExprNode node = expr_node;
+    node.type = gen_type_desc(TPrimitiveType::VARCHAR);
+    const auto with_nulls = strings_of(kRows, 3, 5);
+    const auto without_nulls = strings_of(kRows, 7, 0);
+    const auto other_with_nulls = strings_of(kRows, 13, 4);
+    // Equal to with_nulls on every third row, for nullif.
+    auto partly_equal = strings_of(kRows, 11, 9);
+    for (size_t i = 0; i < kRows; i += 3) {
+        partly_equal[i] = with_nulls[i];
+    }
+
+    auto cond_value = [](bool nullable, size_t i) -> std::optional<bool> {
+        if (nullable && i % 11 == 0) {
+            return std::nullopt;
+        }
+        return i % 3 == 1;
+    };
+    auto cond_column = [&](bool nullable) -> ColumnPtr {
+        auto data = BooleanColumn::create();
+        auto nulls = NullColumn::create();
+        for (size_t i = 0; i < kRows; ++i) {
+            auto v = cond_value(nullable, i);
+            data->append(v.value_or(false));
+            nulls->append(v.has_value() ? 0 : 1);
+        }
+        if (!nullable) {
+            return data;
+        }
+        return NullableColumn::create(std::move(data), std::move(nulls));
+    };
+    auto evaluate = [&](Expr* expr, std::vector<ColumnPtr> inputs, const std::vector<TypeDescriptor>& types) {
+        std::vector<std::unique_ptr<MockExpr>> children;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            children.emplace_back(std::make_unique<MockExpr>(types[i], inputs[i]));
+            expr->_children.emplace_back(children.back().get());
+        }
+        return expr->evaluate(nullptr, nullptr);
+    };
+
+    for (bool cond_nullable : {false, true}) {
+        for (bool lhs_nullable : {false, true}) {
+            for (bool rhs_const : {false, true}) {
+                SCOPED_TRACE(fmt::format("if: cond_nullable={} lhs_nullable={} rhs_const={}", cond_nullable,
+                                         lhs_nullable, rhs_const));
+                const auto& lhs = lhs_nullable ? with_nulls : without_nulls;
+                std::vector<OptString> expected;
+                for (size_t i = 0; i < kRows; ++i) {
+                    auto cond = cond_value(cond_nullable, i);
+                    expected.emplace_back(cond.value_or(false) ? lhs[i]
+                                                               : (rhs_const ? OptString("else") : other_with_nulls[i]));
+                }
+                std::unique_ptr<Expr> expr(VectorizedConditionExprFactory::create_if_expr(node));
+                auto result = evaluate(
+                        expr.get(),
+                        {cond_column(cond_nullable), strings_column(lhs, lhs_nullable),
+                         rhs_const ? const_string_column("else", kRows) : strings_column(other_with_nulls, true)},
+                        {TYPE_BOOLEAN_DESC, TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC});
+                assert_strings_eq(expected, result);
+            }
+        }
+    }
+
+    for (bool rhs_const : {false, true}) {
+        SCOPED_TRACE(fmt::format("ifnull: rhs_const={}", rhs_const));
+        std::vector<OptString> expected;
+        for (size_t i = 0; i < kRows; ++i) {
+            expected.emplace_back(with_nulls[i].has_value() ? with_nulls[i]
+                                                            : (rhs_const ? OptString("dflt") : other_with_nulls[i]));
+        }
+        std::unique_ptr<Expr> expr(VectorizedConditionExprFactory::create_if_null_expr(node));
+        auto result = evaluate(expr.get(),
+                               {strings_column(with_nulls, true), rhs_const ? const_string_column("dflt", kRows)
+                                                                            : strings_column(other_with_nulls, true)},
+                               {TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC});
+        assert_strings_eq(expected, result);
+    }
+
+    {
+        SCOPED_TRACE("nullif");
+        std::vector<OptString> expected;
+        for (size_t i = 0; i < kRows; ++i) {
+            const bool equal =
+                    with_nulls[i].has_value() && partly_equal[i].has_value() && *with_nulls[i] == *partly_equal[i];
+            expected.emplace_back(equal ? std::nullopt : with_nulls[i]);
+        }
+        std::unique_ptr<Expr> expr(VectorizedConditionExprFactory::create_null_if_expr(node));
+        auto result = evaluate(expr.get(), {strings_column(with_nulls, true), strings_column(partly_equal, true)},
+                               {TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC});
+        assert_strings_eq(expected, result);
     }
 }
 
