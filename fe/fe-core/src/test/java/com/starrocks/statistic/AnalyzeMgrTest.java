@@ -22,16 +22,21 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TabletStatMgr;
 import com.starrocks.catalog.system.information.AnalyzeStatusSystemTable;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.journal.JournalEntity;
 import com.starrocks.persist.OperationType;
+import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
+import com.starrocks.sql.optimizer.statistics.StatisticsCalcUtils;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.thrift.TAnalyzeStatusReq;
 import com.starrocks.thrift.TUniqueId;
@@ -50,6 +55,7 @@ import org.junit.jupiter.api.Test;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class AnalyzeMgrTest {
     public static ConnectContext connectContext;
@@ -377,6 +383,71 @@ public class AnalyzeMgrTest {
                 requestId, sourceType, null, 44444L, 10000);
         transactionState.setTxnCommitAttachment(new InsertTxnCommitAttachment(loadedRows));
         return transactionState;
+    }
+
+    @Test
+    public void testUpdatesDoNotInflateSampleRowCount() throws Exception {
+        boolean oldSyncTabletStats = Config.enable_sync_tablet_stats;
+        Config.enable_sync_tablet_stats = false;
+        try {
+            String dbName = "db_update_rows";
+            StarRocksAssert starRocksAssert = new StarRocksAssert(connectContext);
+            starRocksAssert.withDatabase(dbName).useDatabase(dbName)
+                    .withTable("create table t (k bigint not null, v bigint) primary key(k) " +
+                            "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Database db = starRocksAssert.getDb(dbName);
+            OlapTable table = (OlapTable) starRocksAssert.getTable(dbName, "t");
+            AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
+            long rows = 1000L;
+            BasicStatsMeta meta = new BasicStatsMeta(db.getId(), table.getId(), List.of("k"),
+                    StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.now(), Map.of(), rows);
+            analyzeMgr.replayAddBasicStatsMeta(meta);
+            table.getPartitions().forEach(p -> p.getDefaultPhysicalPartition().getQueryableBaseIndex().setRowCount(rows));
+            new MockUp<TabletStatMgr>() {
+                @Mock
+                public LocalDateTime getLastWorkTimestamp() {
+                    return LocalDateTime.MIN; // Keep SAMPLE planning on the seeded statistics total.
+                }
+            };
+            try {
+                LogicalOlapScanOperator scan = new LogicalOlapScanOperator(table);
+                for (int i = 0; i < 5; i++) {
+                    TransactionState txn = newTransactionState(db.getId(), table.getId(),
+                            TransactionState.LoadJobSourceType.INSERT_STREAMING, rows);
+                    txn.setTxnCommitAttachment(new InsertTxnCommitAttachment(rows, true));
+                    // Exercise the persisted transaction format used by followers and restart replay.
+                    txn = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(txn), TransactionState.class);
+                    Assertions.assertTrue(((InsertTxnCommitAttachment) txn.getTxnCommitAttachment()).isUpdate());
+                    Assertions.assertEquals(rows,
+                            ((InsertTxnCommitAttachment) txn.getTxnCommitAttachment()).getLoadedRows());
+                    analyzeMgr.updateLoadRows(txn);
+                    Assertions.assertEquals(rows, meta.getTotalRows());
+                    Assertions.assertEquals(rows * (i + 1), meta.getDeltaRows());
+                    Assertions.assertEquals(rows, StatisticsCalcUtils.getTableRowCount(table, scan));
+                }
+                // Old journals and ordinary INSERTs retain their previous accounting.
+                InsertTxnCommitAttachment old = GsonUtils.GSON.fromJson("{\"loadedRows\":7}",
+                        InsertTxnCommitAttachment.class);
+                Assertions.assertFalse(old.isUpdate());
+                TransactionState insert = newTransactionState(db.getId(), table.getId(),
+                        TransactionState.LoadJobSourceType.INSERT_STREAMING, 7);
+                insert.setTxnCommitAttachment(old);
+                analyzeMgr.updateLoadRows(insert);
+                Assertions.assertEquals(rows + 7, meta.getTotalRows());
+                Assertions.assertEquals(rows * 5 + 7, meta.getDeltaRows());
+                Assertions.assertEquals(rows + 7, StatisticsCalcUtils.getTableRowCount(table, scan));
+                // An UPDATE without stats metadata must not seed a fake inserted-row total.
+                analyzeMgr.getBasicStatsMetaMap().remove(table.getId());
+                insert.setTxnCommitAttachment(new InsertTxnCommitAttachment(rows, true));
+                analyzeMgr.updateLoadRows(insert);
+                Assertions.assertNull(analyzeMgr.getTableBasicStatsMeta(table.getId()));
+            } finally {
+                analyzeMgr.getBasicStatsMetaMap().remove(table.getId());
+                starRocksAssert.dropDatabase(dbName);
+            }
+        } finally {
+            Config.enable_sync_tablet_stats = oldSyncTabletStats;
+        }
     }
 
     @Test

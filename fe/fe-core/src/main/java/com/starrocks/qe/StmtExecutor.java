@@ -4311,7 +4311,7 @@ public class StmtExecutor {
                         attachment.setRequireEmptyPartitions(true);
                     }
                 } else {
-                    attachment = new InsertTxnCommitAttachment(loadedRows);
+                    attachment = new InsertTxnCommitAttachment(loadedRows, stmt instanceof UpdateStmt);
                 }
                 List<TabletCommitInfo> commitInfos = TabletCommitInfo.fromThrift(coord.getCommitInfos());
                 List<TabletFailInfo> failInfos = TabletFailInfo.fromThrift(coord.getFailInfos());
