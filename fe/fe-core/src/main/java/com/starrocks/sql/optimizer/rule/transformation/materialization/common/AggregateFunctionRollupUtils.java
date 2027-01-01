@@ -140,7 +140,8 @@ public class AggregateFunctionRollupUtils {
         if (rollup instanceof CallOperator && !rollup.getType().equals(aggCall.getType())) {
             rollup = new CastOperator(aggCall.getType(), rollup, true);
         }
-        if (!hasGroupByKeys && aggCall.getFnName().equals(FunctionSet.COUNT)) {
+        if (!hasGroupByKeys && (aggCall.getFnName().equals(FunctionSet.COUNT)
+                || aggCall.getFnName().equals(FunctionSet.MULTI_DISTINCT_COUNT))) {
             // NOTE: This can only happen when query has no group-by keys.
             // A scalar aggregate returns one row even over no input: count returns 0 there, but its rollup
             // (sum(count_col), array_length(array_unique_agg(...)), ...) returns NULL.
