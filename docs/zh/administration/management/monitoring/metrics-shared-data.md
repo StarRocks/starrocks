@@ -32,6 +32,20 @@ Shared-data Dashboard 包括以下监控指标类别：
 
 - 描述 Public Version 队列中的任务数量。
 
+#### Publish 垃圾缓存清理
+
+以下为进程生命周期累积 bvar Counter，单位为文件，无标签。用于 `lake_drop_garbage_file_cache_on_publish`，跳过复制批次。
+
+| Counter | 含义 |
+| --- | --- |
+| `lake_garbage_cache_drop_files` | 成功的本地缓存清理调用数。 |
+| `lake_garbage_cache_drop_failed` | 调用或创建文件系统失败的文件数，不含 NotFound，不重试。 |
+| `lake_garbage_cache_drop_skipped_shared` | 因可能共享或打包而跳过的去重候选文件数。 |
+| `lake_garbage_cache_drop_skipped_live` | 被最终存活文件安全过滤器移除的去重候选文件数。预期始终为 **0**；非零表示垃圾生成不一致，并非发生了不安全清理。 |
+| `lake_garbage_cache_drop_rejected` | 后台任务提交失败而跳过的文件数。 |
+
+忽略 NotFound，不计成功或失败。每次发布先去重，存活过滤优先于共享过滤。这些指标不统计对象存储删除。队列和活动任务指标仍与文件删除共用。
+
 ### Metadata
 
 #### Get Tablet Metadata

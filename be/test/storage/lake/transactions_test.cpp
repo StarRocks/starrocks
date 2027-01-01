@@ -1,9 +1,11 @@
 #include "storage/lake/transactions.h"
 
+#include <bvar/bvar.h>
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,8 +13,10 @@
 #include "base/testutil/id_generator.h"
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
+#include "common/config_lake_fwd.h"
 #include "common/status.h"
 #include "common/statusor.h"
+#include "fs/fs.h"
 #include "fs/remote_read_context.h"
 #include "gen_cpp/lake_types.pb.h"
 #include "gen_cpp/types.pb.h"
@@ -21,6 +25,7 @@
 #include "storage/lake/metacache.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/txn_log.h"
+#include "storage/lake/vacuum.h"
 #include "test_util.h"
 
 namespace starrocks::lake {
@@ -328,6 +333,216 @@ protected:
     constexpr static const char* const kTestDirectory = "test_no_op_publish";
     std::shared_ptr<TabletMetadataPB> _tablet_metadata;
 };
+
+class GarbageCacheDropTest : public NoOpPublishTest {
+public:
+    void SetUp() override {
+        NoOpPublishTest::SetUp();
+        _old_flag = config::lake_drop_garbage_file_cache_on_publish;
+        config::lake_drop_garbage_file_cache_on_publish = true;
+        SyncPoint::GetInstance()->SetCallBack("drop_local_cache_async:drop_local_cache", [&](void* arg) {
+            _dropped.insert(*static_cast<const std::string*>(arg));
+            ++_drop_calls;
+        });
+        SyncPoint::GetInstance()->EnableProcessing();
+    }
+
+    void TearDown() override {
+        wait();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+        config::lake_drop_garbage_file_cache_on_publish = _old_flag;
+        NoOpPublishTest::TearDown();
+    }
+
+protected:
+    void wait() { StorageEngine::instance()->wait_storage_cleanup_tasks(); }
+    int64_t metric(const char* name) { return std::stoll(bvar::Variable::describe_exposed(name)); }
+    std::string path(const std::string& name) { return _tablet_mgr->segment_location(_tablet_metadata->id(), name); }
+
+    // Real compaction publish, with a surviving output and no physical data reads needed.
+    StatusOr<TabletMetadataPtr> compact(bool replication = false) {
+        auto* rowset = _tablet_metadata->add_rowsets();
+        rowset->set_id(1);
+        rowset->set_num_rows(1);
+        rowset->add_segment_metas()->set_filename("input.dat");
+        rowset->add_del_files()->set_name("input.del");
+        _tablet_metadata->set_next_rowset_id(2);
+        RETURN_IF_ERROR(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+        auto log = make_txn_log(_tablet_metadata->id(), next_id());
+        auto* op = log->mutable_op_compaction();
+        op->add_input_rowsets(1);
+        op->mutable_output_rowset()->set_num_rows(1);
+        op->mutable_output_rowset()->add_segment_metas()->set_filename("output.dat");
+        RETURN_IF_ERROR(_tablet_mgr->put_txn_log(log));
+        std::vector<TxnInfoPB> infos{make_txn_info(log->txn_id(), {})};
+        if (replication) {
+            auto repl = make_txn_log(_tablet_metadata->id(), next_id());
+            auto* meta = repl->mutable_op_replication()->mutable_txn_meta();
+            meta->set_txn_state(ReplicationTxnStatePB::TXN_REPLICATED);
+            meta->set_incremental_snapshot(true);
+            meta->set_snapshot_version(3);
+            RETURN_IF_ERROR(_tablet_mgr->put_txn_log(repl));
+            infos.emplace_back(make_txn_info(repl->txn_id(), {}));
+        }
+        return publish_version(_tablet_mgr.get(), PublishTabletInfo(_tablet_metadata->id()), 1, 1 + infos.size(), infos,
+                               /*skip_write_tablet_metadata=*/false);
+    }
+
+    bool _old_flag;
+    std::set<std::string> _dropped;
+    int _drop_calls = 0;
+};
+
+TEST_F(GarbageCacheDropTest, compaction_and_flag_off) {
+    config::lake_drop_garbage_file_cache_on_publish = false;
+    ASSERT_OK(compact().status());
+    wait();
+    EXPECT_TRUE(_dropped.empty());
+
+    // Reapply from version 1 with a different txn id, bypassing only the metadata early return.
+    _tablet_mgr->metacache()->erase(
+            MetacacheKey::tablet_metadata(_tablet_mgr->tablet_metadata_location(_tablet_metadata->id(), 2)));
+    _tablet_metadata->clear_rowsets();
+    config::lake_drop_garbage_file_cache_on_publish = true;
+    auto dropped = metric("lake_garbage_cache_drop_files");
+    auto failed = metric("lake_garbage_cache_drop_failed");
+    ASSERT_OK(compact().status());
+    wait();
+    EXPECT_EQ((std::set<std::string>{path("input.dat"), path("input.del")}), _dropped);
+    EXPECT_EQ(2, _drop_calls);
+    // The local test filesystem returns NotFound for cache drops: ignore, don't retry.
+    EXPECT_EQ(dropped, metric("lake_garbage_cache_drop_files"));
+    EXPECT_EQ(failed, metric("lake_garbage_cache_drop_failed"));
+}
+
+TEST_F(GarbageCacheDropTest, replication_batch_drops_nothing) {
+    ASSERT_OK(compact(/*replication=*/true).status());
+    wait();
+    EXPECT_TRUE(_dropped.empty());
+}
+
+TEST_F(GarbageCacheDropTest, drop_errors_and_rejection_do_not_fail_publish) {
+    auto failed = metric("lake_garbage_cache_drop_failed");
+    SyncPoint::GetInstance()->SetCallBack("drop_local_cache_async:result", [](void* arg) {
+        *static_cast<Status*>(arg) = Status::IOError("injected cache error");
+    });
+    ASSERT_OK(compact().status());
+    wait();
+    EXPECT_EQ(failed + 2, metric("lake_garbage_cache_drop_failed"));
+
+    auto rejected = metric("lake_garbage_cache_drop_rejected");
+    SyncPoint::GetInstance()->SetCallBack("drop_local_cache_async:submit", [](void* arg) {
+        *static_cast<Status*>(arg) = Status::ServiceUnavailable("injected rejection");
+    });
+    _tablet_mgr->metacache()->erase(
+            MetacacheKey::tablet_metadata(_tablet_mgr->tablet_metadata_location(_tablet_metadata->id(), 2)));
+    _tablet_metadata->clear_rowsets();
+    ASSERT_OK(compact().status());
+    wait();
+    EXPECT_EQ(rejected + 2, metric("lake_garbage_cache_drop_rejected"));
+    EXPECT_EQ(2, _drop_calls);
+}
+
+TEST_F(GarbageCacheDropTest, combined_log_cache_options) {
+    ConfigResetGuard skip_guard(&config::lake_skip_local_cache_for_combined_txn_log, false);
+    ConfigResetGuard checksum_guard(&config::lake_enable_protobuf_file_checksum, false);
+    for (bool checksum : {false, true}) {
+        config::lake_enable_protobuf_file_checksum = checksum;
+        for (bool skip : {false, true}) {
+            config::lake_skip_local_cache_for_combined_txn_log = skip;
+            int writes = 0;
+            int reads = 0;
+            SyncPoint::GetInstance()->SetCallBack("ProtobufFile::save:options", [&](void* arg) {
+                EXPECT_EQ(skip, static_cast<WritableFileOptions*>(arg)->skip_fill_local_cache);
+                ++writes;
+            });
+            SyncPoint::GetInstance()->SetCallBack("ProtobufFile::load:fill_cache", [&](void* arg) {
+                EXPECT_EQ(!skip, *static_cast<bool*>(arg));
+                ++reads;
+            });
+            CombinedTxnLogPB combined;
+            auto* log = combined.add_txn_logs();
+            log->set_tablet_id(_tablet_metadata->id());
+            log->set_partition_id(1);
+            log->set_txn_id(next_id());
+            ASSERT_OK(_tablet_mgr->put_combined_txn_log(combined));
+            auto info = make_txn_info(log->txn_id(), {});
+            info.set_combined_txn_log(true);
+            ASSERT_OK(load_txn_log(_tablet_mgr.get(), {_tablet_metadata->id()}, info).status());
+            EXPECT_EQ(1, writes);
+            EXPECT_EQ(1, reads);
+            // A second load stays in the metacache, independently of the local-cache flag.
+            ASSERT_OK(load_txn_log(_tablet_mgr.get(), {_tablet_metadata->id()}, info).status());
+            EXPECT_EQ(1, reads);
+            SyncPoint::GetInstance()->ClearCallBack("ProtobufFile::load:fill_cache");
+            SyncPoint::GetInstance()->SetCallBack("ProtobufFile::save:options", [&](void* arg) {
+                EXPECT_FALSE(static_cast<WritableFileOptions*>(arg)->skip_fill_local_cache);
+                ++writes;
+            });
+            ASSERT_OK(_tablet_mgr->put_txn_log(make_txn_log(_tablet_metadata->id(), next_id())));
+            ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+            EXPECT_EQ(3, writes);
+            SyncPoint::GetInstance()->ClearCallBack("ProtobufFile::save:options");
+        }
+    }
+}
+
+TEST_F(GarbageCacheDropTest, live_shared_and_superseded_files) {
+    TabletMetadataPB base;
+    TabletMetadataPB next;
+    next.set_id(_tablet_metadata->id());
+    auto* live = next.add_rowsets();
+    live->add_segment_metas()->set_filename("live.dat");
+    live->add_del_files()->set_name("live.del");
+    (*next.mutable_delvec_meta()->mutable_version_to_file())[2].set_name("live.delvec");
+    next.mutable_sstable_meta()->add_sstables()->set_filename("live.sst");
+    (*next.mutable_dcg_meta()->mutable_dcgs())[1].add_column_files("live.cols");
+    for (auto name : {"live.dat", "live.del", "live.delvec", "live.sst", "live.cols", "dead.dat"}) {
+        next.add_orphan_files()->set_name(name);
+    }
+    auto* shared_orphan = next.add_orphan_files();
+    shared_orphan->set_name("shared.cols");
+    shared_orphan->set_shared(true);
+    auto* input = next.add_compaction_inputs();
+    auto* bundled = input->add_segment_metas();
+    bundled->set_filename("bundle.dat");
+    bundled->set_bundle_file_offset(0);
+    auto* shared_segment = input->add_segment_metas();
+    shared_segment->set_filename("shared.dat");
+    shared_segment->set_shared(true);
+    auto* shared_del = input->add_del_files();
+    shared_del->set_name("shared.del");
+    shared_del->set_shared(true);
+    (*base.mutable_delvec_meta()->mutable_version_to_file())[1].set_name("dead.delvec");
+    (*base.mutable_delvec_meta()->mutable_version_to_file())[2].set_name("live.delvec");
+    auto& shared_dv = (*base.mutable_delvec_meta()->mutable_version_to_file())[3];
+    shared_dv.set_name("shared.delvec");
+    shared_dv.set_shared(true);
+    base.mutable_sstable_meta()->add_sstables()->set_filename("dead.sst");
+    auto* shared_sst = base.mutable_sstable_meta()->add_sstables();
+    shared_sst->set_filename("shared.sst");
+    shared_sst->set_shared(true);
+    // Shared provenance from the base must survive an unmarked duplicate garbage record.
+    auto* base_bundle = base.add_rowsets()->add_segment_metas();
+    base_bundle->set_filename("base_bundle.dat");
+    base_bundle->set_bundle_file_offset(0);
+    next.add_orphan_files()->set_name("base_bundle.dat");
+    // Duplicate candidates are queued once, even when found via different garbage sources.
+    next.add_orphan_files()->set_name("dead.sst");
+    auto skipped_live = metric("lake_garbage_cache_drop_skipped_live");
+    auto skipped_shared = metric("lake_garbage_cache_drop_skipped_shared");
+    auto dropped = metric("lake_garbage_cache_drop_files");
+    SyncPoint::GetInstance()->SetCallBack("drop_local_cache_async:result",
+                                          [](void* arg) { *static_cast<Status*>(arg) = Status::OK(); });
+    drop_garbage_file_cache(_tablet_mgr.get(), base, next);
+    wait();
+    EXPECT_EQ((std::set<std::string>{path("dead.dat"), path("dead.delvec"), path("dead.sst")}), _dropped);
+    EXPECT_EQ(3, _drop_calls);
+    EXPECT_EQ(dropped + 3, metric("lake_garbage_cache_drop_files"));
+    EXPECT_EQ(skipped_live + 5, metric("lake_garbage_cache_drop_skipped_live"));
+    EXPECT_EQ(skipped_shared + 7, metric("lake_garbage_cache_drop_skipped_shared"));
+}
 
 // Verifies that no_op_publish=true advances the partition version by writing a
 // new metadata file at new_version whose content equals base_version. Notably,

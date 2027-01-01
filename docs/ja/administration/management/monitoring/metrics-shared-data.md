@@ -32,6 +32,20 @@ Shared-data Dashboard には、次のカテゴリの監視メトリクスが含�
 
 - 説明: キュー内の Public Version タスクの数。
 
+#### Publish 不要ファイルのキャッシュ排除
+
+以下はプロセス存続期間中の bvar Counter です。単位はファイル、ラベルはありません。`lake_drop_garbage_file_cache_on_publish` に適用し、レプリケーションバッチは除外します。
+
+| Counter | 意味 |
+| --- | --- |
+| `lake_garbage_cache_drop_files` | 成功したローカルキャッシュ排除呼び出し数。 |
+| `lake_garbage_cache_drop_failed` | 呼び出しまたはファイルシステム作成に失敗したファイル数。NotFound は除外し、再試行しません。 |
+| `lake_garbage_cache_drop_skipped_shared` | 共有・バンドルの可能性により除外した重複排除済み候補数。 |
+| `lake_garbage_cache_drop_skipped_live` | 最終的な参照中ファイルの安全フィルターが除外した重複排除済み候補数。期待値は常に **0**。非ゼロは不要ファイル生成の不整合を示し、安全でない排除の実行を示すものではありません。 |
+| `lake_garbage_cache_drop_rejected` | バックグラウンドタスクの投入失敗で除外したファイル数。 |
+
+NotFound は成功にも失敗にも加算しません。候補は publish ごとに重複排除し、参照中ファイルのフィルターを共有より優先します。オブジェクトストレージの削除数ではありません。キュー・実行中タスクのメトリクスはファイル削除と共用します。
+
 ### Metadata
 
 #### Get Tablet Metadata
