@@ -253,6 +253,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：BE 检查缓存的 bRPC stub 并重置连接已失败的 stub 的时间间隔。bRPC 会每隔几秒对已失败的连接进行健康检查，直到该连接被释放。如果目标地址不可达（例如 Kubernetes 中重启后的 BE Pod 的旧 IP 地址），每次检查都会打印 `Fail to wait EPOLLOUT` 日志。重置 stub 会释放已失败的连接，stub 在下一次 RPC 时建立新连接。小于或等于 `0` 的值表示关闭该检查。
 - 引入版本：v4.2.0
 
+### brpc_idle_timeout_second
+
+- 默认值：30
+- 类型：Int
+- 单位：秒
+- 是否动态：否
+- 描述：在 BE 启动时设置 bRPC 的 `idle_timeout_second` 参数。连接池中的连接如果在该秒数内没有数据传输，将被关闭。非正数表示不关闭空闲连接。仅当 `brpc_connection_type` 为 `"pooled"` 时生效。如需在不重启的情况下修改，可通过 bRPC 端口的 flags 页面：`/flags/idle_timeout_second?setvalue=<秒数>`，但该方式设置的值在 BE 重启后会丢失。
+- 引入版本：-
+
 ### brpc_max_body_size
 
 - 默认值：2147483648
