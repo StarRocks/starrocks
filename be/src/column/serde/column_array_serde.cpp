@@ -399,7 +399,13 @@ public:
             uint64_t serialized_size = 0;
             ASSIGN_OR_RETURN(buff, read_little_endian_64(buff, end, &serialized_size));
             RETURN_IF_ERROR(check_remaining_size(buff, end, serialized_size));
-            pool.emplace_back(Slice(buff, serialized_size));
+            if constexpr (std::is_same_v<T, PercentileValue>) {
+                if (!column->deserialize_and_append(Slice(buff, serialized_size))) {
+                    return Status::Corruption("Invalid serialized percentile value");
+                }
+            } else {
+                pool.emplace_back(Slice(buff, serialized_size));
+            }
             buff += serialized_size;
         }
         return buff;
