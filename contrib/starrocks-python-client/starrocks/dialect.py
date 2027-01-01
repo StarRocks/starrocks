@@ -700,7 +700,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         # if self.dialect.test_replication_num and "replication_num" not in props_dict:
         #     props_dict.setdefault("replication_num", str(self.dialect.test_replication_num))
         if props_dict:
-            props = ",\n".join([f'{self.indent}"{k}"="{v}"' for k, v in props_dict.items()])
+            props = ",\n".join([f'{self.indent}"{k}"="{self._property_text(v)}"' for k, v in props_dict.items()])
             table_opts.append(f"PROPERTIES(\n{props}\n)")
 
         logger.debug("table opts for table: %s, schema: %s, processed opts: %r", table.name, table.schema, table_opts)
@@ -749,6 +749,13 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
             if k.lower() == key.lower():
                 return v
         return default
+
+    @staticmethod
+    def _property_text(value: Any) -> str:
+        """Return a property value as StarRocks writes it, with a bool as ``true`` or ``false``."""
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return str(value)
 
     def get_column_specification(self, column: sa_schema.Column, **kw: Any) -> str:
         """Builds column DDL for StarRocks, handling StarRocks-specific features.
@@ -1130,7 +1137,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
 
         # ALTER PROPERTIES
         if alter.properties is not None:
-            props_str = ", ".join([f'"{k}" = "{v}"' for k, v in alter.properties.items()])
+            props_str = ", ".join([f'"{k}" = "{self._property_text(v)}"' for k, v in alter.properties.items()])
             statements.append(f"ALTER MATERIALIZED VIEW {mv_name} SET ({props_str})")
 
         if not statements:
