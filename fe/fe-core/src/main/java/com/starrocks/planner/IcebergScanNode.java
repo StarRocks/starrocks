@@ -108,22 +108,11 @@ public class IcebergScanNode extends ScanNode {
     }
 
     @Override
-<<<<<<< HEAD
-=======
     public boolean isReachLimit() {
         return reachLimit;
     }
 
     @Override
-    public void addRuntimeFilterSummary(PScanRuntimeFilterSummary summary) {
-        IcebergConnectorScanRangeSource source = scanRangeSource;
-        if (source != null) {
-            source.addRuntimeFilterSummary(summary);
-        }
-    }
-
-    @Override
->>>>>>> c2d9dfd ([BugFix] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#89248))
     public void clear() {
         try {
             if (icebergTable != null) {
