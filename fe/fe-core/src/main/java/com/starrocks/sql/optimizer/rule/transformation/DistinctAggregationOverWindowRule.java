@@ -23,8 +23,13 @@ import com.starrocks.analysis.AnalyticWindow;
 import com.starrocks.analysis.Expr;
 import com.starrocks.analysis.JoinOperator;
 import com.starrocks.catalog.FunctionSet;
+<<<<<<< HEAD
 import com.starrocks.catalog.ScalarType;
 import com.starrocks.catalog.Type;
+=======
+import com.starrocks.sql.ast.JoinOperator;
+import com.starrocks.sql.ast.expression.AnalyticWindow;
+>>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -47,7 +52,6 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
@@ -567,7 +571,8 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
 
                 Map<ColumnRefOperator, ScalarOperator> outputExprs = e.getValue().stream().collect(
                         Collectors.toMap(Pair::getFirst,
-                                p -> createSubfield(fusedMultiDistinctColRef, p.getSecond())));
+                                p -> new SubfieldOperator(fusedMultiDistinctColRef, p.getSecond().getType(),
+                                        List.of(p.getValue().getFnName()))));
                 Map<ColumnRefOperator, CallOperator> windowCalls = Maps.newHashMap();
                 windowCalls.put(fusedMultiDistinctColRef, fusedMultiDistinct);
                 results.add(new DistinctAggRewriteResult(arg, windowCalls, outputExprs));
@@ -575,6 +580,7 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
             return results;
         }
 
+<<<<<<< HEAD
         // The BE returns a NULL struct for a frame without non-NULL input. sum and avg are NULL then, but count is 0.
         private static ScalarOperator createSubfield(ColumnRefOperator fusedColRef, CallOperator call) {
             SubfieldOperator subfield = new SubfieldOperator(fusedColRef, call.getType(), List.of(call.getFnName()));
@@ -587,6 +593,8 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                             com.starrocks.catalog.Function.CompareMode.IS_IDENTICAL));
         }
 
+=======
+>>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
         public OptExpression convertSingleDistinctAgg(OptExpression joinLhsOpt, List<ColumnRefOperator> groupBy,
                                                       LogicalWindowOperator windowOp, int cteId,
                                                       List<ColumnRefOperator> cteProduceOutputColumnRef,

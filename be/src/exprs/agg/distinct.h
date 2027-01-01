@@ -766,19 +766,31 @@ static constexpr bool enable_bit_avg(const int bits) {
     return (bits & COMPUTE_AVG_BIT) != 0;
 }
 
+// The types that fused_multi_distinct can sum. lt_is_numeric does not cover the legacy DECIMALV2.
+template <LogicalType LT>
+inline constexpr bool is_fused_distinct_summable = lt_is_numeric<LT> || lt_is_decimalv2<LT>;
+
 template <LogicalType LT, LogicalType SumLT, int compute_bits,
           template <LogicalType X, LogicalType Y, bool, typename = guard::Guard> class TDistinctAggState,
           typename T = RunTimeCppType<LT>>
 struct TFusedMultiDistinctFunction final
+<<<<<<< HEAD
         : public AggregateFunctionBatchHelper<
                   TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>,
+=======
+        : public UnaryAggregateFunctionBatchHelper<
+                  LT, TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>,
+>>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
                   TFusedMultiDistinctFunction<LT, SumLT, compute_bits, TDistinctAggState, T>> {
-    using State = TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>;
+    using State = TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>;
     using InputColumn = RunTimeColumnType<LT>;
     using SumColumn = RunTimeColumnType<SumLT>;
     static constexpr auto AvgLT = AvgResultLT<LT>;
     using AvgColumn = RunTimeColumnType<AvgLT>;
     using AvgCppType = RunTimeCppType<AvgLT>;
+
+    // The struct itself is never NULL: a frame without non-NULL input has count 0, and only its sum and avg are NULL.
+    bool is_result_non_nullable() const override { return true; }
 
     void reset(FunctionContext* ctx, const Columns& args, AggDataPtr __restrict state) const override {
         this->data(state).reset();
@@ -793,34 +805,61 @@ struct TFusedMultiDistinctFunction final
             auto* count_column = struct_column->field_column("count").get();
             auto* count_data_column = down_cast<Int64Column*>(ColumnHelper::get_data_column(count_column));
             const auto count = state_impl.distinct_count();
+            auto& count_data = count_data_column->get_data();
             for (auto i = start; i < end; ++i) {
-                count_data_column->get_data()[i] = count;
+                count_data[i] = count;
             }
         }
 
         // compute sum
+<<<<<<< HEAD
         if constexpr (lt_is_numeric<LT> && enable_bit_sum(compute_bits)) {
             auto* sum_column = struct_column->field_column("sum").get();
             auto* sum_data_column = down_cast<SumColumn*>(ColumnHelper::get_data_column(sum_column));
             const auto sum = state_impl.sum;
             for (auto i = start; i < end; ++i) {
                 sum_data_column->get_data()[i] = sum;
+=======
+        if constexpr (is_fused_distinct_summable<LT> && enable_bit_sum(compute_bits)) {
+            auto* sum_column = struct_column->field_column_raw_ptr("sum").value();
+            if (state_impl.distinct_count() == 0) {
+                _set_nulls(sum_column, start, end);
+            } else {
+                Column* sum_data_col = const_cast<Column*>(ColumnHelper::get_data_column(sum_column));
+                auto* sum_data_column = static_cast<SumColumn*>(sum_data_col);
+                const auto sum = state_impl.sum;
+                auto& sum_data = sum_data_column->get_data();
+                for (auto i = start; i < end; ++i) {
+                    sum_data[i] = sum;
+                }
+>>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
             }
         }
 
         // compute avg
+<<<<<<< HEAD
         if constexpr (lt_is_numeric<LT> && enable_bit_avg(compute_bits)) {
             auto* avg_column = struct_column->field_column("avg").get();
             auto* avg_data_column = down_cast<AvgColumn*>(ColumnHelper::get_data_column(avg_column));
+=======
+        if constexpr (is_fused_distinct_summable<LT> && enable_bit_avg(compute_bits)) {
+            auto* avg_column = struct_column->field_column_raw_ptr("avg").value();
+            Column* avg_data_col = const_cast<Column*>(ColumnHelper::get_data_column(avg_column));
+            auto* avg_data_column = static_cast<AvgColumn*>(avg_data_col);
+>>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
             const auto sum = state_impl.sum;
             const auto count = state_impl.distinct_count();
 
             if (count == 0) {
+<<<<<<< HEAD
                 DCHECK(avg_column->is_nullable());
                 auto& null_data = down_cast<NullableColumn*>(avg_column)->null_column()->get_data();
                 for (auto i = start; i < end; ++i) {
                     null_data[i] = DATUM_NULL;
                 }
+=======
+                _set_nulls(avg_column, start, end);
+>>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
                 return;
             }
 
@@ -831,11 +870,14 @@ struct TFusedMultiDistinctFunction final
                 static_assert(lt_is_decimal128<AvgLT> || lt_is_decimal256<AvgLT>,
                               "Result type of avg on decimal32/64/128/256 is decimal 128 or 256");
                 avg = decimal_div_integer<AvgCppType>(AvgCppType(sum), AvgCppType(count), ctx->get_arg_type(0)->scale);
+            } else if constexpr (lt_is_decimalv2<LT>) {
+                avg = sum / DecimalV2Value(count, 0);
             } else {
                 DCHECK(false) << "Invalid LogicalTypes for avg function";
             }
+            auto& avg_data = avg_data_column->get_data();
             for (auto i = start; i < end; ++i) {
-                avg_data_column->get_data()[i] = avg;
+                avg_data[i] = avg;
             }
         }
     }
@@ -882,6 +924,15 @@ struct TFusedMultiDistinctFunction final
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
                                      ColumnPtr* dst) const override {
         DCHECK(false) << "Shouldn't call this method for window function!";
+    }
+
+private:
+    static void _set_nulls(Column* column, size_t start, size_t end) {
+        DCHECK(column->is_nullable());
+        auto* nullable_column = down_cast<NullableColumn*>(column);
+        auto& null_data = nullable_column->null_column_data();
+        std::fill(null_data.begin() + start, null_data.begin() + end, DATUM_NULL);
+        nullable_column->set_has_null(true);
     }
 };
 
