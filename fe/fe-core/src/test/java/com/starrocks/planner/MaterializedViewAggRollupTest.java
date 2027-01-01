@@ -728,4 +728,19 @@ public class MaterializedViewAggRollupTest extends MaterializedViewTestBase {
             }
         });
     }
+
+    @Test
+    public void testMultiDistinctCountIsZeroOverNoRows() {
+        String mv = "CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as " +
+                "select LO_ORDERDATE, array_agg_distinct(LO_REVENUE) as a, bitmap_union(to_bitmap(LO_CUSTKEY)) as b " +
+                "from lineorder group by LO_ORDERDATE";
+        starRocksAssert.withMaterializedView(mv, () -> {
+            for (String count : List.of("multi_distinct_count(LO_REVENUE)", "count(distinct LO_REVENUE)")) {
+                // without group by there is one row even if no row matches: the count must be 0 and not NULL
+                sql("select " + count + " from lineorder where LO_ORDERDATE > 100").contains("mv0", "coalesce(");
+                sql("select LO_ORDERDATE, " + count + " from lineorder group by LO_ORDERDATE")
+                        .contains("mv0").notContain("coalesce(");
+            }
+        });
+    }
 }
