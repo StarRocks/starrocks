@@ -200,12 +200,42 @@ Ranger クラスターを操作する権限がない場合や、この機能が�
 
 2. (オプション) Ranger の監査ログサービスを使用する場合は、各 FE マシンの `fe/conf` フォルダーに [ranger-starrocks-audit.xml](https://github.com/StarRocks/starrocks/blob/main/conf/ranger/ranger-starrocks-audit.xml) ファイルを作成します。内容をコピーし、**`xasecure.audit.solr.solr_url` の `solr_url` を自分の `solr_url` に置き換えて**、ファイルを保存します。
 
-   StarRocks は Ranger の監査ログの送信先として次の 2 つをサポートしますが、同時に使用できるのはどちらか一方のみです。
+   StarRocks は Ranger の監査ログの送信先として次をサポートします。
 
-   - Solr: テンプレートで使用されている `xasecure.audit.solr.*` プロパティを使用します。`xasecure.audit.destination.solr` による Solr の設定はサポートされていません。
+   - Solr (監査イベントごとに 1 リクエスト): テンプレートで使用されている `xasecure.audit.solr.*` プロパティを使用します。テンプレートの設定では、クエリはその監査イベントを Solr が受信するまで待機します。
+   - Solr (バッチ): `xasecure.audit.destination.solr.*` プロパティを使用します。クエリは Solr を待機しません。以下の例を参照してください。
    - ローカルファイル: `xasecure.audit.destination.file` を `true` に、`xasecure.audit.destination.file.dir` を監査ファイルのディレクトリに設定します。
 
-   `xasecure.audit.destination.*` プロパティのいずれかが有効になると、Ranger は Solr のものを含め、すべての `xasecure.audit.<destination>.*` プロパティを無視します。`ranger-hive-audit.xml` も同様です。
+   `xasecure.audit.destination.*` プロパティのいずれかが有効になると、Ranger は Solr のものを含め、すべての `xasecure.audit.<destination>.*` プロパティを無視します。監査ログを Solr とローカルファイルの両方に書き込むには、`xasecure.audit.destination.solr` と `xasecure.audit.destination.file` の両方を有効にします。
+
+   監査イベントをバッチで Solr に送信するには、次のプロパティを追加します。
+
+   ```xml
+   <property>
+       <name>xasecure.audit.destination.solr</name>
+       <value>true</value>
+   </property>
+   <property>
+       <name>xasecure.audit.destination.solr.urls</name>
+       <value>http://solr_host:8983/solr/ranger_audits</value>
+   </property>
+   <!-- オプション: Solr が利用できない間、監査イベントをディスクに保存します。 -->
+   <property>
+       <name>xasecure.audit.destination.solr.batch.filespool.enable</name>
+       <value>true</value>
+   </property>
+   <property>
+       <name>xasecure.audit.destination.solr.batch.filespool.dir</name>
+       <value>/path/to/ranger_audit_spool</value>
+   </property>
+   ```
+
+   - `xasecure.audit.destination.solr.urls`: Solr コレクションの URL。複数の URL はカンマで区切ります。SolrCloud の場合は、各ノードの URL を指定します。`xasecure.audit.destination.solr.zookeepers` による ZooKeeper アドレスの設定はサポートされていません。
+   - `xasecure.audit.destination.solr.batch.filespool.*`: 有効にしない場合、Solr に送信できなかったイベントは破棄されます。有効にした場合、それらのイベントは FE マシンの指定したディレクトリに保存され、Solr の復旧後に再送信されます。その間に FE が再起動した場合も再送信されます。
+   - `xasecure.audit.destination.solr.classname`: このプロパティは設定しないでください。Ranger の実装は FE に含まれない Jetty に依存するため、StarRocks が独自の実装を自動的に設定します。
+   - このモードでは、Kerberos 認証が必要な Solr はサポートされていません。また、FE の JVM オプションで `java.security.auth.login.config` を設定しないでください。設定すると、Solr が Kerberos を使用していない場合でも、このモードでは監査イベントを Solr に送信できません。
+
+   上記のルールは `ranger-hive-audit.xml` にも適用されます。
 
 3. すべての FE 設定ファイルに `access_control = ranger` の設定を追加します。
 

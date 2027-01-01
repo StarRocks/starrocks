@@ -202,12 +202,42 @@ This step configures the StarRocks Service on Ranger so that users can perform a
 
 2. (Optional) If you want to use the Audit Log service of Ranger, you need to create the [ranger-starrocks-audit.xml](https://github.com/StarRocks/starrocks/blob/main/conf/ranger/ranger-starrocks-audit.xml) file in the `fe/conf` folder of each FE machine. Copy the content, **replace `solr_url` in `xasecure.audit.solr.solr_url` with your own `solr_url`**, and save the file.
 
-   StarRocks supports two destinations for Ranger audit logs, and you can use only one of them at a time:
+   StarRocks supports the following destinations for Ranger audit logs:
 
-   - Solr: Use the `xasecure.audit.solr.*` properties that the template uses. Configuring Solr with `xasecure.audit.destination.solr` is not supported.
+   - Solr, one request per audit event: Use the `xasecure.audit.solr.*` properties that the template uses. With the template settings, a query waits until Solr has received its audit events.
+   - Solr, in batches: Use the `xasecure.audit.destination.solr.*` properties. Queries do not wait for Solr. See the example below.
    - Local file: Set `xasecure.audit.destination.file` to `true` and `xasecure.audit.destination.file.dir` to the directory of the audit files.
 
-   Once any `xasecure.audit.destination.*` property is enabled, Ranger ignores all the `xasecure.audit.<destination>.*` properties, including the Solr ones. This also applies to `ranger-hive-audit.xml`.
+   Once any `xasecure.audit.destination.*` property is enabled, Ranger ignores all the `xasecure.audit.<destination>.*` properties, including the Solr ones. To write audit logs to both Solr and local files, enable both `xasecure.audit.destination.solr` and `xasecure.audit.destination.file`.
+
+   To send audit events to Solr in batches, add the following properties:
+
+   ```xml
+   <property>
+       <name>xasecure.audit.destination.solr</name>
+       <value>true</value>
+   </property>
+   <property>
+       <name>xasecure.audit.destination.solr.urls</name>
+       <value>http://solr_host:8983/solr/ranger_audits</value>
+   </property>
+   <!-- Optional: keep the events on disk while Solr is unavailable. -->
+   <property>
+       <name>xasecure.audit.destination.solr.batch.filespool.enable</name>
+       <value>true</value>
+   </property>
+   <property>
+       <name>xasecure.audit.destination.solr.batch.filespool.dir</name>
+       <value>/path/to/ranger_audit_spool</value>
+   </property>
+   ```
+
+   - `xasecure.audit.destination.solr.urls`: The URL of the Solr collection. Separate multiple URLs with commas. For SolrCloud, specify the URLs of its nodes. Configuring ZooKeeper addresses with `xasecure.audit.destination.solr.zookeepers` is not supported.
+   - `xasecure.audit.destination.solr.batch.filespool.*`: If you do not enable the file spool, the events that cannot be sent to Solr are discarded. If you enable it, they are saved in the specified directory of the FE machine and sent again after Solr recovers, even if the FE has restarted in the meantime.
+   - `xasecure.audit.destination.solr.classname`: Do not set this property. StarRocks sets it to its own implementation, because the one in Ranger depends on Jetty, which the FE does not include.
+   - Solr that requires Kerberos authentication is not supported in this mode. In addition, do not set `java.security.auth.login.config` in the JVM options of the FE. Otherwise, no audit event can be sent to Solr in this mode, even if Solr does not use Kerberos.
+
+   The preceding rules also apply to `ranger-hive-audit.xml`.
 
 3. Add the configuration `access_control = ranger` to all FE configuration files.
 

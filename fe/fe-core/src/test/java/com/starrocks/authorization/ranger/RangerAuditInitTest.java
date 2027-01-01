@@ -15,6 +15,7 @@
 package com.starrocks.authorization.ranger;
 
 import com.starrocks.authorization.ranger.starrocks.RangerStarRocksAccessController;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.apache.commons.lang3.reflect.FieldUtils;
@@ -30,6 +31,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Properties;
 
 /**
  * Ranger initializes its process-wide audit factory inside {@link RangerBasePlugin#init()},
@@ -121,6 +123,56 @@ public class RangerAuditInitTest {
                 "xasecure.audit.destination.solr.urls", "http://127.0.0.1:1/solr/ranger_audits"));
         Assertions.assertFalse(RangerAccessController.isAuditInitFailed());
         Assertions.assertFalse(AuditProviderFactory.getInstance().getAuditProvider() instanceof DummyAuditProvider);
+    }
+
+    @Test
+    public void testV3SolrUsesJettyFreeDestination() {
+        // Ranger's SolrAuditDestination needs Jetty, which the FE does not ship.
+        Properties[] given = new Properties[1];
+        new MockUp<AuditProviderFactory>() {
+            @Mock
+            void init(Invocation inv, Properties props, String appType) {
+                given[0] = props;
+                inv.proceed(props, appType);
+            }
+        };
+        AuditConfiguredController.create(Map.of(
+                "xasecure.audit.destination.solr", "true",
+                "xasecure.audit.destination.solr.urls", "http://127.0.0.1:1/solr/ranger_audits"));
+        Assertions.assertEquals(JettyFreeSolrAuditDestination.class.getName(),
+                given[0].getProperty("xasecure.audit.destination.solr.classname"));
+        Assertions.assertFalse(RangerAccessController.isAuditInitFailed());
+    }
+
+    @Test
+    public void testUseJettyFreeSolrAudit() {
+        String solr = "xasecure.audit.destination.solr";
+        String key = solr + ".classname";
+
+        Properties props = new Properties();
+        props.setProperty(solr, "true");
+        Properties ret = RangerAccessController.useJettyFreeSolrAudit(props);
+        Assertions.assertEquals(JettyFreeSolrAuditDestination.class.getName(), ret.getProperty(key));
+        Assertions.assertNull(props.getProperty(key));
+
+        // Ranger matches the destination name and the "enabled" value without case.
+        Properties upper = new Properties();
+        upper.setProperty("xasecure.audit.destination.SOLR", "Enabled");
+        Assertions.assertEquals(JettyFreeSolrAuditDestination.class.getName(),
+                RangerAccessController.useJettyFreeSolrAudit(upper)
+                        .getProperty("xasecure.audit.destination.SOLR.classname"));
+
+        // A class the user chose is kept.
+        props.setProperty(key, "com.example.MySolrDestination");
+        Assertions.assertSame(props, RangerAccessController.useJettyFreeSolrAudit(props));
+
+        // Disabled Solr, the v2 keys and other destinations are left alone.
+        Properties others = new Properties();
+        others.setProperty(solr, "false");
+        others.setProperty("xasecure.audit.solr.is.enabled", "true");
+        others.setProperty("xasecure.audit.destination.file", "true");
+        others.setProperty(solr + ".urls", "http://solr:8983/solr/ranger_audits");
+        Assertions.assertSame(others, RangerAccessController.useJettyFreeSolrAudit(others));
     }
 
     @Test
