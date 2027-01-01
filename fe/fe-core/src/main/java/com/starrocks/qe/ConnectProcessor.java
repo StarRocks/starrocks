@@ -1341,7 +1341,8 @@ public class ConnectProcessor {
         }
     }
 
-    private boolean shouldAppendQueryIdResultSet() {
+    @VisibleForTesting
+    boolean shouldAppendQueryIdResultSet() {
         // Opt-in only; off by default so existing clients are unaffected.
         if (!ctx.getSessionVariable().isEnableReturnQueryId()) {
             return false;
@@ -1383,7 +1384,8 @@ public class ConnectProcessor {
 
     // Emits a complete one-column ("query_id"), one-row result set terminated by its own EOF
     // (no MORE_RESULTS), ending the multi-result sequence started by the main terminator.
-    private void sendQueryIdResultSet(String queryId) throws IOException {
+    @VisibleForTesting
+    void sendQueryIdResultSet(String queryId) throws IOException {
         MysqlSerializer serializer = ctx.getSerializer();
         MysqlChannel channel = ctx.getMysqlChannel();
         // serverStatus = 0: this trailing set is the last one in the sequence.
