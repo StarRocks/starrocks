@@ -236,6 +236,11 @@ public class MetaHelper {
             }
             conn.setConnectTimeout(timeout);
             conn.setReadTimeout(timeout);
+            conn.setInstanceFollowRedirects(false);
+            int status = conn.getResponseCode();
+            if (status != HttpURLConnection.HTTP_OK) {
+                throw new IOException("Unexpected image push HTTP status " + status);
+            }
 
             try (InputStream in = conn.getInputStream()) {
                 byte[] buf = new byte[BUFFER_BYTES];
