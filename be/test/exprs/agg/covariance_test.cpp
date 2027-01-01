@@ -582,8 +582,8 @@ TEST_F(CovarianceTest, convert_to_non_nullable_serialize_column) {
     for (const auto& name : kFunctions) {
         SCOPED_TRACE(name);
         const auto* func = get_aggregate_function(name, TYPE_DOUBLE, TYPE_DOUBLE, true);
-        MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor(TYPE_VARBINARY), false);
-        func->convert_to_serialize_format(_ctx, src, xs.size(), dst);
+        ColumnPtr dst = ColumnHelper::create_column(TypeDescriptor(TYPE_VARBINARY), false);
+        func->convert_to_serialize_format(_ctx, src, xs.size(), &dst);
         ASSERT_FALSE(dst->is_nullable());
         ASSERT_EQ(xs.size(), dst->size());
 

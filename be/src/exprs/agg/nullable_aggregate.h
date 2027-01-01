@@ -1090,21 +1090,16 @@ public:
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
-<<<<<<< HEAD
                                      ColumnPtr* dst) const override {
-        auto* dst_nullable_column = down_cast<NullableColumn*>((*dst).get());
-=======
-                                     MutableColumnPtr& dst) const override {
         // For the case that input is non-nullable but output is nullable, the serialized output type
         // is non-nullable, because only the state of input needs to be serialized.
-        if (!dst->is_nullable()) {
+        if (!(*dst)->is_nullable()) {
             DCHECK(std::none_of(src.begin(), src.end(), [](const auto& column) { return column->is_nullable(); }));
             this->nested_function->convert_to_serialize_format(ctx, src, chunk_size, dst);
             return;
         }
 
-        auto* dst_nullable_column = down_cast<NullableColumn*>(dst.get());
->>>>>>> 9ebdd8d ([BugFix] Fix BE crash of corr and covar_samp over NOT NULL columns when aggregation spills (#89242))
+        auto* dst_nullable_column = down_cast<NullableColumn*>((*dst).get());
 
         // dst's null_column, initial with false.
         dst_nullable_column->null_column_data().resize(chunk_size);
