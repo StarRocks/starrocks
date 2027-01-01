@@ -1243,6 +1243,29 @@ public class WindowTest extends PlanTestBase {
         FeConstants.runningUnitTest = false;
     }
 
+    // Splitting a DISTINCT call into a local and a merge call loses the deduplication.
+    @Test
+    public void testRankingWindowPreAggSkipsDistinct() throws Exception {
+        FeConstants.runningUnitTest = true;
+        for (String agg : List.of("count(distinct v3)", "sum(distinct v3)", "avg(distinct v3)", "array_agg(distinct v3)")) {
+            for (boolean rewriteDistinct : List.of(true, false)) {
+                for (String tail : List.of("where rk <= 4", "order by rk limit 4")) {
+                    String sql = "select /*+ SET_VAR(enable_distinct_agg_over_window=" + rewriteDistinct + ") */ * from (\n" +
+                            "    select v2, " +
+                            "        sum(v1) over (partition by v2) as _sum, " +
+                            "        " + agg + " over (partition by v2) as _distinct, " +
+                            "        row_number() over (partition by v2 order by v1) as rk " +
+                            "    from t0\n" +
+                            ") sub_t0\n" + tail;
+                    assertNotContains(getFragmentPlan(sql), "pre agg functions");
+                    // The same query without DISTINCT is still split.
+                    assertContains(getFragmentPlan(sql.replace("distinct v3", "v3")), "pre agg functions");
+                }
+            }
+        }
+        FeConstants.runningUnitTest = false;
+    }
+
     // TODO:support this case later
     @Test
     public void testRankingWindowWithoutPartitionCanNotPushDown() throws Exception {
