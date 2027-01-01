@@ -70,6 +70,9 @@ size_t append_serialized_chunk(PTransmitChunkParams* request, ChunkPB* chunk, st
     const int num_chunks = request->chunks_size();
     const int num_driver_sequences = request->driver_sequences_size();
     const size_t serialized_bytes = chunk->data().size();
+    // Grow the pointer array before add_chunks() makes the new ChunkPB.
+    // If the growth fails after that, protobuf does not free the new ChunkPB.
+    request->mutable_chunks()->Reserve(num_chunks + 1);
     CancelableDefer rollback([&] {
         while (request->chunks_size() > num_chunks) {
             request->mutable_chunks()->RemoveLast();
