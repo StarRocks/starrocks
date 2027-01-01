@@ -174,7 +174,9 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
 
         // cascaded cast cannot be reduced if middle type's size is smaller than two sides
         // e.g. cast(cast(smallint as tinyint) as int)
-        if (parentSlotSize > childSlotSize && childSlotSize < grandChildSlotSize) {
+        // a FLOAT or DOUBLE is as wide as a BIGINT here, but it does not overflow where the BIGINT does:
+        // cast(cast(largeint as bigint) as double) is NULL for a LARGEINT out of the range of BIGINT
+        if (childSlotSize < grandChildSlotSize && (parentSlotSize > childSlotSize || parent.isFloatingPointType())) {
             return false;
         }
 

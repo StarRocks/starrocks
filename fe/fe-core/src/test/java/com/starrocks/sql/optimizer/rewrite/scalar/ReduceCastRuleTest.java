@@ -303,6 +303,43 @@ public class ReduceCastRuleTest {
     }
 
     @Test
+    public void testNarrowingIntegralCastIsNotReducedBelowFloat() {
+        // a LARGEINT out of the range of BIGINT is NULL after the inner cast, but not after a cast to DOUBLE or FLOAT
+        ScalarOperatorRewriteRule rule = new ReduceCastRule();
+        ScalarOperator largeintColumn = new ColumnRefOperator(0, IntegerType.LARGEINT, "id_largeint", true);
+        for (Type parent : new Type[] {FloatType.DOUBLE, FloatType.FLOAT}) {
+            ScalarOperator result =
+                    rule.apply(new CastOperator(parent, new CastOperator(IntegerType.BIGINT, largeintColumn)), null);
+
+            assertEquals(parent, result.getType());
+            assertTrue(result.getChild(0) instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0).getType().isBigint());
+            Assertions.assertSame(largeintColumn, result.getChild(0).getChild(0));
+        }
+
+        // the cast to INT overflows wherever the cast to BIGINT does, so it is enough
+        ScalarOperator result = rule.apply(
+                new CastOperator(IntegerType.INT, new CastOperator(IntegerType.BIGINT, largeintColumn)), null);
+        assertTrue(result.getType().isInt());
+        assertEquals(largeintColumn, result.getChild(0));
+    }
+
+    @Test
+    public void testFloatToIntegralCastIsNotReducedBelowNarrowerIntegral() {
+        // -128.5 is -128 as BIGINT, which fits TINYINT, but a direct cast of -128.5 to TINYINT overflows to NULL
+        ScalarOperatorRewriteRule rule = new ReduceCastRule();
+        ScalarOperator doubleColumn = new ColumnRefOperator(0, FloatType.DOUBLE, "id_double", true);
+        for (Type parent : new Type[] {IntegerType.TINYINT, IntegerType.INT}) {
+            ScalarOperator result =
+                    rule.apply(new CastOperator(parent, new CastOperator(IntegerType.BIGINT, doubleColumn)), null);
+
+            assertEquals(parent, result.getType());
+            assertTrue(result.getChild(0) instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0).getType().isBigint());
+        }
+    }
+
+    @Test
     public void testSameTypeCast() {
         ScalarOperatorRewriteRule rule = new ReduceCastRule();
 
