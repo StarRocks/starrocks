@@ -23,7 +23,6 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
-import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
