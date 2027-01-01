@@ -14,12 +14,11 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.analysis.TableName;
 import com.starrocks.authorization.AccessController;
 import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.Table;
-import com.starrocks.catalog.TableName;
-import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.FeConstants;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
@@ -27,6 +26,7 @@ import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.KillAnalyzeStmt;
+import com.starrocks.sql.ast.UserIdentity;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.statistic.ExternalAnalyzeStatus;
 import com.starrocks.statistic.StatsConstants;
@@ -206,7 +206,10 @@ public class ExternalStatsPrivilegeTest {
         AccessController previous = Authorizer.getInstance().catalogToAccessControl.get(catalog);
         Authorizer.getInstance().setAccessControl(catalog, controller);
         try {
-            Authorizer.checkActionOnTableLikeObject(user, "db1", table, PrivilegeType.SELECT);
+            java.lang.reflect.Method check = Authorizer.class.getDeclaredMethod("doCheckTableLikeObject",
+                    ConnectContext.class, String.class, com.starrocks.catalog.BasicTable.class, PrivilegeType.class);
+            check.setAccessible(true);
+            check.invoke(null, user, "db1", table, PrivilegeType.SELECT);
             Mockito.verify(controller).checkTableAction(user, new TableName(catalog, "db1", "t1"), PrivilegeType.SELECT);
         } finally {
             Authorizer.getInstance().setAccessControl(catalog, previous);

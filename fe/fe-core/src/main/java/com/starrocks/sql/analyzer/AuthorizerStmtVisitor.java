@@ -1041,8 +1041,7 @@ public class AuthorizerStmtVisitor implements AstVisitor<Void, ConnectContext> {
     public Void visitCreateAnalyzeJobStatement(CreateAnalyzeJobStmt statement, ConnectContext context) {
         if (!statement.isNative()) {
             // An external job always names one table, and its ids mean nothing to the internal catalog.
-            Authorizer.checkActionForAnalyzeStatement(context,
-                    new TableName(statement.getCatalogName(), statement.getDbName(), statement.getTableName()));
+            Authorizer.checkActionForAnalyzeStatement(context, statement.getTableName());
             return null;
         }
         Set<TableName> tableNames = AnalyzerUtils.getAllTableNamesForAnalyzeJobStmt(statement.getDbId(), statement.getTableId());
