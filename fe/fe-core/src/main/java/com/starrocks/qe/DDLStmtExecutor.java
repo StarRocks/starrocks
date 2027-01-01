@@ -34,6 +34,7 @@ import com.starrocks.common.ErrorReport;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.datacache.DataCacheMgr;
 import com.starrocks.datacache.DataCacheSelectExecutor;
 import com.starrocks.datacache.DataCacheSelectMetrics;
@@ -41,7 +42,9 @@ import com.starrocks.lake.TabletRepairHelper;
 import com.starrocks.load.EtlJobType;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.Task;
+import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskManager;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.analyzer.FunctionRefAnalyzer;
@@ -400,7 +403,12 @@ public class DDLStmtExecutor {
         public ShowResultSet visitCreateMaterializedViewStatement(CreateMaterializedViewStatement stmt,
                                                                   ConnectContext context) {
             ErrorReport.wrapWithRuntimeException(() -> {
-                context.getGlobalStateMgr().getLocalMetastore().createMaterializedView(stmt);
+                // Mechanism C: an Iceberg-catalog MV is owned by the IRC (connector), not LocalMetastore.
+                if (isIcebergCatalogMv(stmt.getCatalogName())) {
+                    getConnectorMvMetadata(stmt.getCatalogName()).createMaterializedView(stmt);
+                } else {
+                    context.getGlobalStateMgr().getLocalMetastore().createMaterializedView(stmt);
+                }
             });
             return null;
         }
@@ -408,7 +416,11 @@ public class DDLStmtExecutor {
         @Override
         public ShowResultSet visitDropMaterializedViewStatement(DropMaterializedViewStmt stmt, ConnectContext context) {
             ErrorReport.wrapWithRuntimeException(() -> {
-                context.getGlobalStateMgr().getLocalMetastore().dropMaterializedView(stmt);
+                if (isIcebergCatalogMv(stmt.getCatalogName())) {
+                    getConnectorMvMetadata(stmt.getCatalogName()).dropMaterializedView(stmt);
+                } else {
+                    context.getGlobalStateMgr().getLocalMetastore().dropMaterializedView(stmt);
+                }
             });
             return null;
         }
@@ -417,9 +429,28 @@ public class DDLStmtExecutor {
         public ShowResultSet visitAlterMaterializedViewStatement(AlterMaterializedViewStmt stmt,
                                                                  ConnectContext context) {
             ErrorReport.wrapWithRuntimeException(() -> {
-                context.getGlobalStateMgr().getLocalMetastore().alterMaterializedView(stmt);
+                if (isIcebergCatalogMv(stmt.getCatalogName())) {
+                    getConnectorMvMetadata(stmt.getCatalogName()).alterMaterializedView(stmt);
+                } else {
+                    context.getGlobalStateMgr().getLocalMetastore().alterMaterializedView(stmt);
+                }
             });
             return null;
+        }
+
+        // Mechanism C: an MV whose catalog is an external Iceberg catalog is owned by the IRC and handled by the
+        // connector metadata, not LocalMetastore.
+        private static boolean isIcebergCatalogMv(String catalog) {
+            if (Strings.isNullOrEmpty(catalog) || !CatalogMgr.isExternalCatalog(catalog)) {
+                return false;
+            }
+            return "iceberg".equalsIgnoreCase(
+                    GlobalStateMgr.getCurrentState().getCatalogMgr().getCatalogType(catalog));
+        }
+
+        private static ConnectorMetadata getConnectorMvMetadata(String catalog) throws DdlException {
+            return GlobalStateMgr.getCurrentState().getMetadataMgr().getOptionalMetadata(catalog)
+                    .orElseThrow(() -> new DdlException("Catalog not found for materialized view: " + catalog));
         }
 
         @Override
@@ -427,9 +458,16 @@ public class DDLStmtExecutor {
                                                                    ConnectContext context) {
             List<String> info = Lists.newArrayList();
             ErrorReport.wrapWithRuntimeException(() -> {
-                // The priority of manual refresh is higher than that of general refresh
-                String taskRunId = context.getGlobalStateMgr().getLocalMetastore().refreshMaterializedView(stmt);
-                info.add(taskRunId);
+                if (isIcebergCatalogMv(stmt.getCatalogName())) {
+                    // IRC materialized view: trigger its dedicated ICEBERG_MV refresh Task (there is no local MV).
+                    String taskName = TaskBuilder.getIcebergMvTaskName(
+                            stmt.getCatalogName(), stmt.getDbName(), stmt.getMvName());
+                    info.add(context.getGlobalStateMgr().getTaskManager().executeTask(taskName).getQueryId());
+                } else {
+                    // The priority of manual refresh is higher than that of general refresh
+                    String taskRunId = context.getGlobalStateMgr().getLocalMetastore().refreshMaterializedView(stmt);
+                    info.add(taskRunId);
+                }
             });
 
             ShowResultSetMetaData metaData = new ShowResultMetaFactory().getMetadata(stmt);

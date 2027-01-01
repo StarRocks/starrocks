@@ -33,6 +33,7 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.constraint.ForeignKeyConstraint;
 import com.starrocks.catalog.constraint.UniqueConstraint;
 import com.starrocks.common.AlreadyExistsException;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
@@ -90,13 +91,18 @@ import com.starrocks.metric.ConnectorMetricsMgr;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
+import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AlterClause;
+import com.starrocks.sql.ast.AlterMaterializedViewStmt;
+import com.starrocks.sql.ast.AlterTableClause;
 import com.starrocks.sql.ast.AlterTableOperationClause;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.AlterViewStmt;
+import com.starrocks.sql.ast.CreateMaterializedViewStatement;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.CreateViewStmt;
+import com.starrocks.sql.ast.DropMaterializedViewStmt;
 import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.ListPartitionDesc;
 import com.starrocks.sql.ast.PartitionDesc;
@@ -164,6 +170,7 @@ import org.apache.iceberg.StructLike;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
+import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.StarRocksKeyMetadata;
 import org.apache.iceberg.exceptions.CleanableFailure;
@@ -194,6 +201,7 @@ import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.util.SerializationUtil;
 import org.apache.iceberg.util.SnapshotUtil;
+import org.apache.iceberg.view.RefreshState;
 import org.apache.iceberg.view.View;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -474,6 +482,80 @@ public class IcebergMetadata implements ConnectorMetadata {
         } else {
             throw new DdlException("ALTER VIEW <viewName> AS is not supported. Use CREATE OR REPLACE VIEW instead");
         }
+    }
+
+    // ---- Iceberg materialized view (Mechanism C) ----
+    // Marks an Iceberg View as a StarRocks-produced materialized view living in the Iceberg catalog.
+    public static final String MV_STORAGE_VIEW_PROPERTY = "starrocks.materialized_view";
+
+    /**
+     * Mechanism C: create an Iceberg-catalog-resident materialized view = an empty &lt;mv&gt;__storage Iceberg
+     * table plus a linked Iceberg View whose current version carries the storageTable identifier. StarRocks keeps
+     * no native MaterializedView; the IRC is the source of truth. Validation (feature flag, all-Iceberg base
+     * tables, representable schema) runs in MaterializedViewAnalyzer before reaching here.
+     */
+    @Override
+    public void createMaterializedView(CreateMaterializedViewStatement statement) throws DdlException {
+        if (icebergCatalog.getIcebergCatalogType() != IcebergCatalogType.REST_CATALOG) {
+            throw new DdlException("Iceberg materialized views are only supported on REST catalogs");
+        }
+        ConnectContext context = ConnectContext.get();
+        String dbName = statement.getDbName();
+        String mvName = statement.getTblName();
+        List<Column> columns = statement.getMvColumnItems();
+        String storageTable = IcebergMVStorage.storageTableName(mvName);
+
+        // 1. the backing <mv>__storage Iceberg table (empty; populated by refresh)
+        Schema schema = IcebergApiConverter.toIcebergApiSchema(columns);
+        icebergCatalog.createTable(context, dbName, storageTable, schema, PartitionSpec.unpartitioned(),
+                null /* location: catalog default */, SortOrder.unsorted(), Maps.newHashMap());
+
+        // 2. the Iceberg spec materialized view (View -> storageTable linkage)
+        Namespace ns = IcebergApiConverter.convertDbNameToNamespace(dbName);
+        TableIdentifier storageIdent = TableIdentifier.of(ns, storageTable);
+        ConnectorViewDefinition viewDefinition = IcebergMVStorage.buildViewDefinition(
+                catalogName, dbName, mvName, statement.getComment(), columns, statement.getInlineViewDef());
+        icebergCatalog.createMaterializedViewStorageView(context, catalogName, viewDefinition, storageIdent, true);
+
+        // 3. register the refresh Task (keyed by the IRC identifier catalog.db.name; no local MaterializedView)
+        String insertSql = String.format("INSERT OVERWRITE `%s`.`%s`.`%s` %s",
+                catalogName, dbName, storageTable, statement.getInlineViewDef());
+        TaskBuilder.registerIcebergMvTask(catalogName, dbName, mvName, insertSql, statement.getInlineViewDef(),
+                statement.getBaseTableInfos(), statement.getRefreshSchemeDesc());
+    }
+
+    @Override
+    public void dropMaterializedView(DropMaterializedViewStmt stmt) throws DdlException, MetaNotFoundException {
+        ConnectContext context = ConnectContext.get();
+        String dbName = stmt.getDbName();
+        String mvName = stmt.getMvName();
+        try {
+            icebergCatalog.dropView(context, dbName, IcebergMVStorage.storageViewName(mvName));
+        } finally {
+            icebergCatalog.dropTable(context, dbName, IcebergMVStorage.storageTableName(mvName), true);
+        }
+        // delete the refresh Task (run-history in task_runs is retained by TTL).
+        TaskBuilder.dropIcebergMvTask(catalogName, dbName, mvName);
+    }
+
+    @Override
+    public void alterMaterializedView(AlterMaterializedViewStmt stmt)
+            throws DdlException, MetaNotFoundException, AnalysisException {
+        AlterTableClause clause = stmt.getAlterTableClause();
+        if (!(clause instanceof TableRenameClause)) {
+            throw new DdlException("Only RENAME is supported for an Iceberg-catalog materialized view (Mechanism C)");
+        }
+        ConnectContext context = ConnectContext.get();
+        String dbName = stmt.getDbName();
+        String oldMvName = stmt.getMvName();
+        String newMvName = ((TableRenameClause) clause).getNewTableName();
+        // Rename the backing storage table. TODO(mechanism-c): also rename the linked Iceberg View once a REST
+        // catalog renameView path is available (not guaranteed atomic with the table rename).
+        icebergCatalog.renameTable(context, dbName,
+                IcebergMVStorage.storageTableName(oldMvName), IcebergMVStorage.storageTableName(newMvName));
+        // rebind the refresh Task to the new identifier + storage table (schedule preserved).
+        TaskBuilder.renameIcebergMvTask(catalogName, dbName, oldMvName, newMvName,
+                IcebergMVStorage.storageTableName(newMvName));
     }
 
     @Override
@@ -4359,6 +4441,13 @@ public class IcebergMetadata implements ConnectorMetadata {
                     GlobalStateMgr.getCurrentState().getNodeMgr().getMySelf().getFeVersion(),
                     context.getCurrentUserIdentity() != null ? context.getCurrentUserIdentity().getUser() : "None");
         }
+
+        // Mechanism C: stamp the Iceberg RefreshState into this commit's snapshot summary when an Iceberg-catalog
+        // MV refresh set it on the context. Only the IRC-MV refresh sets it, so normal Iceberg writes are
+        // unaffected. Set here so that every retried BatchWrite carries it.
+        if (context != null && context.getIcebergMVRefreshState() != null) {
+            batchWrite.setSnapshotSummary(RefreshState.REFRESH_STATE_SUMMARY_KEY, context.getIcebergMVRefreshState());
+        }
         return batchWrite;
     }
 
@@ -4421,6 +4510,18 @@ public class IcebergMetadata implements ConnectorMetadata {
             SnapshotUpdate<?> update = getSnapshotUpdate();
             if (update != null) {
                 IcebergMetadata.updateCommitInfo(update, engineName, engineVersion, user);
+            }
+        }
+
+        /**
+         * Set an arbitrary snapshot-summary property on the pending commit. Snapshot summaries are immutable once
+         * committed, so this must be called before {@link #commit()}. Used by Mechanism-C MV refresh to stamp the
+         * Iceberg RefreshState into the &lt;mv&gt;__storage overwrite snapshot.
+         */
+        default void setSnapshotSummary(String key, String value) {
+            SnapshotUpdate<?> update = getSnapshotUpdate();
+            if (update != null && key != null && value != null) {
+                update.set(key, value);
             }
         }
     }

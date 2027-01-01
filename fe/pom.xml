@@ -86,7 +86,9 @@ under the License.
         <paimon.version>2.0.0</paimon.version>
         <fluss.version>1.0.0</fluss.version>
         <delta-kernel.version>4.5.0</delta-kernel.version>
-        <iceberg.version>1.12.0</iceberg.version>
+        <iceberg.version>1.12.0-mv1</iceberg.version>
+        <!-- The -mv1 build publishes no iceberg-parquet; use the stock module of the same base release. -->
+        <iceberg-parquet.version>1.12.0</iceberg-parquet.version>
         <staros.version>4.3-rc3</staros.version>
         <!-- hadoop-azure requires no more than jetty10+ -->
         <!-- https://stackoverflow.com/questions/66713254/spark-wasb-and-jetty-11 -->
@@ -186,6 +188,14 @@ under the License.
                 <repository>
                     <id>kunpeng</id>
                     <url>https://mirror.iscas.ac.cn/kunpeng/maven/</url>
+                </repository>
+                <!-- TEMPORARY: serves org.apache.iceberg:*:1.11.0-mv1 (the Iceberg MV spec patch on Apache
+                     Iceberg 1.11.0). Remove before merge - this prototype is not mergeable until the Iceberg MV
+                     spec is released and the artifacts are on Maven Central. Source: github.com/osscm/iceberg
+                     (branch mv_spec_1.11); design: StarRocks/community#33. -->
+                <repository>
+                    <id>osscm-iceberg-mv</id>
+                    <url>https://raw.githubusercontent.com/osscm/iceberg/maven-repo/</url>
                 </repository>
 
             </repositories>
@@ -1700,7 +1710,7 @@ under the License.
             <dependency>
                 <groupId>org.apache.iceberg</groupId>
                 <artifactId>iceberg-parquet</artifactId>
-                <version>${iceberg.version}</version>
+                <version>${iceberg-parquet.version}</version>
             </dependency>
 
             <dependency>
