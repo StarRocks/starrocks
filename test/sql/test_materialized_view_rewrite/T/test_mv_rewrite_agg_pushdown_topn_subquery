@@ -1,0 +1,16 @@
+-- name: test_mv_rewrite_agg_pushdown_topn_subquery
+-- The aggregate of the top-N subquery can be pushed down to the MV while the outer one, grouped by DATE(dt), cannot.
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE fact_${uuid0}(k int not null, dt date not null, item varchar(64) not null, cnt int) DUPLICATE KEY(k, dt) PARTITION BY date_trunc('month', dt) DISTRIBUTED BY HASH(k) BUCKETS 4 PROPERTIES('replication_num'='1');
+CREATE TABLE dim_${uuid0}(item varchar(64) not null, name varchar(255)) DUPLICATE KEY(item) DISTRIBUTED BY HASH(item) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO fact_${uuid0} VALUES(2,'2026-05-29','a',10),(2,'2026-06-02','b',7),(3,'2026-06-02','c',9);
+INSERT INTO dim_${uuid0} VALUES('a','Item A'),('b','Item B'),('c','Item C');
+CREATE MATERIALIZED VIEW mv_day PARTITION BY date_trunc('month', dt) DISTRIBUTED BY HASH(k) BUCKETS 4 REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT dt,k,item,sum(cnt) AS total,count(*) AS row_count FROM fact_${uuid0} GROUP BY dt,k,item;
+REFRESH MATERIALIZED VIEW mv_day WITH SYNC MODE;
+function: print_hit_materialized_view("SELECT name,DATE(dt) AS day,sum(cnt) AS total FROM fact_${uuid0} f LEFT JOIN dim_${uuid0} d ON d.item=f.item JOIN (SELECT d.name AS top_name,sum(cnt) AS s FROM fact_${uuid0} f LEFT JOIN dim_${uuid0} d ON d.item=f.item WHERE dt>='2026-01-01' AND dt<'2026-11-12' GROUP BY d.name ORDER BY s DESC LIMIT 10) top ON name=top_name WHERE dt>='2026-01-01' AND dt<'2026-11-12' GROUP BY name,DATE(dt)", "mv_day")
+SELECT name,DATE(dt) AS day,sum(cnt) AS total FROM fact_${uuid0} f LEFT JOIN dim_${uuid0} d ON d.item=f.item JOIN (SELECT d.name AS top_name,sum(cnt) AS s FROM fact_${uuid0} f LEFT JOIN dim_${uuid0} d ON d.item=f.item WHERE dt>='2026-01-01' AND dt<'2026-11-12' GROUP BY d.name ORDER BY s DESC LIMIT 10) top ON name=top_name WHERE dt>='2026-01-01' AND dt<'2026-11-12' GROUP BY name,DATE(dt) ORDER BY day,name;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
