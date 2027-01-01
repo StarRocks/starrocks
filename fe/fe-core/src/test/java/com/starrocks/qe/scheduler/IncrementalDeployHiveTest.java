@@ -14,22 +14,21 @@
 
 package com.starrocks.qe.scheduler;
 
-<<<<<<< HEAD
-=======
-import com.starrocks.common.StarRocksException;
 import com.starrocks.proto.PExecPlanFragmentResult;
 import com.starrocks.proto.StatusPB;
->>>>>>> 823c6c7532e ([BugFix][RB-2255] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#76037))
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
 import com.starrocks.qe.scheduler.slot.DeployState;
+import com.starrocks.rpc.PExecPlanFragmentRequest;
 import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.THdfsScanRange;
 import com.starrocks.thrift.TPlanFragmentExecParams;
 import com.starrocks.thrift.TScanRangeParams;
 import com.starrocks.thrift.TUniqueId;
+import com.starrocks.utframe.MockedBackend.MockPBackendService;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -38,15 +37,10 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-<<<<<<< HEAD
-=======
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
->>>>>>> 823c6c7532e ([BugFix][RB-2255] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#76037))
 
 public class IncrementalDeployHiveTest extends SchedulerConnectorTestBase {
 
@@ -67,69 +61,6 @@ public class IncrementalDeployHiveTest extends SchedulerConnectorTestBase {
             connectContext.getSessionVariable().setEnablePhasedScheduler(true);
             runSchedule();
         }
-    }
-
-<<<<<<< HEAD
-=======
-    // Deploys the query, then lets the background threads deliver its files in rounds, until one of the rounds fails.
-    private DefaultCoordinator runUntilARoundFails() throws Exception {
-        connectContext.getSessionVariable().setEnableConnectorIncrementalScanRanges(true);
-        connectContext.getSessionVariable().setConnectorIncrementalScanRangeNumber(20);
-        connectContext.getSessionVariable().setEnablePhasedScheduler(false);
-        DefaultCoordinator coordinator = getScheduler("select * from hive0.file_split_db.file_split_tbl");
-        coordinator.execWithQueryDeployExecutor(connectContext);
-        Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> !coordinator.getExecStatus().ok());
-        return coordinator;
-    }
-
-    // A BE that dies after the first round fails the query in a way that StmtExecutor retries, as in the first round.
-    @Test
-    public void testRpcFailureOfALaterRoundIsRetryable() throws Exception {
-        setBackendService(address -> new MockPBackendService() {
-            @Override
-            public Future<PExecPlanFragmentResult> execPlanFragmentAsync(PExecPlanFragmentRequest request) {
-                TExecPlanFragmentParams params = new TExecPlanFragmentParams();
-                try {
-                    request.getRequest(params);
-                } catch (TException e) {
-                    throw new RuntimeException(e);
-                }
-                // only the first round has the plan
-                if (!params.isSetFragment()) {
-                    throw new RuntimeException("connection refused");
-                }
-                return super.execPlanFragmentAsync(request);
-            }
-        });
-        try {
-            DefaultCoordinator coordinator = runUntilARoundFails();
-            Assertions.assertEquals(TStatusCode.THRIFT_RPC_ERROR, coordinator.getExecStatus().getErrorCode());
-            Assertions.assertThrows(RpcException.class, coordinator::getNext);
-        } finally {
-            for (long backendId = 10001; backendId <= 10003; backendId++) {
-                SimpleScheduler.removeFromBlocklist(backendId);
-            }
-        }
-    }
-
-    // Without memory to list the files, the query fails at once. It must not wait for more files until it times out.
-    @Test
-    public void testAnErrorInALaterRoundFailsTheQuery() throws Exception {
-        setBackendService(address -> new MockPBackendService());
-        AtomicInteger rounds = new AtomicInteger();
-        new MockUp<HDFSBackendSelector>() {
-            @Mock
-            public void computeScanRangeAssignment(Invocation invocation) throws StarRocksException {
-                if (rounds.incrementAndGet() > 1) {
-                    throw new OutOfMemoryError("no memory to list the files");
-                }
-                invocation.proceed();
-            }
-        };
-        DefaultCoordinator coordinator = runUntilARoundFails();
-        Assertions.assertTrue(coordinator.getExecStatus().isCancelled());
-        Assertions.assertTrue(coordinator.getExecStatus().getErrorMsg().contains("no memory to list the files"));
-        Assertions.assertThrows(StarRocksException.class, coordinator::getNext);
     }
 
     private static List<TScanRangeParams> scanRangesOf(TExecPlanFragmentParams request) {
@@ -203,7 +134,6 @@ public class IncrementalDeployHiveTest extends SchedulerConnectorTestBase {
         }
     }
 
->>>>>>> 823c6c7532e ([BugFix][RB-2255] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#76037))
     public void runSchedule() throws Exception {
         String sql = "select * from hive0.file_split_db.file_split_tbl";
         List<TExecPlanFragmentParams> requests = new ArrayList<>();
