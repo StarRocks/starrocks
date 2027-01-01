@@ -406,6 +406,9 @@ TEST_F(ConfigUpdateHooksTest, test_update_load_channel_rpc_thread_pool_num) {
 TEST_F(ConfigUpdateHooksTest, test_update_transaction_publish_version_worker_count_without_put_metadata_pool) {
     auto* publish_pool = ExecEnv::GetInstance()->agent_server()->get_thread_pool(TTaskType::PUBLISH_VERSION);
     ASSERT_NE(nullptr, publish_pool);
+    // ~RuntimeEnv() clears the flag that all instances share. Set it back after `runtime_env` is destroyed, or no thread
+    // of this process has a memory tracker any more and the tests that run later fail.
+    DeferOp restore_is_init([is_init = RuntimeEnv::_is_init]() { RuntimeEnv::_is_init = is_init; });
     // An uninitialized RuntimeEnv has no put_aggregate_metadata pool, like a build without shared-data support.
     RuntimeEnv runtime_env;
     ASSERT_EQ(nullptr, runtime_env.put_aggregate_metadata_thread_pool());
