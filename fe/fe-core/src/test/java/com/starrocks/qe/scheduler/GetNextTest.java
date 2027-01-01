@@ -16,6 +16,7 @@ package com.starrocks.qe.scheduler;
 
 import com.starrocks.common.Reference;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.proto.PCancelPlanFragmentRequest;
 import com.starrocks.proto.PCancelPlanFragmentResult;
 import com.starrocks.proto.PFetchDataResult;
@@ -24,6 +25,7 @@ import com.starrocks.proto.StatusPB;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.RowBatch;
 import com.starrocks.qe.SimpleScheduler;
+import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
 import com.starrocks.rpc.ConfigurableSerDesFactory;
 import com.starrocks.rpc.PFetchDataRequest;
 import com.starrocks.rpc.RpcException;
@@ -39,13 +41,17 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.ThrowingConsumer;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static com.starrocks.utframe.MockedBackend.MockPBackendService;
@@ -266,6 +272,93 @@ public class GetNextTest extends SchedulerTestBase {
         });
         Assertions.assertTrue(scheduler.isDone());
         Assertions.assertTrue(scheduler.getExecStatus().isCancelled());
+    }
+
+    @Test
+    public void testEndOfResultKeepsReportInProgress() throws Throwable {
+        checkReportInProgressIsKept(TStatusCode.OK, scheduler -> Assertions.assertTrue(scheduler.getNext().isEos()));
+    }
+
+    @Test
+    public void testCancelKeepsReportInProgress() throws Throwable {
+        checkReportInProgressIsKept(TStatusCode.OK, scheduler -> scheduler.cancel("Cancelled"));
+    }
+
+    @Test
+    public void testCancelKeepsFailedReportInProgress() throws Throwable {
+        checkReportInProgressIsKept(TStatusCode.INTERNAL_ERROR, scheduler -> scheduler.cancel("Cancelled"));
+    }
+
+    /**
+     * The query ends while the final report of its last instance is accepted but not merged yet. The coordinator must
+     * not count this instance as done before the merge, otherwise the query profile is built without it.
+     */
+    private void checkReportInProgressIsKept(TStatusCode reportStatus, ThrowingConsumer<DefaultCoordinator> endQuery)
+            throws Throwable {
+        connectContext.getSessionVariable().setEnableProfile(true);
+        setBackendService(new MockPBackendService() {
+            @Override
+            public Future<PFetchDataResult> fetchDataAsync(PFetchDataRequest request) {
+                return submit(() -> genDataResult(true, 0));
+            }
+        });
+        DefaultCoordinator scheduler = startScheduling("select count(1) from lineitem");
+
+        List<FragmentInstanceExecState> executions = new ArrayList<>(scheduler.getExecutionDAG().getExecutions());
+        assertThat(executions).hasSizeGreaterThan(1);
+        FragmentInstanceExecState lastExecution = executions.remove(executions.size() - 1);
+        executions.forEach(execution -> scheduler.updateFragmentExecStatus(
+                fillFinalReport(new TReportExecStatusParams(), execution, TStatusCode.OK)));
+
+        ReportPausedBeforeMerge lastReport = new ReportPausedBeforeMerge();
+        fillFinalReport(lastReport, lastExecution, reportStatus);
+        CompletableFuture<Void> reporter =
+                CompletableFuture.runAsync(() -> scheduler.updateFragmentExecStatus(lastReport));
+        try {
+            Assertions.assertTrue(lastReport.paused.await(30, TimeUnit.SECONDS));
+            Assertions.assertTrue(lastExecution.isFinished());
+            endQuery.accept(scheduler);
+            Assertions.assertFalse(scheduler.isDone());
+        } finally {
+            lastReport.resume.countDown();
+        }
+
+        reporter.get(30, TimeUnit.SECONDS);
+        Assertions.assertTrue(scheduler.isDone());
+        assertThat(scheduler.buildQueryProfile(true).toString()).doesNotContain("MissingInstanceIds");
+    }
+
+    /**
+     * Pauses the thread that handles the report between marking the instance as finished and merging its profile.
+     */
+    private static class ReportPausedBeforeMerge extends TReportExecStatusParams {
+        private final CountDownLatch paused = new CountDownLatch(1);
+        private final CountDownLatch resume = new CountDownLatch(1);
+
+        @Override
+        public boolean isSetProfile() {
+            paused.countDown();
+            try {
+                Assertions.assertTrue(resume.await(30, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            return super.isSetProfile();
+        }
+    }
+
+    private static TReportExecStatusParams fillFinalReport(TReportExecStatusParams report,
+                                                           FragmentInstanceExecState execution, TStatusCode statusCode) {
+        RuntimeProfile profile = new RuntimeProfile("Instance");
+        profile.addChild(new RuntimeProfile("Pipeline (id=0)"));
+
+        report.setProtocol_version(FrontendServiceVersion.V1);
+        report.setBackend_num(execution.getIndexInJob());
+        report.setFragment_instance_id(execution.getInstanceId());
+        report.setDone(true);
+        report.setStatus(new TStatus(statusCode));
+        report.setProfile(profile.toThrift());
+        return report;
     }
 
     private static PFetchDataResult genDataResult(boolean eos, long packetSeq) {
