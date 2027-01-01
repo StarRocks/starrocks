@@ -28,9 +28,21 @@
 #include "exec/pipeline/pipeline.h"
 #include "exec/pipeline/pipeline_builder.h"
 #include "exec/pipeline/query_context.h"
+<<<<<<< HEAD:be/test/exec/pipeline/fragment_executor_test.cpp
 #include "exec/pipeline/scan/morsel.h"
 #include "exec/workgroup/pipeline_executor_set.h"
 #include "exec/workgroup/work_group.h"
+=======
+#include "exec/pipeline/scan/morsel_queue_factory.h"
+#include "exec/pipeline_node.h"
+#include "exec/runtime/fragment_context.h"
+#include "exec/runtime/group_execution/execution_group.h"
+#include "exec/runtime/pipeline.h"
+#include "exec/runtime/pipeline_builder_context.h"
+#include "exec/runtime/query_context_manager.h"
+#include "exec/runtime_compat/runtime_state_helper.h"
+#include "exec_primitive/pipeline/scan/fixed_morsel_queue.h"
+>>>>>>> c2d9dfd ([BugFix] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#89248)):be/test/orchestration/fragment_executor_test.cpp
 #include "gen_cpp/Descriptors_types.h"
 #include "gen_cpp/InternalService_types.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -393,4 +405,35 @@ TEST_F(FragmentExecutorPartitionTest, DriverAdmissionPrecedesInstantiation) {
     }
 }
 
+<<<<<<< HEAD:be/test/exec/pipeline/fragment_executor_test.cpp
 } // namespace starrocks::pipeline
+=======
+// An instance that has read enough rows for its limit may finish before the next round of scan ranges arrives.
+TEST(FragmentExecutorIncrementalScanRangesTest, FinishedInstanceIgnoresScanRanges) {
+    auto query_context_mgr = std::make_unique<pipeline::QueryContextManager>(5);
+    ASSERT_OK(query_context_mgr->init());
+    ExecEnv exec_env;
+    exec_env._query_context_mgr = query_context_mgr.get();
+
+    TExecPlanFragmentParams request;
+    request.__set_params(TPlanFragmentExecParams());
+    request.params.query_id.__set_hi(100);
+    request.params.query_id.__set_lo(200);
+    request.params.fragment_instance_id.__set_hi(100);
+    request.params.fragment_instance_id.__set_lo(201);
+
+    const TUniqueId query_id = request.params.query_id;
+    ASSERT_OK(query_context_mgr->get_or_register(query_id).status());
+    ASSERT_NE(nullptr, query_context_mgr->get(query_id));
+
+    TExecPlanFragmentResult result;
+    ASSERT_OK(FragmentExecutor::append_incremental_scan_ranges(&exec_env, std::move(request), &result));
+    // The limit is unknown here, since an instance may also finish early for another reason.
+    ASSERT_FALSE(result.__isset.closed_scan_nodes);
+
+    query_context_mgr->remove(query_id);
+    exec_env._query_context_mgr = nullptr;
+}
+
+} // namespace starrocks::orchestration
+>>>>>>> c2d9dfd ([BugFix] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#89248)):be/test/orchestration/fragment_executor_test.cpp
