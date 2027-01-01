@@ -126,8 +126,9 @@ class TDigest {
 public:
     TDigest() : TDigest(1000) {}
     explicit TDigest(Value compression) : TDigest(compression, 0) {}
-    explicit TDigest(const char* src) { this->deserialize(src); }
-    explicit TDigest(const Slice& src) { this->deserialize(src.data); }
+    // Without a length it would convert to a Slice that ends at the first zero byte.
+    explicit TDigest(const char* src) = delete;
+    explicit TDigest(const Slice& src) { (void)this->deserialize(src.data, src.size); }
     TDigest(Value compression, Index bufferSize) : TDigest(compression, bufferSize, 0) {}
     TDigest(Value compression, Index unmergedSize, Index mergedSize);
     TDigest(std::vector<Centroid>&& processed, std::vector<Centroid>&& unprocessed, Value compression,
@@ -172,7 +173,8 @@ public:
     void add(std::vector<Centroid>::const_iterator iter, std::vector<Centroid>::const_iterator end);
     uint64_t serialize_size() const;
     size_t serialize(uint8_t* writer) const;
-    void deserialize(const char* type_reader);
+    // Returns false, and leaves an empty digest, if `size` bytes do not hold a whole digest.
+    [[nodiscard]] bool deserialize(const char* data, size_t size);
 
 private:
     Value _compression;

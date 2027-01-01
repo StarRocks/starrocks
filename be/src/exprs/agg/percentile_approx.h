@@ -65,12 +65,19 @@ public:
 
         const auto* binary_column = down_cast<const BinaryColumn*>(column);
         Slice src = binary_column->get_slice(row_num);
+        if (UNLIKELY(src.size < sizeof(double))) {
+            ctx->set_error("Corrupted percentile_approx intermediate state: invalid quantile", false);
+            return;
+        }
         double quantile;
         memcpy(&quantile, src.data, sizeof(double));
 
         PercentileApproxState src_percentile(compression);
         src_percentile.targetQuantile = quantile;
-        src_percentile.percentile->deserialize((char*)src.data + sizeof(double));
+        if (UNLIKELY(!src_percentile.percentile->deserialize(src.data + sizeof(double), src.size - sizeof(double)))) {
+            ctx->set_error("Corrupted percentile_approx intermediate state: invalid digest", false);
+            return;
+        }
 
         int64_t prev_memory = data(state).percentile->mem_usage();
         data(state).percentile->merge(src_percentile.percentile.get());
@@ -211,7 +218,7 @@ public:
         double column_value = data_column->get_data()[row_num];
         int64_t prev_memory = data(state).percentile->mem_usage();
         // add value with weight
-        if (LIKELY(weight != 0)) {
+        if (LIKELY(weight > 0)) {
             data(state).percentile->add(implicit_cast<float>(column_value), weight);
         }
         ctx->add_mem_usage(data(state).percentile->mem_usage() - prev_memory);
@@ -235,7 +242,7 @@ public:
         size_t old_size = bytes.size();
         if (src[1]->is_constant()) {
             int64_t weight = src[1]->get(0).get_int64();
-            if (LIKELY(weight != 0)) {
+            if (LIKELY(weight > 0)) {
                 for (size_t i = 0; i < chunk_size; ++i) {
                     PercentileValue percentile;
                     double value = data_column->get_data()[i];
@@ -266,7 +273,7 @@ public:
                 int64_t weight = weight_column->get_data()[i];
                 PercentileValue percentile;
                 double value = data_column->get_data()[i];
-                if (LIKELY(weight != 0)) {
+                if (LIKELY(weight > 0)) {
                     percentile.add(value, weight);
                 }
                 size_t new_size = old_size + sizeof(double) + percentile.serialize_size();
