@@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.JDBCTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
@@ -1813,6 +1814,39 @@ public class CachedStatisticStorageTest {
             Assertions.assertNull(cachedStatisticStorage.columnStatistics.synchronous().getIfPresent(key));
         } finally {
             FeConstants.enableUnitStatistics = enableUnitStatistics;
+        }
+    }
+
+    @Test
+    public void testNonAnalyzableConnectorTableSkipsStoredStatistics() {
+        new MockUp<StatisticUtils>() {
+            @Mock
+            public boolean checkStatisticTableStateNormal() {
+                return true;
+            }
+        };
+        boolean prevCacheMetrics = Config.enable_statistic_cache_metrics;
+        Config.enable_statistic_cache_metrics = true;
+        try {
+            CachedStatisticStorage storage = new CachedStatisticStorage();
+            Table jdbcTable = new JDBCTable();
+            List<ConnectorTableColumnStats> stats =
+                    storage.getConnectorTableStatistics(jdbcTable, ImmutableList.of("c1", "c2"));
+            Assertions.assertEquals(2, stats.size());
+            Assertions.assertTrue(stats.get(0).getColumnStatistic().isUnknown());
+            List<ConnectorTableColumnStats> syncStats =
+                    storage.getConnectorTableStatisticsSync(jdbcTable, ImmutableList.of("c1", "c2"));
+            Assertions.assertEquals(2, syncStats.size());
+            Assertions.assertTrue(syncStats.get(0).getColumnStatistic().isUnknown());
+            Assertions.assertTrue(storage.getConnectorHistogramStatistics(jdbcTable, ImmutableList.of("c1")).isEmpty());
+            // ANALYZE cannot collect JDBC tables, so nothing may reach the caches: their loader cannot resolve a
+            // JDBC table's UUID and used to throw an IllegalStateException per lookup.
+            Assertions.assertEquals(0, storage.connectorTableCachedStatistics.synchronous().stats().requestCount());
+            Assertions.assertEquals(0, storage.connectorHistogramCache.synchronous().stats().requestCount());
+            Assertions.assertEquals(0, storage.connectorTableCachedStatistics.synchronous().estimatedSize());
+            Assertions.assertEquals(0, storage.connectorHistogramCache.synchronous().estimatedSize());
+        } finally {
+            Config.enable_statistic_cache_metrics = prevCacheMetrics;
         }
     }
 }
