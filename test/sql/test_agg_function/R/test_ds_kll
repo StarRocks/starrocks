@@ -1,0 +1,237 @@
+-- name: test_ds_kll
+CREATE TABLE t1 (
+  id BIGINT NOT NULL,
+  c_tinyint TINYINT,
+  c_smallint SMALLINT,
+  c_int INT,
+  c_float FLOAT,
+  c_double DOUBLE,
+  c_decimalv2 DECIMALV2(10, 2),
+  c_decimal32 DECIMAL(9, 2),
+  c_decimal DECIMAL(10, 2),
+  c_decimal128 DECIMAL(30, 4),
+  c_decimal256 DECIMAL(50, 6),
+  c_date DATE,
+  c_datetime DATETIME,
+  c_largeint LARGEINT,
+  c_bool BOOLEAN
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 4;
+-- result:
+-- !result
+insert into t1
+select generate_series, generate_series - 100, generate_series * 100, generate_series,
+       generate_series / 8, generate_series / 4,
+       -generate_series / 4, generate_series / 5, generate_series / 100,
+       cast(concat(generate_series, '00000000000000000.1234') as decimal(30, 4)),
+       cast(concat(generate_series, '000000000000000000000000000000000000000.123456') as decimal(50, 6)),
+       date_add('2024-01-01', interval generate_series day),
+       date_add('2024-01-01 00:00:00', interval generate_series hour),
+       cast(generate_series as largeint) * 100000000000000000000, generate_series % 2 = 0
+from table(generate_series(1, 200));
+-- result:
+-- !result
+insert into t1 values (0, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+-- result:
+-- !result
+-- Below the default k = 1024 values the sketch keeps every value, so the buckets are exact.
+select ds_kll_histogram(c_int, 4) from t1;
+-- result:
+{"count":200,"min":"1","max":"200","rank_error":0,"buckets":[["1","50",0.25],["50","100",0.5],["100","150",0.75],["150","200",1]]}
+-- !result
+-- ds_kll_histogram(col, n) is shorthand for ds_kll_estimate(ds_kll_accumulate(col), n).
+select ds_kll_estimate(ds_kll_accumulate(c_int), 4) from t1;
+-- result:
+{"count":200,"min":"1","max":"200","rank_error":0,"buckets":[["1","50",0.25],["50","100",0.5],["100","150",0.75],["150","200",1]]}
+-- !result
+select ds_kll_histogram(c_tinyint, 2) from t1;
+-- result:
+{"count":200,"min":"-99","max":"100","rank_error":0,"buckets":[["-99","0",0.5],["0","100",1]]}
+-- !result
+select ds_kll_histogram(c_smallint, 2) from t1;
+-- result:
+{"count":200,"min":"100","max":"20000","rank_error":0,"buckets":[["100","10000",0.5],["10000","20000",1]]}
+-- !result
+select ds_kll_histogram(c_float, 2) from t1;
+-- result:
+{"count":200,"min":"0.125","max":"25","rank_error":0,"buckets":[["0.125","12.5",0.5],["12.5","25",1]]}
+-- !result
+select ds_kll_histogram(c_double, 2) from t1;
+-- result:
+{"count":200,"min":"0.25","max":"50","rank_error":0,"buckets":[["0.25","25",0.5],["25","50",1]]}
+-- !result
+select ds_kll_histogram(c_decimalv2, 2) from t1;
+-- result:
+{"count":200,"min":"-50","max":"-0.25","rank_error":0,"buckets":[["-50","-25.25",0.5],["-25.25","-0.25",1]]}
+-- !result
+select ds_kll_histogram(c_decimal32, 2) from t1;
+-- result:
+{"count":200,"min":"0.20","max":"40.00","rank_error":0,"buckets":[["0.20","20.00",0.5],["20.00","40.00",1]]}
+-- !result
+select ds_kll_histogram(c_decimal, 2) from t1;
+-- result:
+{"count":200,"min":"0.01","max":"2.00","rank_error":0,"buckets":[["0.01","1.00",0.5],["1.00","2.00",1]]}
+-- !result
+-- DECIMAL128 and DECIMAL256 values past the range of the next narrower integer.
+select ds_kll_histogram(c_decimal128, 2) from t1;
+-- result:
+{"count":200,"min":"100000000000000000.1234","max":"20000000000000000000.1234","rank_error":0,"buckets":[["100000000000000000.1234","10000000000000000000.1234",0.5],["10000000000000000000.1234","20000000000000000000.1234",1]]}
+-- !result
+select ds_kll_histogram(c_decimal256, 2) from t1;
+-- result:
+{"count":200,"min":"1000000000000000000000000000000000000000.123456","max":"200000000000000000000000000000000000000000.123456","rank_error":0,"buckets":[["1000000000000000000000000000000000000000.123456","100000000000000000000000000000000000000000.123456",0.5],["100000000000000000000000000000000000000000.123456","200000000000000000000000000000000000000000.123456",1]]}
+-- !result
+select ds_kll_histogram(c_date, 2) from t1;
+-- result:
+{"count":200,"min":"2024-01-02","max":"2024-07-19","rank_error":0,"buckets":[["2024-01-02","2024-04-10",0.5],["2024-04-10","2024-07-19",1]]}
+-- !result
+select ds_kll_histogram(c_datetime, 2) from t1;
+-- result:
+{"count":200,"min":"2024-01-01 01:00:00","max":"2024-01-09 08:00:00","rank_error":0,"buckets":[["2024-01-01 01:00:00","2024-01-05 04:00:00",0.5],["2024-01-05 04:00:00","2024-01-09 08:00:00",1]]}
+-- !result
+select ds_kll_histogram(c_largeint, 2) from t1;
+-- result:
+{"count":200,"min":"100000000000000000000","max":"20000000000000000000000","rank_error":0,"buckets":[["100000000000000000000","10000000000000000000000",0.5],["10000000000000000000000","20000000000000000000000",1]]}
+-- !result
+select ds_kll_histogram(c_bool, 2) from t1;
+-- result:
+{"count":200,"min":"0","max":"1","rank_error":0,"buckets":[["0","0",0.5],["0","1",1]]}
+-- !result
+select ds_kll_histogram(id, 1) from t1;
+-- result:
+{"count":201,"min":"0","max":"200","rank_error":0,"buckets":[["0","200",1]]}
+-- !result
+-- A group without a non-NULL value has no sketch.
+select ds_kll_accumulate(c_int) is null, ds_kll_histogram(c_int, 4) from t1 where id = 0;
+-- result:
+1	None
+-- !result
+select ds_kll_accumulate(c_int) is null, ds_kll_histogram(c_int, 4) from t1 where id < 0;
+-- result:
+1	None
+-- !result
+-- The result does not depend on how many stages the aggregation is split into.
+set new_planner_agg_stage = 1;
+-- result:
+-- !result
+select ds_kll_histogram(c_int, 4) from t1;
+-- result:
+{"count":200,"min":"1","max":"200","rank_error":0,"buckets":[["1","50",0.25],["50","100",0.5],["100","150",0.75],["150","200",1]]}
+-- !result
+set new_planner_agg_stage = 2;
+-- result:
+-- !result
+select ds_kll_histogram(c_int, 4) from t1;
+-- result:
+{"count":200,"min":"1","max":"200","rank_error":0,"buckets":[["1","50",0.25],["50","100",0.5],["100","150",0.75],["150","200",1]]}
+-- !result
+select id % 3 as g, ds_kll_histogram(c_int, 2) from t1 group by id % 3 order by g;
+-- result:
+0	{"count":66,"min":"3","max":"198","rank_error":0,"buckets":[["3","99",0.5],["99","198",1]]}
+1	{"count":67,"min":"1","max":"199","rank_error":0,"buckets":[["1","100",0.5074626865671642],["100","199",1]]}
+2	{"count":67,"min":"2","max":"200","rank_error":0,"buckets":[["2","101",0.5074626865671642],["101","200",1]]}
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'force_streaming';
+-- result:
+-- !result
+select id % 3 as g, ds_kll_histogram(c_int, 2) from t1 group by id % 3 order by g;
+-- result:
+0	{"count":66,"min":"3","max":"198","rank_error":0,"buckets":[["3","99",0.5],["99","198",1]]}
+1	{"count":67,"min":"1","max":"199","rank_error":0,"buckets":[["1","100",0.5074626865671642],["100","199",1]]}
+2	{"count":67,"min":"2","max":"200","rank_error":0,"buckets":[["2","101",0.5074626865671642],["101","200",1]]}
+-- !result
+set streaming_preaggregation_mode = 'auto';
+-- result:
+-- !result
+-- ds_kll_combine merges sketches that were built separately.
+select ds_kll_estimate(ds_kll_combine(s), 4) from (select id % 7 as g, ds_kll_accumulate(c_int) as s from t1 group by id % 7) t;
+-- result:
+{"count":200,"min":"1","max":"200","rank_error":0,"buckets":[["1","50",0.25],["50","100",0.5],["100","150",0.75],["150","200",1]]}
+-- !result
+select ds_kll_estimate(ds_kll_combine(s), 2) from (select id % 7 as g, ds_kll_accumulate(c_date) as s from t1 group by id % 7) t;
+-- result:
+{"count":200,"min":"2024-01-02","max":"2024-07-19","rank_error":0,"buckets":[["2024-01-02","2024-04-10",0.5],["2024-04-10","2024-07-19",1]]}
+-- !result
+-- A sketch can be stored and merged later.
+CREATE TABLE sketches (g INT, s VARBINARY) DUPLICATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 1;
+-- result:
+-- !result
+insert into sketches select id % 5, ds_kll_accumulate(c_decimal) from t1 group by id % 5;
+-- result:
+-- !result
+select count(*), ds_kll_estimate(ds_kll_combine(s), 2) from sketches;
+-- result:
+5	{"count":200,"min":"0.01","max":"2.00","rank_error":0,"buckets":[["0.01","1.00",0.5],["1.00","2.00",1]]}
+-- !result
+-- Sketches of different value types do not merge.
+select ds_kll_combine(s) from (select ds_kll_accumulate(c_int) as s from t1 union all select ds_kll_accumulate(c_double) from t1) t;
+-- result:
+[REGEX].*ds_kll_combine: expected a KLL sketch of (INT|DOUBLE) values, but got one of (INT|DOUBLE) values.*
+-- !result
+select ds_kll_estimate(cast('not a sketch' as varbinary), 4);
+-- result:
+[REGEX].*ds_kll_estimate: not a sketch of the expected kind.*
+-- !result
+select ds_kll_histogram(c_int, 0) from t1;
+-- result:
+[REGEX].*ds_kll_estimate: the number of buckets must be between 1 and 65536, but got 0.*
+-- !result
+-- k sets the size and the accuracy of the sketch. Below k values the buckets are exact, as with the default.
+select ds_kll_histogram(c_int, 4, 256) from t1;
+-- result:
+{"count":200,"min":"1","max":"200","rank_error":0,"buckets":[["1","50",0.25],["50","100",0.5],["100","150",0.75],["150","200",1]]}
+-- !result
+-- A smaller k samples: the count, the minimum and the maximum stay exact, and the rank error is above 0.
+with h as (select ds_kll_histogram(c_int, 4, 8) as j from t1)
+select get_json_int(j, '$.count'), get_json_string(j, '$.min'), get_json_string(j, '$.max'),
+       get_json_double(j, '$.rank_error') > 0 from h;
+-- result:
+200	1	200	1
+-- !result
+-- Sketches built with different k merge.
+select get_json_int(ds_kll_estimate(ds_kll_combine(s), 4), '$.count')
+from (select ds_kll_accumulate(c_int, 8) as s from t1 union all select ds_kll_accumulate(c_int) from t1) t;
+-- result:
+400
+-- !result
+select ds_kll_accumulate(c_int, 7) from t1;
+-- result:
+[REGEX].*ds_kll_accumulate requires k to be between 8 and 65535, but got 7.*
+-- !result
+select ds_kll_histogram(c_int, 4, 7) from t1;
+-- result:
+[REGEX].*ds_kll_accumulate requires k to be between 8 and 65535, but got 7.*
+-- !result
+select ds_kll_accumulate(c_int, c_int) from t1;
+-- result:
+[REGEX].*ds_kll_accumulate requires k to be an integer literal.*
+-- !result
+-- Above k values the sketch samples. The bounds stay within its rank error of the ranks asked for.
+CREATE TABLE t2 (id BIGINT NOT NULL, v BIGINT NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4;
+-- result:
+-- !result
+insert into t2 select generate_series, (generate_series * 7919) % 1000000 from table(generate_series(1, 1000000));
+-- result:
+-- !result
+with h as (select ds_kll_histogram(v, 10) as j from t2)
+select get_json_int(j, '$.count'), get_json_string(j, '$.min'), get_json_string(j, '$.max'),
+       json_length(parse_json(j), '$.buckets'),
+       abs(cast(get_json_string(j, '$.buckets[4][1]') as bigint) - 500000) < 30000,
+       abs(get_json_double(j, '$.buckets[4][2]') - 0.5) < 0.03,
+       get_json_double(j, '$.buckets[9][2]') = 1
+from h;
+-- result:
+1000000	0	999999	10	1	1	1
+-- !result
+select length(ds_kll_accumulate(v)) < 65536 from t2;
+-- result:
+1
+-- !result
+select length(ds_kll_accumulate(v, 8)) < length(ds_kll_accumulate(v)) from t2;
+-- result:
+1
+-- !result
