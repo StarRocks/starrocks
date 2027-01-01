@@ -20,17 +20,12 @@ import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.catalog.Partition;
 import com.starrocks.common.Config;
-<<<<<<< HEAD
-import com.starrocks.connector.iceberg.MockIcebergMetadata;
-=======
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.profile.Tracers;
-import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.connector.iceberg.MockIcebergTable;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
->>>>>>> d8a9429 ([BugFix] Fix wrong results and refresh failures of partially stale partitioned MVs (#89258))
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
 import com.starrocks.sql.ast.CreateMaterializedViewStatement;
