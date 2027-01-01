@@ -34,6 +34,7 @@
 
 package com.starrocks.planner;
 
+import com.starrocks.analysis.Expr;
 import com.starrocks.sql.ast.AssertNumRowsElement;
 import com.starrocks.thrift.TAssertNumRowsNode;
 import com.starrocks.thrift.TExplainLevel;
@@ -41,6 +42,8 @@ import com.starrocks.thrift.TNormalAssertNumRowsNode;
 import com.starrocks.thrift.TNormalPlanNode;
 import com.starrocks.thrift.TPlanNode;
 import com.starrocks.thrift.TPlanNodeType;
+
+import java.util.List;
 
 /**
  * Assert num rows node is used to determine whether the number of rows is less then desired num of rows.
@@ -99,5 +102,16 @@ public class AssertNumRowsNode extends PlanNode {
         planNode.setAssert_num_rows_node(assertNumRowsNode);
         planNode.setNode_type(TPlanNodeType.ASSERT_NUM_ROWS_NODE);
         normalizeConjuncts(normalizer, planNode, conjuncts);
+    }
+
+    @Override
+    public boolean pushDownRuntimeFilters(RuntimeFilterPushDownContext context, Expr probeExpr,
+                                          List<Expr> partitionByExprs) {
+        // The operator turns an empty input into one row of NULLs. A filter below it that drops the only row makes up
+        // such a row, which a filter that keeps NULLs (e.g. of a `<=>` join) and its join then let through.
+        if (JoinNode.keepsNullProbeRows(context.getDescription())) {
+            return false;
+        }
+        return super.pushDownRuntimeFilters(context, probeExpr, partitionByExprs);
     }
 }
