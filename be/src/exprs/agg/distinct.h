@@ -690,14 +690,18 @@ static constexpr bool enable_bit_avg(const int bits) {
     return (bits & COMPUTE_AVG_BIT) != 0;
 }
 
+// The types that fused_multi_distinct can sum. lt_is_numeric does not cover the legacy DECIMALV2.
+template <LogicalType LT>
+inline constexpr bool is_fused_distinct_summable = lt_is_numeric<LT> || lt_is_decimalv2<LT>;
+
 template <LogicalType LT, LogicalType SumLT, int compute_bits,
           template <LogicalType X, LogicalType Y, bool, typename = guard::Guard> class TDistinctAggState,
           typename T = RunTimeCppType<LT>>
 struct TFusedMultiDistinctFunction final
         : public UnaryAggregateFunctionBatchHelper<
-                  LT, TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>,
+                  LT, TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>,
                   TFusedMultiDistinctFunction<LT, SumLT, compute_bits, TDistinctAggState, T>> {
-    using State = TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>;
+    using State = TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>;
     using InputColumn = RunTimeColumnType<LT>;
     using SumColumn = RunTimeColumnType<SumLT>;
     static constexpr auto AvgLT = AvgResultLT<LT>;
@@ -728,7 +732,7 @@ struct TFusedMultiDistinctFunction final
         }
 
         // compute sum
-        if constexpr (lt_is_numeric<LT> && enable_bit_sum(compute_bits)) {
+        if constexpr (is_fused_distinct_summable<LT> && enable_bit_sum(compute_bits)) {
             auto* sum_column = struct_column->field_column_raw_ptr("sum").value();
             if (state_impl.distinct_count() == 0) {
                 _set_nulls(sum_column, start, end);
@@ -744,7 +748,7 @@ struct TFusedMultiDistinctFunction final
         }
 
         // compute avg
-        if constexpr (lt_is_numeric<LT> && enable_bit_avg(compute_bits)) {
+        if constexpr (is_fused_distinct_summable<LT> && enable_bit_avg(compute_bits)) {
             auto* avg_column = struct_column->field_column_raw_ptr("avg").value();
             Column* avg_data_col = const_cast<Column*>(ColumnHelper::get_data_column(avg_column));
             auto* avg_data_column = static_cast<AvgColumn*>(avg_data_col);
@@ -763,6 +767,8 @@ struct TFusedMultiDistinctFunction final
                 static_assert(lt_is_decimal128<AvgLT> || lt_is_decimal256<AvgLT>,
                               "Result type of avg on decimal32/64/128/256 is decimal 128 or 256");
                 avg = decimal_div_integer<AvgCppType>(AvgCppType(sum), AvgCppType(count), ctx->get_arg_type(0)->scale);
+            } else if constexpr (lt_is_decimalv2<LT>) {
+                avg = sum / DecimalV2Value(count, 0);
             } else {
                 DCHECK(false) << "Invalid LogicalTypes for avg function";
             }
