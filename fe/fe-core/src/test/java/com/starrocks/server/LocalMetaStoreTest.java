@@ -17,6 +17,14 @@ package com.starrocks.server;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+<<<<<<< HEAD
+=======
+import com.starrocks.catalog.CatalogRecycleBin;
+import com.starrocks.catalog.ColocateGroupSchema;
+import com.starrocks.catalog.ColocateTableIndex;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.DataProperty;
+>>>>>>> e7580b8 ([BugFix] Clean up orphan tablets on concurrent CREATE TABLE IF NOT EXISTS (#85877))
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.LocalTablet;
@@ -25,7 +33,10 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.Replica;
+import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.TabletMeta;
 import com.starrocks.catalog.system.SystemId;
 import com.starrocks.catalog.system.information.InfoSchemaDb;
@@ -41,6 +52,9 @@ import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.connector.hive.HiveStorageFormat;
+import com.starrocks.lake.LakeTable;
+import com.starrocks.lake.LakeTablet;
 import com.starrocks.persist.DropInfo;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.OperationType;
@@ -52,6 +66,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.TruncateTableAnalyzer;
 import com.starrocks.sql.ast.ColumnRenameClause;
+import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TruncateTableStmt;
@@ -68,19 +83,32 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.starrocks.thrift.TStorageMedium.HDD;
+import static com.starrocks.thrift.TStorageType.COLUMN;
+import static com.starrocks.type.IntegerType.BIGINT;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
 public class LocalMetaStoreTest {
     private static ConnectContext connectContext;
     private static StarRocksAssert starRocksAssert;
+
+    // Static field for tracking deleteAllReplicas calls in static mock methods
+    // Static @Mock methods cannot access non-static local variables
+    private static AtomicBoolean deleteAllReplicasCalledSecondTable;
+
+    // Static field for tracking table ID in static mock methods (static mocks cannot access local variables)
+    private static long secondTableIdForOlapExceptionTest;
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -104,6 +132,9 @@ public class LocalMetaStoreTest {
     @BeforeEach
     public void setUp() {
         UtFrameUtils.setUpForPersistTest();
+        // Reset static fields used by mock methods to avoid cross-test contamination
+        secondTableIdForOlapExceptionTest = 0;
+        deleteAllReplicasCalledSecondTable = new AtomicBoolean(false);
     }
 
     @AfterEach
@@ -322,16 +353,72 @@ public class LocalMetaStoreTest {
 
     @Test
     public void testCreateTableSerializeException() {
-        final long tableId = 1000010L;
-        final String tableName = "test";
-        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
         LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+        Database db = localMetastore.getDb("test");
         SerializeFailedTable table = new SerializeFailedTable(1000010L, "serialize_test");
 
         Assertions.assertThrows(DdlException.class, () -> localMetastore.onCreate(db, table, "", true));
+        Assertions.assertNull(db.getTable(table.getId()));
+        Assertions.assertNull(db.getTable(table.getName()));
+    }
 
-        Assertions.assertNull(db.getTable(tableId));
-        Assertions.assertNull(db.getTable(tableName));
+    @Test
+    public void testCreateFailsWhenCatalogLockIsUnavailable() {
+        LocalMetastore metastore = spy(connectContext.getGlobalStateMgr().getLocalMetastore());
+        Database db = metastore.getDb("test");
+        LockDepthProbeTable table = new LockDepthProbeTable(1001090L, "catalog_lock_probe", false);
+        doReturn(false).when(metastore).tryLock(false);
+
+        DdlException failure = Assertions.assertThrows(DdlException.class, () -> metastore.onCreate(db, table, "", true));
+        Assertions.assertTrue(failure.getMessage().contains("Failed to acquire globalStateMgr lock"));
+        Assertions.assertNull(db.getTable(table.getId()));
+    }
+
+    @Test
+    public void testCreateFailsWhenDatabaseIsMissingFromCatalog() {
+        LocalMetastore metastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+        Database db = new Database(Long.MAX_VALUE, "missing_db_probe");
+        LockDepthProbeTable table = new LockDepthProbeTable(1001091L, "missing_db_table_probe", false);
+
+        DdlException failure = Assertions.assertThrows(DdlException.class, () -> metastore.onCreate(db, table, "", true));
+        Assertions.assertTrue(failure.getMessage().contains("Database has been dropped"));
+        Assertions.assertNull(db.getTable(table.getId()));
+    }
+
+    @Test
+    public void testCreateFailsInSystemDatabase() {
+        LocalMetastore metastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+        Database db = metastore.getDb("information_schema");
+        Assertions.assertNotNull(db);
+        LockDepthProbeTable table = new LockDepthProbeTable(1001092L, "system_db_table_probe", false);
+
+        DdlException failure = Assertions.assertThrows(DdlException.class, () -> metastore.onCreate(db, table, "", true));
+        Assertions.assertTrue(failure.getMessage().contains("cannot create table in system database"));
+        Assertions.assertNull(db.getTable(table.getId()));
+    }
+
+    @Test
+    public void testDropDuringSuccessfulPostUnlockHookRemainsAuthoritative() throws Exception {
+        LocalMetastore metastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+        Database db = metastore.getDb("test");
+        LockDepthProbeTable table = new LockDepthProbeTable(1001093L, "dropped_during_create_probe", false);
+        table.setWhileUnlocked(database -> {
+            Assertions.assertSame(table, database.getTable(table.getId()));
+            try {
+                database.dropTable(table.getName(), false, true);
+            } catch (DdlException e) {
+                throw new AssertionError(e);
+            }
+        });
+
+        try {
+            metastore.onCreate(db, table, "", true);
+            Assertions.assertEquals(0, table.getDepthInOnCreateAfterUnlock());
+            Assertions.assertNull(db.getTable(table.getId()));
+            Assertions.assertNull(db.getTable(table.getName()));
+        } finally {
+            db.dropTable(table.getName(), true, true);
+        }
     }
 
     /**
@@ -646,7 +733,7 @@ public class LocalMetaStoreTest {
         RuntimeException exception = Assertions.assertThrows(RuntimeException.class, () -> {
             metastore.truncateTable(stmt, connectContext);
         });
-        Assertions.assertTrue(exception.getMessage().contains("EditLog write failed"));
+        Assertions.assertTrue(exception.getMessage().contains("EditLog write failed"), exception::getMessage);
 
         // 5. Verify partition ID remains unchanged after exception
         // For unpartitioned table, partition name should be the same as table name
@@ -967,4 +1054,677 @@ public class LocalMetaStoreTest {
 
         starRocksAssert.dropTable("test.add_partition_race");
     }
+<<<<<<< HEAD
+=======
+
+    @Test
+    public void testAddPartitionAutoBucketUsesPartitionReplicationNum() throws Exception {
+        // ADD PARTITION with DISTRIBUTED BY HASH (no BUCKETS) must size via the partition RF.
+        // Poison getDefaultReplicationNum so a mistaken 1-arg inferDistribution would capture 7.
+        starRocksAssert.useDatabase("test").withTable(
+                "CREATE TABLE test.add_part_rf_bucket(dt DATE NOT NULL, k1 INT, v1 INT) " +
+                        "ENGINE=olap DUPLICATE KEY(dt, k1) " +
+                        "PARTITION BY RANGE(dt) (PARTITION p1 VALUES [('2024-01-01'), ('2024-01-02'))) " +
+                        "DISTRIBUTED BY HASH(k1) BUCKETS 3 " +
+                        "PROPERTIES ('replication_num' = '1')");
+
+        AtomicInteger capturedRf = new AtomicInteger(-1);
+        new MockUp<OlapTable>() {
+            @Mock
+            public short getDefaultReplicationNum() {
+                return 7;
+            }
+
+            @Mock
+            public void inferDistribution(Invocation invocation, DistributionInfo info, short replicationNum) {
+                if (info.getBucketNum() == 0) {
+                    capturedRf.set(replicationNum);
+                }
+                invocation.proceed(info, replicationNum);
+            }
+        };
+
+        starRocksAssert.alterTable(
+                "ALTER TABLE test.add_part_rf_bucket ADD PARTITION p2 " +
+                        "VALUES [('2024-01-02'), ('2024-01-03')) DISTRIBUTED BY HASH(k1) " +
+                        "PROPERTIES ('replication_num' = '1')");
+
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("test", "add_part_rf_bucket");
+        Partition p2 = table.getPartition("p2");
+        Assertions.assertNotNull(p2);
+        Assertions.assertEquals((short) 1, table.getPartitionInfo().getReplicationNum(p2.getId()));
+        Assertions.assertEquals(1, capturedRf.get(),
+                "auto-bucket must use partition replication_num, not table default");
+        Assertions.assertTrue(p2.getDistributionInfo().getBucketNum() > 0);
+
+        starRocksAssert.dropTable("test.add_part_rf_bucket");
+    }
+
+    @Test
+    public void testPartitionBuiltWithStaleDistributionColumnsIsNotAttached() throws Exception {
+        // An optimize may give the table other distribution columns while a partition is built from a copy of it.
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", "t1");
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+        OlapTable copiedTable = localMetastore.getCopiedTable(db, table,
+                Lists.newArrayList(table.getPartition("t1").getId()), Maps.newHashMap());
+        copiedTable.setDefaultDistributionInfo(new HashDistributionInfo(3, List.of(copiedTable.getColumn("k2"))));
+        Exception e = Assertions.assertThrows(Exception.class,
+                () -> Deencapsulation.invoke(localMetastore, "checkIfMetaChange", table, copiedTable, "t1"));
+        Assertions.assertTrue(e.getMessage().contains("meta has been changed"), e.getMessage());
+    }
+
+    @Test
+    public void testAddPartitionFailedToSendTasksDropsItsTablets() throws Exception {
+        // A create replica task that cannot be sent to a backend that is down fails with a RuntimeException. The
+        // tablets of the new partition must leave the inverted index, or a decommission of that backend never ends.
+        starRocksAssert.useDatabase("test").withTable(
+                "CREATE TABLE test.add_part_send_failed(dt DATE NOT NULL, k1 INT, v1 INT) " +
+                        "ENGINE=olap DUPLICATE KEY(dt, k1) " +
+                        "PARTITION BY RANGE(dt) (PARTITION p1 VALUES [('2024-01-01'), ('2024-01-02'))) " +
+                        "DISTRIBUTED BY HASH(k1) BUCKETS 3 " +
+                        "PROPERTIES ('replication_num' = '1')");
+        long tabletsBefore = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletCount();
+
+        // The mock-up lasts until the end of the test.
+        new MockUp<TabletTaskExecutor>() {
+            @Mock
+            public static void buildPartitionsSequentially(long dbId, OlapTable table, List<PhysicalPartition> partitions,
+                                                           int numReplicas, int numBackends,
+                                                           ComputeResource computeResource,
+                                                           TabletTaskExecutor.CreateTabletOption option) {
+                throw new RuntimeException("Send failed to node 10001: Connection refused");
+            }
+
+            @Mock
+            public static void buildPartitionsConcurrently(long dbId, OlapTable table, List<PhysicalPartition> partitions,
+                                                           int numReplicas, int numBackends,
+                                                           ComputeResource computeResource,
+                                                           TabletTaskExecutor.CreateTabletOption option) {
+                throw new RuntimeException("Send failed to node 10001: Connection refused");
+            }
+        };
+        Exception e = Assertions.assertThrows(Exception.class, () -> starRocksAssert.alterTable(
+                "ALTER TABLE test.add_part_send_failed ADD PARTITION p2 VALUES [('2024-01-02'), ('2024-01-03'))"));
+        Assertions.assertTrue(e.getMessage().contains("Connection refused"), e.getMessage());
+
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("test", "add_part_send_failed");
+        Assertions.assertNull(table.getPartition("p2"));
+        Assertions.assertEquals(tabletsBefore, GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletCount());
+        starRocksAssert.dropTable("test.add_part_send_failed");
+    }
+
+    @Test
+    public void testAddPhysicalPartitionAutoBucketUsesPartitionReplicationNum() throws Exception {
+        starRocksAssert.useDatabase("test").withTable(
+                "CREATE TABLE test.add_pp_rf_bucket(k1 INT, v1 INT) " +
+                        "ENGINE=olap DUPLICATE KEY(k1) DISTRIBUTED BY RANDOM BUCKETS 8 " +
+                        "PROPERTIES ('replication_num' = '1')");
+
+        LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        OlapTable table = (OlapTable) metastore.getTable("test", "add_pp_rf_bucket");
+        // Force the auto-bucket path: default dist has 0 buckets and bucketNum arg is 0.
+        table.getDefaultDistributionInfo().setBucketNum(0);
+
+        AtomicInteger capturedRf = new AtomicInteger(-1);
+        new MockUp<OlapTable>() {
+            @Mock
+            public void inferDistribution(Invocation invocation, DistributionInfo info, short replicationNum) {
+                if (info.getBucketNum() == 0) {
+                    capturedRf.set(replicationNum);
+                }
+                invocation.proceed(info, replicationNum);
+            }
+        };
+
+        metastore.addPhysicalPartition("test", "add_pp_rf_bucket", null, 0);
+        Partition partition = table.getPartitions().iterator().next();
+        PhysicalPartition newPp = partition.getSubPartitions().stream()
+                .filter(p -> p.getId() != partition.getDefaultPhysicalPartition().getId())
+                .findFirst().orElseThrow();
+        Assertions.assertEquals(1, capturedRf.get());
+        Assertions.assertTrue(newPp.getBucketNum() > 0);
+
+        starRocksAssert.dropTable("test.add_pp_rf_bucket");
+    }
+
+    @Test
+    public void testAddPartitionColocateEarlyInferThenCheckDistribution() throws Exception {
+        // Colocate CREATE without BUCKETS pins group schema; ADD with DISTRIBUTED BY HASH
+        // (no BUCKETS) must early-infer then pass checkColocation with the same bucket count.
+        starRocksAssert.useDatabase("test").withTable(
+                "CREATE TABLE test.colocate_auto_add(dt DATE NOT NULL, k1 INT, v1 INT) " +
+                        "ENGINE=olap DUPLICATE KEY(dt, k1) " +
+                        "PARTITION BY RANGE(dt) (PARTITION p1 VALUES [('2024-01-01'), ('2024-01-02'))) " +
+                        "DISTRIBUTED BY HASH(k1) " +
+                        "PROPERTIES ('replication_num' = '1', 'colocate_with' = 'cg_auto_add')");
+
+        AtomicBoolean oneArgInferOnZeroBuckets = new AtomicBoolean(false);
+        new MockUp<OlapTable>() {
+            @Mock
+            public void inferDistribution(Invocation invocation, DistributionInfo info) {
+                if (info.getBucketNum() == 0) {
+                    oneArgInferOnZeroBuckets.set(true);
+                }
+                invocation.proceed(info);
+            }
+        };
+
+        starRocksAssert.alterTable(
+                "ALTER TABLE test.colocate_auto_add ADD PARTITION p2 " +
+                        "VALUES [('2024-01-02'), ('2024-01-03')) DISTRIBUTED BY HASH(k1)");
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("test", "colocate_auto_add");
+        Partition p2 = table.getPartition("p2");
+        Assertions.assertNotNull(p2);
+        Assertions.assertTrue(oneArgInferOnZeroBuckets.get(),
+                "colocate ADD with auto buckets must call 1-arg inferDistribution before checkColocation");
+
+        ColocateTableIndex index = GlobalStateMgr.getCurrentState().getColocateTableIndex();
+        String fullGroupName = ColocateTableIndex.getFullGroupName(db.getId(), "cg_auto_add");
+        ColocateGroupSchema groupSchema = index.getGroupSchema(fullGroupName);
+        Assertions.assertNotNull(groupSchema);
+        Assertions.assertTrue(groupSchema.getBucketsNum() > 0);
+        Assertions.assertEquals(groupSchema.getBucketsNum(), p2.getDistributionInfo().getBucketNum());
+
+        starRocksAssert.dropTable("test.colocate_auto_add");
+    }
+
+    @Test
+    public void testReplayModifyPartitionVacuumState() {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table =
+                (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), "t1");
+        PhysicalPartition partition = table.getPartitions().stream().findFirst().get().getDefaultPhysicalPartition();
+        partition.setMetadataSwitchVersion(40L);
+        partition.setLastSuccVacuumVersion(10L);
+
+        VacuumState state = new VacuumState();
+        state.setMinRetainedVersion(50L);
+        PartitionVacuumStateInfo info =
+                new PartitionVacuumStateInfo(db.getId(), table.getId(), partition.getId(), state);
+
+        // Round-trip through GSON exactly as the journal does (logJsonObject / EditLogDeserializer), so the
+        // payload's fields and the nested VacuumState survive serialization.
+        PartitionVacuumStateInfo replayed =
+                GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(info), PartitionVacuumStateInfo.class);
+        Assertions.assertEquals(db.getId(), replayed.getDbId());
+        Assertions.assertEquals(table.getId(), replayed.getTableId());
+        Assertions.assertEquals(partition.getId(), replayed.getPhysicalPartitionId());
+        Assertions.assertEquals(50L, replayed.getVacuumState().getMinRetainedVersion());
+
+        GlobalStateMgr.getCurrentState().getLocalMetastore().replayModifyPartitionVacuumState(replayed);
+
+        // Replay installs the state, restores the image-excluded watermark from the retain floor (10 -> 50),
+        // and clears a metadataSwitchVersion the floor has now reached (40 <= 50).
+        Assertions.assertEquals(50L, partition.getVacuumState().getMinRetainedVersion());
+        Assertions.assertEquals(50L, partition.getLastSuccVacuumVersion());
+        Assertions.assertEquals(0L, partition.getMetadataSwitchVersion());
+    }
+
+    /**
+     * When CREATE TABLE IF NOT EXISTS is called for a table that already exists, the implementation
+     * should clean up the rejected candidate's tablets from TabletInvertedIndex and remove replicas
+     * from BE. The cleanup for OlapTable happens outside the write lock to avoid blocking other
+     * operations. This test verifies that:
+     * 1. The existing table's tablets remain in the inverted index
+     * 2. The rejected candidate's tablets are removed from the inverted index
+     * 3. TabletTaskExecutor.deleteAllReplicas() is called for the rejected candidate
+     * 4. The existing table remains intact
+     */
+    @Test
+    public void testExistingTableWithIfNotExistsCleansUpOnRegisterConflict() throws Exception {
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+
+        // Reset and initialize the static flag for this test
+        deleteAllReplicasCalledSecondTable = new AtomicBoolean(false);
+
+        // Mock deleteAllReplicas to track calls per table
+        new MockUp<TabletTaskExecutor>() {
+            @Mock
+            public static void deleteAllReplicas(OlapTable table) {
+                // Only record calls to the second table (rejected candidate)
+                if (table.getId() == secondTableIdForOlapExceptionTest) {
+                    deleteAllReplicasCalledSecondTable.set(true);
+                }
+            }
+        };
+
+        // Create an existing OlapTable with tablets registered in TabletInvertedIndex
+        // Use unique table IDs in 1001xxx range to avoid conflicts with other tests
+        long existingTableId = 1001090L;
+        long existingTabletId = 1001091L;
+        long existingPartitionId = 1001092L;
+        long existingIndexId = 1001093L;
+        long existingReplicaId = 1001094L;
+        long backendId = 1001025L;
+
+        OlapTable existingTable = createOlapTableWithTabletAndInvertedIndex(existingTableId, "cleanup_probe",
+                existingTabletId, existingPartitionId, existingIndexId, existingReplicaId, backendId);
+        db.registerTableUnlocked(existingTable);
+
+        try {
+            // Create a second table with the same name (different ID) but with tablets
+            long secondTableId = 1001100L;
+            long secondTabletId = 1001101L;
+            long secondPartitionId = 1001102L;
+            long secondIndexId = 1001103L;
+            long secondReplicaId = 1001104L;
+
+            // Store the second table ID for use in static mock method
+            secondTableIdForOlapExceptionTest = secondTableId;
+
+            OlapTable secondTable = createOlapTableWithTabletAndInvertedIndex(secondTableId, "cleanup_probe",
+                    secondTabletId, secondPartitionId, secondIndexId, secondReplicaId, backendId);
+
+            // Call onCreate with IF NOT EXISTS - this should:
+            // 1. Detect table exists (via isTableExist check)
+            // 2. Set cleanupRejectedTable flag and return early
+            // 3. In outer finally block (after lock release):
+            //    - Call removeTableBinds(false) to clean storage volume bindings
+            //    - Call removeTabletsFromInvertedIndex() to remove tablets from FE
+            //    - Call TabletTaskExecutor.deleteAllReplicas() to send delete to BE
+            localMetastore.onCreate(db, secondTable, "", true);
+
+            // Verify the existing table is still intact
+            Assertions.assertSame(existingTable, db.getTable("cleanup_probe"),
+                    "the existing table must be untouched");
+            Assertions.assertNull(db.getTable(secondTableId),
+                    "the second table must not be registered");
+
+            // Verify the second table's tablet was cleaned up (removed from inverted index)
+            Assertions.assertNull(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                            .getTabletMeta(secondTabletId),
+                    "second table's tablet should be removed from inverted index");
+
+            // Verify the existing table's tablet is still in the inverted index
+            Assertions.assertNotNull(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                            .getTabletMeta(existingTabletId),
+                    "existing table's tablet should still be in inverted index");
+
+            // Verify deleteAllReplicas was called for the rejected candidate (secondTable)
+            Assertions.assertTrue(deleteAllReplicasCalledSecondTable.get(),
+                    "deleteAllReplicas should be called for OlapTable cleanup on IF NOT EXISTS conflict");
+        } finally {
+            db.dropTable("cleanup_probe", true, true);
+        }
+    }
+
+    private static OlapTable createOlapTableWithTabletAndInvertedIndex(long tableId, String tableName,
+                                                           long tabletId, long partitionId, long indexId,
+                                                           long replicaId, long backendId) {
+        OlapTable olapTable = createOlapTableWithTablet(tableId, tableName, tabletId, partitionId, indexId,
+                replicaId, backendId);
+        // Add tablet to TabletInvertedIndex so cleanup can be verified
+        TabletMeta tabletMeta = new TabletMeta(1L, tableId, partitionId, indexId, HDD);
+        GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                .addTablet(tabletId, tabletMeta);
+        GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                .addReplica(tabletId, new Replica(replicaId, backendId, 0, Replica.ReplicaState.NORMAL));
+        return olapTable;
+    }
+
+    private static OlapTable createOlapTableWithTablet(long tableId, String tableName,
+                                                       long tabletId, long partitionId, long indexId,
+                                                       long replicaId, long backendId) {
+        List<Column> columns = new ArrayList<>();
+        Column col1 = new Column("v1", BIGINT);
+        col1.setIsKey(true);
+        columns.add(col1);
+        columns.add(new Column("v2", BIGINT));
+
+        PartitionInfo partitionInfo = new SinglePartitionInfo();
+        partitionInfo.setDataProperty(partitionId, DataProperty.DEFAULT_DATA_PROPERTY);
+        partitionInfo.setReplicationNum(partitionId, (short) 1);
+
+        DistributionInfo distributionInfo = new HashDistributionInfo(3, List.of(col1));
+
+        MaterializedIndex baseIndex = new MaterializedIndex(indexId, MaterializedIndex.IndexState.NORMAL);
+        LocalTablet tablet = new LocalTablet(tabletId);
+        TabletMeta tabletMeta = new TabletMeta(1L, tableId, partitionId, indexId, HDD);
+        baseIndex.addTablet(tablet, tabletMeta);
+
+        // Add replica to tablet
+        Replica replica = new Replica(replicaId, backendId, 0, Replica.ReplicaState.NORMAL);
+        replica.updateVersionInfo(2, 2, 2);
+        tablet.addReplica(replica);
+
+        // For unpartitioned table, partition name should be the same as table name
+        Partition partition = new Partition(partitionId, partitionId, tableName, baseIndex, distributionInfo);
+
+        OlapTable olapTable = new OlapTable(tableId, tableName, columns, KeysType.DUP_KEYS, partitionInfo, distributionInfo);
+        olapTable.setIndexMeta(indexId, tableName, columns, 0, 0, (short) 1, COLUMN, KeysType.DUP_KEYS);
+        olapTable.setBaseIndexMetaId(indexId);
+        olapTable.addPartition(partition);
+        olapTable.setTableProperty(new TableProperty(new HashMap<>()));
+        return olapTable;
+    }
+
+    /**
+     * Test that LakeTable cleanup exception is handled gracefully during IF NOT EXISTS conflict.
+     * This test verifies the exception handling path at lines 2472-2473 in LocalMetastore.java.
+     */
+    @Test
+    public void testExistingLakeTableWithIfNotExistsCleansUpOnRegisterConflictWithException() throws Exception {
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+
+        // Capture tablet count before adding new tablets to avoid pollution from other tests
+        long tabletCountBefore = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletCount();
+
+        // Create an existing LakeTable with tablets registered in TabletInvertedIndex
+        // Use unique table IDs in 1001xxx range to avoid conflicts with other tests
+        long existingTableId = 1001030L;
+        long existingTabletId = 1001031L;
+        long existingPartitionId = 1001032L;
+        long existingIndexId = 1001033L;
+        long existingReplicaId = 1001034L;
+        long backendId = 1001025L;
+
+        LakeTable existingTable = createLakeTableWithTabletAndInvertedIndex(existingTableId, "lake_cleanup_test",
+                existingTabletId, existingPartitionId, existingIndexId, existingReplicaId, backendId);
+        db.registerTableUnlocked(existingTable);
+
+        try {
+            // Create a second table with the same name (different ID) but with tablets
+            long secondTableId = 1001040L;
+            long secondTabletId = 1001041L;
+            long secondPartitionId = 1001042L;
+            long secondIndexId = 1001043L;
+            long secondReplicaId = 1001044L;
+
+            LakeTable secondTable = spy(createLakeTableWithTabletAndInvertedIndex(secondTableId, "lake_cleanup_test",
+                    secondTabletId, secondPartitionId, secondIndexId, secondReplicaId, backendId));
+            doThrow(new IllegalStateException("Simulated cleanup failure")).when(secondTable).delete(db.getId(), false);
+
+            localMetastore.onCreate(db, secondTable, "", true);
+
+            // Verify tablet count is unchanged - in exception case, tablet remains in inverted index
+            long tabletCountAfter = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletCount();
+            // Tablet count should be 2 more than before (existing + second) because exception
+            // occurred before cleanup
+            Assertions.assertEquals(tabletCountBefore + 2, tabletCountAfter,
+                    "tablet count should be " + (tabletCountBefore + 2) + " (tabletCountBefore + existing + second) " +
+                            "after exception during LakeTable cleanup");
+
+            // Verify the existing table is still intact
+            Assertions.assertSame(existingTable, db.getTable("lake_cleanup_test"),
+                    "the existing table must be untouched");
+            Assertions.assertNull(db.getTable(secondTableId),
+                    "the second table must not be registered");
+
+            // Verify the second table's tablet remains in inverted index (cleanup failed due to exception)
+            Assertions.assertNotNull(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                            .getTabletMeta(secondTabletId),
+                    "second table's tablet should remain in inverted index after exception");
+
+            // Verify the existing table's tablet is still in the inverted index
+            Assertions.assertNotNull(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                            .getTabletMeta(existingTabletId),
+                    "existing table's tablet should still be in inverted index");
+        } finally {
+            db.dropTable("lake_cleanup_test", true, true);
+        }
+    }
+
+    /**
+     * A rejected LakeTable is queued for asynchronous cleanup.
+     */
+    @Test
+    public void testExistingLakeTableWithIfNotExistsQueuesCleanupOnRegisterConflict() throws Exception {
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+
+        // Create an existing LakeTable with tablets registered in TabletInvertedIndex
+        // Use unique tablet IDs to avoid conflicts with other tests
+        long existingTableId = 1001050L;
+        long existingTabletId = 1001051L;
+        long existingPartitionId = 1001052L;
+        long existingIndexId = 1001053L;
+        long existingReplicaId = 1001054L;
+        long backendId = 1001025L;
+
+        LakeTable existingTable = createLakeTableWithTabletAndInvertedIndex(existingTableId, "lake_cleanup_test",
+                existingTabletId, existingPartitionId, existingIndexId, existingReplicaId, backendId);
+        db.registerTableUnlocked(existingTable);
+
+        long secondTableId = 1001060L;
+        long secondTabletId = 1001061L;
+        try {
+            long secondPartitionId = 1001062L;
+            long secondIndexId = 1001063L;
+            long secondReplicaId = 1001064L;
+
+            LakeTable secondTable = createLakeTableWithTabletAndInvertedIndex(secondTableId, "lake_cleanup_test",
+                    secondTabletId, secondPartitionId, secondIndexId, secondReplicaId, backendId);
+
+            // This recycle bin has no background worker, so the queued table remains available for inspection.
+            CatalogRecycleBin recycleBin = new CatalogRecycleBin();
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public CatalogRecycleBin getRecycleBin() {
+                    return recycleBin;
+                }
+            };
+
+            localMetastore.onCreate(db, secondTable, "", true);
+
+            // Verify the existing table is still intact
+            Assertions.assertSame(existingTable, db.getTable("lake_cleanup_test"),
+                    "the existing table must be untouched");
+            Assertions.assertNull(db.getTable(secondTableId),
+                    "the second table must not be registered");
+
+            Assertions.assertSame(secondTable, recycleBin.getTable(db.getId(), secondTableId),
+                    "the rejected LakeTable must be queued for asynchronous deletion");
+
+            // Verify the existing table's tablet is still in the inverted index
+            Assertions.assertNotNull(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                            .getTabletMeta(existingTabletId),
+                    "existing table's tablet should still be in inverted index");
+        } finally {
+            db.dropTable("lake_cleanup_test", true, true);
+            GlobalStateMgr.getCurrentState().getTabletInvertedIndex().deleteTablet(existingTabletId);
+            GlobalStateMgr.getCurrentState().getTabletInvertedIndex().deleteTablet(secondTabletId);
+        }
+    }
+
+    /**
+     * Test that OlapTable cleanup exception is handled gracefully during IF NOT EXISTS conflict.
+     * This test verifies the exception handling path at lines 2489-2490 in LocalMetastore.java.
+     */
+    @Test
+    public void testExistingOlapTableWithIfNotExistsCleansUpOnRegisterConflictWithException() throws Exception {
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+
+        // Create an existing OlapTable with tablets registered in TabletInvertedIndex
+        // Use unique tablet IDs to avoid conflicts with other tests
+        long existingTableId = 1001070L;
+        long existingTabletId = 1001071L;
+        long existingPartitionId = 1001072L;
+        long existingIndexId = 1001073L;
+        long existingReplicaId = 1001074L;
+        long backendId = 1001025L;
+
+        OlapTable existingTable = createOlapTableWithTabletAndInvertedIndex(existingTableId, "olap_exception_test",
+                existingTabletId, existingPartitionId, existingIndexId, existingReplicaId, backendId);
+        db.registerTableUnlocked(existingTable);
+
+        try {
+            // Create a second table with the same name (different ID) but with tablets
+            long secondTableId = 1001080L;
+            long secondTabletId = 1001081L;
+            long secondPartitionId = 1001082L;
+            long secondIndexId = 1001083L;
+            long secondReplicaId = 1001084L;
+
+            OlapTable secondTable = createOlapTableWithTabletAndInvertedIndex(secondTableId, "olap_exception_test",
+                    secondTabletId, secondPartitionId, secondIndexId, secondReplicaId, backendId);
+
+            // Store the second table ID for use in static mock method
+            secondTableIdForOlapExceptionTest = secondTableId;
+
+            // Mock deleteAllReplicas to throw an exception
+            new MockUp<TabletTaskExecutor>() {
+                @Mock
+                public static void deleteAllReplicas(OlapTable table) {
+                    if (table.getId() == secondTableIdForOlapExceptionTest) {
+                        throw new RuntimeException("Simulated cleanup failure");
+                    }
+                }
+            };
+
+            // Call onCreate with IF NOT EXISTS - this should:
+            // 1. Detect table exists (via isTableExist check)
+            // 2. Set cleanupRejectedTable flag and return early
+            // 3. In outer finally block (after lock release):
+            //    - Call removeTableBinds(false)
+            //    - Call removeTabletsFromInvertedIndex()
+            //    - Call TabletTaskExecutor.deleteAllReplicas() which throws (handled gracefully)
+            localMetastore.onCreate(db, secondTable, "", true);
+
+            // Verify the existing table is still intact
+            Assertions.assertSame(existingTable, db.getTable("olap_exception_test"),
+                    "the existing table must be untouched");
+            Assertions.assertNull(db.getTable(secondTableId),
+                    "the second table must not be registered");
+
+            // Verify the second table's tablet was cleaned up (removed from inverted index)
+            // removeTableBinds() and removeTabletsFromInvertedIndex() succeeded before deleteAllReplicas() threw
+            Assertions.assertNull(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                            .getTabletMeta(secondTabletId),
+                    "second table's tablet should be removed from inverted index before exception");
+
+            // Verify the existing table's tablet is still in the inverted index
+            Assertions.assertNotNull(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                            .getTabletMeta(existingTabletId),
+                    "existing table's tablet should still be in inverted index");
+        } finally {
+            db.dropTable("olap_exception_test", true, true);
+        }
+    }
+
+    private static LakeTable createLakeTableWithTabletAndInvertedIndex(long tableId, String tableName,
+                                                           long tabletId, long partitionId, long indexId,
+                                                           long replicaId, long backendId) {
+        // Create a proper LakeTable with partitions so removeTabletsFromInvertedIndex() works correctly
+        // The table must have partitions for tablet cleanup to be properly verified
+        LakeTable lakeTable = createLakeTableWithTablet(tableId, tableName, tabletId, partitionId, indexId);
+        // Add tablet to TabletInvertedIndex so cleanup can be verified
+        TabletMeta tabletMeta = new TabletMeta(1L, tableId, partitionId, indexId, HDD);
+        GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                .addTablet(tabletId, tabletMeta);
+        GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                .addReplica(tabletId, new Replica(replicaId, backendId, 0, Replica.ReplicaState.NORMAL));
+        return lakeTable;
+    }
+
+    private static LakeTable createLakeTableWithTablet(long tableId, String tableName,
+                                                           long tabletId, long partitionId, long indexId) {
+        List<Column> columns = new ArrayList<>();
+        Column col1 = new Column("v1", BIGINT);
+        col1.setIsKey(true);
+        columns.add(col1);
+        columns.add(new Column("v2", BIGINT));
+
+        PartitionInfo partitionInfo = new SinglePartitionInfo();
+        partitionInfo.setDataProperty(partitionId, DataProperty.DEFAULT_DATA_PROPERTY);
+        partitionInfo.setReplicationNum(partitionId, (short) 1);
+
+        DistributionInfo distributionInfo = new HashDistributionInfo(3, List.of(col1));
+
+        LakeTable lakeTable = new LakeTable(tableId, tableName, columns, KeysType.DUP_KEYS, partitionInfo, distributionInfo);
+        lakeTable.setIndexMeta(indexId, tableName, columns, 0, 0, (short) 1, COLUMN, KeysType.DUP_KEYS);
+        lakeTable.setBaseIndexMetaId(indexId);
+        lakeTable.setTableProperty(new TableProperty(new HashMap<>()));
+
+        // Add tablet to the table's partition structure
+        // Use LakeTablet instead of LocalTablet for LakeTable tests
+        MaterializedIndex baseIndex = new MaterializedIndex(indexId, MaterializedIndex.IndexState.NORMAL);
+        LakeTablet tablet = new LakeTablet(tabletId);
+        TabletMeta tabletMeta = new TabletMeta(1L, tableId, partitionId, indexId, HDD);
+        baseIndex.addTablet(tablet, tabletMeta);
+
+        // Note: Replica is added to TabletInvertedIndex by createLakeTableWithTabletAndInvertedIndex(),
+        // not here. LakeTablet has no addReplica() method.
+
+        // For unpartitioned table, partition name should be the same as table name
+        Partition partition = new Partition(partitionId, partitionId, tableName, baseIndex, distributionInfo);
+        lakeTable.addPartition(partition);
+
+        return lakeTable;
+    }
+
+    /**
+     * Test that HiveTable (external table) IF NOT EXISTS path has no cleanup needed.
+     * This test verifies the else branch at lines 2461-2492 in LocalMetastore.java where
+     * HiveTable falls through without any cleanup since it's not a Cloud Native table
+     * and not an OlapTable.
+     */
+    @Test
+    public void testExistingHiveTableWithIfNotExistsNoCleanupNeeded() throws Exception {
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+
+        // Create an existing HiveTable (external table)
+        long existingTableId = 1000060L;
+
+        HiveTable existingTable = createHiveTable(existingTableId, "hive_cleanup_test");
+        db.registerTableUnlocked(existingTable);
+
+        long tabletCountBefore = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletCount();
+
+        try {
+            // Create a second table with the same name (different ID)
+            long secondTableId = 1000070L;
+            HiveTable secondTable = createHiveTable(secondTableId, "hive_cleanup_test");
+
+            // Call onCreate with IF NOT EXISTS
+            // For HiveTable:
+            // - isCloudNativeTableOrMaterializedView() returns false
+            // - instanceof OlapTable returns false
+            // So cleanup code is skipped (correct behavior for external tables)
+            localMetastore.onCreate(db, secondTable, "", true);
+
+            // Verify the existing table is still intact
+            Assertions.assertSame(existingTable, db.getTable("hive_cleanup_test"),
+                    "the existing table must be untouched");
+            Assertions.assertNull(db.getTable(secondTableId),
+                    "the second table must not be registered");
+
+            // Verify no tablets were created/cleaned up (HiveTable doesn't manage tablets locally)
+            long tabletCountAfter = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletCount();
+            Assertions.assertEquals(tabletCountBefore, tabletCountAfter,
+                    "tablet count should be unchanged for HiveTable");
+        } finally {
+            db.dropTable("hive_cleanup_test", true, true);
+        }
+    }
+
+    private static HiveTable createHiveTable(long tableId, String tableName) {
+        List<Column> columns = new ArrayList<>();
+        Column col1 = new Column("v1", BIGINT);
+        col1.setIsKey(true);
+        columns.add(col1);
+        columns.add(new Column("v2", BIGINT));
+
+        List<String> dataColumnNames = new ArrayList<>();
+        dataColumnNames.add("v1");
+        dataColumnNames.add("v2");
+
+        // HiveTable uses the full constructor with all required parameters
+        // For external tables, use HiveTableType.EXTERNAL_TABLE
+        return new HiveTable(
+                tableId, tableName, columns, "test_resource", "test_catalog",
+                "hive_db", "hive_table", "hdfs://path", "comment", System.currentTimeMillis(),
+                new ArrayList<>(), dataColumnNames, new HashMap<>(), new HashMap<>(),
+                HiveStorageFormat.PARQUET, HiveTable.HiveTableType.EXTERNAL_TABLE);
+    }
+>>>>>>> e7580b8 ([BugFix] Clean up orphan tablets on concurrent CREATE TABLE IF NOT EXISTS (#85877))
 }

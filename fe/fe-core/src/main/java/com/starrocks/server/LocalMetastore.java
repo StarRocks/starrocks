@@ -2210,24 +2210,39 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         // anything to roll back.
         boolean journaled = false;
         boolean createFinished = false;
+        // Set when another table with this name is already registered, with or without IF NOT EXISTS. The table
+        // built for this request is then deleted in the outer finally, after the database lock is released.
+        boolean cleanupRejectedTable = false;
         try {
             try {
                 if (!db.isExist()) {
                     throw new DdlException("Database has been dropped when creating table/mv/view");
                 }
 
+<<<<<<< HEAD
                 if (!db.registerTableUnlocked(table)) {
+=======
+                if (db.isTableExist(table)) {
+                    // The table is deleted in the outer finally, after the lock is released, because for an OlapTable
+                    // TabletTaskExecutor.deleteAllReplicas() can be slow due to batching and sleeping. For a lake
+                    // table, the recycle bin deletes the shards later, in the background.
+                    // See: https://github.com/StarRocks/starrocks/issues/85718
+                    cleanupRejectedTable = true;
+>>>>>>> e7580b8 ([BugFix] Clean up orphan tablets on concurrent CREATE TABLE IF NOT EXISTS (#85877))
                     if (!isSetIfNotExists) {
-                        table.delete(db.getId(), false);
                         ErrorReport.reportDdlException(ErrorCode.ERR_CANT_CREATE_TABLE, table.getName(),
                                 "table already exists");
                     } else {
                         LOG.info("Create table[{}] which already exists", table.getName());
-                        return;
                     }
+                    return;
                 }
+<<<<<<< HEAD
 
                 // NOTE: The table has been added to the database. From the journal record below onwards a
+=======
+                // NOTE: The table metadata has been prepared. From the journal record below onwards a
+>>>>>>> e7580b8 ([BugFix] Clean up orphan tablets on concurrent CREATE TABLE IF NOT EXISTS (#85877))
                 // failure is no longer free -- it has to be rolled back, see rollbackJournaledCreate.
                 LOG.info("Successfully create table: {}-{}, in database: {}-{}",
                         table.getName(), table.getId(), db.getFullName(), db.getId());
@@ -2266,7 +2281,14 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                         db.getFullName(), table.getName(), table.getId());
             }
         } finally {
-            if (journaled && !createFinished) {
+            if (cleanupRejectedTable) {
+                try {
+                    table.delete(db.getId(), false);
+                } catch (Exception e) {
+                    LOG.warn("Failed to clean up rejected table {}.{}, tableId: {}", db.getFullName(), table.getName(),
+                            table.getId(), e);
+                }
+            } else if (journaled && !createFinished) {
                 rollbackJournaledCreate(db, table);
             }
         }
