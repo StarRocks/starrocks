@@ -34,20 +34,36 @@
 
 namespace starrocks {
 
+// A read-only view of a BinaryColumn for reading its values row by row. It records where the column's bytes and
+// offsets are when it is made, so operator[] reads two offsets without going through the column; like the
+// std::span that a FixedLengthColumn's immutable_data() returns, it is invalid once the column changes.
 class BinaryImmContainer {
 public:
     BinaryImmContainer() = default;
 
-    explicit BinaryImmContainer(const BinaryColumn& column) : _column(&column) {}
+    explicit BinaryImmContainer(const BinaryColumn& column);
 
-    Slice operator[](size_t index) const;
+    ALWAYS_INLINE Slice operator[](size_t index) const {
+        DCHECK_LT(index, _size);
+        if (LIKELY(_small_offsets != nullptr)) {
+            const uint32_t begin = _small_offsets[index];
+            return {_base + begin, _small_offsets[index + 1] - begin};
+        }
+        const uint64_t begin = _large_offsets[index];
+        return {_base + begin, _large_offsets[index + 1] - begin};
+    }
 
-    size_t size() const;
+    size_t size() const { return _size; }
 
     size_t immutable_bytes_size() const;
 
 private:
     const BinaryColumn* _column = nullptr;
+    const char* _base = nullptr;
+    // One of them is set, by the width of the column's offsets.
+    const uint32_t* _small_offsets = nullptr;
+    const uint64_t* _large_offsets = nullptr;
+    size_t _size = 0;
 };
 
 // Serialize the |idx|-th binary value as [uint32_t length][bytes] into |pos| and return the
@@ -512,13 +528,14 @@ private:
 
 using Offsets = BinaryColumn::Offsets;
 
-inline Slice BinaryImmContainer::operator[](size_t index) const {
-    DCHECK(_column != nullptr);
-    return _column->get_slice(index);
-}
-
-inline size_t BinaryImmContainer::size() const {
-    return _column == nullptr ? 0 : _column->size();
+inline BinaryImmContainer::BinaryImmContainer(const BinaryColumn& column)
+        : _column(&column), _base(column.get_string_begin()), _size(column.size()) {
+    const auto& offsets = column.get_offset();
+    if (LIKELY(!offsets.is_large())) {
+        _small_offsets = offsets.small_storage().data();
+    } else {
+        _large_offsets = offsets.large_storage().data();
+    }
 }
 
 inline size_t BinaryImmContainer::immutable_bytes_size() const {
