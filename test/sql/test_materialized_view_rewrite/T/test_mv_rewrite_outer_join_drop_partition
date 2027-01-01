@@ -1,0 +1,29 @@
+-- name: test_mv_rewrite_outer_join_drop_partition
+-- When a partition of the table on the null-supplying side is dropped, the rows that matched it stay with a NULL dt.
+create database db_${uuid0};
+use db_${uuid0};
+set enable_materialized_view_text_match_rewrite=false;
+CREATE TABLE a_${uuid0}(dt date, v int) PARTITION BY RANGE(dt)(PARTITION p0 VALUES [('0000-01-01'),('2024-01-01')), PARTITION p1 VALUES [('2024-01-01'),('2024-01-02')), PARTITION p2 VALUES [('2024-01-02'),('2024-01-03'))) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES('replication_num'='1');
+CREATE TABLE b_${uuid0}(dt date, v int) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO a_${uuid0} VALUES('2024-01-01',1),('2024-01-02',2),(NULL,7);
+INSERT INTO b_${uuid0} VALUES('2024-01-01',1),('2024-01-01',50),('2024-01-02',2);
+CREATE MATERIALIZED VIEW mv_null_side PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT a.dt,b.v FROM b_${uuid0} b LEFT JOIN a_${uuid0} a ON a.dt=b.dt AND a.v=b.v;
+CREATE MATERIALIZED VIEW mv_preserved_side PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT a.dt,a.v,b.v AS w FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.dt=b.dt;
+REFRESH MATERIALIZED VIEW mv_null_side WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mv_preserved_side WITH SYNC MODE;
+function: print_hit_materialized_view("SELECT a.dt,b.v FROM b_${uuid0} b LEFT JOIN a_${uuid0} a ON a.dt=b.dt AND a.v=b.v", "mv_null_side")
+[UNORDERED]SELECT a.dt,b.v FROM b_${uuid0} b LEFT JOIN a_${uuid0} a ON a.dt=b.dt AND a.v=b.v;
+
+-- the partition of the NULL rows
+ALTER TABLE a_${uuid0} DROP PARTITION p0 FORCE;
+[UNORDERED]SELECT a.dt,b.v FROM b_${uuid0} b LEFT JOIN a_${uuid0} a ON a.dt=b.dt AND a.v=b.v;
+-- a partition with matched rows
+ALTER TABLE a_${uuid0} DROP PARTITION p1 FORCE;
+[UNORDERED]SELECT a.dt,b.v FROM b_${uuid0} b LEFT JOIN a_${uuid0} a ON a.dt=b.dt AND a.v=b.v;
+-- an MV partitioned by the preserved side is still used
+function: print_hit_materialized_view("SELECT a.dt,a.v,b.v AS w FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.dt=b.dt", "mv_preserved_side")
+[UNORDERED]SELECT a.dt,a.v,b.v AS w FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.dt=b.dt;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
