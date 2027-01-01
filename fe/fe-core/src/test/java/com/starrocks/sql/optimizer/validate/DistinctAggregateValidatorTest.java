@@ -142,16 +142,26 @@ class DistinctAggregateValidatorTest {
 
     @Test
     void checkHashAggregatesBeneathWindows() {
-        CallOperator windowCall = call(FunctionSet.ARRAY_AGG, true, false);
+        CallOperator windowCall = call(FunctionSet.ARRAY_AGG, false, true);
         ColumnRefOperator output = new ColumnRefOperator(20, windowCall.getType(), "window", true);
         PhysicalWindowOperator window = new PhysicalWindowOperator(Map.of(output, windowCall), List.of(), List.of(),
                 null, List.of(), false, false, null, List.of(), false, false, -1, null, null);
         OptExpression child = aggregate(call(FunctionSet.SUM, false, true));
         OptExpression root = OptExpression.create(window, aggregate(call(FunctionSet.COUNT, false, false), child));
         assertThrows(StarRocksPlannerException.class, () -> validate(root));
-        // Window-owned calls are lowered later by the existing fragment path.
         assertDoesNotThrow(() -> validate(
                 OptExpression.create(window, aggregate(call(FunctionSet.COUNT, false, false)))));
+    }
+
+    @Test
+    void rejectPendingOptimizerDistinctOnWindows() {
+        CallOperator windowCall = call(FunctionSet.ARRAY_AGG, true, false);
+        ColumnRefOperator output = new ColumnRefOperator(20, windowCall.getType(), "window", true);
+        PhysicalWindowOperator window = new PhysicalWindowOperator(Map.of(output, windowCall), List.of(), List.of(),
+                null, List.of(), false, false, null, List.of(), false, false, -1, null, null);
+        StarRocksPlannerException error = assertThrows(StarRocksPlannerException.class, () -> validate(
+                OptExpression.create(window, aggregate(call(FunctionSet.COUNT, false, false)))));
+        assertTrue(error.getMessage().contains("optimizer DISTINCT remains on window"));
     }
 
     @Test
