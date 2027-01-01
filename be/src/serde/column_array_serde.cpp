@@ -370,9 +370,6 @@ public:
         for (int i = 0; i < num_objects; i++) {
             uint64_t serialized_size = 0;
             ASSIGN_OR_RETURN(buff, read_little_endian_64(buff, end, &serialized_size));
-<<<<<<< HEAD:be/src/serde/column_array_serde.cpp
-            pool.emplace_back(Slice(buff, serialized_size));
-=======
             RETURN_IF_ERROR(check_remaining_size(buff, end, serialized_size));
             if constexpr (std::is_same_v<T, PercentileValue>) {
                 if (!column->deserialize_and_append(Slice(buff, serialized_size))) {
@@ -381,7 +378,6 @@ public:
             } else {
                 pool.emplace_back(Slice(buff, serialized_size));
             }
->>>>>>> 2e048a6 ([BugFix] Fix negative weights, unchecked digest bytes and memory accounting in percentile_approx (#89250)):be/src/column/serde/column_array_serde.cpp
             buff += serialized_size;
         }
         return buff;

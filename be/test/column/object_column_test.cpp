@@ -16,27 +16,19 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD:be/test/column/object_column_test.cpp
-#include "column/column_helper.h"
-#include "column/const_column.h"
-=======
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
 
-#include "column/object_column.h"
->>>>>>> 2e048a6 ([BugFix] Fix negative weights, unchecked digest bytes and memory accounting in percentile_approx (#89250)):be/test/column/object_column_core_test.cpp
+#include "column/column_helper.h"
+#include "column/const_column.h"
 #include "column/vectorized_fwd.h"
 #include "exprs/percentile_functions.h"
 #include "runtime/types.h"
 #include "types/hll.h"
-<<<<<<< HEAD:be/test/column/object_column_test.cpp
 #include "util/percentile_value.h"
-=======
-#include "types/percentile_value.h"
->>>>>>> 2e048a6 ([BugFix] Fix negative weights, unchecked digest bytes and memory accounting in percentile_approx (#89250)):be/test/column/object_column_core_test.cpp
 
 namespace starrocks {
 

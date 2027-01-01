@@ -99,15 +99,6 @@ protected:
         ctx->add_mem_usage(data(state).percentile->heap_usage() - prev_memory);
     }
 
-<<<<<<< HEAD
-=======
-    void add_values(FunctionContext* ctx, AggDataPtr __restrict state, const double* values, size_t count) const {
-        auto& percentile = *data(state).percentile;
-        int64_t prev_memory = percentile.heap_usage();
-        percentile.add_batch(values, count);
-        ctx->add_mem_usage(percentile.heap_usage() - prev_memory);
-    }
-
     // Array mode serializes as [count(4 bytes), q1...qn(8*n bytes), TDigest_data].
     void merge_array_state(FunctionContext* ctx, const Column* column, AggDataPtr __restrict state,
                            size_t row_num) const {
@@ -131,7 +122,6 @@ protected:
         merge_serialized_digest(ctx, state, src);
     }
 
->>>>>>> 2e048a6 ([BugFix] Fix negative weights, unchecked digest bytes and memory accounting in percentile_approx (#89250))
 public:
     double get_compression_factor(FunctionContext* ctx) const {
         return compression_argument(ctx).value_or(DEFAULT_COMPRESSION_FACTOR);
@@ -190,7 +180,7 @@ public:
         // Lazy initialization of compression factor on first update
         if (UNLIKELY(!data(state).compression_initialized)) {
             double compression = get_compression_factor(ctx);
-            data(state).reinit_with_compression(compression);
+            init_digest(ctx, state, compression);
         }
 
         // argument 0
@@ -200,12 +190,13 @@ public:
         DCHECK(!columns[1]->is_null(0));
         // first update
         if (UNLIKELY(data(state).targetQuantiles.empty())) {
-            data(state).targetQuantiles.push_back(columns[1]->get(0).get_double());
+            const double quantile = columns[1]->get(0).get_double();
+            init_quantiles(ctx, state, &quantile, 1);
         }
         double column_value = data_column->immutable_data()[row_num];
-        int64_t prev_memory = data(state).percentile->mem_usage();
+        int64_t prev_memory = data(state).percentile->heap_usage();
         data(state).percentile->add(implicit_cast<float>(column_value));
-        ctx->add_mem_usage(data(state).percentile->mem_usage() - prev_memory);
+        ctx->add_mem_usage(data(state).percentile->heap_usage() - prev_memory);
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
@@ -239,26 +230,6 @@ public:
         }
     }
     std::string get_name() const override { return "percentile_approx"; }
-<<<<<<< HEAD
-=======
-
-protected:
-    static const double* input_values(const Column** columns) {
-        return down_cast<const DoubleColumn*>(columns[0])->immutable_data().data();
-    }
-
-    virtual void init_state(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state) const {
-        if (UNLIKELY(!data(state).compression_initialized)) {
-            init_digest(ctx, state, get_compression_factor(ctx));
-        }
-        DCHECK(columns[1]->is_constant());
-        DCHECK(!columns[1]->is_null(0));
-        if (UNLIKELY(data(state).targetQuantiles.empty())) {
-            const double quantile = columns[1]->get(0).get_double();
-            init_quantiles(ctx, state, &quantile, 1);
-        }
-    }
->>>>>>> 2e048a6 ([BugFix] Fix negative weights, unchecked digest bytes and memory accounting in percentile_approx (#89250))
 };
 
 // PercentileApproxWeightedAggregateFunction: percentile_approx_weighted(expr, weight, DOUBLE p[, DOUBLE compression])
@@ -401,9 +372,9 @@ public:
         const auto* data_column = down_cast<const DoubleColumn*>(columns[0]);
 
         double column_value = data_column->immutable_data()[row_num];
-        int64_t prev_memory = data(state).percentile->mem_usage();
+        int64_t prev_memory = data(state).percentile->heap_usage();
         data(state).percentile->add(implicit_cast<float>(column_value));
-        ctx->add_mem_usage(data(state).percentile->mem_usage() - prev_memory);
+        ctx->add_mem_usage(data(state).percentile->heap_usage() - prev_memory);
     }
 
     // Override merge method, deserialize using new format: [count(4 bytes), q1...qn(8*n bytes), TDigest_data]
