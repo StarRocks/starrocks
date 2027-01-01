@@ -802,6 +802,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_CONNECTOR_SINK_SPILL = "enable_connector_sink_spill";
     public static final String CONNECTOR_SINK_SPILL_MEM_LIMIT_THRESHOLD = "connector_sink_spill_mem_limit_threshold";
     public static final String CONNECTOR_SINK_SORT_SCOPE = "connector_sink_sort_scope";
+    // Whether an INSERT honors write.distribution-mode=range of the target Iceberg table. Off by default: other engines
+    // set the property on sorted tables, and honoring it takes more memory and can make the write slower.
+    public static final String ENABLE_ICEBERG_WRITE_DISTRIBUTION_MODE = "enable_iceberg_write_distribution_mode";
     public static final String PIPELINE_SINK_DOP = "pipeline_sink_dop";
     public static final String ENABLE_ADAPTIVE_SINK_DOP = "enable_adaptive_sink_dop";
     public static final String RUNTIME_FILTER_SCAN_WAIT_TIME = "runtime_filter_scan_wait_time";
@@ -1850,6 +1853,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VariableMgr.VarAttr(name = CONNECTOR_SINK_SORT_SCOPE)
     private String connectorSinkSortScope = ConnectorSinkSortScope.FILE.scopeName();
+
+    @VariableMgr.VarAttr(name = ENABLE_ICEBERG_WRITE_DISTRIBUTION_MODE)
+    private boolean enableIcebergWriteDistributionMode = false;
 
     // execute sql don't return result, for performance test
     @VarAttr(name = ENABLE_EXECUTION_ONLY, flag = VariableMgr.INVISIBLE)
@@ -3176,6 +3182,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public long getConnectorSinkTargetMaxFileSize() {
         return connectorSinkTargetMaxFileSize;
+    }
+
+    public boolean isEnableIcebergWriteDistributionMode() {
+        return enableIcebergWriteDistributionMode;
+    }
+
+    public void setEnableIcebergWriteDistributionMode(boolean enableIcebergWriteDistributionMode) {
+        this.enableIcebergWriteDistributionMode = enableIcebergWriteDistributionMode;
     }
 
     public String getConnectorSinkSortScope() {
@@ -5564,6 +5578,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public ConnectorSinkShuffleMode getConnectorSinkShuffleMode() {
         return ConnectorSinkShuffleMode.fromName(this.connectorSinkShuffleMode);
+    }
+
+    public void setConnectorSinkShuffleMode(String connectorSinkShuffleMode) {
+        this.connectorSinkShuffleMode = connectorSinkShuffleMode;
     }
 
     public ConnectorSinkShuffleMode getIcebergConnectorSinkShuffleMode() {

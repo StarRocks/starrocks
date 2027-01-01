@@ -177,6 +177,7 @@ Key table properties:
 - `write.metadata.metrics.column.<col>`: Metrics mode for column `<col>`, overriding the default. Options are the same as `write.metadata.metrics.default`. This property is supported from v4.2.1 onwards.
 - `write.metadata.metrics.max-inferred-column-defaults`: When `write.metadata.metrics.default` is not set, only the first N columns get the default `truncate(16)` and the remaining columns get `none` (Default: `100`). This property is supported from v4.2.1 onwards.
 - `identifier-fields`: Comma-separated names of the columns that identify a row, stored as the Iceberg schema's identifier fields. Each column must be a top-level `NOT NULL` column of a primitive type other than FLOAT or DOUBLE. This property can only be set in CREATE TABLE. This property is supported from v4.2.1 onwards.
+- `write.distribution-mode`: When it is set to `range` and the table has a sort order, each node sorts all the data it writes, so that filters on the sort key can skip files. Files written by different nodes, or by different writers of one node, can still overlap. It takes effect only when [`enable_iceberg_write_distribution_mode`](../../../sql-reference/System_variable.md#enable_iceberg_write_distribution_mode) is `true`. Other values have no effect on writes.
 
 ### Examples
 

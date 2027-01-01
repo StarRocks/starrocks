@@ -123,8 +123,7 @@ public interface ConnectorSinkShuffleSpec {
      * — both already work on the generic {@link Table} type.
      */
     default boolean shouldEnableAdaptiveGlobalShuffle(InsertStmt insertStmt, SessionVariable sv) {
-        SystemInfoService clusterInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
-        int totalWorkerNum = clusterInfo.getAliveBackendNumber() + clusterInfo.getTotalComputeNodeNumber();
+        int totalWorkerNum = totalWorkerNum();
         if (totalWorkerNum <= 1) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("Disable adaptive global shuffle for connector table {}.{}: " +
@@ -157,6 +156,11 @@ public interface ConnectorSinkShuffleSpec {
                     partitionCountThreshold, partitionCountNodeRatio);
         }
         return shouldEnable;
+    }
+
+    static int totalWorkerNum() {
+        SystemInfoService clusterInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        return clusterInfo.getAliveBackendNumber() + clusterInfo.getTotalComputeNodeNumber();
     }
 
     /** Factory: returns the spec for connector-sink-eligible tables, else empty. */
