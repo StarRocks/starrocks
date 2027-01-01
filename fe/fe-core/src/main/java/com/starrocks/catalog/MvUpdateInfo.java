@@ -167,6 +167,16 @@ public class MvUpdateInfo {
     }
 
     /**
+     * Whether an mv partition to refresh has no base partition behind it any more, because it is dropped.
+     */
+    public boolean hasStalePartitionWithoutBasePartition() {
+        return mvToRefreshPartitionNames.stream().anyMatch(name -> {
+            Map<Table, Set<String>> basePartNames = mvPartToBasePartNames.get(name);
+            return basePartNames == null || basePartNames.values().stream().allMatch(Set::isEmpty);
+        });
+    }
+
+    /**
      * Get the ref base table partition names to refresh for the given mv.
      * @param refBaseTable: the input ref base table
      * @return: the partition names to refresh of the ref base table.

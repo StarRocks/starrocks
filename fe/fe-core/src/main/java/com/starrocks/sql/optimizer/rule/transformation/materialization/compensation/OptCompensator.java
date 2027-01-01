@@ -124,6 +124,22 @@ public class OptCompensator extends OptExpressionVisitor<OptExpression, Void> {
     }
 
     /**
+     * Whether a ref base table is on the null-supplying side of an outer join. Once one of its partitions is dropped,
+     * the rows of the other side that matched it have a null partition column, and no mv partition holds them.
+     */
+    public static boolean isRefBaseTableNullSupplied(MaterializedView mv, OptExpression mvQueryPlan) {
+        if (mvQueryPlan.getOp() instanceof LogicalJoinOperator) {
+            JoinOperator joinType = ((LogicalJoinOperator) mvQueryPlan.getOp()).getJoinType();
+            if (((joinType.isLeftOuterJoin() || joinType.isFullOuterJoin()) && readsRefBaseTable(mv, mvQueryPlan.inputAt(1)))
+                    || ((joinType.isRightOuterJoin() || joinType.isFullOuterJoin())
+                    && readsRefBaseTable(mv, mvQueryPlan.inputAt(0)))) {
+                return true;
+            }
+        }
+        return mvQueryPlan.getInputs().stream().anyMatch(child -> isRefBaseTableNullSupplied(mv, child));
+    }
+
+    /**
      * Whether the partitions of the ref base tables alone decide which mv partitions hold rows. Only operators known to
      * keep that are accepted. Others can add a row to an mv partition without a base partition behind it, e.g. an
      * unmatched row of an outer join or the total of a rollup to the null partition.

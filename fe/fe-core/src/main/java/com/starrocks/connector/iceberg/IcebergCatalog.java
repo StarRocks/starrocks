@@ -81,6 +81,7 @@ public interface IcebergCatalog extends MemoryTrackable {
     int PARTITION_DATA_COLUMN_INDEX = 0;
     int SPEC_ID_COLUMN_INDEX = 1;
     int PARTITION_LAST_UPDATED_AT_COLUMN_INDEX = 9;
+    int PARTITION_LAST_UPDATED_SNAPSHOT_ID_COLUMN_INDEX = 10;
     int PARTITION_RECORD_COUNT_COLUMN_INDEX = 2;
     int PARTITION_FILE_COUNT_COLUMN_INDEX = 3;
     int PARTITION_TOTAL_DATA_FILE_SIZE_COLUMN_INDEX = 4;
@@ -348,6 +349,8 @@ public interface IcebergCatalog extends MemoryTrackable {
             }
         } else {
             // For partition table, we need to get all partitions from PartitionsTable.
+            IcebergPartitionSpecResolver specResolver =
+                    new IcebergPartitionSpecResolver(nativeTable, snapshotId, executorService);
             try (CloseableIterable<FileScanTask> tasks = tableScan.planFiles()) {
                 for (FileScanTask task : tasks) {
                     // partitionsTable Table schema :
@@ -367,7 +370,11 @@ public interface IcebergCatalog extends MemoryTrackable {
                             // Get the partition data/spec id/last updated time according to the table schema
                             StructProjection partitionData = row.get(PARTITION_DATA_COLUMN_INDEX, StructProjection.class);
                             int specId = row.get(SPEC_ID_COLUMN_INDEX, Integer.class);
-                            PartitionSpec spec = nativeTable.specs().get(specId);
+                            // The spec id is a placeholder when every snapshot that wrote the partition has expired.
+                            boolean isPlaceholder = specId == IcebergPartitionSpecResolver.PLACEHOLDER_SPEC_ID &&
+                                    row.get(PARTITION_LAST_UPDATED_SNAPSHOT_ID_COLUMN_INDEX, Long.class) == null;
+                            PartitionSpec spec = isPlaceholder ?
+                                    specResolver.resolve(partitionData) : nativeTable.specs().get(specId);
 
                             // Old partition specs may be referenced in metadata even if they have been deleted. Skip them.
                             if (spec == null) {
@@ -388,7 +395,7 @@ public interface IcebergCatalog extends MemoryTrackable {
                                     PARTITION_EQUALITY_DELETE_RECORD_COUNT_COLUMN_INDEX,
                                     PARTITION_EQUALITY_DELETE_FILE_COUNT_COLUMN_INDEX,
                                     partitionName);
-                            Partition partition = new Partition(lastUpdated, version, specId);
+                            Partition partition = new Partition(lastUpdated, version, spec.specId());
                             partitionMap.put(partitionName, partition);
                         }
                     }
