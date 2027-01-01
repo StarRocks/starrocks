@@ -1,4 +1,4 @@
--- name: test_checkpoint_journal_cleanup @native @multi_fe @sequential
+-- name: test_checkpoint_journal_cleanup @multi_fe @sequential
 create database checkpoint_${uuid0};
 -- result:
 -- !result

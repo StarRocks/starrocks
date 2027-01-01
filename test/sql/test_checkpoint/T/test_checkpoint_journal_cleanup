@@ -1,4 +1,4 @@
--- name: test_checkpoint_journal_cleanup @native @multi_fe @sequential
+-- name: test_checkpoint_journal_cleanup @multi_fe @sequential
 create database checkpoint_${uuid0};
 [UC]before_roll=select max(`value`) from information_schema.fe_metrics where name = 'max_journal_id';
 [UC]fe_count=select count(distinct fe_id) from information_schema.fe_metrics where name = 'max_journal_id';
