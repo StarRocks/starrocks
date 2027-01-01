@@ -19,7 +19,7 @@
 #include <thread>
 
 #include "column/field.h"
-#include "storage/base/short_key_index.h"
+#include "storage/short_key_index.h"
 #include "storage/seek_range.h"
 
 namespace starrocks {

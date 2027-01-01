@@ -57,9 +57,8 @@ public:
 
     std::string short_key_encode(size_t num_short_keys, std::vector<uint32_t> short_key_idxes, uint8_t padding) const;
 
-<<<<<<< HEAD
     void convert_to(SeekTuple* new_tuple, const std::vector<LogicalType>& new_types) const;
-=======
+
     // Encode the key to look up in the short key index. |upper_bound| tells whether the result is passed to the
     // index's upper_bound() or lower_bound().
     //
@@ -67,7 +66,6 @@ public:
     // first DECIMAL256 one. If the key reaches such a column, the result covers every entry that shares the columns
     // before it, whatever |padding| is, and the caller has to find the exact row in that wider range.
     std::string short_key_index_bound(size_t num_short_keys, uint8_t padding, bool upper_bound) const;
->>>>>>> ff95e99 ([BugFix] Fix COUNT(DISTINCT) over empty frames, DECIMAL256 short key lookup, VARBINARY in conditional functions and two other small bugs (#89240))
 
     std::string debug_string() const;
 
