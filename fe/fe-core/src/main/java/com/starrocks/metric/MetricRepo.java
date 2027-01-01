@@ -125,14 +125,7 @@ public final class MetricRepo {
 
     public static final String TABLET_NUM = "tablet_num";
     public static final String TABLET_MAX_COMPACTION_SCORE = "tablet_max_compaction_score";
-<<<<<<< HEAD
-=======
     private static final Set<String> BACKEND_TABLET_METRIC_NAMES = Set.of(TABLET_NUM, TABLET_MAX_COMPACTION_SCORE);
-    public static final String HEAP_ACTUAL_SIZE_BYTES = "heap_actual_size_bytes";
-    public static final String HEAP_MEMORY_RATIO = "heap_memory_ratio";
-    public static final String PROCESS_MEMORY_BYTES = "process_memory_bytes";
-    public static final String PROCESS_MEMORY_RATIO = "process_memory_ratio";
->>>>>>> b1380a1 ([BugFix] Regenerate backend tablet metrics after FE leader transfer (#87415))
     private static final String ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_NAME = "iceberg_time_travel_query_total";
     private static final String ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_DESC = "total iceberg time travel query";
 
@@ -974,109 +967,11 @@ public final class MetricRepo {
         STARROCKS_METRIC_REGISTER.addMetric(cloneTaskIntraNodeCopyDurationMs);
     }
 
-<<<<<<< HEAD
-    // to generate the metrics related to tablets of each backend
-    // this metric is reentrant, so that we can add or remove metric along with the backend add or remove
-    // at runtime.
-=======
-    private static void registerEditLogRetainedMetrics(JournalType journalType) {
-        RetainedJournalState state = RETAINED_JOURNAL_STATES.get(journalType);
-        Metric<Long> count = new LeaderAwareGaugeMetricLong(
-                "edit_log_retained", MetricUnit.OPERATIONS, "number of retained edit logs") {
-            @Override
-            public Long getValueLeader() {
-                return state.getCount();
-            }
-        };
-        count.addLabel(new MetricLabel("journal", journalType.getMetricLabel()));
-        STARROCKS_METRIC_REGISTER.addMetric(count);
-
-        Metric<Long> bytes = new LeaderAwareGaugeMetricLong(
-                "edit_log_retained_bytes_estimate", MetricUnit.BYTES, "estimated retained edit log bytes") {
-            @Override
-            public Long getValueLeader() {
-                return state.getEstimatedBytes();
-            }
-        };
-        bytes.addLabel(new MetricLabel("journal", journalType.getMetricLabel()));
-        STARROCKS_METRIC_REGISTER.addMetric(bytes);
-    }
-
-    public static void initializeEditLogRetained(
-            JournalType journalType, long minJournalId, long maxJournalId) {
-        RETAINED_JOURNAL_STATES.get(journalType).initialize(minJournalId, maxJournalId);
-    }
-
-    public static void recordEditLogBatch(
-            JournalType journalType, long lastJournalId, long count, long bytes) {
-        RETAINED_JOURNAL_STATES.get(journalType).record(lastJournalId, count, bytes);
-    }
-
-    public static void updateEditLogRetainedMinJournalId(JournalType journalType, long minJournalId) {
-        RETAINED_JOURNAL_STATES.get(journalType).updateMinJournalId(minJournalId);
-    }
-
-    public static long getEditLogRetainedCount(JournalType journalType) {
-        return RETAINED_JOURNAL_STATES.get(journalType).getCount();
-    }
-
-    public static long getEditLogRetainedBytesEstimate(JournalType journalType) {
-        return RETAINED_JOURNAL_STATES.get(journalType).getEstimatedBytes();
-    }
-
-    private static final class RetainedJournalState {
-        private long minJournalId = -1L;
-        private long maxJournalId = -1L;
-        private long observedCount;
-        private long observedBytes;
-
-        private synchronized void initialize(long minJournalId, long maxJournalId) {
-            this.minJournalId = minJournalId;
-            this.maxJournalId = maxJournalId;
-            observedCount = 0L;
-            observedBytes = 0L;
-        }
-
-        private synchronized void record(long lastJournalId, long count, long bytes) {
-            if (count <= 0L) {
-                return;
-            }
-            if (minJournalId < 0L) {
-                minJournalId = lastJournalId - count + 1L;
-            }
-            maxJournalId = Math.max(maxJournalId, lastJournalId);
-            observedCount += count;
-            observedBytes += bytes;
-        }
-
-        private synchronized void updateMinJournalId(long minJournalId) {
-            this.minJournalId = minJournalId;
-        }
-
-        private synchronized long getCount() {
-            return minJournalId < 0L || maxJournalId < minJournalId
-                    ? 0L : maxJournalId - minJournalId + 1L;
-        }
-
-        private synchronized long getEstimatedBytes() {
-            long count = getCount();
-            if (count == 0L) {
-                return 0L;
-            }
-            if (observedCount == 0L) {
-                return -1L;
-            }
-            double estimate = (double) count * observedBytes / observedCount;
-            return estimate >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.round(estimate);
-        }
-    }
-
     // Generate the metrics related to tablets of each backend / compute node.
     // Serialized by BACKEND_TABLET_METRICS_LOCK and published via atomic replaceMetrics() so
     // concurrent callers (e.g. leader transfer, BE/CN DDL, decommission) cannot produce duplicate
     // series or expose a partially-cleared registry to concurrent /metrics scrapes, without
     // contending with MetricRepo.class held by slow scrapes.
->>>>>>> b1380a1 ([BugFix] Regenerate backend tablet metrics after FE leader transfer (#87415))
     public static void generateBackendsTabletMetrics() {
         synchronized (BACKEND_TABLET_METRICS_LOCK) {
             List<Metric<?>> newMetrics = new ArrayList<>();

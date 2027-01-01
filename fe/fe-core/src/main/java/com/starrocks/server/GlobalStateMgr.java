@@ -1357,18 +1357,14 @@ public class GlobalStateMgr {
             startAllNodeTypeDaemonThreads();
             insertOverwriteJobMgr.cancelRunningJobs();
 
-            MetricRepo.init();
+            if (!MetricRepo.hasInit) {
+                MetricRepo.init();
+            }
+            // Rebuild backend/CN tablet metrics from the latest replayed metadata
+            // (e.g. when MetricRepo.init() already ran as a follower or concurrently).
+            MetricRepo.generateBackendsTabletMetrics();
 
-<<<<<<< HEAD
             isReady.set(true);
-=======
-        if (!MetricRepo.hasInit) {
-            MetricRepo.init();
-        }
-        // Rebuild backend/CN tablet metrics from the latest replayed metadata
-        // (e.g. when MetricRepo.init() already ran as a follower or concurrently).
-        MetricRepo.generateBackendsTabletMetrics();
->>>>>>> b1380a1 ([BugFix] Regenerate backend tablet metrics after FE leader transfer (#87415))
 
             String msg = "leader finished to replay journal, can write now.";
             Util.stdoutWithTime(msg);

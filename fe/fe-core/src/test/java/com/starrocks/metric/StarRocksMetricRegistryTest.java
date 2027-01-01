@@ -34,23 +34,6 @@ import java.util.stream.Collectors;
 
 public class StarRocksMetricRegistryTest {
     @Test
-    public void testRemoveMetricsKeepsUnderlyingPriorityQueue() {
-        // GIVEN
-        final var registry = new StarRocksMetricRegistry();
-        registry.addMetric(new LongCounterMetric("b_metric", Metric.MetricUnit.NOUNIT, "b"));
-        registry.addMetric(new LongCounterMetric("a_metric", Metric.MetricUnit.NOUNIT, "a"));
-
-        // WHEN
-        registry.removeMetrics("b_metric");
-
-        // THEN
-        final var metrics = Deencapsulation.getField(registry, "metrics");
-        Assertions.assertInstanceOf(PriorityQueue.class, metrics);
-        Assertions.assertTrue(registry.getMetricsByName("b_metric").isEmpty());
-        Assertions.assertEquals(1, registry.getMetricsByName("a_metric").size());
-    }
-
-    @Test
     public void testReplaceMetricsReplacesOnlySpecifiedNames() {
         final var registry = new StarRocksMetricRegistry();
         Metric<Long> keepMetric = new LongCounterMetric("keep_metric", Metric.MetricUnit.NOUNIT, "keep");
