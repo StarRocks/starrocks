@@ -252,6 +252,9 @@ public:
 
     rowid_t current_ordinal() const override { return _current_rowid; }
 
+    // The type that the dictionary is stored with. BitmapIndexReader::type_info() is VARCHAR for a CHAR column as well.
+    LogicalType dict_type() const { return _reader->_dict_column_reader->type_info()->type(); }
+
     // Fetches the pages through |file|, which must be the file the iterator reads, ahead of the reads. A page the memory
     // page cache holds is not fetched when |use_page_cache| is set, since the read takes it from there. Not set by
     // default: the iterator then prefetches nothing.

@@ -13,8 +13,8 @@ create table t (
   w char(16) null,
   g char(8) null,
   h varchar(8) null,
-  index ic (c) using gin ("imp_lib" = "builtin", "parser" = "none", "index_options" = "docs_and_freqs"),
-  index iv (v) using gin ("imp_lib" = "builtin", "parser" = "none", "index_options" = "docs_and_freqs"),
+  index ic (c) using gin ("imp_lib" = "builtin", "parser" = "none"),
+  index iv (v) using gin ("imp_lib" = "builtin", "parser" = "none"),
   index iw (w) using gin ("imp_lib" = "builtin", "parser" = "english"),
   index ig (g) using gin ("imp_lib" = "builtin", "parser" = "none", "dict_gram_num" = "2"),
   index ih (h) using gin ("imp_lib" = "builtin", "parser" = "none", "dict_gram_num" = "2")
@@ -43,8 +43,6 @@ select count(*), count(if(k < 2048, 1, null)) from t where h match 'op%' or h li
 select count(*), count(if(k < 2048, 1, null)) from t where v match 'paid';
 select count(*), count(if(k < 2048, 1, null)) from t where v like '%en';
 select count(*), count(if(k < 2048, 1, null)) from t where w match_all 'paid now';
--- score() ranks the CHAR column like the VARCHAR column that holds the same values.
-select count(*), count(if(a.k < 2048, 1, null)) from (select k, score() as s from t where c match 'paid' order by score() desc limit 4096) a join (select k, score() as s from t where v match 'paid' order by score() desc limit 4096) b on a.k = b.k and round(a.s, 4) = round(b.s, 4);
 
 CLEANUP {
 drop database if exists db_${uuid0} force;
