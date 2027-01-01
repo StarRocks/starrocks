@@ -57,6 +57,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 
 import static com.starrocks.statistic.StatisticExecutor.queryDictSync;
@@ -75,6 +77,7 @@ import static com.starrocks.statistic.StatisticExecutor.queryDictSync;
  * - Uses Caffeine AsyncLoadingCache bounded by total dictionary bytes (Config.low_cardinality_dict_cache_max_bytes)
  * - Cache entries are keyed by ColumnIdentifier (tableId + columnName)
  * - Cache automatically loads dictionaries asynchronously when accessed
+ * - A column has at most one running collection, also when its entry is invalidated meanwhile
  * <p>
  * 3. Version Control:
  * - Each dictionary has a version timestamp for consistency checking
@@ -145,6 +148,12 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         return INSTANCE;
     }
 
+    // The columns whose collection is running, each with a future that completes when it ends. The cache alone does
+    // not keep a column to one collection at a time: an invalidation drops the entry of a running collection without
+    // stopping it, and the next lookup would start another one next to it. A collection is added when it starts, not
+    // when it is submitted, because one the full pool drops never ends.
+    private final ConcurrentMap<ColumnIdentifier, CompletableFuture<Void>> runningCollections = new ConcurrentHashMap<>();
+
     private final AsyncCacheLoader<ColumnIdentifier, Optional<ColumnDict>> dictLoader =
             new AsyncCacheLoader<ColumnIdentifier, Optional<ColumnDict>>() {
                 @Override
@@ -152,36 +161,14 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                 CompletableFuture<Optional<ColumnDict>> asyncLoad(
                         @NonNull ColumnIdentifier columnIdentifier,
                         @NonNull Executor executor) {
-                    CompletableFuture<Optional<ColumnDict>> future = CompletableFuture.supplyAsync(() -> {
-                        try {
-                            long tableId = columnIdentifier.getTableId();
-                            ColumnId columnName = columnIdentifier.getColumnName();
-                            if (exceedsTabletLimit(columnIdentifier)) {
-                                // Not added to NO_DICT_STRING_COLUMNS: a later lookup drops this empty and
-                                // checks again, so a raised limit or a smaller table takes effect.
-                                return Optional.empty();
-                            }
-                            Pair<List<TStatisticData>, Status> result = queryDictSync(columnIdentifier.getDbId(),
-                                    tableId, columnName);
-                            if (result.second.isGlobalDictError()) {
-                                LOG.debug("{}-{} isn't low cardinality string column", tableId, columnName);
-                                NO_DICT_STRING_COLUMNS.add(columnIdentifier);
-                                return Optional.empty();
-                            } else {
-                                // check TStatisticData is not empty, There may be no such column Statistics in BE
-                                if (!result.first.isEmpty()) {
-                                    return deserializeColumnDict(tableId, columnName, result.first.get(0));
-                                } else {
-                                    return Optional.empty();
-                                }
-                            }
-
-                        } catch (RuntimeException e) {
-                            throw e;
-                        } catch (Exception e) {
-                            throw new CompletionException(e);
-                        }
-                    }, executor);
+                    if (runningCollections.containsKey(columnIdentifier)) {
+                        // An invalidated collection of this column has not ended. hasGlobalDict drops this empty at
+                        // the next lookup, so the column is collected again once it has.
+                        LOG.debug("{} is still being collected, do not collect it again", columnIdentifier);
+                        return CompletableFuture.completedFuture(Optional.empty());
+                    }
+                    CompletableFuture<Optional<ColumnDict>> future =
+                            CompletableFuture.supplyAsync(() -> collectOnce(columnIdentifier), executor);
                     // Rejected columns are also in NO_DICT_STRING_COLUMNS (which short-circuits lookups),
                     // so their cached empty is redundant and never invalidated -- drop it so empties can't
                     // pile up under the byte cap. Async so it runs after Caffeine stores the entry.
@@ -209,6 +196,51 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                     ENTRY_OVERHEAD_BYTES + value.map(ColumnDict::getByteSize).orElse(0))
             .executor(ThreadPoolManager.getStatsCacheThread())
             .buildAsync(dictLoader);
+
+    // Collects the dict unless another collection of the column is running.
+    private Optional<ColumnDict> collectOnce(ColumnIdentifier columnIdentifier) {
+        CompletableFuture<Void> ended = new CompletableFuture<>();
+        if (runningCollections.putIfAbsent(columnIdentifier, ended) != null) {
+            return Optional.empty();
+        }
+        try {
+            return collectDict(columnIdentifier);
+        } finally {
+            runningCollections.remove(columnIdentifier, ended);
+            ended.complete(null);
+        }
+    }
+
+    private Optional<ColumnDict> collectDict(ColumnIdentifier columnIdentifier) {
+        try {
+            long tableId = columnIdentifier.getTableId();
+            ColumnId columnName = columnIdentifier.getColumnName();
+            if (exceedsTabletLimit(columnIdentifier)) {
+                // Not added to NO_DICT_STRING_COLUMNS: a later lookup drops this empty and
+                // checks again, so a raised limit or a smaller table takes effect.
+                return Optional.empty();
+            }
+            Pair<List<TStatisticData>, Status> result = queryDictSync(columnIdentifier.getDbId(),
+                    tableId, columnName);
+            if (result.second.isGlobalDictError()) {
+                LOG.debug("{}-{} isn't low cardinality string column", tableId, columnName);
+                NO_DICT_STRING_COLUMNS.add(columnIdentifier);
+                return Optional.empty();
+            } else {
+                // check TStatisticData is not empty, There may be no such column Statistics in BE
+                if (!result.first.isEmpty()) {
+                    return deserializeColumnDict(tableId, columnName, result.first.get(0));
+                } else {
+                    return Optional.empty();
+                }
+            }
+
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new CompletionException(e);
+        }
+    }
 
     // Whether the table has more tablets than dict_collect_max_tablets (<= 0 disables the limit).
     private static boolean exceedsTabletLimit(ColumnIdentifier columnIdentifier) {
@@ -608,6 +640,11 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         }
         columnIdentifier.setDbId(dbId);
 
+        // A collection that was invalidated while it ran keeps the column from being collected until it ends.
+        CompletableFuture<Void> running = runningCollections.get(columnIdentifier);
+        if (running != null) {
+            running.join();
+        }
         CompletableFuture<Optional<ColumnDict>> columnFuture = dictStatistics.get(columnIdentifier);
         try {
             return columnFuture.get();
