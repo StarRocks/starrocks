@@ -85,6 +85,8 @@ public:
         return _current_ordinal;
     }
 
+    // Reads up to *n values from the current position into `column` and moves past them, so a following call
+    // continues with the next values. Needs a seek first.
     Status next_batch(size_t* n, Column* column);
 
 private:

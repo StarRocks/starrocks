@@ -1,0 +1,39 @@
+-- name: test_gin_like_same_column_${uuid0}
+CREATE DATABASE test_gin_like_same_column_${uuid0};
+USE test_gin_like_same_column_${uuid0};
+
+-- Several LIKE predicates on one column with a builtin GIN index are answered one after the other by the same index
+-- iterator. Here the dictionary entries that '%rare%' tests start right after the last one '%common%' tested, and
+-- those of '%repeated%' right after the last one of '%rare%'. Results must equal those without the index.
+-- The predicates are evaluated in the order written; if that order or the dictionary's entry order changes, the
+-- test still passes but no longer puts one lookup right after the other.
+CREATE TABLE t_gin_like_same_column (
+  id bigint(20) NOT NULL COMMENT "",
+  v varchar(255) NULL COMMENT "",
+  INDEX idx_v (v) USING GIN("imp_lib"="builtin","parser"="none","dict_gram_num"="3") COMMENT ''
+) ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num"="1");
+INSERT INTO t_gin_like_same_column
+SELECT g, CASE WHEN g % 22 < 10 THEN concat('common prefix ', g, ' tail') WHEN g % 22 < 20 THEN 'repeated value'
+              WHEN g % 22 = 20 THEN NULL ELSE concat('rare ', g) END
+FROM TABLE(generate_series(0, 2199)) AS s(g);
+
+-- keep the predicates on the index: on a table this small the global dictionary rewrite would replace them
+SET low_cardinality_optimize_v2 = false;
+SET cbo_enable_low_cardinality_optimize = false;
+SET enable_gin_filter = true;
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%common%' AND v LIKE '%rare%';
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%rare%' AND v LIKE '%repeated%';
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%rare%' AND v LIKE '%value';
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v LIKE '%common%' OR v LIKE '%rare%';
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v LIKE '%e%' AND v LIKE '%rare%';
+
+SET enable_gin_filter = false;
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%common%' AND v LIKE '%rare%';
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%rare%' AND v LIKE '%repeated%';
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v NOT LIKE '%rare%' AND v LIKE '%value';
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v LIKE '%common%' OR v LIKE '%rare%';
+SELECT count(*), sum(id) FROM t_gin_like_same_column WHERE v LIKE '%e%' AND v LIKE '%rare%';
+SET enable_gin_filter = true;
+
+DROP DATABASE test_gin_like_same_column_${uuid0};

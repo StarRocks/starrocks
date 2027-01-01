@@ -140,7 +140,10 @@ public:
                 size_t expect = this_run;
                 if (!is_null) {
                     RETURN_IF_ERROR(_data_decoder->next_batch(&this_run, column));
-                    DCHECK_EQ(expect, this_run);
+                    if (UNLIKELY(this_run != expect)) {
+                        return Status::InternalError(
+                                fmt::format("page decoder returned {} of {} values", this_run, expect));
+                    }
                 } else {
                     CHECK(column->append_nulls(this_run));
                 }
@@ -150,7 +153,11 @@ public:
             }
         } else {
             RETURN_IF_ERROR(_data_decoder->next_batch(&nrows_to_read, column));
-            DCHECK_EQ(nrows_to_read, *count);
+            if (UNLIKELY(nrows_to_read != *count)) {
+                // the decoder is not where the page's position says: do not report values that were not read
+                return Status::InternalError(
+                        fmt::format("page decoder returned {} of {} values", nrows_to_read, *count));
+            }
             _offset_in_page += nrows_to_read;
         }
         return Status::OK();
