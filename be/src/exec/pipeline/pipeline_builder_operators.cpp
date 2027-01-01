@@ -27,6 +27,7 @@
 #include "exec/pipeline/exchange/exchange_source_operator.h"
 #include "exec/pipeline/exchange/local_exchange_sink_operator.h"
 #include "exec/pipeline/exchange/local_exchange_source_operator.h"
+#include "exec/pipeline/exchange/row_delta_file_shuffle_exchanger.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/group_execution/group_operator.h"
 #include "exec/pipeline/limit_operator.h"
@@ -320,6 +321,37 @@ OpFactories interpolate_local_forced_shuffle_exchange(PipelineBuilderContext* co
     // them. do_maybe_... still skips at DOP 1, which is safe because every child runs at the same DOP.
     return do_maybe_interpolate_local_shuffle_exchange(context, state, plan_node_id, pred_operators,
                                                        partition_expr_ctxs, part_type, bucket_properties);
+}
+
+OpFactories interpolate_local_row_delta_file_shuffle_exchange(PipelineBuilderContext* context, RuntimeState* state,
+                                                              int32_t plan_node_id, OpFactories& pred_operators,
+                                                              ExprContext* file_ctx,
+                                                              const std::vector<ExprContext*>& file_shuffle_ctxs,
+                                                              size_t sink_dop) {
+    DCHECK(!pred_operators.empty() && pred_operators[0]->is_source());
+
+    pred_operators = maybe_interpolate_grouped_exchange(context, plan_node_id, pred_operators);
+    auto* pred_source_op = context->source_operator(pred_operators);
+    if (sink_dop <= 1 && pred_source_op->degree_of_parallelism() <= 1) {
+        return pred_operators;
+    }
+
+    // The buffer does not grow with sink_dop.
+    auto mem_mgr = std::make_shared<ChunkBufferMemoryManager>(context->degree_of_parallelism(),
+                                                              config::local_exchange_buffer_mem_limit_per_driver);
+    auto source =
+            std::make_shared<LocalExchangeSourceOperatorFactory>(context->next_operator_id(), plan_node_id, mem_mgr);
+    source->set_runtime_state(state);
+    context->inherit_upstream_source_properties(source.get(), pred_source_op);
+    source->set_could_local_shuffle(false);
+    source->set_degree_of_parallelism(sink_dop);
+
+    auto exchanger = std::make_shared<RowDeltaFileShuffleExchanger>(mem_mgr, source.get(), file_ctx, file_shuffle_ctxs,
+                                                                    sink_dop);
+    pred_operators.emplace_back(std::make_shared<LocalExchangeSinkOperatorFactory>(context->next_operator_id(),
+                                                                                   plan_node_id, std::move(exchanger)));
+    context->add_pipeline(pred_operators);
+    return {std::move(source)};
 }
 
 bool local_shuffle_matches_sender(PipelineBuilderContext* context, const OpFactories& shuffled,

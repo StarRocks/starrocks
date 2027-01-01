@@ -741,6 +741,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
             "enable_iceberg_eq_delete_runtime_filter_pruning";
     public static final String ENABLE_ICEBERG_FUNCTION_PREDICATE_PRUNING =
             "enable_iceberg_function_predicate_pruning";
+    public static final String ICEBERG_ROW_DELTA_SALT_BUCKETS = "iceberg_row_delta_salt_buckets";
+    public static final String ICEBERG_ROW_DELTA_SEGMENT_ROWS = "iceberg_row_delta_segment_rows";
+    public static final String ENABLE_ICEBERG_MERGE_INSERT_SPREAD = "enable_iceberg_merge_insert_spread";
     public static final String ENABLE_DELTA_LAKE_COLUMN_STATISTICS = "enable_delta_lake_column_statistics";
     public static final String ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING =
             "enable_delta_lake_function_predicate_pruning";
@@ -802,6 +805,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_CONNECTOR_SINK_SPILL = "enable_connector_sink_spill";
     public static final String CONNECTOR_SINK_SPILL_MEM_LIMIT_THRESHOLD = "connector_sink_spill_mem_limit_threshold";
     public static final String CONNECTOR_SINK_SORT_SCOPE = "connector_sink_sort_scope";
+    // Whether an INSERT honors write.distribution-mode=range of the target Iceberg table. Off by default: other engines
+    // set the property on sorted tables, and honoring it takes more memory and can make the write slower.
+    public static final String ENABLE_ICEBERG_WRITE_DISTRIBUTION_MODE = "enable_iceberg_write_distribution_mode";
     public static final String PIPELINE_SINK_DOP = "pipeline_sink_dop";
     public static final String ENABLE_ADAPTIVE_SINK_DOP = "enable_adaptive_sink_dop";
     public static final String RUNTIME_FILTER_SCAN_WAIT_TIME = "runtime_filter_scan_wait_time";
@@ -1856,6 +1862,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VariableMgr.VarAttr(name = CONNECTOR_SINK_SORT_SCOPE)
     private String connectorSinkSortScope = ConnectorSinkSortScope.FILE.scopeName();
+
+    @VariableMgr.VarAttr(name = ENABLE_ICEBERG_WRITE_DISTRIBUTION_MODE)
+    private boolean enableIcebergWriteDistributionMode = false;
 
     // execute sql don't return result, for performance test
     @VarAttr(name = ENABLE_EXECUTION_ONLY, flag = VariableMgr.INVISIBLE)
@@ -3188,6 +3197,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return connectorSinkTargetMaxFileSize;
     }
 
+    public boolean isEnableIcebergWriteDistributionMode() {
+        return enableIcebergWriteDistributionMode;
+    }
+
+    public void setEnableIcebergWriteDistributionMode(boolean enableIcebergWriteDistributionMode) {
+        this.enableIcebergWriteDistributionMode = enableIcebergWriteDistributionMode;
+    }
+
     public String getConnectorSinkSortScope() {
         return connectorSinkSortScope;
     }
@@ -3733,6 +3750,24 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_LIST_PARTITION_EXPRESSION_PRUNING)
     private boolean enableListPartitionExpressionPruning = true;
 
+    // Salt buckets that spread one partition of an Iceberg UPDATE / MERGE INTO over more sink drivers. All rows of one
+    // data file, or of one segment of it, get the same salt. 0 lets the planner decide it from the partitions the
+    // statement may touch (IcebergRowDeltaSalt). 1 means no salt, and the table then shuffles by partition only.
+    @VarAttr(name = ICEBERG_ROW_DELTA_SALT_BUCKETS, flag = VariableMgr.INVISIBLE)
+    private int icebergRowDeltaSaltBuckets = 0;
+
+    // The rows of a data file of an Iceberg V2 table that get the same salt, so a larger file is spread over several
+    // drivers, each of which writes a position delete file for it. 0: as many as the planner decides along with the salt
+    // buckets, or the whole file if iceberg_row_delta_salt_buckets is set.
+    @VarAttr(name = ICEBERG_ROW_DELTA_SEGMENT_ROWS, flag = VariableMgr.INVISIBLE)
+    private long icebergRowDeltaSegmentRows = 0;
+
+    // Spreads the rows an Iceberg MERGE INTO inserts into one partition over all workers, as a plain INSERT does.
+    // Off: they go to as many drivers as there are nodes at most, which keeps that many new files per partition. It only
+    // applies to a statement that uses salt buckets.
+    @VarAttr(name = ENABLE_ICEBERG_MERGE_INSERT_SPREAD, flag = VariableMgr.INVISIBLE)
+    private boolean enableIcebergMergeInsertSpread = false;
+
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
 
@@ -3957,6 +3992,30 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnablePaimonFunctionPredicatePruning(boolean enablePaimonFunctionPredicatePruning) {
         this.enablePaimonFunctionPredicatePruning = enablePaimonFunctionPredicatePruning;
+    }
+
+    public int getIcebergRowDeltaSaltBuckets() {
+        return icebergRowDeltaSaltBuckets < 0 ? 1 : icebergRowDeltaSaltBuckets;
+    }
+
+    public void setIcebergRowDeltaSaltBuckets(int icebergRowDeltaSaltBuckets) {
+        this.icebergRowDeltaSaltBuckets = icebergRowDeltaSaltBuckets;
+    }
+
+    public long getIcebergRowDeltaSegmentRows() {
+        return icebergRowDeltaSegmentRows;
+    }
+
+    public void setIcebergRowDeltaSegmentRows(long icebergRowDeltaSegmentRows) {
+        this.icebergRowDeltaSegmentRows = icebergRowDeltaSegmentRows;
+    }
+
+    public boolean isEnableIcebergMergeInsertSpread() {
+        return enableIcebergMergeInsertSpread;
+    }
+
+    public void setEnableIcebergMergeInsertSpread(boolean enableIcebergMergeInsertSpread) {
+        this.enableIcebergMergeInsertSpread = enableIcebergMergeInsertSpread;
     }
 
     public boolean enablePaimonColumnStatistics() {
@@ -5542,6 +5601,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public ConnectorSinkShuffleMode getConnectorSinkShuffleMode() {
         return ConnectorSinkShuffleMode.fromName(this.connectorSinkShuffleMode);
+    }
+
+    public void setConnectorSinkShuffleMode(String connectorSinkShuffleMode) {
+        this.connectorSinkShuffleMode = connectorSinkShuffleMode;
     }
 
     public ConnectorSinkShuffleMode getIcebergConnectorSinkShuffleMode() {

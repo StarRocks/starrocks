@@ -122,7 +122,8 @@ enum class MemTrackerType {
     COMPACTION_STATE,
     BUILTIN_INVERTED_INDEX,
     VECTOR_INDEX,
-    JVM
+    JVM,
+    WASM_UDF
 };
 
 class MemTracker {

@@ -56,33 +56,10 @@ RowsetUpdateState::RowsetUpdateState() = default;
 
 RowsetUpdateState::~RowsetUpdateState() = default;
 
-// Restore state to what it was before the data was loaded
-void RowsetUpdateState::_reset() {
-    _upserts.clear();
-    _deletes.clear();
-    _partial_update_states.clear();
-    _auto_increment_partial_update_states.clear();
-    _auto_increment_delete_pks.clear();
-    _memory_usage = 0;
-    _base_versions.clear();
-    _schema_version = 0;
-    _segment_iters.clear();
-    _rowset_ptr.reset();
-}
-
 void RowsetUpdateState::init(const RowsetUpdateStateParams& params) {
     DCHECK_GT(params.metadata->version(), 0);
     DCHECK_EQ(params.tablet->id(), params.metadata->id());
-    if (!_base_versions.empty() && _schema_version < params.metadata->schema().schema_version()) {
-        LOG(INFO) << "schema version has changed from " << _schema_version << " to "
-                  << params.metadata->schema().schema_version() << ", need to reload the update state."
-                  << " tablet_id: " << params.tablet->id() << " old base version: " << _base_versions[0]
-                  << " new base version: " << params.metadata->version();
-        // The data has been loaded, but the schema has changed and needs to be reloaded according to the new schema
-        _reset();
-    }
     _tablet_id = params.metadata->id();
-    _schema_version = params.metadata->schema().schema_version();
 }
 
 static bool has_partial_update_state(const RowsetUpdateStateParams& params) {
@@ -128,7 +105,7 @@ static bool should_enable_lazy_load(const RowsetUpdateStateParams& params) {
 }
 
 Status RowsetUpdateState::load_segment(uint32_t segment_id, const RowsetUpdateStateParams& params, int64_t base_version,
-                                       bool need_resolve_conflict, bool need_lock) {
+                                       bool need_lock) {
     TRACE_COUNTER_SCOPE_LATENCY_US("load_segment_us");
     // prepare() must have been called before load_segment.
     DCHECK(_rowset_ptr != nullptr);
@@ -138,7 +115,6 @@ Status RowsetUpdateState::load_segment(uint32_t segment_id, const RowsetUpdateSt
         return Status::OK();
     }
     if (_upserts[segment_id] == nullptr) {
-        _base_versions[segment_id] = base_version;
         RETURN_IF_ERROR(_do_load_upserts(segment_id, params));
     }
 
@@ -150,16 +126,13 @@ Status RowsetUpdateState::load_segment(uint32_t segment_id, const RowsetUpdateSt
     }
     if (has_partial_update_state(params)) {
         if (_partial_update_states[segment_id].src_rss_rowids.empty()) {
-            RETURN_IF_ERROR(_prepare_partial_update_states(segment_id, params, need_lock));
+            RETURN_IF_ERROR(_prepare_partial_update_states(segment_id, params, base_version, need_lock));
         }
     }
     if (has_auto_increment_partial_update_state(params)) {
         if (_auto_increment_partial_update_states[segment_id].src_rss_rowids.empty()) {
-            RETURN_IF_ERROR(_prepare_auto_increment_partial_update_states(segment_id, params, need_lock));
+            RETURN_IF_ERROR(_prepare_auto_increment_partial_update_states(segment_id, params, base_version, need_lock));
         }
-    }
-    if (need_resolve_conflict) {
-        RETURN_IF_ERROR(_resolve_conflict(segment_id, params, base_version));
     }
     return Status::OK();
 }
@@ -370,7 +343,7 @@ static void stamp_rewrite_vector_index_owner(const RowsetUpdateStateParams& para
 
 Status RowsetUpdateState::_prepare_auto_increment_partial_update_states(uint32_t segment_id,
                                                                         const RowsetUpdateStateParams& params,
-                                                                        bool need_lock) {
+                                                                        int64_t base_version, bool need_lock) {
     CHECK_MEM_LIMIT("RowsetUpdateState::_prepare_auto_increment_partial_update_states");
     const auto& txn_meta = params.op_write.txn_meta();
 
@@ -400,6 +373,7 @@ Status RowsetUpdateState::_prepare_auto_increment_partial_update_states(uint32_t
 
     _auto_increment_partial_update_states[segment_id].init(
             modified_columns_schema, txn_meta.auto_increment_partial_update_column_id(), segment_id);
+    _auto_increment_partial_update_states[segment_id].physical_rowid_base = _upserts[segment_id]->physical_rowid_base();
     _auto_increment_partial_update_states[segment_id].src_rss_rowids.resize(
             _upserts[segment_id]->standalone_pk_column()->size());
     read_column.resize(1);
@@ -408,7 +382,7 @@ Status RowsetUpdateState::_prepare_auto_increment_partial_update_states(uint32_t
 
     // use upserts to get rowids in this segment
     RETURN_IF_ERROR(params.tablet->primary_key_mgr()->get_rowids_from_pkindex(
-            params.tablet->id(), _base_versions[segment_id], _upserts[segment_id]->standalone_pk_column(),
+            params.tablet->id(), base_version, _upserts[segment_id]->standalone_pk_column(),
             &(_auto_increment_partial_update_states[segment_id].src_rss_rowids), need_lock));
 
     // A cross-published child receives its siblings' rows too, and resolving one can name a rowset the
@@ -507,7 +481,7 @@ Status RowsetUpdateState::_prepare_auto_increment_partial_update_states(uint32_t
 }
 
 Status RowsetUpdateState::_prepare_partial_update_states(uint32_t segment_id, const RowsetUpdateStateParams& params,
-                                                         bool need_lock) {
+                                                         int64_t base_version, bool need_lock) {
     CHECK_MEM_LIMIT("RowsetUpdateState::_prepare_partial_update_states");
     std::vector<ColumnId> read_column_ids = get_read_columns_ids(params.op_write, params.tablet_schema);
 
@@ -528,7 +502,7 @@ Status RowsetUpdateState::_prepare_partial_update_states(uint32_t segment_id, co
 
     // use upsert to get rowids for this segment
     RETURN_IF_ERROR(params.tablet->primary_key_mgr()->get_rowids_from_pkindex(
-            params.tablet->id(), _base_versions[segment_id], segment_pk_column, &src_rss_rowids, need_lock));
+            params.tablet->id(), base_version, segment_pk_column, &src_rss_rowids, need_lock));
     // A cross-published child receives its siblings' rows too. Those are not its rows to merge, and
     // resolving one can name a rowset the split pruned away, so leave them at the "no old row"
     // sentinel -- plan_read_by_rssid turns it into default values, and rewrite_segment then writes a
@@ -970,221 +944,6 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
     return Status::OK();
 }
 
-Status RowsetUpdateState::_resolve_conflict(uint32_t segment_id, const RowsetUpdateStateParams& params,
-                                            int64_t base_version) {
-    CHECK_MEM_LIMIT("RowsetUpdateState::_resolve_conflict");
-    // There are two cases that we must resolve conflict here:
-    // 1. Current transaction's base version isn't equal latest base version, which means that conflict happens.
-    // 2. We use batch publish here. This transaction may conflict with a transaction in the same batch.
-    if (base_version == _base_versions[segment_id] && base_version + 1 == params.metadata->version()) {
-        return Status::OK();
-    }
-    _base_versions[segment_id] = base_version;
-    TRACE_COUNTER_SCOPE_LATENCY_US("resolve_conflict_latency_us");
-    // skip resolve conflict when not partial update happen.
-    if (!params.op_write.has_txn_meta() || params.op_write.rowset().segment_metas_size() == 0) {
-        return Status::OK();
-    }
-
-    // use upserts to get rowids in this segment
-    std::vector<uint64_t> new_rss_rowids(_upserts[segment_id]->standalone_pk_column()->size());
-    RETURN_IF_ERROR(params.tablet->primary_key_mgr()->get_rowids_from_pkindex(
-            params.tablet->id(), _base_versions[segment_id], _upserts[segment_id]->standalone_pk_column(),
-            &new_rss_rowids, false));
-
-    size_t total_conflicts = 0;
-    std::shared_ptr<TabletSchema> tablet_schema = std::make_shared<TabletSchema>(params.metadata->schema());
-    std::vector<ColumnId> read_column_ids = get_read_columns_ids(params.op_write, params.tablet_schema);
-    // get rss_rowids to identify conflict exist or not
-    int64_t t_start = MonotonicMillis();
-
-    // reslove normal partial update
-    if (has_partial_update_state(params)) {
-        RETURN_IF_ERROR(
-                _resolve_conflict_partial_update(params, new_rss_rowids, read_column_ids, segment_id, total_conflicts));
-    }
-
-    // reslove auto increment
-    if (has_auto_increment_partial_update_state(params)) {
-        RETURN_IF_ERROR(_resolve_conflict_auto_increment(params, new_rss_rowids, segment_id, total_conflicts));
-    }
-    int64_t t_end = MonotonicMillis();
-    LOG(INFO) << strings::Substitute(
-            "lake resolve_conflict tablet:$0 base_version:$1 #conflict-row:$2 "
-            "#column:$3 time:$4ms",
-            params.tablet->id(), _base_versions[segment_id], total_conflicts, read_column_ids.size(), t_end - t_start);
-
-    return Status::OK();
-}
-
-Status RowsetUpdateState::_resolve_conflict_partial_update(const RowsetUpdateStateParams& params,
-                                                           const std::vector<uint64_t>& new_rss_rowids,
-                                                           std::vector<uint32_t>& read_column_ids, uint32_t segment_id,
-                                                           size_t& total_conflicts) {
-    uint32_t num_rows = new_rss_rowids.size();
-    std::vector<uint32_t> conflict_idxes;
-    std::vector<uint64_t> conflict_rowids;
-    DCHECK_EQ(num_rows, _partial_update_states[segment_id].src_rss_rowids.size());
-    // A cross-published child holds its siblings' rows too. Their old values were never read (the first
-    // lookup was masked, so they sit at the "no old row" sentinel and the rewrite fills a default), so
-    // there is nothing to re-read for them here either -- and re-reading would resolve against sstables
-    // inherited from the parent, whose location can name a rowset the split pruned away.
-    const Filter& owned = _upserts[segment_id]->standalone_owned();
-    for (size_t i = 0; i < new_rss_rowids.size(); ++i) {
-        if (!owned.empty() && owned[i] == 0) {
-            continue;
-        }
-        uint64_t new_rss_rowid = new_rss_rowids[i];
-        uint32_t new_rssid = new_rss_rowid >> 32;
-        uint64_t rss_rowid = _partial_update_states[segment_id].src_rss_rowids[i];
-        uint32_t rssid = rss_rowid >> 32;
-
-        if (rssid != new_rssid) {
-            conflict_idxes.emplace_back(i);
-            conflict_rowids.emplace_back(new_rss_rowid);
-        }
-    }
-    if (!conflict_idxes.empty()) {
-        total_conflicts += conflict_idxes.size();
-        MutableColumns read_columns;
-        read_columns.resize(_partial_update_states[segment_id].write_columns.size());
-        for (uint32_t i = 0; i < read_columns.size(); ++i) {
-            read_columns[i] = _partial_update_states[segment_id].write_columns[i]->clone_empty();
-        }
-        size_t num_default = 0;
-        std::map<uint32_t, std::vector<uint32_t>> rowids_by_rssid;
-        std::vector<uint32_t> read_idxes;
-        plan_read_by_rssid(conflict_rowids, &num_default, &rowids_by_rssid, &read_idxes);
-        DCHECK_EQ(conflict_idxes.size(), read_idxes.size());
-        RETURN_IF_ERROR(params.tablet->primary_key_mgr()->get_column_values(
-                params, read_column_ids, num_default > 0, rowids_by_rssid, &read_columns, &_column_to_expr_value));
-
-        for (size_t col_idx = 0; col_idx < read_column_ids.size(); col_idx++) {
-            MutableColumnPtr new_write_column =
-                    _partial_update_states[segment_id].write_columns[col_idx]->clone_empty();
-            TRY_CATCH_BAD_ALLOC(new_write_column->append_selective(*read_columns[col_idx], read_idxes.data(), 0,
-                                                                   read_idxes.size()));
-            RETURN_IF_EXCEPTION(_partial_update_states[segment_id].write_columns[col_idx]->update_rows(
-                    *new_write_column, conflict_idxes.data()));
-        }
-    }
-
-    return Status::OK();
-}
-
-// NOT cross-publish aware beyond the erase guard at the end: |new_rss_rowids| arrives unmasked, so a
-// sibling's row that this child's inherited sstables still answer for is re-read from its old location,
-// which the split may have pruned from this child. Masking it here is not enough -- this function
-// rebuilds `rowids` from every sentinel entry in the whole vector while its idxes remap is derived from
-// the conflicting rows alone, so the two have different bases and widening one silently misaligns the
-// fetched column. Whatever relaxes ORDER BY on a range-distributed primary-key table owes this path a
-// rework with tests; until then the mask is all ones here, because the publish iterator is narrowed by
-// the tablet range (see CrossPublishRowSelector).
-Status RowsetUpdateState::_resolve_conflict_auto_increment(const RowsetUpdateStateParams& params,
-                                                           const std::vector<uint64_t>& new_rss_rowids,
-                                                           uint32_t segment_id, size_t& total_conflicts) {
-    uint32_t num_rows = new_rss_rowids.size();
-    const Filter& owned = _upserts[segment_id]->standalone_owned();
-    std::vector<uint32_t> conflict_idxes;
-    std::vector<uint64_t> conflict_rowids;
-    DCHECK_EQ(num_rows, _auto_increment_partial_update_states[segment_id].src_rss_rowids.size());
-    for (size_t i = 0; i < new_rss_rowids.size(); ++i) {
-        uint64_t new_rss_rowid = new_rss_rowids[i];
-        uint32_t new_rssid = new_rss_rowid >> 32;
-        uint64_t rss_rowid = _auto_increment_partial_update_states[segment_id].src_rss_rowids[i];
-        uint32_t rssid = rss_rowid >> 32;
-
-        if (rssid != new_rssid) {
-            conflict_idxes.emplace_back(i);
-            conflict_rowids.emplace_back(new_rss_rowid);
-        }
-    }
-    if (!conflict_idxes.empty()) {
-        total_conflicts += conflict_idxes.size();
-        // in conflict case, rewrite segment must be needed
-        _auto_increment_partial_update_states[segment_id].skip_rewrite = false;
-        _auto_increment_partial_update_states[segment_id].src_rss_rowids = new_rss_rowids;
-
-        std::vector<uint32_t> rowids;
-        uint32_t n = _auto_increment_partial_update_states[segment_id].src_rss_rowids.size();
-        for (uint32_t j = 0; j < n; j++) {
-            uint64_t v = _auto_increment_partial_update_states[segment_id].src_rss_rowids[j];
-            uint32_t rssid = v >> 32;
-            if (rssid == (uint32_t)-1) {
-                rowids.emplace_back(j);
-            }
-        }
-        std::swap(_auto_increment_partial_update_states[segment_id].rowids, rowids);
-
-        size_t new_rows = 0;
-        std::vector<uint32_t> idxes;
-        std::map<uint32_t, std::vector<uint32_t>> rowids_by_rssid;
-        plan_read_by_rssid(conflict_rowids, &new_rows, &rowids_by_rssid, &idxes);
-
-        if (new_rows > 0) {
-            uint32_t last = idxes.size() - new_rows;
-            for (unsigned int& idx : idxes) {
-                if (idx != 0) {
-                    --idx;
-                } else {
-                    idx = last;
-                    ++last;
-                }
-            }
-        }
-
-        uint32_t auto_increment_column_id = 0;
-        for (int i = 0; i < params.tablet_schema->num_columns(); ++i) {
-            if (params.tablet_schema->column(i).is_auto_increment()) {
-                auto_increment_column_id = i;
-                break;
-            }
-        }
-        std::vector<uint32_t> column_id{auto_increment_column_id};
-        MutableColumns auto_increment_read_column;
-        auto_increment_read_column.resize(1);
-        auto_increment_read_column[0] = _auto_increment_partial_update_states[segment_id].write_column->clone_empty();
-        RETURN_IF_ERROR(params.tablet->primary_key_mgr()->get_column_values(
-                params, column_id, new_rows > 0, rowids_by_rssid, &auto_increment_read_column, &_column_to_expr_value,
-                &_auto_increment_partial_update_states[segment_id]));
-
-        MutableColumnPtr new_write_column =
-                _auto_increment_partial_update_states[segment_id].write_column->clone_empty();
-        TRY_CATCH_BAD_ALLOC(
-                new_write_column->append_selective(*auto_increment_read_column[0], idxes.data(), 0, idxes.size()));
-        RETURN_IF_EXCEPTION(_auto_increment_partial_update_states[segment_id].write_column->update_rows(
-                *new_write_column, conflict_idxes.data()));
-
-        // reslove delete-partial update conflict base on latest column values
-        _auto_increment_delete_pks[segment_id].reset();
-        _auto_increment_delete_pks[segment_id] = _upserts[segment_id]->standalone_pk_column()->clone_empty();
-        std::vector<uint32_t> delete_idxes;
-        const int64* data = nullptr;
-        RawDataVisitor visitor;
-        RETURN_IF_ERROR(_auto_increment_partial_update_states[segment_id].write_column->accept(&visitor));
-        data = reinterpret_cast<const int64*>(visitor.result());
-
-        // just check the rows which are not exist in the previous version
-        // because the rows exist in the previous version may contain 0 which are specified by the user
-        for (unsigned int row_idx : _auto_increment_partial_update_states[segment_id].rowids) {
-            if (!owned.empty() && owned[row_idx] == 0) {
-                // Not this child's key to erase -- see the same guard in
-                // _prepare_auto_increment_partial_update_states.
-                continue;
-            }
-            if (data[row_idx] == 0) {
-                delete_idxes.emplace_back(row_idx);
-            }
-        }
-
-        if (delete_idxes.size() != 0) {
-            TRY_CATCH_BAD_ALLOC(_auto_increment_delete_pks[segment_id]->append_selective(
-                    *(_upserts[segment_id]->standalone_pk_column()), delete_idxes.data(), 0, delete_idxes.size()));
-        }
-    }
-    return Status::OK();
-}
-
 void RowsetUpdateState::release_segment(uint32_t segment_id) {
     _memory_usage -= _upserts[segment_id] ? _upserts[segment_id]->memory_usage() : 0;
     _upserts[segment_id].reset();
@@ -1217,7 +976,6 @@ Status RowsetUpdateState::prepare(const RowsetUpdateStateParams& params) {
     if (_upserts.size() != _rowset_ptr->num_segments()) {
         TRY_CATCH_BAD_ALLOC({
             _upserts.resize(_rowset_ptr->num_segments());
-            _base_versions.resize(_rowset_ptr->num_segments());
             _partial_update_states.resize(_rowset_ptr->num_segments());
             _auto_increment_partial_update_states.resize(_rowset_ptr->num_segments());
             _auto_increment_delete_pks.resize(_rowset_ptr->num_segments());

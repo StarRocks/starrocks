@@ -14,8 +14,13 @@
 
 package com.starrocks.planner;
 
+import com.starrocks.catalog.LocalTablet;
+import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.Tablet;
 import com.starrocks.common.FeConstants;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TCacheParam;
 import com.starrocks.utframe.StarRocksAssert;
@@ -24,6 +29,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -111,4 +119,27 @@ public class QueryCacheJoinPredicateCseTest {
                 "two hash joins whose predicate CSE differs must not share a cache key");
     }
 
+    @Test
+    public void testTabletsOfTheBuildSideArePartOfTheDigest() throws Exception {
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(ctx.getDatabase(), "c2t");
+        Partition partition = table.getPartitions().iterator().next();
+        List<Tablet> tablets = partition.getDefaultPhysicalPartition().getLatestBaseIndex().getTablets();
+        String buildSide = "join c2t partition(" + partition.getName() + ")";
+        String on = " b on b.ts > a.ts group by a.c1";
+        byte[] whole = digestOf(AGG + buildSide + on);
+        List<String> clauses = List.of(
+                " tablet(" + tablets.get(0).getId() + ")",
+                " tablet(" + tablets.get(1).getId() + ")",
+                " replica(" + ((LocalTablet) tablets.get(2)).getImmutableReplicas().get(0).getId() + ")");
+        List<byte[]> digests = new ArrayList<>(List.of(whole));
+        for (String clause : clauses) {
+            byte[] digest = digestOf(AGG + buildSide + clause + on);
+            for (byte[] other : digests) {
+                Assertions.assertFalse(Arrays.equals(other, digest), clause);
+            }
+            digests.add(digest);
+        }
+        Assertions.assertArrayEquals(whole, digestOf(AGG + buildSide + on));
+    }
 }

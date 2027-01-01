@@ -33,11 +33,13 @@ public final class ProtoInstanceAssertions {
             Map.entry("DistributionInfoPB", List.of("hash", "random", "")),
             Map.entry("FunctionPB", List.of(
                     "scalar", "aggregate", "table", "sql")),
+            Map.entry("LoadJobPB", List.of("broker", "spark", "insert")),
             Map.entry("PartitionInfoPB", List.of("", "range", "list", "expression_range", "expression_range_v2")),
             Map.entry("RecyclePartitionInfoPB", List.of("range", "range", "", "", "", "")),
             Map.entry("ResourcePB", List.of(
                     "spark_resource", "hive_resource", "iceberg_resource", "hudi_resource", "odbc_catalog_resource",
                     "jdbc_resource")),
+            Map.entry("RoutineLoadJobPB", List.of("kafka", "pulsar")),
             Map.entry("RoutineLoadProgressPB", List.of("kafka_progress", "pulsar_progress")),
             Map.entry("TablePB", List.of("mysql", "olap", "external_olap", "view", "es", "hive", "iceberg", "hudi", "jdbc",
                     "materialized_view", "lake", "file", "lake_materialized_view")),

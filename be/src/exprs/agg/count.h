@@ -135,6 +135,18 @@ public:
         column->get_data().assign(chunk_size, 1);
     }
 
+    // A skipped row counts nothing: merge() adds the intermediate count whatever its NULL flag.
+    void convert_to_serialize_format_selectively(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                                 NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
+        convert_to_serialize_format(ctx, src, chunk_size, dst);
+        auto& counts = down_cast<Int64Column*>(ColumnHelper::get_data_column(dst.get()))->get_data();
+        int64_t* __restrict tail = counts.data() + counts.size() - chunk_size;
+        const uint8_t* __restrict skipped_data = skipped->get_data().data();
+        for (size_t i = 0; i < chunk_size; ++i) {
+            tail[i] = skipped_data[i] ? 0 : tail[i];
+        }
+    }
+
     void batch_finalize_with_selection(FunctionContext* ctx, size_t chunk_size, const Buffer<AggDataPtr>& agg_states,
                                        size_t state_offset, Column* to, const Filter& selection) const override {
         DCHECK(to->is_numeric());
@@ -348,6 +360,18 @@ public:
             }
         } else {
             column->get_data().assign(chunk_size, 1);
+        }
+    }
+
+    // A skipped row counts nothing: merge() adds the intermediate count whatever its NULL flag.
+    void convert_to_serialize_format_selectively(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+                                                 NullColumn::MutablePtr skipped, MutableColumnPtr& dst) const override {
+        convert_to_serialize_format(ctx, src, chunk_size, dst);
+        auto& counts = down_cast<Int64Column*>(ColumnHelper::get_data_column(dst.get()))->get_data();
+        int64_t* __restrict tail = counts.data() + counts.size() - chunk_size;
+        const uint8_t* __restrict skipped_data = skipped->get_data().data();
+        for (size_t i = 0; i < chunk_size; ++i) {
+            tail[i] = skipped_data[i] ? 0 : tail[i];
         }
     }
 

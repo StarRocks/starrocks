@@ -16,6 +16,7 @@
 
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "column/vectorized_fwd.h"
 #include "common/object_pool.h"
@@ -151,6 +152,8 @@ public:
     void reset(const HashTableParam& param) override;
 
     Status do_append_chunk(RuntimeState* state, const ChunkPtr& chunk) override;
+    // See JoinHashTable::append_by_column().
+    Status append_by_column(std::vector<JoinHashTable::BuildRows> sources);
 
     Status build(RuntimeState* state) override;
 

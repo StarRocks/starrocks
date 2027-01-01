@@ -453,6 +453,10 @@ public class AST2SQLVisitor extends AST2StringVisitor {
             }
         }
 
+        // Without these, a view would store a definition that reads the whole table.
+        sqlBuilder.append(idListClause("TABLET", node.getTabletIds()));
+        sqlBuilder.append(idListClause("REPLICA", node.getReplicaIds()));
+
         for (TableRelation.TableHint hint : CollectionUtils.emptyIfNull(node.getTableHints())) {
             sqlBuilder.append(" [");
             sqlBuilder.append(hint.name());
@@ -469,6 +473,13 @@ public class AST2SQLVisitor extends AST2StringVisitor {
             sqlBuilder.append("`").append(node.getAlias().getTbl()).append("`");
         }
         return sqlBuilder.toString();
+    }
+
+    private static String idListClause(String keyword, List<Long> ids) {
+        if (CollectionUtils.isEmpty(ids)) {
+            return "";
+        }
+        return " " + keyword + " (" + ids.stream().map(String::valueOf).collect(Collectors.joining(", ")) + ")";
     }
 
     @Override

@@ -32,11 +32,11 @@ Brief notes on helper scripts in this directory.
 
 ## Optional Kudu catalog build
 
-Kudu support is enabled by default. Use the same setting for FE and BE:
+Kudu support is disabled by default. Use the same setting for FE and BE:
 
 ```bash
-./build.sh --fe --be -j 20 --without-connector-kudu
 ./build.sh --fe --be -j 20 --with-connector-kudu
+./build.sh --fe --be -j 20 --without-connector-kudu
 ```
 
 Disabling Kudu leaves the client available for FE compilation but excludes it
@@ -47,7 +47,7 @@ continue to serve other table formats. Kudu tables reached through Hive or
 unified catalogs and Kudu scan ranges sent to BE report the same limitation.
 
 For BE unit tests, `run-be-ut.sh` accepts the same two flags. Direct CMake builds
-can set `-DWITH_CONNECTOR_KUDU=OFF` (default `ON`).
+can set `-DWITH_CONNECTOR_KUDU=ON` (default `OFF`).
 
 FE Kudu table, operator, optimizer, and planner classes still compile into the
 FE package's `fe-core` JAR. Metadata access rejects Kudu queries when the client is

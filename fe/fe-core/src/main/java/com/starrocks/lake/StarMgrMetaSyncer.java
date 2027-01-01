@@ -19,6 +19,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.staros.client.StarClientException;
+import com.staros.proto.PlacementPolicy;
 import com.staros.proto.ShardGroupInfo;
 import com.staros.proto.ShardInfo;
 import com.staros.proto.StatusCode;
@@ -29,6 +30,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
@@ -54,6 +56,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -74,6 +77,10 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
     private static final LongCounterMetric SHARD_DELETE_COUNTER = new LongCounterMetric(
             "starmgr_meta_sync_shard_deletion_total", Metric.MetricUnit.NOUNIT,
             "The total number of shards deleted by StarMgrMetaSyncer");
+
+    private static final LongCounterMetric REGISTERED_SHARD_KEPT_COUNTER = new LongCounterMetric(
+            "starmgr_meta_sync_registered_shard_kept_total", Metric.MetricUnit.NOUNIT,
+            "The number of times StarMgrMetaSyncer kept a shard that no index holds because its tablet is still registered");
 
     private static final DoubleCounterMetric META_SYNC_PROCESS_TIME_COST_TOTAL = new DoubleCounterMetric(
             "starmgr_meta_sync_process_time_total", Metric.MetricUnit.SECONDS,
@@ -96,12 +103,17 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             // register metrics
             MetricRepo.addMetric(SHARD_GROUP_DELETE_COUNTER);
             MetricRepo.addMetric(SHARD_DELETE_COUNTER);
+            MetricRepo.addMetric(REGISTERED_SHARD_KEPT_COUNTER);
             MetricRepo.addMetric(META_SYNC_PROCESS_TIME_COST_TOTAL);
         }
     }
 
+    /**
+     * Get the shard groups FE references, and add the physical partitions which reference them to
+     * |physicalPartitionIds|.
+     */
     @VisibleForTesting
-    Set<Long> getAllPartitionShardGroupId() {
+    Set<Long> getAllPartitionShardGroupId(Set<Long> physicalPartitionIds) {
         HashSet<Long> groupIds = new HashSet<>();
         long startMs = System.currentTimeMillis();
         List<Long> dbIds = GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIdsIncludeRecycleBin();
@@ -141,8 +153,11 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                             .getAllPartitionsIncludeRecycleBin((OlapTable) table)
                             .stream()
                             .map(Partition::getSubPartitions)
-                            .flatMap(p -> p.stream().map(PhysicalPartition::getShardGroupIds))
-                            .forEach(groupIds::addAll);
+                            .flatMap(Collection::stream)
+                            .forEach(p -> {
+                                physicalPartitionIds.add(p.getId());
+                                groupIds.addAll(p.getShardGroupIds());
+                            });
                 } finally {
                     locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
                 }
@@ -164,11 +179,13 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
     // |isRangeDistribution| tells BE these tablets share physical files with the tablets a reshard
     // produced, so it must not delete their data files. BE can otherwise only infer that from a dropped
     // tablet's own metadata, which vacuum removes -- and then it deleted files a split child still read.
-    public static void dropTabletAndDeleteShard(ComputeResource computeResource,
-                                                List<Long> shardIds, StarOSAgent starOSAgent,
-                                                boolean isFileBundling, boolean isRangeDistribution) {
+    //
+    // Returns the shards deleted from StarMgr. The others stay there, so that the caller can try them again.
+    public static Set<Long> dropTabletAndDeleteShard(ComputeResource computeResource,
+                                                     List<Long> shardIds, StarOSAgent starOSAgent,
+                                                     boolean isFileBundling, boolean isRangeDistribution) {
         if (shardIds.isEmpty()) {
-            return;
+            return Set.of();
         }
         Preconditions.checkNotNull(starOSAgent);
         Map<Long, Set<Long>> shardIdsByBeMap = new HashMap<>();
@@ -299,8 +316,10 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                 SHARD_DELETE_COUNTER.increase((long) shardToDelete.size());
             } catch (DdlException e) {
                 LOG.info("Failed to delete shard: {} from starMgr, error: {}", shardToDelete, e.getMessage());
+                return Set.of();
             }
         }
+        return shardToDelete;
     }
 
     private boolean isSafeToDelete(long shardGroupId, ShardGroupInfo shardInfo) {
@@ -358,9 +377,15 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
         // Take this timestamp as reference, all ShardGroups created after this timestamp will be safe for sure.
         long creationExpireTime = System.currentTimeMillis() - Config.shard_group_clean_threshold_sec * 1000L;
 
+        // A table being restored has shard groups but is not in the catalog yet. Get these tables before collecting
+        // the shard groups from the catalog, so a table that is registered in between is in at least one of them.
+        Set<String> restoringTableKeys = GlobalStateMgr.getCurrentState().getClusterSnapshotMgr().getRestoringTableIds()
+                .stream().map(String::valueOf).collect(Collectors.toSet());
+
         // Keep in mind that the collected shardGroupId may not be complete, all the subsequent operations
         // should tolerate inaccuracies in the list.
-        Set<Long> groupIdFe = getAllPartitionShardGroupId();
+        Set<Long> partitionIdFe = new HashSet<>();
+        Set<Long> groupIdFe = getAllPartitionShardGroupId(partitionIdFe);
         if (groupIdFe.size() > 100) {
             // Be a gentleman, avoid printing a long lists in log line.
             LOG.debug("There are {} elements in groupIdFe, the first 100 elements in groupIdFe is {}", groupIdFe.size(),
@@ -369,6 +394,10 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             LOG.debug("groupIdFe is {}", groupIdFe);
         }
 
+        // The groups of one partition can be on different pages, and they must be cleaned together (see
+        // cleanShardGroupsOfTable), so finish the listing before cleaning anything.
+        Map<String, List<ShardGroupInfo>> expiredGroups = new HashMap<>();
+        Map<String, List<ShardGroupInfo>> retainedGroups = new HashMap<>();
         long nextShardGroupId = 0;
         do {
             StarOSAgent.ListShardGroupResult result;
@@ -377,74 +406,157 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                 nextShardGroupId = result.nextShardGroupId();
             } catch (DdlException exception) {
                 LOG.info("Fail to list shardgroup from starmgr: {}. Abort the clean up", exception.getMessage());
-                break;
+                return;
             }
 
-            Map<Long, ShardGroupInfo> diffGroupInfoMap = new HashMap<>();
-            result.shardGroupInfos().stream()
-                    .filter(x -> x.getGroupId() != 0)
-                    .filter(x -> !groupIdFe.contains(x.getGroupId()))
-                    .forEach(x -> diffGroupInfoMap.put(x.getGroupId(), x));
-
-            for (Map.Entry<Long, ShardGroupInfo> entry : diffGroupInfoMap.entrySet()) {
-                long shardGroupId = entry.getKey();
-                ShardGroupInfo shardGroupInfo = entry.getValue();
-                if (!isSafeToDelete(shardGroupId, shardGroupInfo)) {
+            for (ShardGroupInfo groupInfo : result.shardGroupInfos()) {
+                long shardGroupId = groupInfo.getGroupId();
+                if (shardGroupId == 0 || groupIdFe.contains(shardGroupId)) {
                     continue;
                 }
-
-                long createTimeTs = Long.parseLong(shardGroupInfo.getPropertiesOrDefault("createTime", "0"));
+                long createTimeTs = Long.parseLong(groupInfo.getPropertiesOrDefault("createTime", "0"));
                 if (createTimeTs == 0) {
+                    // It never expires, so the other groups of its partition do not wait for it.
                     LOG.debug("Can't parse createTime from shardGroup:{} properties, ignore it for now.", shardGroupId);
                     continue;
                 }
-
-                if (createTimeTs < creationExpireTime) {
-                    ComputeResource computeResourceLocal = computeResource;
-                    try {
-                        long tableId = Long.parseLong(shardGroupInfo.getLabels().get("tableId"));
-                        computeResourceLocal = GlobalStateMgr.getCurrentState().getWarehouseMgr()
-                                .getBackgroundComputeResource(tableId);
-                    } catch (Exception e) {
-                        LOG.debug("can not get background compute resource, {}", e.getMessage());
-                        // continue, default compute resource is already set
-                    }
-                    if (cleanOneGroup(computeResourceLocal, shardGroupId, starOSAgent)) {
-                        // clear the empty shard group immediately
-                        starOSAgent.deleteShardGroup(Collections.singletonList(shardGroupId));
-                        SHARD_GROUP_DELETE_COUNTER.increase(1L);
-                    }
+                // A group without the label belongs to no table, handle it alone.
+                String tableKey = groupInfo.getLabelsOrDefault("tableId", "group-" + shardGroupId);
+                if (restoringTableKeys.contains(tableKey)) {
+                    LOG.debug("skip shard group {} of table {} which is being restored", shardGroupId, tableKey);
+                    continue;
                 }
+                boolean expired = createTimeTs < creationExpireTime && isSafeToDelete(shardGroupId, groupInfo);
+                (expired ? expiredGroups : retainedGroups).computeIfAbsent(tableKey, k -> new ArrayList<>())
+                        .add(groupInfo);
             }
         } while (nextShardGroupId != 0);
+
+        for (Map.Entry<String, List<ShardGroupInfo>> entry : expiredGroups.entrySet()) {
+            ComputeResource computeResourceLocal = computeResource;
+            try {
+                computeResourceLocal = GlobalStateMgr.getCurrentState().getWarehouseMgr()
+                        .getBackgroundComputeResource(Long.parseLong(entry.getKey()));
+            } catch (Exception e) {
+                LOG.debug("can not get background compute resource, {}", e.getMessage());
+                // continue, default compute resource is already set
+            }
+            cleanShardGroupsOfTable(computeResourceLocal, entry.getValue(),
+                    retainedGroups.getOrDefault(entry.getKey(), Collections.emptyList()), partitionIdFe, starOSAgent);
+        }
     }
 
     /**
-     * Clean one shard group, delete all shards in this group from starMgr and FE.
+     * Clean the shard groups of one table that FE no longer references: delete the empty groups, and delete the
+     * shards of the other ones, whose groups are deleted by a later round.
      * If Config.meta_sync_force_delete_shard_meta is true, only delete shard meta from starMgr,
-     * otherwise, delete shard meta and data from FE.
+     * otherwise, delete shard meta and data.
+     *
+     * <p>The tablets of all the indexes of a physical partition share one directory, and with file bundling also the
+     * metadata and data files in it. CN keeps a shared file unless every tablet in it is in the same request, but
+     * still reports success, and then the shards are gone from starMgr and nothing refers to the file anymore. So
+     * once a physical partition is gone from FE, all the tablets of its directory go in one request, and wait
+     * together while one of their groups is retained.
+     *
+     * <p>While the partition is alive, its shared files stay anyway, and the unused indexes may have been dropped at
+     * different versions. CN starts from the newest metadata file that has any tablet of the request, and skips the
+     * tablets that are not in it. So there each group has its own request, and waits for no other group.
+     *
+     * <p>CN handles a single directory per request, whereas a shard group spans all the physical partitions of a
+     * logical partition, so a request never has more than one directory.
      *
      * @param computeResource the compute resource to use for deleting tablets
-     * @param groupId         the shard group id to clean
+     * @param expiredGroups   the shard groups to clean
+     * @param retainedGroups  the other shard groups of the table that FE no longer references, which can't be
+     *                        cleaned yet
+     * @param livePartitionIds the physical partitions FE still references
      * @param starOSAgent     the StarOS agent to interact with StarMgr
-     * @return true if the shard group is empty, false otherwise
      */
     @VisibleForTesting
-    boolean cleanOneGroup(ComputeResource computeResource, long groupId, StarOSAgent starOSAgent) {
-        try {
-            List<Long> shardIds = starOSAgent.listShard(groupId);
-            if (shardIds.isEmpty()) {
-                return true;
+    void cleanShardGroupsOfTable(ComputeResource computeResource, List<ShardGroupInfo> expiredGroups,
+                                 List<ShardGroupInfo> retainedGroups, Set<Long> livePartitionIds,
+                                 StarOSAgent starOSAgent) {
+        long start = System.currentTimeMillis();
+        // The shards of the partitions that are gone, by directory.
+        Map<String, Set<Long>> directoryToShards = new HashMap<>();
+        // One element per shard group and directory of the live partitions.
+        List<Set<Long>> requests = new ArrayList<>();
+        boolean isComplete = true;
+        for (ShardGroupInfo group : expiredGroups) {
+            long groupId = group.getGroupId();
+            try {
+                if (group.getPolicy() == PlacementPolicy.PACK) {
+                    // A PACK group only places shards, and spans partitions and tables. Each of its shards also belongs
+                    // to the SPREAD group of its index, which decides whether the shard is still in use. Its shards are
+                    // not queried, there can be too many for one response, and a failure would block the SPREAD groups.
+                    if (group.getShardIdsCount() == 0) {
+                        // A shard may have joined the group since it was listed, keep the shard.
+                        starOSAgent.deleteShardGroup(Collections.singletonList(groupId), false);
+                        SHARD_GROUP_DELETE_COUNTER.increase(1L);
+                    } else {
+                        LOG.debug("skip PACK shard group {} which still has {} shards", groupId, group.getShardIdsCount());
+                    }
+                    continue;
+                }
+                List<ShardInfo> shards = starOSAgent.listShardInfo(groupId);
+                if (shards.isEmpty()) {
+                    // clear the empty shard group immediately
+                    starOSAgent.deleteShardGroup(Collections.singletonList(groupId));
+                    SHARD_GROUP_DELETE_COUNTER.increase(1L);
+                } else if (Config.meta_sync_force_delete_shard_meta) {
+                    // delete shard from star manager only, not considering tablet data on be/cn
+                    forceDeleteShards(groupId, starOSAgent,
+                            shards.stream().map(ShardInfo::getShardId).collect(Collectors.toList()));
+                } else {
+                    Map<String, Set<Long>> liveDirectoryToShards = new HashMap<>();
+                    for (ShardInfo shard : shards) {
+                        String partitionId = shard.getShardPropertiesMap().get(LakeTablet.PROPERTY_KEY_PARTITION_ID);
+                        boolean isLive = partitionId != null && livePartitionIds.contains(Long.parseLong(partitionId));
+                        (isLive ? liveDirectoryToShards : directoryToShards)
+                                .computeIfAbsent(shard.getFilePath().getFullPath(), k -> new HashSet<>())
+                                .add(shard.getShardId());
+                    }
+                    requests.addAll(liveDirectoryToShards.values());
+                }
+            } catch (Exception e) {
+                LOG.warn("Failed to clean shard group {}, {}", groupId, e.getMessage());
+                isComplete = false;
             }
-            // delete shard from star manager only, not considering tablet data on be/cn
-            if (Config.meta_sync_force_delete_shard_meta) {
-                forceDeleteShards(groupId, starOSAgent, shardIds);
-            } else {
-                // drop meta and data
-                long start = System.currentTimeMillis();
-                // Since the DB and table cannot be determined, the file bundle flag is uniformly set to true, 
-                // allowing a single BE node to complete the tablet deletion. 
-                // Here, even for tables without file bundle enabled, 
+        }
+
+        int numDirectories = directoryToShards.size();
+        for (ShardGroupInfo group : retainedGroups) {
+            if (!isComplete || directoryToShards.isEmpty()) {
+                break;
+            }
+            if (group.getPolicy() == PlacementPolicy.PACK) {
+                continue;
+            }
+            try {
+                for (ShardInfo shard : starOSAgent.listShardInfo(group.getGroupId())) {
+                    directoryToShards.remove(shard.getFilePath().getFullPath());
+                }
+            } catch (Exception e) {
+                LOG.warn("Failed to list the shards of shard group {}, {}", group.getGroupId(), e.getMessage());
+                isComplete = false;
+            }
+        }
+        if (!isComplete) {
+            // The shards of a directory may be incomplete, retry in the next round. The requests of the live
+            // partitions do not depend on the other groups.
+            directoryToShards.clear();
+        }
+        int numDeferred = numDirectories - directoryToShards.size();
+        requests.addAll(directoryToShards.values());
+        if (requests.isEmpty() && numDeferred == 0) {
+            return;
+        }
+
+        for (Set<Long> shardIds : requests) {
+            try {
+                // Since the DB and table cannot be determined, the file bundle flag is uniformly set to true,
+                // allowing a single BE node to complete the tablet deletion.
+                // Here, even for tables without file bundle enabled,
                 // the tablet deletion can still be performed by a single node.
                 //
                 // Not range-distributed as far as this path is concerned, which is also what it did
@@ -454,14 +566,16 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                 // and the parent's leftover shards are reaped by syncTableMetaInternal instead. What
                 // reaches here are groups whose table or partition is gone for good, and refusing to
                 // delete their data would strand it forever -- this is the only path that removes it.
-                dropTabletAndDeleteShard(computeResource, shardIds, starOSAgent, true, false);
-                LOG.debug("delete shards from starMgr and FE, shard group: {}, cost: {} ms",
-                        groupId, (System.currentTimeMillis() - start));
+                dropTabletAndDeleteShard(computeResource, new ArrayList<>(shardIds), starOSAgent, true, false);
+            } catch (Exception e) {
+                LOG.warn("Failed to delete shards {}, {}", shardIds, e.getMessage());
             }
-        } catch (Exception e) {
-            LOG.warn("delete shards from starMgr and FE failed, shard group: {}, {}", groupId, e.getMessage());
         }
-        return false;
+        LOG.info("Cleaned unused shard groups of table {}: requested deletion of {} shards in {} requests, " +
+                        "deferred {} directories whose shard groups can't all be cleaned yet, cost: {} ms",
+                expiredGroups.get(0).getLabelsOrDefault("tableId", ""),
+                requests.stream().mapToInt(Set::size).sum(), requests.size(), numDeferred,
+                System.currentTimeMillis() - start);
     }
 
     private static void forceDeleteShards(long groupId, StarOSAgent starOSAgent, List<Long> shardIds)
@@ -615,11 +729,17 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                                 LOG.debug("skip syncing removed partition {} shard group {}, because it has been removed " +
                                                 "from StarMgr",
                                         physicalPartition.getParentId(), groupId);
+                                // This index's tablets are not subtracted, so the group must not be listed again.
+                                redundantGroupToShards.put(groupId, new HashSet<>());
                                 continue;
                             }
                             throw e;
                         }
                         starmgrShardIdsSet = new HashSet<>(starmgrShardIds);
+                        // Remember the group even once nothing is left of it. Another index can share the group while
+                        // its own shards are already gone from StarMgr (a superseded split parent); listing the group
+                        // again for that index alone would make the live shards of the other indexes look redundant.
+                        redundantGroupToShards.put(groupId, starmgrShardIdsSet);
                     }
 
                     for (Tablet tablet : materializedIndex.getTablets()) {
@@ -636,11 +756,6 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                                     physicalPartition.getId(), groupId);
                     if (indexInSnapshot || shardGroupInSnapshot) {
                         snapshotProtectedShardGroups.add(groupId);
-                        continue;
-                    }
-                    // collect shard in starmgr but not in fe
-                    if (!starmgrShardIdsSet.isEmpty()) {
-                        redundantGroupToShards.put(materializedIndex.getShardGroupId(), starmgrShardIdsSet);
                     }
                 }
             } finally {
@@ -648,31 +763,51 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             }
         }
 
+        // what remains is in starmgr but not on any index in fe
         redundantGroupToShards.keySet().removeAll(snapshotProtectedShardGroups);
+        redundantGroupToShards.values().removeIf(Set::isEmpty);
+        redundantGroupToShards.entrySet().removeIf(entry -> hasRegisteredTablet(table, entry.getKey(), entry.getValue()));
 
-        // try to delete data, if fail, still delete redundant shard meta in starmgr
-        Set<Long> shardToDelete = new HashSet<>();
-        for (Map.Entry<Long, Set<Long>> entry : redundantGroupToShards.entrySet()) {
-            if (forceDeleteData) {
+        if (forceDeleteData) {
+            boolean deleted = false;
+            for (Set<Long> shardIds : redundantGroupToShards.values()) {
                 try {
-                    List<Long> shardIds = new ArrayList<>();
-                    shardIds.addAll(entry.getValue());
-                    dropTabletAndDeleteShard(computeResource, shardIds, starOSAgent, table.isFileBundling(),
-                            table.isRangeDistribution());
+                    deleted |= !dropTabletAndDeleteShard(computeResource, new ArrayList<>(shardIds), starOSAgent,
+                            table.isFileBundling(), table.isRangeDistribution()).isEmpty();
                 } catch (Exception e) {
                     // ignore exception
                     LOG.info(e.getMessage());
                 }
             }
-            shardToDelete.addAll(entry.getValue());
+            // A shard whose data is not deleted stays in starmgr for the next round: without it nothing would refer to
+            // the data any more. The config allows to delete it anyway.
+            if (!Config.meta_sync_force_delete_shard_meta) {
+                return deleted;
+            }
         }
 
-        // do final meta delete, regardless whether above tablet deleted or not
+        Set<Long> shardToDelete = new HashSet<>();
+        redundantGroupToShards.values().forEach(shardToDelete::addAll);
         if (!shardToDelete.isEmpty()) {
             starOSAgent.deleteShards(shardToDelete);
             SHARD_DELETE_COUNTER.increase((long) shardToDelete.size());
         }
         return !shardToDelete.isEmpty();
+    }
+
+    // Deleting a shard cannot be undone. A tablet that is still registered may be live, so the comparison that found its
+    // shard redundant cannot be trusted for the rest of the shard group either.
+    private static boolean hasRegisteredTablet(OlapTable table, long groupId, Set<Long> redundantShardIds) {
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        List<Long> registered = redundantShardIds.stream().filter(id -> invertedIndex.getTabletMeta(id) != null).toList();
+        if (registered.isEmpty()) {
+            return false;
+        }
+        LOG.error("Skip deleting {} redundant shards of shard group {} in table {} (id: {}): no index holds them, but {} of "
+                + "their tablets are still registered, e.g. {}", redundantShardIds.size(), groupId, table.getName(),
+                table.getId(), registered.size(), registered.subList(0, Math.min(registered.size(), 10)));
+        REGISTERED_SHARD_KEPT_COUNTER.increase((long) registered.size());
+        return true;
     }
 
     private boolean isShardGroupNotExist(DdlException e) {

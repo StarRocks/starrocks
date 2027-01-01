@@ -2009,30 +2009,30 @@ public class StmtExecutor {
 
     // Handle kill statement.
     private void handleKill(ConnectContext killCtx, boolean killConnection) {
-        try {
-            if (killCtx.hasPendingForwardRequest()) {
-                forwardToLeader();
-                return;
+        Preconditions.checkNotNull(killCtx);
+        if (killCtx.hasPendingForwardRequest()) {
+            if (killConnection) {
+                // The connection is closed below whatever the leader answers, so check the privilege here.
+                checkKillPrivilege(killCtx);
             }
-        } catch (Exception e) {
-            LOG.warn("failed to kill connection", e);
+            try {
+                forwardToLeader();
+                if (!killConnection) {
+                    return;
+                }
+            } catch (Exception e) {
+                LOG.warn("failed to kill connection", e);
+            }
+            // The leader only cancels the forwarded statement, the connection itself belongs to this FE. The leader may
+            // also have answered that it does not know the connection, because the statement has just finished there.
+            context.getState().reset();
         }
 
-        Preconditions.checkNotNull(killCtx);
         if (context == killCtx) {
             // Suicide
             context.setKilled();
         } else {
-            if (!Objects.equals(killCtx.getQualifiedUser(), context.getQualifiedUser())) {
-                try {
-                    Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
-                } catch (AccessDeniedException e) {
-                    AccessDeniedException.reportAccessDenied(
-                            InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
-                            context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
-                            PrivilegeType.OPERATE.name(), ObjectType.SYSTEM.name(), null);
-                }
-            }
+            checkKillPrivilege(killCtx);
             if (!killConnection) {
                 // Expose a structured cancellation signal for query-level kill.
                 killCtx.getState().setErrorCode(ErrorCode.ERR_QUERY_INTERRUPTED);
@@ -2040,6 +2040,20 @@ public class StmtExecutor {
             killCtx.kill(killConnection, "killed manually: " + originStmt.getOrigStmt());
         }
         context.getState().setOk();
+    }
+
+    private void checkKillPrivilege(ConnectContext killCtx) {
+        if (Objects.equals(killCtx.getQualifiedUser(), context.getQualifiedUser())) {
+            return;
+        }
+        try {
+            Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
+        } catch (AccessDeniedException e) {
+            AccessDeniedException.reportAccessDenied(
+                    InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
+                    context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
+                    PrivilegeType.OPERATE.name(), ObjectType.SYSTEM.name(), null);
+        }
     }
 
     // Handle kill running query statement.

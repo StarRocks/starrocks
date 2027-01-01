@@ -168,8 +168,8 @@ public class CompactionScheduler extends Daemon {
                     // finished — the best-effort abort RPC may have been lost. Abort the transaction here so a
                     // waiter does not block on the still-running compaction. getResult() is re-read after the
                     // isAborted() check because the task may have finished since taskResult was first sampled;
-                    // if so this branch is skipped and the next cycle commits/fails it normally (an
-                    // ALL_SUCCESS aborted job must still commit and cross-publish, not be discarded). This
+                    // if so this branch is skipped and the next cycle commits/fails it normally (committing an
+                    // ALL_SUCCESS aborted job only saves its work, discarding it would be safe too). This
                     // abort runs on the scheduler thread — the same thread that commits compaction txns — so
                     // it adds no new commit-vs-abort interleaving. The BE/CN task output is orphaned and
                     // reclaimed by vacuum.

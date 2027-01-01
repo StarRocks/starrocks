@@ -1566,7 +1566,12 @@ public class GlobalStateMgr {
         startAllNodeTypeDaemonThreads();
         insertOverwriteJobMgr.cancelRunningJobs();
 
-        MetricRepo.init();
+        if (!MetricRepo.hasInit) {
+            MetricRepo.init();
+        }
+        // Rebuild backend/CN tablet metrics from the latest replayed metadata
+        // (e.g. when MetricRepo.init() already ran as a follower or concurrently).
+        MetricRepo.generateBackendsTabletMetrics();
 
         isReady.set(true);
 
@@ -1769,7 +1774,8 @@ public class GlobalStateMgr {
     }
 
     // start all daemon threads only running on Master
-    private void startLeaderOnlyDaemonThreads() {
+    @VisibleForTesting
+    void startLeaderOnlyDaemonThreads() {
         if (RunMode.isSharedDataMode()) {
             // register service to starMgr
             if (!getStarOSAgent().registerAndBootstrapService()) {
@@ -2032,7 +2038,8 @@ public class GlobalStateMgr {
     }
 
     // start threads that should run on all FE
-    private void startAllNodeTypeDaemonThreads() {
+    @VisibleForTesting
+    void startAllNodeTypeDaemonThreads() {
         if (!checkpointWorkerStarted) {
             checkpointWorker = new GlobalStateCheckpointWorker(journal);
             // set "checkpointThreadId" before the checkpoint thread start, because the thread

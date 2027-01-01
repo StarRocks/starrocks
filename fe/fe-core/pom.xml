@@ -44,8 +44,8 @@ under the License.
         <protobuf-maven-plugin.version>0.6.1</protobuf-maven-plugin.version>
         <os-maven-plugin.version>1.7.1</os-maven-plugin.version>
         <python>python</python>
-        <!-- Use provided to compile Kudu code without shipping kudu-client at runtime. -->
-        <kudu.dependency.scope>compile</kudu.dependency.scope>
+        <!-- provided compiles Kudu code without shipping kudu-client; use compile to ship it. -->
+        <kudu.dependency.scope>provided</kudu.dependency.scope>
         
         <!-- async-profiler in UT -->
         <async.profiler.enabled>${env.ASYNC_PROFILER_ENABLED:-false}</async.profiler.enabled>

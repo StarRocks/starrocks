@@ -19,6 +19,8 @@ products: [oss, enterprise, cloud, anywhere]
 
 更新表可以视为聚合表的特殊情况，value 列指定的聚合函数为 REPLACE，返回具有相同唯一键的一组数据中的最新数据。
 
+启用原生 GEO 实验功能后，标量 `GEOGRAPHY` 和 `GEOMETRY` 值列隐式使用 `REPLACE`。新值为 SQL `NULL` 或空几何对象时，也会替换之前的值。请参见 [CREATE TABLE](../../sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE.md#实验性原生-geo-列)。
+
 数据分批次多次导入至更新表，每一批次数据分配一个版本号，因此同一唯一键的数据可能有多个版本，查询时返回版本最新（即版本号最大）的数据。
 
 例如下表中，`ID` 是唯一键，`value` 是指标列，`_version` 是 StarRocks 内部的版本号。其中，`ID` 为 1 的数据有两个导入批次，版本号分别为 `1` 和 `2`；`ID` 为 `2` 的数据有三个导入批次，版本号分别为 `3`、`4`、`5`。

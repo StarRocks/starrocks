@@ -40,6 +40,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class StarRocksMetricRegistry {
@@ -65,5 +66,14 @@ public class StarRocksMetricRegistry {
 
     public synchronized void removeMetrics(String name) {
         metrics.removeIf(m -> m.getName().equals(name));
+    }
+
+    public synchronized void replaceMetrics(Set<String> namesToRemove, Collection<? extends Metric> newMetrics) {
+        if (namesToRemove != null && !namesToRemove.isEmpty()) {
+            metrics.removeIf(m -> namesToRemove.contains(m.getName()));
+        }
+        if (newMetrics != null && !newMetrics.isEmpty()) {
+            metrics.addAll(newMetrics);
+        }
     }
 }

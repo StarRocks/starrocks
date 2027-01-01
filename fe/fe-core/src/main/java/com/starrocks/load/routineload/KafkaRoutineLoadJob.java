@@ -68,6 +68,11 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.Load;
 import com.starrocks.metric.RoutineLoadLagTimeMetricMgr;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.KafkaPartitionOffsetsPB;
+import com.starrocks.persist.proto.KafkaRoutineLoadJobPB;
+import com.starrocks.persist.proto.RoutineLoadJobPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
@@ -1334,5 +1339,83 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     protected Long getKafkaDefaultOffSet() {
         return kafkaDefaultOffSet;
+    }
+
+    private KafkaRoutineLoadJobPB toSourceProto() {
+        KafkaRoutineLoadJobPB.Builder builder = KafkaRoutineLoadJobPB.newBuilder();
+        if (brokerList != null) {
+            builder.setBrokerList(brokerList);
+        }
+        if (topic != null) {
+            builder.setTopic(topic);
+        }
+        if (customKafkaPartitions != null) {
+            builder.setCustomKafkaPartitions(ProtoLists.int32List(customKafkaPartitions));
+        }
+        if (currentKafkaPartitions != null) {
+            builder.setCurrentKafkaPartitions(ProtoLists.int32List(currentKafkaPartitions));
+        }
+        if (customProperties != null) {
+            builder.setCustomProperties(ProtoMaps.toStringMapProto(customProperties));
+        }
+        if (confluentSchemaRegistryUrl != null) {
+            builder.setConfluentSchemaRegistryUrl(confluentSchemaRegistryUrl);
+        }
+        if (customeKafkaPartitionOffsets != null) {
+            KafkaPartitionOffsetsPB.Builder offsets = KafkaPartitionOffsetsPB.newBuilder();
+            for (Pair<Integer, Long> pair : customeKafkaPartitionOffsets) {
+                if (pair != null) {
+                    KafkaPartitionOffsetsPB.Entry.Builder entry = KafkaPartitionOffsetsPB.Entry.newBuilder();
+                    if (pair.first != null) {
+                        entry.setPartition(pair.first);
+                    }
+                    if (pair.second != null) {
+                        entry.setOffset(pair.second);
+                    }
+                    offsets.addValues(entry);
+                }
+            }
+            builder.setCustomeKafkaPartitionOffsets(offsets);
+        }
+        return builder.build();
+    }
+
+    private void fillSourceFromProto(KafkaRoutineLoadJobPB pb) {
+        if (pb.hasBrokerList()) {
+            brokerList = pb.getBrokerList();
+        }
+        if (pb.hasTopic()) {
+            topic = pb.getTopic();
+        }
+        if (pb.hasCustomKafkaPartitions()) {
+            customKafkaPartitions = new ArrayList<>(pb.getCustomKafkaPartitions().getValuesList());
+        }
+        if (pb.hasCurrentKafkaPartitions()) {
+            currentKafkaPartitions = new ArrayList<>(pb.getCurrentKafkaPartitions().getValuesList());
+        }
+        if (pb.hasCustomProperties()) {
+            customProperties = new HashMap<>(pb.getCustomProperties().getValuesMap());
+        }
+        if (pb.hasConfluentSchemaRegistryUrl()) {
+            confluentSchemaRegistryUrl = pb.getConfluentSchemaRegistryUrl();
+        }
+        if (pb.hasCustomeKafkaPartitionOffsets()) {
+            customeKafkaPartitionOffsets = new ArrayList<>();
+            for (KafkaPartitionOffsetsPB.Entry pair : pb.getCustomeKafkaPartitionOffsets().getValuesList()) {
+                Preconditions.checkArgument(pair.hasPartition() && pair.hasOffset(),
+                        "Incomplete partition offset for Kafka routine load job %s", id);
+                customeKafkaPartitionOffsets.add(Pair.create(pair.getPartition(), pair.getOffset()));
+            }
+        }
+    }
+
+    @Override
+    protected void fillProtoVariant(RoutineLoadJobPB.Builder builder) {
+        builder.setKind(RoutineLoadJobPB.Kind.KAFKA_ROUTINE_LOAD_JOB).setKafka(toSourceProto());
+    }
+
+    @Override
+    protected void fillFromVariantProto(RoutineLoadJobPB pb) {
+        fillSourceFromProto(pb.getKafka());
     }
 }

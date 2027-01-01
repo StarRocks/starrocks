@@ -1831,7 +1831,9 @@ under the License.
                  resolves to the banned 9.4.58 (see the ban-vulnerable-dependencies enforcer rule
                  below: jetty-client/security/http are CVE-2026-10050 / CVE-2026-2332). Solr audit
                  uses the Apache HttpClient path (HttpClientUtil / LBHttpSolrClient), not the Jetty
-                 HTTP/2 client, so excluding all of org.eclipse.jetty is runtime-safe. -->
+                 HTTP/2 client, so excluding all of org.eclipse.jetty is runtime-safe, except that
+                 Ranger's SolrAuditDestination (xasecure.audit.destination.solr) always loads the
+                 Jetty-based Krb5HttpClientBuilder; the FE uses JettyFreeSolrAuditDestination for it. -->
             <dependency>
                 <groupId>org.apache.ranger</groupId>
                 <artifactId>ranger-audit-dest-solr</artifactId>

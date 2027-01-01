@@ -40,9 +40,10 @@ ALTER TABLE cf_base DROP COLUMN v;
 function: wait_alter_table_finish()
 ALTER TABLE cf_base ADD COLUMN v bigint;
 function: wait_alter_table_finish()
+-- Counted before the activation: it refreshes the view at once, and as cf_base does not change, the later runs are SKIPPED.
+[UC]OK_RUNS=SELECT COUNT(*) FROM information_schema.task_runs WHERE TASK_NAME = '${TASK_NAME}' AND STATE = 'SUCCESS';
 ALTER MATERIALIZED VIEW mv_cf ACTIVE;
 SELECT IS_ACTIVE FROM information_schema.materialized_views WHERE TABLE_SCHEMA = 'db_${uuid0}' AND TABLE_NAME = 'mv_cf';
-[UC]OK_RUNS=SELECT COUNT(*) FROM information_schema.task_runs WHERE TASK_NAME = '${TASK_NAME}' AND STATE = 'SUCCESS';
 LOOP {
   PROPERTY: {"timeout": 120, "interval": 2, "desc": "the schedule refreshes the view again"}
   result=SELECT COUNT(*) FROM information_schema.task_runs WHERE TASK_NAME = '${TASK_NAME}' AND STATE = 'SUCCESS';

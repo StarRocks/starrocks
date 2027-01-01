@@ -17,9 +17,12 @@ package com.starrocks.sql.plan;
 import com.starrocks.common.FeConstants;
 import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
     private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
@@ -699,6 +702,50 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         assertContains(plan, "ColumnAccessPath: [/st1/s1]");
     }
 
+    // Whether the plan computes the expression only in an input of the outer join. The plan prints the nodes top down, and
+    // "|----" starts the first input.
+    private static boolean isOnlyBelowOuterJoin(String plan, String expr) {
+        Assertions.assertTrue(plan.contains(expr), plan);
+        return plan.indexOf(expr) > startOfJoinInputs(plan);
+    }
+
+    private static int startOfJoinInputs(String plan) {
+        int join = plan.indexOf("OUTER JOIN");
+        Assertions.assertTrue(join >= 0, plan);
+        return plan.indexOf("|----", join);
+    }
+
+    @Test
+    public void testExpressionNotNullOnNullRowStaysAboveOuterJoin() throws Exception {
+        // an unmatched row has a NULL v2, and array_position([10, 20], NULL) is 0
+        for (String expr : List.of("array_position([10,20], ", "array_contains([10,20], ")) {
+            String arg = expr + "x.v2)";
+            for (String sql : List.of(
+                    "select a.v1, " + arg + " from pc0 a left join t0 x on a.v1 = x.v1",
+                    "select a.v1, " + arg + " from t0 x right join pc0 a on a.v1 = x.v1",
+                    "select a.v1, " + arg + " from pc0 a full join t0 x on a.v1 = x.v1",
+                    "select a.v1 from pc0 a left join t0 x on a.v1 = x.v1 where " + arg + " = 0")) {
+                String plan = getFragmentPlan(sql);
+                Assertions.assertFalse(isOnlyBelowOuterJoin(plan, expr), sql + "\n" + plan);
+            }
+        }
+
+        // NULL on such a row, or evaluated before it is made up
+        Assertions.assertTrue(isOnlyBelowOuterJoin(getFragmentPlan(
+                "select a.v1, array_contains(x.a1, 5) from t0 a left join pc0 x on a.v1 = x.v1"), "array_contains("));
+        Assertions.assertTrue(isOnlyBelowOuterJoin(getFragmentPlan("select a.v1, array_join(cast(x.a1 as array<string>), ',', " +
+                "coalesce(cast(x.v1 as string), '-')) from t0 a left join pc0 x on a.v1 = x.v1"), "array_join("));
+        Assertions.assertTrue(isOnlyBelowOuterJoin(getFragmentPlan(
+                "select a.v1, x.map1[1] from t0 a left join pc0 x on a.v1 = x.v1"), "[1]"));
+        Assertions.assertTrue(isOnlyBelowOuterJoin(getFragmentPlan(
+                "select a.v1, array_position([10,20], a.v2) from t0 a left join pc0 x on a.v1 = x.v1"), "array_position("));
+        // used above the join and in its on-predicate
+        String plan = getFragmentPlan("select a.v1, array_position([10,20], x.v2) from pc0 a left join t0 x " +
+                "on a.v1 = array_position([10,20], x.v2)");
+        Assertions.assertFalse(isOnlyBelowOuterJoin(plan, "array_position([10,20], "), plan);
+        Assertions.assertTrue(plan.lastIndexOf("array_position([10,20], ") > startOfJoinInputs(plan), plan);
+    }
+
     @Test
     public void testNoEqualsJoin() throws Exception {
         String sql = "select st2.s2, st4.ss3.s31 from t0" +
@@ -719,8 +766,8 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         String plan = getVerboseExplain(sql);
         assertContains(plan, "  5:NESTLOOP JOIN\n" +
                 "  |  join op: RIGHT OUTER JOIN\n" +
-                "  |  other join predicates: cast([14: expr, INT, true] as BIGINT) + 1 >= [1: v1, BIGINT, true] + 2\n" +
-                "  |  other predicates: [15: expr, INT, true] = 2");
+                "  |  other join predicates: cast([15: expr, INT, true] as BIGINT) + 1 >= [1: v1, BIGINT, true] + 2\n" +
+                "  |  other predicates: [14: expr, INT, true] = 2");
         assertContains(plan, "ColumnAccessPath: [/st1/s2, /st2/s2, /st3/s1, /st4/ss3/s31]");
     }
 

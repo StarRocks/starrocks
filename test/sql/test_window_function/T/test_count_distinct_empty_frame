@@ -1,0 +1,18 @@
+-- name: test_count_distinct_empty_frame
+-- description: count(distinct) over a RANGE frame without non-NULL input returns 0, while sum and avg return NULL.
+set enable_constant_execute_in_fe = false;
+
+SELECT id, count(DISTINCT x) OVER (ORDER BY id RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS c
+FROM (VALUES (1,1), (2,2), (3,2), (4,CAST(NULL AS INT))) t(id,x) ORDER BY id;
+
+SELECT id, count(DISTINCT x) OVER (ORDER BY id RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS c
+FROM (VALUES (1,1), (2,2), (3,2), (4,CAST(NULL AS INT))) t(id,x) ORDER BY id;
+
+SELECT p, id, count(DISTINCT x) OVER (PARTITION BY p ORDER BY id) AS c,
+       sum(DISTINCT x) OVER (PARTITION BY p ORDER BY id) AS s,
+       avg(DISTINCT x) OVER (PARTITION BY p ORDER BY id) AS a
+FROM (VALUES (1,1,CAST(NULL AS INT)), (1,2,2), (2,1,CAST(NULL AS INT)), (2,2,5), (2,3,5)) t(p,id,x)
+ORDER BY p, id;
+
+SELECT id, count(DISTINCT x) OVER (ORDER BY id) + 1 AS c
+FROM (VALUES (1,CAST(NULL AS INT)), (2,2)) t(id,x) ORDER BY id;

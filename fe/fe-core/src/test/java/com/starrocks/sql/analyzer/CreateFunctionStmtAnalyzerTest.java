@@ -22,6 +22,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.util.UDFInternalClassLoader;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.CreateFunctionStmt;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
@@ -2322,5 +2323,79 @@ public class CreateFunctionStmtAnalyzerTest {
         } finally {
             Config.enable_udf = false;
         }
+    }
+
+    private CreateFunctionStmt createWasmStmt(String kind, String properties) {
+        Config.enable_udf = true;
+        String sql = "CREATE " + kind + " FUNCTION ABC.WASM_ADD_ONE(bigint) RETURNS bigint PROPERTIES (" + properties + ")";
+        return (CreateFunctionStmt) com.starrocks.sql.parser.SqlParser.parse(sql, 32).get(0);
+    }
+
+    private static void assertWasmRejected(CreateFunctionStmt stmt, String message) {
+        SemanticException e = assertThrows(SemanticException.class,
+                () -> new CreateFunctionAnalyzer().analyze(stmt, connectContext));
+        Assertions.assertTrue(e.getMessage().contains(message), e.getMessage());
+    }
+
+    @Test
+    public void testWasmUDF() {
+        CreateFunctionStmt stmt = createWasmStmt("",
+                "\"type\" = \"Wasm\", \"symbol\" = \"add_one\", \"file\" = \"http://a/udf.wasm\"");
+        new CreateFunctionAnalyzer().analyze(stmt, connectContext);
+        ScalarFunction fn = (ScalarFunction) stmt.getFunction();
+        Assertions.assertEquals(TFunctionBinaryType.WASM, fn.getBinaryType());
+        Assertions.assertEquals("add_one", fn.getSymbolName());
+        Assertions.assertEquals("arrow", fn.getInputType());
+        Assertions.assertEquals("http://a/udf.wasm", fn.getLocation().toString());
+        // SHOW CREATE FUNCTION gives back a statement that creates the same function.
+        String sql = fn.toSql(false);
+        Assertions.assertTrue(sql.contains("\"type\" = \"Wasm\""), sql);
+        Assertions.assertTrue(sql.contains("\"input\" = \"arrow\""), sql);
+    }
+
+    @Test
+    public void testWasmUDFStrict() {
+        CreateFunctionStmt stmt = createWasmStmt("", "\"type\" = \"Wasm\", \"symbol\" = \"add_one\", "
+                + "\"file\" = \"http://a/udf.wasm\", \"strict\" = \"true\"");
+        new CreateFunctionAnalyzer().analyze(stmt, connectContext);
+        Assertions.assertTrue(stmt.getFunction().isStrict());
+        String sql = stmt.getFunction().toSql(false);
+        Assertions.assertTrue(sql.contains("\"strict\" = \"true\""), sql);
+    }
+
+    @Test
+    public void testWasmUDFExplicitArrowInput() {
+        CreateFunctionStmt stmt = createWasmStmt("", "\"type\" = \"wasm\", \"symbol\" = \"add_one\", "
+                + "\"file\" = \"http://a/udf.WASM\", \"input\" = \"arrow\"");
+        new CreateFunctionAnalyzer().analyze(stmt, connectContext);
+        Assertions.assertEquals(TFunctionBinaryType.WASM, stmt.getFunction().getBinaryType());
+    }
+
+    @Test
+    public void testWasmUDFRejected() {
+        assertWasmRejected(createWasmStmt("AGGREGATE",
+                        "\"type\" = \"Wasm\", \"symbol\" = \"f\", \"file\" = \"http://a/udf.wasm\""),
+                "can only be scalar");
+        assertWasmRejected(createWasmStmt("TABLE",
+                        "\"type\" = \"Wasm\", \"symbol\" = \"f\", \"file\" = \"http://a/udf.wasm\""),
+                "can only be scalar");
+        assertWasmRejected(createWasmStmt("", "\"type\" = \"Wasm\", \"symbol\" = \"f\""), "No 'file'");
+        assertWasmRejected(createWasmStmt("", "\"type\" = \"Wasm\", \"file\" = \"http://a/udf.wasm\""),
+                "No 'symbol'");
+        assertWasmRejected(createWasmStmt("",
+                        "\"type\" = \"Wasm\", \"symbol\" = \"f\", \"file\" = \"http://a/udf.jar\""),
+                "must end with .wasm");
+        assertWasmRejected(createWasmStmt("", "\"type\" = \"Wasm\", \"symbol\" = \"f\", "
+                        + "\"file\" = \"http://a/udf.wasm\", \"input\" = \"scalar\""),
+                "only support 'input'='arrow'");
+    }
+
+    @Test
+    public void testWasmUDFInlineRejected() {
+        Config.enable_udf = true;
+        String sql = "CREATE FUNCTION ABC.WASM_INLINE(bigint) RETURNS bigint "
+                + "PROPERTIES (\"type\" = \"Wasm\", \"symbol\" = \"f\", \"file\" = \"inline\") AS $$ x $$";
+        CreateFunctionStmt stmt = (CreateFunctionStmt) com.starrocks.sql.parser.SqlParser.parse(sql, 32).get(0);
+        assertWasmRejected(stmt, "cannot be inline");
     }
 }

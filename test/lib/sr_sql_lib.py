@@ -962,6 +962,81 @@ class StarrocksSQLApiLib(object):
             self._observer_session = (catalog, db)
         return self.execute_sql(sql, lib=self.observer_lib)
 
+    def kill_statement_on_observer(self, statement, kill):
+        """Run `statement` on a connection of its own to the observer, kill it from there, and tell what is left.
+
+        `kill` is KILL CONNECTION or KILL QUERY. The KILL is sent once the leader runs the statement; the leader
+        lists it under the id of the connection it was forwarded from. The case must be on the leader.
+        """
+        self.connect_observer()
+        endpoint = self.observer_lib.connector
+        victim = _mysql.connect(host=endpoint.host, port=endpoint.port, user=self.mysql_user,
+                                passwd=self.mysql_password, connect_timeout=10, read_timeout=120)
+        try:
+            victim_id = str(victim.thread_id())
+            outcome = []
+
+            def run():
+                try:
+                    with victim.cursor() as cursor:
+                        cursor.execute(statement)
+                    outcome.append("finished")
+                except Exception as e:
+                    log.info("killed statement: %s" % e)
+                    outcome.append("failed")
+
+            def on_leader(running=False):
+                # An INSERT leaves current_queries for a moment between its planning entry and the entry of its
+                # coordinator; RUNNING is the state of the latter.
+                res = self.execute_sql("show proc '/current_queries'", ori=True)
+                tools.assert_true(res["status"], "cannot list the queries of the leader: %s" % str(res["msg"]))
+                names = [col[0] for col in res["desc"]]
+                conn_idx, state_idx = names.index("ConnectionId"), names.index("ExecState")
+                return any(str(row[conn_idx]) == victim_id and (not running or row[state_idx] == "RUNNING")
+                           for row in res["result"])
+
+            def on_observer():
+                res = self.execute_sql("show processlist", ori=True, lib=self.observer_lib)
+                tools.assert_true(res["status"], "cannot list the connections: %s" % str(res["msg"]))
+                idx = [col[0] for col in res["desc"]].index("Id")
+                return any(str(row[idx]) == victim_id for row in res["result"])
+
+            def wait_until(condition, seconds):
+                # Return what was seen last: asking again may land in that moment and contradict it.
+                deadline = time.time() + seconds
+                while True:
+                    if condition():
+                        return True
+                    if time.time() >= deadline:
+                        return False
+                    time.sleep(0.2)
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            tools.assert_true(wait_until(lambda: on_leader(running=True), 60),
+                              "the leader does not run the statement: %s" % outcome)
+
+            res = self.observer_execute_sql("%s %s" % (kill, victim_id))
+            tools.assert_true(res["status"], "%s failed: %s" % (kill, str(res["msg"])))
+            cancelled = wait_until(lambda: not on_leader(), 30)
+            thread.join(30)
+            tools.assert_false(thread.is_alive(), "the client still waits for the killed statement")
+            if kill.upper() == "KILL CONNECTION":
+                wait_until(lambda: not on_observer(), 10)
+            listed = on_observer()
+            try:
+                with victim.cursor() as cursor:
+                    cursor.execute("select 1")
+                usable = True
+            except _mysql.err.Error:
+                usable = False
+            return "statement: %s, on the leader: %s, connection: %s, %s" % (
+                outcome[0], "cancelled" if cancelled else "running", "listed" if listed else "gone",
+                "usable" if usable else "closed")
+        finally:
+            if victim.open:
+                victim.close()
+
     def observer_session_changed(self, statement):
         """Note that a statement run on the case's connection may have switched its catalog or database."""
         if re.match(r"\s*(use\s|set\s+catalog\b)", statement, re.IGNORECASE):

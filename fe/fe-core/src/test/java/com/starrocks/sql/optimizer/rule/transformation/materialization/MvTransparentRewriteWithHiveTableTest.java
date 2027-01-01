@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.rule.transformation.materialization;
 
 import com.google.common.collect.ImmutableList;
+import com.starrocks.connector.hive.HiveMetaClient;
 import com.starrocks.connector.hive.MockedHiveMetadata;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.sql.plan.PlanTestBase;
@@ -230,5 +231,37 @@ public class MvTransparentRewriteWithHiveTableTest extends MVTestBase {
                 }
             }
         });
+    }
+
+    @Test
+    public void testTransparentRewriteWithOnlyNullPartitionStale() {
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW mv0 PARTITION BY (`l_shipdate`) " +
+                        "DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL " +
+                        "PROPERTIES ('transparent_mv_rewrite_mode' = 'true') " +
+                        "AS SELECT l_orderkey, l_suppkey, l_shipdate FROM hive0.partitioned_db.lineitem_par as a;",
+                () -> {
+                    starRocksAssert.refreshMV("REFRESH MATERIALIZED VIEW mv0 with sync mode");
+                    mockedHiveMetadata.updatePartitions("partitioned_db", "lineitem_par",
+                            ImmutableList.of("l_shipdate=" + HiveMetaClient.PARTITION_NULL_VALUE));
+                    String plan = getFragmentPlan("SELECT * FROM mv0");
+                    PlanTestBase.assertContains(plan, ":UNION", ": mv0", ": lineitem_par", "l_shipdate IS NULL");
+                    PlanTestBase.assertContains(plan, "partitions=1/6");
+                });
+    }
+
+    @Test
+    public void testTransparentRewriteWithListPartitionedMv() {
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW mv0 PARTITION BY (`l_shipdate`, `l_returnflag`) " +
+                        "DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL " +
+                        "PROPERTIES ('transparent_mv_rewrite_mode' = 'true') " +
+                        "AS SELECT l_orderkey, l_shipdate, l_returnflag FROM hive0.partitioned_db.lineitem_mul_par2 as a;",
+                () -> {
+                    starRocksAssert.refreshMV("REFRESH MATERIALIZED VIEW mv0 with sync mode");
+                    mockedHiveMetadata.updatePartitions("partitioned_db", "lineitem_mul_par2",
+                            ImmutableList.of("l_shipdate=1998-01-02/l_returnflag=A"));
+                    String plan = getFragmentPlan("SELECT * FROM mv0");
+                    PlanTestBase.assertContains(plan, ":UNION", ": mv0", "partitions=7/8", ": lineitem_mul_par2",
+                            "l_shipdate = '1998-01-02'", "l_returnflag = 'A'");
+                });
     }
 }

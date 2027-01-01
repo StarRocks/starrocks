@@ -545,9 +545,17 @@ public class StarOSAgent {
     }
 
     public void deleteShardGroup(List<Long> groupIds) {
+        deleteShardGroup(groupIds, true);
+    }
+
+    /**
+     * @param deleteShards whether to also delete the shards that are in the groups by the time StarMgr handles the
+     *                     request, which removes them from their other groups too
+     */
+    public void deleteShardGroup(List<Long> groupIds, boolean deleteShards) {
         prepare();
         try {
-            client.deleteShardGroup(serviceId, groupIds, true);
+            client.deleteShardGroup(serviceId, groupIds, deleteShards);
         } catch (StarClientException e) {
             LOG.warn("Failed to delete shard group. error: {}", e.getMessage());
         }
@@ -931,6 +939,13 @@ public class StarOSAgent {
     }
 
     public List<Long> listShard(long groupId) throws DdlException {
+        return listShardInfo(groupId).stream().map(ShardInfo::getShardId).collect(Collectors.toList());
+    }
+
+    /**
+     * Lists the shards of a shard group, without their replicas.
+     */
+    public List<ShardInfo> listShardInfo(long groupId) throws DdlException {
         prepare();
 
         List<List<ShardInfo>> shardInfo;
@@ -941,7 +956,7 @@ public class StarOSAgent {
             throw new DdlException(
                     String.format("Failed to list shards in group %d. error:%s", groupId, e.getMessage()), e);
         }
-        return shardInfo.get(0).stream().map(ShardInfo::getShardId).collect(Collectors.toList());
+        return shardInfo.get(0);
     }
 
     public void deleteShards(Set<Long> shardIds) throws DdlException {

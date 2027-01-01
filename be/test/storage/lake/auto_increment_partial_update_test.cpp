@@ -13,8 +13,12 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <map>
+#include <optional>
 #include <random>
+#include <string>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
@@ -29,15 +33,20 @@
 #include "common/config_ingest_fwd.h"
 #include "common/logging.h"
 #include "storage/chunk_helper.h"
+#include "storage/datum_variant.h"
 #include "storage/lake/delta_writer.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
+#include "storage/lake/tablet_reshard.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
+#include "storage/lake/transactions.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/tablet_schema.h"
+#include "storage/types.h"
+#include "storage/variant_tuple.h"
 
 namespace starrocks::lake {
 
@@ -255,7 +264,9 @@ public:
     }
 
 protected:
-    constexpr static const char* const kTestDirectory = "test_lake_auto_increment_partial_update";
+    // CI runs the suites of this file in parallel processes, which must not share a directory.
+    inline static const std::string kTestDirectory =
+            "test_lake_auto_increment_partial_update_" + std::to_string(getpid());
     constexpr static const int kChunkSize = 12;
 
     std::shared_ptr<TabletMetadata> _tablet_metadata;
@@ -628,6 +639,265 @@ TEST_F(LakeAutoIncrementPartialUpdateTest, test_partial_segment_stays_out_of_met
 
     // Half the keys are new, so the tablet ends up with 1.5 chunks worth of rows.
     EXPECT_EQ(kChunkSize + kChunkSize / 2, check(version, [](int c0, int c1, int c2) { return c1 > 0; }));
+}
+
+// A SPLIT child is handed its siblings' rows too, and its index can still resolve their keys to a rowset the split
+// pruned away. Publish must not look those locations up, and it did when all of the following held: the table is
+// ordered by a separate sort key (so the segment is read whole and the siblings' rows are masked, not skipped), the
+// load omits the AUTO_INCREMENT column, and it is published in a batch.
+TEST_F(LakeAutoIncrementPartialUpdateTest, test_batch_cross_publish_ignores_pruned_sibling_rows) {
+    constexpr int kOwnedLower = 3;
+    constexpr int kOwnedUpper = 9;
+    constexpr int kOwnedRows = kOwnedUpper - kOwnedLower;
+
+    recreate_schema(1);
+    // This tablet owns the keys [kOwnedLower, kOwnedUpper), and its segments are ordered by c2.
+    auto* schema_pb = _tablet_metadata->mutable_schema();
+    schema_pb->set_id(next_id());
+    schema_pb->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+    schema_pb->add_sort_key_idxes(2);
+    schema_pb->add_sort_key_unique_ids(schema_pb->column(2).unique_id());
+    auto set_bound = [](auto* bound, int value) {
+        VariantTuple tuple;
+        tuple.append(DatumVariant(get_type_info(LogicalType::TYPE_INT), Datum(value)));
+        tuple.to_proto(bound);
+    };
+    auto* range_pb = _tablet_metadata->mutable_range();
+    set_bound(range_pb->mutable_lower_bound(), kOwnedLower);
+    range_pb->set_lower_bound_included(true);
+    set_bound(range_pb->mutable_upper_bound(), kOwnedUpper);
+    range_pb->set_upper_bound_included(false);
+    _tablet_schema = TabletSchema::create(*schema_pb);
+    ASSERT_TRUE(_tablet_schema->has_separate_primary_sort_key());
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    ASSERT_OK(_tablet_mgr->create_schema_file(_tablet_metadata->id(), _tablet_metadata->schema()));
+
+    start_auto_increment_ids();
+    DeferOp clear_sync_point([]() {
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    const auto tablet_id = _tablet_metadata->id();
+
+    // What convert_txn_log_for_splitting leaves behind.
+    auto write_shared = [&](int64_t value_offset) {
+        auto txn_id = write_without_auto_increment_column(value_offset);
+        ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+        auto shared_log = std::make_shared<TxnLog>(*txn_log);
+        auto* rowset = shared_log->mutable_op_write()->mutable_rowset();
+        rowset->mutable_range()->CopyFrom(_tablet_metadata->range());
+        for (auto& segment_meta : *rowset->mutable_segment_metas()) {
+            segment_meta.set_shared(true);
+        }
+        CHECK_OK(_tablet_mgr->put_txn_log(shared_log));
+        return txn_id;
+    };
+
+    // v2 indexes every key, the siblings' included. v3 moves the owned keys to a rowset of their own.
+    ASSERT_OK(publish_single_version(tablet_id, 2, write_without_auto_increment_column(100)).status());
+    std::map<int, int> ids;
+    ASSERT_EQ(kChunkSize, check(2, [&](int c0, int c1, int c2) { return ids.emplace(c0, c1).second; }));
+    ASSERT_OK(publish_single_version(tablet_id, 3, write_shared(200)).status());
+
+    // The first rowset now holds live rows of the siblings only. Prune it as a split does; the index still has their
+    // keys.
+    {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, 3));
+        ASSERT_EQ(2, metadata->rowsets_size());
+        ASSERT_EQ(kOwnedRows, metadata->rowsets(0).num_dels());
+        auto pruned = std::make_shared<TabletMetadata>(*metadata);
+        pruned->mutable_rowsets()->DeleteSubrange(0, 1);
+        ASSERT_OK(_tablet_mgr->put_tablet_metadata(pruned));
+    }
+    ASSERT_EQ(kOwnedRows, check(3, [&](int c0, int c1, int c2) { return c1 == ids[c0] && c2 == c0 + 200; }));
+
+    std::vector<int64_t> txn_ids{write_shared(300), write_shared(400)};
+    ASSERT_OK(batch_publish(tablet_id, 3, 5, txn_ids).status());
+    ASSERT_EQ(kOwnedRows, check(5, [&](int c0, int c1, int c2) {
+                  return c0 >= kOwnedLower && c0 < kOwnedUpper && c1 == ids[c0] && c2 == c0 + 400;
+              }));
+}
+
+// A load that leaves out the AUTO_INCREMENT column writes a candidate id for each of its rows, and publish picks: a new
+// row takes its candidate, a row whose key exists keeps the id it has. When the load was written before a tablet split
+// and is published after it, every child reads its own slice of the segment, so a row's position in the slice is not its
+// position in the file the candidates are read from.
+class LakeAutoIncrementCrossPublishTest : public LakeAutoIncrementPartialUpdateTest {
+public:
+    void SetUp() override {
+        LakeAutoIncrementPartialUpdateTest::SetUp();
+        recreate_schema(1);
+        // Range distribution requires the order-preserving key encoding.
+        _tablet_metadata->mutable_schema()->set_id(next_id());
+        _tablet_metadata->mutable_schema()->set_primary_key_encoding_type(
+                PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+        _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+        _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+        put_tablet(*_tablet_metadata);
+    }
+
+protected:
+    struct Row {
+        int key;
+        int64_t id;
+    };
+
+    void put_tablet(const TabletMetadata& metadata) {
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(metadata));
+        CHECK_OK(_tablet_mgr->create_schema_file(metadata.id(), metadata.schema()));
+    }
+
+    // An empty tablet that owns the keys [lower, upper), as a split leaves it.
+    int64_t create_split_child(std::optional<int> lower, std::optional<int> upper) {
+        TabletMetadata child(*_tablet_metadata);
+        child.set_id(next_id());
+        auto append_bound = [](auto* bound, int value) {
+            DatumVariant variant(get_type_info(LogicalType::TYPE_INT), Datum(value));
+            VariantTuple tuple;
+            tuple.append(variant);
+            tuple.to_proto(bound);
+        };
+        if (lower.has_value()) {
+            append_bound(child.mutable_range()->mutable_lower_bound(), *lower);
+            child.mutable_range()->set_lower_bound_included(true);
+        }
+        if (upper.has_value()) {
+            append_bound(child.mutable_range()->mutable_upper_bound(), *upper);
+            child.mutable_range()->set_upper_bound_included(false);
+        }
+        put_tablet(child);
+        return child.id();
+    }
+
+    int64_t write_rows(int64_t tablet_id, const std::vector<Row>& rows) {
+        auto c0 = Int32Column::create();
+        auto c1 = Int64Column::create();
+        auto c2 = Int64Column::create();
+        for (const auto& row : rows) {
+            c0->append(row.key);
+            c1->append(row.id);
+            c2->append(row.key);
+        }
+        std::vector<SlotDescriptor> slots;
+        slots.emplace_back(0, "c0", TYPE_INT_DESC);
+        slots.emplace_back(1, "c1", TYPE_BIGINT_DESC);
+        slots.emplace_back(2, "c2", TYPE_BIGINT_DESC);
+        std::vector<SlotDescriptor*> slot_pointers;
+        for (auto& slot : slots) {
+            slot_pointers.emplace_back(&slot);
+        }
+        Chunk chunk({std::move(c0), std::move(c1), std::move(c2)}, _slot_cid_map);
+        std::vector<uint32_t> indexes(rows.size());
+        std::iota(indexes.begin(), indexes.end(), 0);
+
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_slot_descriptors(&slot_pointers)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        return txn_id;
+    }
+
+    // A load of |rows| that left out the AUTO_INCREMENT column, whose ids are the candidates. The candidates are staged
+    // rather than allocated by the writer, so that a test can also set the 0 that a writer puts for a key it takes for
+    // an existing one.
+    int64_t write_candidates(int64_t tablet_id, const std::vector<Row>& rows) {
+        const int64_t txn_id = write_rows(tablet_id, rows);
+        ASSIGN_OR_ABORT(auto written, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+        auto log = std::make_shared<TxnLog>(*written);
+        auto* op_write = log->mutable_op_write();
+        CHECK_EQ(1, op_write->rowset().segment_metas_size());
+        op_write->mutable_txn_meta()->set_auto_increment_partial_update_column_id(1);
+        op_write->clear_rewrite_segments_meta();
+        op_write->add_rewrite_segments_meta()->set_name(gen_segment_filename(txn_id));
+        CHECK_OK(_tablet_mgr->put_txn_log(log));
+        _tablet_mgr->prune_metacache();
+        return txn_id;
+    }
+
+    void publish(const PublishTabletInfo& tablet_info, int64_t new_version, int64_t txn_id) {
+        const auto txn_info = TEST_txn_info(txn_id, time(nullptr));
+        ASSERT_OK(publish_version(_tablet_mgr.get(), tablet_info, new_version - 1, new_version,
+                                  std::span<const TxnInfoPB>(&txn_info, 1), /*skip_write_tablet_metadata=*/false)
+                          .status());
+    }
+
+    // key -> id
+    std::map<int, int64_t> read_ids(int64_t tablet_id, int64_t version) {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, *_schema);
+        CHECK_OK(reader->prepare());
+        CHECK_OK(reader->open(TabletReaderParams()));
+        auto chunk = ChunkFactory::new_chunk(*_schema, 128);
+        std::map<int, int64_t> ids;
+        while (true) {
+            chunk->reset();
+            auto st = reader->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); i++) {
+                auto row = chunk->get(i);
+                EXPECT_TRUE(ids.emplace(row[0].get_int32(), row[1].get_int64()).second)
+                        << "key " << row[0].get_int32() << " is read twice";
+            }
+        }
+        return ids;
+    }
+
+    // Publishes a load of the keys [0, 8) to the two children of a split at key 4. The left child has the key 3 and the
+    // right child has |right_key|, which the load contains only if it is below 8. |existing_candidate| is what the load
+    // wrote for the keys that exist.
+    void test_publish_to_children(int right_key, int64_t existing_candidate) {
+        const int64_t left = create_split_child(std::nullopt, 4);
+        const int64_t right = create_split_child(4, std::nullopt);
+        publish(PublishTabletInfo(left), 2, write_rows(left, {{3, 1003}}));
+        publish(PublishTabletInfo(right), 2, write_rows(right, {{right_key, 1000 + right_key}}));
+
+        std::vector<Row> candidates;
+        std::map<int, int64_t> left_ids{{3, 1003}};
+        std::map<int, int64_t> right_ids{{right_key, 1000 + right_key}};
+        for (int key = 0; key < 8; key++) {
+            const bool exists = key == 3 || key == right_key;
+            candidates.push_back({key, exists ? existing_candidate : 100 + key});
+            // Does nothing for a key that exists: it keeps its id.
+            (key < 4 ? left_ids : right_ids).emplace(key, 100 + key);
+        }
+        const int64_t parent = _tablet_metadata->id();
+        const int64_t txn_id = write_candidates(parent, candidates);
+        publish(PublishTabletInfo(PublishTabletInfo::SPLITTING_TABLET, parent, left, 2, 0), 3, txn_id);
+        publish(PublishTabletInfo(PublishTabletInfo::SPLITTING_TABLET, parent, right, 2, 1), 3, txn_id);
+
+        // Every new row has its own candidate, so no id is in both children, and the rows that existed keep theirs.
+        EXPECT_EQ(left_ids, read_ids(left, 3));
+        EXPECT_EQ(right_ids, read_ids(right, 3));
+    }
+};
+
+TEST_F(LakeAutoIncrementCrossPublishTest, test_children_take_own_candidate_ids) {
+    test_publish_to_children(/*right_key=*/6, /*existing_candidate=*/999);
+}
+
+// A writer that looks the keys up writes 0 for one that exists. Read for a new row, that 0 deletes the row.
+TEST_F(LakeAutoIncrementCrossPublishTest, test_children_keep_new_rows_next_to_zero_candidates) {
+    test_publish_to_children(/*right_key=*/6, /*existing_candidate=*/0);
+}
+
+// All rows of the right child are new, so it does not rewrite the segment, but it still deletes the rows whose candidate
+// is 0. Its key 7 is at position 3 of the slice, where the file has the 0 of the key 3.
+TEST_F(LakeAutoIncrementCrossPublishTest, test_child_with_only_new_rows_keeps_them_next_to_zero_candidates) {
+    test_publish_to_children(/*right_key=*/8, /*existing_candidate=*/0);
 }
 
 } // namespace starrocks::lake

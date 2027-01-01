@@ -108,7 +108,8 @@ private:
                                                                    "predicate_info",       "access_id",
                                                                    "access_key",           "read_session",
                                                                    "runtime_conf",         "serialized_table",
-                                                                   "serialized_predicate", "iceberg_metadata_payload"};
+                                                                   "serialized_predicate", "iceberg_metadata_payload",
+                                                                   "fs_options_props"};
 
 private:
     long* _chunk_meta_ptr;

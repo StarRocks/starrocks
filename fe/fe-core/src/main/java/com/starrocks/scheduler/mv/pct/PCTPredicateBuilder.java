@@ -105,6 +105,9 @@ public class PCTPredicateBuilder {
             sourceTablePartitionRange.add(rangeCell.getRange());
         }
         sourceTablePartitionRange = MvUtils.mergeRanges(sourceTablePartitionRange);
+        // Decide it before the ranges may be converted to varchar below, the min value is lost in the conversion.
+        boolean isContainsNullPartition = sourceTablePartitionRange.stream()
+                .anyMatch(range -> range.lowerEndpoint().isMinValue());
         // for nested mv, the base table may be another mv, which is partition by str2date(dt, '%Y%m%d')
         // here we should convert date into '%Y%m%d' format
         Map<Table, List<Column>> partitionTableAndColumn = partitioner.mv.getRefBaseTablePartitionColumns();
@@ -146,10 +149,7 @@ public class PCTPredicateBuilder {
         }
         Expr mvPartitionSlotRef = mvPartitionSlotRefs.get(0);
         List<Expr> partitionPredicates = MvUtils.convertRange(mvPartitionSlotRef, sourceTablePartitionRange);
-        Optional<Range<PartitionKey>> nullRange = sourceTablePartitionRange.stream()
-                .filter(range -> range.lowerEndpoint().isMinValue())
-                .findAny();
-        if (nullRange.isPresent()) {
+        if (isContainsNullPartition) {
             partitionPredicates.add(new IsNullPredicate(mvPartitionSlotRef, false));
         }
 
@@ -346,6 +346,10 @@ public class PCTPredicateBuilder {
                 }
             }
             SlotRef refBaseTablePartitionSlotRef = (SlotRef) refBaseTablePartitionSlotRefs.get(0);
+            // an empty value list converts to TRUE, which would read every partition of the base table
+            if (isContainsNullPartition && selectedPartitionValues.isEmpty()) {
+                return new IsNullPredicate(refBaseTablePartitionSlotRef, false);
+            }
             Expr inPredicate = getRefBaseTablePartitionPredicateExpr(refBaseTable, refPartitionColumn.getName(),
                     refBaseTablePartitionSlotRef, selectedPartitionValues);
             if (isContainsNullPartition) {

@@ -14,12 +14,16 @@
 
 package com.starrocks.mysql;
 
+import com.starrocks.authentication.AuthCredentials;
+import com.starrocks.authentication.AuthenticationException;
+import com.starrocks.authentication.AuthenticationHandler;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.MockedLocalMetaStore;
 import com.starrocks.authorization.RBACMockedMetadataMgr;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.ErrorCode;
+import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.server.GlobalStateMgr;
@@ -32,6 +36,7 @@ import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -40,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Set;
 
 
 /**
@@ -63,36 +69,43 @@ public class MysqlProtoChangeUserTest {
 
     private ConnectContext context;
     private AuthenticationMgr authMgr;
+    private int sendAndFlushCount;
 
     @BeforeEach
     public void setUp() throws Exception {
-        
+        sendAndFlushCount = 0;
+
         // Initialize test context
         context = UtFrameUtils.initCtxForNewPrivilege(UserIdentity.ROOT);
         context.setQualifiedUser("root");
         context.setCurrentUserIdentity(UserIdentity.ROOT);
         context.setDatabase("test_db");
         context.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
-        
+
         // Mock MysqlChannel
         new MockUp<MysqlChannel>() {
             @Mock
             public void sendAndFlush(ByteBuffer packet) throws IOException {
-                // Mock send operation - do nothing for testing
+                sendAndFlushCount++;
             }
-            
+
             @Mock
             public String getRemoteIp() {
                 return "127.0.0.1";
             }
         };
-        
+
         // Initialize authentication manager
         authMgr = new AuthenticationMgr();
         GlobalStateMgr.getCurrentState().setAuthenticationMgr(authMgr);
-        
+
         // Create test users
         createTestUsers();
+    }
+
+    @AfterEach
+    public void tearDown() {
+        ConnectContext.remove();
     }
 
     private void createTestUsers() throws Exception {
@@ -125,12 +138,18 @@ public class MysqlProtoChangeUserTest {
         invalidPacket.put((byte) 0x01); // Wrong command code
         invalidPacket.put("test".getBytes(StandardCharsets.UTF_8));
         invalidPacket.flip();
-        
-        // Execute change user
+
+        // Ensure error reporting writes directly to the passed context even without thread-local state
+        ConnectContext.remove();
         boolean result = MysqlProto.changeUser(context, invalidPacket);
-        
+
         // Verify failure
         Assertions.assertFalse(result, "Change user should fail with invalid packet");
+        Assertions.assertTrue(context.getState().isError());
+        Assertions.assertEquals(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE, context.getState().getErrorCode());
+        Assertions.assertEquals(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE.formatErrorMsg(),
+                context.getState().getErrorMessage());
+        Assertions.assertEquals(0, sendAndFlushCount, "changeUser should leave response sending to caller");
     }
 
     /**
@@ -140,17 +159,22 @@ public class MysqlProtoChangeUserTest {
     public void testChangeUserAuthenticationFailure() throws IOException {
         // Create change user packet with wrong password
         ByteBuffer changeUserPacket = createChangeUserPacket("user1", "wrong_password", "new_db");
-        
+
         // Save original user info for verification
         String originalUser = context.getQualifiedUser();
         String originalDb = context.getDatabase();
         UserIdentity originalUserIdentity = context.getCurrentUserIdentity();
-        
+
         // Execute change user
         boolean result = MysqlProto.changeUser(context, changeUserPacket);
-        
+
         // Verify failure and rollback
         Assertions.assertFalse(result, "Change user should fail with wrong password");
+        Assertions.assertTrue(context.getState().isError());
+        Assertions.assertEquals(ErrorCode.ERR_AUTHENTICATION_FAIL, context.getState().getErrorCode());
+        Assertions.assertTrue(context.getState().getErrorMessage().contains("Access denied for user 'user1'"),
+                context.getState().getErrorMessage());
+        Assertions.assertEquals(0, sendAndFlushCount, "changeUser should leave response sending to caller");
         Assertions.assertEquals(originalUser, context.getQualifiedUser());
         Assertions.assertEquals(originalDb, context.getDatabase());
         Assertions.assertEquals(originalUserIdentity, context.getCurrentUserIdentity());
@@ -163,20 +187,74 @@ public class MysqlProtoChangeUserTest {
     public void testChangeUserNonExistentUser() throws IOException {
         // Create change user packet for non-existent user
         ByteBuffer changeUserPacket = createChangeUserPacket("nonexistent", "password", "new_db");
-        
+
         // Save original user info for verification
         String originalUser = context.getQualifiedUser();
         String originalDb = context.getDatabase();
         UserIdentity originalUserIdentity = context.getCurrentUserIdentity();
-        
+
         // Execute change user
         boolean result = MysqlProto.changeUser(context, changeUserPacket);
-        
+
         // Verify failure and rollback
         Assertions.assertFalse(result, "Change user should fail for non-existent user");
+        Assertions.assertTrue(context.getState().isError());
+        Assertions.assertEquals(ErrorCode.ERR_AUTHENTICATION_FAIL, context.getState().getErrorCode());
+        Assertions.assertTrue(context.getState().getErrorMessage().contains("Access denied for user 'nonexistent'"),
+                context.getState().getErrorMessage());
+        Assertions.assertEquals(0, sendAndFlushCount, "changeUser should leave response sending to caller");
         Assertions.assertEquals(originalUser, context.getQualifiedUser());
         Assertions.assertEquals(originalDb, context.getDatabase());
         Assertions.assertEquals(originalUserIdentity, context.getCurrentUserIdentity());
+    }
+
+    @Test
+    public void testChangeUserAuthExceptionWithoutErrorCodeFallsBackToAuthFail() throws IOException {
+        MysqlSerializer serializer = MysqlSerializer.newInstance();
+        serializer.writeInt1(MysqlCommand.COM_CHANGE_USER.getCommandCode());
+        serializer.writeNulTerminateString("user1");
+        // Empty payload under OIDC plugin causes handshakeCredentials() to throw AuthenticationException without ErrorCode
+        serializer.writeInt1(0);
+        serializer.writeInt1(0);
+        serializer.writeInt2(33);
+        serializer.writeNulTerminateString(AuthPlugin.Client.AUTHENTICATION_OPENID_CONNECT_CLIENT.toString());
+
+        boolean result = MysqlProto.changeUser(context, serializer.toByteBuffer());
+
+        Assertions.assertFalse(result);
+        Assertions.assertTrue(context.getState().isError());
+        Assertions.assertEquals(ErrorCode.ERR_AUTHENTICATION_FAIL, context.getState().getErrorCode());
+        Assertions.assertEquals("Malformed JWT", context.getState().getErrorMessage());
+        Assertions.assertEquals(0, sendAndFlushCount);
+        Assertions.assertEquals("root", context.getQualifiedUser());
+        Assertions.assertEquals(UserIdentity.ROOT, context.getCurrentUserIdentity());
+    }
+
+    @Test
+    public void testChangeUserAuthExceptionPreservesErrorCodeAndRevertsIdentity() throws IOException {
+        Set<Long> originalRoles = Set.of(42L);
+        context.setCurrentRoleIds(originalRoles);
+
+        new MockUp<AuthenticationHandler>() {
+            @Mock
+            public UserIdentity authenticate(ConnectContext ctx, AuthCredentials cred) throws AuthenticationException {
+                ctx.setQualifiedUser("user1");
+                ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("user1", "%"));
+                ctx.setCurrentRoleIds(Set.of(99L));
+                throw new AuthenticationException(ErrorCode.ERR_GROUP_ACCESS_DENY, "user1", "g1", "g2");
+            }
+        };
+
+        ByteBuffer changeUserPacket = createChangeUserPacket("user1", "password1", null);
+        boolean result = MysqlProto.changeUser(context, changeUserPacket);
+
+        Assertions.assertFalse(result);
+        Assertions.assertTrue(context.getState().isError());
+        Assertions.assertEquals(ErrorCode.ERR_GROUP_ACCESS_DENY, context.getState().getErrorCode());
+        Assertions.assertEquals(0, sendAndFlushCount);
+        Assertions.assertEquals("root", context.getQualifiedUser());
+        Assertions.assertEquals(UserIdentity.ROOT, context.getCurrentUserIdentity());
+        Assertions.assertEquals(originalRoles, context.getCurrentRoleIds());
     }
 
     /**
@@ -214,6 +292,8 @@ public class MysqlProtoChangeUserTest {
         
         // Verify failure and rollback
         Assertions.assertFalse(result, "Change user should fail when database switch fails");
+        Assertions.assertTrue(context.getState().isError());
+        Assertions.assertEquals(0, sendAndFlushCount);
         Assertions.assertEquals(originalUser, context.getQualifiedUser());
         Assertions.assertEquals(originalDb, context.getDatabase());
         Assertions.assertEquals(originalUserIdentity, context.getCurrentUserIdentity());
@@ -254,6 +334,8 @@ public class MysqlProtoChangeUserTest {
         
         // Verify failure and rollback
         Assertions.assertFalse(result, "Change user should fail when scheduler rejects");
+        Assertions.assertTrue(context.getState().isError());
+        Assertions.assertEquals(0, sendAndFlushCount);
         Assertions.assertEquals(originalUser, context.getQualifiedUser());
         Assertions.assertEquals(originalDb, context.getDatabase());
         Assertions.assertEquals(originalUserIdentity, context.getCurrentUserIdentity());
@@ -290,6 +372,8 @@ public class MysqlProtoChangeUserTest {
         
         // Verify success - database should remain unchanged
         Assertions.assertTrue(result, "Change user should succeed without database change");
+        Assertions.assertFalse(context.getState().isError());
+        Assertions.assertEquals(0, sendAndFlushCount);
         Assertions.assertEquals("user1", context.getQualifiedUser());
         Assertions.assertEquals("test_db", context.getDatabase()); // Should remain original
     }
@@ -358,6 +442,8 @@ public class MysqlProtoChangeUserTest {
         
         // Verify failure and database recovery
         Assertions.assertFalse(result, "Change user should fail when scheduler rejects");
+        Assertions.assertTrue(context.getState().isError());
+        Assertions.assertEquals(0, sendAndFlushCount);
         Assertions.assertEquals(originalUser, context.getQualifiedUser(), "User should be reverted");
         Assertions.assertEquals(originalUserIdentity, context.getCurrentUserIdentity(), "User identity should be reverted");
         Assertions.assertEquals(originalDb, context.getDatabase(), "Database should be recovered to original");
@@ -401,6 +487,8 @@ public class MysqlProtoChangeUserTest {
         
         // Verify failure and user recovery
         Assertions.assertFalse(result, "Change user should fail when database change fails");
+        Assertions.assertTrue(context.getState().isError());
+        Assertions.assertEquals(0, sendAndFlushCount);
         Assertions.assertEquals(originalUser, context.getQualifiedUser(), "User should be reverted");
         Assertions.assertEquals(originalUserIdentity, context.getCurrentUserIdentity(), "User identity should be reverted");
         Assertions.assertEquals(originalDb, context.getDatabase(), "Database should remain original");

@@ -12,6 +12,8 @@ import Experimental from '../../_assets/commonMarkdown/_experimental.mdx'
 
 StarRocks supports Kudu catalogs from v3.3 onwards.
 
+From v4.3 onwards, StarRocks release packages and Docker images do not include Kudu support. To query Kudu data, build both FE and BE from source with `./build.sh --fe --be --with-connector-kudu`.
+
 A Kudu catalog is a kind of external catalog that enables you to query data from Apache Kudu without ingestion.
 
 Also, you can directly transform and load data from Kudu by using [INSERT INTO](../../sql-reference/sql-statements/loading_unloading/INSERT.md) based on Kudu catalogs.

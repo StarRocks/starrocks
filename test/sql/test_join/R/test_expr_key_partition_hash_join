@@ -1,5 +1,5 @@
 -- name: test_expr_key_partition_hash_join @sequential
--- Test that merge_ht correctly skips dummy row for expression-based join keys (fix for #70349).
+-- Test that merging the partitions of a hash join skips the dummy row for expression-based join keys (fix for #70349).
 -- Regression test: adaptive partition hash join with COALESCE expression join key.
 
 CREATE TABLE `expr_join_ta` (

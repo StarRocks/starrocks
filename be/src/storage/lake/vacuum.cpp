@@ -19,6 +19,7 @@
 #include <bvar/bvar.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <set>
@@ -29,6 +30,7 @@
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "common/config_lake_fwd.h"
+#include "common/process_exit.h"
 #include "common/status.h"
 #include "common/storage_path_constants.h"
 #include "fs/fs.h"
@@ -202,12 +204,14 @@ bool should_retry(const Status& st, int64_t attempted_retries) {
     return MatchPattern(message, config::lake_vacuum_retry_pattern.value());
 }
 
-// Returns Status::TimedOut once |deadline_ms| (milliseconds since the Epoch) has passed.
+// Returns Status::TimedOut once |deadline_ms| (milliseconds since the Epoch) has passed, and Status::Cancelled once
+// the process is exiting (see check_vacuum_process_exit).
 // deadline_ms <= 0 means no deadline. The deadline is anchored at the time the BE received
 // the vacuum request, so it also expires for tasks that waited too long in the thread pool
 // queue: by then the FE caller has given up waiting and would re-dispatch the partition,
 // continuing would only keep a vacuum worker occupied for a response nobody reads.
 Status check_vacuum_deadline(int64_t deadline_ms) {
+    RETURN_IF_ERROR(check_vacuum_process_exit());
     if (deadline_ms <= 0) {
         return Status::OK();
     }
@@ -237,6 +241,12 @@ Status delete_files_with_retry(FileSystem* fs, std::span<const std::string> path
 }
 
 } // namespace
+
+Status check_vacuum_process_exit() {
+    bool exiting = process_exit_in_progress();
+    TEST_SYNC_POINT_CALLBACK("vacuum:check_process_exit", &exiting);
+    return exiting ? Status::Cancelled("the process is exiting") : Status::OK();
+}
 
 // Batch delete files with specified FileSystem object |fs|
 Status do_delete_files(FileSystem* fs, const std::vector<std::string>& paths) {
@@ -619,7 +629,7 @@ static Status collect_files_to_vacuum(TabletManager* tablet_mgr, std::string_vie
     // the |prev_garbage_version| pointer until the tablet metadata does not exist.
     while (version >= min_version) {
         if (auto st = check_vacuum_deadline(deadline_ms); !st.ok()) {
-            return Status::TimedOut(fmt::format("{} tablet_id={}", st.message(), tablet_id));
+            return st.clone_and_append(fmt::format("tablet_id={}", tablet_id));
         }
         // fill data cache to avoid read bundle meta file from remote storage repeatedly.
         auto res = get_tablet_metadata_for_vacuum(
@@ -924,7 +934,7 @@ static Status propose_metadata_range(TabletManager* tablet_mgr, int64_t anchor_t
 
         while (version >= min_version) {
             if (auto st = check_vacuum_deadline(deadline_ms); !st.ok()) {
-                return Status::TimedOut(fmt::format("{} tablet_id={}", st.message(), tablet_id));
+                return st.clone_and_append(fmt::format("tablet_id={}", tablet_id));
             }
             // fill data cache to avoid reading the bundle meta file from remote storage repeatedly.
             auto res = get_tablet_metadata_for_vacuum(tablet_mgr, anchor_tablet_id, tablet_id, version,
@@ -1143,6 +1153,7 @@ static Status commit_metadata_range(TabletManager* tablet_mgr, std::string_view 
     // and descends from its prev_garbage_version; a resume range starts at the anchor to_delete_high - 1.
     const bool is_fresh = (to_delete_high == pass_start_version);
     for (auto& tablet_info : tablet_infos) {
+        RETURN_IF_ERROR(check_vacuum_deadline(deadline_ms));
         TabletRetainInfo tablet_retain_info;
         tablet_retain_info.init(retain_versions);
         auto tablet_id = tablet_info.tablet_id();
@@ -1183,7 +1194,7 @@ static Status commit_metadata_range(TabletManager* tablet_mgr, std::string_view 
         const int64_t entry = version;
         while (version >= to_delete_low) {
             if (auto st = check_vacuum_deadline(deadline_ms); !st.ok()) {
-                return Status::TimedOut(fmt::format("{} tablet_id={}", st.message(), tablet_id));
+                return st.clone_and_append(fmt::format("tablet_id={}", tablet_id));
             }
             auto res = get_tablet_metadata_for_vacuum(tablet_mgr, anchor_tablet_id, tablet_id, version,
                                                       true /* fill_data_cache */);
@@ -1744,6 +1755,10 @@ Status delete_tablets_impl(TabletManager* tablet_mgr, const std::string& root_di
     DCHECK(tablet_mgr != nullptr);
     DCHECK(std::is_sorted(tablet_ids.begin(), tablet_ids.end()));
 
+    // A partition can have thousands of versions, each read from remote storage. Stop between the reads when the process
+    // exits, or its exit would wait for all of them. Metadata is deleted last, so FE can send the request again.
+    RETURN_IF_ERROR(check_vacuum_process_exit());
+
     ASSIGN_OR_RETURN(auto fs, FileSystemFactory::CreateSharedFromString(root_dir));
 
     // Newest first, so that the first bundle recorded below is the one every tablet's walk can start in.
@@ -1835,6 +1850,7 @@ Status delete_tablets_impl(TabletManager* tablet_mgr, const std::string& root_di
     // The tablets being deleted that the newest version in |bundle_version_states| holds.
     std::unordered_set<int64_t> tablets_in_newest_bundle;
     for (auto version : bundle_tablet_versions) {
+        RETURN_IF_ERROR(check_vacuum_process_exit());
         // Get the path of the bundle tablet metadata file for this version.
         auto path = tablet_mgr->bundle_tablet_metadata_location(anchor_tablet_id, version);
 
@@ -1851,6 +1867,15 @@ Status delete_tablets_impl(TabletManager* tablet_mgr, const std::string& root_di
             bundle_version_states[version] = bundle_meta_state;
         }
     }
+    const auto num_kept_bundles =
+            std::count_if(bundle_version_states.begin(), bundle_version_states.end(),
+                          [](const auto& e) { return !can_bundle_meta_file_to_be_deleted(e.second); });
+    // Normal while the partition is alive. If the partition is gone, the caller left out some of its tablets, and
+    // nothing deletes these files later: the caller forgets the tablets once this request succeeds.
+    LOG_IF(INFO, num_kept_bundles > 0) << "Keep " << num_kept_bundles << " of " << bundle_version_states.size()
+                                       << " bundle metadata files and the data files they share in " << root_dir
+                                       << ", because they contain tablets other than the " << tablet_ids.size()
+                                       << " tablets to delete";
     if (!bundle_version_states.empty()) {
         // Any tablet being deleted may be in a bundle, so every one of them is walked below.
         for (auto tablet_id : tablet_ids) {
@@ -1907,6 +1932,7 @@ Status delete_tablets_impl(TabletManager* tablet_mgr, const std::string& root_di
         // Find metadata files that has garbage data files and delete all those files
         for (int64_t garbage_version = max_version; garbage_version >= min_version;
              /**/) {
+            RETURN_IF_ERROR(check_vacuum_process_exit());
             auto res = tablet_mgr->get_tablet_metadata_via_anchor(
                     tablet_id, garbage_version, anchor_tablet_id,
                     CacheOptions{.fill_meta_cache = false, .fill_data_cache = false});
@@ -2022,6 +2048,7 @@ Status delete_tablets_impl(TabletManager* tablet_mgr, const std::string& root_di
         if (txn_logs.count(legacy_name) == 0) {
             continue;
         }
+        RETURN_IF_ERROR(check_vacuum_process_exit());
         auto group = tablet_mgr->get_txn_vlog_group(join_path(log_dir, log_name), false);
         auto legacy = tablet_mgr->get_txn_vlog_group(join_path(log_dir, legacy_name), false);
         if (group.status().is_corruption() && legacy.ok()) {
@@ -2043,6 +2070,7 @@ Status delete_tablets_impl(TabletManager* tablet_mgr, const std::string& root_di
     }
 
     for (const auto& log_name : txn_logs) {
+        RETURN_IF_ERROR(check_vacuum_process_exit());
         if (is_txn_vlog_group_file(log_name)) {
             // A statement group holds the logs of several statements and is never in the metacache. Every other
             // txn log is read below as before statement groups existed.
@@ -2081,6 +2109,7 @@ Status delete_tablets_impl(TabletManager* tablet_mgr, const std::string& root_di
     }
 
     for (const auto& log_name : combine_txn_logs) {
+        RETURN_IF_ERROR(check_vacuum_process_exit());
         auto res = tablet_mgr->get_combined_txn_log(join_path(log_dir, log_name), false);
         if (res.status().is_not_found()) {
             continue;
@@ -2285,6 +2314,15 @@ static StatusOr<std::map<std::string, DirEntry>> list_data_files(FileSystem* fs,
                                               !is_lcrm(entry.name)) {
                                               return true;
                                           }
+                                          // Without an expire window a file's age is not consulted. Comparing
+                                          // anyway could skip a file written moments ago: std::time() reads a
+                                          // coarse clock, while a file system may stamp mtime from a finer one,
+                                          // so a file written just after a second boundary can carry a later
+                                          // second than |now|.
+                                          if (expired_seconds <= 0) {
+                                              data_files.emplace(entry.name, entry);
+                                              return true;
+                                          }
                                           if (!entry.mtime.has_value()) {
                                               LOG(WARNING) << "Fail to get modified time of " << entry.name;
                                               return true;
@@ -2385,6 +2423,7 @@ StatusOr<std::map<std::string, DirEntry>> find_orphan_data_files(FileSystem* fs,
     int64_t progress = 0;
     // Iterate through all metadata files and check if the data files are referenced in them.
     for (const auto& name : meta_files) {
+        RETURN_IF_ERROR(check_vacuum_process_exit());
         auto location = join_path(metadata_root_location, name);
         auto res = get_tablet_metadata(location, false);
         if (res.status().is_not_found()) { // This metadata file was deleted by another node
@@ -2407,6 +2446,7 @@ StatusOr<std::map<std::string, DirEntry>> find_orphan_data_files(FileSystem* fs,
     // Iterate through all bundle metadata files and check if the data files are referenced in them.
     progress = 0;
     for (const auto& name : bundle_meta_files) {
+        RETURN_IF_ERROR(check_vacuum_process_exit());
         auto location = join_path(metadata_root_location, name);
         ASSIGN_OR_RETURN(auto metadatas, TabletManager::get_metas_from_bundle_tablet_metadata(location, fs));
         for (const auto& metadata : metadatas) {

@@ -140,8 +140,6 @@ public:
 
     size_t size() const { return _chunks.size(); }
 
-    const std::deque<ChunkPtr>& chunks() const { return _chunks; }
-
     bool is_empty() const { return _chunks.empty() || _chunks.front()->is_empty(); }
 
     bool not_empty() const { return !is_empty(); }
@@ -410,6 +408,21 @@ Status SingleHashJoinBuilder::do_append_chunk(RuntimeState* state, const ChunkPt
     // copy chunk of right table
     SCOPED_TIMER(_hash_joiner.build_metrics().copy_right_table_chunk_timer);
     TRY_CATCH_BAD_ALLOC(_ht.append_chunk(chunk, _key_columns));
+    return Status::OK();
+}
+
+Status SingleHashJoinBuilder::append_by_column(std::vector<JoinHashTable::BuildRows> sources) {
+    size_t num_rows = _ht.get_row_count();
+    for (const auto& source : sources) {
+        num_rows += source.num_rows();
+    }
+    if (UNLIKELY(num_rows >= max_hash_table_element_size)) {
+        return Status::NotSupported(strings::Substitute("row count of right table in hash join > $0", UINT32_MAX));
+    }
+
+    // copy chunks of right table
+    SCOPED_TIMER(_hash_joiner.build_metrics().copy_right_table_chunk_timer);
+    TRY_CATCH_BAD_ALLOC(_ht.append_by_column(std::move(sources)));
     return Status::OK();
 }
 
@@ -821,40 +834,34 @@ Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeSta
                   << "[partition_join_l3_max_rows=" << _partition_join_l3_max_rows << "] "
                   << "[hash_table_row_count=" << hash_table_row_count() << "] ";
 
-    // Merge all partition data to the first partition. Free each source as soon as it is copied, so that the build side
-    // is not held twice.
+    // Merge all partition data to the first partition.
+    std::vector<JoinHashTable::BuildRows> sources;
+    const auto add_chunk = [&](const ChunkPtr& chunk) {
+        auto& source = sources.emplace_back();
+        source.chunk = chunk;
+        return _hash_joiner.prepare_build_key_columns(&source.key_columns, chunk);
+    };
     if (_stage == Stage::BUFFERING) {
-        TRY_CATCH_BAD_ALLOC(_builders[0]->hash_table().reserve_build_rows(_unpartition_chunks));
         _mem_tracker.set(0);
         auto unpartition_chunks = std::exchange(_unpartition_chunks, {});
         for (auto& unpartition_chunk : unpartition_chunks) {
-            RETURN_IF_ERROR(_builders[0]->do_append_chunk(state, unpartition_chunk));
-            unpartition_chunk.reset();
+            RETURN_IF_ERROR(add_chunk(unpartition_chunk));
         }
     } else {
-        {
-            std::vector<ChunkPtr> chunks;
-            for (size_t i = 0; i < _builders.size(); ++i) {
-                if (i != 0) {
-                    chunks.push_back(_builders[i]->hash_table().get_build_chunk());
-                }
-                const auto& channel_chunks = _partition_input_channels[i].chunks();
-                chunks.insert(chunks.end(), channel_chunks.begin(), channel_chunks.end());
-            }
-            TRY_CATCH_BAD_ALLOC(_builders[0]->hash_table().reserve_build_rows(chunks));
-        }
         for (size_t i = 0; i < _builders.size(); ++i) {
             if (i != 0) {
-                _builders[0]->hash_table().merge_ht(_builders[i]->hash_table());
+                const auto& hash_table = _builders[i]->hash_table();
+                sources.push_back({hash_table.get_build_chunk(), hash_table.get_key_columns(), 1});
                 _builders[i].close();
             }
             auto& channel = _partition_input_channels[i];
             while (!channel.is_empty()) {
-                RETURN_IF_ERROR(_builders[0]->do_append_chunk(state, channel.pull()));
+                RETURN_IF_ERROR(add_chunk(channel.pull()));
             }
         }
         _partition_input_channels.clear();
     }
+    RETURN_IF_ERROR(_builders[0]->append_by_column(std::move(sources)));
     _builders.erase(_builders.begin() + 1, _builders.end());
 
     _partition_num = 1;

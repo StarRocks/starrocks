@@ -459,4 +459,4 @@ MaxCompute Catalog は v3.3.0 以降でサポートされています。
 
 ## Kudu Catalog
 
-Kudu Catalog は v3.3.0 以降でサポートされています。
+Kudu Catalog は v3.3.0 以降でサポートされています。v4.3 以降、StarRocks のリリースパッケージと Docker イメージには Kudu サポートが含まれません。Kudu のデータをクエリするには、`./build.sh --fe --be --with-connector-kudu` を使用して FE と BE をソースからビルドしてください。

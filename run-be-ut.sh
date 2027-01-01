@@ -65,8 +65,8 @@ Usage: $0 <options>
      --without-connector-elasticsearch
                                     build without the Elasticsearch connector
      --without-connector-jdbc       build without the JDBC connector
-     --with-connector-kudu          build with Kudu support (default)
-     --without-connector-kudu       build without Kudu support
+     --with-connector-kudu          build with Kudu support
+     --without-connector-kudu       build without Kudu support (default)
      --without-connector-mysql
                                     build without the MySQL connector
      --with-connector-lance         build the Lance Rust connector (disabled by default)
@@ -184,9 +184,10 @@ WITH_GCOV=OFF
 WITH_CONNECTOR_BENCHMARK=ON
 WITH_CONNECTOR_ELASTICSEARCH=ON
 WITH_CONNECTOR_JDBC=ON
-WITH_CONNECTOR_KUDU=ON
+WITH_CONNECTOR_KUDU=OFF
 WITH_CONNECTOR_MYSQL=ON
 WITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE:-OFF}
+WITH_WASM_UDF=${WITH_WASM_UDF:-OFF}
 if starrocks_is_darwin; then
     WITH_STARCACHE=OFF
 else
@@ -294,10 +295,11 @@ if [[ "${BUILD_TYPE}" == "ASAN" && "${WITH_GCOV}" == "ON" ]]; then
     exit 1
 fi
 
-# paimon-cpp and Lance are not supported on macOS
+# paimon-cpp, Lance and WebAssembly UDFs are not supported on macOS
 if starrocks_is_darwin; then
     WITH_PAIMON_CPP=OFF
     WITH_CONNECTOR_LANCE=OFF
+    WITH_WASM_UDF=OFF
 fi
 
 if [ ${HELP} -eq 1 ]; then
@@ -386,6 +388,7 @@ ${CMAKE_CMD}  -G "${CMAKE_GENERATOR}" \
             -DWITH_CONNECTOR_KUDU=${WITH_CONNECTOR_KUDU} \
             -DWITH_CONNECTOR_MYSQL=${WITH_CONNECTOR_MYSQL} \
             -DWITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE} \
+            -DWITH_WASM_UDF=${WITH_WASM_UDF} \
             -DWITH_STARCACHE=${WITH_STARCACHE} \
             -DWITH_TENANN=${WITH_TENANN} \
             -DWITH_PAIMON_CPP=${WITH_PAIMON_CPP} \

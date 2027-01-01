@@ -112,4 +112,32 @@ public class CompactionTaskTest {
         Assertions.assertEquals(CompactionTask.TaskResult.NONE_SUCCESS, task.getResult());
         Assertions.assertEquals("shutdown in progress", task.getFailMessage());
     }
+
+    // An error status does not say which tablets succeeded when no failed tablet is named, so none is counted.
+    @Test
+    public void testErrorStatusWithoutFailedTablets(@Mocked LakeService lakeService) {
+        CompactRequest request = new CompactRequest();
+        request.tabletIds = Arrays.asList(1L, 2L);
+        CompactionTask task = new CompactionTask(10043, lakeService, request);
+        CompactResponse response = new CompactResponse();
+        response.status = new StatusPB();
+        response.status.statusCode = TStatusCode.ABORTED.getValue();
+        task.responseFuture = CompletableFuture.completedFuture(response);
+
+        for (List<Long> failedTablets : Arrays.asList(null, List.<Long>of())) {
+            response.failedTablets = failedTablets;
+            Assertions.assertEquals(CompactionTask.TaskResult.NONE_SUCCESS, task.getResult());
+            // The compaction scheduler requires a message for a failed compaction.
+            Assertions.assertEquals("compaction failed with status ABORTED", task.getFailMessage());
+        }
+
+        // The status is an error when only some tablets failed, too.
+        response.failedTablets = List.of(1L);
+        Assertions.assertEquals(CompactionTask.TaskResult.PARTIAL_SUCCESS, task.getResult());
+
+        response.status.statusCode = TStatusCode.OK.getValue();
+        response.failedTablets = null;
+        Assertions.assertEquals(CompactionTask.TaskResult.ALL_SUCCESS, task.getResult());
+        Assertions.assertNull(task.getFailMessage());
+    }
 }

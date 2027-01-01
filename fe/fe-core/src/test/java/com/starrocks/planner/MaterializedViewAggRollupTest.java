@@ -50,7 +50,7 @@ public class MaterializedViewAggRollupTest extends MaterializedViewTestBase {
         starRocksAssert.withTable("CREATE TABLE t_rollup_decimal (\n" +
                 "  k1 int NULL,\n" +
                 "  k2 int NULL,\n" +
-                "  d decimal(38, 10) NULL\n" +
+                "  d decimal(38, 10) NOT NULL\n" +
                 ") DUPLICATE KEY(k1)\n" +
                 "DISTRIBUTED BY HASH(k1) BUCKETS 3\n" +
                 "PROPERTIES (\"replication_num\" = \"1\");");

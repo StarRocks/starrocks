@@ -68,6 +68,8 @@ public:
     bool ignore_empty_eos() const override { return false; }
 
 private:
+    // The cached chunks in the slot ids and the chunk size of this query.
+    std::vector<ChunkPtr> _load_cached_chunks(const CacheValue& cache_value) const;
     void _update_probe_metrics(int64_t, const std::vector<ChunkPtr>& chunks);
     void _handle_stale_cache_value(int64_t tablet_id, CacheValue& cache_value, PerLaneBufferPtr& buffer,
                                    int64_t version);
@@ -87,6 +89,7 @@ private:
     CacheMultilaneOperators _multilane_operators;
     pipeline::OperatorRawPtr _scan_operator;
     bool _is_input_finished{false};
+    int _chunk_size = 0;
 
     std::unordered_set<int64_t> _populate_tablets;
     std::unordered_set<int64_t> _probe_tablets;
