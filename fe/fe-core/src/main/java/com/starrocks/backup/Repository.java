@@ -61,6 +61,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
@@ -436,12 +437,22 @@ public class Repository implements Writable, GsonPostProcessable {
         return parseJobInfoFile(infos, local -> download(remoteInfoFilePath, local));
     }
 
+    Path getJobInfoDir() {
+        return BackupHandler.BACKUP_ROOT_DIR;
+    }
+
     /** Runs {@code downloader} into a scratch file and parses the job info out of what it wrote. */
     private Status parseJobInfoFile(List<BackupJobInfo> infos, Function<String, Status> downloader) {
+        // A non-leader FE can serve SHOW SNAPSHOT without ever starting the backup handler.
+        Path dir = getJobInfoDir();
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException e) {
+            return new Status(ErrCode.COMMON_ERROR, "Failed to create backup directory " + dir + ": " + e.getMessage());
+        }
         // Named per read rather than per millisecond: a cleaner scan and a SHOW SNAPSHOT can be
         // reading different snapshots at the same moment, and each deletes this file when it is done.
-        File localInfoFile = new File(BackupHandler.BACKUP_ROOT_DIR + PATH_DELIMITER
-                + "info_" + UUID.randomUUID());
+        File localInfoFile = dir.resolve("info_" + UUID.randomUUID()).toFile();
         try {
             Status st = downloader.apply(localInfoFile.getPath());
             if (!st.ok()) {
@@ -454,7 +465,7 @@ public class Repository implements Writable, GsonPostProcessable {
             return new Status(ErrCode.COMMON_ERROR, "Failed to create job info from file: "
                     + "" + localInfoFile.getName() + ". msg: " + e.getMessage());
         } finally {
-            if (!localInfoFile.delete()) {
+            if (localInfoFile.exists() && !localInfoFile.delete()) {
                 LOG.warn("Failed to delete file, filepath={}", localInfoFile.getAbsolutePath());
             }
         }
@@ -758,46 +769,22 @@ public class Repository implements Writable, GsonPostProcessable {
                         jobInfoFile == null ? null : retentionCache.get(this, snapshotName, jobInfoFile));
             }
         } else {
-            // get specified timestamp
-            // path eg: /path/to/backup/__info_2081-04-19-12-59-11
-            String localFilePath = BackupHandler.BACKUP_ROOT_DIR + "/" + Repository.PREFIX_JOB_INFO + timestamp;
-            try {
-                String remoteInfoFilePath = assembleJobInfoFilePath(snapshotName, -1) + timestamp;
-                Status st = download(remoteInfoFilePath, localFilePath);
-                if (!st.ok()) {
-                    info.add(snapshotName);
-                    info.add(timestamp);
-                    info.add(FeConstants.NULL_STRING);
-                    info.add(FeConstants.NULL_STRING);
-                    info.add("Failed to get info: " + st.getErrMsg());
-                    addRetentionInfo(info, null);
-                } else {
-                    try {
-                        BackupJobInfo jobInfo = BackupJobInfo.fromFile(localFilePath);
-                        info.add(snapshotName);
-                        info.add(timestamp);
-                        info.add(jobInfo.dbName);
-                        info.add(jobInfo.getBrief());
-                        info.add("OK");
-                        addRetentionInfo(info, new SnapshotRetention(timestamp, jobInfo.clusterId,
-                                jobInfo.finishTime, jobInfo.ttl, jobInfo.expireTime));
-                    } catch (IOException e) {
-                        info.add(snapshotName);
-                        info.add(timestamp);
-                        info.add(FeConstants.NULL_STRING);
-                        info.add(FeConstants.NULL_STRING);
-                        info.add("Failed to read info from local file: " + e.getMessage());
-                        addRetentionInfo(info, null);
-                    }
-                }
-            } finally {
-                // delete tmp local file
-                File localFile = new File(localFilePath);
-                if (localFile.exists()) {
-                    if (!localFile.delete()) {
-                        LOG.warn("Failed to delete file, filepath={}", localFile.getAbsolutePath());
-                    }
-                }
+            List<BackupJobInfo> infos = Lists.newArrayList();
+            Status st = getSnapshotInfoFile(snapshotName, timestamp, infos);
+            info.add(snapshotName);
+            info.add(timestamp);
+            if (!st.ok()) {
+                info.add(FeConstants.NULL_STRING);
+                info.add(FeConstants.NULL_STRING);
+                info.add("Failed to get info: " + st.getErrMsg());
+                addRetentionInfo(info, null);
+            } else {
+                BackupJobInfo jobInfo = infos.get(0);
+                info.add(jobInfo.dbName);
+                info.add(jobInfo.getBrief());
+                info.add("OK");
+                addRetentionInfo(info, new SnapshotRetention(timestamp, jobInfo.clusterId,
+                        jobInfo.finishTime, jobInfo.ttl, jobInfo.expireTime));
             }
         }
 

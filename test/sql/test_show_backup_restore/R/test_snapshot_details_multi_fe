@@ -1,0 +1,36 @@
+-- name: test_snapshot_details_multi_fe @native @multi_fe
+create database db_${uuid0};
+-- result:
+-- !result
+create table db_${uuid0}.t1 (k int) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into db_${uuid0}.t1 values (1);
+-- result:
+-- !result
+create repository repo_${uuid0} with broker on location "${storage_root}/test_snapshot_details_multi_fe/${uuid0}"
+properties (${storage_props});
+-- result:
+-- !result
+backup snapshot db_${uuid0}.snap_${uuid0} to repo_${uuid0} on (t1);
+-- result:
+-- !result
+LOOP {
+  PROPERTY: {"timeout": 300, "interval": 5, "desc": "wait for the snapshot"}
+  result=show backup from db_${uuid0};
+  CHECK: "FINISHED" in ${result}
+} END LOOP
+[UC]snap=show snapshot on repo_${uuid0} where snapshot = 'snap_${uuid0}';
+observer: sync;
+-- result:
+-- !result
+observer: show snapshot on repo_${uuid0} where snapshot = 'snap_${uuid0}' and timestamp = '${snap.split()[1]}';
+-- result:
+[REGEX](?s)"backup_objects".*"t1".*\tOK\t
+-- !result
+CLEANUP {
+drop snapshot snap_${uuid0} on repo_${uuid0};
+drop repository repo_${uuid0};
+drop database if exists default_catalog.db_${uuid0} force;
+shell: ${storage_cli} rm -rf ${storage_root}/test_snapshot_details_multi_fe/${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
