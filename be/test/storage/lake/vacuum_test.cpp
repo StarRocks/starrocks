@@ -16,6 +16,7 @@
 
 #include <fmt/format.h>
 #include <gtest/gtest.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -4021,6 +4022,25 @@ TEST_P(LakeVacuumTest, test_vacuum_segments_changed_by_pre_feature_be) {
     EXPECT_EQ(0, full_response.status().status_code()) << full_response.status().error_msgs(0);
     EXPECT_TRUE(file_exist(full));
     EXPECT_TRUE(file_exist(carried));
+}
+
+// With no expire window an unreferenced file is an orphan however recent its mtime. A file system may stamp
+// mtime from a finer clock than std::time() reads, so a file written just after a second boundary can carry a
+// later second than the scan's "now"; a future mtime stands in for that here.
+TEST_P(LakeVacuumTest, datafile_gc_without_expire_window_ignores_mtime) {
+    const std::string orphan_delvec = "0000000000abc030_9c0d1f5e-6f0a-4f43-9d55-0c1a2b3c4d5e.delvec";
+    create_data_file(orphan_delvec);
+    const auto full_path = join_path(join_path(kTestDir, kSegmentDirectoryName), orphan_delvec);
+    struct timeval times[2];
+    times[0].tv_sec = times[1].tv_sec = ::time(nullptr) + 60;
+    times[0].tv_usec = times[1].tv_usec = 0;
+    ASSERT_EQ(0, ::utimes(full_path.c_str(), times));
+
+    ASSERT_OK(datafile_gc(kTestDir, "", /*expired_seconds=*/3600, /*do_delete=*/true));
+    EXPECT_TRUE(file_exist(orphan_delvec));
+
+    ASSERT_OK(datafile_gc(kTestDir, "", /*expired_seconds=*/0, /*do_delete=*/true));
+    EXPECT_FALSE(file_exist(orphan_delvec));
 }
 
 // A deadline that expires while walking the version chain must stop the walk early without
