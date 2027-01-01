@@ -1,0 +1,8 @@
+-- name: test_regexp_extract_all_context
+-- description: every match after the first still sees the text before it, so ^ and \b do not match in the middle.
+set query_timeout = 30;
+SELECT regexp_extract_all('abc', '^.', 0);
+SELECT regexp_extract_all('abc', '^(.)', 1);
+SELECT regexp_extract_all('abc de', '\\b.', 0);
+SELECT regexp_extract_all('abc', '^', 0);
+SELECT regexp_extract_all(s, p, 0) FROM (SELECT 'abc' AS s, '^.' AS p) t;

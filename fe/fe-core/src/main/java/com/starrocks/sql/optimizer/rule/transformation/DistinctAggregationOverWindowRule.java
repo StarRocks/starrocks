@@ -22,6 +22,12 @@ import com.google.common.collect.Maps;
 import com.starrocks.analysis.AnalyticWindow;
 import com.starrocks.analysis.JoinOperator;
 import com.starrocks.catalog.FunctionSet;
+<<<<<<< HEAD
+=======
+import com.starrocks.sql.ast.JoinOperator;
+import com.starrocks.sql.ast.expression.AnalyticWindow;
+import com.starrocks.sql.ast.expression.ExprUtils;
+>>>>>>> ff95e99 ([BugFix] Fix COUNT(DISTINCT) over empty frames, DECIMAL256 short key lookup, VARBINARY in conditional functions and two other small bugs (#89240))
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -44,6 +50,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
@@ -54,6 +61,8 @@ import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.StatisticsCalculator;
 import com.starrocks.sql.optimizer.task.TaskContext;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
 import org.apache.commons.math3.util.Pair;
 
 import java.util.Collections;
@@ -563,13 +572,24 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
 
                 Map<ColumnRefOperator, ScalarOperator> outputExprs = e.getValue().stream().collect(
                         Collectors.toMap(Pair::getFirst,
-                                p -> new SubfieldOperator(fusedMultiDistinctColRef, p.getSecond().getType(),
-                                        List.of(p.getValue().getFnName()))));
+                                p -> createSubfield(fusedMultiDistinctColRef, p.getSecond())));
                 Map<ColumnRefOperator, CallOperator> windowCalls = Maps.newHashMap();
                 windowCalls.put(fusedMultiDistinctColRef, fusedMultiDistinct);
                 results.add(new DistinctAggRewriteResult(arg, windowCalls, outputExprs));
             }
             return results;
+        }
+
+        // The BE returns a NULL struct for a frame without non-NULL input. sum and avg are NULL then, but count is 0.
+        private static ScalarOperator createSubfield(ColumnRefOperator fusedColRef, CallOperator call) {
+            SubfieldOperator subfield = new SubfieldOperator(fusedColRef, call.getType(), List.of(call.getFnName()));
+            if (!FunctionSet.COUNT.equals(call.getFnName())) {
+                return subfield;
+            }
+            return new CallOperator(FunctionSet.IFNULL, IntegerType.BIGINT,
+                    List.of(subfield, ConstantOperator.createBigint(0)),
+                    ExprUtils.getBuiltinFunction(FunctionSet.IFNULL, new Type[] {IntegerType.BIGINT, IntegerType.BIGINT},
+                            com.starrocks.catalog.Function.CompareMode.IS_IDENTICAL));
         }
 
         public OptExpression convertSingleDistinctAgg(OptExpression joinLhsOpt, List<ColumnRefOperator> groupBy,
