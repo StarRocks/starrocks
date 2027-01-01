@@ -57,6 +57,199 @@ public class DeletePlanTest extends PlanTestBase {
     public static void beforeClass() throws Exception {
         PlanTestBase.beforeClass();
         ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
+<<<<<<< HEAD
+=======
+        String columns = "  `k1` date NOT NULL,\n" +
+                "  `city` varchar(20) NOT NULL,\n" +
+                "  `pk` bigint NOT NULL,\n" +
+                "  `v1` bigint NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY(`k1`, `city`, `pk`)\n";
+        String distribution = "DISTRIBUTED BY HASH(`pk`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");";
+        starRocksAssert.withTable("CREATE TABLE `tprimary_range_for_delete` (\n" + columns +
+                "PARTITION BY RANGE(`k1`) (\n" +
+                "  PARTITION p1 VALUES LESS THAN ('2025-02-01'),\n" +
+                "  PARTITION p2 VALUES LESS THAN ('2025-03-01'),\n" +
+                "  PARTITION p3 VALUES LESS THAN ('2025-04-01')\n" +
+                ")\n" + distribution);
+        starRocksAssert.withTable("CREATE TABLE `tprimary_multi_range_for_delete` (\n" + columns +
+                "PARTITION BY RANGE(`k1`, `pk`) (\n" +
+                "  PARTITION p1 VALUES LESS THAN ('2025-02-01', '100'),\n" +
+                "  PARTITION p2 VALUES LESS THAN ('2025-03-01', '200'),\n" +
+                "  PARTITION p3 VALUES LESS THAN ('2025-04-01', '300')\n" +
+                ")\n" + distribution);
+        starRocksAssert.withTable("CREATE TABLE `tprimary_list_for_delete` (\n" + columns +
+                "PARTITION BY LIST(`city`) (\n" +
+                "  PARTITION p_bj VALUES IN ('beijing'),\n" +
+                "  PARTITION p_sh VALUES IN ('shanghai'),\n" +
+                "  PARTITION p_gz VALUES IN ('guangzhou')\n" +
+                ")\n" + distribution);
+        starRocksAssert.withTable("CREATE TABLE `tprimary_multi_list_for_delete` (\n" + columns +
+                "PARTITION BY LIST(`city`, `k1`) (\n" +
+                "  PARTITION p1 VALUES IN (('beijing', '2025-01-01')),\n" +
+                "  PARTITION p2 VALUES IN (('shanghai', '2025-01-01')),\n" +
+                "  PARTITION p3 VALUES IN (('beijing', '2025-02-01'), ('shanghai', '2025-02-01'))\n" +
+                ")\n" + distribution);
+        // A scan skips partitions that were never loaded, so load them all to see which ones a DELETE reads.
+        for (String table : List.of("tprimary_range_for_delete", "tprimary_multi_range_for_delete",
+                "tprimary_list_for_delete", "tprimary_multi_list_for_delete")) {
+            markLoaded(olapTableOf(table));
+        }
+    }
+
+    @Test
+    public void testIcebergDeleteNamingTablets() {
+        Exception e = Assertions.assertThrows(Exception.class,
+                () -> getDeleteExecPlan("delete from iceberg0.unpartitioned_db.t0 tablet (1) where id = 1"));
+        assertTrue(e.getMessage().contains(
+                "The `tablet` clause of DELETE is only supported for primary key tables"), e.getMessage());
+    }
+
+    // Whatever the table is partitioned by, a DELETE on a primary key table that names partitions reads only those
+    // partitions, and its sink writes only to them.
+    @Test
+    public void testPrimaryKeyDeleteNamingPartitions() throws Exception {
+        String[][] cases = {
+                // table, the partitions the DELETE names, the partitions its sink writes to
+                {"tprimary_range_for_delete", "p1, p3", "[p1, p3]"},
+                {"tprimary_multi_range_for_delete", "p1, p3", "[p1, p3]"},
+                {"tprimary_list_for_delete", "p_gz, p_bj", "[p_bj, p_gz]"},
+                {"tprimary_multi_list_for_delete", "p1, p3", "[p1, p3]"},
+        };
+        for (String[] c : cases) {
+            ExecPlan plan = getDeleteExecPlan("delete from " + c[0] + " partitions (" + c[1] + ") where v1 > 0");
+            String explain = plan.getExplainString(TExplainLevel.NORMAL);
+            assertTrue(explain.contains("partitions=2/3"), c[0] + ": " + explain);
+            assertEquals(c[2], sinkPartitionNames(plan).toString(), c[0]);
+        }
+    }
+
+    // The sink finds the partition of a deleted row by the partition column, so the rows carry it. They carry no other
+    // generated column.
+    @Test
+    public void testPrimaryKeyDeletePartitionedByGeneratedColumn() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE tprimary_generated_partition (k1 int NOT NULL, dt datetime NOT NULL, " +
+                "v1 bigint, week_start datetime AS (date_trunc('week', dt)), v2 bigint AS (v1 + 1)) " +
+                "PRIMARY KEY(k1, dt) PARTITION BY (week_start) DISTRIBUTED BY HASH(k1) BUCKETS 1 " +
+                "PROPERTIES('replication_num' = '1')");
+        ExecPlan plan = getDeleteExecPlan("delete from tprimary_generated_partition where v1 > 0");
+        OlapTableSink sink = (OlapTableSink) plan.getFragments().get(0).getSink();
+        List<String> columns = sink.getTupleDescriptor().getSlots().stream()
+                .map(slot -> slot.getColumn().getName()).collect(Collectors.toList());
+        assertEquals(List.of("k1", "dt", "week_start", "__op"), columns);
+        assertEquals(columns.size(), plan.getOutputExprs().size());
+    }
+
+    // A partition named twice is written once; without PARTITION the sink writes to every partition.
+    @Test
+    public void testPrimaryKeyDeleteSinkPartitions() throws Exception {
+        ExecPlan plan = getDeleteExecPlan("delete from tprimary_range_for_delete partitions (p2, p2) where v1 > 0");
+        assertEquals(List.of("p2"), sinkPartitionNames(plan));
+
+        plan = getDeleteExecPlan("delete from tprimary_range_for_delete where v1 > 0");
+        assertEquals(List.of("p1", "p2", "p3"), sinkPartitionNames(plan));
+    }
+
+    // PARTITION limits only the table it follows: the same table read again in a subquery is read in full.
+    @Test
+    public void testPrimaryKeyDeletePartitionLimitsOnlyTheDeletedTable() throws Exception {
+        String explain = getDeleteExecPlanString("delete from tprimary_range_for_delete partition (p1) " +
+                "where pk in (select pk from tprimary_range_for_delete where v1 > 0)");
+        assertTrue(explain.contains("partitions=1/3"), explain);
+        assertTrue(explain.contains("partitions=3/3"), explain);
+    }
+
+    // A DELETE on a primary key table that names a tablet reads only that tablet, and its sink writes only to the
+    // partition that holds it.
+    @Test
+    public void testPrimaryKeyDeleteNamingTablets() throws Exception {
+        long tablet = olapTableOf("tprimary_range_for_delete").getPartition("p2").getDefaultPhysicalPartition()
+                .getQueryableBaseIndex().getTabletIdsInOrder().get(0);
+        ExecPlan plan = getDeleteExecPlan("delete from tprimary_range_for_delete tablet (" + tablet + ") where v1 > 0");
+        List<List<Long>> scanTabletIds = plan.getScanNodes().stream()
+                .map(scan -> ((OlapScanNode) scan).getScanTabletIds())
+                .collect(Collectors.toList());
+        assertEquals(List.of(List.of(tablet)), scanTabletIds);
+        assertEquals(List.of("p2"), sinkPartitionNames(plan));
+    }
+
+    // The audit log, the query history and the profile record a DELETE sent along with other statements as SQL
+    // rebuilt from the analyzed statement, which keeps the hints, PARTITION and TABLET of the DELETE. Run as recorded,
+    // a DELETE with those clauses does what the DELETE sent does: it runs with the same hints and, through the same
+    // plan, reads and writes the same partitions and tablets; on a table without a primary key it deletes by the same
+    // partitions and conditions; or it fails with the same error.
+    @Test
+    public void testRebuiltDeleteWithPartitionsTabletsAndHintsRunsAsSent() {
+        String target = "tprimary_range_for_delete";
+        long tablet = olapTableOf(target).getPartition("p2").getDefaultPhysicalPartition()
+                .getQueryableBaseIndex().getTabletIdsInOrder().get(0);
+        List<String> deletes = List.of(
+                // a primary key table takes PARTITION and TABLET
+                "delete from " + target + " partition (p1, p3) where v1 > 0",
+                "delete from " + target + " partitions p1, p3 where v1 > 0",
+                "delete from " + target + " temporary partition (p1) where v1 > 0",
+                "delete from " + target + " tablet (" + tablet + ") where v1 > 0",
+                "delete from " + target + " partition (p2) tablet (" + tablet + ", " + tablet + ") where v1 > 0",
+                "delete /*+ set_var(query_timeout = 10) */ from " + target + " partition (p2) tablet (" + tablet
+                        + ") where v1 > 0",
+                // a table without a primary key takes PARTITION but not TABLET
+                "delete from part_t1 partition (p1) where v5 = 1",
+                "delete from part_t1 tablet (" + tablet + ") where v5 = 1");
+        Assertions.assertAll(deletes.stream().map(sent -> () -> assertRebuiltRunsAsSent(sent)));
+    }
+
+    private static void assertRebuiltRunsAsSent(String sent) {
+        StatementBase stmt = SqlParser.parse(sent, connectContext.getSessionVariable()).get(0);
+        String sentOutcome = runOutcome(stmt, sent);
+        // as the audit log rebuilds a statement sent along with others, from the statement once analyzed
+        String rebuilt = AstToSQLBuilder.toSQL(stmt);
+        StatementBase rebuiltStmt = SqlParser.parse(rebuilt, connectContext.getSessionVariable()).get(0);
+        assertEquals(sentOutcome, runOutcome(rebuiltStmt, rebuilt), sent + "\n  was rebuilt as\n" + rebuilt);
+    }
+
+    // What running a DELETE comes to: the hints it runs with, and the plan and the partitions its sink writes to, or,
+    // on a table without a primary key, the partitions and conditions it deletes by, or the error it fails with. The
+    // error leaves out the position it quotes, which differs between two spellings of one statement.
+    private static String runOutcome(StatementBase stmt, String sql) {
+        String hints = stmt.getHintNodes() == null ? "[]"
+                : stmt.getHintNodes().stream().map(HintNode::toSql).collect(Collectors.toList()).toString();
+        try {
+            connectContext.setQueryId(UUIDUtil.genUUID());
+            connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
+            connectContext.setDumpInfo(new QueryDumpInfo(connectContext));
+            connectContext.getDumpInfo().setOriginStmt(sql);
+            ExecPlan plan = StatementPlanner.plan(stmt, connectContext);
+            if (plan == null) {
+                // DeleteMgr runs it, by the partitions and conditions the analysis left on the statement
+                DeleteStmt delete = (DeleteStmt) stmt;
+                return "hints " + hints + ", deletes from partitions " + delete.getPartitionNamesList() + " where "
+                        + delete.getDeleteConditions().stream().map(ExprToSql::toSqlWithoutTbl)
+                        .collect(Collectors.toList());
+            }
+            String writes = plan.getFragments().get(0).getSink() instanceof OlapTableSink
+                    ? ", writes to partitions " + sinkPartitionNames(plan) : "";
+            return "hints " + hints + writes + "\n" + plan.getExplainString(TExplainLevel.NORMAL);
+        } catch (Exception e) {
+            return "hints " + hints + ", fails: " + String.valueOf(e.getMessage())
+                    .replaceAll(" from line \\d+, column \\d+ to line \\d+, column \\d+", "");
+        }
+    }
+
+    // An optimistic DELETE needs a shared-data table: with the session variable on, a DELETE on a primary key table of
+    // a shared-nothing cluster fails rather than running as a last-write-wins DELETE.
+    @Test
+    public void testOptimisticDeleteNeedsSharedDataTable() {
+        connectContext.getSessionVariable().setEnableOptimisticDelete(true);
+        try {
+            Exception e = Assertions.assertThrows(SemanticException.class,
+                    () -> getDeleteExecPlan("delete from tprimary where pk = 1"));
+            assertTrue(e.getMessage().contains("cannot run as an optimistic DELETE: the table is not a shared-data table"),
+                    e.getMessage());
+        } finally {
+            connectContext.getSessionVariable().setEnableOptimisticDelete(false);
+        }
+>>>>>>> cf8936187be ([BugFix][RB-1512] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#76184))
     }
 
     @Test

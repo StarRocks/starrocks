@@ -1,0 +1,7 @@
+-- name: test_json_each_null_row
+CREATE TABLE t_each_${uuid0} (id INT, a ARRAY<JSON>) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num" = "1");
+INSERT INTO t_each_${uuid0} VALUES (1, [parse_json('{"x": 1, "y": 2}')]), (2, []), (3, NULL);
+SELECT id, `key`, `value` FROM t_each_${uuid0}, json_each(a[1]) ORDER BY id, `key`;
+CLEANUP {
+    DROP TABLE IF EXISTS t_each_${uuid0} FORCE;
+} END CLEANUP

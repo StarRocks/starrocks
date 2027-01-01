@@ -43,6 +43,23 @@ public:
             }
         }
     }
+
+    // A child without row ranges can not tell which rows to skip, so it selects the whole row group. AND can ignore it,
+    // but OR must not: the other branches alone would skip the rows that only this child matches.
+    template <CompoundNodeType Type>
+    static void merge_child_row_ranges(std::optional<SparseRange<uint64_t>>& dest,
+                                       std::optional<SparseRange<uint64_t>>& child, uint64_t rg_first_row,
+                                       uint64_t rg_num_rows) {
+        if (!child.has_value()) {
+            if constexpr (Type == CompoundNodeType::AND) {
+                return;
+            } else {
+                child.emplace();
+                child->add({rg_first_row, rg_first_row + rg_num_rows});
+            }
+        }
+        merge_row_ranges<Type>(dest, child.value());
+    }
 };
 
 struct PredicateFilterEvaluator {
@@ -89,9 +106,8 @@ struct PredicateFilterEvaluator {
 
         for (const auto& child : node.compound_children()) {
             ASSIGN_OR_RETURN(auto cur_row_ranges_opt, child.visit(*this, Evaluator::ROWGROUP_ZONEMAP));
-            if (cur_row_ranges_opt.has_value()) {
-                PredicateFilterEvaluatorUtils::merge_row_ranges<Type>(row_ranges, cur_row_ranges_opt.value());
-            }
+            PredicateFilterEvaluatorUtils::merge_child_row_ranges<Type>(row_ranges, cur_row_ranges_opt, rg_first_row,
+                                                                        rg_num_rows);
         }
         return row_ranges;
     }
@@ -133,9 +149,8 @@ struct PredicateFilterEvaluator {
 
         for (const auto& child : node.compound_children()) {
             ASSIGN_OR_RETURN(auto cur_row_ranges_opt, child.visit(*this, Evaluator::PAGE_INDEX_ZONEMAP));
-            if (cur_row_ranges_opt.has_value()) {
-                PredicateFilterEvaluatorUtils::merge_row_ranges<Type>(row_ranges, cur_row_ranges_opt.value());
-            }
+            PredicateFilterEvaluatorUtils::merge_child_row_ranges<Type>(row_ranges, cur_row_ranges_opt, rg_first_row,
+                                                                        rg_num_rows);
         }
         return row_ranges;
     }
@@ -180,9 +195,8 @@ struct PredicateFilterEvaluator {
 
         for (const auto& child : node.compound_children()) {
             ASSIGN_OR_RETURN(auto cur_row_ranges_opt, child.visit(*this, Evaluator::BLOOM_FILTER));
-            if (cur_row_ranges_opt.has_value()) {
-                PredicateFilterEvaluatorUtils::merge_row_ranges<Type>(row_ranges, cur_row_ranges_opt.value());
-            }
+            PredicateFilterEvaluatorUtils::merge_child_row_ranges<Type>(row_ranges, cur_row_ranges_opt, rg_first_row,
+                                                                        rg_num_rows);
         }
         return row_ranges;
     }

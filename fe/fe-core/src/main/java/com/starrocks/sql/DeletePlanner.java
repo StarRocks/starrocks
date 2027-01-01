@@ -23,7 +23,11 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.TableName;
+<<<<<<< HEAD
 import com.starrocks.common.FeConstants;
+=======
+import com.starrocks.catalog.VirtualColumnRegistry;
+>>>>>>> cf8936187be ([BugFix][RB-1512] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#76184))
 import com.starrocks.common.StarRocksException;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.iceberg.IcebergMetadata;
@@ -319,7 +323,7 @@ public class DeletePlanner {
 
         OlapTable table = (OlapTable) deleteStatement.getTable();
         for (Column column : table.getBaseSchema()) {
-            if (column.isKey() || column.isNameWithPrefix(FeConstants.GENERATED_PARTITION_COLUMN_PREFIX)) {
+            if (DeleteAnalyzer.isDeleteColumn(table, column)) {
                 SlotDescriptor slotDescriptor = descriptorTable.addSlotDescriptor(olapTuple);
                 slotDescriptor.setIsMaterialized(true);
                 slotDescriptor.setType(column.getType());
