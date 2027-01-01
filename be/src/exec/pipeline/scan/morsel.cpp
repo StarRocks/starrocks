@@ -16,6 +16,7 @@
 
 #include <fmt/compile.h>
 
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -424,7 +425,8 @@ StatusOr<MorselPtr> PhysicalSplitMorselQueue::try_get() {
 
 rowid_t PhysicalSplitMorselQueue::_lower_bound_ordinal(Segment* segment, const SeekTuple& key, bool lower) const {
     std::string index_key =
-            key.short_key_encode(segment->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER);
+            key.short_key_index_bound(segment->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER,
+                                      false);
     uint32_t start_block_id;
     auto start_iter = segment->lower_bound(index_key);
     if (start_iter.valid()) {
@@ -447,7 +449,7 @@ rowid_t PhysicalSplitMorselQueue::_lower_bound_ordinal(Segment* segment, const S
 rowid_t PhysicalSplitMorselQueue::_upper_bound_ordinal(Segment* segment, const SeekTuple& key, bool lower,
                                                        rowid_t end) const {
     std::string index_key =
-            key.short_key_encode(segment->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER);
+            key.short_key_index_bound(segment->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER, true);
 
     auto end_iter = segment->upper_bound(index_key);
     if (end_iter.valid()) {
@@ -926,6 +928,14 @@ Status LogicalSplitMorselQueue::_init_tablet() {
                                                     _largest_rowset->num_rows(), _segment_group->num_rows()});
     _sample_splitted_scan_blocks = _splitted_scan_rows * _segment_group->num_blocks() / tablet_num_rows;
     _sample_splitted_scan_blocks = std::max<int64_t>(_sample_splitted_scan_blocks, 1);
+    // The short key encoding of DECIMAL256 is empty. If another short key column follows it, the index entries are not
+    // ordered as the rows are and cannot be the boundary of a split, so read the whole tablet with one morsel.
+    for (size_t i = 0; i + 1 < _short_key_schema->num_fields(); ++i) {
+        if (_short_key_schema->field(i)->type()->type() == TYPE_DECIMAL256) {
+            _sample_splitted_scan_blocks = std::numeric_limits<int64_t>::max();
+            break;
+        }
+    }
 
     if (_tablet_seek_ranges.empty()) {
         _block_ranges_per_seek_range.emplace_back(_segment_group->begin(), _segment_group->end());
@@ -957,7 +967,8 @@ Status LogicalSplitMorselQueue::_init_tablet() {
 
 ShortKeyIndexGroupIterator LogicalSplitMorselQueue::_lower_bound_ordinal(const SeekTuple& key, bool lower) const {
     std::string index_key =
-            key.short_key_encode(_segment_group->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER);
+            key.short_key_index_bound(_segment_group->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER,
+                                      false);
 
     auto start_iter = _segment_group->lower_bound(index_key);
     if (start_iter.valid()) {
@@ -978,7 +989,8 @@ ShortKeyIndexGroupIterator LogicalSplitMorselQueue::_lower_bound_ordinal(const S
 
 ShortKeyIndexGroupIterator LogicalSplitMorselQueue::_upper_bound_ordinal(const SeekTuple& key, bool lower) const {
     std::string index_key =
-            key.short_key_encode(_segment_group->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER);
+            key.short_key_index_bound(_segment_group->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER,
+                                      true);
 
     auto end_iter = _segment_group->upper_bound(index_key);
     return end_iter;

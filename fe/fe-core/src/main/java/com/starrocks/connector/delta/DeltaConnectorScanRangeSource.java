@@ -64,22 +64,13 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
         this.partitionIdGenerator = partitionIdGenerator;
     }
 
-<<<<<<< HEAD
-    private long addPartition(FileScanTask fileScanTask) throws AnalysisException {
-=======
-    public List<Integer> getExtendedColumnSlotIds() {
-        return extendedColumnSlotIds;
-    }
-
     // Delta paths are percent-encoded URIs, where '+' is a plain character. URLDecoder follows the form encoding and
     // turns it into a space.
     private static String decodePath(String path) {
         return URLDecoder.decode(path.replace("+", "%2B"), StandardCharsets.UTF_8);
     }
 
-    @VisibleForTesting
-    public long addPartition(FileScanTask fileScanTask) throws AnalysisException {
->>>>>>> ff95e99 ([BugFix] Fix COUNT(DISTINCT) over empty frames, DECIMAL256 short key lookup, VARBINARY in conditional functions and two other small bugs (#89240))
+    private long addPartition(FileScanTask fileScanTask) throws AnalysisException {
         List<String> partitionValues = new ArrayList<>();
         table.getPartitionColumnNames().forEach(column -> {
             partitionValues.add(fileScanTask.getPartitionValues().get(column));
@@ -126,22 +117,6 @@ public class DeltaConnectorScanRangeSource extends ConnectorScanRangeSource {
         hdfsScanRange.setFile_format(remoteFileInputFormat.toThrift());
         hdfsScanRange.setPartition_value(table.toHdfsPartition(referencedPartitionInfo));
         hdfsScanRange.setTable_id(table.getId());
-<<<<<<< HEAD
-=======
-        if (!filePathSlots.isEmpty()) {
-            String filePath = decodePath(fileStatus.getPath());
-            Map<Integer, TExpr> extendedColumns = new HashMap<>();
-            try {
-                LiteralExpr value = LiteralExprFactory.create(filePath, StringType.STRING);
-                for (SlotDescriptor slot : filePathSlots) {
-                    extendedColumns.put(slot.getId().asInt(), ExprToThrift.treeToThrift(value));
-                }
-            } catch (AnalysisException e) {
-                throw new StarRocksConnectorException("Failed to build the _file extended column", e);
-            }
-            hdfsScanRange.setExtended_columns(extendedColumns);
-        }
->>>>>>> ff95e99 ([BugFix] Fix COUNT(DISTINCT) over empty frames, DECIMAL256 short key lookup, VARBINARY in conditional functions and two other small bugs (#89240))
         // serialize dv
         if (fileScanTask.getDv() != null) {
             TDeletionVectorDescriptor dv = new TDeletionVectorDescriptor();

@@ -20,14 +20,11 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.analysis.AnalyticWindow;
+import com.starrocks.analysis.Expr;
 import com.starrocks.analysis.JoinOperator;
 import com.starrocks.catalog.FunctionSet;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.ast.JoinOperator;
-import com.starrocks.sql.ast.expression.AnalyticWindow;
-import com.starrocks.sql.ast.expression.ExprUtils;
->>>>>>> ff95e99 ([BugFix] Fix COUNT(DISTINCT) over empty frames, DECIMAL256 short key lookup, VARBINARY in conditional functions and two other small bugs (#89240))
+import com.starrocks.catalog.ScalarType;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -61,8 +58,6 @@ import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.StatisticsCalculator;
 import com.starrocks.sql.optimizer.task.TaskContext;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.Type;
 import org.apache.commons.math3.util.Pair;
 
 import java.util.Collections;
@@ -586,9 +581,9 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
             if (!FunctionSet.COUNT.equals(call.getFnName())) {
                 return subfield;
             }
-            return new CallOperator(FunctionSet.IFNULL, IntegerType.BIGINT,
+            return new CallOperator(FunctionSet.IFNULL, ScalarType.BIGINT,
                     List.of(subfield, ConstantOperator.createBigint(0)),
-                    ExprUtils.getBuiltinFunction(FunctionSet.IFNULL, new Type[] {IntegerType.BIGINT, IntegerType.BIGINT},
+                    Expr.getBuiltinFunction(FunctionSet.IFNULL, new Type[] {ScalarType.BIGINT, ScalarType.BIGINT},
                             com.starrocks.catalog.Function.CompareMode.IS_IDENTICAL));
         }
 
