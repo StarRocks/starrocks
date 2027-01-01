@@ -52,7 +52,19 @@ public class SnapshotDetailsTest {
 
     @Test
     public void testSnapshotDetailsWithoutBackupDirectory(@TempDir Path tmp) throws Exception {
-        Path backupDir = tmp.resolve("backup");
+        assertSnapshotDetails(tmp.resolve("backup"));
+    }
+
+    @Test
+    public void testSnapshotDetailsWithSymlinkedBackupDirectory(@TempDir Path tmp) throws Exception {
+        Path target = Files.createDirectory(tmp.resolve("storage"));
+        Path backupDir = Files.createSymbolicLink(tmp.resolve("backup"), target);
+        assertSnapshotDetails(backupDir);
+        Assertions.assertTrue(Files.isSymbolicLink(backupDir));
+        Assertions.assertTrue(Files.isSameFile(target, backupDir));
+    }
+
+    private void assertSnapshotDetails(Path backupDir) throws Exception {
         Repository repo = repository(backupDir);
         HdfsUtil.HdfsReader reader = Mockito.mock(HdfsUtil.HdfsReader.class);
         Mockito.when(reader.read(JOB_INFO.length)).thenReturn(JOB_INFO);

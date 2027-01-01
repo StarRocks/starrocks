@@ -446,7 +446,10 @@ public class Repository implements Writable, GsonPostProcessable {
         // A non-leader FE can serve SHOW SNAPSHOT without ever starting the backup handler.
         Path dir = getJobInfoDir();
         try {
-            Files.createDirectories(dir);
+            // Some JDK 17 releases reject an existing symlink to a directory in createDirectories.
+            if (!Files.isDirectory(dir)) {
+                Files.createDirectories(dir);
+            }
         } catch (IOException e) {
             return new Status(ErrCode.COMMON_ERROR, "Failed to create backup directory " + dir + ": " + e.getMessage());
         }
