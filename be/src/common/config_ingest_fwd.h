@@ -228,6 +228,10 @@ CONF_mInt32(get_txn_status_internal_sec, "10");
 
 CONF_mBool(enable_load_spill, "true");
 
+// Allow load spilling to fall back to remote storage when local allocation or writes fail.
+// Read when each load spill block manager is initialized; false keeps load spilling on local disk only.
+CONF_mBool(enable_load_spill_to_remote_storage, "true");
+
 // Max chunk bytes which allow to spill per flush. Default is 10MB.
 CONF_mInt64(load_spill_max_chunk_bytes, "10485760");
 

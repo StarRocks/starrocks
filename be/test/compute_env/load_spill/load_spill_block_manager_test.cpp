@@ -21,6 +21,8 @@
 #include "base/container/raw_container.h"
 #include "base/testutil/assert.h"
 #include "base/uid_util.h"
+#include "base/utility/defer_op.h"
+#include "common/config_ingest_fwd.h"
 #include "common/runtime_profile.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
@@ -50,6 +52,74 @@ protected:
     constexpr static const char* const kTestDir = "./lake_load_spill_block_manager_test";
     std::unique_ptr<spill::DirManager> _local_spill_dir_mgr;
 };
+
+TEST_F(LoadSpillBlockManagerTest, remote_spill_disabled_keeps_local_spilling) {
+    const bool previous = config::enable_load_spill_to_remote_storage;
+    DeferOp restore_config([previous] { config::enable_load_spill_to_remote_storage = previous; });
+    const std::string remote_root = std::string(kTestDir) + "/missing/remote";
+    for (bool flat_layout : {false, true}) {
+        config::enable_load_spill_to_remote_storage = false;
+        // The missing remote parent would make remote filesystem initialization fail.
+        auto manager = std::make_unique<LoadSpillBlockManager>(TUniqueId(), TUniqueId(), remote_root, nullptr,
+                                                               _local_spill_dir_mgr.get(), flat_layout, 1);
+        ASSERT_OK(manager->init());
+        ASSERT_FALSE(manager->remote_spill_enabled());
+        // A config update must not change the policy of an existing manager.
+        config::enable_load_spill_to_remote_storage = true;
+        ASSIGN_OR_ABORT(auto block, manager->acquire_block(1024));
+        ASSERT_FALSE(block->is_remote());
+        ASSERT_OK(block->append({Slice("local_data")}));
+        ASSERT_OK(block->flush());
+        ASSIGN_OR_ABORT(auto input_stream, block->get_readable());
+        raw::RawString buffer;
+        buffer.resize(10);
+        ASSERT_OK(input_stream->read_fully(buffer.data(), 10));
+        ASSERT_EQ(buffer, "local_data");
+        ASSERT_OK(manager->release_block(block));
+
+        auto forced_remote = manager->acquire_block(1024, /*force_remote=*/true);
+        ASSERT_FALSE(forced_remote.ok());
+        ASSERT_TRUE(forced_remote.status().is_capacity_limit_exceeded());
+        ASSERT_EQ(forced_remote.status().message(), "remote load spilling is disabled");
+        ASSERT_OK(manager->clear_parent_path());
+        ASSERT_TRUE(FileSystem::Default()->path_exists(remote_root).is_not_found());
+    }
+}
+
+TEST_F(LoadSpillBlockManagerTest, remote_spill_disabled_preserves_local_allocation_error) {
+    const bool previous = config::enable_load_spill_to_remote_storage;
+    DeferOp restore_config([previous] { config::enable_load_spill_to_remote_storage = previous; });
+    config::enable_load_spill_to_remote_storage = false;
+    ASSIGN_OR_ABORT(auto local_fs, FileSystemFactory::CreateSharedFromString(local_spill_dir()));
+    spill::DirManager full_dir_manager(
+            std::vector<std::shared_ptr<spill::Dir>>{std::make_shared<spill::Dir>(local_spill_dir(), local_fs, 0)});
+    auto manager =
+            std::make_unique<LoadSpillBlockManager>(TUniqueId(), TUniqueId(), kTestDir, nullptr, &full_dir_manager);
+    ASSERT_OK(manager->init());
+    auto result = manager->acquire_block(1024);
+    ASSERT_FALSE(result.ok());
+    ASSERT_TRUE(result.status().is_capacity_limit_exceeded());
+    ASSERT_EQ(result.status().message(), "no writable spill storage directories");
+    ASSERT_TRUE(FileSystem::Default()->path_exists(std::string(kTestDir) + "/load_spill").is_not_found());
+}
+
+TEST_F(LoadSpillBlockManagerTest, remote_spill_enabled_retains_allocation_fallback) {
+    const bool previous = config::enable_load_spill_to_remote_storage;
+    DeferOp restore_config([previous] { config::enable_load_spill_to_remote_storage = previous; });
+    config::enable_load_spill_to_remote_storage = true;
+    ASSIGN_OR_ABORT(auto local_fs, FileSystemFactory::CreateSharedFromString(local_spill_dir()));
+    spill::DirManager full_dir_manager(
+            std::vector<std::shared_ptr<spill::Dir>>{std::make_shared<spill::Dir>(local_spill_dir(), local_fs, 0)});
+    auto manager =
+            std::make_unique<LoadSpillBlockManager>(TUniqueId(), TUniqueId(), kTestDir, nullptr, &full_dir_manager);
+    ASSERT_OK(manager->init());
+    ASSERT_TRUE(manager->remote_spill_enabled());
+    ASSIGN_OR_ABORT(auto block, manager->acquire_block(1024));
+    ASSERT_TRUE(block->is_remote());
+    ASSERT_OK(block->append({Slice("remote_data")}));
+    ASSERT_OK(block->flush());
+    ASSERT_OK(manager->release_block(block));
+}
 
 // Test that destroying LoadSpillBlockManager without calling init() does not crash.
 // This covers the case where init() fails or is never called, and the destructor

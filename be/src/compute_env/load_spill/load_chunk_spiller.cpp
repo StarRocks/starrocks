@@ -41,7 +41,7 @@ Status LoadSpillOutputDataStream::append(RuntimeState* state, const std::vector<
     RETURN_IF_ERROR(_preallocate(total_size));
     // append data
     auto st = _block->append(data);
-    if (st.is_capacity_limit_exceeded()) {
+    if (st.is_capacity_limit_exceeded() && _block_manager->remote_spill_enabled()) {
         // No space left on device
         // Try to acquire a new block from remote storage.
         RETURN_IF_ERROR(_switch_to_remote_block(total_size));
