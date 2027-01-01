@@ -199,6 +199,9 @@ public final class MVPCTRefreshRangePartitioner extends MVPCTRefreshPartitioner 
             return null;
         }
         Expr partitionExpr = partitionExprOpt.get();
+        // Decide it before the ranges may be converted to varchar below, the min value is lost in the conversion.
+        boolean isContainsNullPartition = sourceTablePartitionRange.stream()
+                .anyMatch(range -> range.lowerEndpoint().isMinValue());
         boolean isConvertToDate = PartitionUtil.isConvertToDate(partitionExpr, refPartitionColumns.get(0));
         if (isConvertToDate && partitionExpr instanceof FunctionCallExpr
                 && !sourceTablePartitionRange.isEmpty() && MvUtils.isDateRange(sourceTablePartitionRange.get(0))) {
@@ -227,9 +230,7 @@ public final class MVPCTRefreshRangePartitioner extends MVPCTRefreshPartitioner 
         List<Expr> partitionPredicates =
                 MvUtils.convertRange(mvPartitionSlotRef, sourceTablePartitionRange);
         // range contains the min value could be null value
-        Optional<Range<PartitionKey>> nullRange = sourceTablePartitionRange.stream().
-                filter(range -> range.lowerEndpoint().isMinValue()).findAny();
-        if (nullRange.isPresent()) {
+        if (isContainsNullPartition) {
             Expr isNullPredicate = new IsNullPredicate(mvPartitionSlotRef, false);
             partitionPredicates.add(isNullPredicate);
         }
