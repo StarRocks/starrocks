@@ -38,6 +38,7 @@
 #include "column/json_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
+#include "column/object_column.h"
 #include "column/schema.h"
 #include "column/serde/column_array_serde.h"
 #include "column/serde/encode_level.h"
@@ -49,6 +50,7 @@
 #include "runtime/serde/protobuf_chunk_serde.h"
 #include "types/hll.h"
 #include "types/json_value.h"
+#include "types/percentile_value.h"
 #include "types/type_descriptor.h"
 #include "types/variant.h"
 
@@ -572,6 +574,28 @@ PARALLEL_TEST(ColumnArraySerdeTest, hll_column_failed_deserialize) {
     fp->setMode(mode);
 }
 #endif
+
+// NOLINTNEXTLINE
+PARALLEL_TEST(ColumnArraySerdeTest, percentile_column_corrupted_digest) {
+    auto column = PercentileColumn::create();
+    PercentileValue value;
+    value.add(1);
+    column->append(&value);
+    std::vector<uint8_t> buffer(ColumnArraySerde::max_serialized_size(*column));
+    const uint8_t* end = buffer.data() + buffer.size();
+    ASSERT_OK(ColumnArraySerde::serialize(*column, buffer.data()));
+    auto dst = PercentileColumn::create();
+    ASSERT_OK(ColumnArraySerde::deserialize(buffer.data(), end, dst.get()));
+    ASSERT_EQ(1, dst->size());
+    EXPECT_EQ(1, dst->get_object(0)->quantile(0.5));
+
+    // Row count, digest size, type tag, then the digest header that precedes the number of processed centroids.
+    const size_t offset = sizeof(uint32_t) + sizeof(uint64_t) + 1 + 5 * sizeof(float) + 2 * sizeof(size_t);
+    encode_fixed32_le(buffer.data() + offset, 1000);
+    auto st = ColumnArraySerde::deserialize(buffer.data(), end, dst.get());
+    ASSERT_FALSE(st.ok());
+    ASSERT_TRUE(st.status().is_corruption()) << st.status();
+}
 
 // NOLINTNEXTLINE
 PARALLEL_TEST(ColumnArraySerdeTest, decimal_column) {
