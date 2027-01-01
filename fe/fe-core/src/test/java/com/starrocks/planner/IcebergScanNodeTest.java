@@ -1309,6 +1309,20 @@ public class IcebergScanNodeTest {
     }
 
     @Test
+    public void testReachLimitDeliversNoMoreScanRanges(@Mocked IcebergTable table,
+                                                       @Mocked IcebergConnectorScanRangeSource mockSource) {
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        desc.setTable(table);
+        IcebergScanNode scanNode = new IcebergScanNode(
+                new PlanNodeId(0), desc, "IcebergScanNode",
+                IcebergTableMORParams.EMPTY, IcebergMORParams.DATA_FILE_WITHOUT_EQ_DELETE, null);
+        Deencapsulation.setField(scanNode, "scanRangeSource", mockSource);
+        scanNode.setReachLimit();
+        Assertions.assertTrue(scanNode.isReachLimit());
+        Assertions.assertTrue(scanNode.getScanRangeLocations(20).isEmpty());
+    }
+
+    @Test
     void rewriteDataFiles_shouldBuildSQL_andRunJob(@Mocked org.apache.iceberg.Table table,
                                                    @Mocked IcebergHiveCatalog icebergHiveCatalog) throws Exception {
         // --- arrange

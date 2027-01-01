@@ -392,4 +392,31 @@ TEST_F(FragmentExecutorPartitionTest, DriverAdmissionPrecedesInstantiation) {
     }
 }
 
+// An instance that has read enough rows for its limit may finish before the next round of scan ranges arrives.
+TEST(FragmentExecutorIncrementalScanRangesTest, FinishedInstanceIgnoresScanRanges) {
+    auto query_context_mgr = std::make_unique<QueryContextManager>(5);
+    ASSERT_OK(query_context_mgr->init());
+    ExecEnv exec_env;
+    exec_env._query_context_mgr = query_context_mgr.get();
+
+    TExecPlanFragmentParams request;
+    request.__set_params(TPlanFragmentExecParams());
+    request.params.query_id.__set_hi(100);
+    request.params.query_id.__set_lo(200);
+    request.params.fragment_instance_id.__set_hi(100);
+    request.params.fragment_instance_id.__set_lo(201);
+
+    const TUniqueId query_id = request.params.query_id;
+    ASSERT_OK(query_context_mgr->get_or_register(query_id).status());
+    ASSERT_NE(nullptr, query_context_mgr->get(query_id));
+
+    TExecPlanFragmentResult result;
+    ASSERT_OK(FragmentExecutor::append_incremental_scan_ranges(&exec_env, request, &result));
+    // The limit is unknown here, since an instance may also finish early for another reason.
+    ASSERT_FALSE(result.__isset.closed_scan_nodes);
+
+    query_context_mgr->remove(query_id);
+    exec_env._query_context_mgr = nullptr;
+}
+
 } // namespace starrocks::pipeline
