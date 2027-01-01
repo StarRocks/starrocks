@@ -130,6 +130,13 @@ The URL of your LDAP server. Format: `ldap://<ldap_server_host>:<ldap_server_por
 
 The admin Distinguished Name (DN) of your LDAP service.
 
+##### `ldap_auth`
+
+Optional. The authentication mode used to bind to your LDAP service. Valid values:
+
+- `simple` (default): Bind with `ldap_bind_root_dn` and `ldap_bind_root_pwd`. `ldap_bind_root_pwd` is required in this mode.
+- `none`: Anonymous bind. No password is sent and `ldap_bind_root_pwd` is not required.
+
 ##### `ldap_bind_root_pwd`
 
 The admin password of your LDAP service.
