@@ -30,6 +30,7 @@
 #include "common/config_exec_fwd.h"
 #include "exprs/agg/base_aggregate_test.h"
 #include "testutil/column_test_helper.h"
+#include "testutil/type_test_helper.h"
 
 namespace starrocks {
 // adaptor to TypeDescriptor
