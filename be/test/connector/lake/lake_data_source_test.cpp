@@ -1057,10 +1057,18 @@ TEST_F(LakeDataSourceTest, prepare_morsel_queues_loads_per_driver_metadata) {
     pool->wait();
     EXPECT_EQ(6, pool->total_executed_tasks());
     EXPECT_EQ(6, cached());
+    EXPECT_EQ(6, provider._preloaded_tablet_num_rows.size());
     // All cached now: nothing submitted.
     provider.prepare_morsel_queues({}, per_driver, true);
     pool->wait();
     EXPECT_EQ(6, pool->total_executed_tasks());
+    // The split decision of a driver takes the kept counts, without reading the metadata.
+    provider._preloaded_tablet_num_rows[raw[0]->id()] = 12345;
+    {
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(per_driver[0], scan_ranges.size(), &rows));
+        EXPECT_EQ((std::vector<int64_t>{12345, 100}), rows);
+    }
 
     // A missing version is not an error here: the split decision that needs it reports it.
     auto bad = per_driver;
@@ -1069,6 +1077,7 @@ TEST_F(LakeDataSourceTest, prepare_morsel_queues_loads_per_driver_metadata) {
     provider.prepare_morsel_queues({}, bad, true);
     pool->wait();
     EXPECT_EQ(5, cached());
+    EXPECT_TRUE(provider._preloaded_tablet_num_rows.empty());
 
     // Dynamic partition pruning: with the conjunct p = 3, the tablets of partition [1, 2] are scanned by no driver, so
     // their metadata is not loaded. Tablets 0, 2 and 4 are in [1, 2], 1, 3 and 5 in [2, 4].
@@ -1141,6 +1150,7 @@ TEST_F(LakeDataSourceTest, prepare_morsel_queues_loads_per_driver_metadata) {
         auto key = lake::MetacacheKey::tablet_metadata(
                 _tablet_mgr->tablet_metadata_location(raw[i]->id(), raw[i]->version()));
         EXPECT_EQ(i % 2 == 1, _tablet_mgr->metacache()->lookup_tablet_metadata(key, false) != nullptr) << i;
+        EXPECT_EQ(i % 2 == 1, provider._preloaded_tablet_num_rows.count(raw[i]->id()) == 1) << i;
     }
 }
 

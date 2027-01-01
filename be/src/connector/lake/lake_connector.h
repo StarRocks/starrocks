@@ -414,8 +414,8 @@ public:
             size_t num_total_scan_ranges, size_t scan_parallelism = 0) override;
 
     // When every driver has scan ranges of its own, the split decision runs once per driver, one driver after another,
-    // and each reads the metadata of only its own few tablets. Load the metadata of all the drivers' tablets here
-    // instead, in parallel as _get_tablet_num_rows() does, so that those decisions find it in the metadata cache.
+    // and each reads the metadata of only its own few tablets. Read the row counts of all the drivers' tablets here
+    // instead, in parallel as _get_tablet_num_rows() does, and keep them for those decisions.
     void prepare_morsel_queues(const std::vector<TScanRangeParams>& scan_ranges,
                                const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq,
                                bool enable_tablet_internal_parallel) override;
@@ -473,6 +473,8 @@ protected:
     // for ut: the pool of the parallel metadata reads, instead of the load segment thread pool.
     ThreadPool* _metadata_load_pool = nullptr;
 
+    // Tablet id -> row count, read by prepare_morsel_queues() for the split decisions of all the drivers.
+    std::unordered_map<int64_t, int64_t> _preloaded_tablet_num_rows;
     bool _could_split = false;
     bool _could_split_physically = false;
     bool _enable_lake_prepared_physical_split_scan = false;

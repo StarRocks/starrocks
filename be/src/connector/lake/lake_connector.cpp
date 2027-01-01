@@ -2346,6 +2346,7 @@ void LakeDataSourceProvider::prepare_morsel_queues(
     // Without per-driver ranges, the single split decision reads all the tablets at once. A grouped scan reads no
     // metadata to decide. Without prepared split, the decision reads metadata only when the tablets are fewer than
     // pipeline_dop, which the per-driver assignment does not produce.
+    _preloaded_tablet_num_rows.clear();
     const int32_t threshold = config::lake_tablet_num_rows_parallel_load_threshold;
     if (scan_ranges_per_driver_seq.empty() || !enable_tablet_internal_parallel || _is_grouped_scan ||
         !_enable_lake_prepared_physical_split_scan || threshold <= 0) {
@@ -2381,24 +2382,17 @@ void LakeDataSourceProvider::prepare_morsel_queues(
             all_ranges = std::move(pruned);
         }
     }
-    // Only what is not cached: on cached metadata this costs one cache lookup per tablet and submits nothing.
-    std::vector<TScanRangeParams> misses;
-    for (auto& range : all_ranges) {
-        const auto& internal = range.scan_range.internal_scan_range;
-        const auto location =
-                _tablet_manager->tablet_metadata_location(internal.tablet_id, std::stoll(internal.version));
-        if (_tablet_manager->metacache()->lookup_tablet_metadata(lake::MetacacheKey::tablet_metadata(location),
-                                                                 /*count_stats=*/false) == nullptr) {
-            misses.push_back(std::move(range));
-        }
-    }
-    if (misses.size() <= 1) {
+    // Keep the counts, so that the split decisions of the drivers do not look the metadata up again.
+    std::vector<int64_t> num_rows;
+    auto st = _get_tablet_num_rows(all_ranges, num_total_scan_ranges, &num_rows);
+    if (!st.ok()) {
+        // Not reported here: the split decision that needs the metadata reads it again and reports it.
+        LOG(WARNING) << "Fail to load the tablet metadata of scan node " << _plan_node_id << ": " << st;
         return;
     }
-    std::vector<int64_t> unused_num_rows;
-    // A failure is not reported here: the split decision that needs the metadata reads it again and reports it.
-    auto st = _get_tablet_num_rows(misses, num_total_scan_ranges, &unused_num_rows);
-    LOG_IF(WARNING, !st.ok()) << "Fail to load the tablet metadata of scan node " << _plan_node_id << ": " << st;
+    for (size_t i = 0; i < all_ranges.size(); ++i) {
+        _preloaded_tablet_num_rows[all_ranges[i].scan_range.internal_scan_range.tablet_id] = num_rows[i];
+    }
 }
 
 StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
@@ -2483,6 +2477,16 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
         (*tablet_num_rows)[i] = static_cast<int64_t>(rows_or.value());
         return Status::OK();
     };
+    // The counts that prepare_morsel_queues() has read for all the drivers.
+    std::vector<size_t> to_read;
+    for (size_t i = 0; i < scan_ranges.size(); ++i) {
+        auto it = _preloaded_tablet_num_rows.find(scan_ranges[i].scan_range.internal_scan_range.tablet_id);
+        if (it != _preloaded_tablet_num_rows.end()) {
+            (*tablet_num_rows)[i] = it->second;
+        } else {
+            to_read.push_back(i);
+        }
+    }
     const int32_t threshold = config::lake_tablet_num_rows_parallel_load_threshold;
     ThreadPool* pool = _metadata_load_pool;
     if (pool == nullptr && RuntimeEnv::GetInstance() != nullptr) {
@@ -2491,7 +2495,7 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
     // The threshold counts the tablets of the whole fragment: when FE assigns the ranges per driver, this runs once
     // per driver sequence with only that driver's slice, one slice after another.
     if (threshold <= 0 || num_total_scan_ranges < static_cast<size_t>(threshold) || pool == nullptr) {
-        for (size_t i = 0; i < scan_ranges.size(); ++i) {
+        for (size_t i : to_read) {
             RETURN_IF_ERROR(read_one(i));
         }
         return Status::OK();
@@ -2499,12 +2503,18 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
     // A tablet whose metadata is cached is read here, without a task, so that a hot query never waits in the pool
     // behind other queries' reads.
     std::vector<size_t> misses;
-    for (size_t i = 0; i < scan_ranges.size(); ++i) {
+    for (size_t i : to_read) {
         const auto& range = scan_ranges[i].scan_range.internal_scan_range;
         const auto location = _tablet_manager->tablet_metadata_location(range.tablet_id, std::stoll(range.version));
-        if (_tablet_manager->metacache()->lookup_tablet_metadata(lake::MetacacheKey::tablet_metadata(location),
-                                                                 /*count_stats=*/false) != nullptr) {
-            RETURN_IF_ERROR(read_one(i));
+        auto metadata = _tablet_manager->metacache()->lookup_tablet_metadata(
+                lake::MetacacheKey::tablet_metadata(location), /*count_stats=*/false);
+        if (metadata != nullptr) {
+            // The sum that get_tablet_num_rows() computes, without looking the metadata up again.
+            int64_t num_rows = 0;
+            for (const auto& rowset : metadata->rowsets()) {
+                num_rows += rowset.num_rows();
+            }
+            (*tablet_num_rows)[i] = num_rows;
         } else {
             misses.push_back(i);
         }
