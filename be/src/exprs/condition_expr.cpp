@@ -28,6 +28,7 @@
 #include "simd/selector.h"
 #include "types/logical_type.h"
 #include "util/dispatch.h"
+#include "util/json.h"
 #include "util/percentile_value.h"
 
 namespace starrocks {
@@ -167,6 +168,15 @@ public:
     }
 
 private:
+    static bool _equals(const RunTimeCppType<Type>& lhs, const RunTimeCppType<Type>& rhs) {
+        if constexpr (Type == TYPE_JSON) {
+            // the viewer returns pointers
+            return *lhs == *rhs;
+        } else {
+            return lhs == rhs;
+        }
+    }
+
     ColumnPtr _evaluate_general(const Columns& columns) {
         ColumnViewer<Type> lhs_viewer(columns[0]);
         ColumnViewer<Type> rhs_viewer(columns[1]);
@@ -179,7 +189,7 @@ private:
                 continue;
             }
 
-            if (!rhs_viewer.is_null(row) && (rhs_viewer.value(row) == lhs_viewer.value(row))) {
+            if (!rhs_viewer.is_null(row) && _equals(lhs_viewer.value(row), rhs_viewer.value(row))) {
                 result.append_null();
                 continue;
             }
