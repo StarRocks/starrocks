@@ -59,6 +59,14 @@ public:
 
     void convert_to(SeekTuple* new_tuple, const std::vector<LogicalType>& new_types) const;
 
+    // Encode the key to look up in the short key index. |upper_bound| tells whether the result is passed to the
+    // index's upper_bound() or lower_bound().
+    //
+    // The short key encoding of DECIMAL256 is empty, so index entries are ordered only by the columns before the
+    // first DECIMAL256 one. If the key reaches such a column, the result covers every entry that shares the columns
+    // before it, whatever |padding| is, and the caller has to find the exact row in that wider range.
+    std::string short_key_index_bound(size_t num_short_keys, uint8_t padding, bool upper_bound) const;
+
     std::string debug_string() const;
 
 private:
@@ -81,6 +89,18 @@ inline std::string SeekTuple::short_key_encode(size_t num_short_keys, uint8_t pa
         output.push_back(padding);
     }
     return output;
+}
+
+inline std::string SeekTuple::short_key_index_bound(size_t num_short_keys, uint8_t padding, bool upper_bound) const {
+    const size_t n = std::min(num_short_keys, columns());
+    for (size_t cid = 0; cid < n; cid++) {
+        if (schema().field(cid)->type()->type() == TYPE_DECIMAL256) {
+            std::string output = short_key_encode(cid, padding);
+            output.push_back(upper_bound ? KEY_MAXIMAL_MARKER : KEY_MINIMAL_MARKER);
+            return output;
+        }
+    }
+    return short_key_encode(num_short_keys, padding);
 }
 
 inline std::string SeekTuple::short_key_encode(size_t num_short_keys, std::vector<uint32_t> sort_key_idxes,

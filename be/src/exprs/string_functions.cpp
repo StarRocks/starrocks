@@ -3548,8 +3548,8 @@ static void extract_group_matches(const re2::StringPiece& str_sp, const re2::RE2
     size_t pos = 0;
 
     while (pos <= input.size()) {
-        re2::StringPiece remaining = input.substr(pos);
-        if (regex.Match(remaining, 0, remaining.size(), RE2::UNANCHORED, matches, max_matches)) {
+        // Match on the whole input from `pos`, so that `^`, `\A` and `\b` still see the text before it.
+        if (regex.Match(input, pos, input.size(), RE2::UNANCHORED, matches, max_matches)) {
             str_col->append(Slice(matches[group].data(), matches[group].size()));
             index += 1;
             // Move past the whole match; step one byte after a zero-length match.
