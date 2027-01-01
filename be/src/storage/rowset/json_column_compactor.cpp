@@ -245,6 +245,11 @@ Status FlatJsonColumnCompactor::_compact_columns(MutableColumns& json_datas) {
     if (st.ok()) {
         return Status::OK();
     }
+    // Do not fall back to plain JSON on memory pressure: fail so compaction preserves its flat
+    // JSON inputs and can retry later instead of silently committing plain JSON.
+    if (st.is_mem_alloc_failed() || st.is_mem_limit_exceeded()) {
+        return st;
+    }
 
     // The load path already survives this: FlatJsonColumnWriter::finish() falls back to plain JSON
     // when flattening fails, most often because a subfield exceeds config::olap_string_max_length.

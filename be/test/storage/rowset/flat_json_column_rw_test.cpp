@@ -24,6 +24,7 @@
 
 #include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
+#include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "column/column_access_path.h"
@@ -401,6 +402,53 @@ TEST_F(FlatJsonColumnRWTest, testWriteFallbackIsCountedAndLogged) {
     EXPECT_EQ(5, read_json->size());
     EXPECT_EQ(R"({"a": 1, "s": "s1"})", read_json->debug_item(0));
     EXPECT_EQ(R"({"a": 4, "s": "s4"})", read_json->debug_item(3));
+}
+
+TEST_F(FlatJsonColumnRWTest, testWriteDoesNotFallbackOnMemoryPressure) {
+    for (const Status& injected : {Status::MemoryAllocFailed("page compression"), Status::MemoryLimitExceeded("oom")}) {
+        auto fs = std::make_shared<MemoryFileSystem>();
+        ASSERT_TRUE(fs->create_dir(TEST_DIR).ok());
+        TabletColumn json_tablet_column = create_with_default_value<TYPE_JSON>("");
+        ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(TEST_DIR + "/test_flat_json_write_mem_err.data"));
+
+        _meta = std::make_shared<ColumnMetaPB>();
+        ColumnWriterOptions writer_opts;
+        writer_opts.meta = _meta.get();
+        writer_opts.meta->set_column_id(0);
+        writer_opts.meta->set_unique_id(0);
+        writer_opts.meta->set_type(TYPE_JSON);
+        writer_opts.meta->set_length(0);
+        writer_opts.meta->set_encoding(DEFAULT_ENCODING);
+        writer_opts.meta->set_compression(starrocks::LZ4_FRAME);
+        writer_opts.meta->set_is_nullable(false);
+        writer_opts.need_zone_map = false;
+        writer_opts.need_flat = true;
+
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &json_tablet_column, wfile.get()));
+        ASSERT_OK(writer->init());
+
+        MutableColumnPtr write_col = JsonColumn::create();
+        auto* json_col = down_cast<JsonColumn*>(write_col.get());
+        for (int i = 1; i <= 5; ++i) {
+            ASSIGN_OR_ABORT(auto jv, JsonValue::parse(fmt::format(R"({{"a": {}, "s": "s{}"}})", i, i)));
+            json_col->append(&jv);
+        }
+        ASSERT_OK(writer->append(*write_col));
+
+        auto* sync = SyncPoint::GetInstance();
+        sync->SetCallBack("FlatJsonColumnWriter::_write_flat_column:inject_error",
+                          [&](void* arg) { *static_cast<Status*>(arg) = injected; });
+        sync->EnableProcessing();
+        DeferOp clear_sync([&] {
+            sync->DisableProcessing();
+            sync->ClearCallBack("FlatJsonColumnWriter::_write_flat_column:inject_error");
+        });
+
+        int64_t before = FlatJsonMetrics::instance()->flat_json_write_fallback_total.value();
+        Status st = writer->finish();
+        EXPECT_EQ(injected.code(), st.code()) << st;
+        EXPECT_EQ(before, FlatJsonMetrics::instance()->flat_json_write_fallback_total.value());
+    }
 }
 
 TEST_F(FlatJsonColumnRWTest, testNothingWorthFlatteningIsNotAFallback) {

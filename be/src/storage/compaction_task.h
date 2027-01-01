@@ -263,6 +263,7 @@ protected:
     void _success_callback();
 
     void _failure_callback(const Status& st);
+    void _failure_callback(TStatusCode::type code);
 
     Status _shortcut_compact(Statistics* statistics);
 

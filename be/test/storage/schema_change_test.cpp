@@ -20,6 +20,7 @@
 #include "base/failpoint/fail_point.h"
 #include "base/logging.h"
 #include "base/testutil/assert.h"
+#include "base/testutil/scoped_updater.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "column/datum_convert.h"
@@ -1490,6 +1491,67 @@ TEST_F(SchemaChangeTest, order_conversion_exact_and_lossy_numeric) {
     input->get_column_by_index(2)->as_mutable_raw_ptr()->append_datum(Datum(int32_t{1}));
     ChunkPtr output = ChunkFactory::new_chunk(*target->schema(), 1);
     EXPECT_FALSE(changer.change_chunk_v2(input, output, *base->schema(), *target->schema(), &_mem_pool));
+}
+
+TEST_F(SchemaChangeTest, internal_sorting_propagates_add_chunk_failure) {
+    class FailingRowsetWriter final : public RowsetWriter {
+    public:
+        explicit FailingRowsetWriter(int fail_on_call) : _fail_on_call(fail_on_call) {}
+
+        Status add_chunk(const Chunk&) override {
+            if (++add_chunk_calls == _fail_on_call) {
+                return Status::MemoryAllocFailed("page compression");
+            }
+            return Status::OK();
+        }
+
+        Status flush() override {
+            ++flush_calls;
+            return Status::OK();
+        }
+
+        int add_chunk_calls = 0;
+        int flush_calls = 0;
+
+    private:
+        int _fail_on_call;
+    };
+
+    ScopedUpdater small_chunk(config::vector_chunk_size, 2);
+
+    static TTabletId next_id = 1401;
+    for (auto keys_type : {TKeysType::DUP_KEYS, TKeysType::AGG_KEYS}) {
+        const TTabletId tablet_id = next_id++;
+        TCreateTabletReq req = TabletTestHelper::gen_create_tablet_req(tablet_id, keys_type, TStorageType::COLUMN);
+        add_key_column(&req, "k1", TPrimitiveType::INT);
+        add_value_column(&req, "v1", TPrimitiveType::BIGINT, keys_type);
+        ASSERT_OK(_storage_engine->create_tablet(req));
+        DeferOp drop([&] { (void)_tablet_mgr->drop_tablet(tablet_id); });
+
+        TabletSharedPtr tablet = _tablet_mgr->get_tablet(tablet_id);
+        ASSERT_NE(nullptr, tablet);
+        Schema schema = ChunkHelper::convert_schema(tablet->tablet_schema());
+
+        auto make_chunk = [&](std::initializer_list<int32_t> keys) {
+            ChunkPtr chunk = ChunkFactory::new_chunk(schema, keys.size());
+            for (int32_t k : keys) {
+                chunk->get_column_by_index(0)->as_mutable_raw_ptr()->append_datum(Datum(k));
+                chunk->get_column_by_index(1)->as_mutable_raw_ptr()->append_datum(Datum(static_cast<int64_t>(k)));
+            }
+            return chunk;
+        };
+
+        // Fail inside the merge loop (call 1) and on the trailing batch after the loop (call 3).
+        for (int fail_on_call : {1, 3}) {
+            std::vector<ChunkPtr> chunks{make_chunk({1, 3, 5}), make_chunk({2, 4, 6})};
+            FailingRowsetWriter writer(fail_on_call);
+            Status st = SchemaChangeWithSorting::_internal_sorting(chunks, &writer, tablet);
+            EXPECT_EQ(TStatusCode::MEM_ALLOC_FAILED, st.code())
+                    << "keys_type=" << keys_type << ", fail_on_call=" << fail_on_call << ", status=" << st;
+            EXPECT_EQ(fail_on_call, writer.add_chunk_calls);
+            EXPECT_EQ(0, writer.flush_calls);
+        }
+    }
 }
 
 } // namespace starrocks

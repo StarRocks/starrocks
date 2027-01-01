@@ -16,7 +16,9 @@
 
 #include <chrono>
 #include <thread>
+#include <utility>
 
+#include "base/utility/defer_op.h"
 #include "common/config_compaction_fwd.h"
 #include "common/thread/thread.h"
 #include "runtime/current_thread.h"
@@ -118,7 +120,12 @@ void CompactionManager::submit_compaction_task(const CompactionCandidate& compac
     auto manager = this;
     auto tablet = compaction_candidate.tablet;
     auto type = compaction_candidate.type;
-    auto st = _compaction_pool->submit_func([tablet, task_id, manager, type] {
+    // A worker can finish before submit returns. Reserve the disk slot before publishing the task.
+    auto release_slot = [manager, tablet, type] { manager->decrease_task_num(tablet, type); };
+    increase_task_num(tablet, type);
+    CancelableDefer rollback(release_slot);
+    auto run = [tablet, task_id, manager, release_slot] {
+        DeferOp release(release_slot);
         SET_MODULE_TYPE(ThreadModuleType::COMPACTION);
         auto compaction_task = tablet->create_compaction_task();
         if (compaction_task != nullptr) {
@@ -132,13 +139,13 @@ void CompactionManager::submit_compaction_task(const CompactionCandidate& compac
                 compaction_task->start();
             }
         }
-        manager->decrease_task_num(tablet, type);
-    });
+    };
+    auto st = _compaction_pool->submit(std::make_shared<CancellableRunnable>(std::move(run), release_slot));
     if (!st.ok()) {
         LOG(WARNING) << "submit compaction task " << task_id << " to compaction pool failed. status:" << st.to_string();
         update_tablet_async(tablet);
     } else {
-        increase_task_num(tablet, type);
+        rollback.cancel();
     }
 }
 

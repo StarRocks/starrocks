@@ -24,6 +24,7 @@
 
 #include "base/failpoint/fail_point.h"
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/column_access_path.h"
 #include "column/column_helper.h"
@@ -3282,6 +3283,57 @@ TEST_F(FlatJsonColumnCompactTest, testCompactFallsBackOnAnyWriteFailure) {
     EXPECT_EQ(R"({"a": 1, "b": 21})", read_col->debug_item(0));
     EXPECT_EQ(R"({"a": 2, "b": 22})", read_col->debug_item(1));
     EXPECT_EQ(R"({"a": 3, "b": 23})", read_col->debug_item(2));
+}
+
+TEST_F(FlatJsonColumnCompactTest, testCompactDoesNotFallbackOnMemoryPressure) {
+    for (const Status& injected : {Status::MemoryAllocFailed("page compression"), Status::MemoryLimitExceeded("oom")}) {
+        auto fs = std::make_shared<MemoryFileSystem>();
+        ASSERT_TRUE(fs->create_dir(TEST_DIR).ok());
+        TabletColumn json_tablet_column = create_with_default_value<TYPE_JSON>("");
+        ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(TEST_DIR + "/test_flat_json_compact_mem_err.data"));
+
+        _meta.reset(new ColumnMetaPB());
+        ColumnWriterOptions writer_opts;
+        writer_opts.meta = _meta.get();
+        writer_opts.meta->set_column_id(0);
+        writer_opts.meta->set_unique_id(0);
+        writer_opts.meta->set_type(TYPE_JSON);
+        writer_opts.meta->set_length(0);
+        writer_opts.meta->set_encoding(DEFAULT_ENCODING);
+        writer_opts.meta->set_compression(starrocks::LZ4_FRAME);
+        writer_opts.meta->set_is_nullable(false);
+        writer_opts.need_zone_map = false;
+        writer_opts.need_flat = true;
+        writer_opts.is_compaction = true;
+
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &json_tablet_column, wfile.get()));
+        ASSERT_OK(writer->init());
+
+        // clang-format off
+        MutableColumns jsons = to_mutable_columns({
+                normal_json(R"({"a": 1, "b": 21})", false),
+                normal_json(R"({"a": 2, "b": 22})", false),
+                normal_json(R"({"a": 3, "b": 23})", false),
+        });
+        // clang-format on
+        for (auto& json : jsons) {
+            ASSERT_OK(writer->append(*json));
+        }
+
+        auto* sync = SyncPoint::GetInstance();
+        sync->SetCallBack("FlatJsonColumnWriter::_write_flat_column:inject_error",
+                          [&](void* arg) { *static_cast<Status*>(arg) = injected; });
+        sync->EnableProcessing();
+        DeferOp clear_sync([&] {
+            sync->DisableProcessing();
+            sync->ClearCallBack("FlatJsonColumnWriter::_write_flat_column:inject_error");
+        });
+
+        int64_t fallbacks_before = FlatJsonMetrics::instance()->flat_json_compaction_fallback_total.value();
+        Status st = writer->finish();
+        EXPECT_EQ(injected.code(), st.code()) << st;
+        EXPECT_EQ(fallbacks_before, FlatJsonMetrics::instance()->flat_json_compaction_fallback_total.value());
+    }
 }
 
 } // namespace starrocks
