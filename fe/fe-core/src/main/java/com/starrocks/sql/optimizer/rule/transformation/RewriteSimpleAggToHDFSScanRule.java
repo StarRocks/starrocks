@@ -231,8 +231,8 @@ public class RewriteSimpleAggToHDFSScanRule extends TransformationRule {
             return false;
         }
 
-        // no materialized column in predicate of aggregation
-        if (hasMaterializedColumnInPredicate(scanOperator, aggregationOperator.getPredicate())) {
+        // The rewrite drops the HAVING predicate. One on partition columns is normally pushed down to the scan already.
+        if (aggregationOperator.getPredicate() != null) {
             return false;
         }
 
