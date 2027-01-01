@@ -281,13 +281,11 @@ TEST(ObjectColumnTest, percentile_rejects_corrupted_slice) {
 
     auto src = PercentileColumn::create();
     src->append(&value);
-    Buffer<uint8_t> buffer;
-    Buffer<Slice> slices;
-    src->build_slices(buffer, slices);
+    const Slice* slices = reinterpret_cast<const Slice*>(src->raw_data());
     const std::string bytes = slices[0].to_string();
 
     auto dst = PercentileColumn::create();
-    ASSERT_TRUE(dst->append_strings(slices.data(), 1));
+    ASSERT_TRUE(dst->append_strings(slices, 1));
     ASSERT_TRUE(dst->deserialize_and_append(slices[0]));
     ASSERT_EQ(2, dst->size());
     EXPECT_FLOAT_EQ(2, dst->get_object(0)->quantile(0.5));
