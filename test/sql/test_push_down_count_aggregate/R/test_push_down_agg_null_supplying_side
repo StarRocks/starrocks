@@ -1,0 +1,95 @@
+-- name: test_push_down_agg_null_supplying_side
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table tp_${uuid0} (k int, v int) duplicate key(k) distributed by hash(k) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+create table tk_${uuid0} (k int not null, v int, s varchar(10)) duplicate key(k) distributed by hash(k) buckets 2 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into tp_${uuid0} values (1, 3), (2, 4), (3, null), (1, 7), (4, 3), (5, 9);
+-- result:
+-- !result
+insert into tk_${uuid0} values (1, 10, 'a'), (2, 20, 'x'), (6, 60, 'y');
+-- result:
+-- !result
+set cbo_push_down_aggregate_mode = 1;
+-- result:
+-- !result
+select a.k, max(coalesce(b.v, 0)) from tp_${uuid0} a left join tk_${uuid0} b on a.k = b.k group by a.k order by a.k;
+-- result:
+1	10
+2	20
+3	0
+4	0
+5	0
+-- !result
+select a.k, sum(ifnull(b.v, 1)), sum(1) from tp_${uuid0} a left join tk_${uuid0} b on a.k = b.k group by a.k order by a.k;
+-- result:
+1	20	2
+2	20	1
+3	1	1
+4	1	1
+5	1	1
+-- !result
+select a.k, max(b.v is null), max(b.v is not null), max(b.v <=> null) from tp_${uuid0} a left join tk_${uuid0} b on a.k = b.k group by a.k order by a.k;
+-- result:
+1	0	1	0
+2	0	1	0
+3	1	0	1
+4	1	0	1
+5	1	0	1
+-- !result
+select a.k, max(coalesce(b.v, 0)) from tk_${uuid0} b right join tp_${uuid0} a on a.k = b.k group by a.k order by a.k;
+-- result:
+1	10
+2	20
+3	0
+4	0
+5	0
+-- !result
+select a.k, max(coalesce(b.v, 0)) from tp_${uuid0} a full join tk_${uuid0} b on a.k = b.k group by a.k order by a.k;
+-- result:
+None	60
+1	10
+2	20
+3	0
+4	0
+5	0
+-- !result
+select a.k, max(case when b.s = 'a' then ifnull(b.v, 5) else ifnull(b.v, 6) end) from tp_${uuid0} a left join tk_${uuid0} b on a.k = b.k group by a.k order by a.k;
+-- result:
+1	10
+2	20
+3	6
+4	6
+5	6
+-- !result
+select a.k, max(b.v), sum(b.v + 1), sum(case when b.s = 'a' then b.v end) from tp_${uuid0} a left join tk_${uuid0} b on a.k = b.k group by a.k order by a.k;
+-- result:
+1	10	22	20
+2	20	21	None
+3	None	None	None
+4	None	None	None
+5	None	None	None
+-- !result
+select a.k, max(b.c) from tp_${uuid0} a left join (select k, coalesce(v, 0) c from tk_${uuid0}) b on a.k = b.k group by a.k order by a.k;
+-- result:
+1	10
+2	20
+3	None
+4	None
+5	None
+-- !result
+select a.k, max(b.v), sum(nullif(b.v, 10)), max(coalesce(b.v, b.k)) from tp_${uuid0} a left join tk_${uuid0} b on a.k = b.k group by a.k order by a.k;
+-- result:
+1	10	None	10
+2	20	20	20
+3	None	None	None
+4	None	None	None
+5	None	None	None
+-- !result
