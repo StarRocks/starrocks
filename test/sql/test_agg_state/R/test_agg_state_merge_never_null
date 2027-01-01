@@ -1,0 +1,146 @@
+-- name: test_agg_state_merge_never_null
+DROP DATABASE IF EXISTS test_agg_state_merge_never_null_${uuid0};
+-- result:
+-- !result
+CREATE DATABASE test_agg_state_merge_never_null_${uuid0};
+-- result:
+-- !result
+USE test_agg_state_merge_never_null_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (k INT NOT NULL, g INT NOT NULL, i INT)
+DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1, 1000), (2, 1, 2000), (3, 1, NULL), (4, 2, 7), (5, 3, NULL), (6, 3, NULL);
+-- result:
+-- !result
+SELECT g, multi_distinct_count(i), ndv(i), approx_count_distinct(i), ds_hll_count_distinct(i), ds_theta_count_distinct(i), bitmap_union_int(i)
+FROM t GROUP BY g ORDER BY g;
+-- result:
+1	2	2	2	2	2	2
+2	1	1	1	1	1	1
+3	0	0	0	0	0	0
+-- !result
+SELECT g, multi_distinct_count_merge(multi_distinct_count_state(i)),
+       ndv_merge(ndv_state(i)),
+       approx_count_distinct_merge(approx_count_distinct_state(i)),
+       ds_hll_count_distinct_merge(ds_hll_count_distinct_state(i)),
+       ds_theta_count_distinct_merge(ds_theta_count_distinct_state(i)),
+       bitmap_union_int_merge(bitmap_union_int_state(i))
+FROM t GROUP BY g ORDER BY g;
+-- result:
+1	2	2	2	2	2	2
+2	1	1	1	1	1	1
+3	0	0	0	0	0	0
+-- !result
+SELECT multi_distinct_count_merge(multi_distinct_count_state(i)),
+       ndv_merge(ndv_state(i)),
+       approx_count_distinct_merge(approx_count_distinct_state(i)),
+       ds_hll_count_distinct_merge(ds_hll_count_distinct_state(i)),
+       ds_theta_count_distinct_merge(ds_theta_count_distinct_state(i)),
+       bitmap_union_int_merge(bitmap_union_int_state(i))
+FROM t WHERE g = 3;
+-- result:
+0	0	0	0	0	0
+-- !result
+SELECT multi_distinct_count_merge(multi_distinct_count_state(i)),
+       ndv_merge(ndv_state(i)),
+       approx_count_distinct_merge(approx_count_distinct_state(i)),
+       ds_hll_count_distinct_merge(ds_hll_count_distinct_state(i)),
+       ds_theta_count_distinct_merge(ds_theta_count_distinct_state(i)),
+       bitmap_union_int_merge(bitmap_union_int_state(i))
+FROM t WHERE g > 3;
+-- result:
+0	0	0	0	0	0
+-- !result
+SELECT g FROM t GROUP BY g HAVING ndv_merge(ndv_state(i)) = 0 ORDER BY g;
+-- result:
+3
+-- !result
+SELECT g, sum_merge(sum_state(i)), max_merge(max_state(i)) FROM t GROUP BY g ORDER BY g;
+-- result:
+1	3000	2000
+2	7	7
+3	None	None
+-- !result
+SET streaming_preaggregation_mode = 'force_streaming';
+-- result:
+-- !result
+SET new_planner_agg_stage = 2;
+-- result:
+-- !result
+SELECT g, multi_distinct_count_merge(multi_distinct_count_state(i)),
+       ndv_merge(ndv_state(i)),
+       approx_count_distinct_merge(approx_count_distinct_state(i)),
+       ds_hll_count_distinct_merge(ds_hll_count_distinct_state(i)),
+       ds_theta_count_distinct_merge(ds_theta_count_distinct_state(i)),
+       bitmap_union_int_merge(bitmap_union_int_state(i))
+FROM t GROUP BY g ORDER BY g;
+-- result:
+1	2	2	2	2	2	2
+2	1	1	1	1	1	1
+3	0	0	0	0	0	0
+-- !result
+SET streaming_preaggregation_mode = 'auto';
+-- result:
+-- !result
+SET new_planner_agg_stage = 0;
+-- result:
+-- !result
+CREATE TABLE s (
+  g INT NOT NULL,
+  s0 multi_distinct_count(INT),
+  s1 ndv(INT),
+  s2 approx_count_distinct(INT),
+  s3 ds_hll_count_distinct(INT),
+  s4 ds_theta_count_distinct(INT),
+  s5 bitmap_union_int(INT)
+) AGGREGATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO s SELECT g, multi_distinct_count_state(i), ndv_state(i), approx_count_distinct_state(i), ds_hll_count_distinct_state(i), ds_theta_count_distinct_state(i), bitmap_union_int_state(i) FROM t;
+-- result:
+-- !result
+SELECT g, multi_distinct_count_merge(s0), ndv_merge(s1), approx_count_distinct_merge(s2), ds_hll_count_distinct_merge(s3), ds_theta_count_distinct_merge(s4), bitmap_union_int_merge(s5)
+FROM s GROUP BY g ORDER BY g;
+-- result:
+1	2	2	2	2	2	2
+2	1	1	1	1	1	1
+3	0	0	0	0	0	0
+-- !result
+SELECT multi_distinct_count_merge(s0), ndv_merge(s1), approx_count_distinct_merge(s2), ds_hll_count_distinct_merge(s3), ds_theta_count_distinct_merge(s4), bitmap_union_int_merge(s5)
+FROM s WHERE g > 3;
+-- result:
+0	0	0	0	0	0
+-- !result
+CREATE MATERIALIZED VIEW mv_t AS
+SELECT g, ndv_union(ndv_state(i)) AS ndv_i, ds_hll_count_distinct_union(ds_hll_count_distinct_state(i)) AS ds_hll_i FROM t GROUP BY g;
+-- result:
+-- !result
+function: wait_materialized_view_finish()
+-- result:
+None
+-- !result
+function: print_hit_materialized_view("SELECT g, ndv(i), ds_hll_count_distinct(i) FROM t GROUP BY g ORDER BY g;", "mv_t")
+-- result:
+True
+-- !result
+SELECT g, ndv(i), ds_hll_count_distinct(i) FROM t GROUP BY g ORDER BY g;
+-- result:
+1	2	2
+2	1	1
+3	0	0
+-- !result
+function: print_hit_materialized_view("SELECT ndv(i), ds_hll_count_distinct(i) FROM t WHERE g = 3;", "mv_t")
+-- result:
+True
+-- !result
+SELECT ndv(i), ds_hll_count_distinct(i) FROM t WHERE g = 3;
+-- result:
+0	0
+-- !result
+
+CLEANUP {
+DROP DATABASE IF EXISTS test_agg_state_merge_never_null_${uuid0} FORCE;
+} END CLEANUP

@@ -455,6 +455,8 @@ public class AggStateCombinatorTest extends MVTestBase {
             Assertions.assertTrue(result instanceof AggStateMergeCombinator);
             Assertions.assertFalse(result.getReturnType().isWildcardDecimal());
             Assertions.assertFalse(result.getReturnType().isPseudoType());
+            // the merge returns the final result, so it is nullable only if the aggregate function itself is
+            Assertions.assertEquals(aggFunc.isNullable(), result.isNullable(), aggStateFuncName);
         }
         Assertions.assertTrue(supportedAggFunctions.size() >= SUPPORTED_AGG_STATE_FUNCTIONS.size());
     }
