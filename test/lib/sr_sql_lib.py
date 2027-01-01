@@ -985,11 +985,15 @@ class StarrocksSQLApiLib(object):
                     log.info("killed statement: %s" % e)
                     outcome.append("failed")
 
-            def on_leader():
+            def on_leader(running=False):
+                # An INSERT leaves current_queries for a moment between its planning entry and the entry of its
+                # coordinator; RUNNING is the state of the latter.
                 res = self.execute_sql("show proc '/current_queries'", ori=True)
                 tools.assert_true(res["status"], "cannot list the queries of the leader: %s" % str(res["msg"]))
-                idx = [col[0] for col in res["desc"]].index("ConnectionId")
-                return any(str(row[idx]) == victim_id for row in res["result"])
+                names = [col[0] for col in res["desc"]]
+                conn_idx, state_idx = names.index("ConnectionId"), names.index("ExecState")
+                return any(str(row[conn_idx]) == victim_id and (not running or row[state_idx] == "RUNNING")
+                           for row in res["result"])
 
             def on_observer():
                 res = self.execute_sql("show processlist", ori=True, lib=self.observer_lib)
@@ -998,14 +1002,19 @@ class StarrocksSQLApiLib(object):
                 return any(str(row[idx]) == victim_id for row in res["result"])
 
             def wait_until(condition, seconds):
+                # Return what was seen last: asking again may land in that moment and contradict it.
                 deadline = time.time() + seconds
-                while not condition() and time.time() < deadline:
+                while True:
+                    if condition():
+                        return True
+                    if time.time() >= deadline:
+                        return False
                     time.sleep(0.2)
-                return condition()
 
             thread = threading.Thread(target=run, daemon=True)
             thread.start()
-            tools.assert_true(wait_until(on_leader, 60), "the leader does not run the statement: %s" % outcome)
+            tools.assert_true(wait_until(lambda: on_leader(running=True), 60),
+                              "the leader does not run the statement: %s" % outcome)
 
             res = self.observer_execute_sql("%s %s" % (kill, victim_id))
             tools.assert_true(res["status"], "%s failed: %s" % (kill, str(res["msg"])))
