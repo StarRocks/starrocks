@@ -44,6 +44,7 @@ import com.starrocks.analysis.TableName;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.ResourceGroupMgr;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.FeConstants;
@@ -82,6 +83,7 @@ import com.starrocks.thrift.TRefreshTableRequest;
 import com.starrocks.thrift.TRefreshTableResponse;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
@@ -355,6 +357,9 @@ public class GlobalStateMgrTest {
             addedBe.setTabletMaxCompactionScore(42L);
             clusterInfo.replayAddBackend(addedBe);
             clusterInfo.replayDropBackend(initialBe);
+            TabletMeta tabletMeta = new TabletMeta(1L, 2L, 3L, 4L, TStorageMedium.HDD);
+            globalStateMgr.getTabletInvertedIndex().addTablet(30001L, tabletMeta);
+            globalStateMgr.getTabletInvertedIndex().addTablet(30002L, tabletMeta);
             globalStateMgr.getTabletInvertedIndex().addReplica(
                     30001L, new Replica(40001L, addedBe.getId(), 0, Replica.ReplicaState.NORMAL));
             globalStateMgr.getTabletInvertedIndex().addReplica(
