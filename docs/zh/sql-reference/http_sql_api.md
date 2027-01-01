@@ -70,7 +70,7 @@ Authorization: Bearer <token>
 | Field                    | Description                                                  |
 | ------------------------ | :----------------------------------------------------------- |
 | query                    | SQL 语句，STRING 格式。当前支持 SELECT、SHOW、EXPLAIN、KILL 语句。一次 HTTP 请求只允许执行一条 SQL。 |
-| sessionVariables         | 指定的 session 变量，JSON 格式。可选，默认为空。设置的 session 变量在同一连接中始终有效，连接断开后 session 变量失效。 |
+| sessionVariables         | 指定的 session 变量，JSON 格式。可选，默认为空。设置的 session 变量仅对携带它的请求生效，需要时请在每个请求中携带。 |
 
 ### Request header
 

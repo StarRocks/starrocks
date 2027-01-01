@@ -68,7 +68,7 @@ No username is sent with a token: StarRocks takes it from the claim named by the
 | Field                    | Description                                                  |
 | ------------------------ | :----------------------------------------------------------- |
 | query                    | The SQL query, in STRING format. Only SELECT, SHOW, EXPLAIN, and KILL statements are supported. You can run only one SQL query for an HTTP request. |
-| sessionVariables         | The [session variable](./System_variable.md) you want to set for the query, in JSON format. This field is optional. Default is empty. The session variable you set takes effect for the same connection and becomes ineffective when the connection is closed. |
+| sessionVariables         | The [session variable](./System_variable.md) you want to set for the query, in JSON format. This field is optional. Default is empty. The session variables apply only to the request that carries them, so send them with every request that needs them. |
 
 ### Request header
 

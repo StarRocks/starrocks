@@ -23,6 +23,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.RowBatch;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.sql.plan.ExecPlan;
@@ -343,6 +344,92 @@ public class ExecuteSqlActionTest extends StarRocksHttpTestCase {
     }
 
     @Test
+    public void testSessionVariablesApplyOnlyToTheirRequest() throws Exception {
+        List<Connection> connections = new ArrayList<>();
+        OkHttpClient client = connectionTrackingClient(connections);
+        try {
+            Assertions.assertEquals("7", showQueryTimeout(client, "{\"query_timeout\":\"7\"}"));
+            Assertions.assertEquals(defaultQueryTimeout(), showQueryTimeout(client, null));
+            Assertions.assertEquals(2, connections.size());
+            Assertions.assertSame(connections.get(0), connections.get(1), "Both requests must use one connection");
+        } finally {
+            client.connectionPool().evictAll();
+        }
+    }
+
+    @Test
+    public void testFailedRequestSessionVariablesDoNotLeak() throws Exception {
+        List<Connection> connections = new ArrayList<>();
+        OkHttpClient client = connectionTrackingClient(connections);
+        try {
+            // query_timeout is applied before the unknown variable fails the request.
+            Request failing = sqlRequest("select 1", "{\"query_timeout\":\"7\",\"no_such_variable\":\"1\"}");
+            try (Response response = client.newCall(failing).execute()) {
+                Assertions.assertEquals(500, response.code());
+                String msg = new JSONObject(Objects.requireNonNull(response.body()).string()).getString("msg");
+                Assertions.assertTrue(msg.contains("Unknown system variable"), msg);
+            }
+            Assertions.assertEquals(defaultQueryTimeout(), showQueryTimeout(client, null));
+            Assertions.assertEquals(2, connections.size());
+            Assertions.assertSame(connections.get(0), connections.get(1), "Both requests must use one connection");
+        } finally {
+            client.connectionPool().evictAll();
+        }
+    }
+
+    @Test
+    public void testOnlyOutputResultRawAppliesOnlyToItsRequest(@Mocked DefaultCoordinator coordinator) throws Exception {
+        mockQueryCoordinator(coordinator);
+        RowBatch batch = new RowBatch();
+        batch.setEos(true);
+        new Expectations() {
+            {
+                coordinator.getNext();
+                result = batch;
+            }
+        };
+
+        List<Connection> connections = new ArrayList<>();
+        OkHttpClient client = connectionTrackingClient(connections);
+        String rawQuery = new JSONObject().put("query", "select 1").put("onlyOutputResultRaw", true).toString();
+        try {
+            try (Response response = client.newCall(sqlRequest("select 1").newBuilder()
+                    .post(RequestBody.create(JSON, rawQuery)).build()).execute()) {
+                Assertions.assertEquals(200, response.code());
+                String body = Objects.requireNonNull(response.body()).string();
+                Assertions.assertTrue(body.startsWith("{\"meta\":"), body);
+                Assertions.assertFalse(body.contains("\"statistics\""), body);
+            }
+            try (Response response = client.newCall(sqlRequest("select 1")).execute()) {
+                Assertions.assertEquals(200, response.code());
+                String body = Objects.requireNonNull(response.body()).string();
+                new JSONObject(body.split("\n", 2)[0]).getInt("connectionId");
+                Assertions.assertTrue(body.contains("\"statistics\""), body);
+            }
+            Assertions.assertEquals(2, connections.size());
+            Assertions.assertSame(connections.get(0), connections.get(1), "Both requests must use one connection");
+        } finally {
+            client.connectionPool().evictAll();
+        }
+    }
+
+    @Test
+    public void testRequestRunsInTheCatalogOfItsUrl() throws Exception {
+        String catalog = "hive_catalog";
+        CatalogMgr catalogMgr = GlobalStateMgr.getCurrentState().getCatalogMgr();
+        // SHOW VARIABLES reads no catalog metadata, so the catalog only has to exist.
+        new Expectations(catalogMgr) {
+            {
+                catalogMgr.catalogExists(catalog);
+                result = true;
+            }
+        };
+        String api = "/api/v1/catalogs/" + catalog + "/sql";
+        Assertions.assertEquals(catalog, showVariable(networkClient, api, "catalog", "{\"query_timeout\":\"7\"}"));
+        Assertions.assertEquals(catalog, showVariable(networkClient, api, "catalog", null));
+    }
+
+    @Test
     public void testStreamingErrorClosesConnection(@Mocked DefaultCoordinator coordinator) throws Exception {
         mockQueryCoordinator(coordinator);
         new Expectations() {
@@ -372,6 +459,45 @@ public class ExecuteSqlActionTest extends StarRocksHttpTestCase {
                 .url(BASE_URL + QUERY_EXECUTE_API)
                 .post(RequestBody.create(JSON, new JSONObject().put("query", sql).toString()))
                 .build();
+    }
+
+    // sessionVariables is a JSON object literal, so the test controls the order the server applies them in.
+    private Request sqlRequest(String sql, String sessionVariables) {
+        String body = "{\"query\":" + JSONObject.quote(sql) + ",\"sessionVariables\":" + sessionVariables + "}";
+        return sqlRequest(sql).newBuilder().post(RequestBody.create(JSON, body)).build();
+    }
+
+    // Records the connection each call uses, so a test can check that its requests shared one.
+    private OkHttpClient connectionTrackingClient(List<Connection> connections) {
+        return networkClient.newBuilder()
+                .retryOnConnectionFailure(false)
+                .callTimeout(10, TimeUnit.SECONDS)
+                .eventListener(new EventListener() {
+                    @Override
+                    public void connectionAcquired(Call call, Connection connection) {
+                        connections.add(connection);
+                    }
+                })
+                .build();
+    }
+
+    private String showQueryTimeout(OkHttpClient client, String sessionVariables) throws IOException {
+        return showVariable(client, QUERY_EXECUTE_API, "query_timeout", sessionVariables);
+    }
+
+    private String showVariable(OkHttpClient client, String api, String variable, String sessionVariables)
+            throws IOException {
+        String sql = "show variables like '" + variable + "'";
+        Request request = sessionVariables == null ? sqlRequest(sql) : sqlRequest(sql, sessionVariables);
+        try (Response response = client.newCall(request.newBuilder().url(BASE_URL + api).build()).execute()) {
+            String body = Objects.requireNonNull(response.body()).string();
+            Assertions.assertEquals(200, response.code(), body);
+            return new JSONObject(body).getJSONArray("data").getJSONObject(0).getString("Value");
+        }
+    }
+
+    private String defaultQueryTimeout() {
+        return String.valueOf(GlobalStateMgr.getCurrentState().getVariableMgr().getDefaultSessionVariable().getQueryTimeoutS());
     }
 
     private void mockQueryCoordinator(DefaultCoordinator coordinator) {
