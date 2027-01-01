@@ -35,6 +35,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.ast.expression.UserVariableHint;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
@@ -72,7 +73,10 @@ public class PrepareStmtPlanner {
                 return StatementPlanner.plan(stmt, session);
             }
             QueryStatement queryStmt = (QueryStatement) stmt;
-            if (!queryStmt.isPointQuery()) {
+            // Every EXECUTE computes the variables of the hints again, a cached plan would keep their first values.
+            boolean hasUserVariableHint = queryStmt.isExistQueryScopeHint()
+                    && queryStmt.getAllQueryScopeHints().stream().anyMatch(UserVariableHint.class::isInstance);
+            if (!queryStmt.isPointQuery() || hasUserVariableHint) {
                 return StatementPlanner.plan(stmt, session);
             }
             // get_query_profile() is authorized at analysis time against the literal query id; a cached plan would
