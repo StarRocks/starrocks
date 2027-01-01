@@ -266,6 +266,31 @@ public class RuntimeFilterTest extends PlanTestBase {
         assertTrue(probes.contains("probe_expr = (1: v1)") && probes.contains("probe_expr = (4: v4)"), plan);
     }
 
+    // the scan of the table, the last node of its fragment
+    private static String scanOfTable(String verbosePlan, String table) {
+        int start = verbosePlan.indexOf("table: " + table + ", rollup: ");
+        assertTrue(start >= 0, verbosePlan);
+        return verbosePlan.substring(start).split("PLAN FRAGMENT")[0];
+    }
+
+    /**
+     * ASSERT NUMBER OF ROWS outputs a row of NULLs for an empty input. A null-safe filter below it used to drop the only
+     * row of the scalar subquery and thereby turn the subquery into NULL, which `<=>` then matched.
+     */
+    @Test
+    public void testNullSafeRuntimeFilterStaysAboveAssertNumRows() throws Exception {
+        String sql = "select count(*) from t0 where (select v4 from t1) %s (select max(v7) from t2)";
+        String plan = getVerboseExplain(String.format(sql, "<=>"));
+        assertContains(plan, "ASSERT NUMBER OF ROWS", "] <=> [", "build runtime filters:");
+        assertTrue(!scanOfTable(plan, "t1").contains("probe_expr"), plan);
+        assertNoUselessRuntimeFilterPlacement(plan);
+
+        // a filter that rejects NULL drops the made-up row again, so it still reaches the scan
+        plan = getVerboseExplain(String.format(sql, "="));
+        assertContains(plan, "ASSERT NUMBER OF ROWS", "] = [", "build runtime filters:");
+        assertTrue(scanOfTable(plan, "t1").contains("probe_expr"), plan);
+    }
+
     // Probe placements, one line each, of the TopN filter the aggregation builds on `column`; null when it builds none.
     private static List<String> aggTopNFilterProbes(String verbosePlan, String column) {
         Matcher build = Pattern.compile("filter_id = (\\d+), build_expr = \\(<slot \\d+> \\d+: " + column + "\\)")
