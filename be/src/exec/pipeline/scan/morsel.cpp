@@ -17,7 +17,6 @@
 #include <fmt/compile.h>
 
 #include <limits>
-
 #include <memory>
 #include <mutex>
 
@@ -505,8 +504,8 @@ rowid_t PhysicalSplitMorselQueue::_lower_bound_ordinal(Segment* segment, const S
 
 rowid_t PhysicalSplitMorselQueue::_upper_bound_ordinal(Segment* segment, const SeekTuple& key, bool lower,
                                                        rowid_t end) const {
-    std::string index_key = key.short_key_index_bound(segment->num_short_keys(),
-                                                      lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER, true);
+    std::string index_key =
+            key.short_key_index_bound(segment->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER, true);
 
     auto end_iter = segment->upper_bound(index_key);
     if (end_iter.valid()) {
