@@ -43,7 +43,7 @@ public class RangerStarRocksAccessRequest extends RangerAccessRequestImpl {
         request.setClusterName("starrocks");
         request.setAccessTime(new Date());
 
-        LOG.debug("RangerStarRocksAccessRequest | " + request);
+        LOG.debug("RangerStarRocksAccessRequest | {}", request);
 
         return request;
     }
