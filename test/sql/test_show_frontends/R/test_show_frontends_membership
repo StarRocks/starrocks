@@ -1,0 +1,5 @@
+-- name: test_show_frontends_membership @multi_fe
+observer: show frontends;
+-- result:
+[REGEX](?s)^(?!.*\tOBSERVER\t-?\d+\tfalse\ttrue\t).*\tLEADER\t-?\d+\ttrue\ttrue\t.*$
+-- !result

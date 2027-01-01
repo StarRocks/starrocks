@@ -1,0 +1,2 @@
+-- name: test_show_frontends_membership @multi_fe
+observer: show frontends;
