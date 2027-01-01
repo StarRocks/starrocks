@@ -77,7 +77,10 @@ public final class AggregatedMaterializedViewPushDownRewriter extends Materializ
     @Override
     public OptExpression doRewrite(MvRewriteContext mvContext) {
         OptExpression input = mvContext.getQueryExpression();
-        AggRewriteInfo rewriteInfo = process(input, AggregatePushDownContext.EMPTY);
+        // The rewrite replaces inputs in place, e.g. a subquery that is already rewritten when the aggregate above it
+        // turns out not to be. Work on a copy, so that a failed rewrite leaves the query as it was: otherwise the query
+        // keeps mv scans that postRewrite has never pruned.
+        AggRewriteInfo rewriteInfo = process(copyTree(input), AggregatePushDownContext.EMPTY);
         if (rewriteInfo.hasRewritten()) {
             Optional<OptExpression> res = rewriteInfo.getOp();
             logMVRewrite(mvContext, "AggregateJoin pushdown rewrite success");
@@ -89,6 +92,15 @@ public final class AggregatedMaterializedViewPushDownRewriter extends Materializ
             input.getOp().setOpRuleBit(OP_MV_AGG_PUSH_DOWN_REWRITE);
             return null;
         }
+    }
+
+    private static OptExpression copyTree(OptExpression root) {
+        return OptExpression.builder()
+                .with(root)
+                .setInputs(root.getInputs().stream()
+                        .map(AggregatedMaterializedViewPushDownRewriter::copyTree)
+                        .collect(Collectors.toList()))
+                .build();
     }
 
     @VisibleForTesting
