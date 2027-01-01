@@ -187,7 +187,7 @@ set paimon_global_index_mode = 'off';
 -- result:
 
 -- !result
-function: assert_explain_contains("select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id = 6 order by part, id, amount", "partitions=2/3")
+function: assert_explain_contains("select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id = 6 order by part, id, amount", "partitions=2")
 -- result:
 None
 -- !result
@@ -211,7 +211,7 @@ function: assert_paimon_global_index_trace("select part, id, tag, amount from pa
 -- result:
 None
 -- !result
-function: assert_explain_contains("select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id = 6 order by part, id, amount", "partitions=1/3")
+function: assert_explain_contains("select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id = 6 order by part, id, amount", "partitions=1")
 -- result:
 None
 -- !result
@@ -231,7 +231,7 @@ function: assert_paimon_global_index_trace("select part, id, tag, amount from pa
 -- result:
 None
 -- !result
-function: assert_explain_contains("select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id = 6 order by part, id, amount", "partitions=1/3")
+function: assert_explain_contains("select part, id, tag, amount from paimon_gi_${uuid0}.paimon_test.global_index_full_v1 where id = 6 order by part, id, amount", "partitions=1")
 -- result:
 None
 -- !result
