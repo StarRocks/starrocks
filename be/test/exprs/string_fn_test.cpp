@@ -3701,9 +3701,9 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllKeepsContext) {
     Columns columns{str, pattern, index};
     ctx->set_constant_columns(columns);
 
-    ASSERT_OK(StringFunctions::regexp_extract_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+    ASSERT_OK(StringFunctions::regexp_extract_prepare(ctx.get(), FunctionContext::THREAD_LOCAL));
     auto result = StringFunctions::regexp_extract_all(ctx.get(), columns).value();
-    ASSERT_OK(StringFunctions::regexp_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+    ASSERT_OK(StringFunctions::regexp_close(ctx.get(), FunctionContext::THREAD_LOCAL));
     for (size_t i = 0; i < cases.size(); ++i) {
         EXPECT_EQ(cases[i].expected, result->debug_item(i)) << cases[i].pattern;
     }
