@@ -573,6 +573,11 @@ public class QueryRuntimeProfile {
             mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME);
             mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
 
+            mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME);
+            mergedInstanceProfile.removeCounter("QueryPeakMemoryUsage");
+            mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME);
+            mergedInstanceProfile.removeCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
+
             newFragmentProfile.copyAllInfoStringsFrom(mergedInstanceProfile, null);
             newFragmentProfile.copyAllCountersFrom(mergedInstanceProfile);
 
