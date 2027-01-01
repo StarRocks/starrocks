@@ -83,6 +83,8 @@ public:
     // turned out to need keeps few GETs in flight while the reader waits for every batch.
     void warm_rows(const std::vector<Column>& columns, const rowid_t* rowids, size_t n);
     bool reads_ahead_late_columns() const { return _late_read_ahead; }
+    // Cache blocks the last warm_rows() queued for fetching from the remote storage; cached blocks are not counted.
+    size_t warmed_rows_submitted_blocks() const;
 
     bool disabled() const { return _disabled; }
     // Set when, at the first advance(), nothing needed a fetch: neither the blocks of the first fill of the columns read

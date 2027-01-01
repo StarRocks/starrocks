@@ -50,6 +50,16 @@ SegmentPrefetchWindow::SegmentPrefetchWindow(std::vector<Column> columns, const 
     add_cursors(columns, start_row);
 }
 
+size_t SegmentPrefetchWindow::warmed_rows_submitted_blocks() const {
+    size_t blocks = 0;
+    for (const auto& handle : _row_batch) {
+        if (handle != nullptr) {
+            blocks += handle->submitted_blocks();
+        }
+    }
+    return blocks;
+}
+
 size_t SegmentPrefetchWindow::granted_blocks() const {
     size_t blocks = 0;
     for (const auto& e : _inflight) {

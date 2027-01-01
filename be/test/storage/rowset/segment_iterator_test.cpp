@@ -25,6 +25,7 @@
 #include <unordered_map>
 
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "column/column_helper.h"
@@ -58,6 +59,7 @@
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
+#include "storage/rowset/short_key_range_option.h"
 #include "storage/runtime_filter_predicate.h"
 #include "storage/seek_range.h"
 #include "storage/seek_tuple.h"
@@ -4161,6 +4163,188 @@ TEST_F(SegmentIteratorTest, ColumnStreamBufferLeavesDroppedStructFieldUnread) {
                         << "ordinal index of the dropped field read at " << offset;
             }
         }
+    }
+}
+
+// A key search that narrows its range in rounds of warmed probes (the segment's key pages read from the remote storage)
+// finds the same rows as the plain binary search: lower and upper bounds, inclusive or not, present or absent keys, and
+// both the seek tuple and the short key searches. So does one whose first round finds nothing to warm and goes back to
+// the plain search.
+TEST_F(SegmentIteratorTest, WarmedKeySearchFindsTheSameRows) {
+    using namespace starrocks::test;
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_INT, false).build();
+    // Even keys only, each on 5 rows, and large short key blocks, so that a search starts over thousands of rows.
+    const int32_t num_rows = 8000;
+    auto key_of = [](int32_t row) { return 2 * (row / 5); };
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(key_of(i)));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/warmed_key_search", tablet_schema, *chunk, 2048);
+    ASSERT_EQ(static_cast<uint32_t>(num_rows), segment->num_rows());
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_INT, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(4);
+    Schema key_schema({key_field});
+    auto short_key_schema = std::make_shared<Schema>(ChunkHelper::get_short_key_schema(tablet_schema));
+
+    struct KeyRange {
+        int32_t lower;
+        bool inclusive_lower;
+        int32_t upper;
+        bool inclusive_upper;
+    };
+    // Bounds on present keys (rows 0, 7995, and inside blocks), on absent odd keys, and beyond both ends.
+    const std::vector<KeyRange> key_ranges{
+            {0, true, 0, true},        {0, false, 10, true},     {2, true, 3000, false},   {1001, true, 1999, true},
+            {1500, false, 1500, true}, {-5, true, 4000, true},   {3196, true, 3198, true}, {3197, false, 5000, false},
+            {2048, true, 2050, false}, {819, false, 1640, true}, {-10, true, -1, true},    {4000, true, 5000, true}};
+    // The rows (c1) whose keys fall in |key_ranges|, range after range, and once each in row order.
+    std::vector<int32_t> expected_per_range;
+    for (const auto& r : key_ranges) {
+        for (int32_t i = 0; i < num_rows; ++i) {
+            const int32_t k = key_of(i);
+            if ((r.inclusive_lower ? k >= r.lower : k > r.lower) && (r.inclusive_upper ? k <= r.upper : k < r.upper)) {
+                expected_per_range.push_back(i);
+            }
+        }
+    }
+    const std::set<int32_t> expected_set(expected_per_range.begin(), expected_per_range.end());
+    const std::vector<int32_t> expected_union(expected_set.begin(), expected_set.end());
+
+    // The seek tuples and short keys the ranges point to; the options keep pointers into them.
+    std::vector<SeekTuple> tuples;
+    tuples.reserve(2 * key_ranges.size());
+    std::vector<std::string> short_keys;
+    short_keys.reserve(2 * key_ranges.size());
+    std::vector<SeekRange> seek_ranges;
+    std::vector<ShortKeyRangeOptionPtr> tuple_key_ranges;
+    std::vector<ShortKeyRangeOptionPtr> short_key_ranges;
+    for (const auto& r : key_ranges) {
+        tuples.emplace_back(key_schema, std::vector<Datum>{Datum(r.lower)});
+        const SeekTuple* lower = &tuples.back();
+        tuples.emplace_back(key_schema, std::vector<Datum>{Datum(r.upper)});
+        const SeekTuple* upper = &tuples.back();
+        seek_ranges.emplace_back(*lower, *upper);
+        seek_ranges.back().set_inclusive_lower(r.inclusive_lower);
+        seek_ranges.back().set_inclusive_upper(r.inclusive_upper);
+        tuple_key_ranges.push_back(
+                std::make_shared<ShortKeyRangeOption>(std::make_unique<ShortKeyOption>(lower, r.inclusive_lower),
+                                                      std::make_unique<ShortKeyOption>(upper, r.inclusive_upper)));
+        short_keys.push_back(lower->short_key_encode(1, 0));
+        const Slice lower_key(short_keys.back());
+        short_keys.push_back(upper->short_key_encode(1, 0));
+        const Slice upper_key(short_keys.back());
+        short_key_ranges.push_back(std::make_shared<ShortKeyRangeOption>(
+                std::make_unique<ShortKeyOption>(short_key_schema, lower_key, r.inclusive_lower),
+                std::make_unique<ShortKeyOption>(short_key_schema, upper_key, r.inclusive_upper)));
+    }
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_INT);
+    auto vec_schema = schema_builder.build();
+    // Returns c1 of the rows a scan reads.
+    auto scan = [&](const SegmentReadOptions& o) {
+        auto it = new_segment_iterator(segment, vec_schema, o);
+        CHECK_OK(it->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+        CHECK_OK(it->init_output_schema(std::unordered_set<uint32_t>()));
+        std::vector<int32_t> rows;
+        auto out = ChunkFactory::new_chunk(it->output_schema(), 1024);
+        while (true) {
+            out->reset();
+            auto st = it->get_next(out.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < out->num_rows(); ++i) {
+                rows.push_back(out->get_column_by_id(1)->get(i).get_int32());
+            }
+        }
+        it->close();
+        return rows;
+    };
+    // The seek ranges search with the seek tuple _lookup_ordinal(); the short key ranges with the seek tuple one for
+    // their tuple bounds and with the short key one for their short key bounds.
+    enum class Search { SEEK_RANGES, TUPLE_KEY_RANGES, SHORT_KEY_RANGES };
+    auto scan_with = [&](Search search) {
+        OlapReaderStatistics stats;
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = &stats;
+        o.tablet_schema = tablet_schema;
+        o.chunk_size = 1024;
+        if (search == Search::SEEK_RANGES) {
+            o.ranges = seek_ranges;
+            return scan(o);
+        }
+        // The short key ranges are read one at a time, as the splits of a logical split scan are.
+        std::vector<int32_t> rows;
+        for (const auto& range : search == Search::TUPLE_KEY_RANGES ? tuple_key_ranges : short_key_ranges) {
+            o.short_key_ranges = {range};
+            auto part = scan(o);
+            rows.insert(rows.end(), part.begin(), part.end());
+        }
+        return rows;
+    };
+
+    int rounds = 0;
+    int stops = 0;
+    // How each search starts: forced to the plain binary search, forced to the warmed rounds, or as the iterator is.
+    enum class Start { PLAIN, WARMED, AS_IS };
+    Start start = Start::AS_IS;
+    auto* sync = SyncPoint::GetInstance();
+    sync->SetCallBack("SegmentIterator::_lookup_ordinal::key_search_warm", [&](void* arg) {
+        if (start != Start::AS_IS) {
+            *static_cast<bool*>(arg) = start == Start::WARMED;
+        }
+    });
+    sync->SetCallBack("SegmentIterator::_narrow_key_search::round", [&](void*) { rounds++; });
+    sync->SetCallBack("SegmentIterator::_narrow_key_search::stop", [&](void*) { stops++; });
+    sync->EnableProcessing();
+    DeferOp clear_sync([&]() {
+        sync->DisableProcessing();
+        sync->ClearCallBack("SegmentIterator::_lookup_ordinal::key_search_warm");
+        sync->ClearCallBack("SegmentIterator::_narrow_key_search::round");
+        sync->ClearCallBack("SegmentIterator::_narrow_key_search::stop");
+    });
+
+    for (Search search : {Search::SEEK_RANGES, Search::TUPLE_KEY_RANGES, Search::SHORT_KEY_RANGES}) {
+        SCOPED_TRACE(static_cast<int>(search));
+        // The plain binary search.
+        start = Start::PLAIN;
+        rounds = 0;
+        const auto plain = scan_with(search);
+        ASSERT_EQ(0, rounds);
+        ASSERT_EQ(search == Search::SEEK_RANGES ? expected_union : expected_per_range, plain);
+        // A warmed round at the start of every search. The memory file system cannot warm, so each search stops its
+        // rounds after the first and the plain search finishes.
+        start = Start::WARMED;
+        stops = 0;
+        const auto narrowed = scan_with(search);
+#ifdef USE_STAROS
+        ASSERT_GT(rounds, 0);
+        ASSERT_GT(stops, 0);
+#endif
+        ASSERT_EQ(plain, narrowed);
+        // As the iterator is: the first search starts with a warmed round and, the file not warming, the searches go back
+        // to the plain search for good.
+        start = Start::AS_IS;
+        rounds = 0;
+        stops = 0;
+        const auto as_is = scan_with(search);
+#ifdef USE_STAROS
+        ASSERT_GT(rounds, 0);
+        ASSERT_GT(stops, 0);
+        ASSERT_EQ(rounds, stops);
+#endif
+        ASSERT_EQ(plain, as_is);
     }
 }
 
