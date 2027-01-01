@@ -78,6 +78,33 @@ public class ConstArrayFunctionFoldingTest extends PlanTestBase {
     }
 
     @Test
+    public void testConstantArraySumDoesNotOverflow() throws Exception {
+        String[][] cases = new String[][] {
+                {"array_sum([50, 60, 70])", "<slot 2> : 180"},
+                {"array_avg([50, 60, 70])", "<slot 2> : 60"},
+                {"array_sum([30000, 30000])", "<slot 2> : 60000"},
+                {"array_sum([2147483647, 1])", "<slot 2> : 2147483648"},
+                {"array_sum([true, true, NULL])", "<slot 2> : 2"},
+                // overflows BIGINT, left for the BE
+                {"array_sum([9223372036854775807, 1])", "array_sum([9223372036854775807,1])"},
+        };
+        for (String[] tc : cases) {
+            assertContains(getFragmentPlan("select " + tc[0]), tc[1]);
+        }
+    }
+
+    // The elements after a cast the FE can not fold are not those of the array under it
+    @Test
+    public void testConstantArrayFunctionsKeepCast() throws Exception {
+        for (String func : new String[] {"array_sum", "array_avg", "array_min", "array_max"}) {
+            String plan = getFragmentPlan("select " + func + "(cast([1.5, 2.6] as array<int>))");
+            assertContains(plan, func + "(CAST([1.5,2.6] AS ARRAY<INT>))");
+            plan = getFragmentPlan("select " + func + "(cast([] as array<int>))");
+            assertContains(plan, "<slot 2> : NULL");
+        }
+    }
+
+    @Test
     public void testConstantArrayDecimal() throws Exception {
         String[][] cases = new String[][] {
                 {"array_remove([1.0,2.1,3.2,4.3], 1)", "<slot 2> : [2.1,3.2,4.3]"},

@@ -1,0 +1,20 @@
+-- name: test_array_sort_lambda_null_array
+CREATE TABLE t_sort_${uuid0} (id INT, a ARRAY<INT>) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_sort_${uuid0} VALUES (1, [3, 1, 2]), (2, NULL), (3, []);
+-- result:
+-- !result
+SELECT id, array_sort(a, (x, y) -> IF(x < y, -1, IF(x = y, 0, 1))) r, array_sort(a, (x, y) -> IF(x < y, -1, IF(x = y, 0, 1))) IS NULL FROM t_sort_${uuid0} ORDER BY id;
+-- result:
+1	[1,2,3]	0
+2	None	1
+3	[]	0
+-- !result
+SELECT array_sort(a, (x, y) -> IF(x < y, -1, IF(x = y, 0, 1))) FROM t_sort_${uuid0} WHERE id = 2;
+-- result:
+None
+-- !result
+CLEANUP {
+    DROP TABLE IF EXISTS t_sort_${uuid0} FORCE;
+} END CLEANUP

@@ -138,6 +138,33 @@ public class AggregateTest extends PlanTestBase {
     }
 
     @Test
+    public void testWindowFunnelConstantTimestamp() throws Exception {
+        connectContext.getSessionVariable().setNewPlanerAggStage(2);
+        try {
+            String plan = getFragmentPlan("select v1, window_funnel(1800, d, 3, [v2 > 0, v2 < 0]) " +
+                    "from (select v1, v2, cast('2024-01-01' as datetime) d from t0) t group by v1");
+            // the merge reads the mode right after the window size
+            assertContains(plan, "window_funnel(7: window_funnel, 1800, 3)");
+
+            // four stages: the merge is split again
+            connectContext.getSessionVariable().setNewPlanerAggStage(4);
+            plan = getFragmentPlan("select count(distinct v1), window_funnel(1800, d, 3, [v2 > 0, v2 < 0]) " +
+                    "from (select v1, v2, cast('2024-01-01' as datetime) d from t0) t");
+            Assertions.assertEquals(3, StringUtils.countMatches(plan, ": window_funnel, 1800, 3)"), plan);
+
+            // constant events stay in the merge, which has four arguments then, as the update
+            for (String timestamp : new String[] {"d", "cast(v3 as datetime)"}) {
+                plan = getFragmentPlan("select count(distinct v1), window_funnel(1800, " + timestamp + ", 3, [true, false]) " +
+                        "from (select v1, v3, cast('2024-01-01' as datetime) d from t0) t");
+                Assertions.assertEquals(3,
+                        StringUtils.countMatches(plan, ": window_funnel, 1800, 3, [TRUE,FALSE])"), plan);
+            }
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
+    }
+
+    @Test
     public void testSumDistinctConst() throws Exception {
         String sql = "select sum(2), sum(distinct 2) from test_all_type";
         String thriftPlan = getThriftPlan(sql);
