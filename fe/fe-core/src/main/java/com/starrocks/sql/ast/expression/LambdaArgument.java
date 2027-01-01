@@ -29,6 +29,7 @@ public class LambdaArgument extends Expr {
     public LambdaArgument(LambdaArgument rhs) {
         super(rhs);
         name = rhs.getName();
+        nullable = rhs.nullable;
     }
 
     public String getName() {
