@@ -264,7 +264,15 @@ public class Authorizer {
                 if (privilegeType == null) {
                     checkAnyActionOnTable(context, new TableName(tbl.getCatalogName(), dbName, tbl.getName()));
                 } else {
-                    checkTableAction(context, dbName, tbl.getName(), privilegeType);
+                    // A table created with ENGINE=HIVE and the like lives in default_catalog, but reports the
+                    // resource mapping catalog behind it, which is no name to authorize against.
+                    String catalog = CatalogMgr.isExternalCatalog(tbl.getCatalogName()) ? tbl.getCatalogName()
+                            : InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME;
+                    TableName tableName = new TableName(catalog, dbName, tbl.getName());
+                    if (!isInsertIntoSomethingThatIsNotATable(context, tableName, privilegeType,
+                            tbl instanceof Table table ? table : null)) {
+                        getInstance().getAccessControlOrDefault(catalog).checkTableAction(context, tableName, privilegeType);
+                    }
                 }
                 break;
             case MATERIALIZED_VIEW:
