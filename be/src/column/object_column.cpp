@@ -129,17 +129,7 @@ bool ObjectColumn<T>::append_strings(const Slice* data, size_t size) {
     _pool.reserve(_pool.size() + size);
     for (size_t i = 0; i < size; i++) {
         const auto& s = data[i];
-<<<<<<< HEAD
-        _pool.emplace_back(s);
-=======
-        if constexpr (std::is_same_v<T, VariantRowValue>) {
-            auto variant_result = T::create(s);
-            if (!variant_result.ok()) {
-                LOG(WARNING) << "Failed to create VariantRowValue from Slice: " << variant_result.status().to_string();
-                return false;
-            }
-            _pool.emplace_back(std::move(*variant_result));
-        } else if constexpr (std::is_same_v<T, PercentileValue>) {
+        if constexpr (std::is_same_v<T, PercentileValue>) {
             // The empty string stands for the empty object in a column default value, as for HLL and BITMAP.
             if (s.empty()) {
                 _pool.emplace_back();
@@ -150,7 +140,6 @@ bool ObjectColumn<T>::append_strings(const Slice* data, size_t size) {
         } else {
             _pool.emplace_back(s);
         }
->>>>>>> 2e048a6 ([BugFix] Fix negative weights, unchecked digest bytes and memory accounting in percentile_approx (#89250))
     }
 
     _cache_ok = false;

@@ -172,9 +172,6 @@ public:
     bool add(Value x, Weight w);
     void add(std::vector<Centroid>::const_iterator iter, std::vector<Centroid>::const_iterator end);
     uint64_t serialize_size() const;
-    // Heap memory held by the buffers, which outlives the centroids in them: process() empties _unprocessed but keeps
-    // its capacity.
-    size_t heap_usage() const;
     size_t serialize(uint8_t* writer) const;
     // Returns false, and leaves an empty digest, if `size` bytes do not hold a whole digest.
     [[nodiscard]] bool deserialize(const char* data, size_t size);

@@ -40,10 +40,7 @@ public:
         return 1 + _tdigest.serialize_size();
     }
 
-    // ObjectColumn sizes its serialization buffers with this. Use heap_usage() to account for memory.
     uint64_t mem_usage() const { return 1 + _tdigest.serialize_size(); }
-
-    size_t heap_usage() const { return _tdigest.heap_usage(); }
 
     size_t serialize(uint8_t* writer) const {
         *(writer) = _type;

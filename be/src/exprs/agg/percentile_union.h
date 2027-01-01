@@ -26,9 +26,9 @@ class PercentileUnionAggregateFunction final
         : public AggregateFunctionBatchHelper<PercentileValue, PercentileUnionAggregateFunction> {
 public:
     ALWAYS_INLINE void update_state(FunctionContext* ctx, AggDataPtr state, const PercentileValue* value) const {
-        int64_t prev_memory = this->data(state).heap_usage();
+        int64_t prev_memory = this->data(state).mem_usage();
         this->data(state).merge(value);
-        ctx->add_mem_usage(this->data(state).heap_usage() - prev_memory);
+        ctx->add_mem_usage(this->data(state).mem_usage() - prev_memory);
     }
 
     void update(FunctionContext* ctx, const Column** columns, AggDataPtr state, size_t row_num) const override {

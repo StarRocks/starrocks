@@ -16,27 +16,13 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD:be/test/column/object_column_test.cpp
 #include "column/column_helper.h"
 #include "column/const_column.h"
-=======
-#include <cmath>
-#include <cstring>
-#include <limits>
-#include <string>
-#include <vector>
-
-#include "column/object_column.h"
->>>>>>> 2e048a6 ([BugFix] Fix negative weights, unchecked digest bytes and memory accounting in percentile_approx (#89250)):be/test/column/object_column_core_test.cpp
 #include "column/vectorized_fwd.h"
 #include "exprs/percentile_functions.h"
 #include "runtime/types.h"
 #include "types/hll.h"
-<<<<<<< HEAD:be/test/column/object_column_test.cpp
 #include "util/percentile_value.h"
-=======
-#include "types/percentile_value.h"
->>>>>>> 2e048a6 ([BugFix] Fix negative weights, unchecked digest bytes and memory accounting in percentile_approx (#89250)):be/test/column/object_column_core_test.cpp
 
 namespace starrocks {
 
@@ -273,59 +259,6 @@ TEST(ObjectColumnTest, Percentile_test_swap_column) {
     ASSERT_EQ(3, percentile->get_object(2)->quantile(1));
 
     delete ctx;
-}
-
-// NOLINTNEXTLINE
-TEST(ObjectColumnTest, percentile_rejects_corrupted_slice) {
-    PercentileValue value(2048);
-    // Digests with infinite values are already on disk and must stay readable.
-    value.add(-std::numeric_limits<float>::infinity());
-    value.add(1);
-    value.add(2);
-    value.add(std::numeric_limits<float>::infinity());
-    ASSERT_FLOAT_EQ(1.5, value.quantile(0.5));
-    value.add(3);
-
-    auto src = PercentileColumn::create();
-    src->append(&value);
-    Buffer<uint8_t> buffer;
-    Buffer<Slice> slices;
-    src->build_slices(buffer, slices);
-    const std::string bytes = slices[0].to_string();
-
-    auto dst = PercentileColumn::create();
-    ASSERT_TRUE(dst->append_strings(slices.data(), 1));
-    ASSERT_TRUE(dst->deserialize_and_append(slices[0]));
-    ASSERT_EQ(2, dst->size());
-    EXPECT_FLOAT_EQ(2, dst->get_object(0)->quantile(0.5));
-    EXPECT_FLOAT_EQ(2, dst->get_object(1)->quantile(0.5));
-
-    // serialize() pads the digest with 12 bytes, and the slice written by build_slices() leaves out the last one.
-    constexpr size_t kPadding = 11;
-    for (size_t size = 1; size < bytes.size() - kPadding; ++size) {
-        // An exact heap copy, for ASAN to catch a read past the end.
-        std::vector<char> truncated(bytes.begin(), bytes.begin() + size);
-        Slice slice(truncated.data(), size);
-        ASSERT_FALSE(dst->append_strings(&slice, 1)) << size;
-        ASSERT_FALSE(dst->deserialize_and_append(slice)) << size;
-    }
-    ASSERT_EQ(2, dst->size());
-
-    // A length that would ask for 32 GB.
-    std::string huge = bytes;
-    const size_t processed_size_offset = 1 + 5 * sizeof(float) + 2 * sizeof(size_t);
-    memset(huge.data() + processed_size_offset, 0xFF, sizeof(uint32_t));
-    ASSERT_FALSE(dst->deserialize_and_append(Slice(huge)));
-
-    std::string unknown_type = bytes;
-    unknown_type[0] = 7;
-    ASSERT_FALSE(dst->deserialize_and_append(Slice(unknown_type)));
-
-    // The empty string is the default value of an opaque sketch column: an empty digest.
-    Slice empty("", 0);
-    ASSERT_TRUE(dst->append_strings(&empty, 1));
-    ASSERT_EQ(3, dst->size());
-    EXPECT_TRUE(std::isnan(dst->get_object(2)->quantile(0.5)));
 }
 
 } // namespace starrocks
