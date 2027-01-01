@@ -571,4 +571,30 @@ TEST_F(CovarianceTest, serialized_state_after_batch_update) {
     }
 }
 
+// A one-phase aggregation that spills runs the nullable function, because its result may be NULL, but creates a
+// non-nullable intermediate column when the arguments are NOT NULL.
+TEST_F(CovarianceTest, convert_to_non_nullable_serialize_column) {
+    const std::vector<double> xs = {1, 2, 4, 7, 11};
+    const std::vector<double> ys = {3, 1, 5, 9, 2};
+    const auto x_chunks = to_chunks<DoubleColumn>(xs, false);
+    const auto y_chunks = to_chunks<DoubleColumn>(ys, false);
+    const Columns src = {x_chunks[0], y_chunks[0]};
+    for (const auto& name : kFunctions) {
+        SCOPED_TRACE(name);
+        const auto* func = get_aggregate_function(name, TYPE_DOUBLE, TYPE_DOUBLE, true);
+        MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor(TYPE_VARBINARY), false);
+        func->convert_to_serialize_format(_ctx, src, xs.size(), dst);
+        ASSERT_FALSE(dst->is_nullable());
+        ASSERT_EQ(xs.size(), dst->size());
+
+        auto merged = ManagedAggrState::create(_ctx, func);
+        for (size_t i = 0; i < xs.size(); ++i) {
+            func->merge(_ctx, dst.get(), merged->state(), i);
+        }
+        const auto result = finalize(func, merged->state());
+        ASSERT_TRUE(result.has_value());
+        EXPECT_NEAR(reference(name, xs, ys).value(), *result, 1e-12);
+    }
+}
+
 } // namespace starrocks
