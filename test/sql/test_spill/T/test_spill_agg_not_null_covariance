@@ -1,0 +1,24 @@
+-- name: test_spill_agg_not_null_covariance
+-- corr and covar_samp may return NULL even for NOT NULL arguments, while their intermediate column is not nullable.
+CREATE TABLE t1 (
+    g INT NOT NULL,
+    a DOUBLE NOT NULL,
+    b DOUBLE NOT NULL
+) DUPLICATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 1 PROPERTIES('replication_num' = '1');
+INSERT INTO t1 SELECT generate_series % 50000, generate_series, generate_series * 2 FROM TABLE(generate_series(1, 200000));
+
+set enable_spill=false;
+set new_planner_agg_stage=1;
+set pipeline_dop=1;
+select count(*), count(x), round(sum(x)), count(y), round(sum(y) / 1000000) from (select g, corr(a, b) x, covar_samp(a, b) y from t1 group by g) t;
+
+set enable_spill=true;
+set spill_mode='force';
+set enable_agg_spill_preaggregation=true;
+set spill_mem_table_size=1048576;
+set spill_partitionwise_agg=false;
+select count(*), count(x), round(sum(x)) from (select g, corr(a, b) x from t1 group by g) t;
+select count(*), count(x), round(sum(x) / 1000000) from (select g, covar_samp(a, b) x from t1 group by g) t;
+set spill_partitionwise_agg=true;
+select count(*), count(x), round(sum(x)) from (select g, corr(a, b) x from t1 group by g) t;
+select count(*), count(x), round(sum(x) / 1000000) from (select g, covar_samp(a, b) x from t1 group by g) t;
