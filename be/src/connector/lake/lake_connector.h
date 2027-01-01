@@ -483,10 +483,10 @@ protected:
 private:
     Status validate_grouped_scan() const;
     Status validate_scan_range(const TScanRange& range) const;
-    // The row count of the tablet of each of |scan_ranges|, read from its metadata at the range's version. When the
-    // fragment has lake_tablet_num_rows_parallel_load_threshold or more ranges (|num_total_scan_ranges|, which spans
-    // every driver's slice), the reads that miss the metadata cache run in parallel on the load segment thread pool.
-    Status _get_tablet_num_rows(const std::vector<TScanRangeParams>& scan_ranges, size_t num_total_scan_ranges,
+    // The row count of the tablet of each of |scan_ranges|, read from its metadata at the range's version. With
+    // lake_tablet_num_rows_parallel_load on, the reads that miss the metadata cache run in parallel on the load segment
+    // thread pool.
+    Status _get_tablet_num_rows(const std::vector<TScanRangeParams>& scan_ranges,
                                 std::vector<int64_t>* tablet_num_rows) const;
     StatusOr<bool> _could_tablet_internal_parallel(const std::vector<TScanRangeParams>& scan_ranges,
                                                    int32_t pipeline_dop, size_t num_total_scan_ranges,

@@ -451,13 +451,13 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：存算分离集群中，Tablet 元数据缓存容量的下限。BE 进程内存占用超过 `memory_high_level` 后，Tablet 元数据缓存和 Segment 元数据缓存把容量调到当前占用以下，淘汰最久未使用的条目。需要让出的内存，按两个缓存各自超出下限（该项和 `lake_segment_metadata_cache_min_limit`）的占用比例分摊。超出 `memory_high_level` 的部分在约 50 秒内逐步释放；如果占用还超过了 `memory_urgent_level`，超出 `memory_urgent_level` 的部分立即释放。占用回落到 `memory_high_level` 以下后，两个缓存的容量在约 200 秒内逐步恢复到 `lake_tablet_metadata_cache_limit_percent` 和 `lake_segment_metadata_cache_limit_percent` 设定的值。每 10 秒检查一次。如果该值大于 `lake_tablet_metadata_cache_limit_percent` 设定的容量，缓存保持该容量不变。
 - 引入版本：v4.2.1
 
-### lake_tablet_num_rows_parallel_load_threshold
+### lake_tablet_num_rows_parallel_load
 
-- 默认值：8
-- 类型：Int
+- 默认值：true
+- 类型：Boolean
 - 单位：-
 - 是否动态：是
-- 描述：存算分离集群中，查询 Fragment 并行读取 Tablet 行数的 Tablet 数阈值。Lake 扫描会从 Tablet 元数据中读取各 Tablet 的行数，用来决定是否把 Tablet 拆分成更小的扫描范围。这里统计整个 Fragment 的 Tablet 数，即使这些 Tablet 分别分配给了 Fragment 的各个 Driver。Tablet 数达到该值时，未命中节点元数据缓存的读取在 Segment 加载线程池（线程数由 `load_segment_thread_pool_num_max` 控制）中并行执行，不再逐个串行读取，可以缩短冷节点上 Fragment 的准备时间。已在元数据缓存中的行数直接在当前线程读取。设为 `0` 或负数时始终串行读取。
+- 描述：存算分离集群中，查询 Fragment 是否并行读取各 Tablet 的行数。Lake 扫描会从 Tablet 元数据中读取各 Tablet 的行数，用来决定是否把 Tablet 拆分成更小的扫描范围。开启后，未命中节点元数据缓存的读取在 Segment 加载线程池（线程数由 `load_segment_thread_pool_num_max` 控制）中并行执行，不再逐个串行读取，可以缩短冷节点上 Fragment 的准备时间。Tablet 分别分配给 Fragment 的各个 Driver 时同样生效：在第一个 Driver 做判断之前，一次并行读出所有 Driver 的 Tablet 行数。已在元数据缓存中的行数直接在当前线程读取。关闭后串行读取。
 - 引入版本：-
 
 ### lake_vacuum_enable_task_timeout

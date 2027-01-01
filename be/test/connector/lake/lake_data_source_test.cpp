@@ -921,42 +921,40 @@ TEST_F(LakeDataSourceTest, get_tablet_num_rows_serial_and_parallel) {
     ASSERT_OK(ThreadPoolBuilder("tablet_num_rows_test").set_min_threads(0).set_max_threads(4).build(&pool));
     provider.set_metadata_load_pool(pool.get());
 
-    auto saved_threshold = config::lake_tablet_num_rows_parallel_load_threshold;
-    DeferOp restore([&]() { config::lake_tablet_num_rows_parallel_load_threshold = saved_threshold; });
+    auto saved_parallel = config::lake_tablet_num_rows_parallel_load;
+    DeferOp restore([&]() { config::lake_tablet_num_rows_parallel_load = saved_parallel; });
     // Empty the metadata cache first: a cached tablet is read inline, without a task.
-    // {threshold, tasks}: serial, parallel, serial (below the threshold)
-    for (auto [threshold, tasks] : std::vector<std::pair<int32_t, int64_t>>{{0, 0}, {1, 10}, {100, 0}}) {
-        config::lake_tablet_num_rows_parallel_load_threshold = threshold;
+    // {parallel, tasks}: serial, parallel
+    for (auto [parallel, tasks] : std::vector<std::pair<bool, int64_t>>{{false, 0}, {true, 10}}) {
+        config::lake_tablet_num_rows_parallel_load = parallel;
         _tablet_mgr->prune_metacache();
         const int64_t executed = pool->total_executed_tasks();
         std::vector<int64_t> rows;
-        ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, scan_ranges.size(), &rows));
-        EXPECT_EQ(expected, rows) << "threshold=" << threshold;
+        ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, &rows));
+        EXPECT_EQ(expected, rows) << "parallel=" << parallel;
         pool->wait();
-        EXPECT_EQ(tasks, pool->total_executed_tasks() - executed) << "threshold=" << threshold;
+        EXPECT_EQ(tasks, pool->total_executed_tasks() - executed) << "parallel=" << parallel;
     }
+    config::lake_tablet_num_rows_parallel_load = true;
     // Every metadata cached now: the parallel mode reads them all inline.
-    config::lake_tablet_num_rows_parallel_load_threshold = 1;
     {
         const int64_t executed = pool->total_executed_tasks();
         std::vector<int64_t> rows;
-        ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, scan_ranges.size(), &rows));
+        ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, &rows));
         EXPECT_EQ(expected, rows);
         pool->wait();
         EXPECT_EQ(0, pool->total_executed_tasks() - executed);
     }
-    // One driver's slice of a fragment whose ranges are assigned per driver: the threshold counts the fragment's
-    // ranges, so a 3-range slice of 10 is read in parallel.
-    {
-        config::lake_tablet_num_rows_parallel_load_threshold = 8;
+    // Two uncached tablets are read in parallel; a single one is read inline.
+    for (auto [n, tasks] : std::vector<std::pair<size_t, int64_t>>{{2, 2}, {1, 0}}) {
         _tablet_mgr->prune_metacache();
         const int64_t executed = pool->total_executed_tasks();
-        std::vector<TScanRangeParams> slice(scan_ranges.begin(), scan_ranges.begin() + 3);
+        std::vector<TScanRangeParams> few(scan_ranges.begin(), scan_ranges.begin() + n);
         std::vector<int64_t> rows;
-        ASSERT_OK(provider._get_tablet_num_rows(slice, scan_ranges.size(), &rows));
-        EXPECT_EQ(std::vector<int64_t>(expected.begin(), expected.begin() + 3), rows);
+        ASSERT_OK(provider._get_tablet_num_rows(few, &rows));
+        EXPECT_EQ(std::vector<int64_t>(expected.begin(), expected.begin() + n), rows);
         pool->wait();
-        EXPECT_EQ(3, pool->total_executed_tasks() - executed);
+        EXPECT_EQ(tasks, pool->total_executed_tasks() - executed) << "n=" << n;
     }
 
     // With partition ids, the first tablet of each partition is read before the others; the counts do not change.
@@ -964,23 +962,23 @@ TEST_F(LakeDataSourceTest, get_tablet_num_rows_serial_and_parallel) {
     for (size_t i = 0; i < with_partitions.size(); ++i) {
         with_partitions[i].scan_range.internal_scan_range.__set_partition_id(static_cast<int64_t>(i % 3));
     }
-    for (int32_t threshold : {0, 1}) {
-        config::lake_tablet_num_rows_parallel_load_threshold = threshold;
+    for (bool parallel : {false, true}) {
+        config::lake_tablet_num_rows_parallel_load = parallel;
         _tablet_mgr->prune_metacache();
         std::vector<int64_t> rows;
-        ASSERT_OK(provider._get_tablet_num_rows(with_partitions, with_partitions.size(), &rows));
-        EXPECT_EQ(expected, rows) << "threshold=" << threshold;
+        ASSERT_OK(provider._get_tablet_num_rows(with_partitions, &rows));
+        EXPECT_EQ(expected, rows) << "parallel=" << parallel;
     }
 
     // A version that does not exist: the parallel read reports it as LakeMetaVersionNotFound, as the serial one does.
     auto missing = scan_ranges;
     missing[5].scan_range.internal_scan_range.__set_version(std::to_string(metas[5]->version() + 100));
-    for (int32_t threshold : {0, 1}) {
-        config::lake_tablet_num_rows_parallel_load_threshold = threshold;
+    for (bool parallel : {false, true}) {
+        config::lake_tablet_num_rows_parallel_load = parallel;
         _tablet_mgr->prune_metacache();
         std::vector<int64_t> rows;
-        auto st = provider._get_tablet_num_rows(missing, missing.size(), &rows);
-        EXPECT_TRUE(st.is_lake_meta_version_not_found()) << "threshold=" << threshold << " " << st;
+        auto st = provider._get_tablet_num_rows(missing, &rows);
+        EXPECT_TRUE(st.is_lake_meta_version_not_found()) << "parallel=" << parallel << " " << st;
     }
 }
 
@@ -1027,9 +1025,9 @@ TEST_F(LakeDataSourceTest, prepare_morsel_queues_loads_per_driver_metadata) {
     std::unique_ptr<ThreadPool> pool;
     ASSERT_OK(ThreadPoolBuilder("prepare_morsel_queues_test").set_min_threads(0).set_max_threads(4).build(&pool));
     provider.set_metadata_load_pool(pool.get());
-    auto saved_threshold = config::lake_tablet_num_rows_parallel_load_threshold;
-    DeferOp restore([&]() { config::lake_tablet_num_rows_parallel_load_threshold = saved_threshold; });
-    config::lake_tablet_num_rows_parallel_load_threshold = 4;
+    auto saved_parallel = config::lake_tablet_num_rows_parallel_load;
+    DeferOp restore([&]() { config::lake_tablet_num_rows_parallel_load = saved_parallel; });
+    config::lake_tablet_num_rows_parallel_load = true;
 
     // Nothing to load: no per-driver ranges, tablet internal parallel off, or prepared split off.
     _tablet_mgr->prune_metacache();
@@ -1042,12 +1040,10 @@ TEST_F(LakeDataSourceTest, prepare_morsel_queues_loads_per_driver_metadata) {
     EXPECT_EQ(0, pool->total_executed_tasks());
     EXPECT_EQ(0, cached());
 
-    // Below the threshold, or with it off, the split decisions read serially anyway: nothing loaded here.
-    for (int32_t threshold : {0, 7}) {
-        config::lake_tablet_num_rows_parallel_load_threshold = threshold;
-        provider.prepare_morsel_queues({}, per_driver, true);
-    }
-    config::lake_tablet_num_rows_parallel_load_threshold = 4;
+    // With the parallel reads off, the split decisions read serially anyway: nothing loaded here.
+    config::lake_tablet_num_rows_parallel_load = false;
+    provider.prepare_morsel_queues({}, per_driver, true);
+    config::lake_tablet_num_rows_parallel_load = true;
     pool->wait();
     EXPECT_EQ(0, pool->total_executed_tasks());
     EXPECT_EQ(0, cached());
@@ -1066,7 +1062,7 @@ TEST_F(LakeDataSourceTest, prepare_morsel_queues_loads_per_driver_metadata) {
     provider._preloaded_tablet_num_rows[raw[0]->id()] = 12345;
     {
         std::vector<int64_t> rows;
-        ASSERT_OK(provider._get_tablet_num_rows(per_driver[0], scan_ranges.size(), &rows));
+        ASSERT_OK(provider._get_tablet_num_rows(per_driver[0], &rows));
         EXPECT_EQ((std::vector<int64_t>{12345, 100}), rows);
     }
 

@@ -2346,14 +2346,13 @@ void LakeDataSourceProvider::prepare_morsel_queues(
     // Without per-driver ranges, the single split decision reads all the tablets at once. A grouped scan reads no
     // metadata to decide. Without prepared split, the decision reads metadata only when the tablets are fewer than
     // pipeline_dop, which the per-driver assignment does not produce.
+    // With the parallel reads off, the split decisions read serially anyway: loading here would only read twice.
     _preloaded_tablet_num_rows.clear();
-    const int32_t threshold = config::lake_tablet_num_rows_parallel_load_threshold;
     if (scan_ranges_per_driver_seq.empty() || !enable_tablet_internal_parallel || _is_grouped_scan ||
-        !_enable_lake_prepared_physical_split_scan || threshold <= 0) {
+        !_enable_lake_prepared_physical_split_scan || !config::lake_tablet_num_rows_parallel_load) {
         return;
     }
     std::vector<TScanRangeParams> all_ranges;
-    size_t num_total_scan_ranges = scan_ranges.size();
     auto collect = [&](const std::vector<TScanRangeParams>& ranges) {
         for (const auto& range : ranges) {
             if ((range.__isset.empty && range.empty) || !range.scan_range.__isset.internal_scan_range) {
@@ -2364,12 +2363,7 @@ void LakeDataSourceProvider::prepare_morsel_queues(
     };
     collect(scan_ranges);
     for (const auto& [_, ranges] : scan_ranges_per_driver_seq) {
-        num_total_scan_ranges += ranges.size();
         collect(ranges);
-    }
-    // The split decisions read serially below the threshold anyway: loading here would only read everything twice.
-    if (num_total_scan_ranges < static_cast<size_t>(threshold)) {
-        return;
     }
     // The same dynamic partition pruning as convert_scan_range_to_morsel_queue_builder(): do not load the metadata of
     // a tablet that no driver scans.
@@ -2384,7 +2378,7 @@ void LakeDataSourceProvider::prepare_morsel_queues(
     }
     // Keep the counts, so that the split decisions of the drivers do not look the metadata up again.
     std::vector<int64_t> num_rows;
-    auto st = _get_tablet_num_rows(all_ranges, num_total_scan_ranges, &num_rows);
+    auto st = _get_tablet_num_rows(all_ranges, &num_rows);
     if (!st.ok()) {
         // Not reported here: the split decision that needs the metadata reads it again and reports it.
         LOG(WARNING) << "Fail to load the tablet metadata of scan node " << _plan_node_id << ": " << st;
@@ -2411,7 +2405,7 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     }
 
     std::vector<int64_t> tablet_num_rows;
-    RETURN_IF_ERROR(_get_tablet_num_rows(scan_ranges, num_total_scan_ranges, &tablet_num_rows));
+    RETURN_IF_ERROR(_get_tablet_num_rows(scan_ranges, &tablet_num_rows));
     int64_t num_table_rows = 0;
     int64_t max_tablet_rows = 0;
     for (int64_t rows : tablet_num_rows) {
@@ -2464,7 +2458,6 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
 }
 
 Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRangeParams>& scan_ranges,
-                                                    size_t num_total_scan_ranges,
                                                     std::vector<int64_t>* tablet_num_rows) const {
     tablet_num_rows->assign(scan_ranges.size(), 0);
     auto read_one = [&](size_t i) -> Status {
@@ -2487,14 +2480,11 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
             to_read.push_back(i);
         }
     }
-    const int32_t threshold = config::lake_tablet_num_rows_parallel_load_threshold;
     ThreadPool* pool = _metadata_load_pool;
     if (pool == nullptr && RuntimeEnv::GetInstance() != nullptr) {
         pool = RuntimeEnv::GetInstance()->load_segment_thread_pool();
     }
-    // The threshold counts the tablets of the whole fragment: when FE assigns the ranges per driver, this runs once
-    // per driver sequence with only that driver's slice, one slice after another.
-    if (threshold <= 0 || num_total_scan_ranges < static_cast<size_t>(threshold) || pool == nullptr) {
+    if (!config::lake_tablet_num_rows_parallel_load || pool == nullptr) {
         for (size_t i : to_read) {
             RETURN_IF_ERROR(read_one(i));
         }

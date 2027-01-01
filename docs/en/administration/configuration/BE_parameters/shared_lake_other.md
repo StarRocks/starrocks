@@ -454,13 +454,13 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Description: The capacity below which the tablet metadata cache in a shared-data cluster does not shrink. When the BE process memory usage exceeds `memory_high_level`, the tablet metadata cache and the segment metadata cache lower their capacities below their current usage and evict their least recently used entries. The memory to give back is shared between the two caches in proportion to how far each cache's usage is above its floor (this item and `lake_segment_metadata_cache_min_limit`). The usage above `memory_high_level` is released gradually over about 50 seconds. If the usage also exceeds `memory_urgent_level`, the part above `memory_urgent_level` is released at once. After the usage drops below `memory_high_level`, the capacities grow back over about 200 seconds to the values set by `lake_tablet_metadata_cache_limit_percent` and `lake_segment_metadata_cache_limit_percent`. The check runs every 10 seconds. If this value is larger than the capacity set by `lake_tablet_metadata_cache_limit_percent`, the cache stays at that capacity.
 - Introduced in: v4.2.1
 
-### lake_tablet_num_rows_parallel_load_threshold
+### lake_tablet_num_rows_parallel_load
 
-- Default: 8
-- Type: Int
+- Default: true
+- Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: In a shared-data cluster, the number of tablets at which a query fragment reads the row counts of its tablets in parallel. A lake scan reads these row counts from the tablet metadata to decide whether to split its tablets into smaller scan ranges. The tablets of the whole fragment are counted, also when they are assigned to the fragment's drivers separately. With at least this many tablets, the reads that miss the metadata cache of the node run in parallel on the load segment thread pool (sized by `load_segment_thread_pool_num_max`) instead of one after another, which shortens fragment preparation on a cold node. Row counts already in the metadata cache are read on the calling thread. A value of `0` or less keeps the reads serial.
+- Description: In a shared-data cluster, whether a query fragment reads the row counts of its tablets in parallel. A lake scan reads these row counts from the tablet metadata to decide whether to split its tablets into smaller scan ranges. When enabled, the reads that miss the metadata cache of the node run in parallel on the load segment thread pool (sized by `load_segment_thread_pool_num_max`) instead of one after another, which shortens fragment preparation on a cold node. This also applies when the tablets are assigned to the fragment's drivers separately: the row counts of all drivers' tablets are read together before the first driver decides. Row counts already in the metadata cache are read on the calling thread. When disabled, the reads are serial.
 - Introduced in: -
 
 ### lake_vacuum_enable_task_timeout
