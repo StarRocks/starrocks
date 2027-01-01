@@ -100,8 +100,10 @@ private:
     std::map<std::string, std::string> _jni_scanner_params;
     std::string _jni_scanner_factory_class;
 
-    const std::set<std::string> _skipped_log_jni_scanner_params = {"native_table", "split_info", "predicate_info",
-                                                                   "access_id",    "access_key", "read_session"};
+    // fs_options_props holds the storage credentials: never logged
+    const std::set<std::string> _skipped_log_jni_scanner_params = {"native_table",    "split_info", "predicate_info",
+                                                                   "access_id",       "access_key", "read_session",
+                                                                   "fs_options_props"};
 
 private:
     long* _chunk_meta_ptr;
