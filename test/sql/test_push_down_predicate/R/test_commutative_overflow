@@ -1,0 +1,26 @@
+-- name: test_commutative_overflow
+CREATE TABLE t_comm_${uuid0} (v BIGINT, t TINYINT) DUPLICATE KEY(v) DISTRIBUTED BY HASH(v) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_comm_${uuid0} VALUES (1, 1), (2, 2);
+-- result:
+-- !result
+SELECT count(*) FROM t_comm_${uuid0} WHERE v - 1 < 9223372036854775807;
+-- result:
+2
+-- !result
+SELECT count(*) FROM t_comm_${uuid0} WHERE 1 + v > -9223372036854775808;
+-- result:
+2
+-- !result
+SELECT count(*) FROM t_comm_${uuid0} WHERE t - 1 < 32767;
+-- result:
+2
+-- !result
+SELECT count(*) FROM t_comm_${uuid0} WHERE v - 1 < 1;
+-- result:
+1
+-- !result
+CLEANUP {
+    DROP TABLE IF EXISTS t_comm_${uuid0} FORCE;
+} END CLEANUP

@@ -15,6 +15,7 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.planner.OlapTableSink;
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.sql.StatementPlanner;
@@ -26,11 +27,30 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.stream.Collectors;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 public class DeletePlanTest extends PlanTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestBase.beforeClass();
+    }
+
+    // The sink finds the partition of a deleted row by the partition column, so the rows carry it. They carry no other
+    // generated column.
+    @Test
+    public void testPrimaryKeyDeletePartitionedByGeneratedColumn() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE tprimary_generated_partition (k1 int NOT NULL, dt datetime NOT NULL, " +
+                "v1 bigint, week_start datetime AS (date_trunc('week', dt)), v2 bigint AS (v1 + 1)) " +
+                "PRIMARY KEY(k1, dt) PARTITION BY (week_start) DISTRIBUTED BY HASH(k1) BUCKETS 1 " +
+                "PROPERTIES('replication_num' = '1')");
+        ExecPlan plan = planDelete("delete from tprimary_generated_partition where v1 > 0");
+        OlapTableSink sink = (OlapTableSink) plan.getFragments().get(0).getSink();
+        List<String> columns = sink.getTupleDescriptor().getSlots().stream()
+                .map(slot -> slot.getColumn().getName()).collect(Collectors.toList());
+        assertEquals(List.of("k1", "dt", "week_start", "__op"), columns);
+        assertEquals(columns.size(), plan.getOutputExprs().size());
     }
 
     @Test
@@ -55,6 +75,10 @@ public class DeletePlanTest extends PlanTestBase {
     }
 
     private static String getDeleteExecPlan(String originStmt) throws Exception {
+        return planDelete(originStmt).getExplainString(TExplainLevel.NORMAL);
+    }
+
+    private static ExecPlan planDelete(String originStmt) throws Exception {
         connectContext.setQueryId(UUIDUtil.genUUID());
         connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
         connectContext.setDumpInfo(new QueryDumpInfo(connectContext));
@@ -62,9 +86,6 @@ public class DeletePlanTest extends PlanTestBase {
                 com.starrocks.sql.parser.SqlParser.parse(originStmt, connectContext.getSessionVariable().getSqlMode())
                         .get(0);
         connectContext.getDumpInfo().setOriginStmt(originStmt);
-        ExecPlan execPlan = new StatementPlanner().plan(statementBase, connectContext);
-
-        String ret = execPlan.getExplainString(TExplainLevel.NORMAL);
-        return ret;
+        return new StatementPlanner().plan(statementBase, connectContext);
     }
 }

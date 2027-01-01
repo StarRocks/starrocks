@@ -1,0 +1,11 @@
+-- name: test_commutative_overflow
+-- Moving the constant across the comparison must not wrap it around, which rejected every row.
+CREATE TABLE t_comm_${uuid0} (v BIGINT, t TINYINT) DUPLICATE KEY(v) DISTRIBUTED BY HASH(v) BUCKETS 1 PROPERTIES("replication_num" = "1");
+INSERT INTO t_comm_${uuid0} VALUES (1, 1), (2, 2);
+SELECT count(*) FROM t_comm_${uuid0} WHERE v - 1 < 9223372036854775807;
+SELECT count(*) FROM t_comm_${uuid0} WHERE 1 + v > -9223372036854775808;
+SELECT count(*) FROM t_comm_${uuid0} WHERE t - 1 < 32767;
+SELECT count(*) FROM t_comm_${uuid0} WHERE v - 1 < 1;
+CLEANUP {
+    DROP TABLE IF EXISTS t_comm_${uuid0} FORCE;
+} END CLEANUP

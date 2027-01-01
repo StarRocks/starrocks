@@ -1,0 +1,41 @@
+-- name: test_agg_convert_const_argument
+-- Streaming pre-aggregation that passes rows through used to read a constant map_agg value as if it
+-- had one entry per input row: wrong values for fixed-length types, a BE abort for strings.
+CREATE TABLE t_const_arg_${uuid0} (
+    g INT,
+    k INT
+) DUPLICATE KEY(g)
+DISTRIBUTED BY HASH(k) BUCKETS 3
+PROPERTIES("replication_num" = "1");
+
+INSERT INTO t_const_arg_${uuid0} SELECT generate_series, generate_series FROM TABLE(generate_series(1, 5000));
+INSERT INTO t_const_arg_${uuid0} VALUES (5001, NULL);
+
+SET new_planner_agg_stage = 2;
+SET streaming_preaggregation_mode = 'force_streaming';
+
+SELECT count(*), count_if(map_size(m) = 1), count_if(m[g] = 7)
+FROM (SELECT g, map_agg(k, 7) m FROM t_const_arg_${uuid0} GROUP BY g) s;
+SELECT count(*), count_if(map_size(m) = 1), count_if(m[g] = 'x')
+FROM (SELECT g, map_agg(k, 'x') m FROM t_const_arg_${uuid0} GROUP BY g) s;
+SELECT count(*), count_if(map_size(m) = 1), count_if(m[g] = 1.25)
+FROM (SELECT g, map_agg(k, 1.25) m FROM t_const_arg_${uuid0} GROUP BY g) s;
+SELECT count(*), count_if(map_size(m) = 1), count_if(m[g][2] = 20)
+FROM (SELECT g, map_agg(k, [10, 20]) m FROM t_const_arg_${uuid0} GROUP BY g) s;
+SELECT count(*), count_if(map_size(m) = 1), count_if(m[g] IS NULL)
+FROM (SELECT g, map_agg(k, NULL) m FROM t_const_arg_${uuid0} GROUP BY g) s;
+
+-- The other functions with an argument that stays constant after the first one.
+SELECT count(*), count_if(v = g) FROM (SELECT g, max_by(k, c) v FROM (SELECT g, k, 5 c FROM t_const_arg_${uuid0}) t GROUP BY g) s;
+SELECT count(*), count_if(v = g) FROM (SELECT g, min_by(k, c) v FROM (SELECT g, k, 'abc' c FROM t_const_arg_${uuid0}) t GROUP BY g) s;
+SELECT count(*), count_if(v = 1) FROM (SELECT g, window_funnel(1800, date_add('2024-01-01', g), 0, [true, false]) v FROM t_const_arg_${uuid0} GROUP BY g) s;
+SELECT count(*), count_if(v = 1) FROM (SELECT g, window_funnel(1800, d, 0, [g > 0, g < 0]) v FROM (SELECT g, cast('2024-01-01' as datetime) d FROM t_const_arg_${uuid0}) t GROUP BY g) s;
+-- A row that holds several events of window_funnel.
+SELECT count(*), count_if(v = 2) FROM (SELECT g, window_funnel(1800, date_add('2024-01-01', g), 0, [g > 0, g > 0]) v FROM t_const_arg_${uuid0} GROUP BY g) s;
+SELECT count(*), count_if(v = 2) FROM (SELECT g, window_funnel(1800, date_add('2024-01-01', g), 0, [true, true]) v FROM t_const_arg_${uuid0} GROUP BY g) s;
+
+SET streaming_preaggregation_mode = 'auto';
+SET new_planner_agg_stage = 0;
+CLEANUP {
+    DROP TABLE IF EXISTS t_const_arg_${uuid0} FORCE;
+} END CLEANUP

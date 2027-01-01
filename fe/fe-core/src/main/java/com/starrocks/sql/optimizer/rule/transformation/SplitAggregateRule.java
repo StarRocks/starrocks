@@ -103,9 +103,15 @@ public abstract class SplitAggregateRule extends TransformationRule {
     // is re-appended here (see the layout comment in be/src/exprs/agg/window_funnel.h).
     protected static void appendConstantColumns(List<ScalarOperator> arguments, CallOperator aggregation) {
         List<ScalarOperator> children = aggregation.getChildren();
-        int from = FunctionSet.WINDOW_FUNNEL.equalsIgnoreCase(aggregation.getFnName()) ? 0 : 1;
-        for (int i = from; i < children.size(); i++) {
-            if (children.get(i).isConstant()) {
+        boolean isWindowFunnel = FunctionSet.WINDOW_FUNNEL.equalsIgnoreCase(aggregation.getFnName());
+        // An update has [window size, timestamp, mode, events]. A merge, which is split again when there is a DISTINCT
+        // aggregation without GROUP BY, has [state, window size, mode], and the events too when they are constant. Only
+        // the update starts with a constant.
+        boolean isWindowFunnelUpdate = isWindowFunnel && children.get(0).isConstant();
+        for (int i = isWindowFunnel ? 0 : 1; i < children.size(); i++) {
+            // The merge of window_funnel reads [state, window size, mode] by position. Its timestamp argument (1) can be
+            // folded into a constant too, and would take the place of the mode.
+            if (children.get(i).isConstant() && !(isWindowFunnelUpdate && i == 1)) {
                 arguments.add(children.get(i));
             }
         }
