@@ -9,31 +9,28 @@ products: [oss, enterprise, anywhere]
 
 ## Introduction
 
-BladePipe is a **real-time end-to-end data replication tool**, moving data between **30+** databases, message queues, search engines, caching systems, real-time data warehouses, data lakes and more, with **ultra-low latency**. It features efficiency, stability and scalability, compatibility with diverse database engines, one-stop management, enhanced security, and complex data transformation. BladePipe helps to break down data silos, increasing the value of data.
+BladePipe is a **real-time end-to-end data replication tool**, moving data between **60+** databases, message queues, search engines, caching systems, real-time data warehouses, data lakes and more, with **ultra-low latency**. It features efficiency, stability and scalability, compatibility with diverse database engines, one-stop management, enhanced security, and complex data transformation. BladePipe helps to break down data silos, increasing the value of data.
 
 ![image.png](../../_assets/3.11-1.png)
 
 
 ## Features
 
-BladePipe presents a visualized management interface, allowing you to easily create DataJobs to achieve **schema migration, data migration, synchronization, verification and correction**, and more. In addition, it supports more refined and customized configurations by parameter settings. Now BladePipe supports data movement from the following source DataSources to StarRocks:
+BladePipe provides a visual interface for migrating or synchronizing data from various sources to StarRocks, including:
 
-| Source DataSource           | Schema Migration | Data Migration | Data Sync | Verification & Correction |
-| --------------------------- | ---------------- | -------------- | --------- | ------------------------- |
-| MySQL/MariaDB/AuroraMySQL   | Yes              | Yes            | Yes       | Yes                       |
-| Oracle                      | Yes              | Yes            | Yes       | Yes                       |
-| PostgreSQL/AuroraPostgreSQL | Yes              | Yes            | Yes       | Yes                       |
-| SQL Server                  | Yes              | Yes            | Yes       | Yes                       |
-| Kafka                       | No               | No             | Yes       | No                        |
-| AutoMQ                      | No               | No             | Yes       | No                        |
-| TiDB                        | Yes              | Yes            | Yes       | Yes                       |
-| Hana                        | Yes              | Yes            | Yes       | Yes                       |
-| PolarDB for MySQL           | Yes              | Yes            | Yes       | Yes                       |
-| Db2                         | Yes              | Yes            | Yes       | Yes                       |
+| Data source category | Example sources |
+| --- | --- |
+| Relational databases | MySQL, MariaDB, Oracle, PostgreSQL, SQL Server, Db2, SAP HANA |
+| Distributed and domestic Chinese databases | TiDB, OceanBase (MySQL mode), PolarDB-X, Dameng, KingbaseES, Vastbase |
+| Cloud databases | Aurora MySQL/PostgreSQL, PolarDB MySQL/PostgreSQL, TDSQL MySQL/PostgreSQL, TDSQL-C MySQL, Google Cloud Spanner |
+| NoSQL databases | MongoDB, AWS DynamoDB |
+| Messaging systems | Kafka, AutoMQ, Amazon MSK |
+| Analytical databases | ClickHouse, StarRocks |
 
 :::info
+Supported features vary by connection and include schema migration, full data migration, incremental synchronization, and data verification and correction.
 
-For more information on supported functions and parameter settings, refer to [BladePipe Connections](https://www.bladepipe.com/docs/dataMigrationAndSync/connection/mysql2/?target=StarRocks).
+For the complete list of sources, supported features, and limitations, refer to the [BladePipe connection documentation](https://www.bladepipe.com/docs/dataMigrationAndSync/connection/mysql-to-starrocks/).
 
 :::
 
@@ -47,7 +44,7 @@ Taking a MySQL instance as an example, the following section describes how to mi
 
 ### Add DataSources
 
-1. Log in to the [BladePipe Cloud](https://cloud.bladepipe.com/). Click **DataSource** > **Add DataSource**.
+1. Log in to the BladePipe console. Click **DataSource** > **Add DataSource**.
 2. Select **StarRocks** as the **Type**, and fill in the setup form.
    - **Client Address**：The port StarRocks provided to MySQL Client. BladePipe queries the metadata in databases via it. 
    - **Account**: The user name of the StarRocks database. The INSERT privilege is required to write data to StarRocks. Follow the instruction provided in [GRANT](../../sql-reference/sql-statements/account-management/GRANT.md) to grant the database user the INSERT privilege.
@@ -87,5 +84,5 @@ Taking a MySQL instance as an example, the following section describes how to mi
    - **Full Data**: All existing data of the source tables will be fully migrated to the target instance.
    - **Incremental**: Ongoing data changes will be continuously synchronized to the target instance (with latency less than a minute).
 
-![image.png](../../_assets/3.11-8.png)
+   ![image.png](../../_assets/3.11-8.png)
 
