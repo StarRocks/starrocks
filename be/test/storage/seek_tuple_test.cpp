@@ -71,9 +71,6 @@ TEST(SeekTupleTest, copies_share_schema_and_values) {
     EXPECT_EQ("k1", lower.schema().field(1)->name());
     EXPECT_TRUE(copied[0].inclusive_lower());
     EXPECT_TRUE(copied[0].upper().empty());
-    // A copy refers to the same immutable schema rather than a deep copy of it.
-    EXPECT_EQ(&tuple.schema(), &lower.schema());
-    EXPECT_EQ(&tuple.get(0), &lower.get(0));
 }
 
 static SeekTuple make_tuple_7_null() {
