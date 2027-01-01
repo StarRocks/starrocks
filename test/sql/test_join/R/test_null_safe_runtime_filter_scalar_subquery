@@ -1,0 +1,50 @@
+-- name: test_null_safe_runtime_filter_scalar_subquery
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_${uuid0} (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE one_${uuid0} (x INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE e_${uuid0} (x INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_${uuid0} VALUES (1), (2), (3);
+-- result:
+-- !result
+INSERT INTO one_${uuid0} VALUES (7);
+-- result:
+-- !result
+SELECT COUNT(*) FROM t_${uuid0} WHERE (SELECT x FROM one_${uuid0}) <=> (SELECT x FROM e_${uuid0});
+-- result:
+0
+-- !result
+SELECT COUNT(*) FROM t_${uuid0} WHERE (SELECT x FROM one_${uuid0}) <=> (SELECT MAX(x) FROM e_${uuid0});
+-- result:
+0
+-- !result
+SELECT COUNT(*) FROM t_${uuid0} WHERE (SELECT MAX(x) FROM e_${uuid0}) <=> (SELECT x FROM one_${uuid0});
+-- result:
+0
+-- !result
+SELECT COUNT(*) FROM t_${uuid0} WHERE (SELECT x FROM one_${uuid0}) = (SELECT MAX(x) FROM e_${uuid0});
+-- result:
+0
+-- !result
+SELECT COUNT(*) FROM t_${uuid0} WHERE NOT ((SELECT x FROM one_${uuid0}) <=> (SELECT x FROM e_${uuid0}));
+-- result:
+3
+-- !result
+SELECT COUNT(*) FROM t_${uuid0} WHERE (SELECT x FROM e_${uuid0}) <=> (SELECT MAX(x) FROM e_${uuid0});
+-- result:
+3
+-- !result
+SELECT COUNT(*) FROM t_${uuid0} WHERE (SELECT x FROM one_${uuid0}) <=> (SELECT MAX(x) FROM one_${uuid0});
+-- result:
+3
+-- !result
