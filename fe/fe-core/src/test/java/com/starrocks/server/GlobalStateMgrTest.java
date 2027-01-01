@@ -41,29 +41,49 @@ import com.sleepycat.je.rep.ReplicaStateException;
 import com.sleepycat.je.rep.UnknownMasterException;
 import com.sleepycat.je.rep.util.ReplicationGroupAdmin;
 import com.starrocks.analysis.TableName;
+import com.starrocks.catalog.Replica;
+import com.starrocks.catalog.ResourceGroupMgr;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
+import com.starrocks.common.ThreadPoolManager;
+import com.starrocks.encryption.KeyMgr;
 import com.starrocks.ha.BDBHA;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.ha.HAProtocol;
+import com.starrocks.journal.Journal;
 import com.starrocks.journal.JournalException;
 import com.starrocks.journal.JournalInconsistentException;
+import com.starrocks.journal.JournalWriter;
 import com.starrocks.journal.bdbje.BDBEnvironment;
+import com.starrocks.lake.StarOSAgent;
+import com.starrocks.load.InsertOverwriteJobMgr;
+import com.starrocks.metric.Metric;
+import com.starrocks.metric.MetricLabel;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.OperationType;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.GlobalVariable;
 import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.sql.ast.ModifyFrontendAddressClause;
 import com.starrocks.sql.ast.UserIdentity;
+import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
+import com.starrocks.system.Backend;
+import com.starrocks.system.ComputeNode;
 import com.starrocks.system.Frontend;
+import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.FrontendService;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TRefreshTableRequest;
 import com.starrocks.thrift.TRefreshTableResponse;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
@@ -80,14 +100,25 @@ import org.mockito.Mockito;
 
 import java.io.File;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -276,6 +307,422 @@ public class GlobalStateMgrTest {
         Assertions.assertTrue(GlobalStateMgr.getServingState().canSkipBadReplayedJournal(
                 new JournalInconsistentException(OperationType.OP_CREATE_DB_V2, "failed")));
         Config.metadata_enable_recovery_mode = originVal;
+    }
+
+    @Test
+    public void testTransferToLeaderRegeneratesBackendsTabletMetricsWhenAlreadyInitialized() throws Exception {
+        GlobalStateMgr realState = GlobalStateMgr.getCurrentState();
+        RunMode realRunMode = RunMode.getCurrentRunMode();
+        boolean oldEnableMetricCalculator = Config.enable_metric_calculator;
+        boolean oldResetElectionGroup = Config.bdbje_reset_election_group;
+        boolean oldCaseInsensitive = Config.enable_table_name_case_insensitive;
+        AtomicReference<GlobalStateMgr> currentStateRef = new AtomicReference<>(realState);
+        AtomicReference<RunMode> runModeRef = new AtomicReference<>(RunMode.SHARED_NOTHING);
+        GlobalStateMgr globalStateMgr = null;
+        try {
+            globalStateMgr = createFollowerGlobalStateMgrForLeaderTransfer();
+            currentStateRef.set(globalStateMgr);
+            SystemInfoService clusterInfo = globalStateMgr.getNodeMgr().getClusterInfo();
+            Backend initialBe = new Backend(10001L, "10.0.0.1", 9050);
+            clusterInfo.replayAddBackend(initialBe);
+
+            Config.enable_metric_calculator = false;
+            MetricRepo.init();
+            Config.bdbje_reset_election_group = false;
+            Config.enable_table_name_case_insensitive = GlobalVariable.enableTableNameCaseInsensitive;
+
+            new MockUp<RunMode>() {
+                @Mock
+                public RunMode getCurrentRunMode() {
+                    return runModeRef.get();
+                }
+            };
+            mockTransferToLeaderDependencies(currentStateRef);
+
+            MetricRepo.generateBackendsTabletMetrics();
+            Assertions.assertTrue(MetricRepo.hasInit);
+            List<Metric> initialTabletNumMetrics = MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM);
+            List<Metric> initialCompactionScoreMetrics =
+                    MetricRepo.getMetricsByName(MetricRepo.TABLET_MAX_COMPACTION_SCORE);
+            Assertions.assertEquals(1, initialTabletNumMetrics.size());
+            Assertions.assertEquals(Set.of("10.0.0.1:9050"), getLabelValues(initialTabletNumMetrics, "backend"));
+            Assertions.assertEquals(Set.of("false"),
+                    getLabelValues(initialTabletNumMetrics, FeConstants.METRIC_LABEL_IS_LEADER));
+            Assertions.assertEquals(1, initialCompactionScoreMetrics.size());
+            Assertions.assertEquals(Set.of("10.0.0.1:9050"), getLabelValues(initialCompactionScoreMetrics, "backend"));
+            Assertions.assertEquals(Set.of("false"),
+                    getLabelValues(initialCompactionScoreMetrics, FeConstants.METRIC_LABEL_IS_LEADER));
+
+            Backend addedBe = new Backend(10002L, "10.0.0.2", 9050);
+            addedBe.setTabletMaxCompactionScore(42L);
+            clusterInfo.replayAddBackend(addedBe);
+            clusterInfo.replayDropBackend(initialBe);
+            TabletMeta tabletMeta = new TabletMeta(1L, 2L, 3L, 4L, TStorageMedium.HDD);
+            globalStateMgr.getTabletInvertedIndex().addTablet(30001L, tabletMeta);
+            globalStateMgr.getTabletInvertedIndex().addTablet(30002L, tabletMeta);
+            globalStateMgr.getTabletInvertedIndex().addReplica(
+                    30001L, new Replica(40001L, addedBe.getId(), 0, Replica.ReplicaState.NORMAL));
+            globalStateMgr.getTabletInvertedIndex().addReplica(
+                    30002L, new Replica(40002L, addedBe.getId(), 0, Replica.ReplicaState.NORMAL));
+
+            List<Metric> staleTabletNumMetrics = MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM);
+            Assertions.assertEquals(1, staleTabletNumMetrics.size());
+            Assertions.assertEquals(Set.of("10.0.0.1:9050"), getLabelValues(staleTabletNumMetrics, "backend"));
+
+            invokeTransferToLeader(globalStateMgr);
+
+            Assertions.assertEquals(FrontendNodeType.LEADER, globalStateMgr.getFeType());
+            Assertions.assertTrue(globalStateMgr.isReady());
+            List<Metric> leaderTabletNumMetrics = MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM);
+            List<Metric> leaderCompactionScoreMetrics =
+                    MetricRepo.getMetricsByName(MetricRepo.TABLET_MAX_COMPACTION_SCORE);
+            Assertions.assertEquals(1, leaderTabletNumMetrics.size());
+            Assertions.assertEquals(Set.of("10.0.0.2:9050"), getLabelValues(leaderTabletNumMetrics, "backend"));
+            Assertions.assertEquals(Set.of("true"),
+                    getLabelValues(leaderTabletNumMetrics, FeConstants.METRIC_LABEL_IS_LEADER));
+            Assertions.assertEquals(2L, ((Long) leaderTabletNumMetrics.get(0).getValue()).longValue());
+            Assertions.assertEquals(1, leaderCompactionScoreMetrics.size());
+            Assertions.assertEquals(Set.of("10.0.0.2:9050"), getLabelValues(leaderCompactionScoreMetrics, "backend"));
+            Assertions.assertEquals(Set.of("true"),
+                    getLabelValues(leaderCompactionScoreMetrics, FeConstants.METRIC_LABEL_IS_LEADER));
+            Assertions.assertEquals(42L, ((Long) leaderCompactionScoreMetrics.get(0).getValue()).longValue());
+            Assertions.assertEquals(42L, MetricRepo.GAUGE_MAX_TABLET_COMPACTION_SCORE.getValue().longValue());
+        } finally {
+            Config.enable_metric_calculator = oldEnableMetricCalculator;
+            Config.bdbje_reset_election_group = oldResetElectionGroup;
+            Config.enable_table_name_case_insensitive = oldCaseInsensitive;
+            runModeRef.set(realRunMode);
+            currentStateRef.set(realState);
+            try {
+                MetricRepo.generateBackendsTabletMetrics();
+            } finally {
+                if (globalStateMgr != null) {
+                    shutdownLeaderTransferTestExecutors(globalStateMgr);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testTransferToLeaderRegeneratesComputeNodeTabletMetricsInSharedDataMode() throws Exception {
+        GlobalStateMgr realState = GlobalStateMgr.getCurrentState();
+        RunMode realRunMode = RunMode.getCurrentRunMode();
+        boolean oldEnableMetricCalculator = Config.enable_metric_calculator;
+        boolean oldResetElectionGroup = Config.bdbje_reset_election_group;
+        boolean oldCaseInsensitive = Config.enable_table_name_case_insensitive;
+
+        StarOSAgent starOSAgent = Mockito.mock(StarOSAgent.class);
+        Mockito.when(starOSAgent.getWorkerTabletNum("10.0.1.2:9070")).thenReturn(7L);
+        AtomicReference<GlobalStateMgr> currentStateRef = new AtomicReference<>(realState);
+        AtomicReference<RunMode> runModeRef = new AtomicReference<>(RunMode.SHARED_DATA);
+        GlobalStateMgr globalStateMgr = null;
+        try {
+            globalStateMgr = createFollowerGlobalStateMgrForLeaderTransfer();
+            globalStateMgr.setStarOSAgent(starOSAgent);
+            currentStateRef.set(globalStateMgr);
+            SystemInfoService clusterInfo = globalStateMgr.getNodeMgr().getClusterInfo();
+            ComputeNode initialCn = new ComputeNode(20001L, "10.0.1.1", 9050);
+            initialCn.setStarletPort(9070);
+            clusterInfo.replayAddComputeNode(initialCn);
+
+            Config.enable_metric_calculator = false;
+            MetricRepo.init();
+            Config.bdbje_reset_election_group = false;
+            Config.enable_table_name_case_insensitive = GlobalVariable.enableTableNameCaseInsensitive;
+
+            new MockUp<RunMode>() {
+                @Mock
+                public RunMode getCurrentRunMode() {
+                    return runModeRef.get();
+                }
+            };
+            mockTransferToLeaderDependencies(currentStateRef);
+
+            MetricRepo.generateBackendsTabletMetrics();
+            Assertions.assertTrue(MetricRepo.hasInit);
+            List<Metric> initialTabletNumMetrics = MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM);
+            Assertions.assertEquals(1, initialTabletNumMetrics.size());
+            Assertions.assertEquals(Set.of("10.0.1.1:9050"), getLabelValues(initialTabletNumMetrics, "backend"));
+            Assertions.assertEquals(Set.of("false"),
+                    getLabelValues(initialTabletNumMetrics, FeConstants.METRIC_LABEL_IS_LEADER));
+            Assertions.assertTrue(MetricRepo.getMetricsByName(MetricRepo.TABLET_MAX_COMPACTION_SCORE).isEmpty());
+
+            ComputeNode addedCn = new ComputeNode(20002L, "10.0.1.2", 9050);
+            addedCn.setStarletPort(9070);
+            clusterInfo.replayAddComputeNode(addedCn);
+            clusterInfo.replayDropComputeNode(initialCn.getId());
+
+            List<Metric> staleTabletNumMetrics = MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM);
+            Assertions.assertEquals(1, staleTabletNumMetrics.size());
+            Assertions.assertEquals(Set.of("10.0.1.1:9050"), getLabelValues(staleTabletNumMetrics, "backend"));
+
+            invokeTransferToLeader(globalStateMgr);
+
+            Assertions.assertEquals(FrontendNodeType.LEADER, globalStateMgr.getFeType());
+            Assertions.assertTrue(globalStateMgr.isReady());
+            List<Metric> leaderTabletNumMetrics = MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM);
+            Assertions.assertEquals(1, leaderTabletNumMetrics.size());
+            Assertions.assertEquals(Set.of("10.0.1.2:9050"), getLabelValues(leaderTabletNumMetrics, "backend"));
+            Assertions.assertEquals(Set.of("true"),
+                    getLabelValues(leaderTabletNumMetrics, FeConstants.METRIC_LABEL_IS_LEADER));
+            Assertions.assertEquals(7L, ((Long) leaderTabletNumMetrics.get(0).getValue()).longValue());
+            Assertions.assertTrue(MetricRepo.getMetricsByName(MetricRepo.TABLET_MAX_COMPACTION_SCORE).isEmpty());
+        } finally {
+            Config.enable_metric_calculator = oldEnableMetricCalculator;
+            Config.bdbje_reset_election_group = oldResetElectionGroup;
+            Config.enable_table_name_case_insensitive = oldCaseInsensitive;
+            runModeRef.set(realRunMode);
+            currentStateRef.set(realState);
+            try {
+                MetricRepo.generateBackendsTabletMetrics();
+            } finally {
+                if (globalStateMgr != null) {
+                    shutdownLeaderTransferTestExecutors(globalStateMgr);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testGenerateBackendsTabletMetricsConcurrentAndNonBlockingOnMetricRepoLock() throws Exception {
+        GlobalStateMgr realState = GlobalStateMgr.getCurrentState();
+        RunMode realRunMode = RunMode.getCurrentRunMode();
+        boolean oldEnableMetricCalculator = Config.enable_metric_calculator;
+        AtomicReference<GlobalStateMgr> currentStateRef = new AtomicReference<>(realState);
+        AtomicReference<RunMode> runModeRef = new AtomicReference<>(RunMode.SHARED_NOTHING);
+        GlobalStateMgr globalStateMgr = null;
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        AtomicBoolean done = new AtomicBoolean(false);
+        try {
+            globalStateMgr = createFollowerGlobalStateMgrForLeaderTransfer();
+            currentStateRef.set(globalStateMgr);
+            SystemInfoService clusterInfo = globalStateMgr.getNodeMgr().getClusterInfo();
+            Backend steadyBe = new Backend(10101L, "10.0.2.1", 9050);
+            Backend toggledBe = new Backend(10102L, "10.0.2.2", 9050);
+            clusterInfo.replayAddBackend(steadyBe);
+
+            Config.enable_metric_calculator = false;
+            MetricRepo.init();
+
+            new MockUp<RunMode>() {
+                @Mock
+                public RunMode getCurrentRunMode() {
+                    return runModeRef.get();
+                }
+            };
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public GlobalStateMgr getCurrentState() {
+                    return currentStateRef.get();
+                }
+            };
+
+            // Verify generateBackendsTabletMetrics() does not block when MetricRepo.class is held (e.g. slow scrape).
+            synchronized (MetricRepo.class) {
+                Future<?> rebuildWhileMetricRepoLocked = executor.submit(MetricRepo::generateBackendsTabletMetrics);
+                rebuildWhileMetricRepoLocked.get(5, TimeUnit.SECONDS);
+            }
+            Assertions.assertEquals(Set.of("10.0.2.1:9050"),
+                    getLabelValues(MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM), "backend"));
+
+            // Verify concurrent rebuilds and scrapes never see empty or duplicate backend series.
+            CountDownLatch startLatch = new CountDownLatch(1);
+            Future<?> toggler = executor.submit(() -> {
+                awaitLatch(startLatch);
+                for (int i = 0; i < 50; i++) {
+                    clusterInfo.replayAddBackend(toggledBe);
+                    MetricRepo.generateBackendsTabletMetrics();
+                    clusterInfo.replayDropBackend(toggledBe);
+                    MetricRepo.generateBackendsTabletMetrics();
+                }
+            });
+            Future<?> concurrentRebuilder = executor.submit(() -> {
+                awaitLatch(startLatch);
+                while (!done.get()) {
+                    MetricRepo.generateBackendsTabletMetrics();
+                    LockSupport.parkNanos(100_000L);
+                }
+            });
+            Future<?> scraper = executor.submit(() -> {
+                awaitLatch(startLatch);
+                while (!done.get()) {
+                    List<Metric> tabletNums = MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM);
+                    List<Metric> compactionScores = MetricRepo.getMetricsByName(MetricRepo.TABLET_MAX_COMPACTION_SCORE);
+                    Assertions.assertFalse(tabletNums.isEmpty());
+                    Assertions.assertFalse(compactionScores.isEmpty());
+                    Set<String> tabletBackends = getLabelValues(tabletNums, "backend");
+                    Set<String> scoreBackends = getLabelValues(compactionScores, "backend");
+                    Assertions.assertEquals(tabletNums.size(), tabletBackends.size());
+                    Assertions.assertEquals(compactionScores.size(), scoreBackends.size());
+                    Assertions.assertTrue(tabletBackends.contains("10.0.2.1:9050"));
+                    Assertions.assertTrue(scoreBackends.contains("10.0.2.1:9050"));
+                    LockSupport.parkNanos(100_000L);
+                }
+            });
+
+            startLatch.countDown();
+            toggler.get(30, TimeUnit.SECONDS);
+            done.set(true);
+            concurrentRebuilder.get(10, TimeUnit.SECONDS);
+            scraper.get(10, TimeUnit.SECONDS);
+
+            // Final rebuild after all mutations must reflect the exact remaining backend set, including empty set.
+            MetricRepo.generateBackendsTabletMetrics();
+            Assertions.assertEquals(Set.of("10.0.2.1:9050"),
+                    getLabelValues(MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM), "backend"));
+
+            clusterInfo.replayDropBackend(steadyBe);
+            MetricRepo.generateBackendsTabletMetrics();
+            Assertions.assertTrue(MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM).isEmpty());
+            Assertions.assertTrue(MetricRepo.getMetricsByName(MetricRepo.TABLET_MAX_COMPACTION_SCORE).isEmpty());
+        } finally {
+            done.set(true);
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+            Config.enable_metric_calculator = oldEnableMetricCalculator;
+            runModeRef.set(realRunMode);
+            currentStateRef.set(realState);
+            try {
+                MetricRepo.generateBackendsTabletMetrics();
+            } finally {
+                if (globalStateMgr != null) {
+                    shutdownLeaderTransferTestExecutors(globalStateMgr);
+                }
+            }
+        }
+    }
+
+    private GlobalStateMgr createFollowerGlobalStateMgrForLeaderTransfer() throws Exception {
+        NodeMgr nodeMgr = new NodeMgr() {
+            @Override
+            public void setLeaderInfo() {
+            }
+        };
+        Frontend self = createFrontend(FrontendNodeType.FOLLOWER, "fe1", "127.0.0.1", 9010, 9020);
+        setFrontends(nodeMgr, List.of(self));
+        setSelfNode(nodeMgr, new Pair<>("127.0.0.1", 9010));
+        setRole(nodeMgr, FrontendNodeType.FOLLOWER);
+
+        GlobalStateMgr globalStateMgr = new GlobalStateMgr(nodeMgr) {
+            @Override
+            public void initDefaultWarehouse() {
+            }
+
+            @Override
+            void startLeaderOnlyDaemonThreads() {
+            }
+
+            @Override
+            void startAllNodeTypeDaemonThreads() {
+            }
+
+            @Override
+            public void createBuiltinStorageVolume() {
+            }
+        };
+        globalStateMgr.setFrontendNodeType(FrontendNodeType.FOLLOWER);
+        Journal journal = Mockito.mock(Journal.class);
+        Mockito.when(journal.getMaxJournalId()).thenReturn(0L);
+        HAProtocol haProtocol = Mockito.mock(HAProtocol.class);
+        Mockito.when(haProtocol.fencing()).thenReturn(true);
+        globalStateMgr.setJournal(journal);
+        globalStateMgr.setHaProtocol(haProtocol);
+        Field journalWriter = GlobalStateMgr.class.getDeclaredField("journalWriter");
+        journalWriter.setAccessible(true);
+        journalWriter.set(globalStateMgr, Mockito.mock(JournalWriter.class));
+        globalStateMgr.setEditLog(Mockito.mock(EditLog.class));
+        return globalStateMgr;
+    }
+
+    private void mockTransferToLeaderDependencies(AtomicReference<GlobalStateMgr> currentStateRef) {
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public GlobalStateMgr getCurrentState() {
+                return currentStateRef.get();
+            }
+        };
+        new MockUp<InsertOverwriteJobMgr>() {
+            @Mock
+            public void cancelRunningJobs() {
+            }
+        };
+        new MockUp<ResourceGroupMgr>() {
+            @Mock
+            public void createBuiltinResourceGroupsIfNotExist() {
+            }
+        };
+        new MockUp<ThreadPoolManager>() {
+            @Mock
+            public void registerAllThreadPoolMetric() {
+            }
+        };
+        new MockUp<KeyMgr>() {
+            @Mock
+            public void initDefaultMasterKey() {
+            }
+        };
+        new MockUp<CachingMvPlanContextBuilder>() {
+            @Mock
+            public void triggerPendingMVPlanCacheLoads() {
+            }
+        };
+    }
+
+    private void invokeTransferToLeader(GlobalStateMgr globalStateMgr) throws Exception {
+        Method transferToLeader = GlobalStateMgr.class.getDeclaredMethod("transferToLeader");
+        transferToLeader.setAccessible(true);
+        transferToLeader.invoke(globalStateMgr);
+    }
+
+    private void shutdownLeaderTransferTestExecutors(GlobalStateMgr globalStateMgr) throws Exception {
+        shutdownExecutor(globalStateMgr, "queryDeployExecutor");
+        shutdownExecutor(globalStateMgr, "lakeAlterPublishExecutor");
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private Set<String> getLabelValues(List<Metric> metrics, String labelKey) {
+        return metrics.stream()
+                .flatMap(metric -> ((List<MetricLabel>) metric.getLabels()).stream())
+                .filter(label -> labelKey.equals(label.getKey()))
+                .map(MetricLabel::getValue)
+                .collect(Collectors.toSet());
+    }
+
+    private void setFrontends(NodeMgr nodeMgr, List<Frontend> frontendList) throws Exception {
+        Field field = NodeMgr.class.getDeclaredField("frontends");
+        field.setAccessible(true);
+        ConcurrentHashMap<String, Frontend> frontends = new ConcurrentHashMap<>();
+        for (Frontend frontend : frontendList) {
+            frontends.put(frontend.getNodeName(), frontend);
+        }
+        field.set(nodeMgr, frontends);
+    }
+
+    private void setSelfNode(NodeMgr nodeMgr, Pair<String, Integer> selfNode) throws Exception {
+        Field field = NodeMgr.class.getDeclaredField("selfNode");
+        field.setAccessible(true);
+        field.set(nodeMgr, selfNode);
+    }
+
+    private void setRole(NodeMgr nodeMgr, FrontendNodeType role) throws Exception {
+        Field field = NodeMgr.class.getDeclaredField("role");
+        field.setAccessible(true);
+        field.set(nodeMgr, role);
+    }
+
+    private void shutdownExecutor(GlobalStateMgr globalStateMgr, String fieldName) throws Exception {
+        Field field = GlobalStateMgr.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        ExecutorService executor = (ExecutorService) field.get(globalStateMgr);
+        executor.shutdownNow();
+    }
+
+    private void awaitLatch(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static class MyGlobalStateMgr extends GlobalStateMgr {
