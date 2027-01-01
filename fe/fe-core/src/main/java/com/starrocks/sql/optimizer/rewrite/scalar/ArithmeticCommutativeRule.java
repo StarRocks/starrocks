@@ -28,8 +28,11 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorEvaluator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
+import com.starrocks.type.IntegerType;
 
+import java.math.BigInteger;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil.findArithmeticFunction;
@@ -99,6 +102,9 @@ public class ArithmeticCommutativeRule extends BottomUpScalarOperatorRewriteRule
                     && shifted.isNull()) {
                 return predicate;
             }
+            if (overflows(n)) {
+                return predicate;
+            }
             // Negative numbers need to be swapped binary children
             if (FunctionSet.MULTIPLY.equalsIgnoreCase(fnName) && predicate.getBinaryType().isRange()) {
                 if (s2.isConstantRef()) {
@@ -123,14 +129,45 @@ public class ArithmeticCommutativeRule extends BottomUpScalarOperatorRewriteRule
 
             if (fnName.equalsIgnoreCase(call.getFunction().getFunctionName().toString())) {
                 CallOperator n = new CallOperator(fnName, call.getType(), Lists.newArrayList(s1, result), fn);
+                if (overflows(n)) {
+                    return predicate;
+                }
                 return new BinaryPredicateOperator(predicate.getBinaryType(), n, s2);
             } else {
                 CallOperator n = new CallOperator(fnName, call.getType(), Lists.newArrayList(result, s1), fn);
+                if (overflows(n)) {
+                    return predicate;
+                }
                 return new BinaryPredicateOperator(predicate.getBinaryType(), s2, n);
             }
         }
 
         return predicate;
+    }
+
+    // The BE wraps an integer around on overflow: v - 1 < 9223372036854775807 must not become
+    // v < 9223372036854775807 + 1, which rejects every row
+    private static boolean overflows(CallOperator shifted) {
+        String fnName = shifted.getFnName();
+        boolean isAdd = FunctionSet.ADD.equalsIgnoreCase(fnName);
+        if ((!isAdd && !FunctionSet.SUBTRACT.equalsIgnoreCase(fnName)) || !shifted.getType().isFixedPointType()) {
+            return false;
+        }
+        Optional<BigInteger> lhs = integerLiteral(shifted.getChild(0));
+        Optional<BigInteger> rhs = integerLiteral(shifted.getChild(1));
+        if (lhs.isEmpty() || rhs.isEmpty()) {
+            return false;
+        }
+        BigInteger value = isAdd ? lhs.get().add(rhs.get()) : lhs.get().subtract(rhs.get());
+        // bitLength() leaves the sign bit out
+        return value.bitLength() >= shifted.getType().getTypeSize() * Byte.SIZE;
+    }
+
+    private static Optional<BigInteger> integerLiteral(ScalarOperator operator) {
+        if (!operator.isConstantRef() || operator.isConstantNull() || !operator.getType().isFixedPointType()) {
+            return Optional.empty();
+        }
+        return ((ConstantOperator) operator).castTo(IntegerType.LARGEINT).map(ConstantOperator::getLargeInt);
     }
 
     private static boolean isZeroLiteral(ScalarOperator operator) {
