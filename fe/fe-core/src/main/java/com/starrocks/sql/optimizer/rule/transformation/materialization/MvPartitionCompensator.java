@@ -491,7 +491,7 @@ public class MvPartitionCompensator {
         }
         logMVRewrite(mvContext, "Get mv compensation info: {}", mvCompensation);
         if (mvCompensation.isNoCompensate()) {
-            if (PCellUtils.isEmpty(mvUpdateInfo.getMVToRefreshPCells())) {
+            if (mvUpdateInfo.getMvToRefreshPartitionNames().isEmpty()) {
                 return input;
             }
             // Rows of the stale mv partitions which do not come from the ref base tables still have to be returned.

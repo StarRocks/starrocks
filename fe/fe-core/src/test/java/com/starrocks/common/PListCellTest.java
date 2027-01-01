@@ -20,9 +20,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.PartitionKey;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.common.PListCell;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.StringType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -205,7 +204,7 @@ public class PListCellTest {
                 Arrays.asList(null, "1"),
                 Arrays.asList("a", null)));
         List<PartitionKey> keys = cell.toPartitionKeys(ImmutableList.of(
-                new Column("p", StringType.STRING), new Column("k", IntegerType.INT)));
+                new Column("p", Type.STRING), new Column("k", Type.INT)));
         Assertions.assertTrue(keys.get(0).getKeys().get(0).isConstantNull());
         Assertions.assertEquals("1", keys.get(0).getKeys().get(1).getStringValue());
         Assertions.assertEquals("a", keys.get(1).getKeys().get(0).getStringValue());

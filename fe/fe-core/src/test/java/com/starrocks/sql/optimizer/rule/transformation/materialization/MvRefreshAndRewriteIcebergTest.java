@@ -15,16 +15,14 @@
 package com.starrocks.sql.optimizer.rule.transformation.materialization;
 
 import com.starrocks.catalog.BaseTableInfo;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.catalog.Partition;
 import com.starrocks.common.Config;
-import com.starrocks.common.FeConstants;
-import com.starrocks.common.profile.Tracers;
+import com.starrocks.connector.ConnectorMetadatRequestContext;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
-import com.starrocks.connector.iceberg.MockIcebergTable;
-import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
@@ -33,6 +31,9 @@ import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer.MethodName;
@@ -2194,7 +2195,7 @@ public class MvRefreshAndRewriteIcebergTest extends MVTestBase {
         new MockUp<MockIcebergMetadata>() {
             @Mock
             public List<String> listPartitionNames(Invocation inv, String dbName, String tableName,
-                                                   ConnectorMetadataRequestContext requestContext) {
+                                                   ConnectorMetadatRequestContext requestContext) {
                 return tableName.equals("part_tbl3") ? partitionNames : inv.proceed();
             }
         };
