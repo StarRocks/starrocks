@@ -35,7 +35,7 @@ select id, province, from_binary(ds_theta_count_distinct_state(dt), 'hex') from 
 -- !result
 select ds_theta_count_distinct_merge(theta_province) from test_theta_sketch;
 -- result:
-None
+0
 -- !result
 select ds_theta_count_distinct_merge(theta_province) from test_theta_sketch group by dt order by 1;
 -- result:
