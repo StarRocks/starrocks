@@ -31,6 +31,7 @@ import com.starrocks.sql.parser.AstBuilder;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.mockito.Mockito;
@@ -125,19 +126,23 @@ final class LoadImageTestSupport {
         GlobalStateMgr global = Mockito.mock(GlobalStateMgr.class);
         Mockito.when(global.getEditLog()).thenReturn(Mockito.mock(EditLog.class));
         Mockito.when(global.getTabletInvertedIndex()).thenReturn(new TabletInvertedIndex());
+        Mockito.when(global.getSqlParser()).thenReturn(new SqlParser(AstBuilder.getInstance()));
+        transactions(global);
+        // Daemons left by earlier tests in the same JVM also call getCurrentState(). Mockito records the last
+        // call on a mock regardless of thread, so a daemon calling the mock between when() and thenReturn() of a
+        // test's stubbing makes the stub land on the daemon's method. Only the test thread sees the mock.
+        Thread owner = Thread.currentThread();
         new MockUp<GlobalStateMgr>() {
             @Mock
-            public GlobalStateMgr getCurrentState() {
-                return global;
+            public GlobalStateMgr getCurrentState(Invocation invocation) {
+                return Thread.currentThread() == owner ? global : invocation.proceed();
             }
 
             @Mock
-            public boolean isCheckpointThread() {
-                return checkpoint;
+            public boolean isCheckpointThread(Invocation invocation) {
+                return Thread.currentThread() == owner ? checkpoint : invocation.proceed();
             }
         };
-        Mockito.when(global.getSqlParser()).thenReturn(new SqlParser(AstBuilder.getInstance()));
-        transactions(global);
         return global;
     }
 
