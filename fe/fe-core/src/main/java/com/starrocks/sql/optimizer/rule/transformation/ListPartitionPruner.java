@@ -30,6 +30,7 @@ import com.starrocks.planner.PartitionPruner;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.FloatLiteral;
@@ -809,6 +810,11 @@ public class ListPartitionPruner implements PartitionPruner {
             ConcurrentNavigableMap<LiteralExpr, Set<Long>> partitionValueMap) {
 
         if (scanOperator == null || !scanOperator.getTable().isHiveTable()) {
+            return partitionValueMap;
+        }
+        // Normalizing a key to its own type only changes a DECIMAL (its scale). The keys of a column share its type,
+        // so the map of any other column is used as it is: a copy per predicate is costly with many partitions.
+        if (partitionValueMap.isEmpty() || !(partitionValueMap.firstKey() instanceof DecimalLiteral)) {
             return partitionValueMap;
         }
 

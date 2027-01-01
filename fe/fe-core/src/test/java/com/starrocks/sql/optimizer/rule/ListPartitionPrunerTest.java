@@ -1186,6 +1186,37 @@ public class ListPartitionPrunerTest {
         Assertions.assertEquals(Sets.newHashSet(2L), normalized.get(normalized.lastKey()));
     }
 
+    @Test
+    public void testHiveNonDecimalPartitionValuesAreNotCopied() throws AnalysisException {
+        ColumnRefOperator hourKey = new ColumnRefOperator(7, VarcharType.VARCHAR, "hour_key", true);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        for (long i = 0; i < 5; i++) {
+            values.put(new StringLiteral("2025-01-11 0" + i + ":00:00"), Sets.newHashSet(i));
+        }
+        Column column = new Column("hour_key", hourKey.getType());
+        LogicalHiveScanOperator scanOperator = new LogicalHiveScanOperator(new HiveTable(),
+                Map.of(hourKey, column), Map.of(column, hourKey), Operator.DEFAULT_LIMIT, null);
+        ScalarOperator lower = new BinaryPredicateOperator(BinaryType.GE, hourKey,
+                ConstantOperator.createVarchar("2025-01-11 01:00:00"));
+        ScalarOperator upper = new BinaryPredicateOperator(BinaryType.LE, hourKey,
+                ConstantOperator.createVarchar("2025-01-11 03:00:00"));
+        ScalarOperator in = new InPredicateOperator(false, hourKey,
+                ConstantOperator.createVarchar("2025-01-11 02:00:00"),
+                ConstantOperator.createVarchar("2025-01-11 04:00:00"));
+        ListPartitionPruner hivePruner = new ListPartitionPruner(Map.of(hourKey, values), Map.of(hourKey, Set.of()),
+                Lists.newArrayList(lower, upper, in), null);
+        hivePruner.setScanOperator(scanOperator);
+
+        Assertions.assertSame(values, hivePruner.normalizePartitionValueMap(values));
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> empty = new ConcurrentSkipListMap<>();
+        Assertions.assertSame(empty, hivePruner.normalizePartitionValueMap(empty));
+
+        Assertions.assertEquals(List.of(2L), hivePruner.prune());
+        // the pruning reads the shared map and does not change it
+        Assertions.assertEquals(5, values.size());
+        values.values().forEach(partitions -> Assertions.assertEquals(1, partitions.size()));
+    }
+
     private static CallOperator fn(String name, Type returnType, ScalarOperator... args) {
         Type[] argTypes = Arrays.stream(args).map(ScalarOperator::getType).toArray(Type[]::new);
         Function function = ExprUtils.getBuiltinFunction(name, argTypes, Function.CompareMode.IS_IDENTICAL);
