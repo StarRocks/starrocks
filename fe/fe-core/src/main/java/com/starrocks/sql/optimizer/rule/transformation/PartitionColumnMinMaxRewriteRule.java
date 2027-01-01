@@ -311,6 +311,8 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
                                                       OlapTable table, boolean integerRange) {
         PartitionInfo partitionInfo = table.getPartitionInfo();
         Set<Long> candidates = table.getNonEmptyPartitions().stream().map(Partition::getId).collect(Collectors.toSet());
+        // Rows with NULL are in the partition of the smallest value. An integer column is checked to be not nullable.
+        Set<Long> nullPartitions = integerRange ? Set.of() : partitionInfo.getNullValuePartitions();
 
         List<ScalarOperator> valueRow = Lists.newArrayList();
         List<ColumnRefOperator> columns = Lists.newArrayList();
@@ -321,6 +323,9 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
                 return null;
             }
             long extreme = sorted.get(0);
+            if (nullPartitions.contains(extreme)) {
+                return null;
+            }
             if (integerRange && !hasProvenRow(table, table.getPartition(extreme))) {
                 return null;
             }
