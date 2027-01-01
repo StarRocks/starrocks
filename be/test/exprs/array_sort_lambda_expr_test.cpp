@@ -220,7 +220,7 @@ TEST_F(ArraySortLambdaExprTest, invalid_comparator_error_is_not_cached) {
 TEST_F(ArraySortLambdaExprTest, null_array_stays_null) {
     // A chunk of a single row takes the path that sorts into a ConstColumn.
     for (const size_t num_rows : {size_t(3), size_t(1)}) {
-        auto array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+        auto array = ColumnHelper::create_column(array_type(TYPE_INT), true);
         auto rows = Int32Column::create();
         for (size_t i = 0; i < num_rows; ++i) {
             if (i == 0) {
@@ -237,8 +237,8 @@ TEST_F(ArraySortLambdaExprTest, null_array_stays_null) {
         down_cast<FakeConstExpr*>(expr->get_child(0))->_column = std::move(array);
         ExprContext ctx(expr);
         std::vector<ExprContext*> ctxs = {&ctx};
-        ASSERT_OK(ExprExecutor::prepare(ctxs, &_runtime_state));
-        ASSERT_OK(ExprExecutor::open(ctxs, &_runtime_state));
+        ASSERT_OK(Expr::prepare(ctxs, &_runtime_state));
+        ASSERT_OK(Expr::open(ctxs, &_runtime_state));
         auto result = ctx.evaluate(expr, chunk.get());
         ASSERT_OK(result.status());
         ASSERT_EQ(num_rows, result.value()->size());
@@ -246,7 +246,7 @@ TEST_F(ArraySortLambdaExprTest, null_array_stays_null) {
         for (size_t i = 1; i < num_rows; ++i) {
             EXPECT_EQ("[1,3,4]", result.value()->debug_item(i));
         }
-        ExprExecutor::close(ctxs, &_runtime_state);
+        Expr::close(ctxs, &_runtime_state);
     }
 }
 
