@@ -124,13 +124,8 @@ public class Authorizer {
 
     public static void checkTableAction(ConnectContext context, String catalog, String db,
                                         String table, PrivilegeType privilegeType) throws AccessDeniedException {
-        checkTableAction(context, catalog, db, table, null, privilegeType);
-    }
-
-    private static void checkTableAction(ConnectContext context, String catalog, String db, String table,
-                                         Table resolvedTable, PrivilegeType privilegeType) throws AccessDeniedException {
         TableName tableName = new TableName(catalog, db, table);
-        if (isInsertIntoSomethingThatIsNotATable(context, tableName, privilegeType, resolvedTable)) {
+        if (isInsertIntoSomethingThatIsNotATable(context, tableName, privilegeType, null)) {
             return;
         }
         // Selected with the caller's catalog name rather than the normalized one on tableName: under
@@ -273,8 +268,11 @@ public class Authorizer {
                     // resource mapping catalog behind it, which is no name to authorize against.
                     String catalog = CatalogMgr.isExternalCatalog(tbl.getCatalogName()) ? tbl.getCatalogName()
                             : InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME;
-                    checkTableAction(context, catalog, dbName, tbl.getName(),
-                            tbl instanceof Table table ? table : null, privilegeType);
+                    TableName tableName = new TableName(catalog, dbName, tbl.getName());
+                    if (!isInsertIntoSomethingThatIsNotATable(context, tableName, privilegeType,
+                            tbl instanceof Table table ? table : null)) {
+                        getInstance().getAccessControlOrDefault(catalog).checkTableAction(context, tableName, privilegeType);
+                    }
                 }
                 break;
             case MATERIALIZED_VIEW:
