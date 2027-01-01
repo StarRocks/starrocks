@@ -484,7 +484,22 @@ public class MvPartitionCompensator {
         }
         logMVRewrite(mvContext, "Get mv compensation info: {}", mvCompensation);
         if (mvCompensation.isNoCompensate()) {
-            return input;
+            if (PCellUtils.isEmpty(mvUpdateInfo.getMVToRefreshPCells())) {
+                return input;
+            }
+            // Rows of the stale mv partitions which do not come from the ref base tables still have to be returned.
+            if (!OptCompensator.isEmptyWithoutBasePartitions(mvContext.getMv(), mvContext.getMvExpression())) {
+                logMVRewrite(mvContext, "The stale mv partitions may hold rows without a base partition");
+                return null;
+            }
+            // The base partitions behind the stale mv partitions are all gone: there is nothing to compensate, but the
+            // rows of the stale mv partitions must not be returned either.
+            Pair<OptExpression, List<ColumnRefOperator>> mvScanPlan = getMVScanPlan(mvContext);
+            Map<ColumnRefOperator, ScalarOperator> projection = Maps.newHashMap();
+            for (int i = 0; i < expectOutputColumns.size(); i++) {
+                projection.put(expectOutputColumns.get(i), mvScanPlan.second.get(i));
+            }
+            return Utils.mergeProjection(mvScanPlan.first, projection);
         }
         if (mvCompensation.isUncompensable()) {
             logMVRewrite(mvContext, "Return directly because mv compensation info cannot compensate: {}",

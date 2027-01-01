@@ -24,9 +24,11 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.connector.iceberg.MockIcebergTable;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
 import com.starrocks.sql.ast.CreateMaterializedViewStatement;
@@ -2354,5 +2356,95 @@ public class MvRefreshAndRewriteIcebergTest extends MVTestBase {
                         "     PREAGGREGATION: ON\n" +
                         "     partitions=1/1");
         starRocksAssert.dropMaterializedView(mvName);
+    }
+
+    private void assertCompensationPredicate(String partitionBy, List<String> partitionNames, String stalePartition,
+                                             String expected) throws Exception {
+        new MockUp<MockIcebergMetadata>() {
+            @Mock
+            public List<String> listPartitionNames(Invocation inv, String dbName, String tableName,
+                                                   ConnectorMetadataRequestContext requestContext) {
+                return tableName.equals("part_tbl3") ? partitionNames : inv.proceed();
+            }
+        };
+        MockIcebergMetadata metadata = getMockIcebergMetadata();
+        metadata.updatePartitions("partitioned_db", "part_tbl3", partitionNames);
+        connectContext.getSessionVariable().setEnableMaterializedViewTransparentUnionRewrite(true);
+        try {
+            starRocksAssert.withMaterializedView("create materialized view mv_compensate partition by " + partitionBy +
+                    " distributed by hash(a) REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1') " +
+                    "as select a, b, d from iceberg0.partitioned_db.part_tbl3");
+            starRocksAssert.refreshMV("refresh materialized view mv_compensate with sync mode");
+            metadata.updatePartitions("partitioned_db", "part_tbl3", List.of(stalePartition));
+            String plan = getFragmentPlan("select a, b, d from iceberg0.partitioned_db.part_tbl3");
+            PlanTestBase.assertContains(plan, "mv_compensate", "PREDICATES: ", expected);
+            PlanTestBase.assertNotContains(plan, "TRUE");
+        } finally {
+            connectContext.getSessionVariable().setEnableMaterializedViewTransparentUnionRewrite(false);
+            starRocksAssert.dropMaterializedView("mv_compensate");
+        }
+    }
+
+    @Test
+    public void testCompensateStr2DatePartitionInBaseTableFormat() throws Exception {
+        assertCompensationPredicate("str2date(d, '%Y%m%d')", List.of("d=20230801", "d=20230802"), "d=20230802",
+                "d IN ('20230802')");
+    }
+
+    @Test
+    public void testCompensateNullListPartition() throws Exception {
+        assertCompensationPredicate("d", List.of("d=x", "d=null"), "d=null", "d IS NULL");
+    }
+
+    private static MockIcebergMetadata getMockIcebergMetadata() {
+        return (MockIcebergMetadata) connectContext.getGlobalStateMgr().getMetadataMgr()
+                .getOptionalMetadata(MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME).get();
+    }
+
+    @Test
+    public void testCompensateTimeTransformPartitionWithRange() throws Exception {
+        String query = "select id, date_trunc('day', ts) as dt, count(*) as cnt " +
+                "from iceberg0.partitioned_transforms_db.t0_day group by id, date_trunc('day', ts)";
+        starRocksAssert.withMaterializedView("create materialized view mv_day_transform partition by dt " +
+                "distributed by hash(id) refresh deferred manual properties ('replication_num' = '1') as " + query);
+        try {
+            Assertions.assertTrue(getMv("mv_day_transform").getPartitionColumns().stream()
+                    .noneMatch(Column::isGeneratedColumn));
+            starRocksAssert.refreshMV("refresh materialized view mv_day_transform with sync mode");
+            getMockIcebergMetadata().updatePartitions("partitioned_transforms_db", "t0_day", List.of("ts_day=2022-01-03"));
+            String plan = getFragmentPlan(query);
+            PlanTestBase.assertContains(plan, "UNION", "mv_day_transform", "ts >= '2022-01-03 00:00:00'",
+                    "ts < '2022-01-04 00:00:00'");
+            PlanTestBase.assertNotContains(plan, "ts = '2022-01-03 00:00:00'");
+        } finally {
+            starRocksAssert.dropMaterializedView("mv_day_transform");
+        }
+    }
+
+    @Test
+    public void testTwoMvsOnTheSamePartitionAreNotBothRead() throws Exception {
+        String query = "select count(*) from iceberg0.partitioned_db.part_tbl1 where d = '2023-08-01'";
+        SessionVariable sv = connectContext.getSessionVariable();
+        boolean multiStages = sv.isEnableMaterializedViewMultiStagesRewrite();
+        sv.setEnableMaterializedViewMultiStagesRewrite(true);
+        String suffix = " partition by str2date(d, '%Y-%m-%d') distributed by hash(a) refresh deferred manual " +
+                "properties ('replication_num' = '1') as ";
+        starRocksAssert.withMaterializedView("create materialized view mv_replica" + suffix +
+                "select a, b, c, d from iceberg0.partitioned_db.part_tbl1");
+        starRocksAssert.withMaterializedView("create materialized view mv_aggregate" + suffix +
+                "select d, a, count(*) as events from iceberg0.partitioned_db.part_tbl1 group by d, a");
+        try {
+            // both hold the queried partition, and both have other partitions to refresh
+            refreshMaterializedViewWithPartition("test", "mv_replica", "2023-08-01", "2023-08-02");
+            refreshMaterializedViewWithPartition("test", "mv_aggregate", "2023-08-01", "2023-08-02");
+            String plan = getFragmentPlan(query);
+            boolean readsReplica = plan.contains("TABLE: mv_replica");
+            boolean readsAggregate = plan.contains("TABLE: mv_aggregate");
+            Assertions.assertTrue(readsReplica ^ readsAggregate, plan);
+        } finally {
+            starRocksAssert.dropMaterializedView("mv_aggregate");
+            starRocksAssert.dropMaterializedView("mv_replica");
+            sv.setEnableMaterializedViewMultiStagesRewrite(multiStages);
+        }
     }
 }
