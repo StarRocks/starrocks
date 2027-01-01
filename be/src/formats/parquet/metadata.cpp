@@ -405,13 +405,16 @@ bool ApplicationVersion::HasCorrectStatistics(const tparquet::ColumnMetaData& co
                                column_meta.statistics.min_value == column_meta.statistics.max_value) ||
                               (column_meta.statistics.__isset.min && column_meta.statistics.__isset.max &&
                                column_meta.statistics.min == column_meta.statistics.max);
-        if (SortOrder::SIGNED != sort_order && !min_equals_max) {
+        // SIGNED binary columns are decimals. These writers compared them byte by byte, which is not the
+        // numeric order of a big-endian two's-complement value, so their min/max can exclude existing values.
+        auto col_type = column_meta.type;
+        bool is_binary = col_type == ::tparquet::Type::FIXED_LEN_BYTE_ARRAY || col_type == ::tparquet::Type::BYTE_ARRAY;
+        if ((SortOrder::SIGNED != sort_order || is_binary) && !min_equals_max) {
             return false;
         }
 
-        auto col_type = column_meta.type;
         // Statistics of other types are OK
-        if (col_type != ::tparquet::Type::FIXED_LEN_BYTE_ARRAY && col_type != ::tparquet::Type::BYTE_ARRAY) {
+        if (!is_binary) {
             return true;
         }
     }

@@ -4073,6 +4073,35 @@ TEST_F(FileReaderTest, all_type_has_null_page_decimal) {
     ASSERT_EQ(group_readers[0]->get_range().to_string(), "([40000,90000))");
 }
 
+// test_data/fixed_length_decimal_legacy.parquet comes from apache/parquet-testing. parquet-mr 1.8.2 wrote value
+// DECIMAL(13,2) = 1.00 ... 24.00 as FIXED_LEN_BYTE_ARRAY and compared the bytes as signed, so the footer says
+// min = 2.00 (0x..C8) although the smallest value is 1.00 (0x..64).
+TEST_F(FileReaderTest, legacy_fixed_length_decimal_ignores_min_max) {
+    const std::string file_path = "./be/test/formats/parquet/test_data/fixed_length_decimal_legacy.parquet";
+    const SlotId slot_id = 0;
+    Utils::SlotDesc slot_descs[] = {{"value", TYPE_DECIMAL128_DESC, slot_id}, {""}};
+
+    std::vector<TExpr> t_conjuncts;
+    ParquetUTBase::append_decimal_conjunct(TExprOpcode::EQ, slot_id, "1.000000000", &t_conjuncts);
+    std::vector<ExprContext*> expr_ctxs;
+    ParquetUTBase::create_conjunct_ctxs(&_pool, _runtime_state, &t_conjuncts, &expr_ctxs);
+    auto* ctx = _create_scan_context(slot_descs, file_path);
+    ctx->conjunct_ctxs_by_slot.insert({slot_id, expr_ctxs});
+    TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+    ParquetUTBase::setup_conjuncts_manager(ctx->conjunct_ctxs_by_slot[slot_id], nullptr, tuple_desc, _runtime_state,
+                                           ctx);
+
+    auto file_reader = _create_file_reader(file_path);
+    ASSERT_OK(file_reader->init(ctx));
+    ASSERT_EQ(1, file_reader->row_group_size());
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnHelper::create_column(TYPE_DECIMAL128_DESC, true), slot_id);
+    ASSERT_OK(file_reader->get_next(&chunk));
+    ASSERT_EQ(1, chunk->num_rows());
+    EXPECT_EQ("1.000000000", chunk->get_column_by_slot_id(slot_id)->debug_item(0));
+}
+
 TEST_F(FileReaderTest, all_null_group_in_filter) {
     SlotId slot_id = 1;
 
