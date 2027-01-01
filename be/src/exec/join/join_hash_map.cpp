@@ -352,10 +352,54 @@ void JoinHashMap<LT, CT, MT>::_probe_index_output(ChunkPtr* chunk) {
     (*chunk)->append_column(_probe_state->probe_index_column, Chunk::HASH_JOIN_PROBE_INDEX_SLOT_ID);
 }
 
+<<<<<<< HEAD:be/src/exec/join/join_hash_map.cpp
 template <LogicalType LT, JoinKeyConstructorType CT, JoinHashMapMethodType MT>
 void JoinHashMap<LT, CT, MT>::_build_index_output(ChunkPtr* chunk) {
     _probe_state->build_index.resize(_probe_state->count);
     (*chunk)->append_column(_probe_state->build_index_column, Chunk::HASH_JOIN_BUILD_INDEX_SLOT_ID);
+=======
+    RETURN_IF_ERROR(_table_items->build_chunk->capacity_limit_reached());
+
+    // If the join key is column ref of build chunk, fetch from build chunk directly
+    size_t join_key_count = _table_items->join_keys.size();
+    for (size_t i = 0; i < join_key_count; i++) {
+        if (_table_items->join_keys[i].col_ref != nullptr) {
+            SlotId slot_id = _table_items->join_keys[i].col_ref->slot_id();
+            _table_items->key_columns[i] = _table_items->build_chunk->get_column_by_slot_id(slot_id);
+        }
+    }
+
+    RETURN_IF_ERROR(_check_key_columns_capacity());
+
+    if (_table_items->row_count == 0 && allow_build_empty_table) {
+        _is_empty_map = true;
+        _hash_map = std::make_unique<JoinHashMapForEmpty>(_table_items.get(), _probe_state.get());
+    } else {
+        _is_empty_map = false;
+        std::tie(_key_constructor_type, _hash_map_method_type) =
+                JoinHashMapSelector::construct_key_and_determine_hash_map(state, _table_items.get());
+        // Look up the concrete factory registered by the join_hash_map_*_inst.cpp files and
+        // invoke it. build.cpp thus never names a concrete JoinHashMap<LT, CT, MT> and avoids the
+        // per-combo instantiation cost that a compile-time dispatch pays here.
+        JoinHashMapFactoryFn factory = find_join_hash_map_factory(_key_constructor_type, _hash_map_method_type);
+        if (factory == nullptr) {
+            return Status::InternalError("no join hash map factory registered for the selected key/method type");
+        }
+        _hash_map = factory(_table_items.get(), _probe_state.get());
+    }
+    // Dispatch is now a single virtual call rather than an ~80-way std::visit.
+    _hash_map->build_prepare(state);
+    _hash_map->probe_prepare(state);
+    _hash_map->build(state);
+    if (_table_items->join_type == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN && _table_items->with_other_conjunct &&
+        !_is_empty_map && join_key_count > 1) {
+        _table_items->null_aware_key_index = std::make_shared<NullAwareKeyIndex>(*_table_items);
+    }
+    FAIL_POINT_TRIGGER_EXECUTE(hash_join_build_bad_alloc, { throw std::bad_alloc(); });
+    defer.cancel();
+
+    return Status::OK();
+>>>>>>> db18256 ([BugFix] Fix multi-column NOT IN dropping wrong rows on NULL tuple columns (#75322)):be/src/exec/join/join_hash_table.cpp
 }
 
 // ------------------------------------------------------------------------------------
@@ -436,6 +480,7 @@ void JoinHashTable::create(const HashTableParam& param) {
 
     _table_items->build_chunk = std::make_shared<Chunk>();
     _table_items->with_other_conjunct = param.with_other_conjunct;
+    _table_items->only_null_aware_key_conjuncts = param.only_null_aware_key_conjuncts;
     _table_items->join_type = param.join_type;
     _table_items->enable_late_materialization = param.enable_late_materialization;
     _table_items->asof_join_condition_desc = param.asof_join_condition_desc;
@@ -639,6 +684,9 @@ int64_t JoinHashTable::mem_usage() const {
         usage += _table_items->build_key_column->memory_usage();
     }
     usage += _table_items->build_slice.size() * sizeof(Slice);
+    if (_table_items->null_aware_key_index != nullptr) {
+        usage += _table_items->null_aware_key_index->memory_usage();
+    }
     return usage;
 }
 
