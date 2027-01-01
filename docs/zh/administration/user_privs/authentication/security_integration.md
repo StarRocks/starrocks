@@ -34,7 +34,7 @@ products: [oss, enterprise, cloud, anywhere]
 #### 语法
 
 ```SQL
-CREATE SECURITY INTEGRATION <security_integration_name> 
+CREATE SECURITY INTEGRATION [IF NOT EXISTS] <security_integration_name> 
 PROPERTIES (
     "type" = "authentication_ldap_simple",
     "authentication_ldap_simple_server_host" = "",
@@ -183,7 +183,7 @@ AD 条目的 RDN 是显示名（`CN=Dana Scully,OU=People,DC=company,DC=com`）�
 #### 语法
 
 ```SQL
-CREATE SECURITY INTEGRATION <security_integration_name> 
+CREATE SECURITY INTEGRATION [IF NOT EXISTS] <security_integration_name> 
 PROPERTIES (
     "type" = "authentication_jwt",
     "jwks_url" = "",
@@ -255,7 +255,7 @@ PROPERTIES (
 #### 语法
 
 ```SQL
-CREATE SECURITY INTEGRATION <security_integration_name> 
+CREATE SECURITY INTEGRATION [IF NOT EXISTS] <security_integration_name> 
 PROPERTIES (
     "type" = "authentication_oauth2",
     "auth_server_url" = "",

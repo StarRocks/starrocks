@@ -643,7 +643,8 @@ public class DDLStmtExecutor {
                                                                      ConnectContext context) {
             ErrorReport.wrapWithRuntimeException(() -> {
                 AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
-                authenticationMgr.createSecurityIntegration(stmt.getName(), stmt.getPropertyMap());
+                authenticationMgr.createSecurityIntegration(stmt.getName(), stmt.getPropertyMap(),
+                        stmt.isIfNotExists());
             });
 
             return null;

@@ -23,9 +23,12 @@ import java.util.Map;
 public class CreateSecurityIntegrationStatement extends DdlStmt {
     private final String name;
     private final Map<String, String> propertyMap;
+    private final boolean ifNotExists;
 
-    public CreateSecurityIntegrationStatement(String name, Map<String, String> propertyMap, NodePosition pos) {
+    public CreateSecurityIntegrationStatement(boolean ifNotExists, String name, Map<String, String> propertyMap,
+                                              NodePosition pos) {
         super(pos);
+        this.ifNotExists = ifNotExists;
         this.name = name;
         this.propertyMap = propertyMap;
     }
@@ -36,6 +39,10 @@ public class CreateSecurityIntegrationStatement extends DdlStmt {
 
     public String getName() {
         return name;
+    }
+
+    public boolean isIfNotExists() {
+        return ifNotExists;
     }
 
     @Override
