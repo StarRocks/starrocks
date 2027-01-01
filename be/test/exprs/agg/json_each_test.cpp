@@ -127,4 +127,29 @@ TEST_F(JsonEachTest, json_each_hybrid) {
     test_impl(std::vector<std::string>{R"( 3.14 )", R"( [1] )", R"( [] )", R"( {} )"}, expect);
 }
 
+// The data column can hold the value of another row under a NULL row: it must not be expanded.
+TEST_F(JsonEachTest, json_each_value_under_null) {
+    const TableFunction* func =
+            get_table_function("json_each", {TYPE_JSON}, {TYPE_VARCHAR, TYPE_JSON}, TFunctionBinaryType::BUILTIN);
+    RuntimeState rt_state;
+    rt_state.set_chunk_size(4096);
+
+    auto json_column = JsonColumn::create();
+    auto null_column = NullColumn::create();
+    for (uint8_t is_null : {1, 0, 1}) {
+        json_column->append(JsonValue::parse(R"({"k1": 1, "k2": 2})").value());
+        null_column->append(is_null);
+    }
+    TableFunctionState* func_state;
+    ASSERT_OK(func->init({}, &func_state));
+    func_state->set_params({NullableColumn::create(std::move(json_column), std::move(null_column))});
+    ASSERT_OK(func->open(&rt_state, func_state));
+    auto [result_columns, offset_column] = func->process(&rt_state, func_state);
+
+    EXPECT_EQ(3, func_state->processed_rows());
+    EXPECT_EQ(2, result_columns[0]->size());
+    EXPECT_EQ("[0, 0, 2, 2]", offset_column->debug_string());
+    func->close(&rt_state, func_state);
+}
+
 } // namespace starrocks

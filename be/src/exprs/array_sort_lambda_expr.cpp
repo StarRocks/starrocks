@@ -553,7 +553,13 @@ StatusOr<ColumnPtr> ArraySortLambdaExpr::evaluate_checked(ExprContext* context, 
     // Validate strict weak ordering if lambda depends on arguments (i.e., it's a comparator)
     RETURN_IF_ERROR(validate_strict_weak_ordering(context, chunk, down_cast<const ArrayColumn*>(data_column)));
 
-    return evaluate_lambda_expr(context, chunk, data_column);
+    ASSIGN_OR_RETURN(auto result, evaluate_lambda_expr(context, chunk, data_column));
+    if (null_column == nullptr) {
+        return result;
+    }
+    // A single row is sorted into a ConstColumn, which can not be the data column of a NullableColumn.
+    ColumnPtr sorted = result->is_constant() ? down_cast<const ConstColumn*>(result.get())->data_column() : result;
+    return NullableColumn::create(std::move(sorted), null_column);
 }
 
 std::string ArraySortLambdaExpr::debug_string() const {

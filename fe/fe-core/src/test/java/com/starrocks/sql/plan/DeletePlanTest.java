@@ -15,6 +15,18 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.common.util.UUIDUtil;
+<<<<<<< HEAD
+=======
+import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.MockedMetadataMgr;
+import com.starrocks.connector.iceberg.MockIcebergMetadata;
+import com.starrocks.planner.IcebergScanNode;
+import com.starrocks.planner.OlapTableSink;
+import com.starrocks.planner.PlanFragment;
+import com.starrocks.planner.PlanNode;
+import com.starrocks.planner.ProjectNode;
+import com.starrocks.qe.ConnectContext;
+>>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.sql.StatementPlanner;
@@ -26,11 +38,37 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.stream.Collectors;
 
+<<<<<<< HEAD
+=======
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+>>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
 public class DeletePlanTest extends PlanTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestBase.beforeClass();
+    }
+
+    // The sink finds the partition of a deleted row by the partition column, so the rows carry it. They carry no other
+    // generated column.
+    @Test
+    public void testPrimaryKeyDeletePartitionedByGeneratedColumn() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE tprimary_generated_partition (k1 int NOT NULL, dt datetime NOT NULL, " +
+                "v1 bigint, week_start datetime AS (date_trunc('week', dt)), v2 bigint AS (v1 + 1)) " +
+                "PRIMARY KEY(k1, dt) PARTITION BY (week_start) DISTRIBUTED BY HASH(k1) BUCKETS 1 " +
+                "PROPERTIES('replication_num' = '1')");
+        ExecPlan plan = getDeleteExecPlan("delete from tprimary_generated_partition where v1 > 0");
+        OlapTableSink sink = (OlapTableSink) plan.getFragments().get(0).getSink();
+        List<String> columns = sink.getTupleDescriptor().getSlots().stream()
+                .map(slot -> slot.getColumn().getName()).collect(Collectors.toList());
+        assertEquals(List.of("k1", "dt", "week_start", "__op"), columns);
+        assertEquals(columns.size(), plan.getOutputExprs().size());
     }
 
     @Test

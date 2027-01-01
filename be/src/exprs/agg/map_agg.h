@@ -135,19 +135,37 @@ public:
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
+<<<<<<< HEAD
                                      ColumnPtr* dst) const override {
         auto* column = down_cast<MapColumn*>(ColumnHelper::get_data_column(dst->get()));
         auto key_column = column->keys_column();
         auto value_column = column->values_column();
         auto& offsets = column->offsets_column()->get_data();
+=======
+                                     MutableColumnPtr& dst) const override {
+        auto* column = down_cast<MapColumn*>(ColumnHelper::get_data_column(dst.get()));
+        auto* key_column = column->keys_column_raw_ptr();
+        auto* value_column = column->values_column_raw_ptr();
+        auto* offsets_col = column->offsets_column_raw_ptr();
+        // A constant value column holds a single row. An only-null one is appended as is: its data column does not have
+        // the type of the values.
+        const bool is_const_value = src[1]->is_constant() && !src[1]->only_null();
+        const Column* value_source =
+                is_const_value ? down_cast<const ConstColumn*>(src[1].get())->data_column().get() : src[1].get();
+>>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
         for (size_t i = 0; i < chunk_size; i++) {
             if ((src[0]->is_nullable() && src[0]->is_null(i)) || src[0]->only_null()) {
                 offsets.push_back(offsets.back());
                 continue;
             }
             key_column->append(*src[0], i, 1);
+<<<<<<< HEAD
             value_column->append(*src[1], i, 1);
             offsets.push_back(offsets.back() + 1);
+=======
+            value_column->append(*value_source, is_const_value ? 0 : i, 1);
+            offsets_col->append(offsets_col->immutable_data().back() + 1);
+>>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
         }
         if (dst->get()->is_nullable()) {
             down_cast<NullableColumn*>(dst->get())->null_column_data().resize(column->size());

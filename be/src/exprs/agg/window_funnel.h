@@ -548,36 +548,52 @@ public:
         auto* dst_column = down_cast<ArrayColumn*>((*dst).get());
         dst_column->reserve(chunk_size);
 
-        const auto timestamp_column = down_cast<const TimeTypeColumn*>(src[1].get());
-        const auto* bool_array_column = down_cast<const ArrayColumn*>(src[3].get());
+        // A constant argument holds a single row.
+        const bool is_const_timestamp = src[1]->is_constant();
+        const bool is_const_events = src[3]->is_constant();
+        const auto* timestamp_column = down_cast<const TimeTypeColumn*>(ColumnHelper::get_data_column(src[1].get()));
+        const auto* bool_array_column = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(src[3].get()));
+        std::vector<int64_t> buffer;
         for (int i = 0; i < chunk_size; i++) {
+            const size_t timestamp_row = is_const_timestamp ? 0 : i;
             TimestampType tv;
             if constexpr (LT == TYPE_DATETIME) {
+<<<<<<< HEAD
                 tv = timestamp_column->get_data()[i].to_unix_second();
             } else if constexpr (LT == TYPE_DATE) {
                 tv = timestamp_column->get_data()[i].julian();
             } else {
                 tv = timestamp_column->get_data()[i];
+=======
+                tv = timestamp_column->immutable_data()[timestamp_row].to_unix_second();
+            } else if constexpr (LT == TYPE_DATE) {
+                tv = timestamp_column->immutable_data()[timestamp_row].julian();
+            } else {
+                tv = timestamp_column->immutable_data()[timestamp_row];
+>>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
             }
 
             // get 4th value: event cond array
-            auto ele_vector = bool_array_column->get(i).get_array();
-            uint8_t event_level = 0;
-            for (uint8_t j = 0; j < ele_vector.size(); j++) {
+            auto ele_vector = bool_array_column->get(is_const_events ? 0 : i).get_array();
+            const size_t events_size = ele_vector.size();
+            // The events are sorted: they have the same timestamp and ascending levels.
+            const bool sorted = true;
+            buffer.clear();
+            buffer.push_back((int64_t)events_size);
+            buffer.push_back((int64_t)sorted);
+            // As update(): a row can hold several events.
+            for (size_t j = 0; j < events_size; j++) {
                 if (!ele_vector[j].is_null() && ele_vector[j].get_uint8() > 0) {
-                    event_level = j + 1;
-                    break;
+                    buffer.push_back((int64_t)tv);
+                    buffer.push_back((int64_t)(j + 1));
                 }
             }
-
-            size_t events_size = ele_vector.size();
-            bool sorted = false;
-            int64_t buffer[4];
-            buffer[0] = (int64_t)events_size;
-            buffer[1] = (int64_t)sorted;
-            buffer[2] = (int64_t)tv;
-            buffer[3] = (int64_t)event_level;
-            WindowFunnelState<LT>::serialize(buffer, 4, dst_column);
+            if (buffer.size() == 2) {
+                // no event holds, keep a placeholder
+                buffer.push_back((int64_t)tv);
+                buffer.push_back(0);
+            }
+            WindowFunnelState<LT>::serialize(buffer.data(), buffer.size(), dst_column);
         }
     }
 
