@@ -151,19 +151,12 @@ public abstract class ScanNode extends PlanNode {
     public void setReachLimit() {
     }
 
-<<<<<<< HEAD
-=======
     // Whether a BE has read enough rows for the limit, so that this scan delivers no more scan ranges. Only for the
     // scans that deliver their scan ranges in rounds: the others would deliver all of them again in one more round.
     public boolean isReachLimit() {
         return false;
     }
 
-    // A complete runtime filter that a BE reports to have arrived at this scan.
-    public void addRuntimeFilterSummary(PScanRuntimeFilterSummary summary) {
-    }
-
->>>>>>> c2d9dfd ([BugFix] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#89248))
     /**
      * Hook for subclasses that hold external resources (scan range sources, iterators, etc.)
      * to release them when query finishes/cancels. Default no-op.
