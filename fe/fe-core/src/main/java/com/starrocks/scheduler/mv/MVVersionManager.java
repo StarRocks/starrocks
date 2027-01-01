@@ -25,6 +25,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.connector.PartitionUtil;
@@ -152,6 +153,99 @@ public class MVVersionManager {
         // trigger timeless info event since mv version changed
         GlobalStateMgr.getCurrentState().getMaterializedViewMgr().triggerTimelessInfoEvent(mv,
                 MVTimelinessMgr.MVChangeEvent.MV_REFRESHED);
+    }
+
+    /**
+     * Persist that the mv's freshness state no longer describes the partitions about to be replaced,
+     * because this refresh will drop populated partitions for replacements whose rows only exist once
+     * its insert commits.
+     *
+     * <p>Only the per-table affected base partitions are invalidated so untouched partitions (e.g. recent
+     * daily partitions when only a historical month was merged) are not forced to re-refresh:
+     * <ul>
+     *   <li>{@code baseTableVisibleVersionMap} (OLAP ref base tables) and
+     *       {@code baseTableInfoVisibleVersionMap} (external ref base tables) copy-on-write clone only
+     *       the affected inner maps and remove only each table's own affected base partition names;</li>
+     *   <li>{@code mvPartitionNameRefBaseTablePartitionMap} is left intact for the subsequent drop path
+     *       so external-table {@code dropBaseVersionMeta} does not mistake missing entries for legacy
+     *       incomplete metadata and wipe the entire table's version map;</li>
+     *   <li>{@code lastFreshnessConfirmedAt} is reset to 0 so {@code MaterializedView#isStalenessSatisfied()}
+     *       cannot skip per-partition change detection inside {@code mv_rewrite_staleness_second}.</li>
+     * </ul>
+     *
+     * <p>The journaled write is unconditional and performed under the mv write lock before the first
+     * drop: a failure between the drop and the insert must be visible to subsequent refreshes and to
+     * followers after failover (replaying a partition drop does not run leader-only
+     * {@code dropBaseVersionMeta}, and a force refresh clears the leader's version map in memory
+     * without journaling it).
+     */
+    public void invalidateFreshnessForPendingReplacement(Map<Long, Set<String>> affectedOlapBasePartitions,
+                                                         Map<BaseTableInfo, Set<String>> affectedExternalBasePartitions)
+            throws LockTimeoutException {
+        Locker locker = new Locker();
+        if (!locker.tryLockTableWithIntensiveDbLock(mv.getDbId(), mv.getId(), LockType.WRITE,
+                Config.mv_refresh_try_lock_timeout_ms, TimeUnit.MILLISECONDS)) {
+            // Proceeding would either drop partitions with a marker that a concurrent publisher can overwrite,
+            // or leave no journaled recovery state at all. Fail the refresh before it reshapes anything.
+            throw new LockTimeoutException(String.format("Failed to acquire the write lock of materialized view "
+                    + "%s to invalidate its freshness before reshaping partitions, retry the refresh", mv.getName()));
+        }
+        try {
+            if (!mv.isInCatalog()) {
+                return;
+            }
+            logger.info("invalidate the freshness of materialized view {} for pending replacement "
+                            + "(affectedOlapBasePartitions={}, affectedExternalBasePartitions={})",
+                    mv.getName(), affectedOlapBasePartitions, affectedExternalBasePartitions);
+            MaterializedView.MvRefreshScheme copiedScheme = mv.getRefreshScheme().copy();
+            MaterializedView.AsyncRefreshContext refreshContext = copiedScheme.getAsyncRefreshContext();
+
+            // AsyncRefreshContext#copy() shallow-copies the outer version maps; clone each touched inner map
+            // before mutating so the live MV state is never modified before the edit log commits and
+            // concurrent readers never observe ConcurrentModificationException.
+            if (affectedOlapBasePartitions != null && !affectedOlapBasePartitions.isEmpty()) {
+                Map<Long, Map<String, MaterializedView.BasePartitionInfo>> olapVersionMap =
+                        refreshContext.getBaseTableVisibleVersionMap();
+                for (Map.Entry<Long, Set<String>> entry : affectedOlapBasePartitions.entrySet()) {
+                    Set<String> affected = entry.getValue();
+                    if (affected == null || affected.isEmpty()) {
+                        continue;
+                    }
+                    Map<String, MaterializedView.BasePartitionInfo> currentInner = olapVersionMap.get(entry.getKey());
+                    if (currentInner == null || currentInner.isEmpty()) {
+                        continue;
+                    }
+                    Map<String, MaterializedView.BasePartitionInfo> clonedInner = Maps.newConcurrentMap();
+                    clonedInner.putAll(currentInner);
+                    clonedInner.keySet().removeAll(affected);
+                    olapVersionMap.put(entry.getKey(), clonedInner);
+                }
+            }
+
+            if (affectedExternalBasePartitions != null && !affectedExternalBasePartitions.isEmpty()) {
+                Map<BaseTableInfo, Map<String, MaterializedView.BasePartitionInfo>> externalVersionMap =
+                        refreshContext.getBaseTableInfoVisibleVersionMap();
+                for (Map.Entry<BaseTableInfo, Set<String>> entry : affectedExternalBasePartitions.entrySet()) {
+                    Set<String> affected = entry.getValue();
+                    if (affected == null || affected.isEmpty()) {
+                        continue;
+                    }
+                    Map<String, MaterializedView.BasePartitionInfo> currentInner = externalVersionMap.get(entry.getKey());
+                    if (currentInner == null || currentInner.isEmpty()) {
+                        continue;
+                    }
+                    Map<String, MaterializedView.BasePartitionInfo> clonedInner = Maps.newConcurrentMap();
+                    clonedInner.putAll(currentInner);
+                    clonedInner.keySet().removeAll(affected);
+                    externalVersionMap.put(entry.getKey(), clonedInner);
+                }
+            }
+
+            copiedScheme.setLastFreshnessConfirmedAt(0);
+            persistRefreshScheme(copiedScheme);
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(mv.getDbId(), mv.getId(), LockType.WRITE);
+        }
     }
 
     // Persist freshness for a successful refresh that changed no version. Idempotent: a no-op when the version-change

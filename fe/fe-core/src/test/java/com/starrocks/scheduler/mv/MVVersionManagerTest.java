@@ -14,6 +14,7 @@
 
 package com.starrocks.scheduler.mv;
 
+import com.google.common.collect.Maps;
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DataProperty;
@@ -23,6 +24,7 @@ import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.connector.PartitionUtil;
@@ -438,6 +440,103 @@ public class MVVersionManagerTest {
         MaterializedView mv = buildMv(1000L);
         Map<String, MaterializedView.BasePartitionInfo> entries = refreshP1AcrossAReset(mv, () -> { });
         Assertions.assertEquals(Set.of("p1"), entries.keySet());
+    }
+
+    // A shape change drops populated partitions and creates their empty replacements before the insert that
+    // fills them commits. Only each base table's own affected partition entries and confirmed freshness are
+    // cleared (copy-on-write on inner maps) and journaled before the drop, while mvPartitionNameRefBaseTablePartitionMap
+    // is left intact for the drop path (so external-table dropBaseVersionMeta never wipes the whole version map)
+    // and identically named partitions on other base tables are never cross-invalidated.
+    @Test
+    public void invalidateFreshnessRemovesOnlyAffectedPartitionsPerTableAndPreservesOthers() {
+        MaterializedView mv = buildMv(1000L);
+        MaterializedView.AsyncRefreshContext ctx = mv.getRefreshScheme().getAsyncRefreshContext();
+        Map<String, MaterializedView.BasePartitionInfo> olapTableA = Maps.newConcurrentMap();
+        olapTableA.put("p1", new MaterializedView.BasePartitionInfo(1L, 10L, 100L));
+        olapTableA.put("p20250601", new MaterializedView.BasePartitionInfo(3L, 20L, 200L));
+        ctx.getBaseTableVisibleVersionMap().put(100L, olapTableA);
+
+        // Table B happens to reuse the partition name "p1" for an untouched June partition.
+        Map<String, MaterializedView.BasePartitionInfo> olapTableB = Maps.newConcurrentMap();
+        olapTableB.put("p1", new MaterializedView.BasePartitionInfo(11L, 30L, 300L));
+        ctx.getBaseTableVisibleVersionMap().put(200L, olapTableB);
+
+        ctx.getMvPartitionNameRefBaseTablePartitionMap().put("p20250501_20250502", Set.of("p1"));
+        ctx.getMvPartitionNameRefBaseTablePartitionMap().put("p20250601_20250602", Set.of("p20250601"));
+
+        BaseTableInfo extInfo = mock(BaseTableInfo.class);
+        Map<String, MaterializedView.BasePartitionInfo> extInner = Maps.newConcurrentMap();
+        extInner.put("dt=2025-05-01", new MaterializedView.BasePartitionInfo(4L, 10L, 100L));
+        extInner.put("dt=2025-06-01", new MaterializedView.BasePartitionInfo(5L, 20L, 200L));
+        ctx.getBaseTableInfoVisibleVersionMap().put(extInfo, extInner);
+
+        MVVersionManager manager = new MVVersionManager(mv, buildContext(null, statusWithProcessStartTime(2000L)));
+        Assertions.assertDoesNotThrow(() -> manager.invalidateFreshnessForPendingReplacement(
+                Map.of(100L, Set.of("p1"), 200L, Set.of()),
+                Map.of(extInfo, Set.of("dt=2025-05-01"))));
+
+        // Copy-on-write: original inner maps held by any concurrent reader must not have been mutated in place.
+        Assertions.assertEquals(Set.of("p1", "p20250601"), olapTableA.keySet());
+        Assertions.assertEquals(Set.of("p1"), olapTableB.keySet());
+        Assertions.assertEquals(Set.of("dt=2025-05-01", "dt=2025-06-01"), extInner.keySet());
+
+        MaterializedView.AsyncRefreshContext updated = mv.getRefreshScheme().getAsyncRefreshContext();
+        Assertions.assertEquals(Set.of("p20250601"),
+                updated.getBaseTableVisibleVersionMap().get(100L).keySet(),
+                "untouched June partition on table A must remain tracked while affected p1 is removed");
+        Assertions.assertEquals(Set.of("p1"),
+                updated.getBaseTableVisibleVersionMap().get(200L).keySet(),
+                "same-named partition p1 on table B must not be cross-invalidated");
+        Assertions.assertEquals(Set.of("dt=2025-06-01"),
+                updated.getBaseTableInfoVisibleVersionMap().get(extInfo).keySet());
+        Assertions.assertEquals(Set.of("p20250501_20250502", "p20250601_20250602"),
+                updated.getMvPartitionNameRefBaseTablePartitionMap().keySet(),
+                "mvPartitionNameRefBaseTablePartitionMap must stay intact for the drop path");
+        Assertions.assertEquals(0L, mv.getRefreshScheme().getLastFreshnessConfirmedAt(),
+                "confirmed freshness must be reset so query rewrite cannot skip the empty replacements");
+        Assertions.assertEquals(1, editLogCount.get(), "the invalidated state must be journaled");
+    }
+
+    // Even when leader memory looks empty (e.g. after a force refresh cleared the map in memory without
+    // journaling it), the invalidation must still be journaled so followers converge on the same state.
+    @Test
+    public void invalidateFreshnessJournalsUnconditionallyEvenWhenLeaderLooksUnfresh() {
+        MaterializedView mv = buildMv(0L);
+        MVVersionManager manager = new MVVersionManager(mv, buildContext(null, statusWithProcessStartTime(2000L)));
+
+        Assertions.assertDoesNotThrow(() -> manager.invalidateFreshnessForPendingReplacement(
+                Map.of(100L, Set.of("p202505")), Map.of()));
+
+        Assertions.assertEquals(0L, mv.getRefreshScheme().getLastFreshnessConfirmedAt());
+        Assertions.assertEquals(1, editLogCount.get());
+    }
+
+    // The invalidation is a prerequisite for the destructive replacement: without the mv write lock there is no
+    // journaled recovery state, so the refresh must not proceed.
+    @Test
+    public void invalidateFreshnessFailsWithoutTheMvWriteLock() {
+        MaterializedView mv = buildMv(1000L);
+        Map<String, MaterializedView.BasePartitionInfo> olapInner = Maps.newConcurrentMap();
+        olapInner.put("p202505", new MaterializedView.BasePartitionInfo(1L, 10L, 100L));
+        mv.getRefreshScheme().getAsyncRefreshContext().getBaseTableVisibleVersionMap().put(100L, olapInner);
+        new MockUp<Locker>() {
+            @Mock
+            public boolean tryLockTableWithIntensiveDbLock(Long dbId, Long tableId, LockType lockType,
+                                                           long timeout, TimeUnit unit) {
+                return false;
+            }
+        };
+        MVVersionManager manager = new MVVersionManager(mv, buildContext(null, statusWithProcessStartTime(2000L)));
+
+        Assertions.assertThrows(LockTimeoutException.class,
+                () -> manager.invalidateFreshnessForPendingReplacement(
+                        Map.of(100L, Set.of("p202505")), Map.of()));
+
+        Assertions.assertTrue(mv.getRefreshScheme().getAsyncRefreshContext()
+                        .getBaseTableVisibleVersionMap().get(100L).containsKey("p202505"),
+                "the state must not be mutated without the lock");
+        Assertions.assertEquals(1000L, mv.getRefreshScheme().getLastFreshnessConfirmedAt());
+        Assertions.assertEquals(0, editLogCount.get(), "no journal write without the mv lock");
     }
 
     private static void mockGetPartitionNames(AtomicInteger resolveCount) {

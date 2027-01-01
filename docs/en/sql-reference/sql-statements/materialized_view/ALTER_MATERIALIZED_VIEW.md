@@ -21,6 +21,7 @@ ALTER MATERIALIZED VIEW can:
   - `partition_ttl_number`
   - `partition_refresh_number`
   - `partition_refresh_strategy`
+  - `enable_mv_mirror_base_partition` (one-way enable only: `false` to `true`)
   - `resource_group`
   - `auto_refresh_partitions_limit`
   - `excluded_trigger_tables`
@@ -140,4 +141,10 @@ Example 12: Enable File Bundling for a materialized view in a shared-data cluste
 
 ```SQL
 ALTER MATERIALIZED VIEW order_mv SET ("file_bundling" = "true");
+```
+
+Example 13: Enable base-table partition boundary mirroring for a `date_trunc` (day or coarser) PCT range-partitioned materialized view. Once enabled, it cannot be disabled via `ALTER MATERIALIZED VIEW`.
+
+```SQL
+ALTER MATERIALIZED VIEW mv1 SET ("enable_mv_mirror_base_partition" = "true");
 ```
