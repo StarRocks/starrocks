@@ -3179,12 +3179,12 @@ TEST_F(FileReaderTest, BloomFilterOrWithUndecidedBranch) {
 
     auto* ctx = _create_scan_context(slot_descs, file_path);
     ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
-    FormatScannerStats stats;
-    ctx->format_scan_context.stats = &stats;
+    HdfsScanStats stats;
+    ctx->stats = &stats;
     auto file_reader = _create_file_reader(file_path);
-    ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+    ASSERT_OK(file_reader->init(ctx));
 
-    EXPECT_GT(stats.bloom_filter_tried_counter, 0);
+    EXPECT_GT(stats._optimzation_counter.bloom_filter_tried_counter, 0);
     // Row group 1 is pruned by its min/max.
     EXPECT_EQ(1, file_reader->row_group_size());
 }
