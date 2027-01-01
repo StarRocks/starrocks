@@ -137,7 +137,7 @@ TEST_F(SetHashSetTest, intersect_wide_row_takes_by_rows_path) {
     MemPool pool;
 
     auto wide_chunk = make_chunk({wide_value('a')}, false);
-    hash_set.build_set(_runtime_state.get(), wide_chunk, _exprs, &pool);
+    ASSERT_OK(hash_set.build_set(_runtime_state.get(), wide_chunk, _exprs, &pool));
     ASSERT_FALSE(hash_set.empty());
 
     // Probing the same value marks it as hit; a different value must not match.
@@ -165,8 +165,8 @@ TEST_F(SetHashSetTest, intersect_by_rows_and_batch_layouts_agree) {
 
     // Built by rows (1MB stride), probed in a batch (narrow stride) and vice versa.
     const std::string wide = wide_value('a');
-    hash_set.build_set(_runtime_state.get(), make_chunk({wide}, false), _exprs, &pool);
-    hash_set.build_set(_runtime_state.get(), make_chunk({"narrow"}, false), _exprs, &pool);
+    ASSERT_OK(hash_set.build_set(_runtime_state.get(), make_chunk({wide}, false), _exprs, &pool));
+    ASSERT_OK(hash_set.build_set(_runtime_state.get(), make_chunk({"narrow"}, false), _exprs, &pool));
 
     ASSERT_OK(hash_set.refine_intersect_row(_runtime_state.get(), make_chunk({"narrow"}, false), _exprs, 1));
     ASSERT_OK(hash_set.refine_intersect_row(_runtime_state.get(), make_chunk({wide}, false), _exprs, 1));
@@ -186,7 +186,7 @@ TEST_F(SetHashSetTest, intersect_nullable_wide_row_round_trips) {
     MemPool pool;
 
     auto nullable_wide = make_chunk({wide_value('a')}, true);
-    hash_set.build_set(_runtime_state.get(), nullable_wide, _exprs, &pool);
+    ASSERT_OK(hash_set.build_set(_runtime_state.get(), nullable_wide, _exprs, &pool));
     ASSERT_OK(hash_set.refine_intersect_row(_runtime_state.get(), nullable_wide, _exprs, 1));
 
     size_t hit = 0;
@@ -204,7 +204,7 @@ TEST_F(SetHashSetTest, except_wide_row_takes_by_rows_path) {
     MemPool pool;
 
     auto wide_chunk = make_chunk({wide_value('a')}, false);
-    hash_set.build_set(_runtime_state.get(), wide_chunk, _exprs, &pool, &buffer_state);
+    ASSERT_OK(hash_set.build_set(_runtime_state.get(), wide_chunk, _exprs, &pool, &buffer_state));
     ASSERT_EQ(1, hash_set.size());
 
     // Erasing with the same value marks the row deleted; an unrelated value leaves it alone.
@@ -228,8 +228,8 @@ TEST_F(SetHashSetTest, except_by_rows_and_batch_layouts_agree) {
     MemPool pool;
 
     const std::string wide = wide_value('a');
-    hash_set.build_set(_runtime_state.get(), make_chunk({wide}, false), _exprs, &pool, &buffer_state);
-    hash_set.build_set(_runtime_state.get(), make_chunk({"narrow"}, false), _exprs, &pool, &buffer_state);
+    ASSERT_OK(hash_set.build_set(_runtime_state.get(), make_chunk({wide}, false), _exprs, &pool, &buffer_state));
+    ASSERT_OK(hash_set.build_set(_runtime_state.get(), make_chunk({"narrow"}, false), _exprs, &pool, &buffer_state));
     ASSERT_EQ(2, hash_set.size());
 
     // Built by rows, erased in a batch -- and the other way round.
@@ -250,14 +250,14 @@ TEST_F(SetHashSetTest, narrow_chunk_after_wide_chunk_still_matches) {
     ASSERT_OK(hash_set.init(_runtime_state.get()));
     MemPool pool;
 
-    hash_set.build_set(_runtime_state.get(), make_chunk({wide_value('a')}, false), _exprs, &pool);
+    ASSERT_OK(hash_set.build_set(_runtime_state.get(), make_chunk({wide_value('a')}, false), _exprs, &pool));
 
     std::vector<std::string> narrow_values;
     narrow_values.reserve(kChunkSize);
     for (size_t i = 0; i < kChunkSize; ++i) {
         narrow_values.emplace_back("v" + std::to_string(i));
     }
-    hash_set.build_set(_runtime_state.get(), make_chunk(narrow_values, false), _exprs, &pool);
+    ASSERT_OK(hash_set.build_set(_runtime_state.get(), make_chunk(narrow_values, false), _exprs, &pool));
 
     ASSERT_OK(hash_set.refine_intersect_row(_runtime_state.get(), make_chunk(narrow_values, false), _exprs, 1));
     size_t hit = 0;
@@ -277,14 +277,14 @@ TEST_F(SetHashSetTest, intersect_failpoint_by_rows_matches_batch) {
     IntersectHashSerializeSet batch_set;
     ASSERT_OK(batch_set.init(_runtime_state.get()));
     MemPool batch_pool;
-    batch_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &batch_pool);
+    ASSERT_OK(batch_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &batch_pool));
 
     IntersectHashSerializeSet by_rows_set;
     ASSERT_OK(by_rows_set.init(_runtime_state.get()));
     MemPool by_rows_pool;
     {
         ForceByRows guard("intersect_hash_set_force_by_rows");
-        by_rows_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &by_rows_pool);
+        ASSERT_OK(by_rows_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &by_rows_pool));
     }
 
     ASSERT_EQ(keys_of(batch_set), keys_of(by_rows_set));
@@ -316,14 +316,14 @@ TEST_F(SetHashSetTest, intersect_failpoint_by_rows_matches_batch_nullable) {
     IntersectHashSerializeSet batch_set;
     ASSERT_OK(batch_set.init(_runtime_state.get()));
     MemPool batch_pool;
-    batch_set.build_set(_runtime_state.get(), nullable_chunk(), _exprs, &batch_pool);
+    ASSERT_OK(batch_set.build_set(_runtime_state.get(), nullable_chunk(), _exprs, &batch_pool));
 
     IntersectHashSerializeSet by_rows_set;
     ASSERT_OK(by_rows_set.init(_runtime_state.get()));
     MemPool by_rows_pool;
     {
         ForceByRows guard("intersect_hash_set_force_by_rows");
-        by_rows_set.build_set(_runtime_state.get(), nullable_chunk(), _exprs, &by_rows_pool);
+        ASSERT_OK(by_rows_set.build_set(_runtime_state.get(), nullable_chunk(), _exprs, &by_rows_pool));
     }
 
     ASSERT_EQ(keys_of(batch_set), keys_of(by_rows_set));
@@ -337,7 +337,7 @@ TEST_F(SetHashSetTest, except_failpoint_by_rows_matches_batch) {
     ExceptBufferState batch_state;
     ASSERT_OK(batch_state.init(_runtime_state.get()));
     MemPool batch_pool;
-    batch_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &batch_pool, &batch_state);
+    ASSERT_OK(batch_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &batch_pool, &batch_state));
 
     ExceptHashSerializeSet by_rows_set;
     ASSERT_OK(by_rows_set.init(_runtime_state.get()));
@@ -346,7 +346,8 @@ TEST_F(SetHashSetTest, except_failpoint_by_rows_matches_batch) {
     MemPool by_rows_pool;
     {
         ForceByRows guard("except_hash_set_force_by_rows");
-        by_rows_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &by_rows_pool, &by_rows_state);
+        ASSERT_OK(by_rows_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &by_rows_pool,
+                                        &by_rows_state));
     }
 
     ASSERT_EQ(keys_of(batch_set), keys_of(by_rows_set));
@@ -377,7 +378,7 @@ TEST_F(SetHashSetTest, intersect_failpoint_by_rows_full_chunk) {
     MemPool pool;
     {
         ForceByRows guard("intersect_hash_set_force_by_rows");
-        hash_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &pool);
+        ASSERT_OK(hash_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &pool));
         ASSERT_OK(hash_set.refine_intersect_row(_runtime_state.get(), make_chunk(values, false), _exprs, 1));
     }
 

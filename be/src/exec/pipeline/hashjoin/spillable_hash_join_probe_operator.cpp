@@ -473,7 +473,7 @@ StatusOr<ChunkPtr> SpillableHashJoinProbeOperator::pull_chunk(RuntimeState* stat
         return HashJoinProbeOperator::pull_chunk(state);
     }
     ASSIGN_OR_RETURN(auto chunk, _pull_chunk_from_spilled_partitions(state));
-    eval_runtime_bloom_filters_keep_nulls(chunk.get());
+    RETURN_IF_ERROR(eval_runtime_bloom_filters_keep_nulls(chunk.get()));
     return chunk;
 }
 
