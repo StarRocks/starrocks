@@ -236,9 +236,8 @@ TEST_F(ArraySortLambdaExprTest, null_array_stays_null) {
         auto* expr = make_array_sort(TExprOpcode::LT);
         down_cast<FakeConstExpr*>(expr->get_child(0))->_column = std::move(array);
         ExprContext ctx(expr);
-        std::vector<ExprContext*> ctxs = {&ctx};
-        ASSERT_OK(ExprExecutor::prepare(ctxs, &_runtime_state));
-        ASSERT_OK(ExprExecutor::open(ctxs, &_runtime_state));
+        ASSERT_OK(ctx.prepare(&_runtime_state));
+        ASSERT_OK(ctx.open(&_runtime_state));
         auto result = ctx.evaluate(expr, chunk.get());
         ASSERT_OK(result.status());
         ASSERT_EQ(num_rows, result.value()->size());
@@ -246,7 +245,7 @@ TEST_F(ArraySortLambdaExprTest, null_array_stays_null) {
         for (size_t i = 1; i < num_rows; ++i) {
             EXPECT_EQ("[1,3,4]", result.value()->debug_item(i));
         }
-        ExprExecutor::close(ctxs, &_runtime_state);
+        ctx.close(&_runtime_state);
     }
 }
 
