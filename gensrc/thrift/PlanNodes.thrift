@@ -100,7 +100,8 @@ enum TPlanNodeType {
   LAKE_CACHE_STATS_SCAN_NODE = 43,
   ENFORCE_UNIQUE_ROW_LOCATOR_NODE = 44,
   AI_PROJECT_NODE = 45,
-  LAKE_GROUPED_SCAN_NODE = 46
+  LAKE_GROUPED_SCAN_NODE = 46,
+  MULTI_SINK_DISPATCH_NODE = 47
 }
 
 // phases of an execution node
@@ -1819,6 +1820,10 @@ struct TAIProjectNode {
 struct TPlanNodeExt {
 }
 
+// Option X: collector plan-root; N-ary non-merging node whose children are the branch ExchangeNodes.
+struct TMultiSinkDispatchNode {
+}
+
 // This is essentially a union of all messages corresponding to subclasses
 // of PlanNode.
 struct TPlanNode {
@@ -1907,6 +1912,7 @@ struct TPlanNode {
   86: optional TEnforceUniqueRowLocatorNode enforce_unique_row_locator_node
   87: optional TPlanNodeExt ext
   88: optional TAIProjectNode ai_project_node
+  89: optional TMultiSinkDispatchNode multi_sink_dispatch_node
 }
 
 // A flattened representation of a tree of PlanNodes, obtained by depth-first

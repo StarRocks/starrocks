@@ -73,7 +73,8 @@ enum TDataSinkType {
     ICEBERG_ROW_DELTA_SINK = 18,
     REMOTE_SCAN_RESULT_SINK = 19,
     PAIMON_TABLE_SINK = 20,
-    DELTA_LAKE_TABLE_SINK = 21
+    DELTA_LAKE_TABLE_SINK = 21,
+    MULTI_SINK = 22
 }
 
 enum TResultSinkType {
@@ -471,6 +472,18 @@ struct TPaimonTableSink {
 struct TDataSinkExt {
 }
 
+// Option X (logical-sink MV JOIN/agg): one collector fragment fans N branch exchange inputs, each keyed by
+// dest_node_id (a real ExchangeNode in the collector), out to its own OlapTableSink. The BE decomposes this
+// into N pipelines: ExchangeSource(dest_node_id_i) -> OlapTableSink(olap_table_sink_i).
+struct TMultiSinkBranch {
+  1: optional i32 dest_node_id
+  2: optional TOlapTableSink olap_table_sink
+}
+
+struct TMultiSink {
+  1: optional list<TMultiSinkBranch> branches
+}
+
 struct TDataSink {
   1: required TDataSinkType type
   2: optional TDataStreamSink stream_sink
@@ -491,4 +504,5 @@ struct TDataSink {
   18: optional TDataSinkExt ext
   19: optional TPaimonTableSink paimon_table_sink
   20: optional TDeltaLakeTableSink delta_lake_table_sink
+  21: optional TMultiSink multi_sink
 }
