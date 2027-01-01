@@ -323,7 +323,9 @@ public class MvPartitionCompensator {
             if (!outputType.equals(expectType)) {
                 isNeedCast = true;
                 ColumnRefOperator newColRef = columnRefFactory.create("cast", expectType, expectOp.isNullable());
-                ScalarOperator cast = new CastOperator(outputType, outOp, true);
+                // A decimal has to be converted to the expected scale, other types (e.g. char and varchar) are only relabeled.
+                Type castType = outputType.isDecimalV3() ? expectType : outputType;
+                ScalarOperator cast = new CastOperator(castType, outOp, true);
                 projections.put(newColRef, cast);
                 newChildOutputs.add(newColRef);
             } else {

@@ -39,8 +39,10 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RandomDistributionInfo;
+import com.starrocks.catalog.ScalarType;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.Type;
 import com.starrocks.catalog.mv.MVPlanValidationResult;
 import com.starrocks.catalog.mv.MVTimelinessArbiter;
 import com.starrocks.common.AnalysisException;
@@ -547,6 +549,30 @@ public class MvRewritePreprocessor {
         return MVPlanValidationResult.valid();
     }
 
+    /**
+     * Activating an mv only compares primitive types, so its column can keep DECIMAL(10,2) while the defining query now
+     * outputs DECIMAL(12,4), or the reverse. With a smaller scale in the mv its data is rounded, and in both cases the
+     * rewrite replaces the query's column with the mv's one without a cast, so an aggregate reads it with a wrong scale.
+     * Returns the reason if the mv cannot be used, otherwise null.
+     */
+    public static String checkBaseSchemaDrift(MaterializedView mv, MvPlanContext mvPlanContext) {
+        List<ColumnRefOperator> planOutputs = mvPlanContext.getOutputColumns();
+        List<Column> mvColumns = mv.getOrderedOutputColumns();
+        if (planOutputs.size() != mvColumns.size()) {
+            return null;
+        }
+        for (int i = 0; i < mvColumns.size(); i++) {
+            Type mvType = mvColumns.get(i).getType();
+            Type planType = planOutputs.get(i).getType();
+            if (mvType.isDecimalV3() && planType.isDecimalV3()
+                    && ((ScalarType) mvType).getScalarScale() != ((ScalarType) planType).getScalarScale()) {
+                return String.format("column %s is %s in the mv but %s in its plan", mvColumns.get(i).getName(),
+                        mvType, planType);
+            }
+        }
+        return null;
+    }
+
     private List<MaterializedViewWrapper> chooseBestRelatedMVsByCorrelations(Set<Table> queryTables,
                                                                              Set<MaterializedViewWrapper> validMVs,
                                                                              OptExpression queryOptExpression,
@@ -800,6 +826,13 @@ public class MvRewritePreprocessor {
         } else {
             logMVPrepare(tracers, mv, "MV's partitions to refresh(size: {}): {}", partitionNamesToRefresh.size(),
                     MvUtils.shrinkToSize(partitionNamesToRefresh, Config.max_mv_task_run_meta_message_values_length));
+        }
+
+        String schemaDrift = checkBaseSchemaDrift(mv, mvPlanContext);
+        if (schemaDrift != null) {
+            logMVPrepare(tracers, connectContext, mv, "MV {} cannot be used for rewrite: {}", mv.getName(), schemaDrift);
+            OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), "{}", schemaDrift);
+            return;
         }
 
         MaterializationContext materializationContext = buildMaterializationContext(context, mv, mvPlanContext,

@@ -261,6 +261,11 @@ public class TextMatchBasedRewriteRule extends Rule {
                     continue;
                 }
 
+                final String schemaDrift = MvRewritePreprocessor.checkBaseSchemaDrift(mv, mvPlanContext);
+                if (schemaDrift != null) {
+                    logMVRewrite(context, this, "MV {} cannot be used for rewrite: {}", mv.getName(), schemaDrift);
+                    continue;
+                }
                 final Set<Table> queryTables = MvUtils.getAllTables(mvPlan).stream().collect(Collectors.toSet());
                 final MaterializationContext mvContext = MvRewritePreprocessor.buildMaterializationContext(context,
                         mv, mvPlanContext, mvUpdateInfo, queryTables, 0);
