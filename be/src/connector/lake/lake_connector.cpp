@@ -2344,9 +2344,9 @@ void LakeDataSourceProvider::prepare_morsel_queues(
         const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq,
         bool enable_tablet_internal_parallel) {
     // Without per-driver ranges, the single split decision reads all the tablets at once. A grouped scan reads no
-    // metadata to decide. Without prepared split, the decision reads metadata only when the tablets are fewer than
-    // pipeline_dop, which the per-driver assignment does not produce.
-    // With the parallel reads off, the split decisions read serially anyway: loading here would only read twice.
+    // metadata to decide. Without prepared split, the decision reads metadata only under force_split or when the
+    // tablets are fewer than pipeline_dop, which is rare with per-driver ranges: each driver then reads its own.
+    // With the parallel reads off, loading here would gain nothing: the same reads would run one after another.
     _preloaded_tablet_num_rows.clear();
     if (scan_ranges_per_driver_seq.empty() || !enable_tablet_internal_parallel || _is_grouped_scan ||
         !_enable_lake_prepared_physical_split_scan || !config::lake_tablet_num_rows_parallel_load) {
@@ -2496,9 +2496,11 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
     for (size_t i : to_read) {
         const auto& range = scan_ranges[i].scan_range.internal_scan_range;
         const auto location = _tablet_manager->tablet_metadata_location(range.tablet_id, std::stoll(range.version));
+        // Not counted here: a miss is counted by the read that follows it.
         auto metadata = _tablet_manager->metacache()->lookup_tablet_metadata(
                 lake::MetacacheKey::tablet_metadata(location), /*count_stats=*/false);
         if (metadata != nullptr) {
+            _tablet_manager->metacache()->count_tablet_metadata_hit();
             // The sum that get_tablet_num_rows() computes, without looking the metadata up again.
             int64_t num_rows = 0;
             for (const auto& rowset : metadata->rowsets()) {
@@ -2537,6 +2539,10 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
     MemTracker* mem_tracker = CurrentThread::mem_tracker();
     auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
     auto read_in_parallel = [&](const std::vector<size_t>& indexes) -> Status {
+        // A single read gains nothing from a task, and could wait in the pool behind other queries' work.
+        if (indexes.size() == 1) {
+            return read_one(indexes[0]);
+        }
         lake::ParallelTaskRunner runner(token.get());
         for (size_t i : indexes) {
             runner.run([&read_one, mem_tracker, i]() {

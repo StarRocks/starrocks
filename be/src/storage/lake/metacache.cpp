@@ -297,6 +297,10 @@ std::shared_ptr<Segment> Metacache::lookup_segment(const MetacacheKey& key, bool
     return *segment;
 }
 
+void Metacache::count_tablet_metadata_hit() {
+    g_metadata_cache_hit << 1;
+}
+
 void Metacache::count_segment_hit() {
     g_segment_cache_hit << 1;
 }

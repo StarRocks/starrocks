@@ -936,14 +936,16 @@ TEST_F(LakeDataSourceTest, get_tablet_num_rows_serial_and_parallel) {
         EXPECT_EQ(tasks, pool->total_executed_tasks() - executed) << "parallel=" << parallel;
     }
     config::lake_tablet_num_rows_parallel_load = true;
-    // Every metadata cached now: the parallel mode reads them all inline.
+    // Every metadata cached now: the parallel mode reads them all inline, and counts each as a cache hit.
     {
         const int64_t executed = pool->total_executed_tasks();
+        const uint64_t hits = lake::Metacache::TEST_tablet_metadata_hit_count();
         std::vector<int64_t> rows;
         ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, &rows));
         EXPECT_EQ(expected, rows);
         pool->wait();
         EXPECT_EQ(0, pool->total_executed_tasks() - executed);
+        EXPECT_EQ(scan_ranges.size(), lake::Metacache::TEST_tablet_metadata_hit_count() - hits);
     }
     // Two uncached tablets are read in parallel; a single one is read inline.
     for (auto [n, tasks] : std::vector<std::pair<size_t, int64_t>>{{2, 2}, {1, 0}}) {
@@ -955,6 +957,21 @@ TEST_F(LakeDataSourceTest, get_tablet_num_rows_serial_and_parallel) {
         EXPECT_EQ(std::vector<int64_t>(expected.begin(), expected.begin() + n), rows);
         pool->wait();
         EXPECT_EQ(tasks, pool->total_executed_tasks() - executed) << "n=" << n;
+    }
+
+    // Two uncached tablets of one partition: each round has one read, which runs inline.
+    {
+        auto one_partition = std::vector<TScanRangeParams>(scan_ranges.begin(), scan_ranges.begin() + 2);
+        for (auto& range : one_partition) {
+            range.scan_range.internal_scan_range.__set_partition_id(7);
+        }
+        _tablet_mgr->prune_metacache();
+        const int64_t executed = pool->total_executed_tasks();
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(one_partition, &rows));
+        EXPECT_EQ(std::vector<int64_t>(expected.begin(), expected.begin() + 2), rows);
+        pool->wait();
+        EXPECT_EQ(0, pool->total_executed_tasks() - executed);
     }
 
     // With partition ids, the first tablet of each partition is read before the others; the counts do not change.
