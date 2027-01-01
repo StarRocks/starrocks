@@ -3980,13 +3980,13 @@ TEST_F(FileReaderTest, legacy_fixed_length_decimal_ignores_min_max) {
     std::vector<ExprContext*> expr_ctxs;
     ParquetUTBase::create_conjunct_ctxs(&_pool, _runtime_state, &t_conjuncts, &expr_ctxs);
     auto* ctx = _create_scan_context(slot_descs, file_path);
-    ctx->format_scan_context.conjunct_ctxs_by_slot.insert({slot_id, expr_ctxs});
+    ctx->conjunct_ctxs_by_slot.insert({slot_id, expr_ctxs});
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    ParquetUTBase::setup_conjuncts_manager(ctx->format_scan_context.conjunct_ctxs_by_slot[slot_id], nullptr, tuple_desc,
-                                           _runtime_state, ctx);
+    ParquetUTBase::setup_conjuncts_manager(ctx->conjunct_ctxs_by_slot[slot_id], nullptr, tuple_desc, _runtime_state,
+                                           ctx);
 
     auto file_reader = _create_file_reader(file_path);
-    ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+    ASSERT_OK(file_reader->init(ctx));
     ASSERT_EQ(1, file_reader->row_group_size());
 
     auto chunk = std::make_shared<Chunk>();
