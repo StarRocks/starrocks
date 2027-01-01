@@ -181,10 +181,18 @@ ORDER BY (column_name [ASC | DESC] [NULLS FIRST | NULLS LAST], ...)
 - `file_format`: 文件格式。仅支持 `parquet`（默认）。
 - `compression_codec`: 压缩算法。选项：SNAPPY、GZIP、ZSTD、LZ4（默认：`zstd`）。
 - `format-version`: 表的 Iceberg 格式版本。选项：`1`、`2`、`3`、`4`（默认：`2`）。格式版本 4 从 v26.4 开始支持，StarRocks 对格式版本 4 的表的读写与格式版本 3 相同。Iceberg 将格式版本 4 的表的 Manifest 写为 Parquet 文件。格式版本 4 的表的 location 必须带 URI scheme，例如 `s3://` 或 `hdfs://`，因此 location 不带 scheme 的表无法升级到格式版本 4。
+<<<<<<< StarRocks
 - `write.metadata.metrics.default`: StarRocks 写入数据文件的列统计信息的默认 metrics 模式。选项：`none`、`counts`、`truncate(N)`、`full`（默认：`truncate(16)`）。`none` 不写统计信息，`counts` 只写值个数和 NULL 个数，`truncate(N)` 还会写上下界，其中 STRING 和 BINARY 的上下界截断为 N 个字符（字节），`full` 写不截断的上下界。该属性自 v4.2.1 起支持。
 - `write.metadata.metrics.column.<col>`: 列 `<col>` 的 metrics 模式，覆盖默认模式。选项与 `write.metadata.metrics.default` 相同。该属性自 v4.2.1 起支持。
 - `write.metadata.metrics.max-inferred-column-defaults`: 未设置 `write.metadata.metrics.default` 时，只有前 N 列使用默认的 `truncate(16)`，其余列为 `none`（默认：`100`）。该属性自 v4.2.1 起支持。
 - `identifier-fields`: 用于标识行的列名，多个列以逗号分隔，写入 Iceberg schema 的 identifier fields。每个列必须是顶层的 `NOT NULL` 列，且为 FLOAT、DOUBLE 以外的基本类型。该属性只能在 CREATE TABLE 时设置。该属性自 v4.2.1 起支持。
+=======
+- `write.metadata.metrics.default`: StarRocks 写入数据文件的列统计信息的默认 metrics 模式。选项：`none`、`counts`、`truncate(N)`、`full`（默认：`truncate(16)`）。`none` 不写统计信息，`counts` 只写值个数和 NULL 个数，`truncate(N)` 还会写上下界，其中 STRING 和 BINARY 的上下界截断为 N 个字符（字节），`full` 写不截断的上下界。
+- `write.metadata.metrics.column.<col>`: 列 `<col>` 的 metrics 模式，覆盖默认模式。选项与 `write.metadata.metrics.default` 相同。
+- `write.metadata.metrics.max-inferred-column-defaults`: 未设置 `write.metadata.metrics.default` 时，只有前 N 列使用默认的 `truncate(16)`，其余列为 `none`（默认：`100`）。
+- `write.distribution-mode`: 设置为 `range` 且表有排序键时，每个节点会对自己写入的全部数据排序，使按排序键的过滤可以跳过文件。不同节点，或同一节点的不同 writer 写入的文件之间仍可能重叠。仅当 [`enable_iceberg_write_distribution_mode`](../../../sql-reference/System_variable.md#enable_iceberg_write_distribution_mode) 为 `true` 时生效。其他取值不影响写入。
+- `identifier-fields`: 用于标识行的列名，多个列以逗号分隔，写入 Iceberg schema 的 identifier fields。每个列必须是顶层的 `NOT NULL` 列，且为 FLOAT、DOUBLE 以外的基本类型。该属性只能在 CREATE TABLE 时设置。
+>>>>>>> celerdata-enterprise
 
 ### 示例
 
