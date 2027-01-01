@@ -40,6 +40,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HashDistributionInfo;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndex.IndexState;
 import com.starrocks.catalog.OlapTable;
@@ -730,6 +731,20 @@ public class MaterializedViewHandler extends AlterHandler {
         }
     }
 
+    private static void validateGeoAdmission(CreateSyncMVStmt stmt, OlapTable table) throws DdlException {
+        if (!Config.enable_experimental_geo_table) {
+            throw new DdlException("Native GEO synchronous materialized views require enable_experimental_geo_table");
+        }
+        if (!table.isNativeTable() || table.isTemporaryTable() || table.getKeysType() != KeysType.DUP_KEYS
+                || stmt.getMVKeysType() != KeysType.DUP_KEYS
+                || !(table.getDefaultDistributionInfo() instanceof HashDistributionInfo)
+                || (stmt.getProperties() != null && Boolean.parseBoolean(
+                        stmt.getProperties().get(PropertyAnalyzer.PROPERTIES_COLOCATE_MV)))) {
+            throw new DdlException("Native GEO synchronous materialized views require a permanent"
+                    + " hash-distributed DUPLICATE KEY table and a non-colocate projection");
+        }
+    }
+
     private List<Column> checkAndPrepareMaterializedView(CreateSyncMVStmt addMVClause, Database db,
                                                          OlapTable olapTable)
             throws DdlException {
@@ -770,8 +785,14 @@ public class MaterializedViewHandler extends AlterHandler {
         List<MVColumnItem> mvColumnItemList = addMVClause.getMVColumnItemList();
         // toMVColumn copies a same-named base column, discarding the analyzed expression and
         // reusing its uniqueId. Reject generated-name collisions before converting ANY column.
+        boolean hasGeoProjection = false;
         for (MVColumnItem item : mvColumnItemList) {
-            if (olapTable.getBaseColumn(item.getName()) == null) {
+            Column source = olapTable.getBaseColumn(item.getName());
+            boolean geo = item.getType().isGeoType();
+            if (source == null) {
+                if (geo) {
+                    throw new DdlException("Native GEO source column " + item.getName() + " no longer exists");
+                }
                 continue;
             }
             Expr expr = item.getDefineExpr();
@@ -780,6 +801,19 @@ public class MaterializedViewHandler extends AlterHandler {
                 throw new DdlException("Generated column[" + item.getName() + "] of synchronous materialized "
                         + "view[" + mvName + "] conflicts with base column[" + item.getName() + "]");
             }
+            if (!item.getType().equals(source.getType())) {
+                throw new DdlException("Source column " + item.getName()
+                        + " changed type after synchronous materialized view analysis");
+            }
+            if (geo && (item.isAllowNull() != source.isAllowNull() || item.isKey()
+                    || item.getAggregationType() != AggregateType.NONE)) {
+                throw new DdlException("Native GEO column " + item.getName()
+                        + " must project a base value column with its original nullability");
+            }
+            hasGeoProjection |= geo;
+        }
+        if (hasGeoProjection) {
+            validateGeoAdmission(addMVClause, olapTable);
         }
         if (isRangeRollupRoutable(olapTable)) {
             // A computed column is evaluated in the load plan before the sink assigns the AUTO_INCREMENT

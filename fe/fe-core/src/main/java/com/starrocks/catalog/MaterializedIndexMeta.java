@@ -378,8 +378,8 @@ public class MaterializedIndexMeta implements Writable, GsonPostProcessable {
     // Missing definitions are checked before hidden columns: a load would leave such a column unset, so the view
     // becomes unresolvable whatever else changed. Reasons name columns without the shadow prefix of a schema change.
     private SyncMvStatus statusOf(SyncMvResolution.Mapping mapping, @Nullable String definitionChange) {
-        if (!mapping.getMissingColumns().isEmpty()) {
-            return noDefinition(mapping.getMissingColumns().get(0));
+        if (mapping.getDefinitionError() != null) {
+            return new SyncMvStatus(SyncMvState.UNRESOLVABLE, mapping.getDefinitionError());
         }
         for (Column column : schema) {
             Expr expr = mapping.getExprs().get(column.getName());
@@ -422,8 +422,7 @@ public class MaterializedIndexMeta implements Writable, GsonPostProcessable {
     }
 
     private static SyncMvStatus noDefinition(String columnName) {
-        return new SyncMvStatus(SyncMvState.UNRESOLVABLE, String.format(
-                "the definition gives no expression for column %s", Column.removeNamePrefix(columnName)));
+        return new SyncMvStatus(SyncMvState.UNRESOLVABLE, SyncMvResolution.missingExpressionReason(columnName));
     }
 
     /**

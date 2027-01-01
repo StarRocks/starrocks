@@ -1,0 +1,17 @@
+-- name: test_native_geo_sync_mv
+CREATE DATABASE geo_sync_${uuid0};
+USE geo_sync_${uuid0};
+CREATE TABLE places (id INT NOT NULL, g GEOGRAPHY, p GEOMETRY('LOCAL:CITY') NOT NULL, payload INT)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO places VALUES (1,ST_GeogFromText('POINT (5 6)'),ST_GeomFromText('POINT (15 16)','LOCAL:CITY'),10);
+CREATE MATERIALIZED VIEW geo_projection AS SELECT id, p, g FROM places;
+function: wait_table_rollup_finish()
+INSERT INTO places VALUES (2,NULL,ST_GeomFromText('POINT (25 26)','LOCAL:CITY'),20);
+function: assert_explain_contains("SELECT id, ST_AsText(g), ST_AsText(p) FROM places ORDER BY id", "rollup: geo_projection")
+[ORDER]SELECT id, ST_AsText(g), ST_AsText(p) FROM places ORDER BY id;
+[ORDER]SELECT id, ST_AsText(g), ST_AsText(p) FROM geo_projection [_SYNC_MV_] ORDER BY id;
+function: assert_explain_contains("SELECT id, ST_AsText(g), ST_AsText(p), payload FROM places ORDER BY id", "rollup: places")
+[ORDER]SELECT id, ST_AsText(g), ST_AsText(p), payload FROM places ORDER BY id;
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_sync_${uuid0} FORCE;
+} END CLEANUP

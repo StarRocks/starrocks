@@ -212,7 +212,7 @@ public class SyncMvResolveTest {
 
         SyncMvResolution.Mapping mapping = resolution.mapTo(mvSchema, src);
         Assertions.assertNotNull(mapping.getExprs().get("mv_sa"), mapping.getExprs().toString());
-        Assertions.assertTrue(mapping.getMissingColumns().isEmpty(), mapping.getMissingColumns().toString());
+        Assertions.assertNull(mapping.getDefinitionError());
     }
 
     @Test
@@ -371,7 +371,7 @@ public class SyncMvResolveTest {
         Assertions.assertFalse(mapping.getExprs().containsKey("mv_x"));
         Assertions.assertFalse(mapping.getExprs().containsKey("mv_p"));
         Assertions.assertEquals(List.of("mv_x"), mapping.getHiddenColumns());
-        Assertions.assertTrue(mapping.getMissingColumns().isEmpty(), mapping.getMissingColumns().toString());
+        Assertions.assertNull(mapping.getDefinitionError());
     }
 
     @Test

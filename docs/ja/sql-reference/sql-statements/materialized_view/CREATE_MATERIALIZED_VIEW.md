@@ -80,7 +80,9 @@ SELECT select_expr[, select_expr ...]
   > - v3.1以降、同期マテリアライズドビューはSELECTおよび集計関数の複雑な式をサポートします。例: `select b, sum(a + 1) as sum_a1, min(cast (a as bigint)) as min_a from table group by b`や`select abs(b) as col1, a + 1 as col2, cast(a as bigint) as col3 from table`のようなクエリステートメント。同期マテリアライズドビューで使用される複雑な式には次の制限があります:
   >   - 各複雑な式にはエイリアスが必要で、ベーステーブルのすべての同期マテリアライズドビュー間で異なる複雑な式には異なるエイリアスを割り当てる必要があります。例: `select b, sum(a + 1) as sum_a from table group by b`と`select b, sum(a) as sum_a from table group by b`のようなクエリステートメントは、同じベーステーブルに対して同期マテリアライズドビューを作成するために使用できません。複雑な式に異なるエイリアスを設定できます。`st.a` のような STRUCT のフィールドも複雑な式として扱われます。
   >   - 複雑な式で作成された同期マテリアライズドビューによってクエリが書き換えられているかどうかを確認するには、`EXPLAIN <sql_statement>`を実行します。詳細については、[クエリ分析](../../../best_practices/query_tuning/query_planning.md)を参照してください。
-  > - 同期マテリアライズドビューでは、コンテナにネストされた値も含め、式の中で `GEOGRAPHY` および `GEOMETRY` の値を使用できます。同期マテリアライズドビューの各出力列には、`GEOGRAPHY` と `GEOMETRY` のどちらでもなく、いずれも含まない型を使用する必要があります。たとえば、`length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))` を使用できます。
+  > - 同期マテリアライズドビューでは、GEO を含まない型を返す式で `GEOGRAPHY` および `GEOMETRY` を使用できます。例として `length(ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))` があります。
+  > - **実験的機能。** `enable_experimental_geo_table` を有効にすると、共有なし（Classic）および共有データ（Lake）のクラスターで、永続的なハッシュ分散の Duplicate Key テーブルから `GEOGRAPHY` および `GEOMETRY` の値列を同期マテリアライズドビューに直接投影できます。GEO 列の名前を維持し、先頭に GEO 以外のキー列を指定します。SELECT はベーステーブル全体の列を直接参照します。パーティションの指定、サンプリング、スナップショットの指定はサポートされません。GEO 列の別名、ネストされた GEO、計算列、フィルタリング、グループ化、明示的な ORDER BY、Colocate マテリアライズドビューはサポート対象外です。
+  > - 投影した GEO 列の型、CRS、SRID、NULL 許容性は維持されます。この設定を無効にすると新規作成が制限されます。既存のビューは引き続き読み取ることができ、書き込みも反映されます。
 
 - WHERE (オプション)
 
