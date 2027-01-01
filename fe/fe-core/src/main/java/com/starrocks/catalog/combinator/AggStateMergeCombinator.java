@@ -18,12 +18,8 @@ import com.google.common.collect.ImmutableList;
 import com.starrocks.analysis.FunctionName;
 import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Function;
-<<<<<<< HEAD
-import com.starrocks.catalog.Type;
-=======
-import com.starrocks.catalog.FunctionName;
 import com.starrocks.catalog.FunctionSet;
->>>>>>> 4e5f005 ([BugFix] Fix count-distinct _merge functions returning NULL instead of 0 (#88901))
+import com.starrocks.catalog.Type;
 import com.starrocks.thrift.TFunctionBinaryType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
