@@ -232,6 +232,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CloneOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorUtil;
@@ -3801,6 +3802,8 @@ public class PlanFragmentBuilder {
                         leftFragment.getPlanRoot(), rightFragment.getPlanRoot(),
                         joinOperator, eqJoinConjuncts, otherJoinConjuncts);
 
+                ((HashJoinNode) joinNode).setOnlyNullAwareKeyConjuncts(joinExpr.onlyNullAwareKeyConjuncts);
+
                 // Set ASOF join conjunct if present
                 if (joinExpr.asofJoinConjunct != null) {
                     joinNode.setAsofJoinConjunct(joinExpr.asofJoinConjunct);
@@ -4704,14 +4707,18 @@ public class PlanFragmentBuilder {
             public final List<Expr> conjuncts;
             public final Expr asofJoinConjunct;
             public final Map<SlotId, Expr> commonSubOperatorMap;
+            // Null aware left anti join: otherJoin only compares the join keys again.
+            public final boolean onlyNullAwareKeyConjuncts;
 
             public JoinExprInfo(List<Expr> eqJoinConjuncts, List<Expr> otherJoin, List<Expr> conjuncts,
-                                Expr asofJoinConjunct, Map<SlotId, Expr> commonSubOperatorMap) {
+                                Expr asofJoinConjunct, Map<SlotId, Expr> commonSubOperatorMap,
+                                boolean onlyNullAwareKeyConjuncts) {
                 this.eqJoinConjuncts = eqJoinConjuncts;
                 this.otherJoin = otherJoin;
                 this.conjuncts = conjuncts;
                 this.asofJoinConjunct = asofJoinConjunct;
                 this.commonSubOperatorMap = commonSubOperatorMap;
+                this.onlyNullAwareKeyConjuncts = onlyNullAwareKeyConjuncts;
             }
 
         }
@@ -4736,6 +4743,22 @@ public class PlanFragmentBuilder {
                 }
             }
             return commonSubExprMap;
+        }
+
+        /**
+         * (a, b) NOT IN (select x, y ...): a row of the subquery removes the outer row if no comparison is false for it.
+         * With a NULL in any key, BE pairs the row with the rows of the other side that may match, and leaves the decision
+         * to the other conjuncts. So all keys are checked again here, including the keys that cannot be NULL.
+         * <p>
+         * This is done after the join keys are fixed: in the ON predicate of the join, the condition of a key that cannot
+         * be NULL is the key itself.
+         */
+        private List<ScalarOperator> getNullAwareKeyConditions(List<ScalarOperator> keys) {
+            if (keys.size() < 2 || keys.stream().noneMatch(ScalarOperator::isNullable)) {
+                return List.of();
+            }
+            return keys.stream().map(key -> key.isNullable() ?
+                    Utils.compoundOr(key, new IsNullPredicateOperator(false, key)) : key).toList();
         }
 
         private JoinExprInfo buildJoinExpr(OptExpression optExpr, ExecPlan context) {
@@ -4769,6 +4792,12 @@ public class PlanFragmentBuilder {
 
             // other join predicates
             List<ScalarOperator> otherJoin = Utils.extractConjuncts(joinOnSplitPredicates.otherOnPredicate());
+            boolean onlyNullAwareKeyConjuncts = false;
+            if (joinType.isNullAwareLeftAntiJoin()) {
+                List<ScalarOperator> keyConditions = getNullAwareKeyConditions(eqOnPredicates);
+                onlyNullAwareKeyConjuncts = otherJoin.isEmpty() && !keyConditions.isEmpty();
+                otherJoin.addAll(keyConditions);
+            }
             List<Expr> otherJoinConjuncts = otherJoin.stream().map(e -> ScalarOperatorToExpr.buildExecExpression(e,
                             new ScalarOperatorToExpr.FormatterContext(context.getColRefToExpr())))
                     .collect(Collectors.toList());
@@ -4795,7 +4824,8 @@ public class PlanFragmentBuilder {
                         new ScalarOperatorToExpr.FormatterContext(context.getColRefToExpr()));
             }
 
-            return new JoinExprInfo(eqJoinConjuncts, otherJoinConjuncts, conjuncts, asofJoinConjunct, commonSubExprMap);
+            return new JoinExprInfo(eqJoinConjuncts, otherJoinConjuncts, conjuncts, asofJoinConjunct, commonSubExprMap,
+                    onlyNullAwareKeyConjuncts);
         }
 
         @NotNull

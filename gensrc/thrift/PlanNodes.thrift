@@ -1119,6 +1119,10 @@ struct THashJoinNode {
   59: optional map<Types.TSlotId, Exprs.TExpr> common_slot_map
 
   70: optional TAsofJoinCondition asof_join_condition
+
+  // Null aware left anti join with several keys: other_join_conjuncts only compare the join keys again, there is no
+  // other condition. So one matching row is enough for each probe row.
+  71: optional bool only_null_aware_key_conjuncts
 }
 
 struct TMergeJoinNode {
