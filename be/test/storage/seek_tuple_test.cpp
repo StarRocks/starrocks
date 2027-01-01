@@ -106,6 +106,37 @@ TEST(SeekTupleTest, short_key_encode) {
     EXPECT_EQ(encoded, copy.short_key_encode(3, 0xFF));
 }
 
+// The short key encoding of DECIMAL256 is empty, so index entries are ordered only by the columns before it. The bound
+// must cover all the entries that share those columns, whatever the DECIMAL256 value and the padding are.
+TEST(SeekTupleTest, short_key_index_bound_stops_at_decimal256) {
+    Fields fields;
+    fields.emplace_back(std::make_shared<Field>(0, "k0", get_type_info(TYPE_INT), STORAGE_AGGREGATE_NONE,
+                                                /*short_key_length=*/4, /*is_key=*/true, /*nullable=*/false));
+    fields.emplace_back(std::make_shared<Field>(1, "k1", get_type_info(TYPE_DECIMAL256, 53, 9), STORAGE_AGGREGATE_NONE,
+                                                /*short_key_length=*/32, /*is_key=*/true, /*nullable=*/true));
+    fields.emplace_back(std::make_shared<Field>(2, "k2", get_type_info(TYPE_INT), STORAGE_AGGREGATE_NONE,
+                                                /*short_key_length=*/4, /*is_key=*/true, /*nullable=*/false));
+    Schema schema(std::move(fields));
+    auto entry = [&](Datum decimal, int32_t k2) {
+        return SeekTuple(schema, {Datum(int32_t{7}), decimal, Datum(k2)}).short_key_encode(3, 0);
+    };
+
+    SeekTuple key(schema, {Datum(int32_t{7}), Datum(int256_t(100))});
+    for (uint8_t padding : {KEY_MINIMAL_MARKER, KEY_MAXIMAL_MARKER}) {
+        std::string lower = key.short_key_index_bound(3, padding, false);
+        std::string upper = key.short_key_index_bound(3, padding, true);
+        for (const auto& e : {entry(Datum(), 5), entry(Datum(int256_t(1)), 5), entry(Datum(int256_t(200)), -5)}) {
+            EXPECT_LT(Slice(lower).compare(Slice(e)), 0);
+            EXPECT_GT(Slice(upper).compare(Slice(e)), 0);
+        }
+    }
+
+    // A key that ends before the DECIMAL256 column is encoded as usual.
+    SeekTuple prefix(schema, {Datum(int32_t{7})});
+    EXPECT_EQ(prefix.short_key_encode(3, KEY_MAXIMAL_MARKER),
+              prefix.short_key_index_bound(3, KEY_MAXIMAL_MARKER, true));
+}
+
 // Copies of a tuple share one Schema, and readers copy that schema concurrently (e.g. to build a key chunk).
 // Copying a Schema must then only read the shared source; run under TSAN to catch a write.
 TEST(SeekTupleTest, concurrent_schema_copies) {
