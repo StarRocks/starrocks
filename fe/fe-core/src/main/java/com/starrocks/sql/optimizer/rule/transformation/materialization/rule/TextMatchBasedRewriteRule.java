@@ -294,6 +294,13 @@ public class TextMatchBasedRewriteRule extends Rule {
                     mvCompensatePlan = MvPartitionCompensator.getMvTransparentPlan(mvContext, input, mvScanOutputColumns);
                 }
 
+                if (mvCompensatePlan == null) {
+                    logMVRewrite(context, this, "MV {} cannot be compensated", mv.getName());
+                    continue;
+                }
+                // The stale partitions are compensated already, the transparent rewrite must not do it again.
+                MvUtils.getScanOperator(mvCompensatePlan).forEach(op -> op.setOpAppliedMV(mv.getId()));
+
                 // do text based rewrite
                 OptExpression rewritten = doTextMatchBasedRewrite(context, mvPlanContext, mvPlan,
                         mvScanOutputColumns, mvCompensatePlan, input);

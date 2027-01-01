@@ -331,6 +331,10 @@ public final class MVPCTRefreshListPartitioner extends MVPCTRefreshPartitioner {
                 }
             }
             SlotRef refBaseTablePartitionSlotRef = (SlotRef) refBaseTablePartitionSlotRefs.get(0);
+            // an empty value list converts to TRUE, which would read every partition of the base table
+            if (isContainsNullPartition && selectedPartitionValues.isEmpty()) {
+                return new IsNullPredicate(refBaseTablePartitionSlotRef, false);
+            }
             Expr inPredicate = getRefBaseTablePartitionPredicateExpr(refBaseTable, refPartitionColumn.getName(),
                     refBaseTablePartitionSlotRef, selectedPartitionValues);
             // NOTE: If target partition values contain `null partition`, the generated predicate should

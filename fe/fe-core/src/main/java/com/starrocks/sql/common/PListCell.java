@@ -131,7 +131,8 @@ public final class PListCell extends PCell implements Comparable<PListCell> {
                     String.format("item size %s is not equal to columns size %s", item.size(), columns.size()));
             List<LiteralExpr> literalExprs = Lists.newArrayList();
             for (int i = 0; i < item.size(); i++) {
-                literalExprs.add(LiteralExpr.create(item.get(i), columns.get(i).getType()));
+                // the null partition is stored as a placeholder string, PartitionValue turns it back into NULL
+                literalExprs.add(new PartitionValue(item.get(i)).getValue(columns.get(i).getType()));
             }
             partitionKeys.add(new PartitionKey(literalExprs, types));
         }

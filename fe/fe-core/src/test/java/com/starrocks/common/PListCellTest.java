@@ -18,11 +18,16 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.PartitionKey;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.common.PListCell;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 public class PListCellTest {
@@ -191,5 +196,18 @@ public class PListCellTest {
         IllegalStateException e = Assertions.assertThrows(IllegalStateException.class,
                 () -> PListCell.batchDeserialize(shrunk));
         Assertions.assertTrue(e.getMessage().contains("8 of 20"), e.getMessage());
+    }
+
+    @Test
+    public void testToPartitionKeysRestoresNull() throws Exception {
+        PListCell cell = new PListCell(ImmutableList.of(
+                Arrays.asList(null, "1"),
+                Arrays.asList("a", null)));
+        List<PartitionKey> keys = cell.toPartitionKeys(ImmutableList.of(
+                new Column("p", Type.STRING), new Column("k", Type.INT)));
+        Assertions.assertTrue(keys.get(0).getKeys().get(0).isConstantNull());
+        Assertions.assertEquals("1", keys.get(0).getKeys().get(1).getStringValue());
+        Assertions.assertEquals("a", keys.get(1).getKeys().get(0).getStringValue());
+        Assertions.assertTrue(keys.get(1).getKeys().get(1).isConstantNull());
     }
 }
