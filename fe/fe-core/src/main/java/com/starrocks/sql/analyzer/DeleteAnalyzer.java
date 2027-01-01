@@ -297,72 +297,12 @@ public class DeleteAnalyzer {
         deleteStatement.setQueryStatement(queryStatement);
     }
 
-<<<<<<< HEAD
-=======
     // Whether the rows a DELETE sends to the sink of primary key table |table| carry |column|: the sink finds the row by
     // the key columns and its partition by the partition columns, which are key columns or generated ones.
     public static boolean isDeleteColumn(OlapTable table, Column column) {
         return column.isKey() || column.isNameWithPrefix(FeConstants.GENERATED_PARTITION_COLUMN_PREFIX)
                 || (column.isGeneratedColumn() && table.getPartitionColumnNames().contains(column.getName()));
     }
-
-    // Whether a DELETE on primary key table |table| runs as an optimistic DELETE, deleting the rows it reads by their
-    // positions, as the session asks. One that the statement or the table rules out fails and says why: running as a
-    // last-write-wins DELETE instead would also delete a key upserted after the DELETE read it. As it never falls
-    // back, DeletePlanner reads the answer from the session variable alone.
-    private static boolean runsAsOptimisticDelete(OlapTable table, DeleteStmt deleteStatement, ConnectContext session) {
-        if (!session.getSessionVariable().isEnableOptimisticDelete()) {
-            return false;
-        }
-        String reason = null;
-        if (!table.isCloudNativeTable()) {
-            reason = "the table is not a shared-data table";
-        } else if (session.getTxnId() != 0) {
-            reason = "it runs in an explicit transaction";
-        } else if (deleteStatement.getUsingRelations() != null
-                || deleteStatement.getWherePredicate().contains(Subquery.class)) {
-            // USING and subqueries read tables in scans of their own, this table too, which DeletePlanner does not
-            // tell apart from the scan of the rows to delete.
-            reason = "it has a USING clause or a subquery";
-        } else if (table.getState() != OlapTable.OlapTableState.NORMAL || table.getIndexMetaIdToMeta().size() != 1) {
-            // The positions belong to the tablets of the base index, and every index the DELETE writes must get it.
-            reason = "the table has a rollup or is being altered";
-        } else if (!table.getDoubleWritePartitions().isEmpty()) {
-            reason = "partitions of the table are being double written";
-        } else if (!Config.enable_virtual_columns) {
-            reason = "virtual columns are disabled by the FE config enable_virtual_columns";
-        } else if (hasColumnNamedAsPosition(table)) {
-            reason = "a column of the table is named _tablet_id_, _rss_id_ or _row_id_, or was before a rename";
-        }
-        if (reason != null) {
-            throw cannotRunOptimisticDelete(table.getName(), reason);
-        }
-        return true;
-    }
-
-    // The error of a DELETE on table |tableName| that cannot run as an optimistic DELETE, for |reason|.
-    public static SemanticException cannotRunOptimisticDelete(String tableName, String reason) {
-        return new SemanticException("DELETE on table %s cannot run as an optimistic DELETE: %s. Set %s to false to run it"
-                + " as a last-write-wins DELETE", tableName, reason, SessionVariable.ENABLE_OPTIMISTIC_DELETE);
-    }
-
-    // Whether a column of |table| has the name of a position column, as its name or as its id, which keeps the name the
-    // column had before a rename. The tablets get the columns of the rows to delete by their ids, so such a column
-    // would be a second one of that name there, taken for the position column.
-    private static boolean hasColumnNamedAsPosition(OlapTable table) {
-        List<Column> columns = table.getBaseSchema();
-        for (Column column : columns) {
-            for (String position : POSITION_COLUMNS) {
-                if (column.getName().equalsIgnoreCase(position)
-                        || column.getColumnId().getId().equalsIgnoreCase(position)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
->>>>>>> cf8936187be ([BugFix][RB-1512] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#76184))
     private static void analyzePaimonTable(DeleteStmt deleteStatement, PaimonTable paimonTable,
                                            ConnectContext session) {
         PaimonTable writeTarget = PaimonUtils.prepareDmlWriteTarget(
