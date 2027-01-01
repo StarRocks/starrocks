@@ -14,11 +14,8 @@
 
 #include "formats/parquet/parquet_file_writer.h"
 
-<<<<<<< HEAD
-=======
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
->>>>>>> 20ded72 ([BugFix] Fix DISTINCT windows with ranking, empty Parquet row groups, MV rewrite of OR with IN and three other small bugs (#89260))
 #include <gtest/gtest.h>
 #include <parquet/file_reader.h>
 #include <parquet/metadata.h>

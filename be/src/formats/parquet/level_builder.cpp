@@ -542,14 +542,9 @@ Status LevelBuilder::_write_byte_array_column_chunk(const LevelBuilderContext& c
 
     vo.visit_storage([&](const auto& offsets_buf) {
         const auto* __restrict offsets = offsets_buf.data();
-<<<<<<< HEAD
         for (size_t i = 0; i < col->size(); i++) {
-=======
-        const auto* __restrict base_ptr = reinterpret_cast<const uint8_t*>(bytes);
-        for (size_t i = 0; i < col_size; i++) {
->>>>>>> 20ded72 ([BugFix] Fix DISTINCT windows with ranking, empty Parquet row groups, MV rewrite of OR with IN and three other small bugs (#89260))
             values[i].len = static_cast<uint32_t>(offsets[i + 1] - offsets[i]);
-            values[i].ptr = reinterpret_cast<const uint8_t*>(vb.data() + offsets[i]);
+            values[i].ptr = reinterpret_cast<const uint8_t*>(bytes + offsets[i]);
         }
     });
 
