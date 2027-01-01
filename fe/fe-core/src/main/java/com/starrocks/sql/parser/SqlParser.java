@@ -20,6 +20,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.LogUtil;
+import com.starrocks.connector.parser.druid.DruidSqlParser;
 import com.starrocks.connector.parser.trino.TrinoParserUtils;
 import com.starrocks.connector.trino.TrinoParserUnsupportedException;
 import com.starrocks.qe.ConnectContext;
@@ -82,6 +83,8 @@ public class SqlParser {
         try {
             if (sessionVariable.getSqlDialect().equalsIgnoreCase("trino")) {
                 return parseWithTrinoDialect(sql, sessionVariable);
+            } else if (sessionVariable.getSqlDialect().equalsIgnoreCase("druid")) {
+                return parseWithDruidDialect(sql, sessionVariable);
             } else {
                 return parseWithStarRocksDialect(sql, sessionVariable);
             }
@@ -168,6 +171,15 @@ public class SqlParser {
                                 trinoException, starRocksException));
             }
         }
+    }
+
+    private static List<StatementBase> parseWithDruidDialect(String sql, SessionVariable sessionVariable) {
+        List<StatementBase> statements = DruidSqlParser.parse(sql, sessionVariable.getSqlMode(),
+                sessionVariable.getTimeZone());
+        for (int idx = 0; idx < statements.size(); ++idx) {
+            statements.get(idx).setOrigStmt(new OriginStatement(sql, idx));
+        }
+        return statements;
     }
 
     private static List<StatementBase> parseWithStarRocksDialect(String sql, SessionVariable sessionVariable) {
