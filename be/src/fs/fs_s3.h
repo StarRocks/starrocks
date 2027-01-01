@@ -17,6 +17,7 @@
 #include <aws/core/Aws.h>
 #include <aws/core/client/ClientConfiguration.h>
 
+#include <future>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -119,6 +120,9 @@ private:
     void _put_client(const ClientCacheKey& client_cache_key, const S3ClientPtr& client, size_t max_items);
 
     std::mutex _lock;
+    // Builds in progress in new_client(TCloudConfiguration), keyed like the cache, so concurrent misses on one key
+    // wait for one build. Guarded by |_lock|.
+    std::vector<std::pair<ClientCacheKey, std::shared_future<S3ClientPtr>>> _building;
     // _client_cache_keys[i] is the client cache key of _clients[i]; the two vectors stay in sync.
     std::vector<ClientCacheKey> _client_cache_keys;
     std::vector<S3ClientPtr> _clients;
