@@ -76,8 +76,12 @@ struct StackTraceTask {
     static constexpr int kMaxStackDepth = 64;
     void* addrs[kMaxStackDepth];
     int depth{0};
+    // Written by the signal handler and polled by the requesting thread. Always access it through
+    // mark_done()/is_done(), which publish/observe every other field with release/acquire ordering.
     bool done = false;
     int64_t cost_us = 0;
+    void mark_done() { __atomic_store_n(&done, true, __ATOMIC_RELEASE); }
+    bool is_done() const { return __atomic_load_n(&done, __ATOMIC_ACQUIRE); }
     std::string to_string(const std::string& line_prefix = "") const {
         std::string ret;
         for (int i = 0; i < depth; ++i) {
@@ -135,6 +139,11 @@ using StackTraceMap = phmap::parallel_flat_hash_map<int32_t, StackTraceTaskMapSh
 StackTraceMap g_running_stack_trace;
 
 void get_stack_trace_sighandler(int signum, siginfo_t* siginfo, void* ucontext) {
+    // The handler runs on an arbitrary interrupted thread, so it must leave that thread's errno unchanged.
+    struct ErrnoGuard {
+        int saved = errno;
+        ~ErrnoGuard() { errno = saved; }
+    } errno_guard;
     int64_t start_us = MonotonicMicros();
     int tid = static_cast<int>(syscall(SYS_gettid));
     auto stack_trace_id = siginfo->si_value.sival_int;
@@ -155,8 +164,9 @@ void get_stack_trace_sighandler(int signum, siginfo_t* siginfo, void* ucontext) 
     // get_stack_trace_for_thread first checks done flag then gets the cost.
     // To ensure the cost is valid, set cost before done flag
     task.cost_us = MonotonicMicros() - start_us;
-    task.done = true;
     task.id = std::this_thread::get_id();
+    // Publish everything above with release ordering: a reader that sees done also sees depth, addrs, cost_us and id.
+    task.mark_done();
 }
 
 bool install_stack_trace_sighandler() {
@@ -212,7 +222,7 @@ std::string get_stack_trace_for_thread(int tid, int timeout_ms) {
     }
     int timeout_us = timeout_ms * 1000;
     auto& task = (*tasks)[tid];
-    while (!task.done) {
+    while (!task.is_done()) {
         usleep(1000);
         timeout_us -= 1000;
         if (timeout_us <= 0) {
@@ -267,7 +277,7 @@ std::string get_stack_trace_for_threads_with_pattern(const std::vector<int>& tid
         usleep(1000);
         int done = 0;
         for (int i = 0; i < tids.size(); ++i) {
-            if ((*tasks)[tids[i]].done) {
+            if ((*tasks)[tids[i]].is_done()) {
                 ++done;
             }
         }
@@ -291,7 +301,7 @@ std::string get_stack_trace_for_threads_with_pattern(const std::vector<int>& tid
     std::unordered_map<StackTraceTask, std::vector<int>, StackTraceTaskHash> task_map;
     for (int i = 0; i < tids.size(); ++i) {
         auto& task = (*tasks)[tids[i]];
-        if (task.done) {
+        if (task.is_done()) {
             task_map[task].push_back(tids[i]);
             task_done_count += 1;
             max_task_cost_us = std::max(max_task_cost_us, task.cost_us);
