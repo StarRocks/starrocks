@@ -179,6 +179,7 @@ ORDER BY (column_name [ASC | DESC] [NULLS FIRST | NULLS LAST], ...)
 - `write.metadata.metrics.column.<col>`: 列 `<col>` の metrics モード。デフォルトを上書きします。オプションは `write.metadata.metrics.default` と同じです。このプロパティは v4.2.1 以降でサポートされています。
 - `write.metadata.metrics.max-inferred-column-defaults`: `write.metadata.metrics.default` が設定されていない場合、先頭の N 列のみがデフォルトの `truncate(16)` を使用し、残りの列は `none` になります (デフォルト: `100`)。このプロパティは v4.2.1 以降でサポートされています。
 - `identifier-fields`: 行を識別する列名をカンマ区切りで指定します。Iceberg スキーマの identifier fields として保存されます。各列は、FLOAT と DOUBLE 以外のプリミティブ型で、トップレベルの `NOT NULL` 列である必要があります。このプロパティは CREATE TABLE でのみ設定できます。このプロパティは v4.2.1 以降でサポートされています。
+- `write.distribution-mode`: `range` に設定され、テーブルにソート順がある場合、各ノードは自身の書き込むすべてのデータをソートし、ソートキーによるフィルタでファイルをスキップできるようにします。異なるノード、または同じノードの異なる writer が書き込んだファイルは重なる場合があります。[`enable_iceberg_write_distribution_mode`](../../../sql-reference/System_variable.md#enable_iceberg_write_distribution_mode) が `true` の場合にのみ有効です。その他の値は書き込みに影響しません。
 
 ### 例
 

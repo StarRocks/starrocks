@@ -503,6 +503,16 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Data type**: String
 * **Introduced in**: v4.0.5
 
+### connector_sink_sort_scope
+
+* **Description**: The scope within which data is sorted by the sort order of an Iceberg table when it is written. It takes effect only on Iceberg tables with a sort order. Valid values:
+  * `none`: Does not sort data.
+  * `file`: Sorts data within each file. The sort key ranges of different files overlap, so filters on the sort key cannot skip files.
+  * `host`: Each node sorts all the data it writes, by the sort fields with the identity transform. The files written by one writer barely overlap, so filters on the sort key can skip many files. Files written by different nodes, or by different writers of one node, can still overlap. It uses more CPU and memory than `file`.
+* **Default**: file
+* **Data type**: String
+* **Introduced in**: v4.0.6
+
 ### connector_sink_target_max_file_size
 
 * **Description**: Specifies the maximum size of target file for writing data into Hive tables or Iceberg tables, or exporting data with Files(). The limit is not exact and is applied on a best-effort basis.
@@ -898,6 +908,14 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Scope**: Session
 * **Description**: Whether a query with more than one Iceberg scan starts the file planning of all its scans at the same time before it sends their first scan ranges to the BEs. When it is disabled, each scan plans its files only when its turn comes, so the planning time of the scans adds up. Scans of tables with equality delete files, and scans that do not send their scan ranges in batches, are not affected.
 * **Default**: `true`
+* **Data Type**: boolean
+* **Introduced in**: -
+
+### enable_iceberg_write_distribution_mode
+
+* **Scope**: Session
+* **Description**: Whether INSERT honors the property `write.distribution-mode` of an Iceberg table when it is set to `range`. If the table has a sort order whose fields all use the identity transform, and `connector_sink_sort_scope` is `file`, INSERT writes the table as if `connector_sink_sort_scope` were `host`. If `connector_sink_shuffle_mode` is also `auto`, data is also shuffled by the partition columns, unless the INSERT is estimated to write only one partition. INSERT statements with a LIMIT clause are not affected. Compared with sorting within each file, the write uses more CPU and memory, and can take longer for a partitioned table.
+* **Default**: `false`
 * **Data Type**: boolean
 * **Introduced in**: -
 

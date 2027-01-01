@@ -457,6 +457,16 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * 类型：String
 * 引入版本：v4.0.5
 
+### connector_sink_sort_scope
+
+* 描述：写入 Iceberg 表时，按表的排序键对数据排序的范围。仅对设置了排序键的 Iceberg 表生效。有效值：
+  * `none`：不排序。
+  * `file`：在每个文件内排序。不同文件的排序键范围互相重叠，因此按排序键过滤时无法跳过文件。
+  * `host`：每个节点对自己写入的全部数据排序，只使用 identity 转换的排序字段。同一个 writer 写入的文件之间几乎不重叠，因此按排序键过滤时可以跳过许多文件。不同节点，或同一节点的不同 writer 写入的文件仍可能重叠。CPU 和内存开销高于 `file`。
+* 默认值：file
+* 类型：String
+* 引入版本：v4.0.6
+
 ### connector_sink_target_max_file_size
 
 * 描述: 指定将数据写入 Hive 表或 Iceberg 表或使用 Files() 导出数据时目标文件的最大大小。该限制并不一定精确，只作为尽可能的保证。
@@ -792,6 +802,14 @@ FROM test;
 * **范围**: Session
 * **描述**: 一条查询包含多个 Iceberg 扫描时，是否在向 BE 下发第一批 scan range 之前，同时启动所有扫描的文件规划。关闭时，每个扫描轮到自己时才开始规划文件，各扫描的规划时间会累加。带 equality delete 文件的表的扫描，以及不分批下发 scan range 的扫描，不受影响。
 * **默认值**: `true`
+* **数据类型**: boolean
+* **引入版本**: -
+
+### enable_iceberg_write_distribution_mode
+
+* **范围**: Session
+* **描述**: Iceberg 表的属性 `write.distribution-mode` 为 `range` 时，INSERT 是否遵循该属性。如果表的排序字段全部使用 identity 转换，且 `connector_sink_sort_scope` 为 `file`，INSERT 会按 `connector_sink_sort_scope` 为 `host` 的方式写入。如果 `connector_sink_shuffle_mode` 同时为 `auto`，还会按分区列对数据进行 Shuffle，除非预估只写入一个分区。带 LIMIT 子句的 INSERT 不受影响。与只在文件内排序相比，写入会使用更多 CPU 和内存，写分区表时耗时可能更长。
+* **默认值**: `false`
 * **数据类型**: boolean
 * **引入版本**: -
 
