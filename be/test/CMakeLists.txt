@@ -727,6 +727,7 @@ SET(DW_TEST_FILES
     ./storage/segment_flush_executor_test.cpp
     ./storage/segment_stream_converter_test.cpp
     ./storage/del_file_stream_converter_test.cpp
+    ./storage/seek_tuple_test.cpp
     ./storage/short_key_index_test.cpp
     ./storage/size_tiered_compaction_policy_test.cpp
     ./storage/snapshot_manager_test.cpp

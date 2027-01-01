@@ -19,10 +19,12 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.RemoteFileInfoDefaultSource;
+import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.metastore.MetastoreTable;
 import com.starrocks.planner.PartitionIdGenerator;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.thrift.TScanRangeLocations;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
 import io.delta.kernel.internal.actions.Format;
@@ -61,6 +63,11 @@ public class DeltaConnectorScanRangeSourceTest {
     }
 
     private DeltaConnectorScanRangeSource newScanRangeSource(@Mocked Metadata metadata, @Mocked Format format) {
+        return newScanRangeSource(metadata, format, RemoteFileInfoDefaultSource.EMPTY);
+    }
+
+    private DeltaConnectorScanRangeSource newScanRangeSource(@Mocked Metadata metadata, @Mocked Format format,
+                                                             RemoteFileInfoSource source) {
         new Expectations() {
             {
                 metadata.getFormat();
@@ -78,7 +85,7 @@ public class DeltaConnectorScanRangeSourceTest {
                 return metadata;
             }
         };
-        return new DeltaConnectorScanRangeSource(table, RemoteFileInfoDefaultSource.EMPTY, PartitionIdGenerator.of());
+        return new DeltaConnectorScanRangeSource(table, source, PartitionIdGenerator.of());
     }
 
     private FileScanTask newFileScanTask(String path, String partitionValue) {
@@ -118,6 +125,28 @@ public class DeltaConnectorScanRangeSourceTest {
         scanRangeSource.addPartition(newFileScanTask("/path/to/f1.parquet", "2020-01-01"));
         scanRangeSource.addPartition(newFileScanTask("/path/to/f2.parquet", "2020-01-02"));
         Assertions.assertEquals(2, scanRangeSource.selectedPartitionCount());
+    }
+
+    @Test
+    public void testPathIsPercentDecodedAndKeepsPlus(@Mocked Metadata metadata, @Mocked Format format) {
+        // directories "date=C++", "date=a b" and "date=50%25" (Spark escapes '%' in the directory name)
+        DeltaConnectorScanRangeSource scanRangeSource = newScanRangeSource(metadata, format,
+                new RemoteFileInfoDefaultSource(List.of(
+                        new DeltaRemoteFileInfo(newFileScanTask("file:///tmp/delta/t1/date=C++/f+1.parquet", "C++")),
+                        new DeltaRemoteFileInfo(newFileScanTask("file:///tmp/delta/t1/date=a%20b/f2.parquet", "a b")),
+                        new DeltaRemoteFileInfo(newFileScanTask("file:///tmp/delta/t1/date=50%2525/f3.parquet", "50%")),
+                        new DeltaRemoteFileInfo(newFileScanTask("file:///other/date=C++%20x/f4.parquet", "C++ x")))));
+
+        List<TScanRangeLocations> ranges = scanRangeSource.getOutputs(10);
+        Assertions.assertEquals(4, ranges.size());
+        Assertions.assertEquals("/date=C++/f+1.parquet",
+                ranges.get(0).getScan_range().getHdfs_scan_range().getRelative_path());
+        Assertions.assertEquals("/date=a b/f2.parquet",
+                ranges.get(1).getScan_range().getHdfs_scan_range().getRelative_path());
+        Assertions.assertEquals("/date=50%25/f3.parquet",
+                ranges.get(2).getScan_range().getHdfs_scan_range().getRelative_path());
+        Assertions.assertEquals("file:///other/date=C++ x/f4.parquet",
+                ranges.get(3).getScan_range().getHdfs_scan_range().getFull_path());
     }
 
     @Test
