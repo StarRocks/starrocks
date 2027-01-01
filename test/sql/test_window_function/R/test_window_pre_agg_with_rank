@@ -145,3 +145,54 @@ LIMIT 3;
 2	100	1	2
 1	90	2	3
 -- !result
+
+-- name: test_window_pre_agg_with_rank_distinct
+CREATE TABLE t_rank_distinct (
+    id INT NOT NULL,
+    g INT,
+    x INT
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_rank_distinct VALUES
+(1, 1, 1), (2, 1, 2), (3, 1, 2), (4, 1, NULL),
+(5, 2, 5), (6, 2, 5), (7, NULL, 7), (8, NULL, 7), (9, 3, NULL);
+-- result:
+-- !result
+SELECT g, array_sort(a), c, s, CAST(av AS DECIMAL(8, 2)), cnt
+FROM (
+    SELECT g,
+           row_number() OVER (PARTITION BY g ORDER BY id) AS rn,
+           array_agg(DISTINCT x) OVER (PARTITION BY g) AS a,
+           count(DISTINCT x) OVER (PARTITION BY g) AS c,
+           sum(DISTINCT x) OVER (PARTITION BY g) AS s,
+           avg(DISTINCT x) OVER (PARTITION BY g) AS av,
+           count(x) OVER (PARTITION BY g) AS cnt
+    FROM t_rank_distinct
+) q
+WHERE rn <= 1
+ORDER BY g;
+-- result:
+None	[7]	1	7	7.00	2
+1	[null,1,2]	2	3	1.50	3
+2	[5]	1	5	5.00	2
+3	[null]	0	None	None	0
+-- !result
+SELECT g, c
+FROM (
+    SELECT g,
+           row_number() OVER (PARTITION BY g ORDER BY id) AS rn,
+           count(DISTINCT x) OVER (PARTITION BY g) AS c
+    FROM t_rank_distinct
+) q
+ORDER BY rn, g
+LIMIT 4;
+-- result:
+None	1
+1	2
+2	1
+3	0
+-- !result

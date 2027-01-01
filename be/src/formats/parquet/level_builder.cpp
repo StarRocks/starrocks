@@ -427,9 +427,12 @@ Status LevelBuilder::_write_byte_array_column_chunk(const LevelBuilderContext& c
     auto values = new ::parquet::ByteArray[col->size()];
     DeferOp defer([&] { delete[] values; });
 
+    // The bytes buffer is unallocated when every value is empty. parquet-cpp skips a value whose pointer is null when it
+    // updates the min/max statistics, so `''` would be missing from them and `col = ''` would prune the row group.
+    const char* bytes = vb.data() == nullptr ? "" : reinterpret_cast<const char*>(vb.data());
     for (size_t i = 0; i < col->size(); i++) {
         values[i].len = static_cast<uint32_t>(vo[i + 1] - vo[i]);
-        values[i].ptr = reinterpret_cast<const uint8_t*>(vb.data() + vo[i]);
+        values[i].ptr = reinterpret_cast<const uint8_t*>(bytes + vo[i]);
     }
 
     write_leaf_callback(LevelBuilderResult{

@@ -24,12 +24,16 @@ import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -125,12 +129,41 @@ public class FilesSchemaPlanTest extends PlanTestBase {
 
     /** Runs the query through the CBO optimizer and returns the root node's statistics. */
     private static Statistics optimizerStatsForQuery(String sql) throws Exception {
+        return optimizeQuery(sql).getStatistics();
+    }
+
+    private static OptExpression optimizeQuery(String sql) throws Exception {
         StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
         ColumnRefFactory columnRefFactory = new ColumnRefFactory();
         LogicalPlan logicalPlan =
                 UtFrameUtils.getQueryLogicalPlan(connectContext, columnRefFactory, (QueryStatement) stmt);
-        OptExpression optExpr = UtFrameUtils.getQueryOptExpression(connectContext, columnRefFactory, logicalPlan);
-        return optExpr.getStatistics();
+        return UtFrameUtils.getQueryOptExpression(connectContext, columnRefFactory, logicalPlan);
+    }
+
+    // The path columns are filled per row of the file columns, so the scan has to keep one file column.
+    @Test
+    public void testFilesScanKeepsFileColumnForPathColumns() throws Exception {
+        String files = " FROM FILES(" +
+                "  'path' = 'fake://bucket/dir/'," +
+                "  'format' = 'parquet'," +
+                "  'columns_from_path' = 'dt,region'," +
+                "  'schema' = 'x BIGINT, y VARCHAR(64), z TINYINT')";
+        assertEquals(Set.of("dt", "z"), scanColumnsForQuery("SELECT dt" + files));
+        assertEquals(Set.of("dt", "region", "z"),
+                scanColumnsForQuery("SELECT dt, region, count(*)" + files + " GROUP BY dt, region"));
+        assertEquals(Set.of("dt", "z"), scanColumnsForQuery("SELECT count(*)" + files + " WHERE dt = 'a'"));
+        assertEquals(Set.of("z"), scanColumnsForQuery("SELECT count(*)" + files));
+        // A file column is read anyway, nothing to add.
+        assertEquals(Set.of("dt", "x"), scanColumnsForQuery("SELECT dt, x" + files));
+    }
+
+    private static Set<String> scanColumnsForQuery(String sql) throws Exception {
+        OptExpression expr = optimizeQuery(sql);
+        while (!expr.getInputs().isEmpty()) {
+            expr = expr.inputAt(0);
+        }
+        PhysicalScanOperator scan = (PhysicalScanOperator) expr.getOp();
+        return scan.getColRefToColumnMetaMap().values().stream().map(Column::getName).collect(Collectors.toSet());
     }
 
     @Test

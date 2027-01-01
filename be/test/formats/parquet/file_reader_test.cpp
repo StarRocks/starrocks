@@ -4789,4 +4789,26 @@ TEST_F(FileReaderTest, test_rle_boolean_values) {
     }
 }
 
+// An empty row group has no data page and its offsets start from 0. It must not become a split task, whose range would
+// select the row group at the head of the file again.
+TEST_F(FileReaderTest, TestSplitTasksWithEmptyRowGroup) {
+    for (const std::string position : {"head", "middle", "tail"}) {
+        SCOPED_TRACE(position);
+        const std::string path = "./be/test/formats/parquet/test_data/empty_row_group_" + position + ".parquet";
+        Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+
+        auto* ctx = _create_scan_context(slot_descs, path);
+        ctx->options.enable_split_tasks = true;
+        // one split task per row group
+        ctx->options.connector_max_split_size = 1;
+        std::vector<ExprContext*> conjuncts;
+        TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        ParquetUTBase::setup_conjuncts_manager(conjuncts, nullptr, tuple_desc, _runtime_state, ctx);
+        auto file_reader = _create_file_reader(path);
+        ASSERT_OK(file_reader->init(ctx));
+        // 4 non-empty row groups, the empty one is skipped
+        EXPECT_EQ(4, ctx->split.split_tasks.size());
+    }
+}
+
 } // namespace starrocks::parquet

@@ -18,6 +18,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -82,7 +83,7 @@ public class PruneHDFSScanColumnRule extends TransformationRule {
         // we have to take partition columns are materialized columns and read them from files.
         // And we can not use `canUseAnyColumn` optimization either.
         boolean allPartitionColumns =
-                scanOperator.getPartitionColumns()
+                getNonMaterializedColumns(scanOperator)
                         .containsAll(scanOperator.getColRefToColumnMetaMap().values().stream().map(x -> x.getName()).collect(
                                 Collectors.toList()));
 
@@ -194,12 +195,22 @@ public class PruneHDFSScanColumnRule extends TransformationRule {
     }
 
     private boolean containsMaterializedColumn(LogicalScanOperator scanOperator, Set<ColumnRefOperator> scanColumns) {
-        return scanColumns.size() != 0 && !scanOperator.getPartitionColumns().containsAll(
+        return scanColumns.size() != 0 && !getNonMaterializedColumns(scanOperator).containsAll(
                 scanColumns.stream().map(ColumnRefOperator::getName).collect(Collectors.toList()));
     }
 
     private boolean isPartitionColumn(LogicalScanOperator scanOperator, String columnName) {
         // Hive/Hudi partition columns is not materialized column, so except partition columns
-        return scanOperator.getPartitionColumns().contains(columnName);
+        return getNonMaterializedColumns(scanOperator).contains(columnName);
+    }
+
+    // Columns whose values are not read from the data files.
+    private Set<String> getNonMaterializedColumns(LogicalScanOperator scanOperator) {
+        // The `columns_from_path` columns of FILES() are filled per row of the file columns, so a scan that keeps only
+        // path columns has no rows. They are not partition columns of the table, those are for unloading.
+        if (scanOperator.getTable() instanceof TableFunctionTable tableFunctionTable) {
+            return Set.copyOf(tableFunctionTable.getColumnsFromPath());
+        }
+        return scanOperator.getPartitionColumns();
     }
 }

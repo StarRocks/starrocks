@@ -124,6 +124,9 @@ Status FileReader::_build_split_tasks() {
     size_t row_group_size = _file_metadata->t_metadata().row_groups.size();
     for (size_t i = 0; i < row_group_size; i++) {
         const tparquet::RowGroup& row_group = _file_metadata->t_metadata().row_groups[i];
+        // An empty row group has no data page, so its `data_page_offset` may be 0 and its range is meaningless.
+        // A split task on that range would select, and read again, the row group at the head of the file.
+        if (row_group.num_rows == 0) continue;
         if (!_select_row_group(row_group)) continue;
         int64_t start_offset = ParquetUtils::get_row_group_start_offset(row_group);
         int64_t end_offset = ParquetUtils::get_row_group_end_offset(row_group);
@@ -139,7 +142,8 @@ Status FileReader::_build_split_tasks() {
         // so as long as `end_offset > start_offset && end_offset <= start_offset(next_group)`, it's ok
         if ((i + 1) < row_group_size) {
             const tparquet::RowGroup& next_row_group = _file_metadata->t_metadata().row_groups[i + 1];
-            DCHECK(end_offset <= ParquetUtils::get_row_group_start_offset(next_row_group));
+            DCHECK(next_row_group.num_rows == 0 ||
+                   end_offset <= ParquetUtils::get_row_group_start_offset(next_row_group));
         }
 #endif
         auto split_ctx = std::make_unique<SplitContext>();

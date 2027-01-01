@@ -261,7 +261,9 @@ Status ORCFileWriter::_write_string(orc::ColumnVectorBatch& orc_column, const Co
 
     for (size_t i = 0; i < column_size; ++i) {
         auto slice = data_col->get_slice(i);
-        string_orc_column.data[i] = const_cast<char*>(slice.get_data());
+        // The bytes buffer is unallocated when every value is empty. The ORC writer skips a null pointer when it updates
+        // the min/max statistics, so `''` would be missing from them and `col = ''` would prune the stripe.
+        string_orc_column.data[i] = const_cast<char*>(slice.get_data() == nullptr ? "" : slice.get_data());
         string_orc_column.length[i] = slice.get_size();
     }
 
