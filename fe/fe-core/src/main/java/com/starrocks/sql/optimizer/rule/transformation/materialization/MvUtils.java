@@ -116,6 +116,10 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
+import com.starrocks.sql.optimizer.rewrite.scalar.FoldConstantsRule;
+import com.starrocks.sql.optimizer.rewrite.scalar.NormalizePredicateRule;
+import com.starrocks.sql.optimizer.rewrite.scalar.ScalarOperatorRewriteRule;
+import com.starrocks.sql.optimizer.rewrite.scalar.SimplifiedPredicateRule;
 import com.starrocks.sql.optimizer.rule.Rule;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.rule.mv.MVUtils;
@@ -153,6 +157,11 @@ import static com.starrocks.sql.optimizer.OptimizerTraceUtil.logMVRewrite;
 
 public class MvUtils {
     private static final Logger LOG = LogManager.getLogger(MvUtils.class);
+    private static final List<ScalarOperatorRewriteRule> VIEW_PREDICATE_REPLACEMENT_REWRITE_RULES =
+            Lists.newArrayList(
+                    new NormalizePredicateRule(),
+                    new FoldConstantsRule(),
+                    new SimplifiedPredicateRule());
 
     /**
      * @param connectContext connect context
@@ -1371,7 +1380,19 @@ public class MvUtils {
                     // lost. The root of the inlined plan may carry a predicate of its own (the view's WHERE or
                     // HAVING), and both have to hold.
                     ScalarOperator rewrittenPredicate = rewriter.rewrite(viewScanOperator.getPredicate());
-                    builder.setPredicate(Utils.compoundAnd(inlineViewOp.getPredicate(), rewrittenPredicate));
+                    // Rewriting through the inlined view's projection may substitute a constant for a view column,
+                    // producing ConstantRef-cmp-ConstantRef or Constant-cmp-Column predicates that statistics
+                    // estimation rejects unless normalized and folded first.
+                    ScalarOperator combinedPredicate = Utils.compoundAnd(inlineViewOp.getPredicate(),
+                            rewrittenPredicate);
+                    if (combinedPredicate != null) {
+                        combinedPredicate = new ScalarOperatorRewriter().rewrite(
+                                combinedPredicate, VIEW_PREDICATE_REPLACEMENT_REWRITE_RULES);
+                        if (!(inlineViewOp instanceof LogicalFilterOperator)) {
+                            combinedPredicate = Utils.transTrue2Null(combinedPredicate);
+                        }
+                    }
+                    builder.setPredicate(combinedPredicate);
                 }
                 // rewrite projection
                 if (viewScanOperator.getProjection() != null) {
