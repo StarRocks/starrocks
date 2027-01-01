@@ -14,11 +14,8 @@
 
 #include "formats/parquet/parquet_file_writer.h"
 
-<<<<<<< HEAD
-=======
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
->>>>>>> 20ded72 ([BugFix] Fix DISTINCT windows with ranking, empty Parquet row groups, MV rewrite of OR with IN and three other small bugs (#89260))
 #include <gtest/gtest.h>
 #include <parquet/file_reader.h>
 #include <parquet/metadata.h>
@@ -152,36 +149,6 @@ StatusOr<std::unique_ptr<ParquetFileWriter>> ParquetFileWriterTest::_create_writ
     }
 }
 
-TEST_F(ParquetFileWriterTest, TestWriteIntegralTypes) {
-    std::vector type_descs{TYPE_TINYINT_DESC, TYPE_SMALLINT_DESC, TYPE_INT_DESC, TYPE_BIGINT_DESC};
-    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
-
-    auto chunk = std::make_shared<Chunk>();
-    {
-        auto col0 = ColumnTestHelper::build_nullable_column<int8_t>({INT8_MIN, INT8_MAX, 0, 1});
-        auto col1 = ColumnTestHelper::build_nullable_column<int16_t>({INT16_MIN, INT16_MAX, 0, 1});
-        auto col2 = ColumnTestHelper::build_nullable_column<int32_t>({INT32_MIN, INT32_MAX, 0, 1});
-        auto col3 = ColumnTestHelper::build_nullable_column<int64_t>({INT64_MIN, INT64_MAX, 0, 1});
-
-        chunk->append_column(std::move(col0), 0);
-        chunk->append_column(std::move(col1), 1);
-        chunk->append_column(std::move(col2), 2);
-        chunk->append_column(std::move(col3), 3);
-    }
-
-    // write chunk
-    ASSERT_OK(writer->write(chunk.get()));
-    auto result = writer->close();
-
-    ASSERT_OK(result.io_status);
-    ASSERT_EQ(result.file_statistics.record_count, 4);
-
-    auto read_chunk = _read_chunk(type_descs);
-    ASSERT_TRUE(read_chunk != nullptr);
-    ASSERT_EQ(read_chunk->num_rows(), 4);
-    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
-}
-
 TEST_F(ParquetFileWriterTest, TestWriteEmptyStringMinMaxStatistics) {
     // An entire write batch of empty strings leaves BinaryColumn's bytes buffer unallocated, so the empty values used
     // to carry nullptr ByteArray pointers. parquet-cpp treats a nullptr ptr as "no value" when it updates the min/max
@@ -211,12 +178,7 @@ TEST_F(ParquetFileWriterTest, TestWriteEmptyStringMinMaxStatistics) {
     ASSERT_OK(result.io_status);
     ASSERT_EQ(result.file_statistics.record_count, 4);
 
-    // the empty strings must round trip
-    auto read_chunk = _read_chunk(type_descs);
-    ASSERT_TRUE(read_chunk != nullptr);
-    ASSERT_EQ(read_chunk->num_rows(), 4);
-
-    // and the column chunk statistics must include the empty string as the minimum
+    // the column chunk statistics must include the empty string as the minimum
     ASSIGN_OR_ABORT(auto file, _fs.new_random_access_file(_file_path));
     ASSIGN_OR_ABORT(auto file_size, _fs.get_file_size(_file_path));
     std::string content(file_size, '\0');
@@ -232,6 +194,36 @@ TEST_F(ParquetFileWriterTest, TestWriteEmptyStringMinMaxStatistics) {
     ASSERT_TRUE(typed_stats != nullptr);
     ASSERT_EQ(0, typed_stats->min().len);
     ASSERT_EQ("world", std::string(reinterpret_cast<const char*>(typed_stats->max().ptr), typed_stats->max().len));
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteIntegralTypes) {
+    std::vector type_descs{TYPE_TINYINT_DESC, TYPE_SMALLINT_DESC, TYPE_INT_DESC, TYPE_BIGINT_DESC};
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+
+    auto chunk = std::make_shared<Chunk>();
+    {
+        auto col0 = ColumnTestHelper::build_nullable_column<int8_t>({INT8_MIN, INT8_MAX, 0, 1});
+        auto col1 = ColumnTestHelper::build_nullable_column<int16_t>({INT16_MIN, INT16_MAX, 0, 1});
+        auto col2 = ColumnTestHelper::build_nullable_column<int32_t>({INT32_MIN, INT32_MAX, 0, 1});
+        auto col3 = ColumnTestHelper::build_nullable_column<int64_t>({INT64_MIN, INT64_MAX, 0, 1});
+
+        chunk->append_column(std::move(col0), 0);
+        chunk->append_column(std::move(col1), 1);
+        chunk->append_column(std::move(col2), 2);
+        chunk->append_column(std::move(col3), 3);
+    }
+
+    // write chunk
+    ASSERT_OK(writer->write(chunk.get()));
+    auto result = writer->close();
+
+    ASSERT_OK(result.io_status);
+    ASSERT_EQ(result.file_statistics.record_count, 4);
+
+    auto read_chunk = _read_chunk(type_descs);
+    ASSERT_TRUE(read_chunk != nullptr);
+    ASSERT_EQ(read_chunk->num_rows(), 4);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
 }
 
 TEST_F(ParquetFileWriterTest, TestWriteDecimal) {

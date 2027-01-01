@@ -46,11 +46,7 @@ ARG MINIMAL
 # TODO: switch to `openjdk-##-jre` when the starrocks core is ready.
 RUN OPTIONAL_PKGS="" && if [ "x$MINIMAL" = "xfalse" ] ; then OPTIONAL_PKGS="openjdk-17-jdk curl vim tree net-tools less pigz inotify-tools rclone gdb" ; fi && \
         apt-get update -y && apt-get install -y --no-install-recommends \
-<<<<<<< HEAD
-        openjdk-17-jdk mysql-client tzdata locales tini libssl-dev $OPTIONAL_PKGS && \
-=======
-        openjdk-21-jdk-headless mysql-client tzdata tzdata-legacy locales tini libssl-dev $OPTIONAL_PKGS && \
->>>>>>> 20ded72 ([BugFix] Fix DISTINCT windows with ranking, empty Parquet row groups, MV rewrite of OR with IN and three other small bugs (#89260))
+        openjdk-17-jdk mysql-client tzdata tzdata-legacy locales tini libssl-dev $OPTIONAL_PKGS && \
         ln -fs /usr/share/zoneinfo/UTC /etc/localtime && \
         dpkg-reconfigure -f noninteractive tzdata && \
         locale-gen en_US.UTF-8 && \
