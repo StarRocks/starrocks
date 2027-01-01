@@ -16,6 +16,9 @@ SQL ステートメント内のキーワード、例えば `CREATE` や `DROP` �
 
     ```SQL
     CREATE DATABASE DB;
+    ```
+
+    ```plaintext
     Query OK, 0 rows affected (0.00 sec)
     ```
 
@@ -23,12 +26,15 @@ SQL ステートメント内のキーワード、例えば `CREATE` や `DROP` �
 
     ```SQL
     CREATE DATABASE `LIKE`;
+    ```
+
+    ```plaintext
     Query OK, 0 rows affected (0.01 sec)
     ```
 
   バッククォートで囲まれていない場合、エラーが返されます:
 
-    ```SQL
+    ```plaintext
     CREATE DATABASE LIKE;
     ERROR 1064 (HY000): Getting syntax error at line 1, column 16. Detail message: Unexpected input 'like', the most similar input is {a legal identifier}.
     ```
