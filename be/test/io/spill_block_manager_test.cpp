@@ -15,9 +15,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+<<<<<<< HEAD:be/test/io/spill_block_manager_test.cpp
 #include <chrono>
 #include <filesystem>
 #include <iterator>
+=======
+#include <cstdint>
+#include <cstring>
+>>>>>>> 01aaf30 ([BugFix] Fail the query when a spill block is shorter than recorded (#89165)):be/test/compute_env/spill/spill_block_manager_test.cpp
 #include <memory>
 #include <thread>
 #include <utility>
@@ -56,6 +61,7 @@
 #include "fs/fs_memory.h"
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/Types_types.h"
+<<<<<<< HEAD:be/test/io/spill_block_manager_test.cpp
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "testutil/assert.h"
@@ -63,6 +69,9 @@
 #include "util/defer_op.h"
 #include "util/runtime_profile.h"
 #include "util/uid_util.h"
+=======
+#include "io/input_stream.h"
+>>>>>>> 01aaf30 ([BugFix] Fail the query when a spill block is shorter than recorded (#89165)):be/test/compute_env/spill/spill_block_manager_test.cpp
 
 namespace starrocks::vectorized {
 
@@ -451,4 +460,164 @@ TEST_F(SpillBlockManagerTest, block_capacity_test) {
     ASSERT_EQ(local_dir->get_current_size(), 0);
 }
 
+<<<<<<< HEAD:be/test/io/spill_block_manager_test.cpp
+=======
+// Regression test: HyBirdBlockManager must forward release_affinity_group() to its child
+// block managers so local containers, directory quota, and open FDs of split partitions are
+// reclaimed immediately instead of leaking until query teardown.
+TEST_F(SpillBlockManagerTest, hybird_release_affinity_group_reclaims_local_containers) {
+    auto local_block_mgr = std::make_unique<spill::LogBlockManager>(dummy_query_id, local_dir_mgr.get());
+    ASSERT_OK(local_block_mgr->open());
+    auto remote_block_mgr = std::make_unique<spill::FileBlockManager>(dummy_query_id, remote_dir_mgr.get());
+    ASSERT_OK(remote_block_mgr->open());
+    auto hybird_block_mgr = std::make_shared<spill::HyBirdBlockManager>(dummy_query_id, std::move(local_block_mgr),
+                                                                        std::move(remote_block_mgr));
+    ASSERT_OK(hybird_block_mgr->open());
+
+    const auto group = hybird_block_mgr->acquire_affinity_group();
+    std::string expected_container_path =
+            fmt::format("{}/{}/{}-node1-1-0", local_path, print_id(dummy_query_id), print_id(dummy_query_id));
+    {
+        spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                        .fragment_instance_id = dummy_query_id,
+                                        .plan_node_id = 1,
+                                        .name = "node1",
+                                        .block_size = 16,
+                                        .affinity_group = group};
+        ASSIGN_OR_ABORT(auto block, hybird_block_mgr->acquire_block(opts));
+        ASSERT_FALSE(block->is_remote());
+        ASSERT_OK(block->append({Slice("0123456789abcdef")}));
+        ASSERT_OK(hybird_block_mgr->release_block(block));
+    }
+
+    // Container stays pooled for reuse until its affinity group is released.
+    ASSERT_EQ(local_dir->get_current_size(), 16);
+    ASSERT_OK(local_dir->fs()->path_exists(expected_container_path));
+
+    // Releasing the affinity group must immediately drop the pooled container, delete the file,
+    // and return the directory quota while HyBirdBlockManager is still alive.
+    ASSERT_OK(hybird_block_mgr->release_affinity_group(group));
+    EXPECT_EQ(local_dir->get_current_size(), 0);
+    EXPECT_TRUE(local_dir->fs()->path_exists(expected_container_path).is_not_found());
+}
+
+// Regression test: releasing an affinity group whose blocks only landed on remote storage
+// must succeed without failing on the local LogBlockManager.
+TEST_F(SpillBlockManagerTest, hybird_release_affinity_group_remote_only_succeeds) {
+    std::shared_ptr<FileSystem> remote_fs(remote_dir->fs(), [](FileSystem*) {});
+    auto remote_store = std::make_shared<spill::RemoteDir>(remote_path, std::move(remote_fs), nullptr, INT64_MAX);
+    auto remote_store_mgr = create_spill_dir_manager({remote_store});
+
+    auto local_block_mgr = std::make_unique<spill::LogBlockManager>(dummy_query_id, local_dir_mgr.get());
+    ASSERT_OK(local_block_mgr->open());
+    auto remote_block_mgr = std::make_unique<spill::FileBlockManager>(dummy_query_id, remote_store_mgr.get());
+    ASSERT_OK(remote_block_mgr->open());
+    auto hybird_block_mgr = std::make_shared<spill::HyBirdBlockManager>(dummy_query_id, std::move(local_block_mgr),
+                                                                        std::move(remote_block_mgr));
+    ASSERT_OK(hybird_block_mgr->open());
+
+    const auto group = hybird_block_mgr->acquire_affinity_group();
+    {
+        spill::AcquireBlockOptions opts{.query_id = dummy_query_id,
+                                        .fragment_instance_id = dummy_query_id,
+                                        .plan_node_id = 1,
+                                        .name = "node1",
+                                        .block_size = 16,
+                                        .affinity_group = group,
+                                        .force_remote = true};
+        ASSIGN_OR_ABORT(auto block, hybird_block_mgr->acquire_block(opts));
+        ASSERT_TRUE(block->is_remote());
+        ASSERT_OK(block->append({Slice("0123456789abcdef")}));
+        ASSERT_OK(hybird_block_mgr->release_block(block));
+    }
+    ASSERT_EQ(local_dir->get_current_size(), 0);
+    ASSERT_OK(hybird_block_mgr->release_affinity_group(group));
+}
+
+// Serves `available` bytes, then returns 0 from every read, like a file that is shorter than the block it holds.
+class TruncatedInputStream final : public io::InputStream {
+public:
+    explicit TruncatedInputStream(int64_t available) : _available(available) {}
+
+    StatusOr<int64_t> read(void* data, int64_t count) override {
+        int64_t len = std::min(count, _available);
+        memset(data, 'x', len);
+        _available -= len;
+        return len;
+    }
+
+    Status skip(int64_t count) override { return Status::NotSupported("skip"); }
+
+private:
+    int64_t _available;
+};
+
+class TruncatedBlock final : public spill::Block {
+public:
+    TruncatedBlock(size_t size, int64_t available) : _available(available) { _size = size; }
+
+    Status append(const std::vector<Slice>& data) override { return Status::NotSupported("append"); }
+    Status flush() override { return Status::OK(); }
+    StatusOr<std::unique_ptr<io::InputStreamWrapper>> get_readable() const override {
+        return std::make_unique<io::InputStreamWrapper>(std::make_unique<TruncatedInputStream>(_available));
+    }
+    std::shared_ptr<spill::BlockReader> get_reader(const spill::BlockReaderOptions& options) override {
+        return std::make_shared<Reader>(this, options);
+    }
+    std::string debug_string() const override { return "TruncatedBlock"; }
+    bool try_acquire_sizes(size_t size) override { return true; }
+
+private:
+    class Reader final : public spill::BlockReader {
+    public:
+        using spill::BlockReader::BlockReader;
+        std::string debug_string() override { return _block->debug_string(); }
+        const spill::Block* block() const override { return _block; }
+    };
+
+    int64_t _available;
+};
+
+// EndOfFile means that the whole block has been read. A file that ends before the block does is an error, also when it
+// ends exactly between two reads.
+TEST_F(SpillBlockManagerTest, truncated_block_is_not_end_of_file) {
+    RuntimeProfile::Counter timer(TUnit::TIME_NS);
+    RuntimeProfile::Counter count(TUnit::UNIT);
+    RuntimeProfile::Counter bytes(TUnit::BYTES);
+    for (bool buffered : {false, true}) {
+        // A buffer of 4 bytes is bypassed by the 8-byte reads, a buffer of 12 bytes is refilled for them.
+        for (size_t buffer_bytes : {4, 12}) {
+            SCOPED_TRACE(fmt::format("buffered={}, buffer_bytes={}", buffered, buffer_bytes));
+            spill::BlockReaderOptions options;
+            options.enable_buffer_read = buffered;
+            options.max_buffer_bytes = buffer_bytes;
+            options.read_io_timer = &timer;
+            options.read_io_count = &count;
+            options.read_io_bytes = &bytes;
+            char buf[8];
+
+            // Nothing can be read at all.
+            TruncatedBlock empty(16, 0);
+            auto st = empty.get_reader(options)->read_fully(buf, sizeof(buf));
+            EXPECT_TRUE(st.is_io_error()) << st;
+
+            // The file ends after the first read.
+            TruncatedBlock half(16, 8);
+            auto reader = half.get_reader(options);
+            ASSERT_OK(reader->read_fully(buf, sizeof(buf)));
+            st = reader->read_fully(buf, sizeof(buf));
+            EXPECT_TRUE(st.is_io_error()) << st;
+
+            // A complete block still ends with EndOfFile.
+            TruncatedBlock full(16, 16);
+            reader = full.get_reader(options);
+            ASSERT_OK(reader->read_fully(buf, sizeof(buf)));
+            ASSERT_OK(reader->read_fully(buf, sizeof(buf)));
+            st = reader->read_fully(buf, sizeof(buf));
+            EXPECT_TRUE(st.is_end_of_file()) << st;
+        }
+    }
+}
+
+>>>>>>> 01aaf30 ([BugFix] Fail the query when a spill block is shorter than recorded (#89165)):be/test/compute_env/spill/spill_block_manager_test.cpp
 } // namespace starrocks::vectorized
