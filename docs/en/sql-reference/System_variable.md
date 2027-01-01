@@ -1094,6 +1094,14 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Data Type**: boolean
 * **Introduced in**: v3.2.0
 
+### enable_not_in_subquery_ignore_null
+
+* **Scope**: Session
+* **Description**: Whether `NULL` is ignored in `WHERE <expr> NOT IN (<subquery>)`. By default, `NOT IN` follows the SQL standard: a comparison with `NULL` is unknown, so a row is removed if its value or a value returned by the subquery is `NULL` and no other column of the comparison is different. When this variable is set to `true`, `NULL` is not equal to any value: `NULL` values returned by the subquery are ignored, and rows whose value is `NULL` are returned. For example, `1 NOT IN (2, NULL)`, with the values returned by a subquery, removes the row by default and keeps it when this variable is `true`. The query then runs as an ordinary left anti join, which can use a shuffle join instead of only a broadcast join, so it can be much faster if the subquery returns many rows. **The query results change if there are `NULL` values.** This variable only applies to `NOT IN` with a subquery that is a conjunct of the `WHERE` clause. It does not apply to `NOT IN` in the `SELECT` list or inside `OR`, or to `NOT IN` with a list of values. Asynchronous materialized views do not use this variable of the session or its global value. Set the property `session.enable_not_in_subquery_ignore_null` of the materialized view instead. Queries with a different setting are not rewritten with a materialized view that contains such a `NOT IN`.
+* **Default**: `false`
+* **Data Type**: boolean
+* **Introduced in**: -
+
 ### enable_optimize_skew_join_v1
 
 * **Scope**: Session

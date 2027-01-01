@@ -973,6 +973,14 @@ FROM test;
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
 
+### enable_not_in_subquery_ignore_null
+
+* **范围**: Session
+* **描述**: 在 `WHERE <expr> NOT IN (<subquery>)` 中是否忽略 `NULL`。默认情况下，`NOT IN` 遵循 SQL 标准：与 `NULL` 比较的结果是未知，因此当某行的值或子查询返回的值为 `NULL`，并且参与比较的其他列没有不相等时，该行会被过滤。设置为 `true` 后，`NULL` 与任何值都不相等：子查询返回的 `NULL` 会被忽略，值为 `NULL` 的行会被返回。例如，对于 `1 NOT IN (2, NULL)`（其中的值由子查询返回），默认会过滤该行，设置为 `true` 后会保留该行。此时查询按普通的 Left Anti Join 执行，可以使用 Shuffle Join，而不是只能使用 Broadcast Join，因此当子查询返回的行数较多时，查询可能会快很多。**如果数据中有 `NULL`，查询结果会发生变化。** 该变量仅对作为 `WHERE` 子句合取条件（以 `AND` 连接）的 `NOT IN` 子查询生效，对 `SELECT` 列表或 `OR` 中的 `NOT IN`，以及 `NOT IN` 值列表不生效。异步物化视图不使用该变量的会话值和全局值，需要为物化视图设置属性 `session.enable_not_in_subquery_ignore_null`。如果查询的设置与包含此类 `NOT IN` 的物化视图不同，则不会用该物化视图改写查询。
+* **默认值**: `false`
+* **数据类型**: boolean
+* **引入版本**: -
+
 ### enable_paimon_function_predicate_pruning
 
 * 描述：对 Paimon 表列取函数后的谓词，是否用于裁剪数据。对日期或日期时间列取函数、或对字符串列取前缀函数后的谓词，会转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，由 Paimon 据此跳过分区和文件。适用于 `enable_iceberg_function_predicate_pruning` 中列出的字符串函数及日期或日期时间列上的函数。其他只引用字符串、整数或日期类型分区列的确定性谓词，例如 `concat(y, m, d) = '20260901'`，会代入每个分区的值求值，只有确定不满足时才跳过该分区的 split。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。

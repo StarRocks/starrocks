@@ -113,6 +113,9 @@ public class MaterializedViewOptimizer {
         if (originalEnableLocalShuffleAgg) {
             connectContext.getSessionVariable().setEnableLocalShuffleAgg(false);
         }
+        // The plan must have the semantics of the refreshed data, and it is cached for all sessions.
+        final boolean originalNotInIgnoreNull = connectContext.getSessionVariable().isEnableNotInSubqueryIgnoreNull();
+        connectContext.getSessionVariable().setEnableNotInSubqueryIgnoreNull(mv.isNotInSubqueryIgnoreNull());
 
         MVTransformerContext mvTransformerContext = new MVTransformerContext(connectContext, inlineView);
         try {
@@ -137,6 +140,7 @@ public class MaterializedViewOptimizer {
             connectContext.getSessionVariable().setEnableInnerJoinToSemi(originalEnableInnerToSemi);
             connectContext.getSessionVariable().setSemiJoinDeduplicateMode(originalSemiJoinDeduplicateMode);
             connectContext.getSessionVariable().setEnableLocalShuffleAgg(originalEnableLocalShuffleAgg);
+            connectContext.getSessionVariable().setEnableNotInSubqueryIgnoreNull(originalNotInIgnoreNull);
         }
     }
 }

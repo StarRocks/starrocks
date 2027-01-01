@@ -68,6 +68,27 @@ public class MaterializedViewTextBasedRewriteTest extends MaterializedViewTestBa
     }
 
     @Test
+    public void testNotInSubqueryIgnoreNull() {
+        String notIn = "select user_id, tag_id from user_tags where user_id not in (select tag_id from user_tags)";
+        String other = "select user_id, sum(tag_id) from user_tags group by user_id";
+        String property = "'session.enable_not_in_subquery_ignore_null' = 'true'";
+        testRewriteOK(notIn, notIn);
+        testRewriteFail(notIn, notIn, property);
+        connectContext.getSessionVariable().setEnableNotInSubqueryIgnoreNull(true);
+        try {
+            testRewriteFail(notIn, notIn).contains("LEFT ANTI JOIN");
+            testRewriteOK(notIn, notIn, property);
+            testRewriteOK(other, other);
+            // the plan of the mv does not depend on the session that builds it
+            testRewriteFail(notIn, "select user_id, tag_id from user_tags t where not exists " +
+                    "(select 1 from user_tags s where s.tag_id = t.user_id)");
+            Assertions.assertTrue(connectContext.getSessionVariable().isEnableNotInSubqueryIgnoreNull());
+        } finally {
+            connectContext.getSessionVariable().setEnableNotInSubqueryIgnoreNull(false);
+        }
+    }
+
+    @Test
     public void testTextMatchRewrite0() {
         {
             String query= "select user_id, time, sum(tag_id) from user_tags group by user_id, time " +
