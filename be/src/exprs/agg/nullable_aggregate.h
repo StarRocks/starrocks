@@ -23,6 +23,7 @@
 #include <arm_neon.h>
 #endif
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -1118,6 +1119,14 @@ public:
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
                                      MutableColumnPtr& dst) const override {
+        // For the case that input is non-nullable but output is nullable, the serialized output type
+        // is non-nullable, because only the state of input needs to be serialized.
+        if (!dst->is_nullable()) {
+            DCHECK(std::none_of(src.begin(), src.end(), [](const auto& column) { return column->is_nullable(); }));
+            this->nested_function->convert_to_serialize_format(ctx, src, chunk_size, dst);
+            return;
+        }
+
         auto* dst_nullable_column = down_cast<NullableColumn*>(dst.get());
 
         // dst's null_column, initial with false.
