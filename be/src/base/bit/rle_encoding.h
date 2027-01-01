@@ -1180,9 +1180,9 @@ static inline bool IndexInRange(T idx, int32_t dictionary_length) {
 
 template <typename T>
 static inline bool IndicesInRange(const T* values, int32_t length, int32_t dictionary_length) {
-    // For sizeof(T)==4 simd_minmax reads through a signed int32 view: any T value
-    // > INT32_MAX would emerge as a negative min, which IndexInRange rejects —
-    // preserving the original semantics.
+    // simd_minmax dispatches int32_t and uint32_t to their respective signed/unsigned
+    // SIMD kernels (and uses a typed scalar loop for other types), so values are always
+    // compared with T's own signedness.
     T min_index, max_index;
     simd_minmax(values, length, min_index, max_index);
     return IndexInRange(min_index, dictionary_length) && IndexInRange(max_index, dictionary_length);
