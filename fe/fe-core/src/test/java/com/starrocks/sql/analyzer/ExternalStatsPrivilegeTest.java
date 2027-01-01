@@ -206,7 +206,11 @@ public class ExternalStatsPrivilegeTest {
         AccessController previous = Authorizer.getInstance().catalogToAccessControl.get(catalog);
         Authorizer.getInstance().setAccessControl(catalog, controller);
         try {
-            Authorizer.checkActionOnTableLikeObject(user, "db1", table, PrivilegeType.SELECT);
+            java.lang.reflect.Method m = Authorizer.class.getDeclaredMethod("doCheckTableLikeObject",
+                    com.starrocks.qe.ConnectContext.class, String.class, com.starrocks.catalog.BasicTable.class,
+                    PrivilegeType.class);
+            m.setAccessible(true);
+            m.invoke(null, user, "db1", table, PrivilegeType.SELECT);
             Mockito.verify(controller).checkTableAction(user, new TableName(catalog, "db1", "t1"), PrivilegeType.SELECT);
         } finally {
             Authorizer.getInstance().setAccessControl(catalog, previous);
