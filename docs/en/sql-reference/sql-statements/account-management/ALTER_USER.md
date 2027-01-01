@@ -24,7 +24,7 @@ ALTER USER user_identity
 
 ## Parameters
 
-- `user_identity` consists of two parts, "user_name" and "host", in the format of `username@'userhost'`.  For the "host" part, you can use `%` for fuzzy match. If "host" is not specified, "%" is used by default, meaning that the user can connect to StarRocks from any host. However, when you use this statement with `SET PROPERTIES` to modify the user properties, you must specify the `username` instead of `user_identity`.
+- `user_identity` consists of two parts, "user_name" and "host", in the format of `username@'userhost'`.  For the "host" part, you can use `%` for fuzzy match. If "host" is not specified, "%" is used by default, meaning that the user can connect to StarRocks from any host. However, the properties set by `SET PROPERTIES` apply to the user name instead of the user identity. For details, see the tip under `SET PROPERTIES`.
 
 - `auth_option` specifies the authentication method. Currently, three authentication methods are supported: StarRocks native password, mysql_native_password, and "authentication_ldap_simple". StarRocks native password is the same as mysql_native_password in logic but slightly differs in syntax. One user identity can use only one authentication method. You can use ALTER USER to modify users' passwords and authentication methods.
 
@@ -76,7 +76,7 @@ ALTER USER user_identity
   ```
 
   :::tip
-  - `SET PROPERTIES` works on user instead of user identity. Therefore, when modifying the user properties, you must specify the `username` instead of `user_identity` in the `ALTER USER` statement.
+  - `SET PROPERTIES` works on the user name instead of the user identity. You can specify either `username` or `user_identity` in the `ALTER USER` statement, but the properties are shared by all user identities with the same user name. For example, the properties set for `'jack'@'192.168.%'` also apply to `'jack'@'%'`.
   - Global variables and read-only variables cannot be set for a specific user.
   - Variables take effect in the following order: SET_VAR > Session > User property > Global.
   - You can use [SHOW PROPERTY](./SHOW_PROPERTY.md) to view the properties of a specific user.

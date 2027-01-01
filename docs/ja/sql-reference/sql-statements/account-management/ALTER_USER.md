@@ -26,7 +26,7 @@ ALTER USER user_identity
 
 ## パラメータ
 
-- `user_identity` は "user_name" と "host" の2つの部分で構成され、形式は `username@'userhost'` です。"host" 部分には `%` を使用してあいまい一致が可能です。"host" が指定されていない場合、デフォルトで "%" が使用され、ユーザーは任意のホストから StarRocks に接続できます。ただし、`SET PROPERTIES` を使用してユーザーのプロパティを変更する場合は、`user_identity` ではなく `username` を指定する必要があります。
+- `user_identity` は "user_name" と "host" の2つの部分で構成され、形式は `username@'userhost'` です。"host" 部分には `%` を使用してあいまい一致が可能です。"host" が指定されていない場合、デフォルトで "%" が使用され、ユーザーは任意のホストから StarRocks に接続できます。ただし、`SET PROPERTIES` で設定したプロパティは、ユーザーアイデンティティではなくユーザー名に適用されます。詳細は `SET PROPERTIES` の下のヒントを参照してください。
 
 - `auth_option` は認証方法を指定します。現在、3つの認証方法がサポートされています: StarRocks ネイティブパスワード、mysql_native_password、および "authentication_ldap_simple"。StarRocks ネイティブパスワードは、ロジック的には mysql_native_password と同じですが、構文がわずかに異なります。1つのユーザーアイデンティティは1つの認証方法のみを使用できます。ALTER USER を使用してユーザーのパスワードと認証方法を変更できます。
 
@@ -78,7 +78,7 @@ ALTER USER user_identity
   ```
 
   :::tip
-  - `SET PROPERTIES` はユーザーに対して機能し、ユーザーアイデンティティではありません。したがって、ユーザーのプロパティを変更する場合は、`ALTER USER` ステートメントで `user_identity` ではなく `username` を指定する必要があります。
+  - `SET PROPERTIES` はユーザーアイデンティティではなくユーザー名に対して機能します。`ALTER USER` ステートメントでは `username` と `user_identity` のどちらも指定できますが、同じユーザー名を持つすべてのユーザーアイデンティティが同じプロパティを共有します。たとえば、`'jack'@'192.168.%'` に設定したプロパティは `'jack'@'%'` にも適用されます。
   - グローバル変数および読み取り専用変数は、特定のユーザーに設定することはできません。
   - 変数は次の順序で有効になります: SET_VAR > セッション > ユーザープロパティ > グローバル。
   - 特定のユーザーのプロパティを表示するには、[SHOW PROPERTY](./SHOW_PROPERTY.md) を使用できます。
