@@ -100,6 +100,8 @@ public class FragmentInstanceExecState {
     private final long lastMissingHeartbeatTime;
     private final long lastStartTime;
 
+    // Whether the state is FAILED because of the deployment and not because of a report from the worker.
+    private boolean deploymentFailed = false;
     // Whether the deployment failed without an answer from the worker: the RPC failed, timed out or was interrupted
     // after the request had been sent. The worker may then run the instance although its state is FAILED.
     private boolean deploymentOutcomeUnknown = false;
@@ -492,6 +494,13 @@ public class FragmentInstanceExecState {
         return state.hasBeenDeployed();
     }
 
+    /**
+     * Whether the deployment failed. {@link #updateExecStatus} accepts no report of such an instance.
+     */
+    public synchronized boolean hasDeploymentFailed() {
+        return deploymentFailed;
+    }
+
     public boolean isFinished() {
         return state.isTerminal();
     }
@@ -591,6 +600,7 @@ public class FragmentInstanceExecState {
     private synchronized void failDeployment(boolean outcomeUnknown) {
         if (state == State.DEPLOYING) {
             state = State.FAILED;
+            deploymentFailed = true;
             deploymentOutcomeUnknown = outcomeUnknown;
         }
     }

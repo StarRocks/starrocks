@@ -1449,11 +1449,12 @@ public class DefaultCoordinator extends Coordinator {
         }
         
         for (FragmentInstanceExecState execState : executionDAG.getExecutions()) {
-            // If the execState fails to be cancelled, and it has been finished or not been deployed,
-            // count down the profileDoneSignal of this execState immediately,
-            // because the profile report will not arrive anymore for the finished or non-deployed execState.
+            // If the execState fails to be cancelled, and it has not been deployed or its deployment failed,
+            // count down the profileDoneSignal of this execState immediately, because no report of it will be handled.
+            // An execState finished by its final report is counted down by updateFragmentExecStatus, after the report is
+            // merged. Counting it down here could come before the merge and complete the profile without the report.
             if (!execState.cancelFragmentInstance(cancelReason, errorMessage) &&
-                    (!execState.hasBeenDeployed() || execState.isFinished())) {
+                    (!execState.hasBeenDeployed() || execState.hasDeploymentFailed())) {
                 queryProfile.finishInstance(execState.getInstanceId());
             }
         }
