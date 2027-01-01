@@ -721,8 +721,9 @@ struct TFusedMultiDistinctFunction final
             Column* count_data_col = const_cast<Column*>(ColumnHelper::get_data_column(count_column));
             auto* count_data_column = static_cast<Int64Column*>(count_data_col);
             const auto count = state_impl.distinct_count();
+            auto& count_data = count_data_column->get_data();
             for (auto i = start; i < end; ++i) {
-                count_data_column->get_data()[i] = count;
+                count_data[i] = count;
             }
         }
 
@@ -735,8 +736,9 @@ struct TFusedMultiDistinctFunction final
                 Column* sum_data_col = const_cast<Column*>(ColumnHelper::get_data_column(sum_column));
                 auto* sum_data_column = static_cast<SumColumn*>(sum_data_col);
                 const auto sum = state_impl.sum;
+                auto& sum_data = sum_data_column->get_data();
                 for (auto i = start; i < end; ++i) {
-                    sum_data_column->get_data()[i] = sum;
+                    sum_data[i] = sum;
                 }
             }
         }
@@ -764,8 +766,9 @@ struct TFusedMultiDistinctFunction final
             } else {
                 DCHECK(false) << "Invalid LogicalTypes for avg function";
             }
+            auto& avg_data = avg_data_column->get_data();
             for (auto i = start; i < end; ++i) {
-                avg_data_column->get_data()[i] = avg;
+                avg_data[i] = avg;
             }
         }
     }
