@@ -6560,7 +6560,8 @@ TEST_F(TabletParallelCompactionManagerTest, test_group_small_rowsets_basic) {
 
     // Target 3MB per subtask: should create 2 groups (3+2 rowsets)
     int64_t target_bytes = 3 * 1024 * 1024;
-    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(rowsets), target_bytes);
+    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(rowsets), target_bytes,
+                                                                        /*is_pk_table=*/false);
 
     ASSERT_EQ(2, groups.size());
     EXPECT_EQ(SubtaskType::NORMAL, groups[0].type);
@@ -6571,7 +6572,8 @@ TEST_F(TabletParallelCompactionManagerTest, test_group_small_rowsets_basic) {
 
 TEST_F(TabletParallelCompactionManagerTest, test_group_small_rowsets_empty) {
     std::vector<RowsetPtr> empty;
-    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(empty), 1024 * 1024);
+    auto groups =
+            TabletParallelCompactionManager::_group_small_rowsets(std::move(empty), 1024 * 1024, /*is_pk_table=*/false);
     EXPECT_TRUE(groups.empty());
 }
 
@@ -6591,10 +6593,67 @@ TEST_F(TabletParallelCompactionManagerTest, test_group_small_rowsets_single_larg
 
     // Target 5MB, but single rowset is 10MB -- should still create 1 group
     int64_t target_bytes = 5 * 1024 * 1024;
-    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(rowsets), target_bytes);
+    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(rowsets), target_bytes,
+                                                                        /*is_pk_table=*/false);
 
     ASSERT_EQ(1, groups.size());
     EXPECT_EQ(1, groups[0].rowsets.size());
+}
+
+// Five rowsets whose middle one is large enough to be split on its own: [50MB, 50MB, 9GB, 50MB, 50MB].
+static MutableTabletMetadataPtr tablet_with_large_rowset_in_the_middle(KeysType keys_type) {
+    constexpr int64_t kMiB = 1LL << 20;
+    constexpr int64_t kGiB = 1LL << 30;
+    auto metadata = generate_simple_tablet_metadata(keys_type);
+    for (int i = 0; i < 5; ++i) {
+        const bool large = i == 2;
+        auto* rowset = metadata->add_rowsets();
+        // Adjacent metadata positions need not have consecutive rowset ids.
+        rowset->set_id(10 * (i + 1));
+        rowset->set_num_rows(100);
+        rowset->set_overlapped(large);
+        rowset->set_data_size(large ? 9 * kGiB : 50 * kMiB);
+        const int segments = large ? 4 : 1;
+        for (int j = 0; j < segments; ++j) {
+            auto* segment = rowset->add_segment_metas();
+            segment->set_filename(fmt::format("seg_{}_{}.dat", i, j));
+            segment->set_size(rowset->data_size() / segments);
+            segment->set_segment_idx(j);
+        }
+    }
+    metadata->set_next_rowset_id(100);
+    return metadata;
+}
+
+TEST_F(TabletParallelCompactionManagerTest, test_small_groups_do_not_cross_a_split_rowset_for_non_pk) {
+    constexpr int64_t kGiB = 1LL << 30;
+    ConfigResetGuard<bool> range_split(&config::enable_lake_compaction_range_split, false);
+    ConfigResetGuard<int64_t> max_size(&config::lake_compaction_max_rowset_size, 4 * kGiB);
+
+    auto metadata = tablet_with_large_rowset_in_the_middle(DUP_KEYS);
+    auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), metadata);
+
+    // The middle rowset takes two slots. With one slot left, the right pair waits for a later compaction.
+    for (int parallel : {3, 4}) {
+        auto groups =
+                _manager->_create_subtask_groups(metadata->id(), rowsets, parallel, 5 * kGiB, /*is_pk_table=*/false);
+        ASSERT_EQ(parallel, groups.size());
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_EQ(SubtaskType::LARGE_ROWSET_PART, groups[i].type);
+            EXPECT_EQ(rowsets[2]->id(), groups[i].large_rowset_id);
+        }
+        ASSERT_EQ(SubtaskType::NORMAL, groups[2].type);
+        EXPECT_EQ((std::vector<RowsetPtr>{rowsets[0], rowsets[1]}), groups[2].rowsets);
+        if (parallel == 4) {
+            ASSERT_EQ(SubtaskType::NORMAL, groups[3].type);
+            EXPECT_EQ((std::vector<RowsetPtr>{rowsets[3], rowsets[4]}), groups[3].rowsets);
+        }
+    }
+
+    // Publish of a primary key table accepts inputs that are not adjacent.
+    auto pk_groups = _manager->_create_subtask_groups(metadata->id(), rowsets, 4, 5 * kGiB, /*is_pk_table=*/true);
+    ASSERT_EQ(3, pk_groups.size());
+    EXPECT_EQ((std::vector<RowsetPtr>{rowsets[0], rowsets[1], rowsets[3], rowsets[4]}), pk_groups[2].rowsets);
 }
 
 // Test 10: tablet_splitter.cpp edge cases
@@ -9483,6 +9542,77 @@ void run_parallel_compaction(TabletParallelCompactionManager* manager, TabletMan
 }
 
 } // namespace
+
+// A large rowset that is split on its own leaves a gap between the small rowsets on its two sides. Publish replaces
+// the inputs of a non-PK subtask by one rowset and requires them to be adjacent, so a subtask must not span the gap.
+TEST_F(TabletParallelCompactionManagerTest, NonPkSmallRowsetsAroundSplitRowsetPublish) {
+    constexpr int kLargeRowsetSegments = 8;
+    ConfigResetGuard<bool> range_split_guard(&config::enable_lake_compaction_range_split, false);
+    std::vector<std::vector<KeyRow>> loads;
+    for (int s = 0; s < kLargeRowsetSegments + 4; ++s) {
+        loads.push_back(overlapping_rowset_rows(s, /*fill=*/0));
+    }
+    ASSIGN_OR_ABORT(auto loaded, load_rowsets(_tablet_mgr.get(), _mem_tracker.get(), loads));
+    ASSERT_EQ(kLargeRowsetSegments + 4, loaded->rowsets_size());
+
+    // Turn the loads in the middle into one overlapped rowset: [small, small, large, small, small].
+    auto metadata = std::make_shared<TabletMetadataPB>(*loaded);
+    metadata->clear_rowsets();
+    metadata->set_version(loaded->version() + 1);
+    uint32_t next_rowset_id = 1;
+    int64_t small_bytes = 0;
+    int64_t large_bytes = 0;
+    for (int i = 0; i < loaded->rowsets_size();) {
+        const bool is_large = i == 2;
+        const int num_loads = is_large ? kLargeRowsetSegments : 1;
+        auto* rowset = metadata->add_rowsets();
+        rowset->CopyFrom(loaded->rowsets(i));
+        rowset->clear_segment_metas();
+        rowset->set_id(next_rowset_id);
+        rowset->set_overlapped(is_large);
+        int64_t num_rows = 0;
+        int64_t data_size = 0;
+        for (int j = 0; j < num_loads; ++j, ++i) {
+            const auto& load = loaded->rowsets(i);
+            ASSERT_EQ(1, load.segment_metas_size());
+            auto* segment = rowset->add_segment_metas();
+            segment->CopyFrom(load.segment_metas(0));
+            segment->set_segment_idx(j);
+            num_rows += load.num_rows();
+            data_size += load.data_size();
+        }
+        rowset->set_num_rows(num_rows);
+        rowset->set_data_size(data_size);
+        (is_large ? large_bytes : small_bytes) += data_size;
+        next_rowset_id += num_loads;
+    }
+    metadata->set_next_rowset_id(next_rowset_id);
+    ASSERT_EQ(5, metadata->rowsets_size());
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*metadata));
+    ASSIGN_OR_ABORT(auto input, read_sorted_rows(_tablet_mgr.get(), metadata));
+    ASSERT_EQ((kLargeRowsetSegments + 4) * kRowsPerRowset, input.size());
+
+    // The large rowset is split in two, and all the small rowsets together fit in one subtask.
+    ConfigResetGuard<int64_t> max_rowset_size_guard(&config::lake_compaction_max_rowset_size, large_bytes / 2);
+    const int64_t max_bytes_per_subtask = std::max(small_bytes, (large_bytes + 1) / 2);
+    ASSERT_LT(max_bytes_per_subtask, large_bytes);
+
+    ParallelCompactionRun run;
+    ASSERT_NO_FATAL_FAILURE(run_parallel_compaction(_manager.get(), _tablet_mgr.get(), metadata, /*max_parallel=*/4,
+                                                    max_bytes_per_subtask, &run));
+    ASSERT_FALSE(run.is_range_split);
+    ASSERT_EQ(4, run.subtasks.size());
+    EXPECT_EQ(SubtaskType::LARGE_ROWSET_PART, run.subtasks[0].type);
+    EXPECT_EQ(SubtaskType::LARGE_ROWSET_PART, run.subtasks[1].type);
+    const auto id = [&](int index) { return metadata->rowsets(index).id(); };
+    EXPECT_EQ((std::vector<uint32_t>{id(0), id(1)}), run.subtasks[2].input_rowset_ids);
+    EXPECT_EQ((std::vector<uint32_t>{id(3), id(4)}), run.subtasks[3].input_rowset_ids);
+
+    // One output for each side and one for the large rowset, and no row lost or repeated.
+    EXPECT_EQ(3, run.published->rowsets_size());
+    ASSIGN_OR_ABORT(auto output, read_sorted_rows(_tablet_mgr.get(), run.published));
+    EXPECT_EQ(input, output);
+}
 
 // Overlapping rowsets of 50-byte keys whose stored bounds keep 36-byte prefixes that differ from rowset to rowset, or
 // the successors of such prefixes. Without samples these are the only boundary candidates, so range split cuts at
