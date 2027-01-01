@@ -25,6 +25,7 @@
 #include "column/column_helper.h"
 #include "column/vectorized_fwd.h"
 #include "common/runtime_profile.h"
+#include "exec/join/null_aware_key_index.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/descriptors.h"
 #include "runtime/mem_pool.h"
@@ -129,6 +130,8 @@ struct JoinHashTableItems {
     Buffer<Slice> build_slice;
     ColumnPtr build_key_column = nullptr;
     Buffer<uint8_t> build_key_nulls;
+    // Only for null aware left anti join with several keys and other conjuncts.
+    std::shared_ptr<NullAwareKeyIndex> null_aware_key_index;
 
     uint32_t bucket_size = 0;
     uint32_t log_bucket_size = 0;
@@ -144,6 +147,8 @@ struct JoinHashTableItems {
     int64_t max_value;
 
     bool with_other_conjunct = false;
+    // See THashJoinNode.only_null_aware_key_conjuncts.
+    bool only_null_aware_key_conjuncts = false;
     bool left_to_nullable = false;
     bool right_to_nullable = false;
     float keys_per_bucket = 0;
@@ -241,7 +246,9 @@ struct HashTableProbeState {
 
     // For nullaware left anti join there are other conjuncts, if the left or right table is null.
     // We need to find all rows (null does not match all rows). This variable helps us keep track of which rows are currently being processed.
+    // With a null_aware_key_index, it is the position (from 1) in the candidates of the current probe row.
     uint32_t cur_nullaware_build_index = 1;
+    NullAwareKeyIndex::ProbeState null_aware_key_state;
 
     std::unique_ptr<MemPool> probe_pool = nullptr;
 
@@ -332,6 +339,7 @@ struct HashTableProbeState {
 
 struct HashTableParam {
     bool with_other_conjunct = false;
+    bool only_null_aware_key_conjuncts = false;
     bool enable_late_materialization = false;
     bool enable_partition_hash_join = false;
     long column_view_concat_rows_limit = -1L;

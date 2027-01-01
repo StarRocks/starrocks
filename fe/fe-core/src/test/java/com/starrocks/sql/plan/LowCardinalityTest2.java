@@ -1244,6 +1244,18 @@ public class LowCardinalityTest2 extends PlanTestBase {
     }
 
     @Test
+    public void testCorrelatedPredicateOfNotInIsNotJoinKey() throws Exception {
+        String sql = "select count(*) from supplier l where S_SUPPKEY not in " +
+                "(select S_SUPPKEY from supplier r where r.S_ADDRESS = l.S_ADDRESS)";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "join op: NULL AWARE LEFT ANTI JOIN");
+        // the predicate is encoded, but it is still not a join key
+        Assertions.assertTrue(Pattern.compile("other join predicates: \\[\\d+: S_ADDRESS, INT, false] = " +
+                "\\[\\d+: S_ADDRESS, INT, false]\n").matcher(plan).find(), plan);
+        Assertions.assertFalse(Pattern.compile("equal join conjunct: \\[\\d+: S_ADDRESS").matcher(plan).find(), plan);
+    }
+
+    @Test
     public void testJoinGlobalDict() throws Exception {
         String sql =
                 "select part_v2.P_COMMENT from lineitem join part_v2 " +
