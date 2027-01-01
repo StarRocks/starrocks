@@ -87,6 +87,7 @@ import com.starrocks.monitor.jvm.JvmStats;
 import com.starrocks.proto.PKafkaOffsetProxyRequest;
 import com.starrocks.proto.PKafkaOffsetProxyResult;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.QeProcessorImpl;
 import com.starrocks.qe.scheduler.slot.BaseSlotManager;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
@@ -848,6 +849,17 @@ public final class MetricRepo {
         };
         txnHistoricalObjectNum.addLabel(new MetricLabel("module", "txn"));
         STARROCKS_METRIC_REGISTER.addMetric(txnHistoricalObjectNum);
+
+        // currently executing queries on this FE (size of QeProcessorImpl.coordinatorMap)
+        GaugeMetric<Long> activeQueryCount = new GaugeMetric<Long>(
+                "active_query_count", MetricUnit.NOUNIT,
+                "number of in-flight queries currently being executed on this FE") {
+            @Override
+            public Long getValue() {
+                return QeProcessorImpl.INSTANCE.getCoordinatorCount();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(activeQueryCount);
 
         // routine load jobs
         for (RoutineLoadJob.JobState state : RoutineLoadJob.JobState.values()) {
