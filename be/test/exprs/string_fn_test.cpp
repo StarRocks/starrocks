@@ -3541,6 +3541,39 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllPatternZero) {
     }
 }
 
+// Every match after the first must still see the text before it, or `^` and `\b` match in the middle of the input.
+PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllKeepsContext) {
+    struct Case {
+        std::string str;
+        std::string pattern;
+        std::string expected;
+    };
+    std::vector<Case> cases = {{"abc", "^.", "['a']"},
+                               {"abc", "\\A.", "['a']"},
+                               {"abc de", "\\b.", "['a',' ','d']"},
+                               {"ab\ncd", "(?m)^.", "['a','c']"},
+                               {"abc", "^", "['']"},
+                               {"bab", "a*", "['','a','','']"}};
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto str = BinaryColumn::create();
+    auto pattern = BinaryColumn::create();
+    auto index = Int64Column::create();
+    for (const auto& c : cases) {
+        str->append(c.str);
+        pattern->append(c.pattern);
+        index->append(0);
+    }
+    Columns columns{str, pattern, index};
+    ctx->set_constant_columns(columns);
+
+    ASSERT_OK(StringFunctions::regexp_extract_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+    auto result = StringFunctions::regexp_extract_all(ctx.get(), columns).value();
+    ASSERT_OK(StringFunctions::regexp_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+    for (size_t i = 0; i < cases.size(); ++i) {
+        EXPECT_EQ(cases[i].expected, result->debug_item(i)) << cases[i].pattern;
+    }
+}
+
 PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllConstPatternZero) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     auto context = ctx.get();

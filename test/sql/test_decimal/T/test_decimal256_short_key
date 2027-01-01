@@ -1,0 +1,44 @@
+-- name: test_decimal256_short_key
+-- description: the short key encoding of DECIMAL256 is empty, so a range on it must not trust the short key index.
+create table t (k decimal(53, 9) not null, d date not null) duplicate key (k, d) distributed by hash (k) buckets 1 properties('replication_num' = '1');
+insert into t select n, '2013-02-24' from table(generate_series(1, 5000)) g(n);
+select count(*), max(d) from t where k < 100;
+select count(*), max(d) from t where k <= 100;
+select count(*), max(d) from t where k > 10;
+select count(*), max(d) from t where k >= 10;
+select count(*), max(d) from t where k > 10 and k < 4000;
+select count(*), max(d) from t where k = 10;
+
+-- the second key column is not in the order of the rows
+create table t2 (k decimal(53, 9) not null, x int not null) duplicate key (k, x) distributed by hash (k) buckets 1 properties('replication_num' = '1');
+insert into t2 select n, (n * 7919) % 5000 from table(generate_series(1, 20000)) g(n);
+select count(*), sum(x) >= 0 from t2 where k <= 100;
+select count(*), sum(x) >= 0 from t2 where k >= 19000;
+select count(*), sum(x) >= 0 from t2 where k = 10000;
+select count(*), sum(x) >= 0 from t2 where k > 5000 and k < 15000;
+
+-- a column before the DECIMAL256 one, with a NULL key
+create table t3 (a smallint not null, k decimal(53, 9) null, x tinyint not null) duplicate key (a, k, x) distributed by hash (a) buckets 1 properties('replication_num' = '1');
+insert into t3 select n % 3, if(n < 4, null, n), n % 100 from table(generate_series(1, 20000)) g(n);
+select count(*), max(x) from t3 where a = 1 and k < 100;
+select count(*), max(x) from t3 where a = 1 and k > 100;
+select count(*), max(x) from t3 where a = 1 and k is null;
+
+-- split the tablets, by rowid for a duplicate key table
+set tablet_internal_parallel_mode = 'force_split';
+select count(*), max(d) from t where k < 100;
+select count(*), max(d) from t where k > 10;
+select count(*), sum(x) >= 0 from t2;
+select count(*), sum(x) >= 0 from t2 where k > 5000 and k < 15000;
+select a, count(*), max(x) from t3 where a = 1 and k > 100 group by a;
+
+-- split by the short key: an aggregate key table read without pre-aggregation
+create table t4 (a int not null, k decimal(53, 9) not null, v bigint sum) aggregate key (a, k) distributed by hash (a) buckets 1 properties('replication_num' = '1');
+insert into t4 select n % 1000, n, 1 from table(generate_series(1, 100000)) g(n);
+select count(*), sum(v), max(k) from (select a, k, v from t4) x where v = 1;
+select count(*), sum(v), max(k) from (select a, k, v from t4) x where v = 1 and a = 10 and k < 50000;
+select count(*), sum(v), max(k) from (select a, k, v from t4) x where v = 1 and a = 10 and k > 50000;
+create table t5 (k decimal(53, 9) not null, a int not null, v bigint sum) aggregate key (k, a) distributed by hash (k) buckets 1 properties('replication_num' = '1');
+insert into t5 select n, n % 1000, 1 from table(generate_series(1, 100000)) g(n);
+select count(*), sum(v), max(k) from (select a, k, v from t5) x where v = 1;
+select count(*), sum(v), max(k) from (select a, k, v from t5) x where v = 1 and k > 10 and k < 50000;

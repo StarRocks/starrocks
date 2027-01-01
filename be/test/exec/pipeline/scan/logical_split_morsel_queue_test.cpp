@@ -69,6 +69,34 @@ std::shared_ptr<TabletSchema> make_schema() {
     return std::shared_ptr<TabletSchema>(std::move(unique));
 }
 
+ColumnPB create_decimal256_key_pb(int32_t id) {
+    ColumnPB col = create_int_key_pb(id);
+    col.set_type("DECIMAL256");
+    col.set_precision(53);
+    col.set_frac(0);
+    col.set_length(32);
+    col.set_index_length(32);
+    return col;
+}
+
+// The same columns as make_schema(), with one DECIMAL256 key and both keys in the short key.
+std::shared_ptr<TabletSchema> make_decimal256_schema(bool decimal_first) {
+    std::vector<ColumnPB> cols;
+    cols.push_back(decimal_first ? create_decimal256_key_pb(1) : create_int_key_pb(1));
+    cols.push_back(decimal_first ? create_int_key_pb(2) : create_decimal256_key_pb(2));
+    cols.push_back(create_int_value_pb(/*id=*/3));
+    auto unique = TabletSchemaHelper::create_tablet_schema(cols, /*num_short_key_columns=*/2);
+    return std::shared_ptr<TabletSchema>(std::move(unique));
+}
+
+Datum make_key(LogicalType type, int32_t v) {
+    return type == TYPE_DECIMAL256 ? Datum(int256_t(v)) : Datum(v);
+}
+
+int32_t key_value(const Field& field, const Datum& datum) {
+    return field.type()->type() == TYPE_DECIMAL256 ? static_cast<int32_t>(datum.get_int256().low) : datum.get_int32();
+}
+
 // A chunk of |n| rows for i in [begin, begin+n): c0 = i / 10, c1 = i, v = 0. Monotonic in (c0, c1)
 // and in c1, so a segment is internally sorted and disjoint key windows keep the tablet globally
 // sorted across segments.
@@ -78,8 +106,8 @@ ChunkUniquePtr make_chunk(const std::shared_ptr<TabletSchema>& schema, int begin
     auto cols = chunk->columns();
     for (int k = 0; k < n; ++k) {
         int i = begin + k;
-        cols[0]->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(i / 10)));
-        cols[1]->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(i)));
+        cols[0]->as_mutable_ptr()->append_datum(make_key(s.field(0)->type()->type(), i / 10));
+        cols[1]->as_mutable_ptr()->append_datum(make_key(s.field(1)->type()->type(), i));
         cols[2]->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(0)));
     }
     return chunk;
@@ -182,8 +210,8 @@ public:
             if (st.is_end_of_file()) break;
             CHECK_OK(st);
             for (size_t r = 0; r < chunk->num_rows(); ++r) {
-                rows.emplace_back(chunk->get_column_by_index(0)->get(r).get_int32(),
-                                  chunk->get_column_by_index(1)->get(r).get_int32());
+                rows.emplace_back(key_value(*it->output_schema().field(0), chunk->get_column_by_index(0)->get(r)),
+                                  key_value(*it->output_schema().field(1), chunk->get_column_by_index(1)->get(r)));
             }
         }
         it->close();
@@ -268,6 +296,44 @@ TEST_F(LogicalSplitMorselQueueTest, logical_split_matches_full_scan) {
     // The tablet really was split -- otherwise the union property below is vacuous.
     ASSERT_GT(num_splits, 1);
     EXPECT_EQ(sorted(expected_rows(0, 150)), sorted(collected));
+}
+
+// The short key encoding of DECIMAL256 is empty. As the last short key column it leaves the entries ordered, so the tablet
+// is still split; followed by another column it does not, so the tablet is read by one morsel. No row is lost either way.
+TEST_F(LogicalSplitMorselQueueTest, decimal256_short_key) {
+    for (bool decimal_first : {false, true}) {
+        auto schema = make_decimal256_schema(decimal_first);
+        auto segment = write_segment(schema, 0, 0, 150);
+        BaseRowsetSharedPtr rowset =
+                std::make_shared<FakeRowset>(std::vector<SegmentSharedPtr>{segment}, /*overlapped=*/false, /*id=*/1);
+
+        Morsels morsels;
+        morsels.emplace_back(std::make_unique<ScanMorsel>(1, make_scan_range(10003)));
+        LogicalSplitMorselQueue queue(std::move(morsels), 1, /*splitted_scan_rows=*/25);
+        queue.set_tablets({std::make_shared<FakeTablet>(10003, 150)});
+        queue.set_tablet_rowsets({{rowset}});
+        queue.set_tablet_schema(schema);
+        queue.set_ticket_checker(std::make_shared<SplitMorselTicketChecker>());
+
+        int num_splits = 0;
+        std::vector<Row> collected;
+        while (true) {
+            ASSIGN_OR_ABORT(auto morsel, queue.try_get());
+            if (morsel == nullptr) break;
+            auto* logical = dynamic_cast<LogicalSplitScanMorsel*>(morsel.get());
+            ASSERT_NE(logical, nullptr);
+            ++num_splits;
+            auto rows = read_with_short_key_ranges(segment, schema,
+                                                   logical->get_short_key_ranges_option()->short_key_ranges);
+            collected.insert(collected.end(), rows.begin(), rows.end());
+        }
+        if (decimal_first) {
+            EXPECT_EQ(1, num_splits);
+        } else {
+            EXPECT_GT(num_splits, 1);
+        }
+        EXPECT_EQ(sorted(expected_rows(0, 150)), sorted(collected));
+    }
 }
 
 TEST_F(LogicalSplitMorselQueueTest, version_overwrite_preserves_overlapping_segments) {

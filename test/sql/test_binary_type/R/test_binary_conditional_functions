@@ -1,0 +1,41 @@
+-- name: test_binary_conditional_functions
+create table tc (k int, b varbinary(20)) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into tc values (1, x'616263'), (2, null), (3, x'00');
+-- result:
+-- !result
+select hex(coalesce(x'61', x'00'));
+-- result:
+61
+-- !result
+select k, hex(coalesce(b, x'00ff')) from tc order by k;
+-- result:
+1	616263
+2	00FF
+3	00
+-- !result
+select k, hex(coalesce(b, b)) from tc order by k;
+-- result:
+1	616263
+2	None
+3	00
+-- !result
+select k, hex(ifnull(b, x'00ff')) from tc order by k;
+-- result:
+1	616263
+2	00FF
+3	00
+-- !result
+select k, hex(nullif(b, x'00')) from tc order by k;
+-- result:
+1	616263
+2	None
+3	None
+-- !result
+select k, hex(if(k > 1, b, x'ff')) from tc order by k;
+-- result:
+1	FF
+2	None
+3	00
+-- !result

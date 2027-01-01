@@ -1,0 +1,126 @@
+-- name: test_decimal256_short_key
+create table t (k decimal(53, 9) not null, d date not null) duplicate key (k, d) distributed by hash (k) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t select n, '2013-02-24' from table(generate_series(1, 5000)) g(n);
+-- result:
+-- !result
+select count(*), max(d) from t where k < 100;
+-- result:
+99	2013-02-24
+-- !result
+select count(*), max(d) from t where k <= 100;
+-- result:
+100	2013-02-24
+-- !result
+select count(*), max(d) from t where k > 10;
+-- result:
+4990	2013-02-24
+-- !result
+select count(*), max(d) from t where k >= 10;
+-- result:
+4991	2013-02-24
+-- !result
+select count(*), max(d) from t where k > 10 and k < 4000;
+-- result:
+3989	2013-02-24
+-- !result
+select count(*), max(d) from t where k = 10;
+-- result:
+1	2013-02-24
+-- !result
+create table t2 (k decimal(53, 9) not null, x int not null) duplicate key (k, x) distributed by hash (k) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t2 select n, (n * 7919) % 5000 from table(generate_series(1, 20000)) g(n);
+-- result:
+-- !result
+select count(*), sum(x) >= 0 from t2 where k <= 100;
+-- result:
+100	1
+-- !result
+select count(*), sum(x) >= 0 from t2 where k >= 19000;
+-- result:
+1001	1
+-- !result
+select count(*), sum(x) >= 0 from t2 where k = 10000;
+-- result:
+1	1
+-- !result
+select count(*), sum(x) >= 0 from t2 where k > 5000 and k < 15000;
+-- result:
+9999	1
+-- !result
+create table t3 (a smallint not null, k decimal(53, 9) null, x tinyint not null) duplicate key (a, k, x) distributed by hash (a) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t3 select n % 3, if(n < 4, null, n), n % 100 from table(generate_series(1, 20000)) g(n);
+-- result:
+-- !result
+select count(*), max(x) from t3 where a = 1 and k < 100;
+-- result:
+32	97
+-- !result
+select count(*), max(x) from t3 where a = 1 and k > 100;
+-- result:
+6633	99
+-- !result
+select count(*), max(x) from t3 where a = 1 and k is null;
+-- result:
+1	1
+-- !result
+set tablet_internal_parallel_mode = 'force_split';
+-- result:
+-- !result
+select count(*), max(d) from t where k < 100;
+-- result:
+99	2013-02-24
+-- !result
+select count(*), max(d) from t where k > 10;
+-- result:
+4990	2013-02-24
+-- !result
+select count(*), sum(x) >= 0 from t2;
+-- result:
+20000	1
+-- !result
+select count(*), sum(x) >= 0 from t2 where k > 5000 and k < 15000;
+-- result:
+9999	1
+-- !result
+select a, count(*), max(x) from t3 where a = 1 and k > 100 group by a;
+-- result:
+1	6633	99
+-- !result
+create table t4 (a int not null, k decimal(53, 9) not null, v bigint sum) aggregate key (a, k) distributed by hash (a) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t4 select n % 1000, n, 1 from table(generate_series(1, 100000)) g(n);
+-- result:
+-- !result
+select count(*), sum(v), max(k) from (select a, k, v from t4) x where v = 1;
+-- result:
+100000	100000	100000.000000000
+-- !result
+select count(*), sum(v), max(k) from (select a, k, v from t4) x where v = 1 and a = 10 and k < 50000;
+-- result:
+50	50	49010.000000000
+-- !result
+select count(*), sum(v), max(k) from (select a, k, v from t4) x where v = 1 and a = 10 and k > 50000;
+-- result:
+50	50	99010.000000000
+-- !result
+create table t5 (k decimal(53, 9) not null, a int not null, v bigint sum) aggregate key (k, a) distributed by hash (k) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t5 select n, n % 1000, 1 from table(generate_series(1, 100000)) g(n);
+-- result:
+-- !result
+select count(*), sum(v), max(k) from (select a, k, v from t5) x where v = 1;
+-- result:
+100000	100000	100000.000000000
+-- !result
+select count(*), sum(v), max(k) from (select a, k, v from t5) x where v = 1 and k > 10 and k < 50000;
+-- result:
+49989	49989	49999.000000000
+-- !result

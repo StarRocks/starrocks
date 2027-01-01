@@ -2668,12 +2668,10 @@ Status SegmentIterator::_get_row_ranges_by_zone_map() {
 Status SegmentIterator::_lookup_ordinal(const SeekTuple& key, bool lower, rowid_t end, rowid_t* rowid,
                                         const Range<>* window) {
     const rowid_t requested_end = end;
-    std::string index_key;
-    index_key = lower ? key.short_key_encode(_segment->num_short_keys(), KEY_MINIMAL_MARKER)
-                      : key.short_key_encode(_segment->num_short_keys(), KEY_MAXIMAL_MARKER);
+    const uint8_t padding = lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER;
 
     uint32_t start_block_id;
-    auto start_iter = _segment->lower_bound(index_key);
+    auto start_iter = _segment->lower_bound(key.short_key_index_bound(_segment->num_short_keys(), padding, false));
     if (start_iter.valid()) {
         // Because previous block may contain this key, so we should set rowid to
         // last block's first row.
@@ -2689,7 +2687,7 @@ Status SegmentIterator::_lookup_ordinal(const SeekTuple& key, bool lower, rowid_
     }
     rowid_t start = start_block_id * _segment->num_rows_per_block();
 
-    auto end_iter = _segment->upper_bound(index_key);
+    auto end_iter = _segment->upper_bound(key.short_key_index_bound(_segment->num_short_keys(), padding, true));
     if (end_iter.valid()) {
         end = end_iter.ordinal() * _segment->num_rows_per_block();
     }
@@ -4797,8 +4795,8 @@ StatusOr<SparseRange<>> get_prepared_pruned_row_ranges(const std::shared_ptr<Seg
 }
 
 static rowid_t lower_bound_block_aligned_rowid(Segment* segment, const SeekTuple& key, bool lower) {
-    std::string index_key =
-            key.short_key_encode(segment->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER);
+    std::string index_key = key.short_key_index_bound(segment->num_short_keys(),
+                                                      lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER, false);
     auto start_iter = segment->lower_bound(index_key);
     uint32_t start_block_id = 0;
     if (start_iter.valid()) {
@@ -4816,7 +4814,7 @@ static rowid_t lower_bound_block_aligned_rowid(Segment* segment, const SeekTuple
 
 static rowid_t upper_bound_block_aligned_rowid(Segment* segment, const SeekTuple& key, bool lower, rowid_t end) {
     std::string index_key =
-            key.short_key_encode(segment->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER);
+            key.short_key_index_bound(segment->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER, true);
     auto end_iter = segment->upper_bound(index_key);
     if (end_iter.valid()) {
         end = end_iter.ordinal() * segment->num_rows_per_block();
