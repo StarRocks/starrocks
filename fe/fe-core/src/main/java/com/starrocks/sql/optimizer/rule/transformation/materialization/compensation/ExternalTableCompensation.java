@@ -37,7 +37,10 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.connector.PartitionUtil;
+<<<<<<< HEAD
 import com.starrocks.connector.TableVersionRange;
+=======
+>>>>>>> d8a9429 ([BugFix] Fix wrong results and refresh failures of partially stale partitioned MVs (#89258))
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AnalyzeState;
@@ -46,6 +49,14 @@ import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
 import com.starrocks.sql.analyzer.Scope;
+<<<<<<< HEAD
+=======
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.ast.expression.StringLiteral;
+>>>>>>> d8a9429 ([BugFix] Fix wrong results and refresh failures of partially stale partitioned MVs (#89258))
 import com.starrocks.sql.common.PCell;
 import com.starrocks.sql.common.PListCell;
 import com.starrocks.sql.common.PRangeCell;
@@ -54,12 +65,15 @@ import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.OperatorBuilderFactory;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
-import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTransparentState;
+<<<<<<< HEAD
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvPartitionCompensator;
+=======
+import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
+>>>>>>> d8a9429 ([BugFix] Fix wrong results and refresh failures of partially stale partitioned MVs (#89258))
 import com.starrocks.sql.optimizer.transformer.ExpressionMapping;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
 import org.apache.commons.collections4.CollectionUtils;
@@ -144,13 +158,45 @@ public final class ExternalTableCompensation extends TableCompensation {
             // for non iceberg table, it's safe to convert partition ranges to in predicates directly.
             // this is because they don't have partition transformations and is hive-partition-like, its partition values
             // are point-to-point mapping to partition columns.
-            externalExtraPredicate = convertRangeCellsToPredicate(refPartitionColRefs, compensations, true);
+            externalExtraPredicate = convertRangeCellsToPredicate(refPartitionColRefs,
+                    toBaseTableCells(mv, refBaseTablePartitionCols), true);
         }
         Preconditions.checkState(externalExtraPredicate != null);
-        externalExtraPredicate.setRedundant(true);
+        // Do not mark it redundant: a later mv rewrite stage ignores redundant predicates, and would replace this scan with
+        // another mv's rows of all partitions.
         ScalarOperator finalPredicate = Utils.compoundAnd(scanOperator.getPredicate(), externalExtraPredicate);
         builder.setPredicate(finalPredicate);
         return builder.build();
+    }
+
+    /**
+     * With `partition by str2date(dt, format)` the cells hold dates while the base table's column holds strings in that
+     * format, so convert them back before comparing them with the column. The refresh does the same, see
+     * {@link com.starrocks.scheduler.mv.pct.PCTPredicateBuilder}.
+     */
+    private List<PRangeCell> toBaseTableCells(MaterializedView mv,
+                                              List<Column> refBaseTablePartitionCols) throws AnalysisException {
+        if (!mv.getPartitionInfo().isRangePartition()) {
+            return compensations;
+        }
+        Optional<Expr> partitionExpr = mv.getRangePartitionFirstExpr();
+        if (partitionExpr.isEmpty() || refBaseTablePartitionCols.size() != 1
+                || !PartitionUtil.isConvertToDate(partitionExpr.get(), refBaseTablePartitionCols.get(0))) {
+            return compensations;
+        }
+        Optional<FunctionCallExpr> str2Date = MvUtils.getStr2DateExpr(partitionExpr.get());
+        if (str2Date.isEmpty()) {
+            return compensations;
+        }
+        String dateFormat = ((StringLiteral) str2Date.get().getChild(1)).getStringValue();
+        List<PRangeCell> cells = Lists.newArrayList();
+        for (PRangeCell cell : compensations) {
+            Range<PartitionKey> range = cell.getRange();
+            // keep the min value as it is, it stands for the null partition
+            boolean isConvert = MvUtils.isDateRange(range) && !range.lowerEndpoint().isMinValue();
+            cells.add(isConvert ? PRangeCell.of(MvUtils.convertToVarcharRange(range, dateFormat)) : cell);
+        }
+        return cells;
     }
 
     private ScalarOperator getIcebergTableCompensation(OptimizerContext optimizerContext,
@@ -172,9 +218,9 @@ public final class ExternalTableCompensation extends TableCompensation {
             final boolean canConvertToInPredicate = partitionFields
                     .stream()
                     .allMatch(field -> field.transform().dedupName().equalsIgnoreCase("identity"));
-            return convertRangeCellsToPredicate(refPartitionColRefs, compensations, canConvertToInPredicate);
+            return convertRangeCellsToPredicate(refPartitionColRefs, toBaseTableCells(mv, refBaseTablePartitionCols),
+                    canConvertToInPredicate);
         }
-        List<Column> mvPartitionCols = mv.getPartitionColumns();
         // to iceberg, `partitionKeys` are using LocalTime as partition values which cannot be used to prune iceberg
         // partitions directly because iceberg uses UTC time in its partition metadata.
         // convert `partitionKeys` to iceberg utc time here.
@@ -205,25 +251,19 @@ public final class ExternalTableCompensation extends TableCompensation {
             Preconditions.checkState(literalExprs.size() == refPartitionColRefs.size());
             List<ScalarOperator> predicates = Lists.newArrayList();
             for (int i = 0; i < literalExprs.size(); i++) {
-                Column mvColumn = mvPartitionCols.get(i);
                 LiteralExpr literalExpr = literalExprs.get(i);
                 ColumnRefOperator refPartitionColRef = refPartitionColRefs.get(i);
-                ConstantOperator expectPartitionVal =
-                        (ConstantOperator) SqlToScalarOperatorTranslator.translate(literalExpr);
-                if (!mvColumn.isGeneratedColumn()) {
-                    ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, refPartitionColRef,
-                            expectPartitionVal);
-                    predicates.add(eq);
-                } else {
-                    SlotRef refBaseTablePartitionExpr = refBaseTableSlotRefs.get(i);
-                    Column refColumn = refBaseTablePartitionCols.get(i);
-                    Expr predicateExpr = getIcebergTablePartitionPredicateExpr(icebergTable,
-                            refColumn.getName(), refBaseTablePartitionExpr, literalExpr);
-                    ExpressionAnalyzer.analyzeExpression(predicateExpr, analyzeState, scope, ConnectContext.get());
-                    ScalarOperator predicate = SqlToScalarOperatorTranslator.translate(predicateExpr, expressionMapping,
-                            optimizerContext.getColumnRefFactory());
-                    predicates.add(predicate);
+                if (literalExpr.isConstantNull()) {
+                    predicates.add(new IsNullPredicateOperator(refPartitionColRef));
+                    continue;
                 }
+                // The partition value of a time transform is only the start of the partition, so derive the predicate from
+                // the transform as the refresh does: `col = v` for identity, `col >= start and col < end` for the others.
+                Expr predicateExpr = getIcebergTablePartitionPredicateExpr(icebergTable,
+                        refBaseTablePartitionCols.get(i).getName(), refBaseTableSlotRefs.get(i), literalExpr);
+                ExpressionAnalyzer.analyzeExpression(predicateExpr, analyzeState, scope, ConnectContext.get());
+                predicates.add(SqlToScalarOperatorTranslator.translate(predicateExpr, expressionMapping,
+                        optimizerContext.getColumnRefFactory()));
             }
             externalPredicates.add(Utils.compoundAnd(predicates));
         }
