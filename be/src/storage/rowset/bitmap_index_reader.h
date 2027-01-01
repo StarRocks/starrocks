@@ -211,6 +211,15 @@ public:
     // Returns other error status otherwise.
     Status seek_dictionary(const void* value, bool* exact_match) override;
 
+    // The ordinals of the words of a string dictionary that stand for |term|, empty if there is none: |term| itself and,
+    // if the words are padded (IndexReadOptions::padded_length), |term| followed by a zero byte. A scan cuts a CHAR
+    // value at its first zero byte, while the dictionary holds the value as the segment stores it: padded with zero
+    // bytes to the length of the column by most writes, not padded by some, and both can meet in one segment. These
+    // words are next to each other in the dictionary, and no row has two of them. A |term| as long as the column has no
+    // padding, and one that holds a zero byte is a value with its padding, which `=` and IN look up: either stands for
+    // that one word, and is looked up once.
+    StatusOr<Range<>> find_term(const Slice& term);
+
     StatusOr<Buffer<rowid_t>> seek_dictionary_by_predicate(const DictPredicate& predicate, const Slice& from_value,
                                                            size_t search_size);
 
@@ -274,6 +283,8 @@ private:
     IndexReadOptions _opts;
     std::unique_ptr<IndexedColumnIterator> _dict_column_iter;
     std::unique_ptr<IndexedColumnIterator> _bitmap_column_iter;
+    // Created by find_term().
+    std::unique_ptr<IndexedColumnIterator> _term_end_iter;
     // Created by _init_ngram_iterators().
     mutable std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
     mutable std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
