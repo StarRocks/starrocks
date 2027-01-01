@@ -25,7 +25,10 @@ import com.starrocks.connector.ConnectorSinkShuffleMode;
 import com.starrocks.connector.ConnectorSinkSortScope;
 import com.starrocks.connector.iceberg.IcebergPartitionTransform;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.sql.InsertPartitionEstimator;
 import com.starrocks.sql.ast.InsertStmt;
+import com.starrocks.sql.ast.QueryRelation;
+import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
@@ -40,6 +43,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.SortDirection;
 import org.apache.iceberg.SortField;
 import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.types.Types;
 
 import java.util.ArrayList;
@@ -71,6 +75,49 @@ public class IcebergSinkShuffleSpec implements ConnectorSinkShuffleSpec {
     @Override
     public ConnectorSinkShuffleMode effectiveShuffleMode(SessionVariable sv) {
         return sv.getIcebergConnectorSinkShuffleMode();
+    }
+
+    /**
+     * Honor {@code write.distribution-mode=range} of the table for one INSERT. The rows are not range-partitioned
+     * across nodes: each node sorts all rows it writes, and each partition goes to one node unless the INSERT
+     * writes a single partition. The files of one writer do not overlap on the sort key. A partition shuffled to
+     * one node has one writer; otherwise every writer of every node can have a file at a given key.
+     *
+     * @param sessionVariable the variables of this statement only. Both the plan and the table descriptor read the
+     *                        sort scope from them, so rows are sorted either by the plan or by the file writers.
+     */
+    public void applyWriteDistributionMode(InsertStmt insertStmt, SessionVariable sessionVariable) {
+        if (!sessionVariable.isEnableIcebergWriteDistributionMode()
+                || ConnectorSinkSortScope.fromName(sessionVariable.getConnectorSinkSortScope())
+                        != ConnectorSinkSortScope.FILE) {
+            return;
+        }
+        org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
+        if (!TableProperties.WRITE_DISTRIBUTION_MODE_RANGE.equalsIgnoreCase(
+                nativeTable.properties().get(TableProperties.WRITE_DISTRIBUTION_MODE))) {
+            return;
+        }
+        // The plan sorts by identity fields only.
+        SortOrder sortOrder = nativeTable.sortOrder();
+        if (sortOrder == null || !sortOrder.isSorted()
+                || !sortOrder.fields().stream().allMatch(f -> f.transform().isIdentity())) {
+            return;
+        }
+        // A LIMIT gathers the rows to one node without a sort in the plan, so leave the sort to the file writers.
+        QueryRelation queryRelation = insertStmt.getQueryStatement().getQueryRelation();
+        if (queryRelation instanceof SelectRelation && queryRelation.hasLimit()) {
+            return;
+        }
+
+        sessionVariable.setConnectorSinkSortScope(ConnectorSinkSortScope.HOST.scopeName());
+        // Shuffling a single partition would leave the whole write to one node. The estimate is 0 or -1 when it is
+        // unknown, e.g. for the first load of a table.
+        if (effectiveShuffleMode(sessionVariable) == ConnectorSinkShuffleMode.AUTO
+                && !icebergTable.getPartitionColumns().isEmpty()
+                && ConnectorSinkShuffleSpec.totalWorkerNum() > 1
+                && InsertPartitionEstimator.estimatePartitionCountForInsert(insertStmt, icebergTable) != 1) {
+            sessionVariable.setConnectorSinkShuffleMode(ConnectorSinkShuffleMode.FORCE.modeName());
+        }
     }
 
     @Override

@@ -185,6 +185,7 @@ ORDER BY (column_name [ASC | DESC] [NULLS FIRST | NULLS LAST], ...)
 - `write.metadata.metrics.column.<col>`: 列 `<col>` 的 metrics 模式，覆盖默认模式。选项与 `write.metadata.metrics.default` 相同。该属性自 v4.2.1 起支持。
 - `write.metadata.metrics.max-inferred-column-defaults`: 未设置 `write.metadata.metrics.default` 时，只有前 N 列使用默认的 `truncate(16)`，其余列为 `none`（默认：`100`）。该属性自 v4.2.1 起支持。
 - `identifier-fields`: 用于标识行的列名，多个列以逗号分隔，写入 Iceberg schema 的 identifier fields。每个列必须是顶层的 `NOT NULL` 列，且为 FLOAT、DOUBLE 以外的基本类型。该属性只能在 CREATE TABLE 时设置。该属性自 v4.2.1 起支持。
+- `write.distribution-mode`: 设置为 `range` 且表有排序键时，每个节点会对自己写入的全部数据排序，使按排序键的过滤可以跳过文件。不同节点，或同一节点的不同 writer 写入的文件之间仍可能重叠。仅当 [`enable_iceberg_write_distribution_mode`](../../../sql-reference/System_variable.md#enable_iceberg_write_distribution_mode) 为 `true` 时生效。其他取值不影响写入。
 
 ### 示例
 

@@ -1,0 +1,84 @@
+-- name: test_iceberg_write_distribution_mode
+function: create_catalog("iceberg_wdm_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
+-- result:
+None
+-- !result
+create database iceberg_wdm_${uuid0}.db_${uuid0} properties (
+    "location" = "${storage_root}/test_iceberg_write_distribution_mode/${uuid0}/db_${uuid0}"
+);
+-- result:
+-- !result
+set catalog iceberg_wdm_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+set connector_sink_target_max_file_size = 1048576;
+-- result:
+-- !result
+create table src (k BIGINT, p INT, v STRING);
+-- result:
+-- !result
+insert into src select murmur_hash3_32(g), g % 2, md5(cast(g as string)) from table(generate_series(1, 400000)) t(g);
+-- result:
+-- !result
+create table t_default (k BIGINT, p INT, v STRING) PARTITION BY (p) ORDER BY (k);
+-- result:
+-- !result
+create table t_range (k BIGINT, p INT, v STRING) PARTITION BY (p) ORDER BY (k) PROPERTIES ("write.distribution-mode" = "range");
+-- result:
+-- !result
+function: assert_explain_not_contains('insert into t_range select * from src', 'order by:')
+-- result:
+None
+-- !result
+set enable_iceberg_write_distribution_mode = true;
+-- result:
+-- !result
+insert into t_default select * from src;
+-- result:
+-- !result
+insert into t_range select * from src;
+-- result:
+-- !result
+function: assert_explain_contains('insert into t_range select * from src', 'order by: <slot 1> 1: k ASC')
+-- result:
+None
+-- !result
+function: assert_explain_not_contains('insert into t_default select * from src', 'order by:')
+-- result:
+None
+-- !result
+function: assert_explain_not_contains('insert into t_range select * from src limit 10', 'order by:')
+-- result:
+None
+-- !result
+select count(*) > 4 from t_range$files;
+-- result:
+1
+-- !result
+select count(*) from t_range$files a join t_range$files b on element_at(a.lower_bounds, 2) = element_at(b.lower_bounds, 2) where a.file_path < b.file_path and cast(element_at(a.lower_bounds, 1) as bigint) < cast(element_at(b.upper_bounds, 1) as bigint) and cast(element_at(b.lower_bounds, 1) as bigint) < cast(element_at(a.upper_bounds, 1) as bigint);
+-- result:
+0
+-- !result
+select count(*) > 0 from t_default$files a join t_default$files b on element_at(a.lower_bounds, 2) = element_at(b.lower_bounds, 2) where a.file_path < b.file_path and cast(element_at(a.lower_bounds, 1) as bigint) < cast(element_at(b.upper_bounds, 1) as bigint) and cast(element_at(b.lower_bounds, 1) as bigint) < cast(element_at(a.upper_bounds, 1) as bigint);
+-- result:
+1
+-- !result
+select count(*), sum(k), count(distinct v) from t_range;
+-- result:
+400000	818707080730	400000
+-- !result
+select count(*), sum(k), count(distinct v) from src;
+-- result:
+400000	818707080730	400000
+-- !result
+CLEANUP {
+    set catalog default_catalog;
+    drop table if exists iceberg_wdm_${uuid0}.db_${uuid0}.src force;
+    drop table if exists iceberg_wdm_${uuid0}.db_${uuid0}.t_default force;
+    drop table if exists iceberg_wdm_${uuid0}.db_${uuid0}.t_range force;
+    drop database if exists iceberg_wdm_${uuid0}.db_${uuid0};
+    drop catalog if exists iceberg_wdm_${uuid0};
+} END CLEANUP
