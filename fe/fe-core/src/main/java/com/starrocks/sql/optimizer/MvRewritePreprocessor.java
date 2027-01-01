@@ -82,6 +82,7 @@ import com.starrocks.sql.optimizer.rule.mv.MVCorrelation;
 import com.starrocks.sql.optimizer.rule.mv.MVUtils;
 import com.starrocks.sql.optimizer.rule.mv.MaterializedViewWrapper;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
+import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
@@ -574,12 +575,44 @@ public class MvRewritePreprocessor {
     }
 
     /**
+     * Why the mv can no longer answer queries because a base table's schema changed, or null.
+     */
+    public static String checkBaseSchemaDrift(MaterializedView mv, MvPlanContext mvPlanContext,
+                                              Set<Table> queryTables) {
+        String scaleDrift = checkDecimalScaleDrift(mv, mvPlanContext);
+        return scaleDrift != null ? scaleDrift : checkExternalSchemaDrift(mv, mvPlanContext, queryTables);
+    }
+
+    /**
+     * Activating an mv only compares primitive types, so its column can keep DECIMAL(10,2) while the defining query now
+     * outputs DECIMAL(12,4), or the reverse. With a smaller scale in the mv its data is rounded, and in both cases the
+     * rewrite replaces the query's column with the mv's one without a cast, so an aggregate reads it with a wrong scale.
+     */
+    private static String checkDecimalScaleDrift(MaterializedView mv, MvPlanContext mvPlanContext) {
+        List<ColumnRefOperator> planOutputs = mvPlanContext.getOutputColumns();
+        List<Column> mvColumns = mv.getOrderedOutputColumns();
+        if (planOutputs.size() != mvColumns.size()) {
+            return null;
+        }
+        for (int i = 0; i < mvColumns.size(); i++) {
+            Type mvType = mvColumns.get(i).getType();
+            Type planType = planOutputs.get(i).getType();
+            if (mvType.isDecimalV3() && planType.isDecimalV3()
+                    && ((ScalarType) mvType).getScalarScale() != ((ScalarType) planType).getScalarScale()) {
+                return String.format("column %s is %s in the mv but %s in its plan", mvColumns.get(i).getName(),
+                        mvType, planType);
+            }
+        }
+        return null;
+    }
+
+    /**
      * Why the mv can no longer answer queries on its external base tables, or null. Such a table can change a column's
      * type (e.g. an Iceberg INT -> BIGINT promote) without a new snapshot, so the mv stays fresh and active until a
      * refresh checks its schema, and a rewrite would read the mv's column as the new type.
      */
-    public static String checkExternalSchemaDrift(MaterializedView mv, MvPlanContext mvPlanContext,
-                                                  Set<Table> queryTables) {
+    private static String checkExternalSchemaDrift(MaterializedView mv, MvPlanContext mvPlanContext,
+                                                   Set<Table> queryTables) {
         List<LogicalScanOperator> mvScans = MvUtils.getScanOperator(mvPlanContext.getLogicalPlan());
         if (mvScans.stream().allMatch(scan -> scan.getTable().isNativeTableOrMaterializedView())) {
             return null;
@@ -896,7 +929,7 @@ public class MvRewritePreprocessor {
                     partitionNamesToRefresh);
         }
 
-        String schemaDrift = checkExternalSchemaDrift(mv, mvPlanContext, queryTables);
+        String schemaDrift = checkBaseSchemaDrift(mv, mvPlanContext, queryTables);
         if (schemaDrift != null) {
             logMVPrepare(tracers, connectContext, mv, "MV {} cannot be used for rewrite: {}", mv.getName(), schemaDrift);
             OptimizerTraceUtil.logMVRewriteFailReason(tracers, mv.getName(), schemaDrift);
