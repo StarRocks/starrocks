@@ -15,8 +15,14 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <vector>
+
+#include "base/utility/defer_op.h"
 #include "column/column_helper.h"
+#include "column/container_resource.h"
 #include "column/fixed_length_column.h"
+#include "common/config_local_io_fwd.h"
 #include "exprs/condition_expr.h"
 #include "exprs/expr_factory.h"
 #include "exprs/mock_vectorized_expr.h"
@@ -206,6 +212,106 @@ TEST_F(VectorizedIfExprTest, ifNullRightConst) {
             }
         }
     }
+}
+
+// An INT column that views the values |owner| keeps, as a column read from the page cache does.
+static Int32Column::MutablePtr viewed_int_column(const std::shared_ptr<std::vector<int32_t>>& owner) {
+    auto column = Int32Column::create();
+    column->append_numbers(ContainerResource(owner, owner->data(), owner->size() * sizeof(int32_t)));
+    return column;
+}
+
+// if() reads the values of its inputs where they are: it neither copies the values of a column that views them nor
+// changes the column.
+TEST_F(VectorizedIfExprTest, ifReadsViewedColumnsInPlace) {
+    const bool old_zero_copy = config::enable_zero_copy_from_page_cache;
+    config::enable_zero_copy_from_page_cache = true;
+    DeferOp restore_zero_copy([old_zero_copy] { config::enable_zero_copy_from_page_cache = old_zero_copy; });
+
+    constexpr size_t kRows = 4096;
+    auto values0 = std::make_shared<std::vector<int32_t>>(kRows);
+    auto values1 = std::make_shared<std::vector<int32_t>>(kRows);
+    std::vector<uint8_t> conds(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+        (*values0)[i] = static_cast<int32_t>(i);
+        (*values1)[i] = -static_cast<int32_t>(i) - 1;
+        conds[i] = (i * 7) % 3 == 0;
+    }
+    constexpr int32_t kConst = 7;
+
+    // 0: if(cond, col0, col1), 1: if(cond, col0, 7), 2: if(cond, 7, col1)
+    for (int shape = 0; shape < 3; ++shape) {
+        expr_node.type = gen_type_desc(TPrimitiveType::INT);
+        std::unique_ptr<Expr> expr(VectorizedConditionExprFactory::create_if_expr(expr_node));
+
+        ColumnPtr col0 = viewed_int_column(values0);
+        ColumnPtr col1 = viewed_int_column(values1);
+        ASSERT_EQ(values0->data(), down_cast<const Int32Column*>(col0.get())->immutable_data().data());
+
+        auto cond = MockExpr(TYPE_BOOLEAN_DESC, ColumnTestHelper::build_column<uint8_t>(conds));
+        auto lhs =
+                MockExpr(TYPE_INT_DESC, shape == 2 ? ColumnHelper::create_const_column<TYPE_INT>(kConst, kRows) : col0);
+        auto rhs =
+                MockExpr(TYPE_INT_DESC, shape == 1 ? ColumnHelper::create_const_column<TYPE_INT>(kConst, kRows) : col1);
+        expr->_children.emplace_back(&cond);
+        expr->_children.emplace_back(&lhs);
+        expr->_children.emplace_back(&rhs);
+
+        ColumnPtr result = expr->evaluate(nullptr, nullptr);
+        ASSERT_EQ(kRows, result->size());
+        const auto data = down_cast<const Int32Column*>(ColumnHelper::get_data_column(result.get()))->immutable_data();
+        for (size_t i = 0; i < kRows; ++i) {
+            const int32_t when_true = shape == 2 ? kConst : (*values0)[i];
+            const int32_t when_false = shape == 1 ? kConst : (*values1)[i];
+            ASSERT_EQ(conds[i] ? when_true : when_false, data[i]) << "shape " << shape << " row " << i;
+        }
+        ASSERT_EQ(values0->data(), down_cast<const Int32Column*>(col0.get())->immutable_data().data());
+        ASSERT_EQ(values1->data(), down_cast<const Int32Column*>(col1.get())->immutable_data().data());
+        expr->_children.clear();
+    }
+}
+
+// if(b, b, c) over a BOOLEAN column b that views its values: the selector is written through get_data() before the
+// inputs are read, so reading b as an input sees the values the selector holds after that.
+TEST_F(VectorizedIfExprTest, ifReadsViewedSelectorAsInput) {
+    const bool old_zero_copy = config::enable_zero_copy_from_page_cache;
+    config::enable_zero_copy_from_page_cache = true;
+    DeferOp restore_zero_copy([old_zero_copy] { config::enable_zero_copy_from_page_cache = old_zero_copy; });
+
+    constexpr size_t kRows = 4096;
+    auto b_values = std::make_shared<std::vector<uint8_t>>(kRows);
+    auto c_values = std::make_shared<std::vector<uint8_t>>(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+        (*b_values)[i] = (i * 7) % 3 == 0;
+        (*c_values)[i] = i % 5 == 0;
+    }
+    // The column holds the only reference to b's values, so dropping its view frees them: a view of them taken
+    // before that is a use after free under ASAN.
+    const std::vector<uint8_t> expected_b = *b_values;
+    auto b = BooleanColumn::create();
+    b->append_numbers(ContainerResource(b_values, b_values->data(), kRows));
+    b_values.reset();
+    auto c = BooleanColumn::create();
+    c->append_numbers(ContainerResource(c_values, c_values->data(), kRows));
+    ColumnPtr b_column = std::move(b);
+    ColumnPtr c_column = std::move(c);
+
+    expr_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+    std::unique_ptr<Expr> expr(VectorizedConditionExprFactory::create_if_expr(expr_node));
+    auto cond = MockExpr(TYPE_BOOLEAN_DESC, b_column);
+    auto lhs = MockExpr(TYPE_BOOLEAN_DESC, b_column);
+    auto rhs = MockExpr(TYPE_BOOLEAN_DESC, c_column);
+    expr->_children.emplace_back(&cond);
+    expr->_children.emplace_back(&lhs);
+    expr->_children.emplace_back(&rhs);
+
+    ColumnPtr result = expr->evaluate(nullptr, nullptr);
+    ASSERT_EQ(kRows, result->size());
+    const auto data = down_cast<const BooleanColumn*>(ColumnHelper::get_data_column(result.get()))->immutable_data();
+    for (size_t i = 0; i < kRows; ++i) {
+        ASSERT_EQ(expected_b[i] ? expected_b[i] : (*c_values)[i], data[i]) << "row " << i;
+    }
+    expr->_children.clear();
 }
 
 } // namespace starrocks

@@ -427,14 +427,14 @@ static void do_SIMD_mulselector(benchmark::State& state) {
 
     const bool use_const = (scenario == kConstRandom50);
     std::vector<Container> branches(list_size);
-    std::vector<const Container*> select_list(list_size);
+    std::vector<typename SIMD_muti_selector<LT>::ImmContainer> select_list(list_size);
     std::vector<bool> is_const(list_size, use_const);
     for (int i = 0; i < list_size; ++i) {
         branches[i].resize(use_const ? 1 : kChunk);
         for (size_t r = 0; r < branches[i].size(); ++r) {
             branches[i][r] = static_cast<CppType>((i + 1) * 100000 + r);
         }
-        select_list[i] = &branches[i];
+        select_list[i] = branches[i];
     }
 
     Container dst(kChunk);

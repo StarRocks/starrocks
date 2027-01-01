@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #include "base/simd/simd_utils.h"
@@ -38,10 +39,12 @@ public:
     using Container = typename RunTimeColumnType<TYPE>::Container;
     using CppType = RunTimeCppType<TYPE>;
     using SelectVec = uint8_t*;
+    // The inputs are read only: a column's immutable_data() gives them without copying bytes it only views.
+    using ImmContainer = std::span<const CppType>;
 
     // a normal implements
     static void multi_select_if(SelectVec __restrict select_vec[], int select_vec_size, Container& dst,
-                                const Container* __restrict select_list[], int select_list_size,
+                                const ImmContainer select_list[], int select_list_size,
                                 const std::vector<bool>& then_column_is_const, const int row_sz) {
         DCHECK_GT(select_list_size, 0);
         DCHECK_EQ(select_vec_size + 1, select_list_size);
@@ -55,7 +58,7 @@ public:
 
         [[maybe_unused]] const CppType* __restrict handle_select_data[select_list_size];
         for (int i = 0; i < select_list_size; ++i) {
-            handle_select_data[i] = select_list[i]->data();
+            handle_select_data[i] = select_list[i].data();
         }
 
 #ifdef __AVX2__
@@ -472,9 +475,9 @@ public:
             }
             colIndex = j;
             if (then_column_is_const[colIndex]) {
-                dst[i] = (*select_list[colIndex])[0];
+                dst[i] = select_list[colIndex][0];
             } else {
-                dst[i] = (*select_list[colIndex])[i];
+                dst[i] = select_list[colIndex][i];
             }
         }
     }

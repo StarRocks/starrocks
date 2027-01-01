@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "base/simd/selector.h"
 #include "column/runtime_type_traits.h"
 #include "types/logical_type.h"
@@ -36,13 +38,15 @@ public:
     using Container = typename RunTimeColumnType<TYPE>::Container;
     using CppType = RunTimeCppType<TYPE>;
     using SelectVec = uint8_t*;
+    // The inputs are read only: a column's immutable_data() gives them without copying bytes it only views.
+    using ImmContainer = std::span<const CppType>;
 
     static_assert(!lt_is_date_or_datetime<TYPE> ||
                   (std::is_trivially_copyable_v<CppType> && (sizeof(CppType) == 4 || sizeof(CppType) == 8)));
 
     // select if var var
     // dst[i] = select_vec[i] ? a[i] : b[i]
-    static void select_if(SelectVec select_vec, Container& dst, const Container& a, const Container& b) {
+    static void select_if(SelectVec select_vec, Container& dst, ImmContainer a, ImmContainer b) {
         int size = dst.size();
         auto* start_dst = dst.data();
         auto* end_dst = dst.data() + size;
@@ -73,7 +77,7 @@ public:
 
     // select if const var
     // dst[i] = select_vec[i] ? a : b[i]
-    static void select_if(SelectVec select_vec, Container& dst, CppType a, const Container& b) {
+    static void select_if(SelectVec select_vec, Container& dst, CppType a, ImmContainer b) {
         int size = dst.size();
         auto* start_dst = dst.data();
         auto* end_dst = dst.data() + size;
@@ -103,7 +107,7 @@ public:
 
     // select if var const
     // dst[i] = select_vec[i] ? a[i] : b
-    static void select_if(SelectVec select_vec, Container& dst, const Container& a, const CppType b) {
+    static void select_if(SelectVec select_vec, Container& dst, ImmContainer a, const CppType b) {
         int size = dst.size();
         auto* start_dst = dst.data();
         auto* end_dst = dst.data() + size;
