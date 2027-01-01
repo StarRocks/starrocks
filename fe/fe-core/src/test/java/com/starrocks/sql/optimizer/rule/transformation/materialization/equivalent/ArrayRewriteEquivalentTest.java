@@ -14,10 +14,9 @@
 
 package com.starrocks.sql.optimizer.rule.transformation.materialization.equivalent;
 
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.type.DecimalType;
-import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -31,42 +30,42 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ArrayRewriteEquivalentTest {
     private final ArrayRewriteEquivalent equivalent = new ArrayRewriteEquivalent();
-    private final ColumnRefOperator required = new ColumnRefOperator(1, IntegerType.INT, "required", false);
-    private final ColumnRefOperator nullable = new ColumnRefOperator(2, IntegerType.INT, "nullable", true);
+    private final ColumnRefOperator required = new ColumnRefOperator(1, Type.INT, "required", false);
+    private final ColumnRefOperator nullable = new ColumnRefOperator(2, Type.INT, "nullable", true);
 
     @Test
     void rejectsMultipleArguments() {
-        assertRejected(new CallOperator(COUNT, IntegerType.BIGINT, List.of(required, nullable), null, true));
-        assertRejected(new CallOperator(MULTI_DISTINCT_COUNT, IntegerType.BIGINT, List.of(required, nullable)));
-        assertRejected(new CallOperator(MULTI_DISTINCT_SUM, IntegerType.BIGINT, List.of(required, nullable)));
+        assertRejected(new CallOperator(COUNT, Type.BIGINT, List.of(required, nullable), null, true));
+        assertRejected(new CallOperator(MULTI_DISTINCT_COUNT, Type.BIGINT, List.of(required, nullable)));
+        assertRejected(new CallOperator(MULTI_DISTINCT_SUM, Type.BIGINT, List.of(required, nullable)));
     }
 
     @Test
     void supportsNullableArgumentForDistinctCounts() {
         assertTrue(equivalent.isSupportPushDownRewrite(
-                new CallOperator(COUNT, IntegerType.BIGINT, List.of(nullable), null, true)));
+                new CallOperator(COUNT, Type.BIGINT, List.of(nullable), null, true)));
         assertTrue(equivalent.isSupportPushDownRewrite(
-                new CallOperator(MULTI_DISTINCT_COUNT, IntegerType.BIGINT, List.of(nullable))));
+                new CallOperator(MULTI_DISTINCT_COUNT, Type.BIGINT, List.of(nullable))));
         assertTrue(equivalent.isSupportPushDownRewrite(
-                new CallOperator(COUNT, IntegerType.BIGINT, List.of(required), null, true)));
+                new CallOperator(COUNT, Type.BIGINT, List.of(required), null, true)));
         assertTrue(equivalent.isSupportPushDownRewrite(
-                new CallOperator(MULTI_DISTINCT_COUNT, IntegerType.BIGINT, List.of(required))));
+                new CallOperator(MULTI_DISTINCT_COUNT, Type.BIGINT, List.of(required))));
         assertTrue(equivalent.isSupportPushDownRewrite(
-                new CallOperator(MULTI_DISTINCT_SUM, IntegerType.BIGINT, List.of(nullable))));
+                new CallOperator(MULTI_DISTINCT_SUM, Type.BIGINT, List.of(nullable))));
     }
 
     @Test
     void rejectsNullableDecimal256DistinctCounts() {
-        ColumnRefOperator decimal = new ColumnRefOperator(3, DecimalType.DEFAULT_DECIMAL256, "decimal", true);
-        assertRejected(new CallOperator(COUNT, IntegerType.BIGINT, List.of(decimal), null, true));
-        assertRejected(new CallOperator(MULTI_DISTINCT_COUNT, IntegerType.BIGINT, List.of(decimal)));
+        ColumnRefOperator decimal = new ColumnRefOperator(3, Type.DEFAULT_DECIMAL256, "decimal", true);
+        assertRejected(new CallOperator(COUNT, Type.BIGINT, List.of(decimal), null, true));
+        assertRejected(new CallOperator(MULTI_DISTINCT_COUNT, Type.BIGINT, List.of(decimal)));
     }
 
     @Test
     void supportsNonNullableDecimal256DistinctCounts() {
-        ColumnRefOperator decimal = new ColumnRefOperator(3, DecimalType.DEFAULT_DECIMAL256, "decimal", false);
+        ColumnRefOperator decimal = new ColumnRefOperator(3, Type.DEFAULT_DECIMAL256, "decimal", false);
         assertTrue(equivalent.isSupportPushDownRewrite(
-                new CallOperator(COUNT, IntegerType.BIGINT, List.of(decimal), null, true)));
+                new CallOperator(COUNT, Type.BIGINT, List.of(decimal), null, true)));
     }
 
     private void assertRejected(CallOperator call) {

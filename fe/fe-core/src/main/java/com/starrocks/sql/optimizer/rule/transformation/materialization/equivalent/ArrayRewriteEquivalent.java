@@ -140,17 +140,7 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
 
     CallOperator makeRollupAggFunc(ScalarOperator replace, CallOperator call,
                                    Function.CompareMode compareMode, String mapped) {
-<<<<<<< HEAD
-        Type newInputArgType = call.getChild(0).getType();
-        Type[] argTypes = new Type[] {new ArrayType(newInputArgType)};
-        Function replaced = Expr.getBuiltinFunction(mapped, argTypes, compareMode);
-        if (replaced == null) {
-            return null;
-        }
-        Function rollup = Expr.getBuiltinFunction(FunctionSet.ARRAY_UNIQUE_AGG, argTypes, compareMode);
-=======
         CallOperator rollup = makeArrayUniqAggFunc(replace, call, compareMode);
->>>>>>> 8bb8817 ([BugFix] Fix incorrect COUNT DISTINCT rewrite using MV arrays (#86779))
         if (rollup == null) {
             return null;
         }
@@ -176,18 +166,10 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
         return returnType.isDecimalV3() ? call.getType() : returnType;
     }
 
-<<<<<<< HEAD
-    ScalarOperator makeNoRollupAggFunc(ScalarOperator replace, CallOperator call,
-                                       Function.CompareMode compareMode, String mapped) {
-        Type newInputArgType = call.getChild(0).getType();
-        Type[] argTypes = new Type[] {new ArrayType(newInputArgType)};
-        Function replaced = Expr.getBuiltinFunction(mapped, argTypes, compareMode);
-=======
     private CallOperator finishArrayAggregate(ScalarOperator array, CallOperator call,
                                               Function.CompareMode compareMode, String mapped) {
         Type[] argTypes = {array.getType()};
-        Function replaced = ExprUtils.getBuiltinFunction(mapped, argTypes, compareMode);
->>>>>>> 8bb8817 ([BugFix] Fix incorrect COUNT DISTINCT rewrite using MV arrays (#86779))
+        Function replaced = Expr.getBuiltinFunction(mapped, argTypes, compareMode);
         if (replaced == null) {
             return null;
         }
@@ -195,7 +177,7 @@ public class ArrayRewriteEquivalent extends IAggregateRewriteEquivalent {
             // ARRAY_AGG_DISTINCT retains NULL elements, which COUNT DISTINCT excludes.
             Type elementType = call.getChild(0).getType();
             Type[] removeTypes = {array.getType(), elementType};
-            Function remove = ExprUtils.getBuiltinFunction(FunctionSet.ARRAY_REMOVE, removeTypes, compareMode);
+            Function remove = Expr.getBuiltinFunction(FunctionSet.ARRAY_REMOVE, removeTypes, compareMode);
             if (remove == null) {
                 return null;
             }
