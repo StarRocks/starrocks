@@ -1577,10 +1577,10 @@ static void run_date_or_datetime_case_when_test() {
             ASSERT_EQ(kNumRows, res->size());
 
             if (mode == 4) {
-                // evaluate_no_case only enables SIMD_muti_selector for DATE/DATETIME under __AVX2__.
+                // evaluate_no_case enables SIMD_muti_selector for DATE/DATETIME under __AVX2__ and ARM64 NEON.
                 // When active with arity <= max_simd_case_when_size (8), ConstColumn WHEN inputs are
-                // unpacked in place to kNumRows; non-AVX2 builds and arity > 8 keep size 1.
-#if defined(__AVX2__)
+                // unpacked in place to kNumRows; other builds and arity > 8 keep size 1.
+#if defined(__AVX2__) || (defined(__ARM_NEON) && defined(__aarch64__))
                 const size_t expected_const_when_size = (arity <= 8) ? kNumRows : size_t{1};
 #else
                 const size_t expected_const_when_size = size_t{1};

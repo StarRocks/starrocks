@@ -386,8 +386,8 @@ protected:
             // max case size in use SIMD CASE WHEN implements
             constexpr int max_simd_case_when_size = 8;
 
-            // optimization for no-nullable Arithmetic Type
-#if defined(__AVX2__)
+            // optimization for non-nullable Arithmetic Type (and DATE/DATETIME on AVX2 and ARM64 NEON)
+#if defined(__AVX2__) || (defined(__ARM_NEON) && defined(__aarch64__))
             constexpr bool enable_simd_mulselector = isArithmeticLT<ResultType> || lt_is_date_or_datetime<ResultType>;
 #else
             constexpr bool enable_simd_mulselector = isArithmeticLT<ResultType>;
