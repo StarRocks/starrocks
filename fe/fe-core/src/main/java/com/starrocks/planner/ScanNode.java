@@ -156,6 +156,12 @@ public abstract class ScanNode extends PlanNode {
     public void setReachLimit() {
     }
 
+    // Whether a BE has read enough rows for the limit, so that this scan delivers no more scan ranges. Only for the
+    // scans that deliver their scan ranges in rounds: the others would deliver all of them again in one more round.
+    public boolean isReachLimit() {
+        return false;
+    }
+
     /**
      * Hook for subclasses that hold external resources (scan range sources, iterators, etc.)
      * to release them when query finishes/cancels. Default no-op.

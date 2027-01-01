@@ -108,6 +108,11 @@ public class IcebergScanNode extends ScanNode {
     }
 
     @Override
+    public boolean isReachLimit() {
+        return reachLimit;
+    }
+
+    @Override
     public void clear() {
         try {
             if (icebergTable != null) {
@@ -124,6 +129,9 @@ public class IcebergScanNode extends ScanNode {
 
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
+        if (reachLimit) {
+            return List.of();
+        }
         if (tvrVersionRange.isEmpty() || scanRangeSource == null) {
             return List.of();
         }

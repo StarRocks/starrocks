@@ -1,0 +1,68 @@
+-- name: test_iceberg_limit_incremental_scan_ranges
+function: create_catalog("iceberg_limit_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_limit_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog iceberg_limit_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t1_${uuid0} (c1 bigint, p int) partition by (p);
+-- result:
+-- !result
+insert into t1_${uuid0} select generate_series, cast(generate_series div 100 as int) from table(generate_series(0, 19999));
+-- result:
+-- !result
+select count(*), count(distinct p) from t1_${uuid0};
+-- result:
+20000	200
+-- !result
+set connector_incremental_scan_ranges_size = 5;
+-- result:
+-- !result
+set query_timeout = 60;
+-- result:
+-- !result
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 50) x;
+-- result:
+50
+-- !result
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 50) x;
+-- result:
+50
+-- !result
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 50) x;
+-- result:
+50
+-- !result
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 500) x;
+-- result:
+500
+-- !result
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 500) x;
+-- result:
+500
+-- !result
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 500) x;
+-- result:
+500
+-- !result
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 5000) x;
+-- result:
+2000
+-- !result
+select count(*) from ((select c1 from t1_${uuid0} where c1 % 10 = 3 limit 50) union all (select c1 from t1_${uuid0} where c1 % 10 = 7 limit 50)) x;
+-- result:
+100
+-- !result
+CLEANUP {
+set catalog default_catalog;
+drop table if exists iceberg_limit_${uuid0}.db_${uuid0}.t1_${uuid0} force;
+drop database if exists iceberg_limit_${uuid0}.db_${uuid0} force;
+drop catalog if exists iceberg_limit_${uuid0};
+} END CLEANUP
