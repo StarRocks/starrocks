@@ -40,11 +40,7 @@
 #include <vector>
 
 #include "base/concurrency/stopwatch.hpp"
-<<<<<<< HEAD
-=======
-#include "base/failpoint/fail_point.h"
 #include "base/time/time.h"
->>>>>>> 0530bea24bb ([BugFix][RB-2928] Do not query the Kafka offsets of many partitions one by one (#74772))
 #include "base/uid_util.h"
 #include "base/utility/defer_op.h"
 #include "common/config_ingest_fwd.h"
@@ -235,25 +231,6 @@ Status KafkaDataConsumer::assign_topic_partitions(const std::map<int32_t, int64_
 // the cancellation soon after the consumption it feeds has ended.
 static constexpr int64_t CONSUME_POLL_MS_WITHOUT_STOP_AT_EOF = 100;
 
-<<<<<<< HEAD
-=======
-// Kafka errors on the routine load consumer. Network rules can make the broker unreachable or slow, but not make
-// it answer with an error code. Each point replaces what librdkafka returned with that error, and the code below
-// handles it as it handles the real one:
-// * routine_load_kafka_offset_out_of_range: consume() reports "Broker: Offset out of range" (the committed offset
-//   was deleted by retention). The task fails and the FE pauses the job; it needs a RESUME.
-// * routine_load_kafka_consume_error: consume() reports "Local: Broker transport failure". The task fails and the
-//   FE reschedules it.
-// * routine_load_kafka_get_meta_failed / routine_load_kafka_get_offset_failed: the topic metadata or the partition
-//   offset query fails, as when the broker cannot be reached in time. The FE retries on other BEs, then
-//   reschedules (or pauses a job that cannot list its partitions). For more than MAX_PARTITIONS_ONE_BY_ONE
-//   partitions the BE queries again itself, so the FE only sees the error if the offset query fails twice in a row.
-DEFINE_FAIL_POINT(routine_load_kafka_offset_out_of_range);
-DEFINE_FAIL_POINT(routine_load_kafka_consume_error);
-DEFINE_FAIL_POINT(routine_load_kafka_get_meta_failed);
-DEFINE_FAIL_POINT(routine_load_kafka_get_offset_failed);
-
->>>>>>> 0530bea24bb ([BugFix][RB-2928] Do not query the Kafka offsets of many partitions one by one (#74772))
 Status KafkaDataConsumer::group_consume(TimedBlockingQueue<RdKafka::Message*>* queue, int64_t max_running_time_ms,
                                         bool stop_at_eof) {
     DCHECK(!_k_consumer->closed());
@@ -503,7 +480,6 @@ Status KafkaDataConsumer::_query_offsets_at(int64_t position, const std::vector<
     if (const int64_t left_ms = deadline_ms - MonotonicMillis(); left_ms > 0) {
         err = rd_kafka_offsets_for_times(_k_consumer->c_ptr(), partitions, static_cast<int>(left_ms));
     }
-    FAIL_POINT_TRIGGER_EXECUTE(routine_load_kafka_get_offset_failed, { err = RD_KAFKA_RESP_ERR__TRANSPORT; });
 
     // If the query fails as a whole, librdkafka does not tell because of which partition.
     std::string failed = fmt::format("{} partitions", partition_ids.size());
