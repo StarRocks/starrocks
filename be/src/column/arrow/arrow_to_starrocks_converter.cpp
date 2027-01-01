@@ -1135,8 +1135,9 @@ Status null_converter(const arrow::Array* array, size_t array_start_idx, size_t 
         return Status::InvalidArgument(
                 fmt::format("The column ({}) must be nullable", current_column_name_or_null(ctx)));
     }
+    // null_data already starts at column_start_idx, as in the other converters.
     for (size_t i = 0; i < num_elements; i++) {
-        null_data[column_start_idx + i] = 1;
+        null_data[i] = 1;
     }
     column->append_default(num_elements);
     return {};

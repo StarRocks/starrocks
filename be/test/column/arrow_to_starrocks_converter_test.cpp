@@ -377,6 +377,30 @@ TEST_F(ArrowConverterTest, BuildArrowColumnConvertPlanMissingComplexStructChildr
     }
 }
 
+// An Arrow NullArray appended to a column that already has rows marks only the appended rows NULL.
+TEST_F(ArrowConverterTest, NullArrayAppendsAfterExistingRows) {
+    TypeDescriptor type(TYPE_BIGINT);
+    arrow::NullType null_type;
+    TypeDescriptor raw_type;
+    ConvertFuncTree plan;
+    bool need_cast = false;
+    ASSERT_STATUS_OK(build_arrow_column_convert_plan(&null_type, &type, true, &raw_type, &plan, need_cast, true));
+    auto column = ColumnHelper::create_column(type, true);
+    const size_t existing = 1000;
+    column->append_datum(Datum(int64_t(7)));
+    column->append_nulls(existing - 1);
+    const size_t appended = 10;
+    auto array = std::make_shared<arrow::NullArray>(appended);
+    Filter filter(existing + appended, 1);
+    ASSERT_STATUS_OK(
+            convert_arrow_array_to_column(&plan, appended, array.get(), column.get(), 0, existing, &filter, nullptr));
+    ASSERT_EQ(existing + appended, column->size());
+    ASSERT_FALSE(column->is_null(0));
+    for (size_t i = 1; i < column->size(); ++i) {
+        ASSERT_TRUE(column->is_null(i)) << i;
+    }
+}
+
 TEST_F(ArrowConverterTest, BuildArrowColumnConvertPlanRejectsInvalidNestedType) {
     auto arrow_type = arrow::int32();
     TypeDescriptor raw_type_desc;
