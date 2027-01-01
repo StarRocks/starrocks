@@ -37,6 +37,7 @@ ADD_BE_LIB(Types
     tdigest.cpp
     time_types.cpp
     timestamp_value.cpp
+    timestamp_tz_value.cpp
     variant.cpp
     variant_value.cpp
     geo_wkb.cpp
