@@ -256,7 +256,7 @@ public abstract class DefaultTraits extends ConnectorPartitionTraits {
         List<String> updatedPartitions = Lists.newArrayList();
         partitionInfos.forEach((partitionName, partitionInfo) -> {
             long partitionModifiedTimeMillis = partitionInfo.getModifiedTimeUnit().toMillis(
-                    partitionInfo.getModifiedTime());
+                    partitionInfo.getStatisticsModifiedTime());
 
             LocalDateTime partitionUpdateTime = LocalDateTime.ofInstant(
                     Instant.ofEpochMilli(partitionModifiedTimeMillis).plusSeconds(extraSeconds),
@@ -272,7 +272,8 @@ public abstract class DefaultTraits extends ConnectorPartitionTraits {
     public LocalDateTime getTableLastUpdateTime(int extraSeconds) {
         try {
             long lastModifiedTimeMillis = getPartitionNameWithPartitionInfo().values().stream().
-                    map(partitionInfo -> partitionInfo.getModifiedTimeUnit().toMillis(partitionInfo.getModifiedTime())).
+                    map(partitionInfo -> partitionInfo.getModifiedTimeUnit().toMillis(
+                            partitionInfo.getStatisticsModifiedTime())).
                     max(Long::compareTo).orElse(0L);
             if (lastModifiedTimeMillis != 0L) {
                 return LocalDateTime.ofInstant(Instant.ofEpochMilli(lastModifiedTimeMillis).plusSeconds(extraSeconds),

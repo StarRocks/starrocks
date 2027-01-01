@@ -25,6 +25,14 @@ public interface PartitionInfo {
         return getModifiedTime();
     }
 
+    // Modified time statistics use to decide whether the partition changed since it was analyzed: the table's last
+    // update time and the partitions updated since an analyze. Same unit as getModifiedTime(). Most connectors reuse
+    // modifiedTime; a connector whose modified time can be missing may fall back to another time here without
+    // changing MV refresh or metadata cache invalidation, which read getModifiedTime()/getVersion().
+    default long getStatisticsModifiedTime() {
+        return getModifiedTime();
+    }
+
     default TimeUnit getModifiedTimeUnit() {
         return TimeUnit.SECONDS;
     }

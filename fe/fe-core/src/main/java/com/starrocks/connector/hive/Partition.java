@@ -90,6 +90,17 @@ public class Partition implements PartitionInfo {
         return Long.parseLong(ddlTime != null ? ddlTime : "0");
     }
 
+    // transient_lastDdlTime is set by the Hive metastore server, so a partition added another way (for example
+    // straight through the AWS Glue API) can lack it. Its modified time is then 0, which statistics ignore: once the
+    // table holds older partitions that do carry the parameter, the table's last update time stays at the newest of
+    // those and every later check finds the statistics up to date, so they are never collected again. Fall back to
+    // the partition's create time so that adding a partition still counts as a table update.
+    @Override
+    public long getStatisticsModifiedTime() {
+        String ddlTime = parameters.get(TRANSIENT_LAST_DDL_TIME);
+        return ddlTime != null ? Long.parseLong(ddlTime) : createTime;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
