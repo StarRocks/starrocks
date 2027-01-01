@@ -4088,8 +4088,8 @@ TEST_F(FileReaderTest, legacy_fixed_length_decimal_ignores_min_max) {
     auto* ctx = _create_scan_context(slot_descs, file_path);
     ctx->conjunct_ctxs_by_slot.insert({slot_id, expr_ctxs});
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    ParquetUTBase::setup_conjuncts_manager(ctx->conjunct_ctxs_by_slot[slot_id], nullptr, tuple_desc,
-                                           _runtime_state, ctx);
+    ParquetUTBase::setup_conjuncts_manager(ctx->conjunct_ctxs_by_slot[slot_id], nullptr, tuple_desc, _runtime_state,
+                                           ctx);
 
     auto file_reader = _create_file_reader(file_path);
     ASSERT_OK(file_reader->init(ctx));
