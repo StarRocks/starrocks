@@ -124,6 +124,44 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Count
 - Description: Total number of times to get delta column groups (for Primary Key tables).
 
+## `deltalake_write_bytes`
+
+- Unit: Bytes
+- Type: Cumulative
+- Labels: `write_type` (`insert`)
+- Description: Total written bytes from Delta Lake write tasks (`INSERT`). This represents the total size of data files committed to the Delta Lake table. It is increased only when the commit succeeds.
+
+## `deltalake_write_duration_ms_total`
+
+- Unit: Millisecond
+- Type: Cumulative
+- Labels: `write_type` (`insert`)
+- Description: Total time that Delta Lake write tasks (`INSERT`) spend committing the written data files to the Delta log, in milliseconds. The time of each commit is added after it ends, whether it succeeded or failed.
+
+## `deltalake_write_files`
+
+- Unit: Count
+- Type: Cumulative
+- Labels: `write_type` (`insert`)
+- Description: Total number of data files committed to Delta Lake tables by write tasks (`INSERT`). It is increased only when the commit succeeds.
+
+## `deltalake_write_rows`
+
+- Unit: Rows
+- Type: Cumulative
+- Labels: `write_type` (`insert`)
+- Description: Total written rows from Delta Lake write tasks (`INSERT`). It is increased only when the commit succeeds.
+
+## `deltalake_write_total`
+
+- Unit: Count
+- Type: Cumulative
+- Labels:
+  - `status` (`success` or `failed`)
+  - `reason` (`none`, `timeout`, `oom`, `access_denied`, `conflict`, `commit_outcome_unknown`, `unknown`)
+  - `write_type` (`insert`)
+- Description: Total number of `INSERT` tasks that target Delta Lake tables. The metric is incremented by 1 after each task ends, regardless of success or failure. `conflict` means that the commit lost the race to other writers or reached the retry limit, and the data files were deleted. `commit_outcome_unknown` means that it is unknown whether the commit succeeded, and the data files were kept.
+
 ## `disk_bytes_read`
 
 - Unit: Bytes
