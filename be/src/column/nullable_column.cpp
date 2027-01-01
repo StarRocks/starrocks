@@ -413,7 +413,10 @@ void NullableColumn::put_mysql_row_buffer(MysqlRowBuffer* buf, size_t idx, bool 
     if (_has_null && null_data[idx]) {
         buf->push_null(is_binary_protocol);
     } else {
-        buf->update_field_pos();
+        // Nested values use text encoding and must not consume a binary result column's NULL bit.
+        if (is_binary_protocol) {
+            buf->update_field_pos();
+        }
         _data_column->put_mysql_row_buffer(buf, idx, is_binary_protocol);
     }
 }
