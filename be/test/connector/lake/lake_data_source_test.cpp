@@ -1042,11 +1042,25 @@ TEST_F(LakeDataSourceTest, prepare_morsel_queues_loads_per_driver_metadata) {
     EXPECT_EQ(0, pool->total_executed_tasks());
     EXPECT_EQ(0, cached());
 
+    // Below the threshold, or with it off, the split decisions read serially anyway: nothing loaded here.
+    for (int32_t threshold : {0, 7}) {
+        config::lake_tablet_num_rows_parallel_load_threshold = threshold;
+        provider.prepare_morsel_queues({}, per_driver, true);
+    }
+    config::lake_tablet_num_rows_parallel_load_threshold = 4;
+    pool->wait();
+    EXPECT_EQ(0, pool->total_executed_tasks());
+    EXPECT_EQ(0, cached());
+
     // All six tablets loaded in parallel, though each driver has two.
     provider.prepare_morsel_queues({}, per_driver, true);
     pool->wait();
     EXPECT_EQ(6, pool->total_executed_tasks());
     EXPECT_EQ(6, cached());
+    // All cached now: nothing submitted.
+    provider.prepare_morsel_queues({}, per_driver, true);
+    pool->wait();
+    EXPECT_EQ(6, pool->total_executed_tasks());
 
     // A missing version is not an error here: the split decision that needs it reports it.
     auto bad = per_driver;
