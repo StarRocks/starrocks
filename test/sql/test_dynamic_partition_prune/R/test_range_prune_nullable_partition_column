@@ -1,0 +1,29 @@
+-- name: test_range_prune_nullable_partition_column
+create table t1 (k_id int not null, k_date date null, c_int int null) duplicate key(k_id, k_date)
+partition by range(k_date) (partition p_hist values [("0000-01-01"), ("2020-01-01")), partition p_new values [("2020-01-01"), ("2030-01-01")))
+distributed by hash(k_id) buckets 2 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t1 values (1, NULL, 10), (2, NULL, 20), (3, '2019-12-31', 30), (4, '2021-01-01', 40);
+-- result:
+-- !result
+select k_id from t1 where k_date < '2020-01-01' order by k_id;
+-- result:
+3
+-- !result
+select k_id from t1 where k_date < '2020-01-01' and k_id < 7 order by k_id;
+-- result:
+3
+-- !result
+select k_id from t1 where k_date < '2020-01-01' and c_int > 0 order by k_id;
+-- result:
+3
+-- !result
+select k_id from t1 where k_date < '2020-01-01' and k_id < 7 and k_date is not null order by k_id;
+-- result:
+3
+-- !result
+select count(*) from t1 a cross join t1 b on (a.k_date < '2020-01-01') where a.k_id < 7;
+-- result:
+4
+-- !result

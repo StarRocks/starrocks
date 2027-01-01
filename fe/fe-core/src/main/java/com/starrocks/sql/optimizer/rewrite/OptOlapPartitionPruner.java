@@ -292,7 +292,7 @@ public class OptOlapPartitionPruner {
         }
 
         if (column.isAllowNull() && containsNullValue(minRange)
-                && !checkFilterNullValue(scanPredicates, logicalOlapScanOperator.getPredicate().clone())) {
+                && !remainingPredicatesRejectNullPartitionValue(scanPredicates, columnName)) {
             return null;
         }
 
@@ -477,36 +477,30 @@ public class OptOlapPartitionPruner {
         }
     }
 
-    private static boolean checkFilterNullValue(List<ScalarOperator> scanPredicates, ScalarOperator predicate) {
-        ScalarOperatorRewriter scalarRewriter = new ScalarOperatorRewriter();
-        ScalarOperator newPredicate = Utils.compoundAnd(scanPredicates);
-        boolean newPredicateFilterNulls = false;
-        boolean predicateFilterNulls = false;
-
+    // The first partition also holds the rows whose partition column is NULL. The dropped predicates are
+    // bounds on the partition column, which are NULL for those rows, so they rejected every one of them.
+    // Dropping them is only safe if the remaining predicates still reject every such row, whatever the other
+    // columns hold: with only the partition column set to NULL, they must fold to NULL or FALSE.
+    // Setting the other columns to NULL as well would let `k_id < 7` pass this check, although it keeps
+    // the NULL-partition rows whose k_id is below 7.
+    private static boolean remainingPredicatesRejectNullPartitionValue(List<ScalarOperator> scanPredicates,
+                                                                      String partitionColumnName) {
+        ScalarOperator remaining = Utils.compoundAnd(scanPredicates);
+        if (remaining == null) {
+            return false;
+        }
         BaseScalarOperatorShuttle shuttle = new BaseScalarOperatorShuttle() {
             @Override
             public ScalarOperator visitVariableReference(ColumnRefOperator variable, Void context) {
-                return ConstantOperator.createNull(variable.getType());
+                if (variable.getName().equalsIgnoreCase(partitionColumnName)) {
+                    return ConstantOperator.createNull(variable.getType());
+                }
+                return variable;
             }
         };
-
-        if (newPredicate != null) {
-            newPredicate = newPredicate.accept(shuttle, null);
-
-            ScalarOperator value = scalarRewriter.rewrite(newPredicate, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
-            if ((value.isConstantRef() && ((ConstantOperator) value).isNull()) ||
-                    value.equals(ConstantOperator.createBoolean(false))) {
-                newPredicateFilterNulls = true;
-            }
-        }
-
-        predicate = predicate.accept(shuttle, null);
-        ScalarOperator value = scalarRewriter.rewrite(predicate, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
-        if ((value.isConstantRef() && ((ConstantOperator) value).isNull())
-                || value.equals(ConstantOperator.createBoolean(false))) {
-            predicateFilterNulls = true;
-        }
-
-        return newPredicateFilterNulls == predicateFilterNulls;
+        ScalarOperator value = new ScalarOperatorRewriter().rewrite(remaining.clone().accept(shuttle, null),
+                ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
+        return (value.isConstantRef() && ((ConstantOperator) value).isNull()) ||
+                value.equals(ConstantOperator.createBoolean(false));
     }
 }
