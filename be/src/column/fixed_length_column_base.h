@@ -22,6 +22,7 @@
 #include "column/container_resource.h"
 #include "column/vectorized_fwd.h"
 #include "common/statusor.h"
+#include "gutil/compiler_util.h"
 #include "types/datum.h"
 namespace starrocks {
 
@@ -238,12 +239,12 @@ public:
 
     std::string get_name() const override;
 
+    // Callers reach this once per row through append(), so it has to stay small enough to inline:
+    // the copy out of a zero-copy resource is rare and lives out of line.
     Container& get_data() {
         // Note: not thread safe !
-        if (!_resource.empty()) {
-            auto span = _resource.span<T>();
-            _data.assign(span.begin(), span.end());
-            _resource.reset();
+        if (UNLIKELY(!_resource.empty())) {
+            _materialize_resource();
         }
         return _data;
     }
@@ -289,6 +290,9 @@ public:
     void check_or_die() const override {}
 
 protected:
+    // Copies the zero-copy resource into _data and releases it.
+    void _materialize_resource();
+
     ContainerResource _resource;
     Container _data;
 

@@ -411,6 +411,13 @@ std::string FixedLengthColumnBase<T>::get_name() const {
     }
 }
 
+template <typename T>
+ALWAYS_NOINLINE void FixedLengthColumnBase<T>::_materialize_resource() {
+    auto span = _resource.span<T>();
+    _data.assign(span.begin(), span.end());
+    _resource.reset();
+}
+
 template class FixedLengthColumnBase<uint8_t>;
 template class FixedLengthColumnBase<uint16_t>;
 template class FixedLengthColumnBase<uint32_t>;
