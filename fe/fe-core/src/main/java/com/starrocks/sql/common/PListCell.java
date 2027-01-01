@@ -31,12 +31,6 @@ import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.hive.HiveMetaClient;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.sql.ast.PartitionValue;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.ast.expression.LiteralExpr;
-import com.starrocks.type.PrimitiveType;
-import com.starrocks.type.Type;
->>>>>>> d8a9429 ([BugFix] Fix wrong results and refresh failures of partially stale partitioned MVs (#89258))
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
@@ -137,12 +131,8 @@ public final class PListCell extends PCell implements Comparable<PListCell> {
                     String.format("item size %s is not equal to columns size %s", item.size(), columns.size()));
             List<LiteralExpr> literalExprs = Lists.newArrayList();
             for (int i = 0; i < item.size(); i++) {
-<<<<<<< HEAD
-                literalExprs.add(LiteralExpr.create(item.get(i), columns.get(i).getType()));
-=======
                 // the null partition is stored as a placeholder string, PartitionValue turns it back into NULL
                 literalExprs.add(new PartitionValue(item.get(i)).getValue(columns.get(i).getType()));
->>>>>>> d8a9429 ([BugFix] Fix wrong results and refresh failures of partially stale partitioned MVs (#89258))
             }
             partitionKeys.add(new PartitionKey(literalExprs, types));
         }
