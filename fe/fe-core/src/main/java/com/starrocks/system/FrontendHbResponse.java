@@ -65,6 +65,10 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
     // predates the rebuild (it does not report it).
     @SerializedName("rebuildsLakeIndexPayload")
     private boolean rebuildsLakeIndexPayload;
+    // Whether the FE replays an mv adopting the base tables of a redefined connector view, see
+    // MaterializedView#replaceBaseTableInfos; false for an FE that predates it (it does not report it).
+    @SerializedName("adoptsRedefinedMvBaseTables")
+    private boolean adoptsRedefinedMvBaseTables;
 
     private float heapUsedPercent;
     // The heap_memory_ratio metric of the FE; unknown if the FE does not report it. Not persisted, like
@@ -155,6 +159,14 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
         this.rebuildsLakeIndexPayload = rebuildsLakeIndexPayload;
     }
 
+    public boolean adoptsRedefinedMvBaseTables() {
+        return adoptsRedefinedMvBaseTables;
+    }
+
+    public void setAdoptsRedefinedMvBaseTables(boolean adoptsRedefinedMvBaseTables) {
+        this.adoptsRedefinedMvBaseTables = adoptsRedefinedMvBaseTables;
+    }
+
 
 
     @Override
@@ -168,6 +180,7 @@ public class FrontendHbResponse extends HeartbeatResponse implements Writable {
         sb.append(", feStartTime: ").append(TimeUtils.longToTimeString(feStartTime));
         sb.append(", feVersion: ").append(feVersion);
         sb.append(", rebuildsLakeIndexPayload: ").append(rebuildsLakeIndexPayload);
+        sb.append(", adoptsRedefinedMvBaseTables: ").append(adoptsRedefinedMvBaseTables);
         return sb.toString();
     }
 

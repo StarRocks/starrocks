@@ -468,6 +468,7 @@ public class HeartbeatMgr extends LeaderDaemon {
                             MachineInfo.getInstance().getMacAddress());
                     response.setHeapMemoryRatio(ProcessMemoryStats.getInstance().getHeapMemoryUsedPercent());
                     response.setRebuildsLakeIndexPayload(true);
+                    response.setAdoptsRedefinedMvBaseTables(true);
                     return response;
                 } else {
                     return new FrontendHbResponse(fe.getNodeName(), "not ready");
@@ -495,6 +496,7 @@ public class HeartbeatMgr extends LeaderDaemon {
                             result.getCpuCores(), result.getMacAddress());
                     response.setHeapMemoryRatio(result.getHeapMemoryRatio());
                     response.setRebuildsLakeIndexPayload(result.rebuildsLakeIndexPayload());
+                    response.setAdoptsRedefinedMvBaseTables(result.adoptsRedefinedMvBaseTables());
                     return response;
                 }
             } catch (Exception e) {
