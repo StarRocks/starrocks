@@ -102,6 +102,9 @@ public class DeltaLakeScanNode extends ScanNode {
 
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
+        if (reachLimit) {
+            return List.of();
+        }
         if (maxScanRangeLength == 0) {
             return scanRangeSource.getAllOutputs();
         }
@@ -118,6 +121,15 @@ public class DeltaLakeScanNode extends ScanNode {
         reachLimit = true;
     }
 
+<<<<<<< HEAD
+=======
+    @Override
+    public boolean isReachLimit() {
+        return reachLimit;
+    }
+
+    // On query end; a retry uses prepareRetry(), which keeps the captured state.
+>>>>>>> 823c6c7532e ([BugFix][RB-2255] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#76037))
     @Override
     public void clear() {
         try {

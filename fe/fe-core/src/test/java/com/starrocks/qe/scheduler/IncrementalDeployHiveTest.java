@@ -14,6 +14,12 @@
 
 package com.starrocks.qe.scheduler;
 
+<<<<<<< HEAD
+=======
+import com.starrocks.common.StarRocksException;
+import com.starrocks.proto.PExecPlanFragmentResult;
+import com.starrocks.proto.StatusPB;
+>>>>>>> 823c6c7532e ([BugFix][RB-2255] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#76037))
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
 import com.starrocks.qe.scheduler.slot.DeployState;
@@ -32,6 +38,15 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+<<<<<<< HEAD
+=======
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+>>>>>>> 823c6c7532e ([BugFix][RB-2255] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#76037))
 
 public class IncrementalDeployHiveTest extends SchedulerConnectorTestBase {
 
@@ -54,6 +69,141 @@ public class IncrementalDeployHiveTest extends SchedulerConnectorTestBase {
         }
     }
 
+<<<<<<< HEAD
+=======
+    // Deploys the query, then lets the background threads deliver its files in rounds, until one of the rounds fails.
+    private DefaultCoordinator runUntilARoundFails() throws Exception {
+        connectContext.getSessionVariable().setEnableConnectorIncrementalScanRanges(true);
+        connectContext.getSessionVariable().setConnectorIncrementalScanRangeNumber(20);
+        connectContext.getSessionVariable().setEnablePhasedScheduler(false);
+        DefaultCoordinator coordinator = getScheduler("select * from hive0.file_split_db.file_split_tbl");
+        coordinator.execWithQueryDeployExecutor(connectContext);
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> !coordinator.getExecStatus().ok());
+        return coordinator;
+    }
+
+    // A BE that dies after the first round fails the query in a way that StmtExecutor retries, as in the first round.
+    @Test
+    public void testRpcFailureOfALaterRoundIsRetryable() throws Exception {
+        setBackendService(address -> new MockPBackendService() {
+            @Override
+            public Future<PExecPlanFragmentResult> execPlanFragmentAsync(PExecPlanFragmentRequest request) {
+                TExecPlanFragmentParams params = new TExecPlanFragmentParams();
+                try {
+                    request.getRequest(params);
+                } catch (TException e) {
+                    throw new RuntimeException(e);
+                }
+                // only the first round has the plan
+                if (!params.isSetFragment()) {
+                    throw new RuntimeException("connection refused");
+                }
+                return super.execPlanFragmentAsync(request);
+            }
+        });
+        try {
+            DefaultCoordinator coordinator = runUntilARoundFails();
+            Assertions.assertEquals(TStatusCode.THRIFT_RPC_ERROR, coordinator.getExecStatus().getErrorCode());
+            Assertions.assertThrows(RpcException.class, coordinator::getNext);
+        } finally {
+            for (long backendId = 10001; backendId <= 10003; backendId++) {
+                SimpleScheduler.removeFromBlocklist(backendId);
+            }
+        }
+    }
+
+    // Without memory to list the files, the query fails at once. It must not wait for more files until it times out.
+    @Test
+    public void testAnErrorInALaterRoundFailsTheQuery() throws Exception {
+        setBackendService(address -> new MockPBackendService());
+        AtomicInteger rounds = new AtomicInteger();
+        new MockUp<HDFSBackendSelector>() {
+            @Mock
+            public void computeScanRangeAssignment(Invocation invocation) throws StarRocksException {
+                if (rounds.incrementAndGet() > 1) {
+                    throw new OutOfMemoryError("no memory to list the files");
+                }
+                invocation.proceed();
+            }
+        };
+        DefaultCoordinator coordinator = runUntilARoundFails();
+        Assertions.assertTrue(coordinator.getExecStatus().isCancelled());
+        Assertions.assertTrue(coordinator.getExecStatus().getErrorMsg().contains("no memory to list the files"));
+        Assertions.assertThrows(StarRocksException.class, coordinator::getNext);
+    }
+
+    private static List<TScanRangeParams> scanRangesOf(TExecPlanFragmentParams request) {
+        List<TScanRangeParams> scanRanges = new ArrayList<>();
+        request.params.getPer_node_scan_ranges().values().forEach(scanRanges::addAll);
+        request.params.getNode_to_per_driver_seq_scan_ranges().values()
+                .forEach(perDriver -> perDriver.values().forEach(scanRanges::addAll));
+        return scanRanges;
+    }
+
+    // When a BE reports that a scan has reached its limit, one more round tells every instance that no more files come.
+    // Without it the instances that have read all their files wait until the query times out.
+    private void checkInstancesAreToldToStopAtLimit(boolean phasedScheduler) throws Exception {
+        connectContext.getSessionVariable().setEnableConnectorIncrementalScanRanges(true);
+        connectContext.getSessionVariable().setConnectorIncrementalScanRangeNumber(5);
+        connectContext.getSessionVariable().setEnablePhasedScheduler(phasedScheduler);
+
+        Map<TUniqueId, List<TExecPlanFragmentParams>> requests = new ConcurrentHashMap<>();
+        setBackendService(address -> new MockPBackendService() {
+            @Override
+            public Future<PExecPlanFragmentResult> execPlanFragmentAsync(PExecPlanFragmentRequest request) {
+                TExecPlanFragmentParams params = new TExecPlanFragmentParams();
+                try {
+                    request.getRequest(params);
+                } catch (TException e) {
+                    throw new RuntimeException(e);
+                }
+                if (!scanRangesOf(params).isEmpty()) {
+                    requests.computeIfAbsent(params.params.getFragment_instance_id(),
+                            k -> new CopyOnWriteArrayList<>()).add(params);
+                }
+                PExecPlanFragmentResult result = new PExecPlanFragmentResult();
+                result.status = new StatusPB();
+                result.status.statusCode = 0;
+                // The BE can report the limit only in the response to a later round, which has no plan.
+                if (!params.isSetFragment()) {
+                    result.closedScanNodes = new ArrayList<>(params.params.getPer_node_scan_ranges().keySet());
+                }
+                return CompletableFuture.completedFuture(result);
+            }
+        });
+
+        startScheduling("select * from hive0.file_split_db.file_split_tbl limit 10");
+
+        Assertions.assertEquals(3, requests.size());
+        for (List<TExecPlanFragmentParams> rounds : requests.values()) {
+            // the deployment, the round whose response reports the limit, and the round that ends the delivery
+            Assertions.assertEquals(3, rounds.size());
+            for (int i = 0; i < 2; i++) {
+                List<TScanRangeParams> scanRanges = scanRangesOf(rounds.get(i));
+                Assertions.assertTrue(scanRanges.get(scanRanges.size() - 1).isHas_more());
+            }
+            for (TScanRangeParams scanRange : scanRangesOf(rounds.get(2))) {
+                Assertions.assertTrue(scanRange.isEmpty(), "the last round must not have files");
+                Assertions.assertFalse(scanRange.isHas_more());
+            }
+        }
+    }
+
+    @Test
+    public void testInstancesAreToldToStopAtLimit() throws Exception {
+        checkInstancesAreToldToStopAtLimit(false);
+    }
+
+    @Test
+    public void testInstancesAreToldToStopAtLimitWithPhasedScheduler() throws Exception {
+        try {
+            checkInstancesAreToldToStopAtLimit(true);
+        } finally {
+            connectContext.getSessionVariable().setEnablePhasedScheduler(false);
+        }
+    }
+
+>>>>>>> 823c6c7532e ([BugFix][RB-2255] Fix connector LIMIT queries hanging until query_timeout with incremental scan ranges (#76037))
     public void runSchedule() throws Exception {
         String sql = "select * from hive0.file_split_db.file_split_tbl";
         List<TExecPlanFragmentParams> requests = new ArrayList<>();

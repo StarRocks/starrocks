@@ -140,6 +140,11 @@ public class IcebergScanNode extends ScanNode {
     }
 
     @Override
+    public boolean isReachLimit() {
+        return reachLimit;
+    }
+
+    @Override
     public void addRuntimeFilterSummary(PScanRuntimeFilterSummary summary) {
         IcebergConnectorScanRangeSource source = scanRangeSource;
         if (source != null) {
@@ -176,6 +181,9 @@ public class IcebergScanNode extends ScanNode {
 
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
+        if (reachLimit) {
+            return List.of();
+        }
         if (tvrVersionRange.isEmpty() || scanRangeSource == null) {
             return List.of();
         }
