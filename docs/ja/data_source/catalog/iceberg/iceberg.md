@@ -175,6 +175,9 @@ Iceberg REST カタログのデータアクセス管理の詳細な手順につ�
 - `native` (デフォルト): StarRocks 組み込みのデータアクセス制御システムを使用します。
 - `allowall`: すべてのデータアクセスチェックをカタログ自体に委譲します。
 - `ranger`: データアクセスチェックを Apache Ranger に委譲します。
+- `extension`: [FE 静的拡張機能](../../../administration/management/extensions.md) が
+  `AccessControllerFactory` を通じてアクセスコントローラーを提供します。
+  すべての FE に同じ拡張機能をインストールしてください。
 
 #### MetastoreParams
 

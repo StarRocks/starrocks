@@ -175,6 +175,8 @@ Iceberg catalog 的描述。此参数是可选的。
 - `native`（默认）：使用 StarRocks 内置的数据访问控制系统。
 - `allowall`：所有数据访问检查均委托给 Catalog 本身处理。
 - `ranger`：数据访问检查委托给 Apache Ranger 处理。
+- `extension`：[FE 静态扩展](../../../administration/management/extensions.md)通过 `AccessControllerFactory`
+  提供访问控制器。必须在所有 FE 节点上安装相同的扩展。
 
 #### MetastoreParams
 

@@ -179,6 +179,8 @@ The data access control policy. Valid values:
 - `native` (Default): The StarRocks built-in data access control system is used.
 - `allowall`: All data access checks are delegated to the Catalog itself.
 - `ranger`: Data access checks are delegated to Apache Ranger.
+- `extension`: A [static FE extension](../../../administration/management/extensions.md) provides the access
+  controller through an `AccessControllerFactory`. Install the same extension on every FE.
 
 #### MetastoreParams
 

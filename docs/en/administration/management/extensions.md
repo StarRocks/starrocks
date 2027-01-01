@@ -73,6 +73,60 @@ public class MultiWarehouseExtension implements StarRocksExtension {
 
 ```
 
+### External catalog access control
+
+To provide custom access control for an external catalog, register an `AccessControllerFactory` capability:
+
+```java
+@SRModule(name = "custom_access_control")
+public class CustomAccessControlExtension implements StarRocksExtension {
+    @Override
+    public void onLoad(ExtensionContext ctx) {
+        ctx.register(AccessControllerFactory.class,
+                connectorContext -> new CustomAccessController(connectorContext));
+    }
+}
+
+class CustomAccessController extends ExternalAccessController {
+    CustomAccessController(ConnectorContext context) {
+    }
+}
+```
+
+Install the same static extension on every FE before setting `catalog.access.control` to `extension`.
+When a follower FE replays `ALTER CATALOG` for a catalog it has already initialized, it calls the factory
+to replace the access controller using the updated catalog properties.
+
+Catalog initialization fails if the extension has not registered an `AccessControllerFactory` or if the factory
+returns `null`.
+
+#### Select a controller from catalog properties
+
+A static extension registers one factory capability per FE. To select a controller for each catalog, use a custom
+catalog property. The factory receives the complete property map through `ConnectorContext`.
+
+```sql
+CREATE EXTERNAL CATALOG external_catalog
+PROPERTIES (
+    "type" = "iceberg",
+    "iceberg.catalog.type" = "hive",
+    "hive.metastore.uris" = "thrift://metastore.example.com:9083",
+    "catalog.access.control" = "extension",
+    "extension.access.control.type" = "example-a"
+);
+```
+
+```java
+ctx.register(AccessControllerFactory.class, connectorContext -> {
+    String type = connectorContext.getProperties().get("extension.access.control.type");
+    return switch (type) {
+        case "example-a" -> new ExampleAAccessController(connectorContext);
+        case "example-b" -> new ExampleBAccessController(connectorContext);
+        default -> throw new IllegalArgumentException("Unknown extension access-control type: " + type);
+    };
+});
+```
+
 ### Logs
 
 After building the extension, place the `${your_extension_name}-ext.jar` file into the `Config.ext_dir` directory (default is `FE/lib`), and then restart the FE.

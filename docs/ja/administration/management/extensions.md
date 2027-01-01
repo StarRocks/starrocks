@@ -73,6 +73,61 @@ public class MultiWarehouseExtension implements StarRocksExtension {
 
 ```
 
+### 外部カタログのアクセス制御
+
+外部カタログにカスタムアクセス制御を提供するには、`AccessControllerFactory` ケイパビリティを登録します。
+
+```java
+@SRModule(name = "custom_access_control")
+public class CustomAccessControlExtension implements StarRocksExtension {
+    @Override
+    public void onLoad(ExtensionContext ctx) {
+        ctx.register(AccessControllerFactory.class,
+                connectorContext -> new CustomAccessController(connectorContext));
+    }
+}
+
+class CustomAccessController extends ExternalAccessController {
+    CustomAccessController(ConnectorContext context) {
+    }
+}
+```
+
+`catalog.access.control` を `extension` に設定する前に、すべての FE に同じ静的拡張機能をインストールしてください。
+フォロワー FE は、初期化済みのカタログに対して `ALTER CATALOG` を再生するときにファクトリーを呼び出し、
+更新後のカタログプロパティを使ってアクセスコントローラーを置き換えます。
+
+拡張機能が `AccessControllerFactory` を登録していない場合や、ファクトリーが `null` を返した場合は、
+カタログの初期化に失敗します。
+
+#### カタログプロパティでコントローラーを選択する
+
+静的拡張機能は FE ごとに 1 つのファクトリーケイパビリティを登録します。カタログごとにコントローラーを
+選択するには、カスタムカタログプロパティを使用します。ファクトリーは `ConnectorContext` を通じて完全な
+プロパティマップを受け取ります。
+
+```sql
+CREATE EXTERNAL CATALOG external_catalog
+PROPERTIES (
+    "type" = "iceberg",
+    "iceberg.catalog.type" = "hive",
+    "hive.metastore.uris" = "thrift://metastore.example.com:9083",
+    "catalog.access.control" = "extension",
+    "extension.access.control.type" = "example-a"
+);
+```
+
+```java
+ctx.register(AccessControllerFactory.class, connectorContext -> {
+    String type = connectorContext.getProperties().get("extension.access.control.type");
+    return switch (type) {
+        case "example-a" -> new ExampleAAccessController(connectorContext);
+        case "example-b" -> new ExampleBAccessController(connectorContext);
+        default -> throw new IllegalArgumentException("Unknown extension access-control type: " + type);
+    };
+});
+```
+
 ### ログ
 
 拡張機能をビルドした後、`${your_extension_name}-ext.jar` ファイルを `Config.ext_dir` ディレクトリ（デフォルトは `FE/lib`）に配置し、FE を再起動します。
