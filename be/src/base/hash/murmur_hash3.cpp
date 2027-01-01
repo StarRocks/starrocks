@@ -7,7 +7,9 @@
 // compile and run any of them on any platform, but your performance with the
 // non-native version will be less than optimal.
 
-#include "murmur_hash3.h"
+#include "base/hash/murmur_hash3.h"
+
+#include "base/hash/unaligned_access.h"
 
 //-----------------------------------------------------------------------------
 // Platform-specific functions and macros
@@ -420,10 +422,8 @@ void murmur_hash3_x64_64(const void* key, const int len, const uint64_t seed, vo
     //----------
     // body
 
-    const auto* blocks = (const uint64_t*)(data);
-
     for (int i = 0; i < nblocks; i++) {
-        uint64_t k1 = getblock64(blocks, i);
+        uint64_t k1 = starrocks::unaligned_load<uint64_t>(data + i * sizeof(uint64_t));
 
         k1 *= c1;
         k1 = ROTL64(k1, 31);
