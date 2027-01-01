@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 
@@ -6322,6 +6323,51 @@ TEST_F(FileReaderTest, test_lookup_row_ids_reads_only_requested_rows) {
             EXPECT_EQ(static_cast<int64_t>(positions.size()), g_hdfs_stats.raw_rows_read - raw_rows_before);
         }
         EXPECT_EQ(param.use_page_cache, g_hdfs_stats.page_cache_read_counter > cache_hits_before);
+    }
+}
+
+// An empty row group has no data page and its offsets start from 0. It must not become a split task, whose range would
+// select the row group at the head of the file again.
+TEST_F(FileReaderTest, TestSplitTasksWithEmptyRowGroup) {
+    std::vector<int32_t> expected(40);
+    std::iota(expected.begin(), expected.end(), 0);
+
+    for (const std::string position : {"head", "middle", "tail"}) {
+        SCOPED_TRACE(position);
+        const std::string path = "./be/test/formats/parquet/test_data/empty_row_group_" + position + ".parquet";
+        Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+
+        auto* ctx = _create_scan_context(slot_descs, path);
+        ctx->format_scan_context.options.enable_split_tasks = true;
+        // one split task per row group
+        ctx->format_scan_context.options.connector_max_split_size = 1;
+        auto file_reader = _create_file_reader(path);
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+        const auto& split_tasks = ctx->format_scan_context.split.split_tasks;
+        EXPECT_EQ(4, split_tasks.size());
+
+        std::vector<int32_t> actual;
+        for (const auto& split_task : split_tasks) {
+            auto* split_ctx = _create_scan_context(slot_descs, path);
+            split_ctx->format_scan_context.options.enable_split_tasks = true;
+            split_ctx->format_scan_context.split_context = split_task.get();
+            split_ctx->format_scan_context.scan_range_offset = split_task->start_offset;
+            split_ctx->format_scan_context.scan_range_length = split_task->end_offset - split_task->start_offset;
+            auto split_reader = _create_file_reader(path);
+            ASSERT_OK(split_reader->init(&split_ctx->format_scan_context));
+            while (true) {
+                auto chunk = std::make_shared<Chunk>();
+                chunk->append_column(ColumnHelper::create_column(TYPE_INT_DESC, true), 0);
+                Status status = split_reader->get_next(&chunk);
+                if (status.is_end_of_file()) break;
+                ASSERT_OK(status);
+                for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                    actual.push_back(chunk->get_column_by_slot_id(0)->get(i).get_int32());
+                }
+            }
+        }
+        std::sort(actual.begin(), actual.end());
+        EXPECT_EQ(expected, actual);
     }
 }
 
