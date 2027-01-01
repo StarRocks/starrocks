@@ -50,6 +50,8 @@
 #include "connector/lake/lake_global_late_materialization_context.h"
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
 #include "exec_primitive/runtime_filter/runtime_filter_probe.h"
+#include "exprs/expr_executor.h"
+#include "exprs/expr_factory.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
 #include "fs/remote_read_context.h"
@@ -1053,6 +1055,79 @@ TEST_F(LakeDataSourceTest, prepare_morsel_queues_loads_per_driver_metadata) {
     provider.prepare_morsel_queues({}, bad, true);
     pool->wait();
     EXPECT_EQ(5, cached());
+
+    // Dynamic partition pruning: with the conjunct p = 3, the tablets of partition [1, 2] are scanned by no driver, so
+    // their metadata is not loaded. Tablets 0, 2 and 4 are in [1, 2], 1, 3 and 5 in [2, 4].
+    TDescriptorTableBuilder desc_builder;
+    TTupleDescriptorBuilder tuple_builder;
+    tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                   .type(LogicalType::TYPE_INT)
+                                   .column_name("p")
+                                   .column_pos(0)
+                                   .nullable(false)
+                                   .build());
+    tuple_builder.build(&desc_builder);
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(runtime_state.get(), runtime_state->obj_pool(), desc_builder.desc_tbl(), &desc_tbl,
+                                    config::vector_chunk_size));
+    runtime_state->set_desc_tbl(desc_tbl);
+    auto* tuple = desc_tbl->get_tuple_descriptor(0);
+    ASSERT_NE(nullptr, tuple);
+    TExpr predicate;
+    {
+        TExprNode eq;
+        eq.__set_node_type(TExprNodeType::BINARY_PRED);
+        eq.__set_opcode(TExprOpcode::EQ);
+        eq.__set_child_type(TPrimitiveType::INT);
+        eq.__set_type(TYPE_BOOLEAN_DESC.to_thrift());
+        eq.__set_num_children(2);
+        TExprNode slot;
+        slot.__set_node_type(TExprNodeType::SLOT_REF);
+        slot.__set_type(TYPE_INT_DESC.to_thrift());
+        slot.__set_num_children(0);
+        TSlotRef slot_ref;
+        slot_ref.__set_tuple_id(tuple->id());
+        slot_ref.__set_slot_id(tuple->slots()[0]->id());
+        slot.__set_slot_ref(slot_ref);
+        TExprNode literal;
+        literal.__set_node_type(TExprNodeType::INT_LITERAL);
+        literal.__set_type(TYPE_INT_DESC.to_thrift());
+        literal.__set_num_children(0);
+        TIntLiteral int_literal;
+        int_literal.__set_value(3);
+        literal.__set_int_literal(int_literal);
+        predicate.nodes = {eq, slot, literal};
+    }
+    ExprContext* predicate_ctx = nullptr;
+    ASSERT_OK(ExprFactory::create_expr_tree(runtime_state->obj_pool(), predicate, &predicate_ctx, runtime_state.get()));
+    std::vector<ExprContext*> predicate_ctxs{predicate_ctx};
+    ASSERT_OK(ExprExecutor::prepare(predicate_ctxs, runtime_state.get()));
+    ASSERT_OK(ExprExecutor::open(predicate_ctxs, runtime_state.get()));
+    DeferOp close_predicate([&]() {
+        provider._partition_conjunct_ctxs.clear();
+        ExprExecutor::close(predicate_ctxs, runtime_state.get());
+    });
+    provider._partition_conjunct_ctxs = predicate_ctxs;
+
+    auto partitioned = per_driver;
+    for (auto& [driver, ranges] : partitioned) {
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            TKeyRange range;
+            range.__set_column_type(TPrimitiveType::INT);
+            range.__set_column_name("p");
+            range.__set_begin_key(i == 0 ? 1 : 2);
+            range.__set_end_key(i == 0 ? 2 : 4);
+            ranges[i].scan_range.internal_scan_range.__set_partition_column_ranges({range});
+        }
+    }
+    _tablet_mgr->prune_metacache();
+    provider.prepare_morsel_queues({}, partitioned, true);
+    pool->wait();
+    for (size_t i = 0; i < raw.size(); ++i) {
+        auto key = lake::MetacacheKey::tablet_metadata(
+                _tablet_mgr->tablet_metadata_location(raw[i]->id(), raw[i]->version()));
+        EXPECT_EQ(i % 2 == 1, _tablet_mgr->metacache()->lookup_tablet_metadata(key, false) != nullptr) << i;
+    }
 }
 
 TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate) {
