@@ -36,6 +36,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <cstring>
 #include <random>
 
 #include "common/logging.h"
@@ -194,6 +196,182 @@ TEST_F(TDigestTest, MergeTest) {
     digest2.add(std::vector<const TDigest*>{&digest1});
 }
 
+<<<<<<< HEAD:be/test/util/tdigest_test.cpp
+=======
+TEST_F(TDigestTest, RepeatedUnprocessedMergesAndSerialization) {
+    TDigest merged(1000);
+    TDigest direct(1000);
+    // Cross the unprocessed limit twice, leaving both processed and unprocessed centroids.
+    for (int i = 0; i < 20001; ++i) {
+        const Value value = (i * 7919) % 100003;
+        const Weight weight = i % 3 + 1;
+        TDigest input;
+        input.add(value, weight);
+        merged.merge(&input);
+        direct.add(value, weight);
+    }
+    ASSERT_FALSE(merged.processed().empty());
+    ASSERT_FALSE(merged.unprocessed().empty());
+    EXPECT_EQ(direct.totalWeight(), merged.totalWeight());
+
+    std::vector<uint8_t> bytes(merged.serialize_size());
+    merged.serialize(bytes.data());
+    TDigest restored(Slice(bytes.data(), bytes.size()));
+    EXPECT_EQ(merged.totalWeight(), restored.totalWeight());
+    for (Value q : {0.0f, 0.1f, 0.5f, 0.9f, 1.0f}) {
+        EXPECT_FLOAT_EQ(direct.quantile(q), merged.quantile(q));
+        EXPECT_FLOAT_EQ(direct.quantile(q), restored.quantile(q));
+    }
+    for (Value x : {0.0f, 10000.0f, 50000.0f, 90000.0f, 100003.0f}) {
+        EXPECT_FLOAT_EQ(direct.cdf(x), merged.cdf(x));
+        EXPECT_FLOAT_EQ(direct.cdf(x), restored.cdf(x));
+    }
+}
+
+TEST_F(TDigestTest, UnprocessedMergePreservesProcessedQueries) {
+    TDigest digest(1000);
+    for (Value value : {0.0f, 10.0f, 20.0f}) {
+        digest.add(value);
+    }
+    digest.compress();
+    const Value median = digest.quantileProcessed(0.5);
+    const Value cdf = digest.cdfProcessed(10);
+
+    TDigest input;
+    input.add(30);
+    input.add(40);
+    digest.merge(&input);
+    EXPECT_FLOAT_EQ(median, digest.quantileProcessed(0.5));
+    EXPECT_FLOAT_EQ(cdf, digest.cdfProcessed(10));
+    EXPECT_EQ(5, digest.totalWeight());
+    EXPECT_FLOAT_EQ(20, digest.quantile(0.5));
+
+    TDigest empty;
+    digest.merge(&empty);
+    EXPECT_FLOAT_EQ(20, digest.quantileProcessed(0.5));
+    EXPECT_EQ(5, digest.totalWeight());
+}
+
+TEST_F(TDigestTest, MixedProcessedAndUnprocessedMerges) {
+    std::vector<TDigest> inputs(3);
+    inputs[0].add(10);
+    inputs[0].compress();
+    inputs[1].add(20);
+    inputs[1].add(30);
+    inputs[2].add(40);
+    inputs[2].compress();
+    inputs[2].add(50);
+
+    TDigest merged;
+    TDigest batched;
+    for (const auto& input : inputs) {
+        merged.merge(&input);
+        batched.add(std::vector<const TDigest*>{&input});
+        EXPECT_EQ(batched.totalWeight(), merged.totalWeight());
+        EXPECT_FLOAT_EQ(batched.quantileProcessed(0.5), merged.quantileProcessed(0.5));
+        EXPECT_FLOAT_EQ(batched.cdfProcessed(25), merged.cdfProcessed(25));
+    }
+    EXPECT_EQ(5, merged.totalWeight());
+    for (Value q : {0.0f, 0.1f, 0.5f, 0.9f, 1.0f}) {
+        EXPECT_FLOAT_EQ(batched.quantile(q), merged.quantile(q));
+    }
+}
+
+// Every byte of serialize_size() is written: the result does not depend on what the buffer held before.
+TEST_F(TDigestTest, SerializeWritesEveryByte) {
+    TDigest digest(100);
+    for (int i = 0; i < 50; ++i) {
+        digest.add(static_cast<Value>(i));
+    }
+    for (bool processed : {false, true}) {
+        if (processed) {
+            digest.compress();
+        }
+        std::vector<uint8_t> zeros(digest.serialize_size(), 0);
+        std::vector<uint8_t> garbage(digest.serialize_size(), 0xAB);
+        EXPECT_EQ(digest.serialize_size(), digest.serialize(zeros.data()));
+        EXPECT_EQ(digest.serialize_size(), digest.serialize(garbage.data()));
+        EXPECT_EQ(zeros, garbage) << "processed=" << processed;
+    }
+}
+
+static std::vector<uint8_t> serialize_digest(const TDigest& digest) {
+    std::vector<uint8_t> bytes(digest.serialize_size());
+    digest.serialize(bytes.data());
+    return bytes;
+}
+
+TEST_F(TDigestTest, QuantileStaysInBoundsWhenWeightsDisagree) {
+    TDigest digest(1000);
+    for (int i = 1; i <= 10; ++i) {
+        digest.add(static_cast<Value>(i));
+    }
+    digest.compress();
+    const std::vector<uint8_t> bytes = serialize_digest(digest);
+    const size_t processed_weight_offset = 3 * sizeof(Value) + 2 * sizeof(Index);
+
+    const auto quantile_with_weight = [&](Value weight) {
+        std::vector<uint8_t> corrupted = bytes;
+        memcpy(corrupted.data() + processed_weight_offset, &weight, sizeof(weight));
+        TDigest restored;
+        EXPECT_TRUE(restored.deserialize(reinterpret_cast<const char*>(corrupted.data()), corrupted.size()));
+        return restored.quantile(0.5);
+    };
+    EXPECT_FLOAT_EQ(5.5, quantile_with_weight(10));
+    EXPECT_FLOAT_EQ(10, quantile_with_weight(1e9));
+    EXPECT_FLOAT_EQ(1, quantile_with_weight(NAN));
+}
+
+TEST_F(TDigestTest, UnprocessedMergeSerializesLikeBatchedAdd) {
+    // Merging an empty digest into a fresh one must still initialize cumulative weights.
+    {
+        TDigest merged;
+        TDigest batched;
+        TDigest empty;
+        merged.merge(&empty);
+        batched.add(std::vector<const TDigest*>{&empty});
+        EXPECT_EQ(batched.serialize_size(), merged.serialize_size());
+        EXPECT_EQ(serialize_digest(batched), serialize_digest(merged));
+    }
+
+    std::vector<TDigest> inputs(4);
+    inputs[0].add(10);
+    inputs[1].add(20);
+    inputs[1].add(30);
+    inputs[2].add(40);
+    inputs[2].compress();
+    inputs[2].add(50);
+    inputs[3].add(60);
+
+    TDigest merged;
+    TDigest batched;
+    for (const auto& input : inputs) {
+        merged.merge(&input);
+        batched.add(std::vector<const TDigest*>{&input});
+        EXPECT_EQ(batched.serialize_size(), merged.serialize_size());
+        EXPECT_EQ(serialize_digest(batched), serialize_digest(merged));
+    }
+}
+
+TEST_F(TDigestTest, UnprocessedMergeBoundsReallocation) {
+    TDigest digest(10000);
+    TDigest input;
+    input.add(1);
+
+    size_t reallocations = 0;
+    const Centroid* data = digest.unprocessed().data();
+    for (int i = 0; i < 5000; ++i) {
+        digest.merge(&input);
+        if (digest.unprocessed().data() != data) {
+            ++reallocations;
+            data = digest.unprocessed().data();
+        }
+    }
+    EXPECT_EQ(5000, digest.unprocessed().size());
+    EXPECT_LT(reallocations, 50);
+}
+
+>>>>>>> 2e048a6 ([BugFix] Fix negative weights, unchecked digest bytes and memory accounting in percentile_approx (#89250)):be/test/types/tdigest_test.cpp
 TEST_F(TDigestTest, TestSorted) {
     TDigest digest(1000);
     std::uniform_real_distribution<> reals(0.0, 1.0);

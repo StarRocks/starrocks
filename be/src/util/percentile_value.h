@@ -23,16 +23,11 @@ public:
 
     explicit PercentileValue(double compression) : _tdigest(compression) { _type = TDIGEST; }
 
-    explicit PercentileValue(const Slice& src) {
-        switch (*src.data) {
-        case PercentileDataType::TDIGEST:
-            _type = TDIGEST;
-            break;
-        default:
-            DCHECK(false);
-        }
-        _tdigest.deserialize(src.data + 1);
-    }
+    // Without a length it would convert to a Slice that ends at the first zero byte.
+    explicit PercentileValue(const char* src) = delete;
+
+    // An empty digest if `src` is not a valid serialized value. Use deserialize() to tell the two apart.
+    explicit PercentileValue(const Slice& src) : _type(TDIGEST) { (void)deserialize(src.data, src.size); }
 
     void add(float value) { _tdigest.add(value); }
 
@@ -45,22 +40,25 @@ public:
         return 1 + _tdigest.serialize_size();
     }
 
+    // ObjectColumn sizes its serialization buffers with this. Use heap_usage() to account for memory.
     uint64_t mem_usage() const { return 1 + _tdigest.serialize_size(); }
+
+    size_t heap_usage() const { return _tdigest.heap_usage(); }
 
     size_t serialize(uint8_t* writer) const {
         *(writer) = _type;
         return _tdigest.serialize(writer + 1);
     }
-    void deserialize(const char* type_reader) {
-        switch (*type_reader) {
-        case PercentileDataType::TDIGEST:
-            _type = TDIGEST;
-            break;
-        default:
-            DCHECK(false);
+    // Returns false, and leaves an empty digest, if `size` bytes do not hold a whole value.
+    [[nodiscard]] bool deserialize(const char* data, size_t size) {
+        if (size == 0 || *data != PercentileDataType::TDIGEST) {
+            _tdigest = TDigest();
+            return false;
         }
-        _tdigest.deserialize(type_reader + 1);
+        return _tdigest.deserialize(data + 1, size - 1);
     }
+
+    Value compression() const { return _tdigest.compression(); }
 
     Value quantile(Value q) { return _tdigest.quantile(q); }
 
