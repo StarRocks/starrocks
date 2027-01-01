@@ -1174,7 +1174,9 @@ public class IcebergScanNodeTest {
         scanNode.setTvrVersionRange(TvrTableSnapshot.empty());
         // Simulate partially consumed state
         Deencapsulation.setField(scanNode, "scanRangeSource", mockSource);
-        Deencapsulation.setField(scanNode, "reachLimit", true);
+        scanNode.setReachLimit();
+        Assertions.assertTrue(scanNode.isReachLimit());
+        Assertions.assertTrue(scanNode.getScanRangeLocations(20).isEmpty());
 
         scanNode.prepareRetry();
 
