@@ -31,6 +31,11 @@
 #include "util/variant_encoder.h"
 
 namespace starrocks {
+static const TypeDescriptor TYPE_ARRAY_BOOLEAN_DESC =
+        TypeDescriptor::create_array_type(TypeDescriptor::from_logical_type(TYPE_BOOLEAN));
+static const TypeDescriptor TYPE_ARRAY_BIGINT_DESC =
+        TypeDescriptor::create_array_type(TypeDescriptor::from_logical_type(TYPE_BIGINT));
+
 // adaptor to TypeDescriptor
 class AggregateTest : public testing::Test {
 public:
@@ -2121,6 +2126,127 @@ TEST_F(AggregateTest, test_any_value) {
 
     func = get_aggregate_function("any_value", TYPE_DATE, TYPE_DATE, false);
     test_non_deterministic_agg_function<DateValue, DateValue>(ctx, func);
+}
+
+// Streaming pre-aggregation passes rows through convert_to_serialize_format(). The aggregator keeps a constant argument
+// other than the first one as a ConstColumn, which holds a single row whatever its size is.
+template <LogicalType LT>
+static void check_map_agg_convert_const_value(const ColumnPtr& const_value, const std::string& expected_value) {
+    constexpr int kRows = 3;
+    TypeDescriptor map_type = TypeDescriptor::create_map_type(TYPE_INT_DESC, TypeDescriptor::from_logical_type(LT));
+    std::unique_ptr<FunctionContext> local_ctx(
+            FunctionContext::create_test_context({TYPE_INT_DESC, TypeDescriptor::from_logical_type(LT)}, map_type));
+    const AggregateFunction* func = get_aggregate_function("map_agg", TYPE_INT, TYPE_MAP, false);
+    ASSERT_NE(nullptr, func);
+
+    auto key_data = Int32Column::create();
+    auto key_null = NullColumn::create();
+    for (int i = 0; i < kRows; ++i) {
+        key_data->append(i);
+        key_null->append(i == 1);
+    }
+    Columns src = {NullableColumn::create(std::move(key_data), std::move(key_null)), const_value};
+    MutableColumnPtr serde_column = ColumnHelper::create_column(map_type, false);
+    func->convert_to_serialize_format(local_ctx.get(), src, kRows, serde_column);
+
+    ASSERT_EQ(kRows, serde_column->size());
+    // A NULL key gives an empty map.
+    EXPECT_EQ("{0:" + expected_value + "}", serde_column->debug_item(0));
+    EXPECT_EQ("{}", serde_column->debug_item(1));
+    EXPECT_EQ("{2:" + expected_value + "}", serde_column->debug_item(2));
+}
+
+TEST_F(AggregateTest, test_map_agg_convert_const_int_value) {
+    check_map_agg_convert_const_value<TYPE_INT>(ColumnHelper::create_const_column<TYPE_INT>(7, 3), "7");
+}
+
+TEST_F(AggregateTest, test_map_agg_convert_const_string_value) {
+    check_map_agg_convert_const_value<TYPE_VARCHAR>(ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice("x"), 3),
+                                                    "'x'");
+}
+
+TEST_F(AggregateTest, test_map_agg_convert_const_null_value) {
+    check_map_agg_convert_const_value<TYPE_VARCHAR>(ColumnHelper::create_const_null_column(3), "NULL");
+}
+
+template <LogicalType LT>
+static void check_max_min_by_convert_const_key(const std::string& func_name, const ColumnPtr& const_key) {
+    constexpr int kRows = 3;
+    SCOPED_TRACE(func_name);
+    std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(
+            {TYPE_INT_DESC, TypeDescriptor::from_logical_type(LT)}, TYPE_INT_DESC));
+    const AggregateFunction* func = get_aggregate_function(func_name, LT, TYPE_INT, false);
+    ASSERT_NE(nullptr, func);
+
+    auto values = Int32Column::create();
+    for (int i = 0; i < kRows; ++i) {
+        values->append(i + 10);
+    }
+    Columns src = {std::move(values), const_key};
+    MutableColumnPtr serde_column = BinaryColumn::create();
+    func->convert_to_serialize_format(local_ctx.get(), src, kRows, serde_column);
+    ASSERT_EQ(kRows, serde_column->size());
+    for (int i = 0; i < kRows; ++i) {
+        // Each row must be the same as the state of an aggregation over that row.
+        std::vector<const Column*> raw_columns = {src[0].get(), src[1].get()};
+        auto state = ManagedAggrState::create(local_ctx.get(), func);
+        func->update(local_ctx.get(), raw_columns.data(), state->state(), i);
+        auto expected = BinaryColumn::create();
+        func->serialize_to_column(local_ctx.get(), state->state(), expected.get());
+        EXPECT_EQ(expected->get_slice(0), down_cast<BinaryColumn*>(serde_column.get())->get_slice(i));
+    }
+}
+
+TEST_F(AggregateTest, test_max_min_by_convert_const_key) {
+    for (const std::string name : {"max_by", "max_by_v2", "min_by", "min_by_v2"}) {
+        check_max_min_by_convert_const_key<TYPE_INT>(name, ColumnHelper::create_const_column<TYPE_INT>(5, 3));
+        check_max_min_by_convert_const_key<TYPE_VARCHAR>(
+                name, ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice("abc"), 3));
+    }
+}
+
+TEST_F(AggregateTest, test_window_funnel_convert_const_arguments) {
+    constexpr int kRows = 3;
+    std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(
+            {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_INT_DESC, TYPE_ARRAY_BOOLEAN_DESC}, TYPE_INT_DESC));
+    const AggregateFunction* func = get_aggregate_function("window_funnel", TYPE_INT, TYPE_INT, false);
+    ASSERT_NE(nullptr, func);
+
+    MutableColumnPtr events = ColumnHelper::create_column(TYPE_ARRAY_BOOLEAN_DESC, false);
+    events->append_datum(DatumArray{Datum((uint8_t)0), Datum((uint8_t)1)});
+    ColumnPtr window = ColumnHelper::create_const_column<TYPE_BIGINT>(1800, kRows);
+    ColumnPtr mode = ColumnHelper::create_const_column<TYPE_INT>(0, kRows);
+    Columns src = {window, ColumnHelper::create_const_column<TYPE_INT>(100, kRows), mode,
+                   ConstColumn::create(std::move(events), kRows)};
+    MutableColumnPtr serde_column = ColumnHelper::create_column(TYPE_ARRAY_BIGINT_DESC, false);
+    func->convert_to_serialize_format(local_ctx.get(), src, kRows, serde_column);
+    ASSERT_EQ(kRows, serde_column->size());
+    for (int i = 0; i < kRows; ++i) {
+        // number of events, sorted, timestamp, level of the event that holds
+        EXPECT_EQ("[2,1,100,2]", serde_column->debug_item(i));
+    }
+}
+
+// A row that holds several events passes all of them through, as update() records them.
+TEST_F(AggregateTest, test_window_funnel_convert_several_events) {
+    std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(
+            {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_INT_DESC, TYPE_ARRAY_BOOLEAN_DESC}, TYPE_INT_DESC));
+    const AggregateFunction* func = get_aggregate_function("window_funnel", TYPE_INT, TYPE_INT, false);
+    ASSERT_NE(nullptr, func);
+
+    auto timestamps = Int32Column::create();
+    timestamps->append(100);
+    timestamps->append(200);
+    MutableColumnPtr events = ColumnHelper::create_column(TYPE_ARRAY_BOOLEAN_DESC, false);
+    events->append_datum(DatumArray{Datum((uint8_t)1), Datum((uint8_t)0), Datum((uint8_t)1)});
+    events->append_datum(DatumArray{Datum((uint8_t)0), Datum((uint8_t)0), Datum((uint8_t)0)});
+    Columns src = {ColumnHelper::create_const_column<TYPE_BIGINT>(1800, 2), std::move(timestamps),
+                   ColumnHelper::create_const_column<TYPE_INT>(0, 2), std::move(events)};
+    MutableColumnPtr serde_column = ColumnHelper::create_column(TYPE_ARRAY_BIGINT_DESC, false);
+    func->convert_to_serialize_format(local_ctx.get(), src, 2, serde_column);
+    ASSERT_EQ(2, serde_column->size());
+    EXPECT_EQ("[3,1,100,1,100,3]", serde_column->debug_item(0));
+    EXPECT_EQ("[3,1,200,0]", serde_column->debug_item(1));
 }
 
 TEST_F(AggregateTest, test_exchange_bytes) {

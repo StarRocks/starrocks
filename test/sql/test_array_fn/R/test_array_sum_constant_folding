@@ -1,0 +1,9 @@
+-- name: test_array_sum_constant_folding
+SELECT array_sum([50, 60, 70]), array_avg([50, 60, 70]), array_sum([30000, 30000]);
+-- result:
+180	60.0	60000
+-- !result
+SELECT array_sum(CAST([1.5, 2.6] AS ARRAY<INT>)), array_avg(CAST([1.5, 2.6] AS ARRAY<INT>)), array_min(CAST([1.5, 2.6] AS ARRAY<INT>)), array_max(CAST([1.5, 2.6] AS ARRAY<INT>));
+-- result:
+3	1.5	1	2
+-- !result

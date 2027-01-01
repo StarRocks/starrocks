@@ -23,10 +23,12 @@ namespace starrocks {
 
 std::pair<Columns, UInt32Column::Ptr> JsonEach::process(RuntimeState* runtime_state, TableFunctionState* state) const {
     size_t num_input_rows = 0;
+    const Column* json_input = nullptr;
     JsonColumn* json_column = nullptr;
     if (!state->get_columns().empty()) {
         auto& arg0 = state->get_columns()[0];
         num_input_rows = arg0->size();
+        json_input = arg0.get();
         json_column = down_cast<JsonColumn*>(ColumnHelper::get_data_column(arg0->as_mutable_raw_ptr()));
     }
     state->set_processed_rows(num_input_rows);
@@ -41,6 +43,11 @@ std::pair<Columns, UInt32Column::Ptr> JsonEach::process(RuntimeState* runtime_st
     offset_column->append(offset);
 
     for (int i = 0; i < num_input_rows; i++) {
+        // The data column can hold any value under a NULL row, e.g. a[1] of an empty array leaves the value of another row.
+        if (json_input->is_null(i)) {
+            offset_column->append(offset);
+            continue;
+        }
         const JsonValue* json = json_column->get_object(i);
         DCHECK(!!json);
         vpack::Slice json_slice = json->to_vslice();

@@ -216,6 +216,39 @@ TEST_F(ArraySortLambdaExprTest, invalid_comparator_error_is_not_cached) {
     Expr::close(ctxs, &_runtime_state);
 }
 
+// A NULL array stays NULL, it is not an empty array.
+TEST_F(ArraySortLambdaExprTest, null_array_stays_null) {
+    // A chunk of a single row takes the path that sorts into a ConstColumn.
+    for (const size_t num_rows : {size_t(3), size_t(1)}) {
+        auto array = ColumnHelper::create_column(TYPE_INT_ARRAY_DESC, true);
+        auto rows = Int32Column::create();
+        for (size_t i = 0; i < num_rows; ++i) {
+            if (i == 0) {
+                array->append_nulls(1);
+            } else {
+                array->append_datum(DatumArray{Datum((int32_t)4), Datum((int32_t)1), Datum((int32_t)3)});
+            }
+            rows->append(static_cast<int32_t>(i));
+        }
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(std::move(rows), 1);
+
+        auto* expr = make_array_sort(TExprOpcode::LT);
+        down_cast<FakeConstExpr*>(expr->get_child(0))->_column = std::move(array);
+        ExprContext ctx(expr);
+        ASSERT_OK(ctx.prepare(&_runtime_state));
+        ASSERT_OK(ctx.open(&_runtime_state));
+        auto result = ctx.evaluate(expr, chunk.get());
+        ASSERT_OK(result.status());
+        ASSERT_EQ(num_rows, result.value()->size());
+        EXPECT_EQ("NULL", result.value()->debug_item(0));
+        for (size_t i = 1; i < num_rows; ++i) {
+            EXPECT_EQ("[1,3,4]", result.value()->debug_item(i));
+        }
+        ctx.close(&_runtime_state);
+    }
+}
+
 // Same defect as ArrayMapExpr::get_slot_ids, in ArraySortLambdaExpr: a comparator lambda whose
 // body contains a nested array_map that captures the comparator argument. The nested array_map
 // extracts array_length(x) as a common expression under a synthetic slot id, which used to leak
