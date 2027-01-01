@@ -37,6 +37,7 @@
 #include <gtest/gtest.h>
 
 #include <iostream>
+#include <limits>
 #include <string>
 
 namespace starrocks {
@@ -72,6 +73,22 @@ TEST_F(DecimalV2ValueTest, string_to_decimal) {
 
     ASSERT_EQ(0, value.parse_from_str("999999999999999999.999999999", 28));
     ASSERT_EQ("999999999999999999.999999999", value.to_string());
+}
+
+// to_string() formats the integer part in 64 bits when it fits and in 128 bits otherwise; both
+// sides of that boundary print the same way.
+// NOLINTNEXTLINE
+TEST_F(DecimalV2ValueTest, to_string_wide_integer_part) {
+    const int128_t one_billion = 1000000000;
+    const int128_t u64_max = std::numeric_limits<uint64_t>::max();
+    ASSERT_EQ("18446744073709551615.000000001", DecimalV2Value(u64_max * one_billion + 1).to_string());
+    ASSERT_EQ("-18446744073709551615.000000001", DecimalV2Value(-(u64_max * one_billion + 1)).to_string());
+    ASSERT_EQ("18446744073709551616.5", DecimalV2Value((u64_max + 1) * one_billion + 500000000).to_string());
+    ASSERT_EQ("-18446744073709551616.5", DecimalV2Value(-((u64_max + 1) * one_billion + 500000000)).to_string());
+    ASSERT_EQ("170141183460469231731687303715.884105727",
+              DecimalV2Value(std::numeric_limits<int128_t>::max()).to_string());
+    ASSERT_EQ("-0.000000001", DecimalV2Value(int128_t(-1)).to_string());
+    ASSERT_EQ("12.05", DecimalV2Value(int128_t(12050000000)).to_string());
 }
 
 // NOLINTNEXTLINE

@@ -37,7 +37,9 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <utility>
 
 #include "base/container/raw_container.h"
@@ -342,8 +344,15 @@ int DecimalV2Value::to_string(char* buff) const {
     }
 
     int128_t int_part = abs_value / ONE_BILLION;
-    auto end = fmt::format_to(buff + len, "{}", int_part);
-    len = end - buff;
+    // fmt::format_int has no __int128 overload, and the integer part nearly always fits in 64 bits.
+    if (int_part >= 0 && int_part <= std::numeric_limits<uint64_t>::max()) {
+        fmt::format_int digits(static_cast<uint64_t>(int_part));
+        memcpy(buff + len, digits.data(), digits.size());
+        len += digits.size();
+    } else {
+        auto end = fmt::format_to(buff + len, "{}", int_part);
+        len = end - buff;
+    }
 
     int64_t scale_part = abs_value % ONE_BILLION;
     // 0.011 should find lower boundary and upper boundary
@@ -368,8 +377,9 @@ int DecimalV2Value::to_string(char* buff) const {
             buff[len++] = '0';
         }
 
-        auto end = fmt::format_to(buff + len, "{}", scale_part);
-        len = end - buff;
+        fmt::format_int digits(scale_part);
+        memcpy(buff + len, digits.data(), digits.size());
+        len += digits.size();
     }
     return len;
 }
