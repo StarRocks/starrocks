@@ -182,6 +182,21 @@ public class PartitionPruneTest extends PlanTestBase {
     }
 
     @Test
+    public void testPrunedPredicateKeptForNullPartitionValueWithOtherFilters() throws Exception {
+        // p202001 also holds the rows whose d2 is NULL. d2 < '2020-01-01' rejects them, so it must stay on the
+        // scan, also when a filter on another column is there: k1 < 7 alone keeps NULL-d2 rows.
+        String plan = getFragmentPlan("select * from ptest where d2 < '2020-01-01' and k1 < 7");
+        assertContains(plan, "PREDICATES: 2: d2 < '2020-01-01', 1: k1 < 7\n" +
+                "     partitions=1/4");
+        plan = getFragmentPlan("select * from ptest where d2 < '2020-01-01' and v1 = 1");
+        assertContains(plan, "2: d2 < '2020-01-01'");
+
+        plan = getFragmentPlan("select * from ptest where d2 < '2020-01-01'");
+        assertContains(plan, "PREDICATES: 2: d2 < '2020-01-01'\n" +
+                "     partitions=1/4");
+    }
+
+    @Test
     public void testPredicateEqPrune() throws Exception {
         String sql = getFragmentPlan("select * from ptest where d2 = '2020-07-01'");
         assertTrue(sql.contains("  0:OlapScanNode\n" +
