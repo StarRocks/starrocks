@@ -93,10 +93,6 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
                                                    Function<List<ScalarOperator>, ScalarOperator> cb) {
         Preconditions.checkArgument(call.getArguments().size() == 1);
         ScalarOperator arg0 = call.getChild(0);
-<<<<<<< HEAD
-        if (arg0 instanceof CastOperator && arg0.getChild(0) instanceof ArrayOperator) {
-            arg0 = call.getChild(0).getChild(0);
-=======
         // The elements of a cast are not those of the array under it, so it is only unwrapped when that makes no
         // difference, e.g. cast([] as ARRAY<BOOLEAN>). An explicit cast that is still here was left for the BE.
         if (arg0 instanceof CastOperator && arg0.getChild(0) instanceof ArrayOperator) {
@@ -105,7 +101,6 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             } else if (((CastOperator) arg0).isImplicit()) {
                 arg0 = visitCastOperator((CastOperator) arg0, new ScalarOperatorRewriteContext());
             }
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
         }
         if (arg0.isConstantNull()) {
             return Optional.of(ConstantOperator.createNull(arg0.getType()));

@@ -26,16 +26,16 @@
 #include "column/column_helper.h"
 #include "column/variant_column.h"
 #include "exprs/agg/base_aggregate_test.h"
-<<<<<<< HEAD
 #include "exprs/agg/distinct.h"
 #include "util/json.h"
 #include "util/variant_encoder.h"
-=======
-#include "testutil/column_test_helper.h"
-#include "testutil/type_test_helper.h"
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
 
 namespace starrocks {
+static const TypeDescriptor TYPE_ARRAY_BOOLEAN_DESC =
+        TypeDescriptor::create_array_type(TypeDescriptor::from_logical_type(TYPE_BOOLEAN));
+static const TypeDescriptor TYPE_ARRAY_BIGINT_DESC =
+        TypeDescriptor::create_array_type(TypeDescriptor::from_logical_type(TYPE_BIGINT));
+
 // adaptor to TypeDescriptor
 class AggregateTest : public testing::Test {
 public:

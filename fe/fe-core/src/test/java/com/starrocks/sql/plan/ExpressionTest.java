@@ -1125,22 +1125,6 @@ public class ExpressionTest extends PlanTestBase {
         assertContains(planFragment, "PREDICATES: months_add(8: id_datetime, 1) < '2024-02-29 00:00:00'");
     }
 
-<<<<<<< HEAD
-=======
-    // v1 / 0 is NULL for every row: the divisor must not move across the comparison, which would give
-    // v1 = 0 * 0 or v1 > 1 * 0
-    @Test
-    public void testArithmeticCommutativeDivideByZero() throws Exception {
-        String planFragment = getFragmentPlan("select v1 from t0 where v1 / 0 = 0");
-        assertNotContains(planFragment, "PREDICATES: 1: v1 = 0");
-
-        planFragment = getFragmentPlan("select v1 from t0 where v1 / 0 > 1");
-        assertNotContains(planFragment, "PREDICATES: 1: v1 > 0");
-
-        planFragment = getFragmentPlan("select v1 from t0 where v1 / -0.0 = 0");
-        assertNotContains(planFragment, "PREDICATES: 1: v1 = ");
-    }
-
     // The shifted constant does not fit the type of the subtraction or the addition: the BE would wrap it around
     @Test
     public void testArithmeticCommutativeOverflow() throws Exception {
@@ -1158,7 +1142,6 @@ public class ExpressionTest extends PlanTestBase {
                 "- 1 < 32767");
     }
 
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
     @Test
     public void testNotExpr() throws Exception {
         String sql = "select v1 from t0 where not (v1 in (1, 2))";

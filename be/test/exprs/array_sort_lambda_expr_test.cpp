@@ -220,7 +220,7 @@ TEST_F(ArraySortLambdaExprTest, invalid_comparator_error_is_not_cached) {
 TEST_F(ArraySortLambdaExprTest, null_array_stays_null) {
     // A chunk of a single row takes the path that sorts into a ConstColumn.
     for (const size_t num_rows : {size_t(3), size_t(1)}) {
-        auto array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+        auto array = ColumnHelper::create_column(TYPE_INT_ARRAY_DESC, true);
         auto rows = Int32Column::create();
         for (size_t i = 0; i < num_rows; ++i) {
             if (i == 0) {

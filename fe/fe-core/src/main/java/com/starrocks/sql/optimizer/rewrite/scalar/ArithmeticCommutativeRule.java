@@ -140,8 +140,6 @@ public class ArithmeticCommutativeRule extends BottomUpScalarOperatorRewriteRule
 
         return predicate;
     }
-<<<<<<< HEAD
-=======
 
     // The BE wraps an integer around on overflow: v - 1 < 9223372036854775807 must not become
     // v < 9223372036854775807 + 1, which rejects every row
@@ -167,20 +165,4 @@ public class ArithmeticCommutativeRule extends BottomUpScalarOperatorRewriteRule
         }
         return ((ConstantOperator) operator).castTo(IntegerType.LARGEINT).map(ConstantOperator::getLargeInt);
     }
-
-    private static boolean isZeroLiteral(ScalarOperator operator) {
-        if (!operator.isConstantRef() || operator.isConstantNull()) {
-            return false;
-        }
-        ConstantOperator constant = (ConstantOperator) operator;
-        // primitive comparison, so -0.0 counts as zero too
-        if (constant.getType().isDouble()) {
-            return constant.getDouble() == 0.0;
-        }
-        if (constant.getType().isFloat()) {
-            return constant.getFloat() == 0.0f;
-        }
-        return constant.isZero();
-    }
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
 }
