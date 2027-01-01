@@ -177,8 +177,17 @@ public class Authorizer {
 
     public static void checkTableAction(ConnectContext context, String catalog, String db,
                                         String table, PrivilegeType privilegeType) throws AccessDeniedException {
+<<<<<<< HEAD
+=======
+        checkTableAction(context, catalog, db, table, null, privilegeType);
+    }
+
+    private static void checkTableAction(ConnectContext context, String catalog, String db, String table,
+                                         Table resolvedTable, PrivilegeType privilegeType) throws AccessDeniedException {
+        ReservedDatabases.check(context, catalog, db, table, privilegeType);
+>>>>>>> 6fb9fe7e3f5 ([BugFix][RB-1621] Check statistics commands on external tables against their own catalog (#75983))
         TableName tableName = new TableName(catalog, db, table);
-        if (isInsertIntoSomethingThatIsNotATable(context, tableName, privilegeType, null)) {
+        if (isInsertIntoSomethingThatIsNotATable(context, tableName, privilegeType, resolvedTable)) {
             return;
         }
         // Selected with the caller's catalog name rather than the normalized one on tableName: under
@@ -324,7 +333,12 @@ public class Authorizer {
                 if (privilegeType == null) {
                     checkAnyActionOnTable(context, new TableName(tbl.getCatalogName(), dbName, tbl.getName()));
                 } else {
-                    checkTableAction(context, dbName, tbl.getName(), privilegeType);
+                    // A table created with ENGINE=HIVE and the like lives in default_catalog, but reports the
+                    // resource mapping catalog behind it, which is no name to authorize against.
+                    String catalog = CatalogMgr.isExternalCatalog(tbl.getCatalogName()) ? tbl.getCatalogName()
+                            : InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME;
+                    checkTableAction(context, catalog, dbName, tbl.getName(),
+                            tbl instanceof Table table ? table : null, privilegeType);
                 }
                 break;
             case MATERIALIZED_VIEW:
