@@ -59,7 +59,10 @@ public class DeltaLakeScanNodeTest {
         TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
         desc.setTable(table);
         DeltaLakeScanNode scanNode = new DeltaLakeScanNode(new PlanNodeId(0), desc, "XXX", null, null, null);
+        Assertions.assertFalse(scanNode.isReachLimit());
         scanNode.setReachLimit();
+        Assertions.assertTrue(scanNode.isReachLimit());
+        Assertions.assertTrue(scanNode.getScanRangeLocations(20).isEmpty());
     }
 
     @Test

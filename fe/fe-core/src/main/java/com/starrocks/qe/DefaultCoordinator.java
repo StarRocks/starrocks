@@ -701,6 +701,9 @@ public class DefaultCoordinator extends Coordinator {
         }
     }
 
+    // Fragments that were told that no more scan ranges come after a scan reached its limit.
+    private final Set<PlanFragmentId> endedByLimitFragmentIds = new HashSet<>();
+
     @Override
     public List<DeployState> assignIncrementalScanRangesToDeployStates(Deployer deployer, List<DeployState> deployStates)
             throws StarRocksException {
@@ -720,13 +723,18 @@ public class DefaultCoordinator extends Coordinator {
             Set<PlanFragmentId> updatedPlanFragmentIds = new HashSet<>();
             for (PlanFragmentId fragmentId : planFragmentIds) {
                 boolean hasMoreScanRanges = false;
+                boolean reachLimit = false;
                 ExecutionFragment fragment = executionDAG.getFragment(fragmentId);
                 for (ScanNode scanNode : fragment.getScanNodes()) {
                     if (scanNode.hasMoreScanRanges()) {
                         hasMoreScanRanges = true;
                     }
+                    reachLimit |= scanNode.isReachLimit();
                 }
-                if (hasMoreScanRanges) {
+                // The last round told the instances that more scan ranges would come. When a limit ends the delivery,
+                // one more round without scan ranges tells them that no more come. Otherwise the instances that have
+                // read all their scan ranges wait until the query times out.
+                if (hasMoreScanRanges || (reachLimit && endedByLimitFragmentIds.add(fragmentId))) {
                     coordinatorPreprocessor.assignIncrementalScanRangesToFragmentInstances(fragment);
                     updatedPlanFragmentIds.add(fragmentId);
                 }

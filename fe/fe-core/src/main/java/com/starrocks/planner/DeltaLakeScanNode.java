@@ -102,6 +102,9 @@ public class DeltaLakeScanNode extends ScanNode {
 
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
+        if (reachLimit) {
+            return List.of();
+        }
         if (maxScanRangeLength == 0) {
             return scanRangeSource.getAllOutputs();
         }
@@ -116,6 +119,11 @@ public class DeltaLakeScanNode extends ScanNode {
     @Override
     public void setReachLimit() {
         reachLimit = true;
+    }
+
+    @Override
+    public boolean isReachLimit() {
+        return reachLimit;
     }
 
     @Override
