@@ -679,70 +679,9 @@ StatusOr<int> TabletParallelCompactionManager::create_parallel_tasks(
     // and small rowset grouping. _split_large_rowset and execute_subtask_segment_range
     // are segment-based and do not depend on primary index, so this works for all table
     // types (PK, duplicate key, unique key, aggregate key).
-<<<<<<< HEAD
     // Step 2: Create subtask groups (handles both large rowset split and small rowset grouping)
-    auto subtask_groups = _create_subtask_groups(tablet_id, std::move(all_rowsets), max_parallel, max_bytes);
-=======
-    // Step 2: Create subtask groups (handles both large rowset split and small rowset grouping), and reserve
-    // one limiter token for each.
-    //
-    // The subtasks have to be submitted all together (see submit_subtasks_from_groups()), so each needs its
-    // token before the first one is submitted. That does not make the number of subtasks all or nothing,
-    // though: a tablet that wanted five subtasks and found three tokens free is better off as three subtasks
-    // than as a serial compaction, which is what giving the tokens back would make it. Only with fewer than
-    // two tokens is there nothing to run in parallel. Before this, one other compaction on the node -- of a
-    // statistics table, say -- was enough to turn every parallel compaction planned at the limiter's full
-    // width into a serial one.
-    //
-    // A token reserved for a subtask that never ran goes back through `return_token`, which records no
-    // outcome. Callers that supply none (tests) get the old behaviour of reporting it as a completion.
-    const ReturnTokenFunc return_unused = return_token ? return_token : ReturnTokenFunc([&release_token]() {
-        if (release_token) {
-            release_token(false);
-        }
-    });
-    int32_t reserved_tokens = 0;
-    bool tokens_handed_over = false;
-    DeferOp return_reserved_tokens([&] {
-        if (tokens_handed_over) {
-            return;
-        }
-        for (int32_t i = 0; i < reserved_tokens; i++) {
-            return_unused();
-        }
-    });
-    const auto too_few_tokens = [&](int32_t wanted) {
-        return Status::ResourceBusy(
-                strings::Substitute("Failed to acquire two limiter tokens: tablet_id=$0, txn_id=$1, acquired=$2, "
-                                    "wanted=$3",
-                                    tablet_id, txn_id, reserved_tokens, wanted));
-    };
-
-    // A range-split plan is the one plan that reads segment files: it samples the sort keys of its input.
-    // Take the two tokens any parallel plan needs before paying for that, so that a tablet which cannot run
-    // in parallel now is not sampled first. The other plans read metadata only and are made before any token
-    // is taken, which keeps a tablet that is not split at all away from the limiter.
-    if (!is_unshare && _plans_range_split(all_rowsets, max_parallel, max_bytes)) {
-        while (reserved_tokens < 2 && acquire_token()) {
-            reserved_tokens++;
-        }
-        if (reserved_tokens < 2) {
-            return too_few_tokens(2);
-        }
-    }
-
-    // |width| is the largest number of subtasks the plan may have. The plan is made for max_parallel first,
-    // and again in step 3 if the limiter has fewer tokens free than that plan needs.
-    auto plan_subtask_groups = [&](int32_t width) -> StatusOr<std::vector<SubtaskGroup>> {
-        auto groups = is_unshare ? _create_unshare_subtask_groups(tablet_id, all_rowsets, width, max_bytes)
-                                 : _create_subtask_groups(tablet_id, all_rowsets, width, max_bytes, is_pk_table);
-        if (is_unshare && !groups.empty()) {
-            RETURN_IF_ERROR(_validate_unshare_group_coverage(all_rowsets, groups));
-        }
-        return groups;
-    };
-    ASSIGN_OR_RETURN(auto subtask_groups, plan_subtask_groups(max_parallel));
->>>>>>> 5e0e29d ([BugFix] Keep non-PK lake compaction inputs adjacent around a split rowset (#89245))
+    auto subtask_groups =
+            _create_subtask_groups(tablet_id, std::move(all_rowsets), max_parallel, max_bytes, is_pk_table);
 
     if (subtask_groups.empty()) {
         VLOG(1) << "Parallel compaction: tablet=" << tablet_id << " txn=" << txn_id
