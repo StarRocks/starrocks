@@ -288,6 +288,9 @@ private:
     Schema _vectorized_schema;
     std::unique_ptr<MemTable> _mem_table;
     std::unique_ptr<MemTableSink> _mem_table_sink;
+    // Whether a memtable that this load has flushed deletes keys. Maintained only for a load that leaves out the
+    // AUTO_INCREMENT column (see _fill_auto_increment_id()).
+    bool _has_flushed_deletes = false;
     // tablet schema owned by delta writer, all write will use this tablet schema
     // it's build from unsafe_tablet_schema_ref（stored when create tablet） and OlapTableSchema
     // every request will have it's own tablet schema so simple schema change can work
