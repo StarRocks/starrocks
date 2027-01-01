@@ -9797,12 +9797,16 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         StatementBase statement = null;
         if (context.prepareSql().statement() != null) {
             statement = (StatementBase) visitStatement(context.prepareSql().statement());
+            Interval interval = new Interval(context.prepareSql().start.getStartIndex(),
+                    context.prepareSql().stop.getStopIndex());
+            statement.setOrigStmt(new OriginStatement(context.start.getInputStream().getText(interval)));
             return new PrepareStmt(stmtName, statement, parameters);
         } else if (context.prepareSql().SINGLE_QUOTED_TEXT() != null) {
             String sql = context.prepareSql().SINGLE_QUOTED_TEXT().getText();
             statement = SqlParser.parseSingleStatement(sql.substring(1, sql.length() - 1), sqlMode);
             if (null != statement && statement instanceof PrepareStmt) {
                 PrepareStmt prepareStmt = (PrepareStmt) statement;
+                prepareStmt.getInnerStmt().setOrigStmt(new OriginStatement(sql.substring(1, sql.length() - 1)));
                 return new PrepareStmt(stmtName, prepareStmt.getInnerStmt(), prepareStmt.getParameters());
             } else {
                 // prepare stm1 from select * from t1, no parameters

@@ -16,6 +16,7 @@ package com.starrocks.qe;
 
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.sql.analyzer.QueryAnalyzer;
+import com.starrocks.sql.ast.OriginStatement;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
@@ -24,6 +25,9 @@ import com.starrocks.sql.plan.ExecPlan;
 
 public class PrepareStmtContext {
     private final PrepareStmt stmt;
+    // The query as the user wrote it, with its parameter markers. Kept here because every EXECUTE puts its own text on
+    // the statement it runs.
+    private final OriginStatement queryText;
     // what the last EXECUTE analyzed. stmt stays for the parameters: a client sends their types only once
     private PreparedQuery queryToExecute;
     private final ConnectContext connectContext;
@@ -40,6 +44,9 @@ public class PrepareStmtContext {
     PrepareStmtContext(PrepareStmt stmt, ConnectContext connectContext, ExecPlan execPlan,
                        PreparedQuery.ParserSettings parserSettings) {
         this.stmt = stmt;
+        // COM_STMT_PREPARE sends the bare query, whose text is on the PrepareStmt when it has parameters
+        OriginStatement innerText = stmt.getInnerStmt().getOrigStmt();
+        this.queryText = innerText != null ? innerText : stmt.getOrigStmt();
         this.queryToExecute = new PreparedQuery(stmt, parserSettings);
         this.connectContext = connectContext;
         this.execPlan = execPlan;
@@ -47,6 +54,10 @@ public class PrepareStmtContext {
 
     public PrepareStmt getStmt() {
         return stmt;
+    }
+
+    public OriginStatement getQueryText() {
+        return queryText;
     }
 
     // the statement for one EXECUTE to analyze, free of what the analysis of the last one may have left in it
