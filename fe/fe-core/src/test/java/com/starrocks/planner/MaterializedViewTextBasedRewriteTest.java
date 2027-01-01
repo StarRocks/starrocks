@@ -78,6 +78,7 @@ public class MaterializedViewTextBasedRewriteTest extends MaterializedViewTestBa
         try {
             testRewriteFail(notIn, notIn).contains("LEFT ANTI JOIN");
             testRewriteOK(notIn, notIn, property);
+            testRewriteOK(notIn, notIn, "'session.ENABLE_NOT_IN_subquery_ignore_null' = 'ON'");
             testRewriteOK(other, other);
             // the plan of the mv does not depend on the session that builds it
             testRewriteFail(notIn, "select user_id, tag_id from user_tags t where not exists " +

@@ -976,7 +976,7 @@ FROM test;
 ### enable_not_in_subquery_ignore_null
 
 * **范围**: Session
-* **描述**: 在 `WHERE <expr> NOT IN (<subquery>)` 中是否忽略 `NULL`。默认情况下，`NOT IN` 遵循 SQL 标准：与 `NULL` 比较的结果是未知，因此当某行的值或子查询返回的值为 `NULL`，并且参与比较的其他列没有不相等时，该行会被过滤。设置为 `true` 后，`NULL` 与任何值都不相等：子查询返回的 `NULL` 会被忽略，值为 `NULL` 的行会被返回。例如，对于 `1 NOT IN (2, NULL)`（其中的值由子查询返回），默认会过滤该行，设置为 `true` 后会保留该行。此时查询按普通的 Left Anti Join 执行，可以使用 Shuffle Join，而不是只能使用 Broadcast Join，因此当子查询返回的行数较多时，查询可能会快很多。**如果数据中有 `NULL`，查询结果会发生变化。** 该变量仅对作为 `WHERE` 子句合取条件（以 `AND` 连接）的 `NOT IN` 子查询生效，对 `SELECT` 列表或 `OR` 中的 `NOT IN`，以及 `NOT IN` 值列表不生效。异步物化视图不使用该变量的会话值和全局值，需要为物化视图设置属性 `session.enable_not_in_subquery_ignore_null`。如果查询的设置与包含此类 `NOT IN` 的物化视图不同，则不会用该物化视图改写查询。
+* **描述**: 在 `WHERE <expr> NOT IN (<subquery>)` 中是否忽略 `NULL`。默认情况下，`NOT IN` 遵循 SQL 标准：与 `NULL` 比较的结果是未知，因此当某行的值或子查询返回的值为 `NULL`，并且参与比较的其他列没有不相等时，该行会被过滤。设置为 `true` 后，`NULL` 与任何值都不相等：子查询返回的 `NULL` 会被忽略，值为 `NULL` 的行会被返回。例如，对于 `1 NOT IN (2, NULL)`（其中的值由子查询返回），默认会过滤该行，设置为 `true` 后会保留该行。此时查询按普通的 Left Anti Join 执行，可以使用 Shuffle Join，而不是只能使用 Broadcast Join，因此当子查询返回的行数较多时，查询可能会快很多。**如果数据中有 `NULL`，查询结果会发生变化。** 该变量仅对作为 `WHERE` 子句合取条件（以 `AND` 连接）的 `NOT IN` 子查询生效，对 `SELECT` 列表或 `OR` 中的 `NOT IN`，以及 `NOT IN` 值列表不生效。异步物化视图不使用该变量的会话值和全局值，需要在创建物化视图时设置属性 `session.enable_not_in_subquery_ignore_null`，创建后不能修改该属性。如果查询的设置与包含此类 `NOT IN` 的物化视图不同，则不会用该物化视图改写查询。
 * **默认值**: `false`
 * **数据类型**: boolean
 * **引入版本**: -

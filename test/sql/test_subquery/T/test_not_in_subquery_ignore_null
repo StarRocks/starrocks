@@ -36,7 +36,12 @@ CREATE MATERIALIZED VIEW mv_ignore DISTRIBUTED BY HASH(id) BUCKETS 3 REFRESH MAN
 [UC]REFRESH MATERIALIZED VIEW mv_ignore WITH SYNC MODE;
 SELECT count(*) FROM mv_ignore;
 SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
+-- the refreshed rows have the semantics of the property, so it cannot be changed
+ALTER MATERIALIZED VIEW mv_ignore SET ("session.enable_not_in_subquery_ignore_null" = "false");
 SET enable_not_in_subquery_ignore_null = false;
 SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
 SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
-DROP DATABASE test_not_in_subquery_ignore_null_${uuid0} FORCE;
+
+CLEANUP {
+    DROP DATABASE IF EXISTS test_not_in_subquery_ignore_null_${uuid0} FORCE;
+} END CLEANUP

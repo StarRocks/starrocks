@@ -126,6 +126,10 @@ SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
 -- result:
 3
 -- !result
+ALTER MATERIALIZED VIEW mv_ignore SET ("session.enable_not_in_subquery_ignore_null" = "false");
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: Modify failed because property session.enable_not_in_subquery_ignore_null changes the rows of the materialized view, please create a new materialized view with the property instead.')
+-- !result
 SET enable_not_in_subquery_ignore_null = false;
 -- result:
 -- !result
@@ -136,6 +140,6 @@ SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
 SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
 -- result:
 -- !result
-DROP DATABASE test_not_in_subquery_ignore_null_${uuid0} FORCE;
--- result:
--- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS test_not_in_subquery_ignore_null_${uuid0} FORCE;
+} END CLEANUP

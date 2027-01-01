@@ -3087,11 +3087,18 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
 
     /**
      * Whether the materialized view is refreshed with enable_not_in_subquery_ignore_null. It changes the rows of the
-     * materialized view, so only its own session property counts, not the variable of the current session.
+     * materialized view, so only its own session property counts, not the variable of the current session, and the
+     * property of an existing materialized view cannot be changed.
      */
     public boolean isNotInSubqueryIgnoreNull() {
-        String value = getSessionProperties().get(SessionVariable.ENABLE_NOT_IN_SUBQUERY_IGNORE_NULL);
-        return value != null && (value.equalsIgnoreCase("true") || value.equalsIgnoreCase("on") || value.equals("1"));
+        // the property keeps the case of the name as written
+        return getSessionProperties().entrySet().stream().anyMatch(entry ->
+                entry.getKey().equalsIgnoreCase(SessionVariable.ENABLE_NOT_IN_SUBQUERY_IGNORE_NULL) &&
+                        isSessionPropertyTrue(entry.getValue()));
+    }
+
+    public static boolean isSessionPropertyTrue(String value) {
+        return value.equalsIgnoreCase("true") || value.equalsIgnoreCase("on") || value.equals("1");
     }
 
     @Override
