@@ -424,9 +424,8 @@ StatusOr<MorselPtr> PhysicalSplitMorselQueue::try_get() {
 }
 
 rowid_t PhysicalSplitMorselQueue::_lower_bound_ordinal(Segment* segment, const SeekTuple& key, bool lower) const {
-    std::string index_key =
-            key.short_key_index_bound(segment->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER,
-                                      false);
+    std::string index_key = key.short_key_index_bound(segment->num_short_keys(),
+                                                      lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER, false);
     uint32_t start_block_id;
     auto start_iter = segment->lower_bound(index_key);
     if (start_iter.valid()) {
@@ -966,9 +965,8 @@ Status LogicalSplitMorselQueue::_init_tablet() {
 }
 
 ShortKeyIndexGroupIterator LogicalSplitMorselQueue::_lower_bound_ordinal(const SeekTuple& key, bool lower) const {
-    std::string index_key =
-            key.short_key_index_bound(_segment_group->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER,
-                                      false);
+    std::string index_key = key.short_key_index_bound(_segment_group->num_short_keys(),
+                                                      lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER, false);
 
     auto start_iter = _segment_group->lower_bound(index_key);
     if (start_iter.valid()) {
@@ -988,9 +986,8 @@ ShortKeyIndexGroupIterator LogicalSplitMorselQueue::_lower_bound_ordinal(const S
 }
 
 ShortKeyIndexGroupIterator LogicalSplitMorselQueue::_upper_bound_ordinal(const SeekTuple& key, bool lower) const {
-    std::string index_key =
-            key.short_key_index_bound(_segment_group->num_short_keys(), lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER,
-                                      true);
+    std::string index_key = key.short_key_index_bound(_segment_group->num_short_keys(),
+                                                      lower ? KEY_MINIMAL_MARKER : KEY_MAXIMAL_MARKER, true);
 
     auto end_iter = _segment_group->upper_bound(index_key);
     return end_iter;
