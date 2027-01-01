@@ -4166,9 +4166,6 @@ TEST_F(SegmentIteratorTest, ColumnStreamBufferLeavesDroppedStructFieldUnread) {
     }
 }
 
-<<<<<<< HEAD
-=======
-// Predicate late materialization orders the predicate columns by evaluate time per filtered-out row.
 // A key search that narrows its range in rounds of warmed probes (the segment's key pages read from the remote storage)
 // finds the same rows as the plain binary search: lower and upper bounds, inclusive or not, present or absent keys, and
 // both the seek tuple and the short key searches. So does one whose first round finds nothing to warm and goes back to
@@ -4351,28 +4348,4 @@ TEST_F(SegmentIteratorTest, WarmedKeySearchFindsTheSameRows) {
     }
 }
 
-TEST(PredicateColumnOrderScoreTest, CheapPredicateBeforeSlightlyMoreSelectiveExpensiveOne) {
-    // SSB Q2.2: s_region = 'ASIA' is a cheap equality keeping 20% of the rows; the p_brand range becomes two large
-    // IN lists (a hash lookup per row each) and keeps 0.8%. Selectivity alone would put p_brand first.
-    const double cheap = predicate_column_order_score(/*evaluate_ns=*/2000, /*selectivity=*/0.2);
-    const double expensive = predicate_column_order_score(/*evaluate_ns=*/20000, /*selectivity=*/0.008);
-    EXPECT_LT(cheap, expensive);
-
-    // At the same cost the more selective predicate still goes first.
-    EXPECT_LT(predicate_column_order_score(5000, 0.01), predicate_column_order_score(5000, 0.5));
-    // A much more selective predicate wins over a slightly cheaper one.
-    EXPECT_LT(predicate_column_order_score(3000, 0.001), predicate_column_order_score(2000, 0.9));
-}
-
-TEST(PredicateColumnOrderScoreTest, EdgeCases) {
-    // A predicate that filters nothing goes last, whatever it costs.
-    EXPECT_TRUE(std::isinf(predicate_column_order_score(1, 1.0)));
-    EXPECT_LT(predicate_column_order_score(1e9, 0.99), predicate_column_order_score(1, 1.0));
-    // A predicate that filters everything is ranked by its cost alone.
-    EXPECT_DOUBLE_EQ(1000, predicate_column_order_score(1000, 0.0));
-    // A zero measured time (below the clock's resolution) still keeps the selectivity order.
-    EXPECT_LT(predicate_column_order_score(0, 0.1), predicate_column_order_score(0, 0.5));
-}
-
->>>>>>> b5b41e78850 ([Enhancement][RB-2603] Narrow a cold short key search in rounds of warmed probes (#73544))
 } // namespace starrocks
