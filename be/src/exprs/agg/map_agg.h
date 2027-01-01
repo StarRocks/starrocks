@@ -140,13 +140,18 @@ public:
         auto* key_column = column->keys_column_raw_ptr();
         auto* value_column = column->values_column_raw_ptr();
         auto* offsets_col = column->offsets_column_raw_ptr();
+        // A constant value column holds a single row. An only-null one is appended as is: its data column does not have
+        // the type of the values.
+        const bool is_const_value = src[1]->is_constant() && !src[1]->only_null();
+        const Column* value_source =
+                is_const_value ? down_cast<const ConstColumn*>(src[1].get())->data_column().get() : src[1].get();
         for (size_t i = 0; i < chunk_size; i++) {
             if ((src[0]->is_nullable() && src[0]->is_null(i)) || src[0]->only_null()) {
                 offsets_col->append(offsets_col->immutable_data().back());
                 continue;
             }
             key_column->append(*src[0], i, 1);
-            value_column->append(*src[1], i, 1);
+            value_column->append(*value_source, is_const_value ? 0 : i, 1);
             offsets_col->append(offsets_col->immutable_data().back() + 1);
         }
         if (dst->is_nullable()) {

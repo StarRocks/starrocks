@@ -1125,6 +1125,40 @@ public class ExpressionTest extends PlanTestBase {
         assertContains(planFragment, "PREDICATES: months_add(8: id_datetime, 1) < '2024-02-29 00:00:00'");
     }
 
+<<<<<<< HEAD
+=======
+    // v1 / 0 is NULL for every row: the divisor must not move across the comparison, which would give
+    // v1 = 0 * 0 or v1 > 1 * 0
+    @Test
+    public void testArithmeticCommutativeDivideByZero() throws Exception {
+        String planFragment = getFragmentPlan("select v1 from t0 where v1 / 0 = 0");
+        assertNotContains(planFragment, "PREDICATES: 1: v1 = 0");
+
+        planFragment = getFragmentPlan("select v1 from t0 where v1 / 0 > 1");
+        assertNotContains(planFragment, "PREDICATES: 1: v1 > 0");
+
+        planFragment = getFragmentPlan("select v1 from t0 where v1 / -0.0 = 0");
+        assertNotContains(planFragment, "PREDICATES: 1: v1 = ");
+    }
+
+    // The shifted constant does not fit the type of the subtraction or the addition: the BE would wrap it around
+    @Test
+    public void testArithmeticCommutativeOverflow() throws Exception {
+        String[][] cases = {
+                {"v1 - 1 < 9223372036854775807", "1: v1 - 1 < 9223372036854775807"},
+                {"v1 + 1 > -9223372036854775808", "1: v1 + 1 > -9223372036854775808"},
+                {"1 + v1 > -9223372036854775808", "1 + 1: v1 > -9223372036854775808"},
+                {"-2 - v1 < 9223372036854775807", "-2 - 1: v1 < 9223372036854775807"},
+                {"v1 - 1 < 9223372036854775806", "1: v1 < 9223372036854775807"},
+        };
+        for (String[] c : cases) {
+            assertContains(getFragmentPlan("select v1 from t0 where " + c[0]), "PREDICATES: " + c[1]);
+        }
+        assertContains(getFragmentPlan("select k1 from (select cast(v1 as tinyint) k1 from t0) t where k1 - 1 < 32767"),
+                "- 1 < 32767");
+    }
+
+>>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
     @Test
     public void testNotExpr() throws Exception {
         String sql = "select v1 from t0 where not (v1 in (1, 2))";

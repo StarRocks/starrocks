@@ -514,6 +514,8 @@ public:
         Bytes& bytes = result->get_bytes();
         result->get_offset().resize(chunk_size + 1);
 
+        // A constant sort key holds a single row.
+        const bool is_const_key = src[1]->is_constant();
         size_t old_size = bytes.size();
         size_t new_size = old_size;
         for (size_t i = 0; i < chunk_size; ++i) {
@@ -523,7 +525,7 @@ public:
                 down_cast<NullableColumn*>(dst.get())->set_has_null(true);
             } else {
                 auto is_null = src[0]->only_null() || src[0]->is_null(i);
-                T value = maxmin_datas[i];
+                T value = maxmin_datas[is_const_key ? 0 : i];
                 if (is_null) {
                     if constexpr (State::not_filter_nulls_flag) {
                         new_size = old_size + sizeof(T) + 1;
@@ -772,6 +774,8 @@ public:
         Bytes& bytes = result->get_bytes();
         result->get_offset().resize(chunk_size + 1);
 
+        // A constant sort key holds a single row.
+        const bool is_const_key = src[1]->is_constant();
         size_t old_size = bytes.size();
         for (size_t i = 0; i < chunk_size; ++i) {
             if (src[1]->is_null(i)) {
@@ -783,7 +787,7 @@ public:
                 auto is_null = src[0]->only_null() || src[0]->is_null(i);
                 if (is_null) {
                     if constexpr (State::not_filter_nulls_flag) {
-                        Slice value = col_maxmin->get_slice(i);
+                        Slice value = col_maxmin->get_slice(is_const_key ? 0 : i);
                         size_t value_size = value.size;
                         new_size = old_size + sizeof(size_t) + value_size + 1;
                         bytes.resize(new_size);
@@ -800,7 +804,7 @@ public:
                         dst_nullable_column->set_has_null(true);
                     }
                 } else {
-                    Slice value = col_maxmin->get_slice(i);
+                    Slice value = col_maxmin->get_slice(is_const_key ? 0 : i);
                     size_t value_size = value.size;
                     auto* data_column = ColumnHelper::get_data_column(src[0].get());
                     size_t serde_size = data_column->serialize_size(i);
