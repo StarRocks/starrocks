@@ -152,6 +152,29 @@ public class DeltaConnectorScanRangeSourceTest {
     }
 
     @Test
+    public void testPathIsPercentDecodedAndKeepsPlus(@Mocked Metadata metadata, @Mocked Format format) {
+        // directories "date=C++", "date=a b" and "date=50%25" (Spark escapes '%' in the directory name)
+        DeltaConnectorScanRangeSource scanRangeSource = newScanRangeSource(metadata, format,
+                new RemoteFileInfoDefaultSource(List.of(
+                        new DeltaRemoteFileInfo(newFileScanTask("file:///tmp/delta/t1/date=C++/f+1.parquet", "C++")),
+                        new DeltaRemoteFileInfo(newFileScanTask("file:///tmp/delta/t1/date=a%20b/f2.parquet", "a b")),
+                        new DeltaRemoteFileInfo(newFileScanTask("file:///tmp/delta/t1/date=50%2525/f3.parquet", "50%")),
+                        new DeltaRemoteFileInfo(newFileScanTask("file:///other/date=C++%20x/f4.parquet", "C++ x")))),
+                null);
+
+        List<TScanRangeLocations> ranges = scanRangeSource.getOutputs(10);
+        Assertions.assertEquals(4, ranges.size());
+        Assertions.assertEquals("/date=C++/f+1.parquet",
+                ranges.get(0).getScan_range().getHdfs_scan_range().getRelative_path());
+        Assertions.assertEquals("/date=a b/f2.parquet",
+                ranges.get(1).getScan_range().getHdfs_scan_range().getRelative_path());
+        Assertions.assertEquals("/date=50%25/f3.parquet",
+                ranges.get(2).getScan_range().getHdfs_scan_range().getRelative_path());
+        Assertions.assertEquals("file:///other/date=C++ x/f4.parquet",
+                ranges.get(3).getScan_range().getHdfs_scan_range().getFull_path());
+    }
+
+    @Test
     public void testRepeatedPartitionDoesNotCountTwice(@Mocked Metadata metadata, @Mocked Format format)
             throws Exception {
         connectContext.getSessionVariable().setScanLakePartitionNumLimit(1);
