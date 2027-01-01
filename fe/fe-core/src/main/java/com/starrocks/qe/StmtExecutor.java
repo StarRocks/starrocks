@@ -909,6 +909,8 @@ public class StmtExecutor {
 
                     if (prepareStmt.getInnerStmt().isExistQueryScopeHint()) {
                         processQueryScopeHint();
+                        // execute() has recorded the warehouse of the session, the hint may name another one.
+                        context.getAuditEventBuilder().setWarehouse(context.getCurrentWarehouseName());
                     }
 
                     try {
@@ -1574,6 +1576,11 @@ public class StmtExecutor {
 
     private Map<String, String> collectQueryScopeSetVarHints(StatementBase stmt) {
         Map<String, String> hintSvs = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        if (stmt instanceof ExecuteStmt) {
+            // EXECUTE applies the hints of the statement that it runs.
+            PrepareStmtContext prepared = context.getPreparedStmt(((ExecuteStmt) stmt).getStmtName());
+            stmt = prepared == null ? null : prepared.getStmt().getInnerStmt();
+        }
         if (stmt == null || !stmt.isExistQueryScopeHint()) {
             return hintSvs;
         }
@@ -1645,9 +1652,10 @@ public class StmtExecutor {
                                     "the user variable name in the hint must not match any existing variable names"));
                         }
                         // Every EXECUTE of a prepared statement shares this hint, so compute the value in a copy.
+                        // The expression is copied too: the analyzer rewrites typeof(1), for example, in place.
                         UserVariable hinted = entry.getValue();
                         UserVariable userVariable = new UserVariable(hinted.getVariable(),
-                                hinted.getUnevaluatedExpression(), hinted.isFromHint(), hinted.getPos());
+                                hinted.getUnevaluatedExpression().clone(), hinted.isFromHint(), hinted.getPos());
                         SetStmtAnalyzer.analyzeUserVariable(userVariable);
                         SetStmtAnalyzer.calcuteUserVariable(userVariable);
                         if (userVariable.getEvaluatedExpression() == null) {
