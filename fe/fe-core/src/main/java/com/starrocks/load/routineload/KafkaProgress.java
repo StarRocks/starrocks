@@ -38,10 +38,12 @@ import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.Pair;
+<<<<<<< HEAD
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.KafkaUtil;
 import com.starrocks.persist.image.ProtoMaps;
@@ -55,6 +57,12 @@ import org.apache.logging.log4j.Logger;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+=======
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+>>>>>>> 21230fb1e0c ([BugFix][RB-2929] Persist the start offsets of Kafka routine load partitions (#74773))
 
 /**
  * this is description of kafka routine load progress
@@ -62,8 +70,6 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 // {"partitionIdToOffset": {}}
 public class KafkaProgress extends RoutineLoadProgress {
-    private static final Logger LOG = LogManager.getLogger(KafkaProgress.class);
-
     public static final String OFFSET_BEGINNING = "OFFSET_BEGINNING"; // -2
     public static final String OFFSET_END = "OFFSET_END"; // -1
     // OFFSET_ZERO is just for show info, if user specified offset is 0
@@ -142,47 +148,36 @@ public class KafkaProgress extends RoutineLoadProgress {
         }
     }
 
+    // The partitions whose offset is still the given symbolic one, OFFSET_BEGINNING_VAL or OFFSET_END_VAL
+    public List<Integer> getPartitionsAt(long symbolicOffset) {
+        List<Integer> partitions = Lists.newArrayList();
+        for (Map.Entry<Integer, Long> entry : partitionIdToOffset.entrySet()) {
+            if (entry.getValue() == symbolicOffset) {
+                partitions.add(entry.getKey());
+            }
+        }
+        return partitions;
+    }
+
     // modify the partition offset of this progress.
     // all partitions are validated by the caller
     public void modifyOffset(List<Pair<Integer, Long>> kafkaPartitionOffsets) throws DdlException {
         for (Pair<Integer, Long> pair : kafkaPartitionOffsets) {
             partitionIdToOffset.put(pair.first, pair.second);
         }
-        // update kafkaPartitionOffsets as well, so that the current partitonIdToOffset can be completely persisted
-        for (Integer partitionId : partitionIdToOffset.keySet()) {
-            Pair<Integer, Long> pair = new Pair<>(partitionId, partitionIdToOffset.get(partitionId));
-            if (!kafkaPartitionOffsets.contains(pair)) {
-                LOG.info("add {} to kafkaPartitionOffsets {}", pair, kafkaPartitionOffsets);
-                kafkaPartitionOffsets.add(pair);
-            }
-        }
     }
 
-    // convert offset of OFFSET_END and OFFSET_BEGINNING to current offset number
-    public void convertOffset(String brokerList, String topic, Map<String, String> properties, ComputeResource computeResource)
-            throws StarRocksException {
-        List<Integer> beginningPartitions = Lists.newArrayList();
-        List<Integer> endPartitions = Lists.newArrayList();
+    // Adds the offset of every partition that is not in `kafkaPartitionOffsets`, so that the journal record they go
+    // into has the whole progress. For the caller to do before it writes the record.
+    public void addMissingPartitionsTo(List<Pair<Integer, Long>> kafkaPartitionOffsets) {
+        Set<Integer> partitions = Sets.newHashSet();
+        for (Pair<Integer, Long> pair : kafkaPartitionOffsets) {
+            partitions.add(pair.first);
+        }
         for (Map.Entry<Integer, Long> entry : partitionIdToOffset.entrySet()) {
-            Integer part = entry.getKey();
-            Long offset = entry.getValue();
-            if (offset == -2L) {
-                beginningPartitions.add(part);
+            if (!partitions.contains(entry.getKey())) {
+                kafkaPartitionOffsets.add(Pair.create(entry.getKey(), entry.getValue()));
             }
-            if (offset == -1L) {
-                endPartitions.add(part);
-            }
-        }
-
-        if (beginningPartitions.size() > 0) {
-            Map<Integer, Long> partOffsets = KafkaUtil.getBeginningOffsets(
-                    brokerList, topic, ImmutableMap.copyOf(properties), beginningPartitions, computeResource);
-            partitionIdToOffset.putAll(partOffsets);
-        }
-        if (endPartitions.size() > 0) {
-            Map<Integer, Long> partOffsets = KafkaUtil.getLatestOffsets(
-                    brokerList, topic, ImmutableMap.copyOf(properties), endPartitions, computeResource);
-            partitionIdToOffset.putAll(partOffsets);
         }
     }
 

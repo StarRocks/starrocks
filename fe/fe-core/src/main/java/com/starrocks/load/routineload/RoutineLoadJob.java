@@ -337,6 +337,9 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
     protected QueryableReentrantReadWriteLock lock = new QueryableReentrantReadWriteLock(true);
 
+    // Whether RoutineLoadMgr has another job object under the ID of this one, see replace(). Guarded by the job lock.
+    protected boolean replaced = false;
+
     // Monotonically increased whenever `applyModifyJob` is called with a non-null
     // RoutineLoadDataSourceProperties (i.e. any ALTER ROUTINE LOAD that carries a data-source
     // clause), regardless of whether `modifyDataSourceProperties` actually mutated a field or
@@ -562,6 +565,21 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
     protected void writeUnlock() {
         lock.exclusiveUnlock();
+    }
+
+    /**
+     * Runs {@code replacement}, which puts another job object with the same ID in the place of this one, as every refresh
+     * of a failover group does. The journal finds a job by its ID, so an offset this object journals from then on would
+     * change the other one on the other FEs. An ALTER checks {@link #replaced} and journals under the job lock, so it
+     * is either done before the replacement or refused.
+     */
+    public void replace(Runnable replacement) {
+        writeLock();
+        try {
+            replacement.run();
+        } finally {
+            writeUnlock();
+        }
     }
 
     public long getTaskConsumeSecond() {
@@ -2548,22 +2566,35 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             if (state != JobState.PAUSED) {
                 throw new DdlException("Only supports modification of PAUSED jobs");
             }
+            if (replaced) {
+                throw new DdlException("A refresh of the failover group has just replaced the job, please try again");
+            }
             if (jobProperties != null) {
                 // under the lock, so that another ALTER cannot change the execution mode after the check
                 checkAgainstExecutionMode(jobProperties);
             }
+            final RoutineLoadDataSourceProperties completedProperties =
+                    dataSourceProperties == null ? null : completeDataSourceProperties(dataSourceProperties);
             AlterRoutineLoadJobOperationLog log = new AlterRoutineLoadJobOperationLog(id,
-                    jobProperties, dataSourceProperties, originStatement);
+                    jobProperties, completedProperties, originStatement);
             GlobalStateMgr.getCurrentState().getEditLog().logAlterRoutineLoadJob(log,
-                    wal -> applyModifyJob(routineLoadDesc, jobProperties, dataSourceProperties));
+                    wal -> applyModifyJob(routineLoadDesc, jobProperties, completedProperties));
         } finally {
             writeUnlock();
         }
     }
 
-    private void applyModifyJob(RoutineLoadDesc routineLoadDesc,
-                                Map<String, String> jobProperties,
-                                RoutineLoadDataSourceProperties dataSourceProperties) {
+    // The data source properties for the journal record of an ALTER: what the statement gives, and what the record has to
+    // carry besides. The given ones belong to the statement and stay as they are. Called under the write lock, before the
+    // record is written.
+    protected RoutineLoadDataSourceProperties completeDataSourceProperties(
+            RoutineLoadDataSourceProperties dataSourceProperties) {
+        return dataSourceProperties;
+    }
+
+    protected void applyModifyJob(RoutineLoadDesc routineLoadDesc,
+                                  Map<String, String> jobProperties,
+                                  RoutineLoadDataSourceProperties dataSourceProperties) {
         if (routineLoadDesc != null) {
             setRoutineLoadDesc(routineLoadDesc);
             mergeLoadDescToOriginStatement(routineLoadDesc);

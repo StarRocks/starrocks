@@ -40,6 +40,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.annotations.SerializedName;
@@ -56,6 +57,7 @@ import com.starrocks.common.LoadException;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.io.DeepCopy;
 import com.starrocks.common.util.CredentialMask;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.KafkaUtil;
@@ -68,11 +70,15 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.Load;
 import com.starrocks.metric.RoutineLoadLagTimeMetricMgr;
+<<<<<<< HEAD
 import com.starrocks.persist.image.ProtoLists;
 import com.starrocks.persist.image.ProtoMaps;
 import com.starrocks.persist.proto.KafkaPartitionOffsetsPB;
 import com.starrocks.persist.proto.KafkaRoutineLoadJobPB;
 import com.starrocks.persist.proto.RoutineLoadJobPB;
+=======
+import com.starrocks.persist.AlterRoutineLoadJobOperationLog;
+>>>>>>> 21230fb1e0c ([BugFix][RB-2929] Persist the start offsets of Kafka routine load partitions (#74773))
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
@@ -95,6 +101,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -136,6 +143,12 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     @SerializedName("ckpo")
     private List<Pair<Integer, Long>> customeKafkaPartitionOffsets = null;
     boolean useDefaultGroupId = true;
+    // Whether updateNewPartitionProgress added partitions that no journal record has yet, see resolveStartOffsets.
+    // Guarded by the job lock. Runtime only: a new leader finds these partitions missing and adds them itself.
+    private boolean hasUnjournaledPartitions = false;
+    // The partitions whose start resolveStartOffsets is asking the brokers for. An ALTER takes out those it gives an
+    // offset. Guarded by the job lock. Runtime only.
+    private final Set<Integer> askedPartitions = Sets.newHashSet();
 
     // written by the scheduler threads that check new data, and read by the rounds and SHOW
     private Map<Integer, Long> latestPartitionOffsets = Maps.newConcurrentMap();
@@ -257,7 +270,89 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         // because the file info can be changed anytime.
         convertCustomProperties(true);
 
-        ((KafkaProgress) progress).convertOffset(brokerList, topic, convertedCustomProperties, computeResource);
+        resolveStartOffsets();
+    }
+
+    // Decides where the partitions start whose offset is still OFFSET_BEGINNING or OFFSET_END, and journals the offsets
+    // of all partitions. A commit journals only the partitions it consumed messages of, so without this record the start
+    // of an idle partition would be known to this leader alone: the next one would ask the brokers again and skip what
+    // arrived since, or take the partition for a new one and read it from its beginning.
+    private void resolveStartOffsets() throws StarRocksException {
+        final KafkaProgress kafkaProgress = (KafkaProgress) progress;
+        final List<Integer> beginningPartitions;
+        final List<Integer> endPartitions;
+        final String brokers;
+        final ImmutableMap<String, String> properties;
+        writeLock();
+        try {
+            beginningPartitions = kafkaProgress.getPartitionsAt(KafkaProgress.OFFSET_BEGINNING_VAL);
+            endPartitions = kafkaProgress.getPartitionsAt(KafkaProgress.OFFSET_END_VAL);
+            askedPartitions.clear();
+            askedPartitions.addAll(beginningPartitions);
+            askedPartitions.addAll(endPartitions);
+            if (askedPartitions.isEmpty() && !hasUnjournaledPartitions) {
+                return;
+            }
+            // both under the job lock, as an ALTER can change both
+            brokers = brokerList;
+            properties = snapshotConvertedCustomProperties();
+        } finally {
+            writeUnlock();
+        }
+
+        // a BE asks the brokers, so without the job lock
+        final Map<Integer, Long> answer = Maps.newHashMap();
+        if (!beginningPartitions.isEmpty() || !endPartitions.isEmpty()) {
+            // A request for the offset of a partition that the topic does not have fails as a whole. The job can know one, for
+            // example since an ALTER changed the brokers. currentKafkaPartitions does not tell, as it can be older than that.
+            final Set<Integer> topicPartitions = Sets.newHashSet(
+                    KafkaUtil.getAllKafkaPartitions(brokers, topic, properties, computeResource));
+            beginningPartitions.retainAll(topicPartitions);
+            endPartitions.retainAll(topicPartitions);
+        }
+        if (!beginningPartitions.isEmpty()) {
+            answer.putAll(KafkaUtil.getBeginningOffsets(
+                    brokers, topic, properties, beginningPartitions, computeResource));
+        }
+        if (!endPartitions.isEmpty()) {
+            answer.putAll(KafkaUtil.getLatestOffsets(brokers, topic, properties, endPartitions, computeResource));
+        }
+
+        writeLock();
+        try {
+            if (state.isFinalState() || replaced) {
+                return;
+            }
+            // A partition that an ALTER took out keeps what the ALTER gave it. If that is not a number, the job gets no
+            // tasks until the next round of the scheduler has asked again.
+            askedPartitions.retainAll(answer.keySet());
+            if (askedPartitions.isEmpty() && !hasUnjournaledPartitions) {
+                return;
+            }
+            final RoutineLoadDataSourceProperties offsets = new RoutineLoadDataSourceProperties();
+            final List<Pair<Integer, Long>> partitionOffsets = offsets.getKafkaPartitionOffsets();
+            for (Integer partition : askedPartitions) {
+                partitionOffsets.add(Pair.create(partition, answer.get(partition)));
+            }
+            kafkaProgress.addMissingPartitionsTo(partitionOffsets);
+            // the record that an ALTER to these offsets writes, which older versions replay as well
+            GlobalStateMgr.getCurrentState().getEditLog().logAlterRoutineLoadJob(
+                    new AlterRoutineLoadJobOperationLog(id, null, offsets, null),
+                    wal -> applyModifyJob(null, null, offsets));
+            hasUnjournaledPartitions = false;
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    // Whether a partition that the job reads has a start that is still OFFSET_BEGINNING or OFFSET_END, or that is not
+    // journaled yet
+    private boolean hasPendingStartOffsets() {
+        final KafkaProgress kafkaProgress = (KafkaProgress) progress;
+        return hasUnjournaledPartitions || currentKafkaPartitions.stream()
+                .map(kafkaProgress::getOffsetByPartition)
+                .anyMatch(offset -> offset != null
+                        && (offset == KafkaProgress.OFFSET_BEGINNING_VAL || offset == KafkaProgress.OFFSET_END_VAL));
     }
 
     public synchronized void convertCustomProperties(boolean rebuild) throws DdlException {
@@ -304,6 +399,11 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         List<RoutineLoadTaskInfo> result = new ArrayList<>();
         writeLock();
         try {
+            if (state == JobState.NEED_SCHEDULE && hasPendingStartOffsets()) {
+                // The job was altered since prepare(), or the topic does not have one of its partitions any more. The next
+                // round of the scheduler looks up the partitions and calls prepare() again.
+                return;
+            }
             if (state == JobState.NEED_SCHEDULE) {
                 // A coordinated job runs one task per round over all partitions; it splits the partitions into
                 // instances when the round is scheduled. Its first round starts at once and waits for data there.
@@ -944,6 +1044,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
                     beginOffSet = KafkaProgress.OFFSET_BEGINNING_VAL;
                 }
                 ((KafkaProgress) progress).addPartitionOffset(Pair.create(kafkaPartition, beginOffSet));
+                hasUnjournaledPartitions = true;
                 if (LOG.isDebugEnabled()) {
                     LOG.debug(new LogBuilder(LogKey.ROUTINE_LOAD_JOB, id)
                             .add("kafka_partition_id", kafkaPartition)
@@ -1209,6 +1310,26 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
                 }
             }
         }
+    }
+
+    // An ALTER that gives the offsets of some partitions journals those of all partitions, and so does any ALTER of a job
+    // that has not been scheduled since it discovered partitions. No other record has these, and a new leader takes the
+    // partitions it does not know for new ones: it reads them from their beginning, or from the kafka_default_offsets
+    // that the ALTER gives.
+    @Override
+    protected RoutineLoadDataSourceProperties completeDataSourceProperties(
+            RoutineLoadDataSourceProperties dataSourceProperties) {
+        List<Pair<Integer, Long>> kafkaPartitionOffsets = dataSourceProperties.getKafkaPartitionOffsets();
+        // What resolveStartOffsets may be asking the brokers right now does not hold for these any more. It does for the
+        // others, also if the ALTER changes the brokers: such an ALTER never moves the offsets of a job.
+        kafkaPartitionOffsets.forEach(partitionOffset -> askedPartitions.remove(partitionOffset.first));
+        if (!hasUnjournaledPartitions && kafkaPartitionOffsets.isEmpty()) {
+            return dataSourceProperties;
+        }
+        RoutineLoadDataSourceProperties completedProperties =
+                DeepCopy.copyWithGson(dataSourceProperties, RoutineLoadDataSourceProperties.class);
+        ((KafkaProgress) progress).addMissingPartitionsTo(completedProperties.getKafkaPartitionOffsets());
+        return completedProperties;
     }
 
     @Override
