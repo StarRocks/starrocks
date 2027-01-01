@@ -730,76 +730,6 @@ TEST_F(LakeAutoIncrementPartialUpdateTest, test_batch_cross_publish_ignores_prun
               }));
 }
 
-<<<<<<< HEAD
-=======
-// A partial update without the auto increment column finds all its keys in the tablet. A delete of key 0 is published
-// before it. The writer gave each row a new auto increment value, so the publish of the partial update inserts key 0
-// again, with its new value: one insert change. The update of each other key keeps the value of its row, and is one
-// delete change and one insert change.
-TEST_F(LakeAutoIncrementPartialUpdateTest, test_cdc_stats_with_concurrent_delete) {
-    recreate_schema(1);
-    _tablet_metadata->mutable_cdc_metadata()->set_enable_cdc(true);
-    CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
-    const int64_t tablet_id = _tablet_metadata->id();
-    start_auto_increment_ids();
-    DeferOp clear_sync_point([]() {
-        SyncPoint::GetInstance()->ClearAllCallBacks();
-        SyncPoint::GetInstance()->DisableProcessing();
-    });
-    auto write_txn = [&](const Chunk& chunk, const std::vector<SlotDescriptor*>& slots,
-                         bool miss_auto_increment_column) {
-        std::vector<uint32_t> indexes(chunk.num_rows());
-        std::iota(indexes.begin(), indexes.end(), 0);
-        const int64_t txn_id = next_id();
-        ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
-                                             .set_tablet_manager(_tablet_mgr.get())
-                                             .set_tablet_id(tablet_id)
-                                             .set_txn_id(txn_id)
-                                             .set_partition_id(_partition_id)
-                                             .set_mem_tracker(_mem_tracker.get())
-                                             .set_schema_id(_tablet_schema->id())
-                                             .set_slot_descriptors(&slots)
-                                             .set_miss_auto_increment_column(miss_auto_increment_column)
-                                             .set_table_id(_table_id)
-                                             .build());
-        CHECK_OK(writer->open());
-        CHECK_OK(writer->write(chunk, indexes.data(), indexes.size()));
-        CHECK_OK(writer->finish_with_txnlog());
-        writer->close();
-        return txn_id;
-    };
-    SlotDescriptor c2_slot(2, "c2", TYPE_BIGINT_DESC);
-    SlotDescriptor op_slot(3, "__op", TYPE_TINYINT_DESC);
-    const std::vector<SlotDescriptor*> all_slots{_slot_pointers[0], _slot_pointers[1], &c2_slot, &op_slot};
-    // Whole rows of the first |num_keys| keys, each with |op|.
-    auto rows_chunk = [&](int num_keys, TOpType::type op) {
-        Chunk chunk = generate_data(num_keys, /*partial=*/false);
-        auto ops = Int8Column::create();
-        for (int i = 0; i < num_keys; i++) {
-            ops->append(op);
-        }
-        chunk.append_column(std::move(ops), op_slot.id());
-        return chunk;
-    };
-    const Chunk all_rows = rows_chunk(kChunkSize, TOpType::UPSERT);
-    const Chunk partial_rows = generate_data(kChunkSize, /*partial=*/true);
-    const Chunk first_row = rows_chunk(1, TOpType::DELETE);
-
-    // The writer gives key k the auto increment value k + 1, the value it has in |all_rows|.
-    const int64_t upsert_txn_id = write_txn(all_rows, all_slots, /*miss_auto_increment_column=*/true);
-    ASSERT_OK(publish_single_version(tablet_id, 2, upsert_txn_id).status());
-    const int64_t update_txn_id = write_txn(partial_rows, _slot_pointers, /*miss_auto_increment_column=*/true);
-    const int64_t delete_txn_id = write_txn(first_row, all_slots, /*miss_auto_increment_column=*/false);
-    ASSERT_OK(publish_single_version(tablet_id, 3, delete_txn_id).status());
-    ASSERT_OK(publish_single_version(tablet_id, 4, update_txn_id).status());
-    // The new row of key 0 has a value that no row had before, and the default of c2.
-    EXPECT_EQ(kChunkSize, check(4, [](int c0, int c1, int c2) {
-                  return c0 == 0 ? c1 > kChunkSize && c2 == 0 : c1 - 1 == c0 && c2 == c0;
-              }));
-    expect_cdc_stats(_tablet_mgr.get(), tablet_id, 4,
-                     {.base_version = 3, .insert_changes = kChunkSize, .delete_changes = kChunkSize - 1});
-}
-
 // Loads with an __op column that leave out the AUTO_INCREMENT column. The parameters are whether the load has c2 (only
 // then it goes through the load spill), and how many segments publish prepares at a time.
 class LakeAutoIncrementWithDeletesTest : public LakeAutoIncrementPartialUpdateTest,
@@ -1060,7 +990,7 @@ TEST_P(LakeAutoIncrementWithDeletesTest, test_publish_after_tablet_split) {
         for (int i = 0; i < 2; i++) {
             PublishTabletInfo info(PublishTabletInfo::SPLITTING_TABLET, _tablet_metadata->id(), children[i],
                                    /*split_count=*/2, /*split_index=*/i);
-            auto res = publish_version(_tablet_mgr.get(), info, version - 1, version, txns, false, std::nullopt);
+            auto res = publish_version(_tablet_mgr.get(), info, version - 1, version, txns, false);
             ASSERT_OK(res.status());
         }
     };
@@ -1100,7 +1030,6 @@ INSTANTIATE_TEST_SUITE_P(LakeAutoIncrementWithDeletesTest, LakeAutoIncrementWith
                                     std::to_string(std::get<1>(info.param));
                          });
 
->>>>>>> a6361fe0b7c ([BugFix][RB-2876] Fix BE crashes and lost data when a partial update with deletes flushes several memtables into one tablet (#75189))
 // A load that leaves out the AUTO_INCREMENT column writes a candidate id for each of its rows, and publish picks: a new
 // row takes its candidate, a row whose key exists keeps the id it has. When the load was written before a tablet split
 // and is published after it, every child reads its own slice of the segment, so a row's position in the slice is not its

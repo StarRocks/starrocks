@@ -515,14 +515,8 @@ public:
         return StorageEngine::instance()->tablet_manager()->get_tablet(tablet_id, false);
     }
 
-<<<<<<< HEAD
-    TabletSharedPtr create_tablet_column_with_row(int64_t tablet_id, int32_t schema_hash,
-                                                  bool multi_column_pk = false) {
-=======
     TabletSharedPtr create_tablet_column_with_row(int64_t tablet_id, int32_t schema_hash, bool multi_column_pk = false,
-                                                  int32_t varchar_len = TypeDescriptor::MAX_VARCHAR_LENGTH,
                                                   TStorageType::type storage_type = TStorageType::COLUMN) {
->>>>>>> a6361fe0b7c ([BugFix][RB-2876] Fix BE crashes and lost data when a partial update with deletes flushes several memtables into one tablet (#75189))
         TCreateTabletReq request;
         request.tablet_id = tablet_id;
         request.__set_version(1);

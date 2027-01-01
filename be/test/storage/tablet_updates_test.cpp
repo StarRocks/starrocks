@@ -4009,8 +4009,7 @@ TEST_F(TabletUpdatesTest, partial_update_with_deletes_after_delete_only_flush) {
 
 // A partial update of a row store table that names only the key columns has no value column to read from its segments.
 TEST_F(TabletUpdatesTest, column_with_row_partial_update_of_only_key) {
-    _tablet = create_tablet_column_with_row(rand(), rand(), false, TypeDescriptor::MAX_VARCHAR_LENGTH,
-                                            TStorageType::COLUMN_WITH_ROW);
+    _tablet = create_tablet_column_with_row(rand(), rand(), false, TStorageType::COLUMN_WITH_ROW);
     ASSERT_TRUE(_tablet->is_column_with_row_store());
     std::vector<int64_t> keys;
     for (int64_t key = 0; key < 60; key++) {
