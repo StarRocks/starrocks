@@ -19,11 +19,7 @@
 #include <algorithm>
 #include <vector>
 
-<<<<<<< HEAD
-=======
-#include "base/time/time.h"
-#include "column/chunk_slice.h"
->>>>>>> 7e90abe ([BugFix] Split cached query cache chunks that exceed chunk_size (#89197))
+#include "column/column_helper.h"
 #include "column/vectorized_fwd.h"
 #include "common/compiler_util.h"
 #include "exec/pipeline/pipeline_driver.h"
@@ -208,15 +204,8 @@ Chunks CacheOperator::_load_cached_chunks(const CacheValue& cache_value) const {
 
 Status CacheOperator::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(Operator::prepare(state));
-<<<<<<< HEAD
-=======
     _chunk_size = state->chunk_size();
     DCHECK_GT(_chunk_size, 0);
-    if (_cache_param.is_lake) {
-        _lake_tablet_manager = StorageEnv::GetInstance()->lake_tablet_manager();
-        RETURN_IF(_lake_tablet_manager == nullptr, Status::InternalError("lake tablet manager is not initialized"));
-    }
->>>>>>> 7e90abe ([BugFix] Split cached query cache chunks that exceed chunk_size (#89197))
     _push_chunk_num_counter = ADD_COUNTER(_unique_metrics, "PushChunkNum", TUnit::UNIT);
     _cache_probe_timer = ADD_TIMER(_unique_metrics, "CacheProbeTime");
     _cache_probe_chunks_counter = ADD_COUNTER(_unique_metrics, "CacheProbeChunkNum", TUnit::UNIT);
