@@ -152,6 +152,39 @@ TEST_F(LakeTabletTest, test_get_tablet_num_rows) {
     ASSERT_EQ(num_rows_with_version, 34);
 }
 
+TEST_F(LakeTabletTest, test_has_delete_predicates_in_version_range) {
+    ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(_tablet_metadata->id()));
+
+    TabletMetadata metadata(*_tablet_metadata);
+    metadata.set_version(2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+
+    metadata.set_version(3);
+    auto* delete_rowset = metadata.add_rowsets();
+    delete_rowset->set_id(1);
+    delete_rowset->set_version(3);
+    delete_rowset->mutable_delete_predicate()->set_version(-1);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+
+    ASSIGN_OR_ABORT(auto single_version, tablet.has_delete_predicates(Version(3, 3)));
+    EXPECT_TRUE(single_version);
+    ASSIGN_OR_ABORT(auto last_version, tablet.has_delete_predicates(Version(2, 3)));
+    EXPECT_TRUE(last_version);
+
+    metadata.set_version(4);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+    ASSIGN_OR_ABORT(auto older_delete, tablet.has_delete_predicates(Version(4, 4)));
+    EXPECT_FALSE(older_delete);
+
+    metadata.set_version(5);
+    auto* legacy_delete_rowset = metadata.add_rowsets();
+    legacy_delete_rowset->set_id(2);
+    legacy_delete_rowset->mutable_delete_predicate()->set_version(-1);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+    ASSIGN_OR_ABORT(auto unknown_version, tablet.has_delete_predicates(Version(5, 5)));
+    EXPECT_TRUE(unknown_version);
+}
+
 TEST_F(LakeTabletTest, test_get_basic_info) {
     create_rowsets_for_testing();
 
