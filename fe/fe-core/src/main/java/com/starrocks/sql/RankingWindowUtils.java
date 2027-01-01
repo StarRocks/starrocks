@@ -78,6 +78,11 @@ public class RankingWindowUtils {
             if (!function.isAggregateFn()) {
                 return false;
             }
+            // DISTINCT can't be split: the local phase would keep plain COUNT/SUM/AVG states, and merging them
+            // loses the deduplication. Leave the call alone so that the DISTINCT window rewrite can handle it.
+            if (callOperator.isDistinct()) {
+                return false;
+            }
             // if any function has at least two columns, we don't support this optimization.
             if (callOperator.getArguments().size() > 1) {
                 return false;
