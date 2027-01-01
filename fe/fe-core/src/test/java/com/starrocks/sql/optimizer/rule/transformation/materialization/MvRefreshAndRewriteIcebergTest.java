@@ -23,12 +23,9 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
-<<<<<<< HEAD
-import com.starrocks.common.profile.Tracers;
-=======
 import com.starrocks.common.Pair;
+import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
->>>>>>> e65ba087481 ([BugFix][RB-1609] Fix wrong results and refresh failures of partially stale partitioned MVs (#76312))
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.connector.iceberg.MockIcebergTable;
 import com.starrocks.qe.ConnectContext;
