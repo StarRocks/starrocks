@@ -921,6 +921,11 @@ public class ListPartitionPruner implements PartitionPruner {
         if (scanOperator == null || !scanOperator.getTable().isHiveTable()) {
             return partitionValueMap;
         }
+        // Normalizing a key to its own type only changes a DECIMAL (its scale). The keys of a column share its type,
+        // so the map of any other column is used as it is: a copy per predicate is costly with many partitions.
+        if (partitionValueMap.isEmpty() || !(partitionValueMap.firstKey() instanceof DecimalLiteral)) {
+            return partitionValueMap;
+        }
 
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> newMap =
                 new ConcurrentSkipListMap<>(partitionValueMap.comparator());

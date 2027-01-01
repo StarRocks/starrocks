@@ -30,7 +30,6 @@ import com.starrocks.connector.hive.HiveMetaClient;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.sql.ast.PartitionValue;
 import com.starrocks.sql.ast.expression.LiteralExpr;
-import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.Type;
 import org.apache.commons.collections4.CollectionUtils;
@@ -127,7 +126,8 @@ public final class PListCell extends PCell {
                     String.format("item size %s is not equal to columns size %s", item.size(), columns.size()));
             List<LiteralExpr> literalExprs = Lists.newArrayList();
             for (int i = 0; i < item.size(); i++) {
-                literalExprs.add(LiteralExprFactory.create(item.get(i), columns.get(i).getType()));
+                // the null partition is stored as a placeholder string, PartitionValue turns it back into NULL
+                literalExprs.add(new PartitionValue(item.get(i)).getValue(columns.get(i).getType()));
             }
             partitionKeys.add(new PartitionKey(literalExprs, types));
         }

@@ -1,0 +1,58 @@
+-- name: test_spill_agg_not_null_covariance
+CREATE TABLE t1 (
+    g INT NOT NULL,
+    a DOUBLE NOT NULL,
+    b DOUBLE NOT NULL
+) DUPLICATE KEY(g) DISTRIBUTED BY HASH(g) BUCKETS 1 PROPERTIES('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO t1 SELECT generate_series % 50000, generate_series, generate_series * 2 FROM TABLE(generate_series(1, 200000));
+-- result:
+-- !result
+set enable_spill=false;
+-- result:
+-- !result
+set new_planner_agg_stage=1;
+-- result:
+-- !result
+set pipeline_dop=1;
+-- result:
+-- !result
+select count(*), count(x), round(sum(x)), count(y), round(sum(y) / 1000000) from (select g, corr(a, b) x, covar_samp(a, b) y from t1 group by g) t;
+-- result:
+50000	50000	50000	50000	416666667
+-- !result
+set enable_spill=true;
+-- result:
+-- !result
+set spill_mode='force';
+-- result:
+-- !result
+set enable_agg_spill_preaggregation=true;
+-- result:
+-- !result
+set spill_mem_table_size=1048576;
+-- result:
+-- !result
+set spill_partitionwise_agg=false;
+-- result:
+-- !result
+select count(*), count(x), round(sum(x)) from (select g, corr(a, b) x from t1 group by g) t;
+-- result:
+50000	50000	50000
+-- !result
+select count(*), count(x), round(sum(x) / 1000000) from (select g, covar_samp(a, b) x from t1 group by g) t;
+-- result:
+50000	50000	416666667
+-- !result
+set spill_partitionwise_agg=true;
+-- result:
+-- !result
+select count(*), count(x), round(sum(x)) from (select g, corr(a, b) x from t1 group by g) t;
+-- result:
+50000	50000	50000
+-- !result
+select count(*), count(x), round(sum(x) / 1000000) from (select g, covar_samp(a, b) x from t1 group by g) t;
+-- result:
+50000	50000	416666667
+-- !result

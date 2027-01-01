@@ -25,6 +25,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 
@@ -4346,6 +4347,35 @@ TEST_F(FileReaderTest, all_type_has_null_page_decimal) {
     ASSERT_EQ(group_readers[0]->get_range().to_string(), "([40000,90000))");
 }
 
+// test_data/fixed_length_decimal_legacy.parquet comes from apache/parquet-testing. parquet-mr 1.8.2 wrote value
+// DECIMAL(13,2) = 1.00 ... 24.00 as FIXED_LEN_BYTE_ARRAY and compared the bytes as signed, so the footer says
+// min = 2.00 (0x..C8) although the smallest value is 1.00 (0x..64).
+TEST_F(FileReaderTest, legacy_fixed_length_decimal_ignores_min_max) {
+    const std::string file_path = "./be/test/formats/parquet/test_data/fixed_length_decimal_legacy.parquet";
+    const SlotId slot_id = 0;
+    Utils::SlotDesc slot_descs[] = {{"value", TYPE_DECIMAL128_DESC, slot_id}, {""}};
+
+    std::vector<TExpr> t_conjuncts;
+    ParquetUTBase::append_decimal_conjunct(TExprOpcode::EQ, slot_id, "1.000000000", &t_conjuncts);
+    std::vector<ExprContext*> expr_ctxs;
+    ParquetUTBase::create_conjunct_ctxs(&_pool, _runtime_state, &t_conjuncts, &expr_ctxs);
+    auto* ctx = _create_scan_context(slot_descs, file_path);
+    ctx->format_scan_context.conjunct_ctxs_by_slot.insert({slot_id, expr_ctxs});
+    TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+    ParquetUTBase::setup_conjuncts_manager(ctx->format_scan_context.conjunct_ctxs_by_slot[slot_id], nullptr, tuple_desc,
+                                           _runtime_state, ctx);
+
+    auto file_reader = _create_file_reader(file_path);
+    ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+    ASSERT_EQ(1, file_reader->row_group_size());
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnHelper::create_column(TYPE_DECIMAL128_DESC, true), slot_id);
+    ASSERT_OK(file_reader->get_next(&chunk));
+    ASSERT_EQ(1, chunk->num_rows());
+    EXPECT_EQ("1.000000000", chunk->get_column_by_slot_id(slot_id)->debug_item(0));
+}
+
 TEST_F(FileReaderTest, all_null_group_in_filter) {
     SlotId slot_id = 1;
 
@@ -6577,6 +6607,51 @@ TEST_F(FileReaderTest, test_lookup_row_ids_reads_only_requested_rows) {
             EXPECT_EQ(static_cast<int64_t>(positions.size()), g_hdfs_stats.raw_rows_read - raw_rows_before);
         }
         EXPECT_EQ(param.use_page_cache, g_hdfs_stats.page_cache_read_counter > cache_hits_before);
+    }
+}
+
+// An empty row group has no data page and its offsets start from 0. It must not become a split task, whose range would
+// select the row group at the head of the file again.
+TEST_F(FileReaderTest, TestSplitTasksWithEmptyRowGroup) {
+    std::vector<int32_t> expected(40);
+    std::iota(expected.begin(), expected.end(), 0);
+
+    for (const std::string position : {"head", "middle", "tail"}) {
+        SCOPED_TRACE(position);
+        const std::string path = "./be/test/formats/parquet/test_data/empty_row_group_" + position + ".parquet";
+        Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+
+        auto* ctx = _create_scan_context(slot_descs, path);
+        ctx->format_scan_context.options.enable_split_tasks = true;
+        // one split task per row group
+        ctx->format_scan_context.options.connector_max_split_size = 1;
+        auto file_reader = _create_file_reader(path);
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+        const auto& split_tasks = ctx->format_scan_context.split.split_tasks;
+        EXPECT_EQ(4, split_tasks.size());
+
+        std::vector<int32_t> actual;
+        for (const auto& split_task : split_tasks) {
+            auto* split_ctx = _create_scan_context(slot_descs, path);
+            split_ctx->format_scan_context.options.enable_split_tasks = true;
+            split_ctx->format_scan_context.split_context = split_task.get();
+            split_ctx->format_scan_context.scan_range_offset = split_task->start_offset;
+            split_ctx->format_scan_context.scan_range_length = split_task->end_offset - split_task->start_offset;
+            auto split_reader = _create_file_reader(path);
+            ASSERT_OK(split_reader->init(&split_ctx->format_scan_context));
+            while (true) {
+                auto chunk = std::make_shared<Chunk>();
+                chunk->append_column(ColumnHelper::create_column(TYPE_INT_DESC, true), 0);
+                Status status = split_reader->get_next(&chunk);
+                if (status.is_end_of_file()) break;
+                ASSERT_OK(status);
+                for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                    actual.push_back(chunk->get_column_by_slot_id(0)->get(i).get_int32());
+                }
+            }
+        }
+        std::sort(actual.begin(), actual.end());
+        EXPECT_EQ(expected, actual);
     }
 }
 

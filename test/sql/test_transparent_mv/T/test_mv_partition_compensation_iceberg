@@ -1,0 +1,78 @@
+-- name: test_mv_partition_compensation_iceberg
+-- Base partitions that change after a refresh, compensated on rewrite and then refreshed: a str2date format other
+-- than yyyy-MM-dd, and NULL partitions of range, list and multi-column list MVs.
+function: create_catalog("ice_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+create database ice_${uuid0}.ice_db_${uuid0};
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.s8(v int, dt string) PARTITION BY (dt);
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.sd(v int, d date) PARTITION BY (d);
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.ss(v int, p string) PARTITION BY (p);
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.sm(v int, d date, p string) PARTITION BY (d, p);
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.s8 VALUES(1,'20240101');
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.sd VALUES(1,'2024-01-01'),(2,'2024-01-02');
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.ss VALUES(1,'a'),(2,NULL);
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.sm VALUES(1,'2024-01-01','a'),(2,'2024-01-01',NULL);
+CREATE MATERIALIZED VIEW m8 PARTITION BY str2date(dt,'%Y%m%d') DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,dt FROM ice_${uuid0}.ice_db_${uuid0}.s8;
+CREATE MATERIALIZED VIEW md PARTITION BY d DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,d FROM ice_${uuid0}.ice_db_${uuid0}.sd;
+CREATE MATERIALIZED VIEW ms PARTITION BY p DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,p FROM ice_${uuid0}.ice_db_${uuid0}.ss;
+CREATE MATERIALIZED VIEW mm PARTITION BY (d,p) DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,d,p FROM ice_${uuid0}.ice_db_${uuid0}.sm;
+REFRESH MATERIALIZED VIEW m8 WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW md WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW ms WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mm WITH SYNC MODE;
+
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.s8 VALUES(3,'20240103'),(9,NULL);
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.sd VALUES(9,NULL);
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.ss VALUES(9,NULL);
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.sm VALUES(9,'2024-01-01',NULL);
+function: print_hit_materialized_view("SELECT v,dt FROM ice_${uuid0}.ice_db_${uuid0}.s8", "m8")
+function: print_hit_materialized_view("SELECT v,d FROM ice_${uuid0}.ice_db_${uuid0}.sd", "md")
+function: print_hit_materialized_view("SELECT v,p FROM ice_${uuid0}.ice_db_${uuid0}.ss", "ms")
+function: print_hit_materialized_view("SELECT v,d,p FROM ice_${uuid0}.ice_db_${uuid0}.sm", "mm")
+[UNORDERED]SELECT v,dt FROM ice_${uuid0}.ice_db_${uuid0}.s8;
+[UNORDERED]SELECT v,d FROM ice_${uuid0}.ice_db_${uuid0}.sd;
+[UNORDERED]SELECT v,p FROM ice_${uuid0}.ice_db_${uuid0}.ss;
+[UNORDERED]SELECT v,d,p FROM ice_${uuid0}.ice_db_${uuid0}.sm;
+
+REFRESH MATERIALIZED VIEW m8 WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW md WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW ms WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mm WITH SYNC MODE;
+[UNORDERED]SELECT v,dt FROM m8;
+[UNORDERED]SELECT v,d FROM md;
+[UNORDERED]SELECT v,p FROM ms;
+[UNORDERED]SELECT v,d,p FROM mm;
+
+-- a partition of a time transform is a range of values, not only its start
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.td(v int, ts datetime) PARTITION BY day(ts);
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.td VALUES(1,'2024-01-01 00:00:00'),(2,'2024-01-01 10:00:00'),(3,'2024-01-02 11:00:00');
+CREATE MATERIALIZED VIEW mt PARTITION BY (dy) DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,date_trunc('day',ts) AS dy,count(*) AS c FROM ice_${uuid0}.ice_db_${uuid0}.td GROUP BY v,date_trunc('day',ts);
+REFRESH MATERIALIZED VIEW mt WITH SYNC MODE;
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.td VALUES(4,'2024-01-02 12:00:00'),(5,'2024-01-03 13:00:00');
+function: print_hit_materialized_view("SELECT date_trunc('day',ts), count(*) FROM ice_${uuid0}.ice_db_${uuid0}.td GROUP BY date_trunc('day',ts)", "mt")
+[UNORDERED]SELECT date_trunc('day',ts), count(*) FROM ice_${uuid0}.ice_db_${uuid0}.td GROUP BY date_trunc('day',ts);
+
+-- two MVs hold the same partition while another one is stale
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.ev(id int, dt string) PARTITION BY (dt);
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.ev VALUES(1,'2024-01-01'),(2,'2024-01-01'),(3,'2024-01-01'),(4,'2024-01-02');
+CREATE MATERIALIZED VIEW e1 PARTITION BY str2date(dt,'%Y-%m-%d') DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT id,dt FROM ice_${uuid0}.ice_db_${uuid0}.ev;
+CREATE MATERIALIZED VIEW e2 PARTITION BY str2date(dt,'%Y-%m-%d') DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT dt,id,count(*) AS c FROM ice_${uuid0}.ice_db_${uuid0}.ev GROUP BY dt,id;
+REFRESH MATERIALIZED VIEW e1 WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW e2 WITH SYNC MODE;
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.ev VALUES(5,'2024-01-02');
+SELECT count(*) FROM ice_${uuid0}.ice_db_${uuid0}.ev WHERE dt='2024-01-01';
+SELECT count(*) FROM ice_${uuid0}.ice_db_${uuid0}.ev WHERE dt='2024-01-02';
+SELECT count(*) FROM ice_${uuid0}.ice_db_${uuid0}.ev;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.s8 force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.sd force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.ss force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.sm force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.td force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.ev force;
+drop database if exists ice_${uuid0}.ice_db_${uuid0} force;
+drop catalog if exists ice_${uuid0};
+} END CLEANUP

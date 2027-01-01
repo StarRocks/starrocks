@@ -277,6 +277,62 @@ public class MVRewriteWithSchemaChangeTest extends MVTestBase {
         starRocksAssert.dropMaterializedView("test_mv1");
     }
 
+    private void checkRewriteAfterDecimalChange(String mvType, String baseType, boolean canRewrite) throws Exception {
+        boolean strictCheck = Config.enable_active_materialized_view_schema_strict_check;
+        Config.enable_active_materialized_view_schema_strict_check = false;
+        String createTable = "CREATE TABLE decimal_base (id INT, v %s) DUPLICATE KEY(id) " +
+                "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')";
+        try {
+            starRocksAssert.withTable(String.format(createTable, mvType));
+            starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW decimal_spj_mv DISTRIBUTED BY HASH(id) " +
+                    "BUCKETS 1 REFRESH DEFERRED MANUAL AS SELECT id, v FROM decimal_base");
+            starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW decimal_agg_mv DISTRIBUTED BY HASH(id) " +
+                    "BUCKETS 1 REFRESH DEFERRED MANUAL AS SELECT id, sum(v) AS s FROM decimal_base GROUP BY id");
+            // Recreating the table can change the type both ways, ALTER TABLE can only widen it.
+            starRocksAssert.dropTable("decimal_base");
+            starRocksAssert.withTable(String.format(createTable, baseType));
+            for (String mv : List.of("decimal_spj_mv", "decimal_agg_mv")) {
+                cluster.runSql("test", "alter materialized view " + mv + " active");
+                refreshMaterializedView("test", mv);
+                Assertions.assertTrue(starRocksAssert.getMv("test", mv).isActive());
+            }
+            for (String query : List.of(
+                    "SELECT id, v FROM decimal_base",
+                    "SELECT id FROM decimal_base WHERE v = 12.34",
+                    "SELECT sum(v) FROM decimal_base",
+                    "SELECT id, sum(v) FROM decimal_base GROUP BY id")) {
+                String plan = getFragmentPlan(query);
+                if (canRewrite) {
+                    PlanTestBase.assertContainsAny(plan, "decimal_spj_mv", "decimal_agg_mv");
+                } else {
+                    PlanTestBase.assertNotContains(plan, "decimal_spj_mv");
+                    PlanTestBase.assertNotContains(plan, "decimal_agg_mv");
+                }
+            }
+        } finally {
+            Config.enable_active_materialized_view_schema_strict_check = strictCheck;
+            starRocksAssert.dropMaterializedView("decimal_spj_mv");
+            starRocksAssert.dropMaterializedView("decimal_agg_mv");
+            starRocksAssert.dropTable("decimal_base");
+        }
+    }
+
+    @Test
+    public void testNoRewriteWhenMvDecimalScaleIsSmaller() throws Exception {
+        checkRewriteAfterDecimalChange("DECIMAL(10,2)", "DECIMAL(12,4)", false);
+    }
+
+    @Test
+    public void testNoRewriteWhenMvDecimalScaleIsLarger() throws Exception {
+        checkRewriteAfterDecimalChange("DECIMAL(12,4)", "DECIMAL(10,2)", false);
+    }
+
+    @Test
+    public void testRewriteWhenOnlyDecimalPrecisionDiffers() throws Exception {
+        checkRewriteAfterDecimalChange("DECIMAL(12,2)", "DECIMAL(10,2)", true);
+        checkRewriteAfterDecimalChange("DECIMAL(10,2)", "DECIMAL(12,2)", true);
+    }
+
     @Test
     public void testMVAggregateTable() throws Exception {
         starRocksAssert.withTable("CREATE TABLE `t1_agg` (\n" +

@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.rule.tree.pdagg;
 
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.JoinOperator;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 
 /**
@@ -60,4 +61,12 @@ class PushDownAggregateUtils {
         return false;
     }
 
+    /**
+     * An aggregate pushed to the null-supplying child of an outer join yields NULL for the unmatched rows, while the
+     * original one is evaluated over them. The two agree only if its argument is NULL on such a row, so that the
+     * aggregate ignores it: max(v) and sum(v + 1) do, max(coalesce(v, 0)), max(v is null) and sum(1) don't.
+     */
+    static boolean canPushToNullSupplyingChild(CallOperator aggregate) {
+        return !aggregate.getArguments().isEmpty() && Utils.isNullOnNullRow(aggregate.getChild(0));
+    }
 }
