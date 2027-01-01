@@ -95,6 +95,13 @@ public:
             bool enable_tablet_internal_parallel, TTabletInternalParallelMode::type tablet_internal_parallel_mode,
             size_t num_total_scan_ranges);
 
+    // Called once by convert_scan_range_to_morsel_queue_factory(), before it builds the first morsel queue.
+    // |scan_ranges_per_driver_seq| is not empty when every driver is assigned its own scan ranges.
+    virtual void prepare_morsel_queues(
+            const std::vector<TScanRangeParams>& scan_ranges,
+            const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq,
+            bool enable_tablet_internal_parallel) {}
+
     // If this scan node accept empty scan ranges.
     virtual bool accept_empty_scan_ranges() const { return true; }
 

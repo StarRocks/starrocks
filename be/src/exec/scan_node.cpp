@@ -177,6 +177,7 @@ StatusOr<pipeline::MorselQueueFactoryPtr> ScanNode::convert_scan_range_to_morsel
         const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq, int node_id,
         int pipeline_dop, bool in_colocate_exec_group, bool enable_tablet_internal_parallel,
         TTabletInternalParallelMode::type tablet_internal_parallel_mode, bool enable_shared_scan) {
+    prepare_morsel_queues(global_scan_ranges, scan_ranges_per_driver_seq, enable_tablet_internal_parallel);
     if (type() == TPlanNodeType::LAKE_GROUPED_SCAN_NODE) {
         if (!in_colocate_exec_group || pipeline_dop <= 0 || !global_scan_ranges.empty() ||
             scan_ranges_per_driver_seq.empty() || output_chunk_by_bucket()) {

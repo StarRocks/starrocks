@@ -2339,6 +2339,47 @@ Status LakeDataSourceProvider::validate_scan_range(const TScanRange& range) cons
     return Status::OK();
 }
 
+void LakeDataSourceProvider::prepare_morsel_queues(
+        const std::vector<TScanRangeParams>& scan_ranges,
+        const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq,
+        bool enable_tablet_internal_parallel) {
+    // Without per-driver ranges, the single split decision reads all the tablets at once. A grouped scan reads no
+    // metadata to decide. Without prepared split, the decision reads metadata only when the tablets are fewer than
+    // pipeline_dop, which the per-driver assignment does not produce.
+    if (scan_ranges_per_driver_seq.empty() || !enable_tablet_internal_parallel || _is_grouped_scan ||
+        !_enable_lake_prepared_physical_split_scan) {
+        return;
+    }
+    std::vector<TScanRangeParams> all_ranges;
+    auto collect = [&](const std::vector<TScanRangeParams>& ranges) {
+        for (const auto& range : ranges) {
+            if ((range.__isset.empty && range.empty) || !range.scan_range.__isset.internal_scan_range) {
+                continue;
+            }
+            all_ranges.push_back(range);
+        }
+    };
+    collect(scan_ranges);
+    for (const auto& [_, ranges] : scan_ranges_per_driver_seq) {
+        collect(ranges);
+    }
+    // The same dynamic partition pruning as convert_scan_range_to_morsel_queue_builder(): do not load the metadata of
+    // a tablet that no driver scans.
+    if (!_partition_conjunct_ctxs.empty() && _runtime_state != nullptr) {
+        const auto* tuple_desc = _runtime_state->desc_tbl().get_tuple_descriptor(_t_lake_scan_node.tuple_id);
+        std::vector<TScanRangeParams> pruned;
+        if (prune_scan_ranges_by_partition_conjuncts(_runtime_state, tuple_desc, _partition_conjunct_ctxs, all_ranges,
+                                                     &pruned)
+                    .ok()) {
+            all_ranges = std::move(pruned);
+        }
+    }
+    std::vector<int64_t> unused_num_rows;
+    // A failure is not reported here: the split decision that needs the metadata reads it again and reports it.
+    auto st = _get_tablet_num_rows(all_ranges, all_ranges.size(), &unused_num_rows);
+    LOG_IF(WARNING, !st.ok()) << "Fail to load the tablet metadata of scan node " << _plan_node_id << ": " << st;
+}
+
 StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         const std::vector<TScanRangeParams>& scan_ranges, int32_t pipeline_dop, size_t num_total_scan_ranges,
         TTabletInternalParallelMode::type tablet_internal_parallel_mode, int64_t* scan_parallelism,
@@ -2422,8 +2463,10 @@ Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRange
         return Status::OK();
     };
     const int32_t threshold = config::lake_tablet_num_rows_parallel_load_threshold;
-    ThreadPool* pool =
-            RuntimeEnv::GetInstance() != nullptr ? RuntimeEnv::GetInstance()->load_segment_thread_pool() : nullptr;
+    ThreadPool* pool = _metadata_load_pool;
+    if (pool == nullptr && RuntimeEnv::GetInstance() != nullptr) {
+        pool = RuntimeEnv::GetInstance()->load_segment_thread_pool();
+    }
     // The threshold counts the tablets of the whole fragment: when FE assigns the ranges per driver, this runs once
     // per driver sequence with only that driver's slice, one slice after another.
     if (threshold <= 0 || num_total_scan_ranges < static_cast<size_t>(threshold) || pool == nullptr) {
