@@ -33,34 +33,25 @@ import com.starrocks.catalog.PartitionNames;
 import com.starrocks.catalog.PartitionType;
 import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.common.AnalysisException;
-import com.starrocks.common.Pair;
 import com.starrocks.common.util.DebugUtil;
-import com.starrocks.planner.PartitionColumnFilter;
 import com.starrocks.planner.PartitionPruner;
 import com.starrocks.planner.RangePartitionPruner;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
-import com.starrocks.sql.ast.expression.LiteralExprFactory;
-import com.starrocks.sql.ast.expression.MaxLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.Utils;
-import com.starrocks.sql.optimizer.operator.ColumnFilterConverter;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
-import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
-import com.starrocks.type.PrimitiveType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -130,17 +121,17 @@ public class OptOlapPartitionPruner {
             throw new StarRocksPlannerException(e.getMessage(), ErrorType.USER_ERROR);
         }
 
-        final Pair<ScalarOperator, List<ScalarOperator>> prunePartitionPredicate =
-                prunePartitionPredicates(logicalOlapScanOperator, selectedPartitionIds);
+        final PartitionPredicateEliminator.Decision decision =
+                PartitionPredicateEliminator.decide(logicalOlapScanOperator, selectedPartitionIds);
 
         final LogicalOlapScanOperator.Builder builder = new LogicalOlapScanOperator.Builder();
         builder.withOperator(logicalOlapScanOperator)
                 .setSelectedPartitionId(selectedPartitionIds)
                 .setFullyAppliedPartitionConjuncts(fullyAppliedConjuncts);
 
-        if (prunePartitionPredicate != null) {
-            builder.setPredicate(Utils.compoundAnd(prunePartitionPredicate.first))
-                    .setPrunedPartitionPredicates(prunePartitionPredicate.second);
+        if (decision != null) {
+            builder.setPredicate(decision.remaining())
+                    .setPrunedPartitionPredicates(decision.covered());
         }
         return builder.build();
     }
@@ -197,152 +188,6 @@ public class OptOlapPartitionPruner {
                          ". Please adjust the SQL or change the limit by set variable scan_olap_partition_num_limit.";
             throw new StarRocksPlannerException(msg, ErrorType.USER_ERROR);
         }
-    }
-
-    private static boolean isEqualityPredicate(ScalarOperator predicate) {
-        return predicate instanceof BinaryPredicateOperator
-                && ((BinaryPredicateOperator) predicate).getBinaryType().isEqual();
-    }
-
-    private static Pair<ScalarOperator, List<ScalarOperator>> prunePartitionPredicates(
-            LogicalOlapScanOperator logicalOlapScanOperator, List<Long> selectedPartitionIds) {
-        List<ScalarOperator> scanPredicates = Utils.extractConjuncts(logicalOlapScanOperator.getPredicate());
-
-        OlapTable table = (OlapTable) logicalOlapScanOperator.getTable();
-        PartitionInfo tablePartitionInfo = table.getPartitionInfo();
-        if (!tablePartitionInfo.isRangePartition()) {
-            return null;
-        }
-
-        RangePartitionInfo partitionInfo = (RangePartitionInfo) tablePartitionInfo;
-        if (partitionInfo.getPartitionColumnsSize() != 1 || selectedPartitionIds.isEmpty()) {
-            return null;
-        }
-        List<ScalarOperator> prunedPartitionPredicates = Lists.newArrayList();
-        Map<String, PartitionColumnFilter> predicateRangeMap = Maps.newHashMap();
-
-        String columnName = partitionInfo.getPartitionColumns(table.getIdToColumn()).get(0).getName();
-        Column column = logicalOlapScanOperator.getTable().getColumn(columnName);
-
-        List<Range<PartitionKey>> partitionRanges =
-                selectedPartitionIds.stream().map(partitionInfo::getRange).collect(Collectors.toList());
-
-        // we convert range to [minRange, maxRange]
-        PartitionKey minRange =
-                Collections.min(partitionRanges.stream().map(range -> {
-                    PartitionKey lower = range.lowerEndpoint();
-                    if (range.contains(lower)) {
-                        return lower;
-                    } else {
-                        return lower.successor();
-                    }
-                }).collect(Collectors.toList()));
-        // A DATETIME has microseconds, but PartitionKey.predecessor() steps back a whole second, so for an
-        // open upper bound [.., u) keep u itself: a predicate covers the partition only when it lets every value
-        // below u through, i.e. its upper bound is at least u.
-        Range<PartitionKey> maxUpperRange = Collections.max(partitionRanges,
-                (r1, r2) -> r1.upperEndpoint().compareTo(r2.upperEndpoint()));
-        boolean maxRangeExclusive = column.getType().isDatetime() &&
-                !maxUpperRange.contains(maxUpperRange.upperEndpoint());
-        PartitionKey maxRange = maxRangeExclusive ? maxUpperRange.upperEndpoint() :
-                Collections.max(partitionRanges.stream().map(range -> {
-                    PartitionKey upper = range.upperEndpoint();
-                    if (range.contains(upper)) {
-                        return upper;
-                    } else {
-                        return upper.predecessor();
-                    }
-                }).collect(Collectors.toList()));
-
-        for (ScalarOperator predicate : scanPredicates) {
-            if (!Utils.containColumnRef(predicate, columnName)) {
-                continue;
-            }
-
-            predicateRangeMap.clear();
-            ColumnFilterConverter.convertColumnFilter(predicate, predicateRangeMap, table);
-
-            if (predicateRangeMap.isEmpty()) {
-                continue;
-            }
-
-            PartitionColumnFilter pcf = predicateRangeMap.get(columnName);
-
-            // In predicate don't support predicate prune
-            if (null != pcf.getInPredicateLiterals()) {
-                continue;
-            }
-
-            // Dropping a predicate claims the opposite of what pruning needs: not "every matching row
-            // is in a kept partition" but "every row in the kept partitions matches". A filter mapped
-            // through a partition expression cannot support that for a range bound. f collapses many
-            // source values onto one partition value, so `dt >= c` keeps the partition c maps to, and
-            // that partition also holds rows below c -- dropping the predicate returns them. Prune
-            // with these bounds, but leave the predicate to filter the rows.
-            //
-            // Equality is left as it was. It has the same shape of hole -- the partition f(c) also
-            // holds rows whose source value merely maps to f(c) -- but that is how equality has been
-            // eliminated since the rewrite was introduced, no case has been observed to depend on it,
-            // and narrowing it is a separate question from the range bounds this change is about.
-            if (pcf.isMappedThroughPartitionExpr() && !isEqualityPredicate(predicate)) {
-                continue;
-            }
-
-            // None/Null bound predicate can't prune
-            LiteralExpr lowerBound = pcf.getLowerBound();
-            LiteralExpr upperBound = pcf.getUpperBound();
-            if ((null == lowerBound || lowerBound.isConstantNull()) &&
-                    (null == upperBound || upperBound.isConstantNull())) {
-                continue;
-            }
-
-            boolean lowerBind = true;
-            boolean upperBind = true;
-            if (null != lowerBound) {
-                lowerBind = false;
-                PartitionKey min = new PartitionKey();
-                if (lowerBound instanceof MaxLiteral || minRange.getKeys().get(0) instanceof MaxLiteral ||
-                        lowerBound.getType().matchesType(minRange.getKeys().get(0).getType())) {
-                    min.pushColumn(lowerBound, lowerBound.getType().getPrimitiveType());
-                    int cmp = minRange.compareTo(min);
-                    if (cmp > 0 || (0 == cmp && pcf.lowerBoundInclusive)) {
-                        lowerBind = true;
-                    }
-                }
-            }
-
-            if (null != upperBound) {
-                upperBind = false;
-                PartitionKey max = new PartitionKey();
-                if (upperBound instanceof MaxLiteral || maxRange.getKeys().get(0) instanceof MaxLiteral ||
-                        upperBound.getType().matchesType(maxRange.getKeys().get(0).getType())) {
-                    max.pushColumn(upperBound, upperBound.getType().getPrimitiveType());
-                    int cmp = maxRange.compareTo(max);
-                    if (maxRangeExclusive ? cmp <= 0 : (cmp < 0 || (0 == cmp && pcf.upperBoundInclusive))) {
-                        upperBind = true;
-                    }
-                }
-            }
-
-            if (lowerBind && upperBind) {
-                prunedPartitionPredicates.add(predicate);
-            }
-        }
-
-        if (prunedPartitionPredicates.isEmpty()) {
-            return null;
-        }
-
-        if (!table.getDistributionColumnNames().contains(columnName)) {
-            scanPredicates.removeAll(prunedPartitionPredicates);
-        }
-
-        if (column.isAllowNull() && containsNullValue(minRange)
-                && !checkFilterNullValue(scanPredicates, logicalOlapScanOperator.getPredicate().clone())) {
-            return null;
-        }
-
-        return Pair.create(Utils.compoundAnd(scanPredicates), prunedPartitionPredicates);
     }
 
     private static List<Long> listPartitionPrune(OlapTable olapTable, ListPartitionInfo listPartitionInfo,
@@ -504,53 +349,5 @@ public class OptOlapPartitionPruner {
                     && !tmpIdToRange.containsKey(candidatePartitions.get(0));
         }
         return false;
-    }
-
-    private static boolean containsNullValue(PartitionKey minRange) {
-        PartitionKey nullValue = new PartitionKey();
-        try {
-            for (int i = 0; i < minRange.getKeys().size(); ++i) {
-                LiteralExpr rangeKey = minRange.getKeys().get(i);
-                PrimitiveType type = minRange.getTypes().get(i);
-                nullValue.pushColumn(LiteralExprFactory.createInfinity(rangeKey.getType(), false), type);
-            }
-
-            return minRange.compareTo(nullValue) <= 0;
-        } catch (AnalysisException e) {
-            return false;
-        }
-    }
-
-    private static boolean checkFilterNullValue(List<ScalarOperator> scanPredicates, ScalarOperator predicate) {
-        ScalarOperatorRewriter scalarRewriter = new ScalarOperatorRewriter();
-        ScalarOperator newPredicate = Utils.compoundAnd(scanPredicates);
-        boolean newPredicateFilterNulls = false;
-        boolean predicateFilterNulls = false;
-
-        BaseScalarOperatorShuttle shuttle = new BaseScalarOperatorShuttle() {
-            @Override
-            public ScalarOperator visitVariableReference(ColumnRefOperator variable, Void context) {
-                return ConstantOperator.createNull(variable.getType());
-            }
-        };
-
-        if (newPredicate != null) {
-            newPredicate = newPredicate.accept(shuttle, null);
-
-            ScalarOperator value = scalarRewriter.rewrite(newPredicate, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
-            if ((value.isConstantRef() && ((ConstantOperator) value).isNull()) ||
-                    value.equals(ConstantOperator.createBoolean(false))) {
-                newPredicateFilterNulls = true;
-            }
-        }
-
-        predicate = predicate.accept(shuttle, null);
-        ScalarOperator value = scalarRewriter.rewrite(predicate, ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
-        if ((value.isConstantRef() && ((ConstantOperator) value).isNull())
-                || value.equals(ConstantOperator.createBoolean(false))) {
-            predicateFilterNulls = true;
-        }
-
-        return newPredicateFilterNulls == predicateFilterNulls;
     }
 }
