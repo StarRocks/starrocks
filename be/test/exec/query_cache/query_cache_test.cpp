@@ -1250,14 +1250,13 @@ TEST_F(QueryCacheTest, testCachedChunksExceedChunkSize) {
                                                                   create_test_chunk(1, 2600, 4700, true)}));
     query_cache::CacheOperatorFactory factory(1, 2, large_cache_mgr.get(), cache_param);
 
-    auto check_chunks = [](const std::vector<ChunkPtr>& chunks, const std::vector<size_t>& expect_sizes,
-                           bool total_hit) {
+    auto check_chunks = [](const std::vector<ChunkPtr>& chunks, const std::vector<size_t>& expect_sizes) {
         ASSERT_EQ(expect_sizes.size(), chunks.size());
         double next_value = 0;
         for (size_t i = 0; i < chunks.size(); ++i) {
             ASSERT_EQ(expect_sizes[i], chunks[i]->num_rows());
             ASSERT_EQ(1, chunks[i]->owner_info().owner_id());
-            ASSERT_EQ(total_hit && i + 1 == chunks.size(), chunks[i]->owner_info().is_last_chunk());
+            ASSERT_EQ(i + 1 == chunks.size(), chunks[i]->owner_info().is_last_chunk());
             const auto column = chunks[i]->get_column_by_slot_id(SlotId(1));
             for (double value : down_cast<const DoubleColumn*>(column.get())->get_data()) {
                 ASSERT_EQ(next_value, value);
@@ -1289,7 +1288,7 @@ TEST_F(QueryCacheTest, testCachedChunksExceedChunkSize) {
         }
         // Only a partial hit refills the agg, and it emits nothing before the delta rowsets are read.
         ASSERT_EQ(version > 1, !recorder->refill_chunks.empty());
-        check_chunks(chunks, expect_sizes, version == 1);
+        check_chunks(chunks, expect_sizes);
         multilane_op.close(&state);
         op->close(&state);
     };
