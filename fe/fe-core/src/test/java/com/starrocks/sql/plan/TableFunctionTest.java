@@ -341,6 +341,16 @@ public class TableFunctionTest extends PlanTestBase {
     }
 
     @Test
+    public void testUnnestBitmapToArrayRewriteKeepsLimit() throws Exception {
+        String plan = getFragmentPlan("select k1, u.x from test_agg, unnest(bitmap_to_array(b1)) as u(x) limit 3");
+        assertContains(plan, "TableValueFunction\n" +
+                "  |  tableFunctionName: unnest_bitmap\n" +
+                "  |  columns: [unnest_bitmap]\n" +
+                "  |  returnTypes: [BIGINT]\n" +
+                "  |  limit: 3");
+    }
+
+    @Test
     public void testUnnesetFnResultNotRequired() throws Exception {
         Object[][] testCaseList = new Object[][] {
                 {

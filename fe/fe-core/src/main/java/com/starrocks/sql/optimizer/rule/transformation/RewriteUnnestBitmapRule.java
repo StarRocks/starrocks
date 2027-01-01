@@ -91,6 +91,11 @@ public class RewriteUnnestBitmapRule extends TransformationRule {
             return false;
         }).map(entry -> new Pair<>(entry.getKey(), entry.getValue())).findFirst().get();
 
+        // the project may compute a bitmap_to_array that is not the argument of unnest
+        if (!originalTableFunctionOperator.getFnParamColumnProject().get(0).first.equals(bitmapToArray.first)) {
+            return Lists.newArrayList();
+        }
+
         // if bitmap_to_array's output are used by upper nodes, it's not safe to rewrite
         if (originalTableFunctionOperator.getOuterColRefs().contains(bitmapToArray.first)) {
             return Lists.newArrayList();
@@ -120,9 +125,12 @@ public class RewriteUnnestBitmapRule extends TransformationRule {
         List<Pair<ColumnRefOperator, ScalarOperator>> fnParamColumnProject =
                 Lists.newArrayList(Pair.create(newBitmapColumn, newBitmapColumn));
 
-        LogicalTableFunctionOperator newTableFunctionOperator =
-                new LogicalTableFunctionOperator(originalTableFunctionOperator.getFnResultColRefs(), unnestBitmapFn,
-                        fnParamColumnProject, originalTableFunctionOperator.getOuterColRefs());
+        // withOperator keeps the limit that may already be merged into the operator
+        LogicalTableFunctionOperator newTableFunctionOperator = new LogicalTableFunctionOperator.Builder()
+                .withOperator(originalTableFunctionOperator)
+                .setFn(unnestBitmapFn)
+                .setFnParamColumnProject(fnParamColumnProject)
+                .build();
 
         return Lists.newArrayList(OptExpression.create(newTableFunctionOperator, input.inputAt(0)));
     }

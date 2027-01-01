@@ -186,8 +186,14 @@ TEST(UnnestBitmapTest, left_join_keeps_rows_without_elements) {
                 const auto result = table_function_test::drive(fn, &runtime_state, state.get());
                 EXPECT_EQ(expected, result.rows) << "chunk_size=" << chunk_size << " required=" << required;
                 EXPECT_LE(result.max_rows_per_call, static_cast<uint32_t>(chunk_size)) << "chunk_size=" << chunk_size;
-                // unnest_bitmap emits the NULL row itself, so the operator has nothing to inject.
-                EXPECT_EQ(0u, result.zero_length_brackets) << "chunk_size=" << chunk_size;
+                // The operator injects one NULL row per zero-length bracket, so there must be exactly one
+                // for each row without elements.
+                const auto empty_rows = std::count_if(rows.begin(), rows.end(),
+                                                      [](const auto& row) { return !row.has_value() || row->empty(); });
+                EXPECT_EQ(static_cast<size_t>(empty_rows), result.zero_length_brackets) << "chunk_size=" << chunk_size;
+                // and it can only append that row to a nullable column.
+                state->set_params(columns);
+                EXPECT_TRUE(fn.process(&runtime_state, state.get()).first[0]->is_nullable());
             }
         }
     }
