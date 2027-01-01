@@ -24,6 +24,7 @@
 // Routine load dependencies.
 #include "base/concurrency/stopwatch.hpp"
 #include "base/testutil/assert.h"
+#include "base/time/time.h"
 #include "base/utility/defer_op.h"
 #include "common/config_ingest_fwd.h"
 #include "data_workflows/load/routine_load/data_consumer_group.h"
@@ -44,15 +45,20 @@ class KafkaDataConsumerTest : public testing::Test {};
 // A small receiving queue hands off message ownership to the test immediately.
 class KafkaDataConsumerEofTest : public testing::Test {
 protected:
-    void SetUp() override {
+    // Creates a producer together with the mock brokers it connects to.
+    static void create_producer(const std::string& num_brokers, std::unique_ptr<RdKafka::Producer>* producer) {
         std::string error;
         std::unique_ptr<RdKafka::Conf> conf(RdKafka::Conf::create(RdKafka::Conf::CONF_GLOBAL));
-        ASSERT_EQ(RdKafka::Conf::CONF_OK, conf->set("test.mock.num.brokers", "1", error));
+        ASSERT_EQ(RdKafka::Conf::CONF_OK, conf->set("test.mock.num.brokers", num_brokers, error));
         ASSERT_EQ(RdKafka::Conf::CONF_OK, conf->set("log_level", "0", error));
         ASSERT_EQ(RdKafka::Conf::CONF_OK, conf->set("linger.ms", "0", error));
         ASSERT_EQ(RdKafka::Conf::CONF_OK, conf->set("batch.num.messages", "1", error));
-        _producer.reset(RdKafka::Producer::create(conf.get(), error));
-        ASSERT_NE(nullptr, _producer) << error;
+        producer->reset(RdKafka::Producer::create(conf.get(), error));
+        ASSERT_NE(nullptr, *producer) << error;
+    }
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(create_producer("1", &_producer));
         auto* cluster = rd_kafka_handle_mock_cluster(_producer->c_ptr());
         ASSERT_NE(nullptr, cluster);
         ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR, rd_kafka_mock_topic_create(cluster, _topic.c_str(), 3, 1));
@@ -283,6 +289,171 @@ TEST_F(KafkaDataConsumerEofTest, partition_offset_is_found_after_refreshing_stal
     ASSERT_OK(consumer->get_partition_offset(&partitions, &beginning_offsets, &latest_offsets, 10000));
     EXPECT_EQ((std::vector<int64_t>{0, 0}), beginning_offsets);
     EXPECT_EQ((std::vector<int64_t>{0, 0}), latest_offsets);
+}
+
+// The query takes three round trips, one for the metadata and two for the offsets, however many partitions there are.
+TEST_F(KafkaDataConsumerEofTest, offsets_of_many_partitions_take_three_round_trips) {
+    std::unique_ptr<RdKafka::Producer> producer;
+    ASSERT_NO_FATAL_FAILURE(create_producer("3", &producer));
+    auto* cluster = rd_kafka_handle_mock_cluster(producer->c_ptr());
+    ASSERT_NE(nullptr, cluster);
+    const std::string topic = "routine_load_many_partitions";
+    constexpr int32_t num_partitions = 200;
+    ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR, rd_kafka_mock_topic_create(cluster, topic.c_str(), num_partitions, 1));
+    // Ask for the partitions in descending order: the offsets must come back in the order asked for.
+    std::vector<int32_t> partitions;
+    std::vector<int64_t> expected_beginning_offsets;
+    std::vector<int64_t> expected_latest_offsets;
+    for (int32_t partition = num_partitions - 1; partition >= 0; --partition) {
+        // The mock broker keeps up to 5 MB of a partition. Every 50th partition gets more than the five messages of
+        // 0.9 MB that fit, and has lost the oldest ones.
+        const bool truncated = partition % 50 == 0;
+        std::string payload(truncated ? 900 * 1000 : 1, 'x');
+        const int num_messages = truncated ? 6 + partition / 50 : partition % 4;
+        partitions.push_back(partition);
+        expected_beginning_offsets.push_back(truncated ? num_messages - 5 : 0);
+        expected_latest_offsets.push_back(num_messages);
+        for (int i = 0; i < num_messages; ++i) {
+            ASSERT_EQ(RdKafka::ERR_NO_ERROR, producer->produce(topic, partition, RdKafka::Producer::RK_MSG_COPY,
+                                                               payload.data(), payload.size(), nullptr, 0, 0, nullptr));
+        }
+    }
+    ASSERT_EQ(RdKafka::ERR_NO_ERROR, producer->flush(30000));
+    // A partition may be asked for twice.
+    partitions.push_back(partitions.front());
+    expected_beginning_offsets.push_back(expected_beginning_offsets.front());
+    expected_latest_offsets.push_back(expected_latest_offsets.front());
+
+    TKafkaLoadInfo info;
+    info.brokers = rd_kafka_mock_cluster_bootstraps(cluster);
+    info.topic = topic;
+    info.properties = {{"group.id", "routine-load-many-partitions-test"}, {"enable.auto.commit", "false"}};
+    auto context = std::make_unique<StreamLoadContext>(nullptr);
+    context->kafka_info = std::make_unique<KafkaLoadInfo>(info);
+    auto consumer = std::make_unique<KafkaDataConsumer>(context.get());
+    ASSERT_OK(consumer->init(context.get()));
+
+    std::vector<int64_t> beginning_offsets;
+    std::vector<int64_t> latest_offsets;
+    // the consumer connects to the brokers
+    ASSERT_OK(consumer->get_partition_offset(&partitions, &beginning_offsets, &latest_offsets, 10000));
+    EXPECT_EQ(expected_beginning_offsets, beginning_offsets);
+    EXPECT_EQ(expected_latest_offsets, latest_offsets);
+
+    // The timeout is too short for a fourth round trip.
+    ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR, rd_kafka_mock_broker_set_rtt(cluster, -1 /* all brokers */, 1000));
+    beginning_offsets.clear();
+    latest_offsets.clear();
+    ASSERT_OK(consumer->get_partition_offset(&partitions, &beginning_offsets, &latest_offsets, 4000));
+    EXPECT_EQ(expected_beginning_offsets, beginning_offsets);
+    EXPECT_EQ(expected_latest_offsets, latest_offsets);
+
+    // no time left
+    auto status = consumer->get_partition_offset(&partitions, &beginning_offsets, &latest_offsets, -1);
+    EXPECT_TRUE(status.is_time_out()) << status;
+}
+
+// If the leaders change, the query for many partitions must find them, and at once: it must not wait for the retry
+// back-off of the consumer, which is longer than the timeout here.
+TEST_F(KafkaDataConsumerEofTest, offsets_of_many_partitions_are_found_after_leader_changes) {
+    auto* cluster = rd_kafka_handle_mock_cluster(_producer->c_ptr());
+    ASSERT_NE(nullptr, cluster);
+    const std::string topic = "routine_load_leader_changes";
+    constexpr int32_t num_partitions = 20;
+    ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR, rd_kafka_mock_topic_create(cluster, topic.c_str(), num_partitions, 1));
+    std::vector<int32_t> partitions;
+    for (int32_t partition = 0; partition < num_partitions; ++partition) {
+        partitions.push_back(partition);
+    }
+    TKafkaLoadInfo info;
+    info.brokers = rd_kafka_mock_cluster_bootstraps(cluster);
+    info.topic = topic;
+    info.properties = {{"group.id", "routine-load-leader-changes-test"},
+                       {"enable.auto.commit", "false"},
+                       {"retry.backoff.ms", "20000"},
+                       {"retry.backoff.max.ms", "20000"}};
+    auto context = std::make_unique<StreamLoadContext>(nullptr);
+    context->kafka_info = std::make_unique<KafkaLoadInfo>(info);
+    auto consumer = std::make_unique<KafkaDataConsumer>(context.get());
+    ASSERT_OK(consumer->init(context.get()));
+    std::vector<int64_t> beginning_offsets;
+    std::vector<int64_t> latest_offsets;
+    auto query = [&] {
+        return consumer->get_partition_offset(&partitions, &beginning_offsets, &latest_offsets, 10000);
+    };
+    ASSERT_OK(query()); // the consumer caches the leaders and their epochs
+
+    // The same broker is elected again, as after a restart of it: the leader epoch the consumer has is too old.
+    ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR, rd_kafka_mock_partition_set_leader(cluster, topic.c_str(), 1, 1));
+    ASSERT_OK(query());
+
+    // Another broker is elected after the refresh of the metadata: the old leader answers that it is not the leader.
+    rd_kafka_mock_push_request_errors(cluster, 2 /* ListOffsets */, 1, RD_KAFKA_RESP_ERR_NOT_LEADER_FOR_PARTITION);
+    ASSERT_OK(query());
+
+    // Without a leader, the query fails and names the partition.
+    ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR, rd_kafka_mock_partition_set_leader(cluster, topic.c_str(), 1, -1));
+    auto status = query();
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("failed to get offset of partition: 1 in")) << status;
+    EXPECT_NE(std::string::npos, status.to_string().find("Leader not available")) << status;
+
+    ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR, rd_kafka_mock_partition_set_leader(cluster, topic.c_str(), 1, 1));
+    ASSERT_OK(query());
+    EXPECT_EQ(std::vector<int64_t>(num_partitions, 0), beginning_offsets);
+    EXPECT_EQ(std::vector<int64_t>(num_partitions, 0), latest_offsets);
+}
+
+// librdkafka asks any one of the brokers for the metadata. If that one does not answer, the query must still get the
+// offsets from the others.
+TEST_F(KafkaDataConsumerEofTest, offsets_of_many_partitions_do_not_depend_on_one_broker) {
+    std::unique_ptr<RdKafka::Producer> producer;
+    ASSERT_NO_FATAL_FAILURE(create_producer("3", &producer));
+    auto* cluster = rd_kafka_handle_mock_cluster(producer->c_ptr());
+    ASSERT_NE(nullptr, cluster);
+    const std::string topic = "routine_load_silent_broker";
+    constexpr int32_t num_partitions = 13;
+    ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR, rd_kafka_mock_topic_create(cluster, topic.c_str(), num_partitions, 1));
+    std::vector<int32_t> partitions;
+    for (int32_t partition = 0; partition < num_partitions; ++partition) {
+        // broker 3 leads only the last partition
+        const int32_t leader = partition == num_partitions - 1 ? 3 : 1 + partition % 2;
+        ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR,
+                  rd_kafka_mock_partition_set_leader(cluster, topic.c_str(), partition, leader));
+        partitions.push_back(partition);
+    }
+    std::string payload = "x";
+    ASSERT_EQ(RdKafka::ERR_NO_ERROR, producer->produce(topic, 0, RdKafka::Producer::RK_MSG_COPY, payload.data(),
+                                                       payload.size(), nullptr, 0, 0, nullptr));
+    ASSERT_EQ(RdKafka::ERR_NO_ERROR, producer->flush(10000));
+    TKafkaLoadInfo info;
+    info.brokers = rd_kafka_mock_cluster_bootstraps(cluster);
+    info.topic = topic;
+    info.properties = {{"group.id", "routine-load-silent-broker-test"}, {"enable.auto.commit", "false"}};
+    auto context = std::make_unique<StreamLoadContext>(nullptr);
+    context->kafka_info = std::make_unique<KafkaLoadInfo>(info);
+    auto consumer = std::make_unique<KafkaDataConsumer>(context.get());
+    ASSERT_OK(consumer->init(context.get()));
+    std::vector<int64_t> beginning_offsets;
+    std::vector<int64_t> latest_offsets;
+    // the consumer connects to all brokers
+    ASSERT_OK(consumer->get_partition_offset(&partitions, &beginning_offsets, &latest_offsets, 10000));
+
+    // Broker 3 keeps its connections, but does not answer any more.
+    ASSERT_EQ(RD_KAFKA_RESP_ERR_NO_ERROR, rd_kafka_mock_broker_set_rtt(cluster, 3, 60000));
+    partitions.pop_back();
+    std::vector<int64_t> expected_latest_offsets(partitions.size(), 0);
+    expected_latest_offsets[0] = 1;
+    // librdkafka picks the broker at random. Ask until a query had to wait for broker 3, which takes half of the timeout.
+    int64_t elapsed_ms = 0;
+    for (int i = 0; i < 100 && elapsed_ms < 900; ++i) {
+        latest_offsets.clear();
+        const int64_t start_ms = MonotonicMillis();
+        ASSERT_OK(consumer->get_partition_offset(&partitions, &beginning_offsets, &latest_offsets, 2000));
+        elapsed_ms = MonotonicMillis() - start_ms;
+        ASSERT_EQ(expected_latest_offsets, latest_offsets);
+    }
+    EXPECT_GE(elapsed_ms, 900);
 }
 
 // Querying the metadata creates the consumer's topic object, which consuming the topic then reuses. An offset out of

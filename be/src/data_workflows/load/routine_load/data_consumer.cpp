@@ -40,6 +40,11 @@
 #include <vector>
 
 #include "base/concurrency/stopwatch.hpp"
+<<<<<<< HEAD
+=======
+#include "base/failpoint/fail_point.h"
+#include "base/time/time.h"
+>>>>>>> 0530bea24bb ([BugFix][RB-2928] Do not query the Kafka offsets of many partitions one by one (#74772))
 #include "base/uid_util.h"
 #include "base/utility/defer_op.h"
 #include "common/config_ingest_fwd.h"
@@ -230,6 +235,25 @@ Status KafkaDataConsumer::assign_topic_partitions(const std::map<int32_t, int64_
 // the cancellation soon after the consumption it feeds has ended.
 static constexpr int64_t CONSUME_POLL_MS_WITHOUT_STOP_AT_EOF = 100;
 
+<<<<<<< HEAD
+=======
+// Kafka errors on the routine load consumer. Network rules can make the broker unreachable or slow, but not make
+// it answer with an error code. Each point replaces what librdkafka returned with that error, and the code below
+// handles it as it handles the real one:
+// * routine_load_kafka_offset_out_of_range: consume() reports "Broker: Offset out of range" (the committed offset
+//   was deleted by retention). The task fails and the FE pauses the job; it needs a RESUME.
+// * routine_load_kafka_consume_error: consume() reports "Local: Broker transport failure". The task fails and the
+//   FE reschedules it.
+// * routine_load_kafka_get_meta_failed / routine_load_kafka_get_offset_failed: the topic metadata or the partition
+//   offset query fails, as when the broker cannot be reached in time. The FE retries on other BEs, then
+//   reschedules (or pauses a job that cannot list its partitions). For more than MAX_PARTITIONS_ONE_BY_ONE
+//   partitions the BE queries again itself, so the FE only sees the error if the offset query fails twice in a row.
+DEFINE_FAIL_POINT(routine_load_kafka_offset_out_of_range);
+DEFINE_FAIL_POINT(routine_load_kafka_consume_error);
+DEFINE_FAIL_POINT(routine_load_kafka_get_meta_failed);
+DEFINE_FAIL_POINT(routine_load_kafka_get_offset_failed);
+
+>>>>>>> 0530bea24bb ([BugFix][RB-2928] Do not query the Kafka offsets of many partitions one by one (#74772))
 Status KafkaDataConsumer::group_consume(TimedBlockingQueue<RdKafka::Message*>* queue, int64_t max_running_time_ms,
                                         bool stop_at_eof) {
     DCHECK(!_k_consumer->closed());
@@ -371,11 +395,18 @@ Status KafkaDataConsumer::group_consume(TimedBlockingQueue<RdKafka::Message*>* q
     return st;
 }
 
+// The offsets of up to this many partitions are queried one after another, which takes a round trip for each. To query
+// them at once waits up to three times for a broker that is much slower than the others, so it is only for more.
+static constexpr size_t MAX_PARTITIONS_ONE_BY_ONE = 10;
+
 Status KafkaDataConsumer::get_partition_offset(std::vector<int32_t>* partition_ids,
                                                std::vector<int64_t>* beginning_offsets,
                                                std::vector<int64_t>* latest_offsets, int timeout) {
     DCHECK(!_k_consumer->closed());
     _last_visit_time = time(nullptr);
+    if (partition_ids->size() > MAX_PARTITIONS_ONE_BY_ONE) {
+        return _get_partition_offset_at_once(*partition_ids, beginning_offsets, latest_offsets, timeout);
+    }
     beginning_offsets->reserve(partition_ids->size());
     latest_offsets->reserve(partition_ids->size());
     MonotonicStopWatch watch;
@@ -417,7 +448,92 @@ Status KafkaDataConsumer::get_partition_offset(std::vector<int32_t>* partition_i
     return Status::OK();
 }
 
-Status KafkaDataConsumer::get_partition_meta(std::vector<int32_t>* partition_ids, int timeout) {
+Status KafkaDataConsumer::_get_partition_offset_at_once(const std::vector<int32_t>& partition_ids,
+                                                        std::vector<int64_t>* beginning_offsets,
+                                                        std::vector<int64_t>* latest_offsets, int timeout) {
+    const int64_t deadline_ms = MonotonicMillis() + timeout;
+    Status status = Status::TimedOut("get kafka partition offset timeout");
+    // The second try is for what a refresh of the metadata cures: a broker that has just started and does not know the
+    // topic yet, or a leader elected between the refresh and the query.
+    for (bool last_try : {false, true}) {
+        // Look at the clock once: librdkafka would wait forever if it got -1.
+        const int64_t left_ms = deadline_ms - MonotonicMillis();
+        if (left_ms <= 0) {
+            break;
+        }
+        // The queries carry the leader epochs of the consumer's metadata. If these are outdated, the brokers refuse the
+        // queries, and librdkafka repeats them as they are, after retry.backoff.ms. So always refresh the metadata first.
+        // librdkafka asks any one of the brokers for it. In case that one does not answer, keep half of the time to query
+        // with the metadata that the consumer has.
+        std::vector<int32_t> refreshed_partition_ids;
+        status = get_partition_meta(&refreshed_partition_ids, last_try ? left_ms : left_ms / 2,
+                                    !last_try /* keep_open */);
+        // The beginning first: it only moves forward, so it cannot be past the latest offset, which is queried after it.
+        if (status.ok() || !last_try) {
+            status = _query_offsets_at(RD_KAFKA_OFFSET_BEGINNING, partition_ids, deadline_ms, beginning_offsets);
+        }
+        if (status.ok()) {
+            status = _query_offsets_at(RD_KAFKA_OFFSET_END, partition_ids, deadline_ms, latest_offsets);
+        }
+        if (status.ok()) {
+            break;
+        }
+        LOG(WARNING) << status;
+    }
+    return status;
+}
+
+// rd_kafka_offsets_for_times() sends every leader broker one request for all of its partitions, to all brokers at the
+// same time. It hands the timestamps to look for to the brokers as they are, so it also takes the two that the Kafka
+// protocol reserves for the beginning and the end of a partition, which the watermark query sends too. rdkafka.h does
+// not mention this use of it, so data_consumer_test checks it.
+//
+// rd_kafka_ListOffsets() could query both positions at the same time, but it is not safe (librdkafka 2.11.0 to 2.16.0):
+// it looks up the leaders in the calling thread, and the main thread of librdkafka may free the lookup while the calling
+// thread still uses it, which crashes the process.
+Status KafkaDataConsumer::_query_offsets_at(int64_t position, const std::vector<int32_t>& partition_ids,
+                                            int64_t deadline_ms, std::vector<int64_t>* offsets) {
+    rd_kafka_topic_partition_list_t* partitions =
+            rd_kafka_topic_partition_list_new(static_cast<int>(partition_ids.size()));
+    DeferOp destroy_partitions([partitions] { rd_kafka_topic_partition_list_destroy(partitions); });
+    for (int32_t partition_id : partition_ids) {
+        rd_kafka_topic_partition_list_add(partitions, _topic.c_str(), partition_id)->offset = position;
+    }
+    rd_kafka_resp_err_t err = RD_KAFKA_RESP_ERR__TIMED_OUT;
+    if (const int64_t left_ms = deadline_ms - MonotonicMillis(); left_ms > 0) {
+        err = rd_kafka_offsets_for_times(_k_consumer->c_ptr(), partitions, static_cast<int>(left_ms));
+    }
+    FAIL_POINT_TRIGGER_EXECUTE(routine_load_kafka_get_offset_failed, { err = RD_KAFKA_RESP_ERR__TRANSPORT; });
+
+    // If the query fails as a whole, librdkafka does not tell because of which partition.
+    std::string failed = fmt::format("{} partitions", partition_ids.size());
+    offsets->clear();
+    offsets->reserve(partition_ids.size());
+    for (int i = 0; i < partitions->cnt; ++i) {
+        const rd_kafka_topic_partition_t& partition = partitions->elems[i];
+        rd_kafka_resp_err_t partition_err = partition.err; // for example because it is unknown or has no leader
+        if (err != RD_KAFKA_RESP_ERR_NO_ERROR && partition_err == RD_KAFKA_RESP_ERR__IN_PROGRESS) {
+            continue; // librdkafka was still looking for its leader, err tells why it gave up
+        }
+        if (err == RD_KAFKA_RESP_ERR_NO_ERROR && partition_err == RD_KAFKA_RESP_ERR_NO_ERROR && partition.offset < 0) {
+            partition_err = RD_KAFKA_RESP_ERR__BAD_MSG; // the broker did not return an offset for it
+        }
+        if (partition_err != RD_KAFKA_RESP_ERR_NO_ERROR) {
+            err = partition_err;
+            failed = fmt::format("partition: {}", partition.partition);
+            break;
+        }
+        offsets->push_back(partition.offset);
+    }
+    if (err != RD_KAFKA_RESP_ERR_NO_ERROR) {
+        const std::string msg = fmt::format("failed to get offset of {} in topic: {}, err: {}, {}", failed, _topic,
+                                            rd_kafka_err2str(err), _k_event_cb.get_error_msg());
+        return err == RD_KAFKA_RESP_ERR__TIMED_OUT ? Status::TimedOut(msg) : Status::InternalError(msg);
+    }
+    return Status::OK();
+}
+
+Status KafkaDataConsumer::get_partition_meta(std::vector<int32_t>* partition_ids, int timeout, bool keep_open) {
     DCHECK(!_k_consumer->closed());
     _last_visit_time = time(nullptr);
     // Create the topic with the consumer's default topic configuration, not a new one. librdkafka keeps one topic
@@ -440,7 +556,7 @@ Status KafkaDataConsumer::get_partition_meta(std::vector<int32_t>* partition_ids
     RdKafka::Metadata* metadata = nullptr;
     RdKafka::ErrorCode err = _k_consumer->metadata(false /* all_topics */, topic, &metadata, timeout);
     if (err != RdKafka::ERR_NO_ERROR) {
-        if (_k_event_cb.get_error_msg().empty()) {
+        if (!keep_open && _k_event_cb.get_error_msg().empty()) {
             // some authentication errors event can only be triggered when the consumer is closed.
             _k_consumer->close();
         }
