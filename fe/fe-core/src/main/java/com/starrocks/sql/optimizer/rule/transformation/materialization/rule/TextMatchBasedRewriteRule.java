@@ -267,7 +267,7 @@ public class TextMatchBasedRewriteRule extends Rule {
                     continue;
                 }
 
-                final String schemaDrift = MvRewritePreprocessor.checkExternalSchemaDrift(mv, mvPlanContext, inputTables);
+                final String schemaDrift = MvRewritePreprocessor.checkBaseSchemaDrift(mv, mvPlanContext, inputTables);
                 if (schemaDrift != null) {
                     logMVRewrite(context, this, "MV {} cannot be used for rewrite: {}", mv.getName(), schemaDrift);
                     continue;

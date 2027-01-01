@@ -1,0 +1,50 @@
+-- name: test_mv_decimal_scale_change
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+-- the base table gets a larger scale than the mv, a refresh rounds the data
+CREATE TABLE t1 (id INT, v DECIMAL(10,2)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO t1 VALUES (1, 12.34);
+CREATE MATERIALIZED VIEW mv1 DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT id, v FROM t1;
+[UC] REFRESH MATERIALIZED VIEW mv1 FORCE WITH SYNC MODE;
+function: print_hit_materialized_view("SELECT id, v FROM t1", "mv1")
+ALTER TABLE t1 MODIFY COLUMN v DECIMAL(12,4);
+function: wait_alter_table_finish()
+[UC] ALTER MATERIALIZED VIEW mv1 ACTIVE;
+INSERT INTO t1 VALUES (2, 12.3456);
+[UC] REFRESH MATERIALIZED VIEW mv1 FORCE WITH SYNC MODE;
+SELECT * FROM mv1 ORDER BY id;
+function: print_hit_materialized_view("SELECT id, v FROM t1", "mv1", expect_hit=False)
+SELECT id, v FROM t1 WHERE v = 12.3456;
+SELECT sum(v), max(v) FROM t1;
+
+-- the base table gets a smaller scale than the mv, some partitions of the mv are stale
+CREATE TABLE t2 (id INT, dt DATE NOT NULL, v DECIMAL(12,4)) DUPLICATE KEY(id) PARTITION BY date_trunc('day', dt) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO t2 VALUES (1, '2024-01-01', 12.34), (2, '2024-01-02', 12.35);
+CREATE MATERIALIZED VIEW mv2 PARTITION BY dt DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1', 'transparent_mv_rewrite_mode'='transparent_or_error') AS SELECT dt, id, v FROM t2;
+DROP TABLE t2 FORCE;
+CREATE TABLE t2 (id INT, dt DATE NOT NULL, v DECIMAL(10,2)) DUPLICATE KEY(id) PARTITION BY date_trunc('day', dt) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO t2 VALUES (1, '2024-01-01', 12.34), (2, '2024-01-02', 12.35);
+[UC] ALTER MATERIALIZED VIEW mv2 ACTIVE;
+[UC] REFRESH MATERIALIZED VIEW mv2 FORCE WITH SYNC MODE;
+function: print_hit_materialized_view("SELECT dt, id, v FROM t2", "mv2", expect_hit=False)
+SELECT sum(v), max(v) FROM t2;
+INSERT INTO t2 VALUES (3, '2024-01-02', 1.00);
+SELECT sum(v), max(v) FROM t2;
+SELECT id, v FROM mv2 ORDER BY id;
+SELECT sum(v) FROM mv2;
+
+-- only the precision differs, the mv can still be used
+CREATE TABLE t3 (id INT, v DECIMAL(10,2)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO t3 VALUES (1, 12.34);
+CREATE MATERIALIZED VIEW mv3 DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT id, v FROM t3;
+ALTER TABLE t3 MODIFY COLUMN v DECIMAL(12,2);
+function: wait_alter_table_finish()
+[UC] ALTER MATERIALIZED VIEW mv3 ACTIVE;
+INSERT INTO t3 VALUES (2, 12.35);
+[UC] REFRESH MATERIALIZED VIEW mv3 FORCE WITH SYNC MODE;
+function: print_hit_materialized_view("SELECT id, v FROM t3", "mv3")
+SELECT sum(v), max(v) FROM t3;
+
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
+} END CLEANUP

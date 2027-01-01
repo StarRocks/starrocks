@@ -30,6 +30,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.LogicalProperty;
@@ -51,11 +52,14 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperat
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CollectionElementOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
@@ -85,6 +89,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -759,14 +764,95 @@ public class Utils {
             if (fn == null) {
                 return true;
             }
-            if (!GlobalStateMgr.getCurrentState()
-                    .isNotAlwaysNullResultWithNullParamFunction(fn.getFunctionName().getFunction())
-                    && !fn.isUdf()
-                    && !FunctionSet.ASSERT_TRUE.equals(fn.getFunctionName().getFunction())) {
+            if (!isNullTolerantFunction(fn)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Whether the function may return a non-NULL value although one of its arguments is NULL.
+     */
+    public static boolean isNullTolerantFunction(Function fn) {
+        String name = fn.getFunctionName().getFunction();
+        return GlobalStateMgr.getCurrentState().isNotAlwaysNullResultWithNullParamFunction(name)
+                || fn.isUdf()
+                || FunctionSet.ASSERT_TRUE.equals(name);
+    }
+
+    /**
+     * Whether the join emits rows in which every column of `child` is NULL (its unmatched rows of the other side).
+     */
+    public static boolean isNullSupplyingChild(JoinOperator type, int child) {
+        return type.isFullOuterJoin()
+                || (type.isAnyLeftOuterJoin() && child == 1)
+                || (type.isRightOuterJoin() && child == 0);
+    }
+
+    /**
+     * Whether the expression is surely NULL when all the columns it uses are NULL. False if not known.
+     */
+    public static boolean isNullOnNullRow(ScalarOperator expr) {
+        if (expr.isColumnRef()) {
+            return true;
+        }
+        if (expr instanceof ConstantOperator constant) {
+            return constant.isNull();
+        }
+        if (expr instanceof CaseWhenOperator caseWhen) {
+            // whichever branch is taken, its value is NULL; so is a missing ELSE
+            for (int i = 0; i < caseWhen.getWhenClauseSize(); i++) {
+                if (!isNullOnNullRow(caseWhen.getThenClause(i))) {
+                    return false;
+                }
+            }
+            return !caseWhen.hasElse() || isNullOnNullRow(caseWhen.getElseClause());
+        }
+        List<ScalarOperator> children = expr.getChildren();
+        if (expr instanceof CastOperator || expr instanceof SubfieldOperator
+                || expr instanceof CollectionElementOperator) {
+            return isNullOnNullRow(children.get(0));
+        }
+        if (expr instanceof BinaryPredicateOperator predicate) {
+            return predicate.getBinaryType() != BinaryType.EQ_FOR_NULL
+                    && children.stream().anyMatch(Utils::isNullOnNullRow);
+        }
+        if (expr instanceof CompoundPredicateOperator) {
+            // NULL AND FALSE is FALSE and NULL OR TRUE is TRUE, so every side has to be NULL
+            return children.stream().allMatch(Utils::isNullOnNullRow);
+        }
+        if (expr instanceof CallOperator call) {
+            // array_position([1, 2], NULL) is 0, while a NULL array gives NULL
+            switch (call.getFnName().toLowerCase(Locale.ROOT)) {
+                case FunctionSet.IF:
+                    return isNullOnNullRow(children.get(1)) && isNullOnNullRow(children.get(2));
+                case FunctionSet.NULLIF:
+                case FunctionSet.ARRAY_CONTAINS:
+                case FunctionSet.ARRAY_CONTAINS_ALL:
+                case FunctionSet.ARRAY_POSITION:
+                    return isNullOnNullRow(children.get(0));
+                case FunctionSet.IFNULL:
+                case FunctionSet.COALESCE:
+                    return children.stream().allMatch(Utils::isNullOnNullRow);
+                default:
+                    break;
+            }
+            if (call.getFunction() == null || isNullTolerantFunction(call.getFunction())) {
+                return false;
+            }
+            // One NULL argument is enough, unless the function may look it up in a collection that is not NULL.
+            boolean hasNullArgument = false;
+            for (ScalarOperator child : children) {
+                if (isNullOnNullRow(child)) {
+                    hasNullArgument = true;
+                } else if (!child.getType().isScalarType()) {
+                    return false;
+                }
+            }
+            return hasNullArgument;
+        }
+        return false;
     }
 
     // RoaringBitmap can be considered as a Set<Integer> contains only unsigned integers,

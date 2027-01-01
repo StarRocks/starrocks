@@ -128,6 +128,8 @@ public class HiveScanTest extends ConnectorPlanTestBase {
                     "select count(*), count(l_orderkey), l_shipdate from lineitem_par where l_shipdate = '1998-01-01' group by " +
                             "l_shipdate",
                     "select count(*) as x, l_shipdate from lineitem_par group by l_shipdate having x > 10",
+                    // a HAVING without any column, which cannot be pushed down to the scan
+                    "select count(*), l_shipdate from lineitem_par group by l_shipdate having rand() < 0.5",
             };
             for (int i = 0; i < sqlString.length; i++) {
                 String sql = sqlString[i];
