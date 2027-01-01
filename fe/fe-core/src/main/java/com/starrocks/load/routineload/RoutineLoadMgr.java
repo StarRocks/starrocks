@@ -457,34 +457,11 @@ public class RoutineLoadMgr implements Writable, MemoryTrackable {
     private void unprotectedAddJob(RoutineLoadJob routineLoadJob) {
         idToRoutineLoadJob.put(routineLoadJob.getId(), routineLoadJob);
 
-<<<<<<< HEAD
         Map<String, List<RoutineLoadJob>> nameToRoutineLoadJob =
                 dbToNameToRoutineLoadJob.computeIfAbsent(routineLoadJob.getDbId(), k -> Maps.newConcurrentMap());
         List<RoutineLoadJob> routineLoadJobList =
                 nameToRoutineLoadJob.computeIfAbsent(routineLoadJob.getName(), k -> Lists.newArrayList());
         routineLoadJobList.add(routineLoadJob);
-=======
-        Map<String, List<RoutineLoadJob>> nameToRoutineLoadJob = dbToNameToRoutineLoadJob.get(routineLoadJob.getDbId());
-        if (nameToRoutineLoadJob == null) {
-            nameToRoutineLoadJob = Maps.newConcurrentMap();
-            dbToNameToRoutineLoadJob.put(routineLoadJob.getDbId(), nameToRoutineLoadJob);
-        }
-        List<RoutineLoadJob> routineLoadJobList = nameToRoutineLoadJob.get(routineLoadJob.getName());
-        if (routineLoadJobList == null) {
-            routineLoadJobList = Lists.newArrayList();
-            nameToRoutineLoadJob.put(routineLoadJob.getName(), routineLoadJobList);
-        }
-        if (previusJob == null) {
-            routineLoadJobList.add(routineLoadJob);
-        } else {
-            // the ID leads to the new object by now, whatever fails below
-            previusJob.replaced = true;
-            int index = routineLoadJobList.lastIndexOf(previusJob);
-            routineLoadJobList.set(index, routineLoadJob);
-            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory()
-                    .removeCallback(previusJob.getId());
-        }
->>>>>>> 21230fb1e0c ([BugFix][RB-2929] Persist the start offsets of Kafka routine load partitions (#74773))
         // add txn state callback in factory
         GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().addCallback(routineLoadJob);
         if (!Config.enable_dict_optimize_routine_load) {
@@ -798,14 +775,7 @@ public class RoutineLoadMgr implements Writable, MemoryTrackable {
     }
 
     public void replayCreateRoutineLoadJob(RoutineLoadJob routineLoadJob) {
-        RoutineLoadJob existedJob = getJob(routineLoadJob.getId());
-        if (existedJob == null) {
-            unprotectedAddJob(routineLoadJob);
-        } else {
-            // An ALTER that got the old object while this FE led may still be running. Waiting for the lock it holds makes
-            // sure that the journal has refused its record before this FE can lead again.
-            existedJob.replace(() -> unprotectedAddJob(routineLoadJob));
-        }
+        unprotectedAddJob(routineLoadJob);
         LOG.info(new LogBuilder(LogKey.ROUTINE_LOAD_JOB, routineLoadJob.getId())
                 .add("msg", "replay create routine load job")
                 .build());

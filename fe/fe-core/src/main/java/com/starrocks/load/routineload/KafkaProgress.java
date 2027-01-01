@@ -43,26 +43,15 @@ import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.Pair;
-<<<<<<< HEAD
-import com.starrocks.common.StarRocksException;
-import com.starrocks.common.util.KafkaUtil;
 import com.starrocks.persist.image.ProtoMaps;
 import com.starrocks.persist.proto.KafkaOffsetsPB;
 import com.starrocks.persist.proto.KafkaProgressPB;
 import com.starrocks.persist.proto.RoutineLoadProgressPB;
-import com.starrocks.warehouse.cngroup.ComputeResource;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-=======
 
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
->>>>>>> 21230fb1e0c ([BugFix][RB-2929] Persist the start offsets of Kafka routine load partitions (#74773))
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * this is description of kafka routine load progress

@@ -70,15 +70,12 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.Load;
 import com.starrocks.metric.RoutineLoadLagTimeMetricMgr;
-<<<<<<< HEAD
+import com.starrocks.persist.AlterRoutineLoadJobOperationLog;
 import com.starrocks.persist.image.ProtoLists;
 import com.starrocks.persist.image.ProtoMaps;
 import com.starrocks.persist.proto.KafkaPartitionOffsetsPB;
 import com.starrocks.persist.proto.KafkaRoutineLoadJobPB;
 import com.starrocks.persist.proto.RoutineLoadJobPB;
-=======
-import com.starrocks.persist.AlterRoutineLoadJobOperationLog;
->>>>>>> 21230fb1e0c ([BugFix][RB-2929] Persist the start offsets of Kafka routine load partitions (#74773))
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
@@ -320,7 +317,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
         writeLock();
         try {
-            if (state.isFinalState() || replaced) {
+            if (state.isFinalState()) {
                 return;
             }
             // A partition that an ALTER took out keeps what the ALTER gave it. If that is not a number, the job gets no

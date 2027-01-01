@@ -19,17 +19,13 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
-import com.starrocks.common.DdlException;
 import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.LoadException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.KafkaUtil;
-import com.starrocks.epack.load.routineload.RoutineLoadMgrEPack;
 import com.starrocks.journal.JournalEntity;
 import com.starrocks.persist.AlterRoutineLoadJobOperationLog;
-import com.starrocks.persist.EditLog;
-import com.starrocks.persist.EditLogException;
 import com.starrocks.persist.OperationType;
 import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.persist.RoutineLoadOperation;
@@ -38,17 +34,14 @@ import com.starrocks.sql.ast.CreateRoutineLoadStmt;
 import com.starrocks.sql.ast.RoutineLoadDataSourceProperties;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
-import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
-import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -86,14 +79,10 @@ public class KafkaRoutineLoadStartOffsetTest {
     private final Map<Integer, Long> endOffsets = Maps.newHashMap();
     // what happens while the brokers are asked for offsets
     private Step duringOffsetRequest = NOTHING;
-    // what happens while they are asked for the partitions of the topic, as an ALTER does to check the ones it names
-    private Step duringPartitionRequest = NOTHING;
-    // what happens after an ALTER found that it can be done, before it is journaled
-    private Step beforeAlterRecord = NOTHING;
     // what happens after prepare(), before the job is divided into tasks
     private Step beforeDivision = NOTHING;
 
-    private RoutineLoadMgrEPack leader;
+    private RoutineLoadMgr leader;
     private RoutineLoadMgr follower;
 
     @BeforeEach
@@ -102,7 +91,7 @@ public class KafkaRoutineLoadStartOffsetTest {
         Database db = new Database(DB_ID, DB_NAME);
         db.registerTableUnlocked(new OlapTable(TABLE_ID, "t", null, null, null, null));
         GlobalStateMgr.getCurrentState().getLocalMetastore().replayCreateDb(db);
-        leader = new RoutineLoadMgrEPack();
+        leader = new RoutineLoadMgr();
         follower = new RoutineLoadMgr();
         for (int partition = 0; partition < 3; partition++) {
             beginningOffsets.put(partition, 0L);
@@ -114,7 +103,6 @@ public class KafkaRoutineLoadStartOffsetTest {
             public List<Integer> getAllKafkaPartitions(String brokerList, String topic,
                                                        ImmutableMap<String, String> properties,
                                                        ComputeResource computeResource) throws Exception {
-                duringPartitionRequest.run();
                 return new ArrayList<>(endOffsets.keySet());
             }
 
@@ -197,13 +185,6 @@ public class KafkaRoutineLoadStartOffsetTest {
             public int calculateCurrentConcurrentTaskNum() throws Exception {
                 beforeDivision.run();
                 return 3;
-            }
-
-            @Mock
-            public RoutineLoadDataSourceProperties completeDataSourceProperties(
-                    Invocation invocation, RoutineLoadDataSourceProperties properties) throws Exception {
-                beforeAlterRecord.run();
-                return invocation.proceed();
             }
         };
     }
@@ -521,68 +502,6 @@ public class KafkaRoutineLoadStartOffsetTest {
         Assertions.assertEquals(Map.of(0, 100L, 1, 120L, 2, 100L), taskOffsets(leader));
         catchUp();
         Assertions.assertEquals(Map.of(0, 100L, 1, 120L, 2, 100L), progress(follower));
-    }
-
-    // Every refresh of a failover group puts a new copy of the job under the same ID. The answer of the brokers belongs to
-    // the copy before it, so it must not reach the new one through the journal.
-    @Test
-    public void testFailoverGroupReplacesTheJobWhileTheBrokersAreAsked() throws Exception {
-        createJob("classic", Start.NOT_GIVEN);
-        duringOffsetRequest = () -> leader.registerOrUpdateJob(newJob("classic"));
-        schedule(leader);
-
-        Assertions.assertEquals(0, catchUp());
-        Assertions.assertEquals(Map.of(), progress(follower));
-    }
-
-    // The same for an ALTER, which journals the offsets of the partitions it does not name too. The new copy comes from the
-    // journal if another FE led for a while and this one leads again.
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void testFailoverGroupReplacesTheJobWhileItIsAltered(boolean replayed) throws Exception {
-        createJob("classic", Start.NOT_GIVEN);
-        schedule(leader);
-        catchUp();
-        duringPartitionRequest = () -> {
-            if (replayed) {
-                leader.replayCreateRoutineLoadJob(newJob("classic"));
-                follower.replayCreateRoutineLoadJob(newJob("classic"));
-            } else {
-                leader.registerOrUpdateJob(newJob("classic"));
-            }
-        };
-
-        Assertions.assertThrows(DdlException.class, () -> alter(CreateRoutineLoadStmt.KAFKA_PARTITIONS_PROPERTY, "0",
-                CreateRoutineLoadStmt.KAFKA_OFFSETS_PROPERTY, "50"));
-
-        Assertions.assertEquals(0, catchUp());
-        Assertions.assertEquals(Map.of(), progress(follower));
-    }
-
-    // Here the new copy comes between the check and the journal record of the ALTER, while another FE leads. The replay
-    // waits, and until it is done this FE cannot lead again. So the journal refuses the record.
-    @Test
-    public void testReplayOfTheNewCopyWaitsForTheAlter() throws Exception {
-        createJob("classic", Start.NOT_GIVEN);
-        schedule(leader);
-        EditLog editLog = GlobalStateMgr.getCurrentState().getEditLog();
-        RoutineLoadJob oldCopy = leader.getJob(JOB_ID);
-        RoutineLoadJob newCopy = newJob("classic");
-        Thread nextTerm = new Thread(() -> {
-            leader.replayCreateRoutineLoadJob(newCopy);
-            editLog.openWalGate();
-        });
-        beforeAlterRecord = () -> {
-            editLog.closeWalGate();
-            nextTerm.start();
-            Awaitility.await().until(() -> !nextTerm.isAlive() || oldCopy.lock.hasQueuedThread(nextTerm));
-        };
-
-        Assertions.assertThrows(EditLogException.class, () -> alter(CreateRoutineLoadStmt.KAFKA_PARTITIONS_PROPERTY, "0",
-                CreateRoutineLoadStmt.KAFKA_OFFSETS_PROPERTY, "50"));
-
-        nextTerm.join();
-        Assertions.assertSame(newCopy, leader.getJob(JOB_ID));
     }
 
     // A stopped job is removed some time after it ended, and a record for a job that is not there fails the replay
