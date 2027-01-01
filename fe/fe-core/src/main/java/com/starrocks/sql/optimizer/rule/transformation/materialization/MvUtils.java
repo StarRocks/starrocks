@@ -1763,6 +1763,13 @@ public class MvUtils {
     }
 
     /**
+     * The null partition is the min value in a range partition cell and a NULL literal in a list partition cell.
+     */
+    public static boolean isNullPartitionValue(LiteralExpr literalExpr) {
+        return literalExpr.isMinValue() || literalExpr.isConstantNull();
+    }
+
+    /**
      * Convert partition keys to IN predicate when range partitions are all singleton.
      */
     public static ScalarOperator convertPartitionKeysToInPredicate(
@@ -1774,13 +1781,17 @@ public class MvUtils {
             boolean isContainNull = false;
             for (PartitionKey key : partitionRanges) {
                 LiteralExpr literalExpr = key.getKeys().get(0);
-                if (literalExpr.isMinValue()) {
+                if (isNullPartitionValue(literalExpr)) {
                     isContainNull = true;
                 } else {
                     predicates.add(convertLiteralToConstantOperator(partitionColRef, literalExpr));
                 }
             }
             if (isContainNull) {
+                // an empty value list converts to TRUE, which would match every row
+                if (predicates.isEmpty()) {
+                    return new IsNullPredicateOperator(partitionColRef);
+                }
                 ScalarOperator inPredicate = MvUtils.convertToInPredicate(partitionColRef, predicates);
                 return Utils.compoundOr(inPredicate, new IsNullPredicateOperator(partitionColRef));
             } else {
@@ -1794,7 +1805,7 @@ public class MvUtils {
                 for (int i = 0; i < literalExprs.size(); i++) {
                     ScalarOperator partitionColRef = partitionColRefs.get(i);
                     LiteralExpr literalExpr = literalExprs.get(i);
-                    if (literalExpr.isMinValue()) {
+                    if (isNullPartitionValue(literalExpr)) {
                         // add is null to represent min value
                         subPredicates.add(new IsNullPredicateOperator(partitionColRef));
                     } else {

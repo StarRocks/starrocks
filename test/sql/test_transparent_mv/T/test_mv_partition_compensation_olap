@@ -1,0 +1,77 @@
+-- name: test_mv_partition_compensation_olap
+-- Partially stale MVs must return exactly what their base tables hold: the rows of tables and partitions that did
+-- not change are already in the fresh MV partitions, and the rows of dropped partitions must not come back.
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE a_${uuid0}(dt date, v int) PARTITION BY RANGE(dt)(PARTITION p1 VALUES [('2024-01-01'),('2024-01-02')), PARTITION p2 VALUES [('2024-01-02'),('2024-01-03'))) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES('replication_num'='1');
+CREATE TABLE b_${uuid0}(dt date, v int) PARTITION BY RANGE(dt)(PARTITION p1 VALUES [('2024-01-01'),('2024-01-02'))) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES('replication_num'='1');
+CREATE TABLE c_${uuid0}(dt date, v int) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO a_${uuid0} VALUES('2024-01-01',1);
+INSERT INTO b_${uuid0} VALUES('2024-01-01',10);
+INSERT INTO c_${uuid0} VALUES('2024-01-01',100);
+
+CREATE MATERIALIZED VIEW mv_ab PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT dt,v FROM a_${uuid0} UNION ALL SELECT dt,v FROM b_${uuid0};
+CREATE MATERIALIZED VIEW mv_ac PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT dt,v FROM a_${uuid0} UNION ALL SELECT dt,v FROM c_${uuid0};
+CREATE MATERIALIZED VIEW mv_left_join PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT b.dt,b.v,a.v AS w FROM b_${uuid0} b LEFT JOIN a_${uuid0} a ON a.dt=b.dt;
+CREATE MATERIALIZED VIEW mv_join PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT a.dt,a.v,c.v AS w FROM a_${uuid0} a JOIN c_${uuid0} c ON a.v<c.v;
+CREATE MATERIALIZED VIEW mv_agg PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT dt,sum(v) AS s FROM a_${uuid0} GROUP BY dt;
+REFRESH MATERIALIZED VIEW mv_ab WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mv_ac WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mv_left_join WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mv_join WITH SYNC MODE;
+
+INSERT INTO a_${uuid0} VALUES('2024-01-02',2);
+[UNORDERED]SELECT * FROM mv_ab;
+[UNORDERED]SELECT dt,v FROM a_${uuid0} UNION ALL SELECT dt,v FROM b_${uuid0};
+[UNORDERED]SELECT * FROM mv_ac;
+[UNORDERED]SELECT dt,v FROM a_${uuid0} UNION ALL SELECT dt,v FROM c_${uuid0};
+[UNORDERED]SELECT * FROM mv_left_join;
+[UNORDERED]SELECT * FROM mv_join;
+
+-- a transparent MV matched by text is compensated once
+CREATE MATERIALIZED VIEW mv_single PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT dt,v+5 AS w FROM a_${uuid0};
+REFRESH MATERIALIZED VIEW mv_single WITH SYNC MODE;
+INSERT INTO a_${uuid0} VALUES('2024-01-02',3);
+[UNORDERED]SELECT dt,v+5 AS w FROM a_${uuid0};
+
+REFRESH MATERIALIZED VIEW mv_agg WITH SYNC MODE;
+ALTER TABLE a_${uuid0} DROP PARTITION p1 FORCE;
+[UNORDERED]SELECT * FROM mv_agg;
+SELECT s+10 FROM mv_agg WHERE s>0;
+ALTER TABLE a_${uuid0} DROP PARTITION p2 FORCE;
+[UNORDERED]SELECT * FROM mv_agg;
+
+-- the rows of a table that is not partitioned stay when a base partition is dropped
+CREATE TABLE d_${uuid0}(dt date, v int) PARTITION BY RANGE(dt)(PARTITION p1 VALUES [('2024-01-01'),('2024-01-02')), PARTITION p2 VALUES [('2024-01-02'),('2024-01-03'))) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO d_${uuid0} VALUES('2024-01-01',1),('2024-01-02',2);
+CREATE MATERIALIZED VIEW mv_dc PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT dt,v FROM d_${uuid0} UNION ALL SELECT dt,v FROM c_${uuid0};
+REFRESH MATERIALIZED VIEW mv_dc WITH SYNC MODE;
+ALTER TABLE d_${uuid0} DROP PARTITION p1 FORCE;
+[UNORDERED]SELECT * FROM mv_dc;
+[UNORDERED]SELECT dt,v FROM d_${uuid0} UNION ALL SELECT dt,v FROM c_${uuid0};
+
+-- an unmatched row of an outer join is in the NULL partition of the MV without any base partition behind it
+CREATE TABLE e_${uuid0}(dt date, v int) PARTITION BY RANGE(dt)(PARTITION p0 VALUES [('0000-01-01'),('2024-01-01')), PARTITION p1 VALUES [('2024-01-01'),('2024-01-02'))) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES('replication_num'='1');
+CREATE TABLE f_${uuid0} LIKE e_${uuid0};
+CREATE TABLE g_${uuid0}(dt date, v int) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES('replication_num'='1');
+INSERT INTO e_${uuid0} VALUES('2024-01-01',1),(NULL,7);
+INSERT INTO f_${uuid0} VALUES('2024-01-01',1),(NULL,7);
+INSERT INTO g_${uuid0} VALUES('2024-01-01',100),('2025-05-05',500);
+CREATE MATERIALIZED VIEW mv_union_outer PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT dt,v FROM e_${uuid0} UNION ALL SELECT b.dt,g.v FROM g_${uuid0} g LEFT JOIN b_${uuid0} b ON g.dt=b.dt;
+CREATE MATERIALIZED VIEW mv_outer PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT f.dt,b.v FROM b_${uuid0} b LEFT JOIN f_${uuid0} f ON f.dt=b.dt AND f.v=b.v;
+REFRESH MATERIALIZED VIEW mv_union_outer WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mv_outer WITH SYNC MODE;
+INSERT INTO e_${uuid0} VALUES(NULL,8);
+[UNORDERED]SELECT * FROM mv_union_outer;
+ALTER TABLE f_${uuid0} DROP PARTITION p0 FORCE;
+[UNORDERED]SELECT * FROM mv_outer;
+
+-- so is the total of a rollup
+CREATE MATERIALIZED VIEW mv_union_rollup PARTITION BY dt DISTRIBUTED BY HASH(dt) REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1','transparent_mv_rewrite_mode'='true') AS SELECT dt,v FROM e_${uuid0} UNION ALL SELECT dt,sum(v) AS v FROM b_${uuid0} GROUP BY ROLLUP(dt);
+REFRESH MATERIALIZED VIEW mv_union_rollup WITH SYNC MODE;
+INSERT INTO e_${uuid0} VALUES(NULL,9);
+[UNORDERED]SELECT * FROM mv_union_rollup;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
