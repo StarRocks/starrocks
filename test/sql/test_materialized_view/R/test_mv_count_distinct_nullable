@@ -1,0 +1,55 @@
+-- name: test_mv_count_distinct_nullable
+create database mv_nullable_${uuid0};
+-- result:
+-- !result
+use mv_nullable_${uuid0};
+-- result:
+-- !result
+create table nullable_counts (k int not null, v int null) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into nullable_counts values (1, 5), (1, 5), (1, null), (2, null), (2, null), (3, 5), (3, 7), (3, null);
+-- result:
+-- !result
+create materialized view nullable_counts_mv distributed by hash(k) buckets 1 refresh manual properties ("replication_num" = "1") as select k, array_agg_distinct(v) as distinct_v from nullable_counts group by k;
+-- result:
+-- !result
+refresh materialized view nullable_counts_mv with sync mode;
+set enable_materialized_view_rewrite = true;
+-- result:
+-- !result
+function: check_hit_materialized_view("select k, count(distinct v) from nullable_counts group by k order by k", "nullable_counts_mv")
+-- result:
+None
+-- !result
+select k, count(distinct v) from nullable_counts group by k order by k;
+-- result:
+1	1
+2	0
+3	2
+-- !result
+function: check_hit_materialized_view("select count(distinct v) from nullable_counts", "nullable_counts_mv")
+-- result:
+None
+-- !result
+select count(distinct v) from nullable_counts;
+-- result:
+2
+-- !result
+set enable_materialized_view_rewrite = false;
+-- result:
+-- !result
+select k, count(distinct v) from nullable_counts group by k order by k;
+-- result:
+1	1
+2	0
+3	2
+-- !result
+select count(distinct v) from nullable_counts;
+-- result:
+2
+-- !result
+
+CLEANUP {
+drop database if exists default_catalog.mv_nullable_${uuid0} force;
+} END CLEANUP
