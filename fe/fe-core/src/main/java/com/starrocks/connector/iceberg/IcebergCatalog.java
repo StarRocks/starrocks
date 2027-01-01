@@ -395,19 +395,7 @@ public interface IcebergCatalog extends MemoryTrackable {
                                     PARTITION_EQUALITY_DELETE_RECORD_COUNT_COLUMN_INDEX,
                                     PARTITION_EQUALITY_DELETE_FILE_COUNT_COLUMN_INDEX,
                                     partitionName);
-<<<<<<< HEAD
-                            Partition partition = new Partition(lastUpdated, version, specId);
-=======
                             Partition partition = new Partition(lastUpdated, version, spec.specId());
-                            partition.setRecordCount(readPartitionLong(row, PARTITION_RECORD_COUNT_COLUMN_INDEX));
-                            partition.setPositionDeleteRecordCount(
-                                    readPartitionLong(row, PARTITION_POSITION_DELETE_RECORD_COUNT_COLUMN_INDEX));
-                            partition.setEqualityDeleteRecordCount(
-                                    readPartitionLong(row, PARTITION_EQUALITY_DELETE_RECORD_COUNT_COLUMN_INDEX));
-                            partition.setDataFileCount(readPartitionNumber(row, PARTITION_FILE_COUNT_COLUMN_INDEX));
-                            partition.setDataFileSizeInBytes(
-                                    readPartitionNumber(row, PARTITION_TOTAL_DATA_FILE_SIZE_COLUMN_INDEX));
->>>>>>> ecf0767 ([BugFix] Fix missing Iceberg partitions, a planning failure and lost rows in MV refresh and rewrite (#89239))
                             partitionMap.put(partitionName, partition);
                         }
                     }
