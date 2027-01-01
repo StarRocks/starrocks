@@ -63,8 +63,6 @@ import com.starrocks.load.InsertOverwriteJobMgr;
 import com.starrocks.metric.Metric;
 import com.starrocks.metric.MetricLabel;
 import com.starrocks.metric.MetricRepo;
-import com.starrocks.persist.DropBackendInfo;
-import com.starrocks.persist.DropComputeNodeLog;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.OperationType;
@@ -356,7 +354,7 @@ public class GlobalStateMgrTest {
             Backend addedBe = new Backend(10002L, "10.0.0.2", 9050);
             addedBe.setTabletMaxCompactionScore(42L);
             clusterInfo.replayAddBackend(addedBe);
-            clusterInfo.replayDropBackend(new DropBackendInfo(initialBe.getId()));
+            clusterInfo.replayDropBackend(initialBe);
             globalStateMgr.getTabletInvertedIndex().addReplica(
                     30001L, new Replica(40001L, addedBe.getId(), 0, Replica.ReplicaState.NORMAL));
             globalStateMgr.getTabletInvertedIndex().addReplica(
@@ -447,7 +445,7 @@ public class GlobalStateMgrTest {
             ComputeNode addedCn = new ComputeNode(20002L, "10.0.1.2", 9050);
             addedCn.setStarletPort(9070);
             clusterInfo.replayAddComputeNode(addedCn);
-            clusterInfo.replayDropComputeNode(new DropComputeNodeLog(initialCn.getId()));
+            clusterInfo.replayDropComputeNode(initialCn.getId());
 
             List<Metric> staleTabletNumMetrics = MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM);
             Assertions.assertEquals(1, staleTabletNumMetrics.size());
@@ -529,7 +527,7 @@ public class GlobalStateMgrTest {
                 for (int i = 0; i < 50; i++) {
                     clusterInfo.replayAddBackend(toggledBe);
                     MetricRepo.generateBackendsTabletMetrics();
-                    clusterInfo.replayDropBackend(new DropBackendInfo(toggledBe.getId()));
+                    clusterInfo.replayDropBackend(toggledBe);
                     MetricRepo.generateBackendsTabletMetrics();
                 }
             });
@@ -568,7 +566,7 @@ public class GlobalStateMgrTest {
             Assertions.assertEquals(Set.of("10.0.2.1:9050"),
                     getLabelValues(MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM), "backend"));
 
-            clusterInfo.replayDropBackend(new DropBackendInfo(steadyBe.getId()));
+            clusterInfo.replayDropBackend(steadyBe);
             MetricRepo.generateBackendsTabletMetrics();
             Assertions.assertTrue(MetricRepo.getMetricsByName(MetricRepo.TABLET_NUM).isEmpty());
             Assertions.assertTrue(MetricRepo.getMetricsByName(MetricRepo.TABLET_MAX_COMPACTION_SCORE).isEmpty());
