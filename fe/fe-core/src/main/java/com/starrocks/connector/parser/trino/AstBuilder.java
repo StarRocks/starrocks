@@ -281,6 +281,10 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
                     ArithmeticBinaryExpression.Operator.DIVIDE, ArithmeticExpr.Operator.DIVIDE,
                     ArithmeticBinaryExpression.Operator.MODULUS, ArithmeticExpr.Operator.MOD);
 
+    // Window functions that honor IGNORE NULLS in StarRocks.
+    private static final ImmutableSet<String> IGNORE_NULLS_FUNCTION_SET =
+            ImmutableSet.of(FunctionSet.FIRST_VALUE, FunctionSet.LAST_VALUE, FunctionSet.LAG, FunctionSet.LEAD);
+
     private static final ImmutableSet<String> AGGREGATION_FUNCTION_SET =
             ImmutableSet.<String>builder()
                     .add(FunctionSet.AVG)
@@ -866,6 +870,15 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
             }
         } else {
             callExpr = new FunctionCallExpr(functionName, arguments);
+        }
+        if (node.getNullTreatment().isPresent() && node.getNullTreatment().get() == FunctionCall.NullTreatment.IGNORE) {
+            // StarRocks applies ignore-nulls only to these window functions, the same ones its own grammar accepts
+            // IGNORE NULLS on. Reject it elsewhere (e.g. nth_value) rather than run the query without it.
+            if (!(callExpr instanceof FunctionCallExpr) ||
+                    !IGNORE_NULLS_FUNCTION_SET.contains(functionName.toLowerCase())) {
+                throw unsupportedException("Trino Parser on StarRocks does not support IGNORE NULLS for " + functionName);
+            }
+            ((FunctionCallExpr) callExpr).setIgnoreNulls(true);
         }
         if (node.getWindow().isPresent()) {
             return visitWindow((FunctionCallExpr) callExpr, node.getWindow().get(), context);
