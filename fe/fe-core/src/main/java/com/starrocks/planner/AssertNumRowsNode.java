@@ -34,8 +34,8 @@
 
 package com.starrocks.planner;
 
+import com.starrocks.analysis.Expr;
 import com.starrocks.sql.ast.AssertNumRowsElement;
-import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.thrift.TAssertNumRowsNode;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TNormalAssertNumRowsNode;
@@ -103,15 +103,6 @@ public class AssertNumRowsNode extends PlanNode {
         planNode.setNode_type(TPlanNodeType.ASSERT_NUM_ROWS_NODE);
         normalizeConjuncts(normalizer, planNode, conjuncts);
     }
-<<<<<<< HEAD
-=======
-
-    @Override
-    public boolean canEvaluateRuntimeFilter() {
-        // Decomposes into an assert-num-rows operator, which never calls
-        // Operator::eval_runtime_bloom_filters(): a filter parked here is silently never applied.
-        return false;
-    }
 
     @Override
     public boolean pushDownRuntimeFilters(RuntimeFilterPushDownContext context, Expr probeExpr,
@@ -123,5 +114,4 @@ public class AssertNumRowsNode extends PlanNode {
         }
         return super.pushDownRuntimeFilters(context, probeExpr, partitionByExprs);
     }
->>>>>>> 438069c ([BugFix] Fix wrong results of null-safe scalar subquery comparison, push down below outer joins and COUNT(*) with HAVING on lake tables (#89237))
 }

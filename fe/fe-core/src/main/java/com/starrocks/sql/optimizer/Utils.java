@@ -18,6 +18,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.starrocks.analysis.BinaryType;
 import com.starrocks.analysis.JoinOperator;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
@@ -32,13 +33,6 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.ast.JoinOperator;
-import com.starrocks.sql.ast.KeysType;
-import com.starrocks.sql.ast.expression.BinaryType;
-import com.starrocks.sql.common.TypeManager;
->>>>>>> 438069c ([BugFix] Fix wrong results of null-safe scalar subquery comparison, push down below outer joins and COUNT(*) with HAVING on lake tables (#89237))
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.LogicalProperty;
 import com.starrocks.sql.optimizer.operator.Operator;
@@ -742,14 +736,7 @@ public class Utils {
             if (fn == null) {
                 return true;
             }
-<<<<<<< HEAD
-            if (!GlobalStateMgr.getCurrentState()
-                    .isNotAlwaysNullResultWithNullParamFunction(fn.getFunctionName().getFunction())
-                    && !fn.isUdf()
-                    && !FunctionSet.ASSERT_TRUE.equals(fn.getFunctionName().getFunction())) {
-=======
             if (!isNullTolerantFunction(fn)) {
->>>>>>> 438069c ([BugFix] Fix wrong results of null-safe scalar subquery comparison, push down below outer joins and COUNT(*) with HAVING on lake tables (#89237))
                 return false;
             }
         }
@@ -762,7 +749,7 @@ public class Utils {
     public static boolean isNullTolerantFunction(Function fn) {
         String name = fn.getFunctionName().getFunction();
         return GlobalStateMgr.getCurrentState().isNotAlwaysNullResultWithNullParamFunction(name)
-                || (fn.isUdf() && !fn.isStrict())
+                || fn.isUdf()
                 || FunctionSet.ASSERT_TRUE.equals(name);
     }
 
