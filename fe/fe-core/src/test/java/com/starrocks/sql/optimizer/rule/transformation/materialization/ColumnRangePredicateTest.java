@@ -19,13 +19,9 @@ import com.google.common.collect.Range;
 import com.google.common.collect.TreeRangeSet;
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.catalog.FunctionSet;
-<<<<<<< HEAD
 import com.starrocks.catalog.ScalarType;
 import com.starrocks.catalog.Type;
-=======
-import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
->>>>>>> 02e66a8 ([BugFix] Keep ColumnRangePredicate.toScalarOperator from consuming its own ranges (#82341))
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
@@ -252,8 +248,8 @@ public class ColumnRangePredicateTest {
 
     @Test
     public void testToScalarOperatorDoesNotConsumeInRanges() {
-        ColumnRefOperator k1 = new ColumnRefOperator(1, VarcharType.VARCHAR, "k1", true);
-        ColumnRefOperator k2 = new ColumnRefOperator(2, IntegerType.INT, "k2", true);
+        ColumnRefOperator k1 = new ColumnRefOperator(1, Type.VARCHAR, "k1", true);
+        ColumnRefOperator k2 = new ColumnRefOperator(2, Type.INT, "k2", true);
         TreeRangeSet<ConstantOperator> intRanges = TreeRangeSet.create();
         intRanges.add(Range.singleton(ConstantOperator.createInt(1)));
         intRanges.add(Range.singleton(ConstantOperator.createInt(3)));
@@ -270,10 +266,10 @@ public class ColumnRangePredicateTest {
     // simplify() renders the AND branch twice: on its own, then again when rebuilding the OR.
     @Test
     public void testSimplifyKeepsInRangeInsideOrBranch() {
-        ColumnRefOperator k1 = new ColumnRefOperator(1, VarcharType.VARCHAR, "k1", true);
-        ColumnRefOperator k2 = new ColumnRefOperator(2, VarcharType.VARCHAR, "k2", true);
-        ColumnRefOperator k3 = new ColumnRefOperator(3, VarcharType.VARCHAR, "k3", true);
-        ColumnRefOperator dt = new ColumnRefOperator(4, DateType.DATE, "dt", true);
+        ColumnRefOperator k1 = new ColumnRefOperator(1, Type.VARCHAR, "k1", true);
+        ColumnRefOperator k2 = new ColumnRefOperator(2, Type.VARCHAR, "k2", true);
+        ColumnRefOperator k3 = new ColumnRefOperator(3, Type.VARCHAR, "k3", true);
+        ColumnRefOperator dt = new ColumnRefOperator(4, Type.DATE, "dt", true);
 
         AndRangePredicate conjunction = new AndRangePredicate(
                 Lists.<RangePredicate>newArrayList(points(k2, "x"), points(k3, "a", "b")));
