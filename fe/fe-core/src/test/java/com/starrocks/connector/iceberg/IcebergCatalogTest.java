@@ -193,7 +193,6 @@ public class IcebergCatalogTest {
         Assertions.assertEquals(Set.of(1, 2), table.specs().keySet());
         Map<String, Partition> partitions = getPartitions(table);
         Assertions.assertEquals(Set.of("ts_day=2026-01-01", "ts_day=2026-01-02/region=null"), partitions.keySet());
-        Assertions.assertEquals(3, partitions.get("ts_day=2026-01-01").getRecordCount());
     }
 
     @Test

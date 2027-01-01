@@ -170,9 +170,9 @@ public class MvUpdateInfo {
      * Whether an mv partition to refresh has no base partition behind it any more, because it is dropped.
      */
     public boolean hasStalePartitionWithoutBasePartition() {
-        return mvToRefreshPCells.stream().anyMatch(pCell -> {
-            Map<Table, PCellSortedSet> basePCells = mvPartNameToBasePCells.get(pCell.name());
-            return basePCells == null || basePCells.values().stream().allMatch(PCellUtils::isEmpty);
+        return mvToRefreshPartitionNames.stream().anyMatch(name -> {
+            Map<Table, Set<String>> basePartNames = mvPartToBasePartNames.get(name);
+            return basePartNames == null || basePartNames.values().stream().allMatch(Set::isEmpty);
         });
     }
 
