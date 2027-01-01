@@ -23,12 +23,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
-<<<<<<< HEAD
 import com.starrocks.catalog.Type;
-import com.starrocks.common.FeConstants;
-=======
-import com.starrocks.catalog.TableName;
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
 import com.starrocks.common.StarRocksException;
 import com.starrocks.load.Load;
 import com.starrocks.planner.DataSink;
@@ -91,7 +86,7 @@ public class DeletePlanner {
 
             OlapTable table = (OlapTable) deleteStatement.getTable();
             for (Column column : table.getBaseSchema()) {
-                if (column.isKey() || column.isNameWithPrefix(FeConstants.GENERATED_PARTITION_COLUMN_PREFIX)) {
+                if (DeleteAnalyzer.isDeleteColumn(table, column)) {
                     SlotDescriptor slotDescriptor = descriptorTable.addSlotDescriptor(olapTuple);
                     slotDescriptor.setIsMaterialized(true);
                     slotDescriptor.setType(column.getType());
@@ -157,142 +152,4 @@ public class DeletePlanner {
             }
         }
     }
-<<<<<<< HEAD
-=======
-
-    /**
-     * Creates a metadata delete plan for Iceberg tables.
-     * This plan contains a single IcebergMetadataDeleteNode for EXPLAIN output.
-     */
-    private ExecPlan createMetadataDeletePlan(IcebergTable table, ScalarOperator predicate) {
-        ExecPlan plan = new ExecPlan();
-
-        // Create the metadata delete node
-        IcebergMetadataDeleteNode node = new IcebergMetadataDeleteNode(
-                new PlanNodeId(0), table, predicate);
-
-        // Create a fragment with the node
-        PlanFragment fragment = new PlanFragment(
-                new PlanFragmentId(0),
-                node,
-                DataPartition.UNPARTITIONED
-        );
-
-        plan.getFragments().add(fragment);
-        return plan;
-    }
-
-    private ExecPlan createPaimonMetadataDeletePlan(PaimonTable table, ScalarOperator predicate,
-                                                    ConnectContext session) {
-        PaimonMetadataDeleteNode node = new PaimonMetadataDeleteNode(new PlanNodeId(0), table, predicate);
-        PlanFragment fragment = new PlanFragment(new PlanFragmentId(0), node, DataPartition.UNPARTITIONED);
-        if (session != null) {
-            return new ExecPlan(session, Collections.singletonList(fragment));
-        }
-        ExecPlan plan = new ExecPlan();
-        plan.getFragments().add(fragment);
-        return plan;
-    }
-
-    /**
-     * Sets up OLAP table sink for delete operations
-     */
-    private void setupOlapTableSink(ExecPlan execPlan, DeleteStmt deleteStatement, ConnectContext session) {
-        DescriptorTable descriptorTable = execPlan.getDescTbl();
-        TupleDescriptor olapTuple = descriptorTable.createTupleDescriptor();
-
-        OlapTable table = (OlapTable) deleteStatement.getTable();
-        for (Column column : table.getBaseSchema()) {
-            if (DeleteAnalyzer.isDeleteColumn(table, column)) {
-                SlotDescriptor slotDescriptor = descriptorTable.addSlotDescriptor(olapTuple);
-                slotDescriptor.setIsMaterialized(true);
-                slotDescriptor.setType(column.getType());
-                slotDescriptor.setColumn(column);
-                slotDescriptor.setIsNullable(column.isAllowNull());
-            }
-        }
-        SlotDescriptor slotDescriptor = descriptorTable.addSlotDescriptor(olapTuple);
-        slotDescriptor.setIsMaterialized(true);
-        slotDescriptor.setType(IntegerType.TINYINT);
-        slotDescriptor.setColumn(new Column(Load.LOAD_OP_COLUMN, IntegerType.TINYINT));
-        slotDescriptor.setIsNullable(false);
-        olapTuple.computeMemLayout();
-
-        List<Long> partitionIds = Lists.newArrayList();
-        for (Partition partition : table.getPartitions()) {
-            partitionIds.add(partition.getId());
-        }
-        DataSink dataSink = new OlapTableSink(table, olapTuple, partitionIds, table.writeQuorum(),
-                table.enableReplicatedStorage(), false, false,
-                session.getCurrentComputeResource());
-        execPlan.getFragments().get(0).setSink(dataSink);
-        if (session.getTxnId() != 0) {
-            ((OlapTableSink) dataSink).setIsMultiStatementsTxn(true);
-        }
-
-        // if sink is OlapTableSink Assigned to Be execute this sql [cn execute OlapTableSink will crash]
-        session.getSessionVariable().setPreferComputeNode(false);
-        session.getSessionVariable().setUseComputeNodes(0);
-        OlapTableSink olapTableSink = (OlapTableSink) dataSink;
-        TableRef tableRef = deleteStatement.getTableRef();
-        TableName catalogDbTable = TableName.fromTableRef(tableRef);
-        Database db = GlobalStateMgr.getCurrentState().getMetadataMgr()
-                .getDb(session, catalogDbTable.getCatalog(), catalogDbTable.getDb());
-        try {
-            olapTableSink.init(session.getExecutionId(), deleteStatement.getTxnId(), db.getId(), session.getExecTimeout());
-            olapTableSink.setEstimatedWriteBytes(DmlWriteEstimates.fromExecPlan(execPlan));
-            olapTableSink.complete();
-        } catch (StarRocksException e) {
-            throw new SemanticException(e.getMessage());
-        }
-    }
-
-    /**
-     * Sets up Iceberg delete sink for delete operations
-     */
-    private void setupIcebergDeleteSink(ExecPlan execPlan, List<String> colNames,
-                                        IcebergTable icebergTable, String targetBranch, ConnectContext session) {
-        DescriptorTable descriptorTable = execPlan.getDescTbl();
-        TupleDescriptor deleteTuple = descriptorTable.createTupleDescriptor();
-
-        List<Expr> outputExprs = execPlan.getOutputExprs();
-        Preconditions.checkArgument(colNames.size() == outputExprs.size(),
-                "output column size mismatch");
-        for (int index = 0; index < colNames.size(); ++index) {
-            SlotDescriptor slot = descriptorTable.addSlotDescriptor(deleteTuple);
-            slot.setIsMaterialized(true);
-            slot.setType(outputExprs.get(index).getType());
-            slot.setColumn(new Column(colNames.get(index), outputExprs.get(index).getType()));
-            slot.setIsNullable(outputExprs.get(index).isNullable());
-        }
-        deleteTuple.computeMemLayout();
-
-        // Initialize IcebergDeleteSink
-        descriptorTable.addReferencedTable(icebergTable);
-        IcebergDeleteSink dataSink = new IcebergDeleteSink(
-                icebergTable,
-                deleteTuple,
-                session.getSessionVariable()
-        );
-        dataSink.init();
-        dataSink.setTargetBranch(targetBranch);
-        // Create IcebergSinkExtra for DELETE operations
-        IcebergMetadata.IcebergSinkExtra icebergSinkExtra = new IcebergMetadata.IcebergSinkExtra();
-        // The BE partitions the output by the spec of the table descriptor built now.
-        icebergSinkExtra.setWriteSpecId(icebergTable.getReadSpec().specId());
-        // Build Iceberg filter expression from scan node for conflict detection.
-        // Both helpers filter by the target table so subqueries over other Iceberg tables
-        // don't leak their scan's predicate / snapshot id into the target's commit.
-        org.apache.iceberg.expressions.Expression filterExpr =
-                IcebergPlannerUtils.buildIcebergFilterExpr(execPlan, icebergTable);
-        if (filterExpr != null) {
-            icebergSinkExtra.setConflictDetectionFilter(filterExpr);
-        }
-        icebergSinkExtra.setBaseSnapshotId(IcebergPlannerUtils.extractBaseSnapshotId(execPlan, icebergTable));
-        // Set the sink extra info to be used during commit
-        dataSink.setSinkExtraInfo(icebergSinkExtra);
-
-        execPlan.getFragments().get(0).setSink(dataSink);
-    }
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
 }

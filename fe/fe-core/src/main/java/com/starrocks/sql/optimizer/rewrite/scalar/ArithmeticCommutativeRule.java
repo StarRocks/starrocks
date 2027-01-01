@@ -21,6 +21,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -28,7 +29,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorEvaluator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
-import com.starrocks.type.IntegerType;
 
 import java.math.BigInteger;
 import java.util.Map;
@@ -140,8 +140,6 @@ public class ArithmeticCommutativeRule extends BottomUpScalarOperatorRewriteRule
 
         return predicate;
     }
-<<<<<<< HEAD
-=======
 
     // The BE wraps an integer around on overflow: v - 1 < 9223372036854775807 must not become
     // v < 9223372036854775807 + 1, which rejects every row
@@ -165,22 +163,6 @@ public class ArithmeticCommutativeRule extends BottomUpScalarOperatorRewriteRule
         if (!operator.isConstantRef() || operator.isConstantNull() || !operator.getType().isFixedPointType()) {
             return Optional.empty();
         }
-        return ((ConstantOperator) operator).castTo(IntegerType.LARGEINT).map(ConstantOperator::getLargeInt);
+        return ((ConstantOperator) operator).castTo(Type.LARGEINT).map(ConstantOperator::getLargeInt);
     }
-
-    private static boolean isZeroLiteral(ScalarOperator operator) {
-        if (!operator.isConstantRef() || operator.isConstantNull()) {
-            return false;
-        }
-        ConstantOperator constant = (ConstantOperator) operator;
-        // primitive comparison, so -0.0 counts as zero too
-        if (constant.getType().isDouble()) {
-            return constant.getDouble() == 0.0;
-        }
-        if (constant.getType().isFloat()) {
-            return constant.getFloat() == 0.0f;
-        }
-        return constant.isZero();
-    }
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
 }

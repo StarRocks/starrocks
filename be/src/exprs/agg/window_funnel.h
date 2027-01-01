@@ -558,19 +558,11 @@ public:
             const size_t timestamp_row = is_const_timestamp ? 0 : i;
             TimestampType tv;
             if constexpr (LT == TYPE_DATETIME) {
-<<<<<<< HEAD
-                tv = timestamp_column->get_data()[i].to_unix_second();
+                tv = timestamp_column->get_data()[timestamp_row].to_unix_second();
             } else if constexpr (LT == TYPE_DATE) {
-                tv = timestamp_column->get_data()[i].julian();
+                tv = timestamp_column->get_data()[timestamp_row].julian();
             } else {
-                tv = timestamp_column->get_data()[i];
-=======
-                tv = timestamp_column->immutable_data()[timestamp_row].to_unix_second();
-            } else if constexpr (LT == TYPE_DATE) {
-                tv = timestamp_column->immutable_data()[timestamp_row].julian();
-            } else {
-                tv = timestamp_column->immutable_data()[timestamp_row];
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
+                tv = timestamp_column->get_data()[timestamp_row];
             }
 
             // get 4th value: event cond array

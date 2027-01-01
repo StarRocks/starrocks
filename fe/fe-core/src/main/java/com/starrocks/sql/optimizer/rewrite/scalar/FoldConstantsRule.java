@@ -43,17 +43,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorEvaluator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
-<<<<<<< HEAD
-=======
-import com.starrocks.type.ArrayType;
-import com.starrocks.type.BooleanType;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.NullType;
-import com.starrocks.type.PrimitiveType;
-import com.starrocks.type.ScalarType;
-import com.starrocks.type.Type;
-import com.starrocks.type.TypeFactory;
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -100,10 +89,6 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
                                                    Function<List<ScalarOperator>, ScalarOperator> cb) {
         Preconditions.checkArgument(call.getArguments().size() == 1);
         ScalarOperator arg0 = call.getChild(0);
-<<<<<<< HEAD
-        if (arg0 instanceof CastOperator && arg0.getChild(0) instanceof ArrayOperator) {
-            arg0 = call.getChild(0).getChild(0);
-=======
         // The elements of a cast are not those of the array under it, so it is only unwrapped when that makes no
         // difference, e.g. cast([] as ARRAY<BOOLEAN>). An explicit cast that is still here was left for the BE.
         if (arg0 instanceof CastOperator && arg0.getChild(0) instanceof ArrayOperator) {
@@ -112,7 +97,6 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             } else if (((CastOperator) arg0).isImplicit()) {
                 arg0 = visitCastOperator((CastOperator) arg0, new ScalarOperatorRewriteContext());
             }
->>>>>>> 29f73bf ([BugFix] Fix constant arguments in streaming pre-aggregation, OR bloom filter pruning, array_sum folding and other wrong results (#89259))
         }
         if (arg0.isConstantNull()) {
             return Optional.of(ConstantOperator.createNull(arg0.getType()));
@@ -187,7 +171,7 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
         if (!type.isBoolean() && (!type.isFixedPointType() || type.isLargeIntType())) {
             return elem;
         }
-        return elem.castTo(IntegerType.BIGINT).orElseThrow(IllegalArgumentException::new);
+        return elem.castTo(Type.BIGINT).orElseThrow(IllegalArgumentException::new);
     }
 
     private Optional<ScalarOperator> constArraySum(CallOperator call) {
