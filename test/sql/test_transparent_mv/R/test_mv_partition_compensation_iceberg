@@ -1,0 +1,197 @@
+-- name: test_mv_partition_compensation_iceberg
+function: create_catalog("ice_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database ice_${uuid0}.ice_db_${uuid0};
+-- result:
+-- !result
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.s8(v int, dt string) PARTITION BY (dt);
+-- result:
+-- !result
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.sd(v int, d date) PARTITION BY (d);
+-- result:
+-- !result
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.ss(v int, p string) PARTITION BY (p);
+-- result:
+-- !result
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.sm(v int, d date, p string) PARTITION BY (d, p);
+-- result:
+-- !result
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.s8 VALUES(1,'20240101');
+-- result:
+-- !result
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.sd VALUES(1,'2024-01-01'),(2,'2024-01-02');
+-- result:
+-- !result
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.ss VALUES(1,'a'),(2,NULL);
+-- result:
+-- !result
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.sm VALUES(1,'2024-01-01','a'),(2,'2024-01-01',NULL);
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW m8 PARTITION BY str2date(dt,'%Y%m%d') DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,dt FROM ice_${uuid0}.ice_db_${uuid0}.s8;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW md PARTITION BY d DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,d FROM ice_${uuid0}.ice_db_${uuid0}.sd;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW ms PARTITION BY p DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,p FROM ice_${uuid0}.ice_db_${uuid0}.ss;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mm PARTITION BY (d,p) DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,d,p FROM ice_${uuid0}.ice_db_${uuid0}.sm;
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW m8 WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW md WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW ms WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mm WITH SYNC MODE;
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.s8 VALUES(3,'20240103'),(9,NULL);
+-- result:
+-- !result
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.sd VALUES(9,NULL);
+-- result:
+-- !result
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.ss VALUES(9,NULL);
+-- result:
+-- !result
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.sm VALUES(9,'2024-01-01',NULL);
+-- result:
+-- !result
+function: print_hit_materialized_view("SELECT v,dt FROM ice_${uuid0}.ice_db_${uuid0}.s8", "m8")
+-- result:
+True
+-- !result
+function: print_hit_materialized_view("SELECT v,d FROM ice_${uuid0}.ice_db_${uuid0}.sd", "md")
+-- result:
+True
+-- !result
+function: print_hit_materialized_view("SELECT v,p FROM ice_${uuid0}.ice_db_${uuid0}.ss", "ms")
+-- result:
+True
+-- !result
+function: print_hit_materialized_view("SELECT v,d,p FROM ice_${uuid0}.ice_db_${uuid0}.sm", "mm")
+-- result:
+True
+-- !result
+[UNORDERED]SELECT v,dt FROM ice_${uuid0}.ice_db_${uuid0}.s8;
+-- result:
+9	None
+3	20240103
+1	20240101
+-- !result
+[UNORDERED]SELECT v,d FROM ice_${uuid0}.ice_db_${uuid0}.sd;
+-- result:
+1	2024-01-01
+9	None
+2	2024-01-02
+-- !result
+[UNORDERED]SELECT v,p FROM ice_${uuid0}.ice_db_${uuid0}.ss;
+-- result:
+1	a
+9	None
+2	None
+-- !result
+[UNORDERED]SELECT v,d,p FROM ice_${uuid0}.ice_db_${uuid0}.sm;
+-- result:
+1	2024-01-01	a
+9	2024-01-01	None
+2	2024-01-01	None
+-- !result
+REFRESH MATERIALIZED VIEW m8 WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW md WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW ms WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mm WITH SYNC MODE;
+[UNORDERED]SELECT v,dt FROM m8;
+-- result:
+9	None
+1	20240101
+3	20240103
+-- !result
+[UNORDERED]SELECT v,d FROM md;
+-- result:
+1	2024-01-01
+2	2024-01-02
+9	None
+-- !result
+[UNORDERED]SELECT v,p FROM ms;
+-- result:
+1	a
+2	None
+9	None
+-- !result
+[UNORDERED]SELECT v,d,p FROM mm;
+-- result:
+2	2024-01-01	None
+9	2024-01-01	None
+1	2024-01-01	a
+-- !result
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.td(v int, ts datetime) PARTITION BY day(ts);
+-- result:
+-- !result
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.td VALUES(1,'2024-01-01 00:00:00'),(2,'2024-01-01 10:00:00'),(3,'2024-01-02 11:00:00');
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mt PARTITION BY (dy) DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT v,date_trunc('day',ts) AS dy,count(*) AS c FROM ice_${uuid0}.ice_db_${uuid0}.td GROUP BY v,date_trunc('day',ts);
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mt WITH SYNC MODE;
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.td VALUES(4,'2024-01-02 12:00:00'),(5,'2024-01-03 13:00:00');
+-- result:
+-- !result
+function: print_hit_materialized_view("SELECT date_trunc('day',ts), count(*) FROM ice_${uuid0}.ice_db_${uuid0}.td GROUP BY date_trunc('day',ts)", "mt")
+-- result:
+True
+-- !result
+[UNORDERED]SELECT date_trunc('day',ts), count(*) FROM ice_${uuid0}.ice_db_${uuid0}.td GROUP BY date_trunc('day',ts);
+-- result:
+2024-01-02 00:00:00	2
+2024-01-01 00:00:00	2
+2024-01-03 00:00:00	1
+-- !result
+CREATE TABLE ice_${uuid0}.ice_db_${uuid0}.ev(id int, dt string) PARTITION BY (dt);
+-- result:
+-- !result
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.ev VALUES(1,'2024-01-01'),(2,'2024-01-01'),(3,'2024-01-01'),(4,'2024-01-02');
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW e1 PARTITION BY str2date(dt,'%Y-%m-%d') DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT id,dt FROM ice_${uuid0}.ice_db_${uuid0}.ev;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW e2 PARTITION BY str2date(dt,'%Y-%m-%d') DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL PROPERTIES('replication_num'='1') AS SELECT dt,id,count(*) AS c FROM ice_${uuid0}.ice_db_${uuid0}.ev GROUP BY dt,id;
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW e1 WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW e2 WITH SYNC MODE;
+INSERT INTO ice_${uuid0}.ice_db_${uuid0}.ev VALUES(5,'2024-01-02');
+-- result:
+-- !result
+SELECT count(*) FROM ice_${uuid0}.ice_db_${uuid0}.ev WHERE dt='2024-01-01';
+-- result:
+3
+-- !result
+SELECT count(*) FROM ice_${uuid0}.ice_db_${uuid0}.ev WHERE dt='2024-01-02';
+-- result:
+2
+-- !result
+SELECT count(*) FROM ice_${uuid0}.ice_db_${uuid0}.ev;
+-- result:
+5
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.s8 force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.sd force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.ss force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.sm force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.td force;
+drop table if exists ice_${uuid0}.ice_db_${uuid0}.ev force;
+drop database if exists ice_${uuid0}.ice_db_${uuid0} force;
+drop catalog if exists ice_${uuid0};
+} END CLEANUP
