@@ -25,6 +25,7 @@ import com.starrocks.sql.optimizer.ExpressionContext;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
@@ -346,6 +347,28 @@ public class PushDownAggregateCollector extends OptExpressionVisitor<Void, Aggre
             return AggregatePushDownContext.EMPTY;
         }
 
+<<<<<<< HEAD
+=======
+        if (Utils.isNullSupplyingChild(join.getJoinType(), child) &&
+                !context.aggregations.values().stream().allMatch(PushDownAggregateUtils::canPushToNullSupplyingChild)) {
+            return AggregatePushDownContext.EMPTY;
+        }
+
+        // count over a join is N0*N1, unrecoverable from sum(cnt_left) and sum(cnt_right), so it must be
+        // pushed to exactly one side. count(*)/count(col) has no aggregationsRefs to source-check above,
+        // so without this strip both sides would otherwise accept it.
+        Map<ColumnRefOperator, CallOperator> childAggregations = Maps.newHashMap(context.aggregations);
+        childAggregations.entrySet().removeIf(
+                e -> PushDownAggregateUtils.isCountAgg(e.getValue())
+                        && !PushDownAggregateUtils.canPushCountToJoinChild(join.getJoinType(), child));
+        if (childAggregations.size() != context.aggregations.size()) {
+            // A count was stripped from this side. Pushing only the remaining aggregations is not an option:
+            // pushing anything at all collapses this child to one row per group key, and the count left above
+            // the join would then count the collapsed rows instead of the real join rows. Refuse entirely.
+            return AggregatePushDownContext.EMPTY;
+        }
+
+>>>>>>> 438069c ([BugFix] Fix wrong results of null-safe scalar subquery comparison, push down below outer joins and COUNT(*) with HAVING on lake tables (#89237))
         int rootToLeafPathIndex = child == 0 ? context.rootToLeafPathIndex : nextRootToLeafPathIndex.getAndIncrement();
         AggregatePushDownContext childContext = new AggregatePushDownContext(rootToLeafPathIndex);
         childContext.aggregations.putAll(context.aggregations);

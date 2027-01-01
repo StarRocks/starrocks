@@ -35,12 +35,15 @@
 package com.starrocks.planner;
 
 import com.starrocks.sql.ast.AssertNumRowsElement;
+import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.thrift.TAssertNumRowsNode;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TNormalAssertNumRowsNode;
 import com.starrocks.thrift.TNormalPlanNode;
 import com.starrocks.thrift.TPlanNode;
 import com.starrocks.thrift.TPlanNodeType;
+
+import java.util.List;
 
 /**
  * Assert num rows node is used to determine whether the number of rows is less then desired num of rows.
@@ -100,4 +103,25 @@ public class AssertNumRowsNode extends PlanNode {
         planNode.setNode_type(TPlanNodeType.ASSERT_NUM_ROWS_NODE);
         normalizeConjuncts(normalizer, planNode, conjuncts);
     }
+<<<<<<< HEAD
+=======
+
+    @Override
+    public boolean canEvaluateRuntimeFilter() {
+        // Decomposes into an assert-num-rows operator, which never calls
+        // Operator::eval_runtime_bloom_filters(): a filter parked here is silently never applied.
+        return false;
+    }
+
+    @Override
+    public boolean pushDownRuntimeFilters(RuntimeFilterPushDownContext context, Expr probeExpr,
+                                          List<Expr> partitionByExprs) {
+        // The operator turns an empty input into one row of NULLs. A filter below it that drops the only row makes up
+        // such a row, which a filter that keeps NULLs (e.g. of a `<=>` join) and its join then let through.
+        if (JoinNode.keepsNullProbeRows(context.getDescription())) {
+            return false;
+        }
+        return super.pushDownRuntimeFilters(context, probeExpr, partitionByExprs);
+    }
+>>>>>>> 438069c ([BugFix] Fix wrong results of null-safe scalar subquery comparison, push down below outer joins and COUNT(*) with HAVING on lake tables (#89237))
 }

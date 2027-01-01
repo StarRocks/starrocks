@@ -428,4 +428,58 @@ public class AggregatePushDownTest extends PlanTestBase {
         assertContains(plan, "sum");
         assertContains(plan, "min");
     }
+
+    private static void assertAggregateCount(int expected, String sql) throws Exception {
+        String plan = starRocksAssert.query(sql).explainQuery();
+        Assertions.assertEquals(expected, StringUtils.countMatches(plan, ":AGGREGATE "), sql + "\n" + plan);
+    }
+
+    @Test
+    public void testNullSupplyingSideKeepsAggregateNotNullOnNullRow() throws Exception {
+        // An unmatched row of the outer join carries NULL in v5 and v6, and these arguments are not NULL on it (or not
+        // known to be). A partial aggregate below the join would only be padded with NULL there.
+        for (String agg : List.of("max(coalesce(b.v5, 0))", "sum(ifnull(b.v5, 1))", "max(b.v5 is null)",
+                "max(b.v5 is not null)", "max(b.v5 <=> 1)", "max(b.v5 > 1 or b.v6 is null)", "sum(b.v5), sum(1)",
+                "max(b.v5), max(coalesce(b.v5, 0))", "sum(coalesce(b.v5, 0) + 1)", "min(concat_ws(',', b.v5, 'a'))",
+                "max(case when b.v6 = 1 then coalesce(b.v5, 0) end)", "max(if(b.v6 = 1, ifnull(b.v5, 0), b.v5))",
+                "sum(nullif(1, b.v5))")) {
+            assertAggregateCount(1, "select a.v1, " + agg + " from t0 a left join t1 b on a.v1 = b.v4 group by a.v1");
+            assertAggregateCount(1, "select a.v1, " + agg + " from t1 b right join t0 a on a.v1 = b.v4 group by a.v1");
+            assertAggregateCount(1, "select a.v1, " + agg + " from t0 a full join t1 b on a.v1 = b.v4 group by a.v1");
+        }
+    }
+
+    @Test
+    public void testNullSupplyingSideKeepsAggregateOfNullLookup() throws Exception {
+        // a NULL is looked up in an array and not found, which is 0; the subfield push down is off as it moves the
+        // expression below the join on its own
+        connectContext.getSessionVariable().setCboPruneSubfield(false);
+        try {
+            for (String agg : List.of("max(array_position([10, 20], b.v5))", "max(array_contains([10, 20], b.v5))")) {
+                assertAggregateCount(1, "select a.v1, " + agg + " from t0 a left join t1 b on a.v1 = b.v4 group by a.v1");
+            }
+        } finally {
+            connectContext.getSessionVariable().setCboPruneSubfield(true);
+        }
+    }
+
+    @Test
+    public void testNullSupplyingSidePushesAggregateNullOnNullRow() throws Exception {
+        for (String agg : List.of("max(b.v5)", "sum(b.v5 + 1)", "sum(b.v5 * b.v6)", "max(cast(b.v5 as string))",
+                "min(abs(b.v5))", "max(b.v5 > 1)", "sum(case when b.v6 = 1 then b.v5 end)",
+                "sum(if(b.v6 = 1, b.v5, null))", "max(b.v5), sum(nullif(b.v5, 0))", "max(coalesce(b.v5, b.v6))",
+                "sum(b.v5 * coalesce(b.v6, 0))",
+                // deeply nested: every argument must be visited only once
+                "max(" + "replace(".repeat(40) + "cast(b.v5 as string)" + ", 'x', 'y')".repeat(40) + ")",
+                "max(date_trunc('day', cast(b.v5 as datetime)))")) {
+            assertAggregateCount(2, "select a.v1, " + agg + " from t0 a left join t1 b on a.v1 = b.v4 group by a.v1");
+        }
+        // computed below the join, so the unmatched rows get NULL either way
+        assertAggregateCount(2, "select a.v1, max(b.c) from t0 a left join (select v4, coalesce(v5, 0) c from t1) b " +
+                "on a.v1 = b.v4 group by a.v1");
+        // the preserved side and an inner join never see a padded row
+        assertAggregateCount(2, "select a.v1, max(coalesce(a.v2, 0)) from t0 a left join t1 b on a.v1 = b.v4 " +
+                "group by a.v1");
+        assertAggregateCount(2, "select a.v1, max(coalesce(b.v5, 0)) from t0 a join t1 b on a.v1 = b.v4 group by a.v1");
+    }
 }

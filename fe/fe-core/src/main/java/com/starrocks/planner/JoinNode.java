@@ -369,7 +369,7 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
     // Whether rows with a null probe value may be needed above the builder of the filter: a null-safe join filter
     // matches them, and a TopN or aggregation filter of a NULLS FIRST order puts them ahead of every value (an
     // aggregation IN filter has no order, and the groups it keeps may include the null one).
-    private static boolean keepsNullProbeRows(RuntimeFilterDescription description) {
+    static boolean keepsNullProbeRows(RuntimeFilterDescription description) {
         if (description.getEqualForNull()) {
             return true;
         }
