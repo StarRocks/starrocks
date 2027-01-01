@@ -78,12 +78,16 @@ std::vector<uint64_t> ascending(uint64_t begin, uint64_t count) {
 }
 
 // The reference expansion: a bitmap is a set, so a row expands to its distinct values in ascending
-// order; a NULL row expands to nothing. Rendered through the harness helper so the two compare
+// order; a NULL or empty row expands to nothing, or to one NULL row under LEFT JOIN. Rendered through the harness helper so the two compare
 // directly.
-std::vector<std::string> expected_expansion(const BitmapRows& rows, bool with_values = true) {
+std::vector<std::string> expected_expansion(const BitmapRows& rows, bool with_values = true,
+                                            bool is_left_join = false) {
     std::vector<std::string> out;
     for (size_t row = 0; row < rows.size(); ++row) {
-        if (!rows[row].has_value()) {
+        if (!rows[row].has_value() || rows[row]->empty()) {
+            if (is_left_join) {
+                out.emplace_back(table_function_test::render_row(row, std::vector<std::string>(with_values, "NULL")));
+            }
             continue;
         }
         std::vector<uint64_t> values = *rows[row];
@@ -104,7 +108,11 @@ std::vector<std::string> expected_expansion(const BitmapRows& rows, bool with_va
 // through init()/close() and the TableFunctionState interface.
 class ScopedState {
 public:
-    explicit ScopedState(const UnnestBitmap& fn) : _fn(fn) { EXPECT_TRUE(_fn.init(TFunction(), &_state).ok()); }
+    explicit ScopedState(const UnnestBitmap& fn, bool is_left_join = false) : _fn(fn) {
+        TFunction thrift_fn;
+        thrift_fn.table_fn.__set_is_left_join(is_left_join);
+        EXPECT_TRUE(_fn.init(thrift_fn, &_state).ok());
+    }
     ~ScopedState() { (void)_fn.close(nullptr, _state); }
     ScopedState(const ScopedState&) = delete;
     ScopedState& operator=(const ScopedState&) = delete;
@@ -146,11 +154,41 @@ TEST(UnnestBitmapTest, expansion_is_independent_of_chunk_size) {
         const auto result = table_function_test::drive(fn, &runtime_state, state.get());
         EXPECT_EQ(expected, result.rows) << "chunk_size=" << chunk_size;
         EXPECT_LE(result.max_rows_per_call, static_cast<uint32_t>(chunk_size)) << "chunk_size=" << chunk_size;
-        // The NULL row and the empty bitmap expand to nothing; with no LEFT JOIN (which the analyzer
-        // only allows for `unnest`) that is exactly a zero-length bracket each.
+        // The NULL row and the empty bitmap expand to nothing; with no LEFT JOIN that is exactly a
+        // zero-length bracket each.
         EXPECT_EQ(2u, result.zero_length_brackets) << "chunk_size=" << chunk_size;
         if (static_cast<size_t>(chunk_size) < expected.size()) {
             EXPECT_GT(result.process_calls, 1u) << "chunk_size=" << chunk_size;
+        }
+    }
+}
+
+// The optimizer rewrites LEFT JOIN unnest(bitmap_to_array(b)) to unnest_bitmap(b). Each row that expands
+// to nothing must come back as one NULL row, whichever batch it falls into, and a bitmap that exactly
+// fills a batch must not get an extra one.
+TEST(UnnestBitmapTest, left_join_keeps_rows_without_elements) {
+    const BitmapRows all_empty = {kNullBitmap, bits({}), kNullBitmap};
+    const BitmapRows exact_fill = {bits(ascending(1, 8)), bits({}), bits(ascending(50, 4)), kNullBitmap};
+
+    UnnestBitmap fn;
+    for (const auto& rows : {kMixedRows, all_empty, exact_fill}) {
+        const Columns columns{make_nullable_bitmap_column(rows)};
+        for (bool required : {true, false}) {
+            const auto expected = expected_expansion(rows, required, /*is_left_join=*/true);
+            for (int chunk_size : {1, 2, 3, 4, 7, 64, 4096}) {
+                RuntimeState runtime_state{TQueryGlobals()};
+                runtime_state.set_chunk_size(chunk_size);
+
+                ScopedState state(fn, /*is_left_join=*/true);
+                state->set_is_required(required);
+                state->set_params(columns);
+
+                const auto result = table_function_test::drive(fn, &runtime_state, state.get());
+                EXPECT_EQ(expected, result.rows) << "chunk_size=" << chunk_size << " required=" << required;
+                EXPECT_LE(result.max_rows_per_call, static_cast<uint32_t>(chunk_size)) << "chunk_size=" << chunk_size;
+                // unnest_bitmap emits the NULL row itself, so the operator has nothing to inject.
+                EXPECT_EQ(0u, result.zero_length_brackets) << "chunk_size=" << chunk_size;
+            }
         }
     }
 }

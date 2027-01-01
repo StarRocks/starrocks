@@ -18,6 +18,7 @@
 
 #include "column/column_builder.h"
 #include "column/column_viewer.h"
+#include "column/nullable_column.h"
 #include "column/runtime_type_traits.h"
 #include "exprs/table_function/table_function.h"
 #include "runtime/runtime_state.h"
@@ -62,6 +63,10 @@ public:
 
     Status init(const TFunction& fn, TableFunctionState** state) const override {
         *state = new UnnestBitmapState();
+        const auto& table_fn = fn.table_fn;
+        if (table_fn.__isset.is_left_join) {
+            (*state)->set_is_left_join(table_fn.is_left_join);
+        }
         return Status::OK();
     }
 
@@ -91,11 +96,15 @@ public:
         // Set once by the operator in prepare() and constant for the life of the state, so the two
         // branches below never interleave on the same row.
         const bool required = state->is_required();
+        // A LEFT JOIN keeps a row that expands to nothing, as one NULL row. That row is emitted here, so
+        // no bracket is zero-length and TableFunctionOperator does not inject a second one.
+        const bool is_left_join = state->get_is_left_join();
 
         auto res_data_col = RunTimeColumnType<TYPE_BIGINT>::create();
         if (required) {
             res_data_col->resize(chunk_size);
         }
+        auto res_null_col = NullColumn::create(required && is_left_join ? chunk_size : 0, 0);
         auto res_offset_col = UInt32Column::create();
 
         auto* unnest_bitmap_state = down_cast<UnnestBitmapState*>(state);
@@ -112,18 +121,33 @@ public:
         };
 
         uint32_t cur_size = 0;
+        auto finish_empty_row = [&]() {
+            if (is_left_join) {
+                if (required) {
+                    res_data_col->get_data()[cur_size] = 0;
+                    res_null_col->get_data()[cur_size] = 1;
+                }
+                cur_size++;
+            }
+            move_to_next_row();
+        };
+
         while (cur_size < chunk_size && cur_row < rows) {
             // One bracket per input row touched by this batch: bracket k belongs to input row
             // (processed_rows() on entry) + k, which is how the operator picks the outer-column row.
             res_offset_col->append(cur_size);
             if (c0->is_null(cur_row)) {
-                move_to_next_row();
+                finish_empty_row();
                 continue;
             }
 
             const BitmapValue& bitmap = *src_bitmap_col->get_object(cur_row);
             if (unnest_bitmap_state->get_offset() == 0) {
                 unnest_bitmap_state->iter.reset(bitmap);
+                if (unnest_bitmap_state->iter.remain_rows() == 0) {
+                    finish_empty_row();
+                    continue;
+                }
             }
             const uint32_t room = chunk_size - cur_size;
             // When the expanded value is not required the operator reads nothing but the bracket
@@ -150,6 +174,11 @@ public:
             res_data_col->resize(cur_size);
         }
         res_offset_col->append(cur_size);
+        if (is_left_join) {
+            res_null_col->resize(res_data_col->size());
+            return std::make_pair(Columns{NullableColumn::create(std::move(res_data_col), std::move(res_null_col))},
+                                  std::move(res_offset_col));
+        }
         return std::make_pair(Columns{std::move(res_data_col)}, std::move(res_offset_col));
     }
 };

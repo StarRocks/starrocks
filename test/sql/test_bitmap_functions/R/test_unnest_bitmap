@@ -108,3 +108,7 @@ select c1, u.a, u.b from (select c1, c2 from t1 where c1 in (1, 2, 5)) t, unnest
 5	None	x
 5	None	y
 -- !result
+select count(*) from (select c1, c2 from t1 where c1 in (1, 2, 5)) t left join unnest(bitmap_to_array(c2)) as u(x) on true;
+-- result:
+3
+-- !result
