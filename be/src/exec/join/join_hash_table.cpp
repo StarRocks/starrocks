@@ -302,7 +302,7 @@ std::pair<bool, JoinHashMapMethodUnaryType> JoinHashMapSelector::_try_use_range_
             return {true, JoinHashMapMethodTypeTraits<JoinHashMapMethodType::RANGE_DIRECT_MAPPING_SET, LT>::unary_type};
         }
     } else {
-        if (value_interval <= bucket_size || value_interval <= L2_CACHE_SIZE) {
+        if (value_interval <= bucket_size || value_interval * sizeof(uint32_t) <= L2_CACHE_SIZE) {
             return {true, JoinHashMapMethodTypeTraits<JoinHashMapMethodType::RANGE_DIRECT_MAPPING, LT>::unary_type};
         }
 
