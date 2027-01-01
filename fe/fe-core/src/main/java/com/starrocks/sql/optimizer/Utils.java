@@ -764,14 +764,7 @@ public class Utils {
             if (fn == null) {
                 return true;
             }
-<<<<<<< HEAD
-            if (!GlobalStateMgr.getCurrentState()
-                    .isNotAlwaysNullResultWithNullParamFunction(fn.getFunctionName().getFunction())
-                    && !fn.isUdf()
-                    && !FunctionSet.ASSERT_TRUE.equals(fn.getFunctionName().getFunction())) {
-=======
             if (!isNullTolerantFunction(fn)) {
->>>>>>> 438069c ([BugFix] Fix wrong results of null-safe scalar subquery comparison, push down below outer joins and COUNT(*) with HAVING on lake tables (#89237))
                 return false;
             }
         }
@@ -784,7 +777,7 @@ public class Utils {
     public static boolean isNullTolerantFunction(Function fn) {
         String name = fn.getFunctionName().getFunction();
         return GlobalStateMgr.getCurrentState().isNotAlwaysNullResultWithNullParamFunction(name)
-                || (fn.isUdf() && !fn.isStrict())
+                || fn.isUdf()
                 || FunctionSet.ASSERT_TRUE.equals(name);
     }
 
