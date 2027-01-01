@@ -784,7 +784,170 @@ class StarrocksSQLApiLib(object):
             '"iceberg.catalog.warehouse" = "file://%s")'
         ) % (catalog_name, warehouse)
         res = self.execute_sql(sql)
+<<<<<<< HEAD
         tools.assert_true(res["status"], "create hadoop iceberg catalog failed: %s" % res.get("msg"))
+=======
+        tools.assert_true(res["status"], "create database failed: %s" % res.get("msg"))
+        if location:
+            self.default_warehouses.append(location)
+
+    def remove_default_warehouses(self):
+        """Remove what the case left in the warehouses assigned to it; a failure is only logged."""
+        while self.default_warehouses:
+            # The trailing slash keeps a catalog whose name merely starts with this one out of the prefix.
+            target = shlex.quote(self.default_warehouses.pop() + "/")
+            try:
+                code, output = self.execute_shell("%s rm -rf %s" % (self.storage_cli, target))
+                if code != 0:
+                    log.warning("remove warehouse %s error: %s" % (target, output))
+            except Exception as e:
+                log.warning("remove warehouse %s error: %s" % (target, e))
+
+    def require_object_storage_fixture(self, *locations):
+        """Skip a case whose preloaded fixture lives on an unconfigured store.
+
+        Component filtering only sees the ``${...}`` variables a case spells
+        out, so a case that passes an OSS fixture through a helper would run
+        with empty OSS settings and fail in the metastore instead of skipping.
+        """
+        oss_ready = all(getattr(self, key, "") for key in ("oss_bucket", "oss_ak", "oss_sk", "oss_endpoint"))
+        for location in locations:
+            location = str(location)
+            if location.startswith("oss://") and not (oss_ready and self.object_store_type == "oss"):
+                raise SkipTest("fixture %s requires the CI object store" % location)
+            if location.startswith("s3://") and not oss_ready:
+                raise SkipTest("fixture %s requires object storage settings" % location)
+
+    def assert_files_view_masks_credentials(self, view_name):
+        """Assert SHOW CREATE VIEW masks the backend credentials.
+
+        An object-store view carries ``aws.s3.access_key``/``secret_key``; FE
+        prints both masked (``***``). A local view stores neither key, so the
+        local branch asserts the keys are absent instead.
+        """
+        res = self.execute_sql("show create view %s" % view_name)
+        tools.assert_true(res["status"], "show create view failed: %s" % res.get("msg"))
+        # execute_sql() already joins the rows into one newline-separated text.
+        text = str(res["result"])
+        for key, value in (("aws.s3.access_key", getattr(self, "oss_ak", "")),
+                           ("aws.s3.secret_key", getattr(self, "oss_sk", ""))):
+            if self.object_store_type == "local":
+                tools.assert_false(key in text, "local view definition contains %s" % key)
+                continue
+            masked = r'"%s"\s*=\s*\*\*\*' % re.escape(key)
+            tools.assert_true(re.search(masked, text) is not None,
+                              "view definition does not mask %s" % key)
+            if value and not value.startswith("${"):
+                tools.assert_false(value in text, "view definition exposes %s" % key)
+
+    def create_paimon_ddl_catalog(self, catalog_name, warehouse_id, catalog_type="filesystem"):
+        """Create an isolated Paimon catalog; catalogs in one case share the warehouse."""
+        # For CLEANUP blocks that name the warehouse as ${paimon_ddl_warehouse_id}.
+        self.paimon_ddl_warehouse_id = warehouse_id
+        properties = {"type": "paimon", "paimon.catalog.type": catalog_type}
+        if catalog_type == "hive":
+            metastore_uris = getattr(self, "hive_metastore_uris", "")
+            if not metastore_uris:
+                raise SkipTest("Paimon HMS tests require hive_metastore_uris")
+            properties["hive.metastore.uris"] = metastore_uris
+            properties["paimon.option.lock.enabled"] = "true"
+        local_root = getattr(self, "paimon_ddl_local_warehouse_root", "")
+        if local_root:
+            warehouse = os.path.join(local_root, warehouse_id)
+            os.makedirs(warehouse, exist_ok=True)
+            properties["paimon.catalog.warehouse"] = "file://" + warehouse
+        else:
+            warehouse_root = getattr(self, "paimon_ddl_warehouse_root", "") or (
+                "%s/ci_catalog_test_data/paimon/tmp" % self.storage_root.rstrip("/"))
+            properties["paimon.catalog.warehouse"] = "%s/%s" % (warehouse_root.rstrip("/"), warehouse_id)
+        self.create_catalog(catalog_name, properties)
+
+    def skip_on_centos_be(self):
+        """Skip cases whose native dependency is omitted on CentOS 7 BE/CN builds (e.g. Paimon Lumina)."""
+        endpoints = []
+        for sql in ("show backends;", "show compute nodes;"):
+            res = self.execute_sql(sql, ori=True)
+            tools.assert_true(res["status"], res["msg"])
+            cols = {col[0]: idx for idx, col in enumerate(res["desc"])}
+            ip_idx = cols.get("IP", cols.get("Host", 1))
+            port_idx = cols.get("HttpPort", 4)
+            alive_idx = cols.get("Alive")
+            for row in res["result"]:
+                if alive_idx is not None and str(row[alive_idx]).lower() != "true":
+                    continue
+                endpoints.append((row[ip_idx], row[port_idx]))
+        tools.assert_true(len(endpoints) > 0, "no alive backends or compute nodes found")
+        for host, port in dict.fromkeys(endpoints):
+            page = self.get_http_request(f"http://{host}:{port}/", params={"raw": "1"})
+            if re.search(r"Build distributor id:\s*centos\b", page, re.IGNORECASE):
+                raise SkipTest("Skipped on CentOS BE/CN build")
+
+    def assert_paimon_global_index_trace(self, query, required, forbidden):
+        """Check positive and negative Global Index evidence from one planning run."""
+        if isinstance(required, str) or isinstance(forbidden, str) or not required:
+            raise ValueError("required must be a nonempty list; forbidden must be a list")
+        result = self.execute_sql("TRACE VALUES EXTERNAL " + query, True)
+        if not result["status"]:
+            raise AssertionError("Paimon Global Index trace failed: %s" % result.get("msg"))
+        trace = "\n".join(str(value) for row in result["result"] for value in row)
+        if "PLAN NOT AVAILABLE" in trace:
+            raise AssertionError("Paimon Global Index planning failed:\n" + trace)
+        normalized = re.sub(r"\s*:\s*", ":", trace)
+        for expected in required:
+            if re.sub(r"\s*:\s*", ":", expected) not in normalized:
+                raise AssertionError("missing Global Index evidence %s:\n%s" % (expected, trace))
+        for unexpected in forbidden:
+            if re.sub(r"\s*:\s*", ":", unexpected) in normalized:
+                raise AssertionError("unexpected Global Index evidence %s:\n%s" % (unexpected, trace))
+
+    def assert_paimon_reader(self, query, table, expected):
+        """Assert one reader and reject empty scans or mixed routes."""
+        self.assert_paimon_readers(query, table, expected)
+
+    def assert_paimon_readers(self, query, table, expected, reasons=""):
+        """Assert the complete reader set and optional positive selection-reason counters."""
+        counters = {"native": "paimonNativeReaderReadNum", "jni": "jniReaderReadNum",
+                    "starrocks": "starRocksNativeReaderReadNum"}
+        readers = {reader.strip() for reader in expected.split(",")}
+        if not readers or not readers <= counters.keys():
+            raise ValueError("expected readers must be native, jni, or starrocks")
+        result = self.execute_sql("TRACE VALUES EXTERNAL " + query, True)
+        if not result["status"]:
+            raise AssertionError("Paimon reader trace failed: %s" % result.get("msg"))
+        trace = "\n".join(str(value) for row in result["result"] for value in row)
+        prefix = "Paimon.metadata.reader.%s." % table
+        for reader, counter in counters.items():
+            values = re.findall(re.escape(prefix + counter) + r"\s*:\s*(\d+)", trace)
+            if not values or any((int(value) > 0) != (reader in readers) for value in values):
+                raise AssertionError("expected %s readers for %s; trace:\n%s" % (expected, table, trace))
+        for reason in filter(None, (item.strip() for item in reasons.split(","))):
+            values = re.findall(re.escape(prefix + "selectionReason." + reason) + r"\s*:\s*(\d+)", trace)
+            if not values or any(int(value) <= 0 for value in values):
+                raise AssertionError("expected %s reason for %s; trace:\n%s" % (reason, table, trace))
+
+    def assert_paimon_native_profile(self, query):
+        """Verify an executed paimon-cpp scan, using the existing BE profile section."""
+        settings = self.execute_sql("SELECT @@enable_profile, @@enable_async_profile", True)
+        if not settings["status"]:
+            raise AssertionError("cannot read profile settings")
+        enabled, asynchronous = settings["result"][0]
+        try:
+            for sql in ("SET enable_profile = true", "SET enable_async_profile = false", query):
+                result = self.execute_sql(sql, True)
+                if not result["status"]:
+                    raise AssertionError("Paimon profile query failed: %s" % result.get("msg"))
+            query_id = self.execute_sql("SELECT last_query_id()", True)["result"][0][0]
+            result = self.execute_sql("SELECT get_query_profile('%s')" % query_id, True)
+            if not result["status"]:
+                raise AssertionError("cannot read Paimon query profile")
+            profile = "\n".join(str(value) for row in result["result"] for value in row)
+            if not re.search(r"^\s*-\s*PaimonNativeReader:", profile, re.MULTILINE):
+                raise AssertionError("executed query %s has no PaimonNativeReader profile section; profile:\n%s"
+                                     % (query_id, profile))
+        finally:
+            self.execute_sql("SET enable_profile = %s" % str(enabled).lower(), True)
+            self.execute_sql("SET enable_async_profile = %s" % str(asynchronous).lower(), True)
+>>>>>>> a9e338a ([BugFix] Keep the final report of an instance in the query profile when the query ends (#88305))
 
     def create_database_and_table(self, catalog_name, database_name, table_name, table_sql_path=None,
                                   tolerate_exist=False):
