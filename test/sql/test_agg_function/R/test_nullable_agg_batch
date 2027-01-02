@@ -24,9 +24,9 @@ select count(v), sum(v), min(v), max(v), round(avg(v), 6), ndv(v), count(distinc
 -- result:
 12122	24217989	0	4000	1997.854232	4029	4001	8002000
 -- !result
-select count(s), min(s), max(s), ndv(s), approx_count_distinct(s), ds_hll_count_distinct(s), ds_theta_count_distinct(s) from t;
+select count(s), min(s), max(s), ndv(s), approx_count_distinct(s), ds_hll_count_distinct(s), ds_theta_count_distinct(s) between 4750 and 5250 from t;
 -- result:
-15585	s0	s999	4989	4989	5003	4966
+15585	s0	s999	4989	4989	5003	1
 -- !result
 select count(d), sum(d), min(d), max(d), round(avg(d), 6), round(variance(v), 2), round(stddev(d), 2) from t;
 -- result:

@@ -74,7 +74,7 @@ FROM sbs, subdivide_bitmap(b, 9500000) WHERE id = 2 ORDER BY lo;
 9500000	1	9500000
 500000	9500001	10000000
 -- !result
-SELECT /*+ SET_VAR(query_mem_limit=33554432) */ count(1)
+SELECT /*+ SET_VAR(query_mem_limit=33554432) */ count(id)
 FROM sbs, subdivide_bitmap(b, 1000) WHERE id = 2;
 -- result:
 10000

@@ -80,7 +80,9 @@ FROM sbs, subdivide_bitmap(b, 9500000) WHERE id = 2 ORDER BY lo;
 -- small buffer even before the change, so it has to keep passing. It also covers the other half of
 -- the operator - the sub-bitmaps are never read here, so the counting path runs and builds none of
 -- them, which is the only way to ask for 10000 pieces of one row without materializing them.
-SELECT /*+ SET_VAR(query_mem_limit=33554432) */ count(1)
+-- count(id) and not count(1): with no other column to read, the planner marks the function's result as
+-- needed, and all 10000 pieces are built after all, which takes most of the 32MB.
+SELECT /*+ SET_VAR(query_mem_limit=33554432) */ count(id)
 FROM sbs, subdivide_bitmap(b, 1000) WHERE id = 2;
 
 DROP DATABASE db_${uuid0};

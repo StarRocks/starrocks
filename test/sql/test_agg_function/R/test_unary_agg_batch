@@ -29,9 +29,9 @@ select ds_hll_count_distinct(s), ds_hll_count_distinct(sn, 12), ds_hll_count_dis
 -- result:
 5002	807	4018	2003
 -- !result
-select ds_theta_count_distinct(s), ds_theta_count_distinct(sn), ds_theta_count_distinct(i), ds_theta_count_distinct(n) from t;
+select ds_theta_count_distinct(s) between 4750 and 5250, ds_theta_count_distinct(sn), ds_theta_count_distinct(i), ds_theta_count_distinct(n) from t;
 -- result:
-4950	800	4001	2003
+1	800	4001	2003
 -- !result
 select max(s), min(s), max(sn), min(sn) from t;
 -- result:

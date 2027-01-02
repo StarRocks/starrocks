@@ -19,7 +19,9 @@ INSERT INTO t SELECT g, g % 7, concat('v', (g * 7919) % 5003), if(g % 5 = 0, NUL
 
 select ndv(s), approx_count_distinct(sn), ndv(i), approx_count_distinct(n) from t;
 select ds_hll_count_distinct(s), ds_hll_count_distinct(sn, 12), ds_hll_count_distinct(i, 10, 'HLL_8'), ds_hll_count_distinct(n) from t;
-select ds_theta_count_distinct(s), ds_theta_count_distinct(sn), ds_theta_count_distinct(i), ds_theta_count_distinct(n) from t;
+-- s has 5003 distinct values, more than the 4096 a theta sketch keeps, so its count is an estimate that depends on how
+-- the rows are split among sketches (tablets, drivers, aggregation stages): check the range, not the value.
+select ds_theta_count_distinct(s) between 4750 and 5250, ds_theta_count_distinct(sn), ds_theta_count_distinct(i), ds_theta_count_distinct(n) from t;
 select max(s), min(s), max(sn), min(sn) from t;
 select g, ndv(s), approx_count_distinct(sn), ndv(i), ds_hll_count_distinct(s), ds_theta_count_distinct(n), max(s), min(sn) from t group by g order by g;
 select ndv('const'), ds_hll_count_distinct('const'), ds_theta_count_distinct(7), max('const'), min(concat('x', 'y')) from t;

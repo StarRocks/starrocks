@@ -195,6 +195,8 @@ select l_shipdate, l_partkey, l_linenumber, l_shipmode, l_comment, avg(l_extende
 select l_shipdate, l_partkey, l_linenumber, l_shipmode, l_comment, avg(l_extendedprice), avg(l_discount), sum(l_returnflag), count(l_receiptdate) from lineitem group by l_shipdate, l_partkey, l_linenumber, l_shipmode, l_comment order by l_shipdate, l_partkey, l_linenumber, l_shipmode, l_comment nulls last limit 1000;
 drop table if exists lineitem;
 
+-- chunk_size 2 is for the few rows of lineitem: it makes the joins of 40960 rows below much slower.
+set chunk_size=4096;
 CREATE TABLE `t0` (
   `c0` int(11) NULL COMMENT "",
   `c1` varchar(20) NULL COMMENT "",
