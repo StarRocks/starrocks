@@ -41,3 +41,15 @@ select get_query_profile('${qid}') like '%Query State: Error%';
 CLEANUP {
     drop database if exists db_${uuid0} force;
 } END CLEANUP
+
+-- name: test_disconnected_client_profile_state
+shell: env mysql_cmd="${mysql_cmd}" bash ${root_path}/sql/test_profile/T/test_disconnected_client_profile.sh sending sending_${uuid0}
+-- result:
+0
+Error
+-- !result
+shell: env mysql_cmd="${mysql_cmd}" bash ${root_path}/sql/test_profile/T/test_disconnected_client_profile.sh running running_${uuid0}
+-- result:
+0
+Error
+-- !result
