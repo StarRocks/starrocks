@@ -111,6 +111,7 @@ public class PaimonSinkShuffleSpecTest {
             Assertions.assertEquals(((SlotRef) sourceExprs.get(1)).getSlotId(),
                     ((SlotRef) row.getChild(0)).getSlotId());
             var config = JsonParser.parseString(((StringLiteral) function.getChild(0)).getStringValue()).getAsJsonObject();
+            Assertions.assertEquals("default", config.get("algorithm").getAsString());
             Assertions.assertEquals(1, config.getAsJsonArray("fields").size());
             Assertions.assertEquals("id", config.getAsJsonArray("fields").get(0).getAsJsonObject().get("name").getAsString());
             Assertions.assertFalse(config.has("location"));
@@ -156,6 +157,21 @@ public class PaimonSinkShuffleSpecTest {
         FunctionCallExpr fn = (FunctionCallExpr) routing.getSlotMap().get(new SlotId(bucket));
         FunctionCallExpr row = (FunctionCallExpr) fn.getChild(1);
         Assertions.assertEquals(new SlotId(201), ((SlotRef) row.getChild(0)).getSlotId());
+    }
+
+    @Test
+    public void testBucketRoutingUsesPaimonBucketFunctionType() {
+        for (String algorithm : List.of("mod", "hive")) {
+            ExecPlan plan = inputPlan(DataPartition.RANDOM);
+            TPaimonTableSink sink = sink(17);
+            sink.setOptions(Map.of("bucket", "17", "bucket-function.type", algorithm));
+            int bucket = PaimonSinkShuffleSpec.installBucketRouting(plan, sink);
+            ProjectNode routing = (ProjectNode) plan.getFragments().get(1).getPlanRoot();
+            FunctionCallExpr fn = (FunctionCallExpr) routing.getSlotMap().get(new SlotId(bucket));
+            String json = ((StringLiteral) fn.getChild(0)).getStringValue();
+            var config = JsonParser.parseString(json).getAsJsonObject();
+            Assertions.assertEquals(algorithm, config.get("algorithm").getAsString());
+        }
     }
 
     @Test
