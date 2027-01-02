@@ -296,4 +296,30 @@ TEST_F(LockFreeWorkGroupScanTaskQueueTest, test_rebases_returning_workgroup_vrun
     ASSERT_LT(entity1->vruntime_ns(), entity2->vruntime_ns());
 }
 
+// A task that arrives between the wakeup of a worker and its dequeue keeps its own permit, which wakes up another worker.
+TEST_F(LockFreeWorkGroupScanTaskQueueTest, test_woken_worker_keeps_permit_of_other_task) {
+    constexpr int kNumWorkers = 4;
+    LockFreeWorkGroupScanTaskQueue queue(ScanSchedEntityType::OLAP, kNumWorkers, _schedule_policy);
+
+    // should_yield is checked right before the dequeue.
+    std::atomic<bool> second_task_put{false};
+    _schedule_policy.should_yield_func = [&](const WorkGroup*) {
+        if (!second_task_put.exchange(true)) {
+            queue.force_put(make_wg_task(_wg1, 5));
+        }
+        return false;
+    };
+
+    std::thread worker([&]() { EXPECT_TRUE(queue.take(0).ok()); });
+    // Let the worker block on the empty queue.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    queue.force_put(make_wg_task(_wg1, 5));
+    worker.join();
+
+    ASSERT_EQ(queue.size(), 1);
+    ASSERT_EQ(queue.available_wakeup_permits_for_test(), 1u);
+    ASSERT_TRUE(queue.take(1).ok());
+    ASSERT_EQ(queue.available_wakeup_permits_for_test(), 0u);
+}
+
 } // namespace starrocks::workgroup

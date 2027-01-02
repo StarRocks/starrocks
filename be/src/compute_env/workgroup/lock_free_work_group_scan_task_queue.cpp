@@ -82,6 +82,7 @@ StatusOr<ScanTask> LockFreeWorkGroupScanTaskQueue::take() {
 
 StatusOr<ScanTask> LockFreeWorkGroupScanTaskQueue::take(int worker_id) {
     const bool use_token = (worker_id >= 0 && worker_id < _num_workers);
+    bool holds_permit = false;
     while (true) {
         if (_closed.load(std::memory_order_acquire)) {
             return Status::Cancelled("Shutdown");
@@ -106,7 +107,12 @@ StatusOr<ScanTask> LockFreeWorkGroupScanTaskQueue::take(int worker_id) {
                 // the fast dequeue path as well, otherwise sustained traffic can
                 // accumulate stale permits and keep workers spinning after the queue
                 // goes idle.
-                _sema.tryWait();
+                // A worker woken up by _sema.wait() has already consumed the permit of a
+                // task. Another one would be the permit of a task still in the queue, and
+                // idle workers would sleep until the next enqueue instead of running it.
+                if (!holds_permit) {
+                    _sema.tryWait();
+                }
                 return std::move(task);
             }
         }
@@ -117,6 +123,7 @@ StatusOr<ScanTask> LockFreeWorkGroupScanTaskQueue::take(int worker_id) {
         }
 
         _sema.wait();
+        holds_permit = true;
     }
 }
 
