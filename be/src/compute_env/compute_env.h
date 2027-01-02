@@ -75,6 +75,7 @@ public:
     Status init(const ComputeEnvOptions& options);
     Status init_profile_report_worker(ProfileReportWorkerOptions options);
     void stop();
+    void stop_result_mgr();
     void stop_profile_report_worker();
     void destroy_profile_report_worker();
     void destroy();
@@ -107,7 +108,6 @@ private:
     Status _start_result_mgr();
     void _stop_stream_load_pipes();
     void _stop_workgroup();
-    void _stop_result_mgr();
     void _destroy_stream_context_mgr();
     void _destroy_load_path();
 
