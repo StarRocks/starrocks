@@ -14,9 +14,13 @@
 
 #include "connector/lance/lance_connector.h"
 
+#include <limits>
+#include <optional>
+
 #include "base/testutil/sync_point.h"
 #include "connector/lance/lance_native_reader.h"
 #include "exprs/chunk_predicate_evaluator.h"
+#include "gutil/endian.h"
 #include "runtime/descriptors_ext.h"
 #include "runtime/runtime_state.h"
 
@@ -61,8 +65,21 @@ Status LanceDataSource::open(RuntimeState* state) {
         return Status::InternalError("Failed to resolve LanceTableDescriptor for Lance scan");
     }
 
-    if (_scan_range.__isset.lance_split_info && !_scan_range.lance_split_info.empty()) {
-        return Status::NotSupported("Lance fragment splits are not supported yet");
+    // Only an absent split denotes a whole-dataset scan. Never widen a malformed range.
+    std::optional<uint64_t> fragment_id;
+    if (_scan_range.__isset.lance_split_info) {
+        const auto& split = _scan_range.lance_split_info;
+        // LanceScanNode writes one nonnegative Java long in network byte order.
+        if (split.size() != sizeof(uint64_t)) {
+            return Status::InvalidArgument("Invalid Lance fragment split length");
+        }
+        fragment_id = BigEndian::Load64(split.data());
+        if (*fragment_id > std::numeric_limits<int64_t>::max()) {
+            return Status::InvalidArgument("Invalid Lance fragment ID");
+        }
+        if (lance_table->lance_dataset_version() <= 0) {
+            return Status::InvalidArgument("Lance fragment scan requires a pinned dataset version");
+        }
     }
     TCloudConfiguration cloud;
     cloud.__set_cloud_type(TCloudType::DEFAULT);
@@ -73,8 +90,20 @@ Status LanceDataSource::open(RuntimeState* state) {
     }
     _scanner = std::make_unique<LanceNativeReader>();
     TEST_SYNC_POINT_CALLBACK("LanceDataSource::open:scanner", &_scanner);
-    RETURN_IF_ERROR(_scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud));
-    return Status::OK();
+    // Unlike load-style conversion, LanceNativeReader::convert_batch returns every row or an error.
+    // Count rows in the reader only if no residual or dynamically attached filter can remove them.
+    uint64_t reader_limit = 0;
+#ifdef SR_LANCE_HAS_READER_OPTIONS
+    if (_read_limit > 0 && lance_table->lance_dataset_version() > 0 && _conjunct_ctxs.empty() &&
+        (_runtime_filters == nullptr || _runtime_filters->size() == 0)) {
+        reader_limit = _read_limit;
+        if (_runtime_profile != nullptr) {
+            COUNTER_UPDATE(ADD_COUNTER(_runtime_profile, "LanceReaderLimitsApplied", TUnit::UNIT), 1);
+        }
+    }
+#endif
+    return _scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud, fragment_id,
+                          reader_limit);
 }
 
 void LanceDataSource::close(RuntimeState* state) {

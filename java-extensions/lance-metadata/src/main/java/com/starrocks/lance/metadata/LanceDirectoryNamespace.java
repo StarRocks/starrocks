@@ -69,10 +69,27 @@ public final class LanceDirectoryNamespace {
                     .readOptions(new ReadOptions.Builder().setStorageOptions(storage).build()).build()) {
                 // Namespace JSON types omit details such as decimal precision. Read the persisted schema instead.
                 // getLanceSchema does not allocate Arrow C Data buffers in the FE.
-                return JSON.writeValueAsString(Map.of("location", response.getLocation(), "version", dataset.version(), "schema",
-                        JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson())));
+                // FragmentStatistics uses zero for an absent deletion count. That is an estimate, not
+                // a lower bound for LIMIT. Check the deletion metadata without reading data files.
+                var fragments = dataset.getFragments();
+                long[] fragmentIds = new long[fragments.size()];
+                long[] rowCounts = new long[fragments.size()];
+                for (int i = 0; i < fragments.size(); i++) {
+                    var fragment = fragments.get(i).metadata();
+                    fragmentIds[i] = Integer.toUnsignedLong(fragment.getId());
+                    var deletion = fragment.getDeletionFile();
+                    rowCounts[i] = liveRows(fragment.getPhysicalRows(),
+                            deletion == null ? Long.valueOf(0) : deletion.getNumDeletedRows());
+                }
+                return JSON.writeValueAsString(Map.of("location", response.getLocation(), "version", dataset.version(),
+                        "schema", JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson()),
+                        "fragmentIds", fragmentIds, "fragmentRowCounts", rowCounts, "checkedDeletions", true));
             }
         }
+    }
+
+    static long liveRows(long physical, Long deleted) {
+        return deleted == null || deleted < 0 || deleted > physical ? -1 : physical - deleted;
     }
 
     private static DirectoryNamespace open(String warehouse, String options) throws Exception {

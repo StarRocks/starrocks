@@ -16,6 +16,7 @@ package com.starrocks.planner;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.thrift.TExplainLevel;
@@ -32,9 +33,81 @@ import java.util.List;
 
 public class LanceScanNodeTest {
     private LanceScanNode newScan() {
+        return newScan(new LanceTable(1, "vectors", List.of(), "file:///tmp/vectors.lance"));
+    }
+
+    private LanceScanNode newScan(LanceTable table) {
         TupleDescriptor tuple = new DescriptorTable().createTupleDescriptor();
-        tuple.setTable(new LanceTable(1, "vectors", List.of(), "file:///tmp/vectors.lance"));
+        tuple.setTable(table);
         return new LanceScanNode(new PlanNodeId(0), tuple, "LanceScanNode");
+    }
+
+    @Test
+    public void testFragmentWireFormatAndRetry() {
+        LanceTable table = new LanceTable(1, "catalog", "db", "vectors", List.of(),
+                "s3://bucket/vectors.lance", 42, new CloudConfiguration(), List.of(0L, 0xfedcba98L));
+        LanceScanNode scan = newScan(table);
+        scan.setupScanRangeLocations();
+        scan.setupScanRangeLocations();
+        var ranges = scan.getScanRangeLocations(0);
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertArrayEquals(new byte[8], ranges.get(0).scan_range.hdfs_scan_range.getLance_split_info());
+        Assertions.assertArrayEquals(new byte[] {0, 0, 0, 0, (byte) 0xfe, (byte) 0xdc, (byte) 0xba, (byte) 0x98},
+                ranges.get(1).scan_range.hdfs_scan_range.getLance_split_info());
+        Assertions.assertEquals(42, table.toThrift(List.of()).getLanceTable().getLance_dataset_version());
+        Assertions.assertTrue(scan.getNodeExplainString("", TExplainLevel.NORMAL).contains("Lance fragments: 2"));
+        // All pinned fragments belong to one eager scheduling batch, even for incremental scheduling.
+        Assertions.assertEquals(ranges, scan.getScanRangeLocations(1));
+        Assertions.assertFalse(scan.hasMoreScanRanges());
+        Assertions.assertTrue(scan.getScanRangeLocations(1).isEmpty());
+        scan.prepareRetry();
+        Assertions.assertEquals(ranges, scan.getScanRangeLocations(1));
+    }
+
+    @Test
+    public void testLimitPrunesOnlyProvenRowsAndPreservesRetry() {
+        LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "vectors", List.of(),
+                "s3://bucket/data.lance", 7, new CloudConfiguration(), List.of(0L, 3L, 6L), List.of(1L, 2L, 5L), true));
+        scan.setupScanRangeLocations();
+        scan.setLimit(3);
+        Assertions.assertEquals(2, scan.getScanRangeLocations(0).size());
+        Assertions.assertTrue(scan.getNodeExplainString("", TExplainLevel.NORMAL).contains("Lance fragments after limit: 2"));
+        Assertions.assertEquals(2, scan.getScanRangeLocations(1).size());
+        Assertions.assertTrue(scan.getScanRangeLocations(1).isEmpty());
+        scan.prepareRetry();
+        scan.setProbeRuntimeFilters(List.of(org.mockito.Mockito.mock(RuntimeFilterDescription.class)));
+        Assertions.assertEquals(3, scan.getScanRangeLocations(1).size());
+        scan.setProbeRuntimeFilters(List.of());
+        scan.getConjuncts().add(new BoolLiteral(false));
+        Assertions.assertEquals(3, scan.getScanRangeLocations(0).size());
+        scan.getConjuncts().clear();
+        scan.setLimit(1);
+        Assertions.assertEquals(1, scan.getScanRangeLocations(0).size());
+        scan.setScanOptimizeOption(new com.starrocks.sql.optimizer.ScanOptimizeOption());
+        Assertions.assertEquals(1, scan.treeToThrift().getNodes().get(0).getLimit());
+    }
+
+    @Test
+    public void testUnknownCountsAndOldExtensionsNeverPrune() {
+        for (boolean checked : List.of(false, true)) {
+            List<Long> rows = checked ? List.of(-1L, 2L, 8L) : List.of(10L, 2L, 8L);
+            LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "vectors", List.of(),
+                    "s3://bucket/data.lance", 7, new CloudConfiguration(), List.of(0L, 3L, 6L), rows, checked));
+            scan.setupScanRangeLocations();
+            scan.setLimit(1);
+            Assertions.assertEquals(3, scan.getScanRangeLocations(0).size());
+        }
+    }
+
+    @Test
+    public void testKnownEmptySnapshotHasNoWholeDatasetRange() {
+        LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "empty", List.of(),
+                "s3://bucket/empty.lance", 1, new CloudConfiguration(), List.of()));
+        scan.setupScanRangeLocations();
+        Assertions.assertTrue(scan.getScanRangeLocations(0).isEmpty());
+        Assertions.assertTrue(scan.getScanRangeLocations(1).isEmpty());
+        Assertions.assertFalse(scan.hasMoreScanRanges());
+        Assertions.assertTrue(scan.getNodeExplainString("", TExplainLevel.NORMAL).contains("Lance fragments: 0"));
     }
 
     @Test

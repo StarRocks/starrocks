@@ -641,7 +641,8 @@ struct THdfsScanRange {
 
     // Deprecated: native Lance plans identify the reader with file_format=LANCE. Keep ordinal 39 reserved.
     39: optional bool deprecated_use_lance_jni_reader
-    // lance split info (serialized fragment metadata)
+    // Lance: one nonnegative fragment ID (8 bytes, big-endian) in the pinned dataset version.
+    // Absent means a whole-dataset scan. A present but invalid payload must fail the scan.
     40: optional binary lance_split_info
 
     // whether to use JNI scanner to read data of fluss table

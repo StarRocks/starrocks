@@ -47,6 +47,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalHudiScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalLanceScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalPaimonScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
@@ -469,6 +470,8 @@ public class Utils {
                 return ((LogicalDeltaLakeScanOperator) operator).hasUnknownColumn();
             } else if (operator instanceof LogicalPaimonScanOperator) {
                 return ((LogicalPaimonScanOperator) operator).hasUnknownColumn();
+            } else if (operator instanceof LogicalLanceScanOperator lance) {
+                return lance.hasUnknownColumn();
             } else {
                 // For other scan operators, we do not know the column statistics.
                 return true;
