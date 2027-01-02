@@ -55,6 +55,6 @@ SELECT count(*), max(n) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE
 -- result:
 20	19
 -- !result
-DROP DATABASE db_${uuid0} FORCE;
--- result:
--- !result
+CLEANUP {
+DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
+} END CLEANUP

@@ -16,4 +16,7 @@ SET enable_materialized_view_multi_stages_rewrite = false;
 SELECT count(*), max(k) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE t.k < (SELECT 20)) x;
 SELECT count(*), max(k) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE t.k = (SELECT 5)) x;
 SELECT count(*), max(n) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE d.n < (SELECT 20)) x;
-DROP DATABASE db_${uuid0} FORCE;
+
+CLEANUP {
+DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
+} END CLEANUP
