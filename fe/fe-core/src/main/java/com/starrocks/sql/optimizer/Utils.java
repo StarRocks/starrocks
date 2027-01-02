@@ -775,11 +775,19 @@ public class Utils {
         return true;
     }
 
+    // Builtin functions that return a value for a NULL argument, e.g. array_repeat(NULL, 2) is [NULL, NULL], but are not in
+    // FunctionSet#isNotAlwaysNullResultWithNullParamFunctions: a call on a NULL literal is still folded to NULL.
+    private static final Set<String> NULL_TOLERANT_BUILTIN_FUNCTIONS = Set.of(
+            "array_repeat", "hll_deserialize", "ngram_search", "ngram_search_case_insensitive");
+
     /**
      * Whether the function may return a non-NULL value although one of its arguments is NULL.
      */
     public static boolean isNullTolerantFunction(Function fn) {
         String name = fn.getFunctionName().getFunction();
+        if (NULL_TOLERANT_BUILTIN_FUNCTIONS.contains(name)) {
+            return true;
+        }
         return GlobalStateMgr.getCurrentState().isNotAlwaysNullResultWithNullParamFunction(name)
                 || (fn.isUdf() && !fn.isStrict())
                 || FunctionSet.ASSERT_TRUE.equals(name);
@@ -827,7 +835,7 @@ public class Utils {
             return children.stream().allMatch(Utils::isNullOnNullRow);
         }
         if (expr instanceof CallOperator call) {
-            // array_position([1, 2], NULL) is 0, while a NULL array gives NULL
+            // array_position([1, 2], NULL) and json_length(j, NULL) are not NULL, while a NULL first argument gives NULL
             switch (call.getFnName().toLowerCase(Locale.ROOT)) {
                 case FunctionSet.IF:
                     return isNullOnNullRow(children.get(1)) && isNullOnNullRow(children.get(2));
@@ -835,6 +843,10 @@ public class Utils {
                 case FunctionSet.ARRAY_CONTAINS:
                 case FunctionSet.ARRAY_CONTAINS_ALL:
                 case FunctionSet.ARRAY_POSITION:
+                case FunctionSet.JSON_LENGTH:
+                case "regexp_split":
+                case "to_binary":
+                case "from_binary":
                     return isNullOnNullRow(children.get(0));
                 case FunctionSet.IFNULL:
                 case FunctionSet.COALESCE:

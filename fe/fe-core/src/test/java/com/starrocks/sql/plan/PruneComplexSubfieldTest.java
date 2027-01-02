@@ -730,6 +730,13 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
             }
         }
 
+        // array_repeat(NULL, 2) is [NULL, NULL]
+        for (String join : List.of("pc0 a left join t0 x", "t0 x right join pc0 a", "pc0 a full join t0 x")) {
+            String plan = getFragmentPlan("select a.v1, array_length(array_repeat(x.v2, 2)) from " + join +
+                    " on a.v1 = x.v1");
+            Assertions.assertFalse(isOnlyBelowOuterJoin(plan, "array_repeat("), plan);
+        }
+
         // NULL on such a row, or evaluated before it is made up
         Assertions.assertTrue(isOnlyBelowOuterJoin(getFragmentPlan(
                 "select a.v1, array_contains(x.a1, 5) from t0 a left join pc0 x on a.v1 = x.v1"), "array_contains("));
