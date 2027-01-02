@@ -102,6 +102,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.ConfigBase;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.DuplicatedRequestException;
+import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.IdGenerator;
 import com.starrocks.common.LabelAlreadyUsedException;
@@ -208,7 +209,6 @@ import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.staros.StarMgrServer;
 import com.starrocks.statistic.StatsConstants;
-import com.starrocks.system.ComputeNode;
 import com.starrocks.system.Frontend;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.FrontendService;
@@ -2444,6 +2444,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         final List<Long> writerCandidates = writerWidth > 1
                 ? OlapTableSink.resolveWriterCandidates(warehouseManager, computeResource)
                 : Collections.emptyList();
+        final OlapTableSink.TabletWriterSelector writerSelector = new OlapTableSink.TabletWriterSelector(computeResource);
 
         // return all mutable partitions
         for (Long id : updatePartitionIds) {
@@ -2467,7 +2468,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     TOlapTablePartition tPartition = new TOlapTablePartition();
                     tPartition.setId(physicalPartition.getId());
                     buildPartitions(olapTable, physicalPartition, partitions, tPartition, txnState);
-                    buildTablets(physicalPartition, tablets, olapTable, computeResource, txnState,
+                    buildTablets(physicalPartition, tablets, olapTable, writerSelector, txnState,
                             writerWidth, writerCandidates);
                 }
             } finally {
@@ -2551,10 +2552,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private static void buildTablets(PhysicalPartition physicalPartition, List<TTabletLocation> tablets,
-                                     OlapTable olapTable, ComputeResource computeResource, TransactionState txnState,
-                                     int writerWidth, List<Long> writerCandidates)
+                                     OlapTable olapTable, OlapTableSink.TabletWriterSelector writerSelector,
+                                     TransactionState txnState, int writerWidth, List<Long> writerCandidates)
             throws StarRocksException {
-        final WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
         int quorum = olapTable.getPartitionInfo().getQuorumNum(physicalPartition.getParentId(), olapTable.writeQuorum());
         for (MaterializedIndex index : txnState.getPartitionLoadedIndexes(olapTable.getId(), physicalPartition)) {
             if (olapTable.isCloudNativeTable()) {
@@ -2573,10 +2573,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     }
                     try {
                         // use default warehouse nodes
-                        ComputeNode computeNode = warehouseManager.getComputeNodeAssignedToTablet(computeResource,
-                                tablet.getId());
+                        long computeNodeId = writerSelector.select(tablet.getId());
                         TTabletLocation tabletLocation = new TTabletLocation(tablet.getId(),
-                                OlapTableSink.buildRuntimePartitionNodeIds(computeNode.getId(), writerCandidates,
+                                OlapTableSink.buildRuntimePartitionNodeIds(computeNodeId, writerCandidates,
                                         writerWidth, tabletCount, tablet.getId()));
                         TTabletLocation previous =
                                 txnState.getTabletIdToTTabletLocation().putIfAbsent(tablet.getId(), tabletLocation);
@@ -3235,6 +3234,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         final List<Long> writerCandidates = writerWidth > 1
                 ? OlapTableSink.resolveWriterCandidates(warehouseManager, computeResource)
                 : Collections.emptyList();
+        final OlapTableSink.TabletWriterSelector writerSelector = new OlapTableSink.TabletWriterSelector(computeResource);
         for (String partitionName : partitionNames) {
             // get partition info from snapshot
             TOlapTablePartition tPartition = txnState.getPartitionNameToTPartition(olapTable.getId()).get(partitionName);
@@ -3271,14 +3271,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     for (Tablet tablet : index.getTablets()) {
                         try {
                             // use default warehouse nodes
-                            Long computeNodeId = warehouseManager.getAliveComputeNodeId(computeResource, tablet.getId());
-                            if (computeNodeId == null) {
-                                errorStatus.setError_msgs(Lists.newArrayList(
-                                        "No alive compute node found for tablet. Check if any backend is down or not. tablet_id: "
-                                                + tablet.getId()));
-                                result.setStatus(errorStatus);
-                                return result;
-                            }
+                            long computeNodeId = writerSelector.select(tablet.getId());
                             // One node unless this load spreads a tablet's write, which is the whole reason
                             // a brand-new partition -- typically one tablet, since its data boundaries have
                             // not been seen yet -- would otherwise funnel through a single node for the rest
@@ -3288,6 +3281,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                                             writerWidth, tabletCount, tablet.getId()));
                             tablets.add(tabletLocation);
                             txnState.getTabletIdToTTabletLocation().put(tablet.getId(), tabletLocation);
+                        } catch (ErrorReportException exception) {
+                            errorStatus.setError_msgs(Lists.newArrayList(
+                                    "No alive compute node found for tablet. Check if any backend is down or not. tablet_id: "
+                                            + tablet.getId()));
+                            result.setStatus(errorStatus);
+                            return result;
                         } catch (Exception exception) {
                             errorStatus.setError_msgs(Lists.newArrayList(
                                     "Tablet lost replicas. Check if any backend is down or not. tablet_id: "

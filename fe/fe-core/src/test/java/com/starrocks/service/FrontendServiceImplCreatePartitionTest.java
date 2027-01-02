@@ -132,6 +132,11 @@ public class FrontendServiceImplCreatePartitionTest {
                 }
                 return null;
             }
+
+            @Mock
+            public List<Long> getAllComputeNodeIdsAssignToTablet(ComputeResource computeResource, long tabletId) {
+                return List.of();
+            }
         };
 
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");

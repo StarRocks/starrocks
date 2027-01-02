@@ -151,8 +151,8 @@ public class FrontendServiceImplImmutablePartitionMultiNodeWriteTest {
             }
 
             @Mock
-            public ComputeNode getComputeNodeAssignedToTablet(ComputeResource computeResource, long tabletId) {
-                return new ComputeNode(ownerNode, "127.0.0.1", 9050);
+            public Long getAliveComputeNodeId(ComputeResource computeResource, long tabletId) {
+                return ownerNode;
             }
         };
     }

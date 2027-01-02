@@ -1512,8 +1512,84 @@ public class OlapTableSink extends DataSink {
         return buildWriterNodeIds(ownerNodeId, writerCandidates, writerWidth, tabletId);
     }
 
+    // Capture the compute nodes a load can use now.
+    // Pick the provider as the scan does (CoordinatorPreprocessor): the session's routing policy, and with
+    // skip_black_list a blocklisted but alive node stays usable. A load without a session uses the defaults.
+    private static WorkerProvider captureAvailableWorkers(ComputeResource computeResource) {
+        ConnectContext context = ConnectContext.get();
+        SessionVariable sessionVariable = context != null ? context.getSessionVariable() : null;
+        SessionVariableConstants.BlacklistBackupRoutingPolicy backupRoutingPolicy = sessionVariable != null
+                ? sessionVariable.getBlacklistBackupRoutingPolicy()
+                : SessionVariableConstants.BlacklistBackupRoutingPolicy.getDefault();
+        WorkerProvider.Factory workerProviderFactory = sessionVariable != null && sessionVariable.isSkipBlackList()
+                ? new SkipBlacklistSharedDataWorkerProvider.Factory(backupRoutingPolicy)
+                : new DefaultSharedDataWorkerProvider.Factory(backupRoutingPolicy);
+        return workerProviderFactory.captureAvailableWorkers(
+                GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo(), false, 0,
+                SessionVariableConstants.ComputationFragmentSchedulingPolicy.ALL_NODES, computeResource);
+    }
+
+    /**
+     * Picks the compute node that writes a cloud-native tablet: its owner, which is the node StarOS assigns the
+     * tablet to, or a backup node when FE sees the owner as dead.
+     *
+     * <p>FE and StarOS check the nodes separately. For a few seconds after a node goes down or comes back, StarOS
+     * assigns tablets to a node that FE sees as dead. The tablets are in shared storage, so any other node of the
+     * compute resource can write them, and the load does not have to fail.
+     *
+     * <p>Create one selector per plan or RPC. It captures the available nodes once, for the first tablet that needs
+     * a backup. All sinks of a load must write a tablet through the same nodes, so a caller that answers each sink
+     * separately has to keep its first answer for the rest of the transaction.
+     */
+    public static final class TabletWriterSelector {
+        private final ComputeResource computeResource;
+        private WorkerProvider workerProvider;
+
+        public TabletWriterSelector(ComputeResource computeResource) {
+            this.computeResource = computeResource;
+        }
+
+        // Throws ERR_NO_NODES_IN_WAREHOUSE when no node can write the tablet.
+        public long select(long tabletId) {
+            WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+            Long aliveOwnerId = warehouseManager.getAliveComputeNodeId(computeResource, tabletId);
+            if (aliveOwnerId != null) {
+                return aliveOwnerId;
+            }
+            long backupId = selectBackup(tabletId,
+                    warehouseManager.getAllComputeNodeIdsAssignToTablet(computeResource, tabletId));
+            if (backupId != -1L) {
+                return backupId;
+            }
+            // Throws unless an owner has come back in the meantime.
+            return warehouseManager.getComputeNodeAssignedToTablet(computeResource, tabletId).getId();
+        }
+
+        // Returns -1 when the tablet has no known owner or no node can take over.
+        private long selectBackup(long tabletId, @Nullable List<Long> deadOwnerIds) {
+            if (deadOwnerIds == null || deadOwnerIds.isEmpty()) {
+                return -1L;
+            }
+            if (workerProvider == null) {
+                LOG.warn("compute nodes {} of tablet {} are not alive, load the tablets of dead nodes through backup nodes",
+                        deadOwnerIds, tabletId);
+                workerProvider = captureAvailableWorkers(computeResource);
+            }
+            for (long ownerId : deadOwnerIds) {
+                // The tablet is the affinity key, the same key the scan uses, so both agree on the backup.
+                long nodeId = workerProvider.isDataNodeAvailable(ownerId)
+                        ? ownerId : workerProvider.selectBackupWorker(ownerId, tabletId);
+                if (nodeId != -1L) {
+                    return nodeId;
+                }
+            }
+            return -1L;
+        }
+    }
+
     // Pick the first alive node id from a pre-fetched candidate list.
-    // Returns -1 when the list is null/empty or no candidate is alive; callers fall back to a per-tablet lookup.
+    // Returns -1 when the list is null/empty or no candidate is alive; callers fall back to a backup node or a
+    // per-tablet lookup.
     private static long pickAliveComputeNodeId(List<Long> candidates, SystemInfoService infoService) {
         if (candidates == null || candidates.isEmpty()) {
             return -1L;
@@ -1547,6 +1623,8 @@ public class OlapTableSink extends DataSink {
         private final List<Long> tabletIds = new ArrayList<>();
         // Bit i marks tabletIds.get(i) for multi-node writes. Both buffers reset after each flush.
         private final BitSet multiNodeWrites = new BitSet();
+        // Picks the writer of a tablet that has no alive owner in the batch lookup.
+        private final TabletWriterSelector writerSelector;
         // One immutable singleton list per writer node, shared across batches and backup replacements in this sink.
         private final Long2ObjectOpenHashMap<List<Long>> singleWriterLists = new Long2ObjectOpenHashMap<>();
 
@@ -1554,6 +1632,7 @@ public class OlapTableSink extends DataSink {
                                     int writerNodeCount) {
             this.computeResource = computeResource;
             this.infoService = infoService;
+            writerSelector = new TabletWriterSelector(computeResource);
             writerCandidates = writerNodeCount > 1
                     ? resolveWriterCandidates(warehouseManager, computeResource) : Collections.emptyList();
             writerWidth = Math.min(writerNodeCount, writerCandidates.size());
@@ -1590,10 +1669,14 @@ public class OlapTableSink extends DataSink {
             }
             for (int i = 0; i < tabletIds.size(); ++i) {
                 Long tabletId = tabletIds.get(i);
-                long computeNodeId = pickAliveComputeNodeId(locations.get(tabletId), infoService);
+                List<Long> ownerIds = locations.get(tabletId);
+                long computeNodeId = pickAliveComputeNodeId(ownerIds, infoService);
                 if (computeNodeId == -1L) {
-                    // The per-tablet lookup preserves ERR_NO_NODES_IN_WAREHOUSE on failure.
-                    computeNodeId = warehouseManager.getComputeNodeAssignedToTablet(computeResource, tabletId).getId();
+                    computeNodeId = writerSelector.selectBackup(tabletId, ownerIds);
+                }
+                if (computeNodeId == -1L) {
+                    // The batch missed this tablet, or its owner has left the compute resource. Look it up alone.
+                    computeNodeId = writerSelector.select(tabletId);
                 }
                 List<Long> nodeIds = multiNodeWrites.get(i)
                         ? buildWriterNodeIds(computeNodeId, writerCandidates, writerWidth, tabletId)
@@ -1717,19 +1800,7 @@ public class OlapTableSink extends DataSink {
         // Double-check the tablet location backend alive info
         if (RunMode.isSharedDataMode()) {
             // NOTE: shared-nothing workerProvider.allowUsingBackupNode() == false, so don't bother to create it
-            // Pick the provider as the scan does (CoordinatorPreprocessor): the session's routing policy, and with
-            // skip_black_list a blocklisted but alive node stays usable. A load without a session uses the defaults.
-            ConnectContext context = ConnectContext.get();
-            SessionVariable sessionVariable = context != null ? context.getSessionVariable() : null;
-            SessionVariableConstants.BlacklistBackupRoutingPolicy backupRoutingPolicy = sessionVariable != null
-                    ? sessionVariable.getBlacklistBackupRoutingPolicy()
-                    : SessionVariableConstants.BlacklistBackupRoutingPolicy.getDefault();
-            WorkerProvider.Factory workerProviderFactory = sessionVariable != null && sessionVariable.isSkipBlackList()
-                    ? new SkipBlacklistSharedDataWorkerProvider.Factory(backupRoutingPolicy)
-                    : new DefaultSharedDataWorkerProvider.Factory(backupRoutingPolicy);
-            WorkerProvider workerProvider = workerProviderFactory.captureAvailableWorkers(
-                    GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo(), false, 0,
-                    SessionVariableConstants.ComputationFragmentSchedulingPolicy.ALL_NODES, computeResource);
+            WorkerProvider workerProvider = captureAvailableWorkers(computeResource);
             if (workerProvider.allowUsingBackupNode()) {
                 for (TTabletLocation location : locationParam.getTablets()) {
                     Map<Long, Long> replacePair = Collections.emptyMap();
