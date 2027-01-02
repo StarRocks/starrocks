@@ -161,6 +161,11 @@ public class LogicalTableFunctionOperator extends LogicalOperator {
             return new LogicalTableFunctionOperator();
         }
 
+        public LogicalTableFunctionOperator.Builder setFn(TableFunction fn) {
+            builder.fn = fn;
+            return this;
+        }
+
         public LogicalTableFunctionOperator.Builder setOuterColRefs(List<ColumnRefOperator> outerColRefs) {
             builder.outerColRefs = outerColRefs;
             return this;

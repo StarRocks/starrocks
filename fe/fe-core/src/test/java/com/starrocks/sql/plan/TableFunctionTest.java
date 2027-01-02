@@ -312,6 +312,45 @@ public class TableFunctionTest extends PlanTestBase {
     }
 
     @Test
+    public void testUnnestBitmapToArrayNotRewritten() throws Exception {
+        String[] sqls = {
+                "select k1, u.a, u.c from test_agg, unnest(bitmap_to_array(b1), ['x', 'y']) as u(a, c)",
+                "select k1, u.a, u.c from test_agg, unnest(['x', 'y'], bitmap_to_array(b1)) as u(a, c)",
+        };
+        for (String sql : sqls) {
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "tableFunctionName: unnest\n");
+            assertContains(plan, "bitmap_to_array");
+            assertNotContains(plan, "unnest_bitmap");
+        }
+    }
+
+    @Test
+    public void testLeftJoinUnnestBitmapToArrayRewrite() throws Exception {
+        String[] joins = {"left join", "cross join"};
+        for (String join : joins) {
+            boolean isLeftJoin = join.equals("left join");
+            String sql = "select k1, u.x from test_agg " + join + " unnest(bitmap_to_array(b1)) as u(x)" +
+                    (isLeftJoin ? " on true" : "");
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "tableFunctionName: unnest_bitmap");
+            assertNotContains(plan, "bitmap_to_array");
+            // BE keeps the rows without elements only if it gets the flag
+            assertContains(getThriftPlan(sql), "is_left_join:" + isLeftJoin);
+        }
+    }
+
+    @Test
+    public void testUnnestBitmapToArrayRewriteKeepsLimit() throws Exception {
+        String plan = getFragmentPlan("select k1, u.x from test_agg, unnest(bitmap_to_array(b1)) as u(x) limit 3");
+        assertContains(plan, "TableValueFunction\n" +
+                "  |  tableFunctionName: unnest_bitmap\n" +
+                "  |  columns: [unnest_bitmap]\n" +
+                "  |  returnTypes: [BIGINT]\n" +
+                "  |  limit: 3");
+    }
+
+    @Test
     public void testUnnesetFnResultNotRequired() throws Exception {
         Object[][] testCaseList = new Object[][] {
                 {
