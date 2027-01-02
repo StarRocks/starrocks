@@ -705,6 +705,9 @@ public class AlterJobExecutor implements AstVisitorExtendInterface<Void, Connect
             } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE) ||
                     properties.containsKey(PropertyAnalyzer.PROPERTIES_BINLOG_TTL) ||
                     properties.containsKey(PropertyAnalyzer.PROPERTIES_BINLOG_MAX_SIZE)) {
+                if (Boolean.parseBoolean(properties.get(PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE))) {
+                    PropertyAnalyzer.checkBinlogSupport(table);
+                }
                 boolean isSuccess = schemaChangeHandler.updateBinlogConfigMeta(db, table.getId(),
                         properties, TTabletMetaType.BINLOG_CONFIG);
                 if (!isSuccess) {

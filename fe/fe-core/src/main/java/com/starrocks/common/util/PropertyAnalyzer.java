@@ -1399,6 +1399,18 @@ public class PropertyAnalyzer {
         }
     }
 
+    public static void checkBinlogSupport(Table table) throws DdlException {
+        String type = table.getType().name();
+        if (table instanceof OlapTable olapTable && table.isOlapTable()) {
+            if (olapTable.getKeysType() == KeysType.DUP_KEYS) {
+                return;
+            }
+            type = olapTable.getKeysType().toSql();
+        }
+        throw new DdlException("binlog_enable=true requires a DUPLICATE KEY table in a shared-nothing cluster. "
+                + "Table '" + table.getName() + "' has type " + type);
+    }
+
     // analyze common boolean properties, such as "in_memory" = "false"
     public static boolean analyzeBooleanProp(Map<String, String> properties, String propKey, boolean defaultVal) {
         if (properties != null && properties.containsKey(propKey)) {

@@ -468,6 +468,9 @@ public class OlapTableFactory implements AbstractTableFactory {
                 try {
                     boolean enableBinlog = PropertyAnalyzer.analyzeBooleanProp(properties,
                             PropertyAnalyzer.PROPERTIES_BINLOG_ENABLE, false);
+                    if (enableBinlog) {
+                        PropertyAnalyzer.checkBinlogSupport(table);
+                    }
                     long binlogTtl = PropertyAnalyzer.analyzeLongProp(properties,
                             PropertyAnalyzer.PROPERTIES_BINLOG_TTL, Config.binlog_ttl_second);
                     long binlogMaxSize = PropertyAnalyzer.analyzeLongProp(properties,
