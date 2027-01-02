@@ -2036,12 +2036,35 @@ StatusOr<ColumnPtr> StringFunctions::length(FunctionContext* context, const Colu
     return VectorizedStrictUnaryFunction<lengthImpl>::evaluate<TYPE_VARCHAR, TYPE_INT>(columns[0]);
 }
 
-DEFINE_UNARY_FN_WITH_IMPL(utf8LengthImpl, str) {
-    return utf8_len(str.data, str.data + str.size);
-}
+// char_length(): the number of UTF-8 characters of each string. When every byte of the column is ASCII, which one
+// pass over its bytes tells, that is the byte length of each string; otherwise each string is counted.
+struct Utf8LengthToColumn {
+    template <LogicalType Type, LogicalType ResultType>
+    static ColumnPtr evaluate(const ColumnPtr& column) {
+        static_assert(Type == TYPE_VARCHAR && ResultType == TYPE_INT);
+        const auto* binary = down_cast<const BinaryColumn*>(column.get());
+        const size_t size = binary->size();
+        auto result = Int32Column::create();
+        result->resize(size);
+        auto* lengths = result->get_data().data();
+        const auto bytes = binary->get_immutable_bytes();
+        if (validate_ascii_fast(reinterpret_cast<const char*>(bytes.data()), bytes.size())) {
+            for (size_t i = 0; i < size; ++i) {
+                lengths[i] = static_cast<int32_t>(binary->get_slice(i).size);
+            }
+        } else {
+            for (size_t i = 0; i < size; ++i) {
+                const Slice str = binary->get_slice(i);
+                lengths[i] = utf8_len(str.data, str.data + str.size);
+            }
+        }
+        return result;
+    }
+};
 
 StatusOr<ColumnPtr> StringFunctions::utf8_length(FunctionContext* context, const starrocks::Columns& columns) {
-    return VectorizedStrictUnaryFunction<utf8LengthImpl>::evaluate<TYPE_VARCHAR, TYPE_INT>(columns[0]);
+    using Utf8Length = DealNullableColumnUnaryFunction<UnpackConstColumnUnaryFunction<Utf8LengthToColumn>>;
+    return Utf8Length::evaluate<TYPE_VARCHAR, TYPE_INT>(columns[0]);
 }
 
 template <char CA, char CZ>
