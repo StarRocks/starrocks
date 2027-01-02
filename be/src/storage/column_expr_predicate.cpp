@@ -321,17 +321,17 @@ Status ColumnExprPredicate::seek_inverted_index(const std::string& column_name, 
 
     Expr* expr = with_not ? _expr_ctxs[0]->root()->get_child(0) : _expr_ctxs[0]->root();
 
-    auto* vectorized_function_call =
-            expr->node_type() == TExprNodeType::FUNCTION_CALL ? down_cast<VectorizedFunctionCallExpr*>(expr) : nullptr;
+    // Not every FUNCTION_CALL node is a VectorizedFunctionCallExpr (e.g. is_null_pred, if, coalesce),
+    // so read the function name from the thrift function instead of down-casting.
+    const bool is_function_call = expr->node_type() == TExprNodeType::FUNCTION_CALL;
 
     // check if satisfy valid LIKE format
-    valid_like = vectorized_function_call != nullptr &&
-                 LIKE_FN_NAME == boost::to_lower_copy(vectorized_function_call->get_function_desc()->name) &&
+    valid_like = is_function_call && LIKE_FN_NAME == boost::to_lower_copy(expr->fn().name.function_name) &&
                  expr->get_num_children() == 2 && expr->get_child(0)->node_type() == TExprNodeType::SLOT_REF &&
                  expr->get_child(1)->node_type() == TExprNodeType::STRING_LITERAL;
 
     // check if satisfy valid MATCH format
-    valid_match = vectorized_function_call == nullptr && expr->node_type() == TExprNodeType::MATCH_EXPR &&
+    valid_match = !is_function_call && expr->node_type() == TExprNodeType::MATCH_EXPR &&
                   expr->get_num_children() == 2 && expr->get_child(0)->node_type() == TExprNodeType::SLOT_REF &&
                   expr->get_child(1)->node_type() == TExprNodeType::STRING_LITERAL;
 
