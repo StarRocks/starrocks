@@ -16,6 +16,10 @@ package com.starrocks.connector.lance;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.connector.ConnectorTableVersion;
+import com.starrocks.connector.PointerType;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
@@ -254,6 +258,65 @@ public class LanceMetadataTest {
         return "{\"location\":\"/tmp/warehouse/Users.lance\",\"version\":" + version + ",\"schema\":" + SCHEMA + "}";
     }
 
+    @Test
+    public void testVersionsAndMovedTagsStayPinnedPerQuery() {
+        LanceDirectoryCatalog directory = org.mockito.Mockito.mock(LanceDirectoryCatalog.class);
+        var properties = java.util.Map.of("lance.catalog.warehouse", "/tmp/warehouse");
+        org.mockito.Mockito.when(directory.listTables("/tmp/warehouse", "{}")).thenReturn("[\"Users\"]");
+        org.mockito.Mockito.when(directory.describeTable("/tmp/warehouse", "{}", "Users", null, "4"))
+                .thenReturn(description(5), description(6));
+        org.mockito.Mockito.when(directory.describeTable("/tmp/warehouse", "{}", "Users", "4", null))
+                .thenReturn(description(4));
+        var tag = new ConnectorTableVersion(PointerType.VERSION, ConstantOperator.createVarchar("4"));
+        var version = new ConnectorTableVersion(PointerType.VERSION, ConstantOperator.createBigint(4));
+        LanceMetadata query = new LanceMetadata("catalog", properties, directory);
+        LanceTable first = (LanceTable) query.getTableAtVersion(null, "default", "users", tag);
+        Assertions.assertEquals(5, first.getDatasetVersion());
+        Assertions.assertSame(first, query.getTableAtVersion(null, "default", "USERS", tag));
+        LanceTable historical = (LanceTable) query.getTableAtVersion(null, "default", "Users", version);
+        Assertions.assertEquals(4, historical.getDatasetVersion());
+        Assertions.assertNotEquals(first.getId(), historical.getId());
+        LanceMetadata next = new LanceMetadata("catalog", properties, directory);
+        Assertions.assertEquals(6, ((LanceTable) next.getTableAtVersion(null, "default", "Users", tag)).getDatasetVersion());
+        for (ConstantOperator value : List.of(ConstantOperator.createBigint(0), ConstantOperator.createBigint(-1),
+                ConstantOperator.createVarchar(""), ConstantOperator.createNull(BIGINT))) {
+            Assertions.assertThrows(StarRocksConnectorException.class, () -> query.getTableAtVersion(
+                    null, "default", "Users", new ConnectorTableVersion(PointerType.VERSION, value)));
+        }
+    }
+
+    @Test
+    public void testBranchHeadIsPinnedSeparatelyFromBranchVersionAndTag() {
+        LanceDirectoryCatalog directory = org.mockito.Mockito.mock(LanceDirectoryCatalog.class);
+        var properties = java.util.Map.of("lance.catalog.warehouse", "/tmp/warehouse");
+        org.mockito.Mockito.when(directory.listTables("/tmp/warehouse", "{}")).thenReturn("[\"Users\"]");
+        org.mockito.Mockito.when(directory.describeBranch("/tmp/warehouse", "{}", "Users", "Team/Dev", null))
+                .thenReturn(description(7), description(8));
+        org.mockito.Mockito.when(directory.describeBranch("/tmp/warehouse", "{}", "Users", "Team/Dev", "3"))
+                .thenReturn(description(3));
+        org.mockito.Mockito.when(directory.describeTable("/tmp/warehouse", "{}", "Users", null, "Dev"))
+                .thenReturn(description(7));
+        var head = ref("branch:Team/Dev");
+        LanceMetadata query = new LanceMetadata("catalog", properties, directory);
+        LanceTable first = (LanceTable) query.getTableAtVersion(null, "default", "Users", head);
+        Assertions.assertEquals(7, first.getDatasetVersion());
+        Assertions.assertSame(first, query.getTableAtVersion(null, "default", "users", head));
+        LanceTable pinned = (LanceTable) query.getTableAtVersion(null, "default", "users", ref("branch:Team/Dev@3"));
+        Assertions.assertEquals(3, pinned.getDatasetVersion());
+        Assertions.assertNotEquals(first.getId(), query.getTableAtVersion(null, "default", "users", ref("Dev")).getId());
+        LanceMetadata next = new LanceMetadata("catalog", properties, directory);
+        Assertions.assertEquals(8, ((LanceTable) next.getTableAtVersion(null, "default", "users", head)).getDatasetVersion());
+        for (String invalid : List.of("", "../dev", "a//b", "a/./b", "/dev", "a/", "a..b", "dev.lock", "dev@",
+                "dev@-1", "dev@0", "dev@1@2", "dev@9223372036854775808", "dev@tag", "a:b")) {
+            Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> query.getTableAtVersion(null, "default", "users", ref("branch:" + invalid)), invalid);
+        }
+    }
+
+    private static ConnectorTableVersion ref(String name) {
+        return new ConnectorTableVersion(PointerType.VERSION, ConstantOperator.createVarchar(name));
+    }
+
     private static final String SCHEMA = """
             {"fields":[
               {"name":"ID","nullable":false,"type":{"name":"int","bitWidth":64,"isSigned":true},"children":[]},
@@ -353,5 +416,48 @@ public class LanceMetadataTest {
             Assertions.assertThrows(com.starrocks.connector.exception.StarRocksConnectorException.class,
                     () -> metadata.getTable(null, "default", "users"));
         }
+    }
+
+    @Test
+    public void testDeserializeLanceIndexesFromJson() {
+        String payload = """
+                [
+                  {
+                    "name": "vec_idx",
+                    "type": "IVF_PQ",
+                    "columns": ["embedding", "id"],
+                    "metric": "l2",
+                    "segments": [
+                      {"uuid": "seg-1", "fragmentIds": [0, 1]},
+                      {"uuid": "seg-2", "fragmentIds": [2]}
+                    ]
+                  },
+                  {
+                    "name": "scalar_idx",
+                    "type": "BTREE",
+                    "columns": ["id"],
+                    "metric": null,
+                    "segments": []
+                  }
+                ]
+                """;
+        List<LanceIndex> parsed = LanceIndex.fromJson(payload);
+        Assertions.assertEquals(2, parsed.size());
+        Assertions.assertEquals("vec_idx", parsed.get(0).name());
+        Assertions.assertEquals("IVF_PQ", parsed.get(0).type());
+        Assertions.assertEquals(List.of("embedding", "id"), parsed.get(0).columns());
+        Assertions.assertEquals("l2", parsed.get(0).metric());
+        Assertions.assertEquals(2, parsed.get(0).segments().size());
+        Assertions.assertEquals("seg-1", parsed.get(0).segments().get(0).uuid());
+        Assertions.assertEquals(List.of(0L, 1L), parsed.get(0).segments().get(0).fragmentIds());
+        Assertions.assertEquals("", parsed.get(1).metric());
+        Assertions.assertTrue(parsed.get(1).segments().isEmpty());
+        Assertions.assertTrue(LanceIndex.fromJson("[]").isEmpty());
+
+        LanceDirectoryCatalog directory = org.mockito.Mockito.spy(new LanceDirectoryCatalog());
+        org.mockito.Mockito.doReturn(payload).when(directory)
+                .invoke(false, "listIndexes", "/tmp/warehouse/users.lance", "{}", "7");
+        List<LanceIndex> viaCatalog = directory.listIndexes("/tmp/warehouse/users.lance", "{}", 7L);
+        Assertions.assertEquals(parsed, viaCatalog);
     }
 }

@@ -14,6 +14,7 @@
 
 #include "connector/lance/lance_native_reader.h"
 
+#include <arrow/array/array_nested.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
 #include <arrow/record_batch.h>
@@ -25,6 +26,7 @@
 #include "column/arrow/arrow_to_starrocks_converter.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
+#include "column/const_column.h"
 #include "exprs/expr.h"
 #include "formats/arrow/arrow_column_converter.h"
 #include "gen_cpp/CloudConfiguration_types.h"
@@ -47,10 +49,55 @@ Status lance_error_status(char* error) {
     sr_lance_free_error(error);
     return Status::IOError(message);
 }
+
+// The SDK flattens a projected path into a column with the path as its literal alias.
+// A nullable struct needs its own validity bitmap, which cannot be inferred from its children.
+bool project_struct_fields(const SlotDescriptor& slot) {
+    return !slot.is_nullable() && slot.type().type == TYPE_STRUCT && !slot.type().field_names.empty();
+}
+
+std::string path_segment(std::string_view name) {
+    if (name != "*" && name.find_first_of(".`") == std::string_view::npos) return std::string(name);
+    std::string quoted = "`";
+    for (char c : name) {
+        if (c == '`') quoted += '`';
+        quoted += c;
+    }
+    return quoted + '`';
+}
+
+StatusOr<std::shared_ptr<arrow::Array>> projected_column(const arrow::RecordBatch& batch, const SlotDescriptor& slot) {
+    const auto name = path_segment(slot.col_name());
+    if (!project_struct_fields(slot)) {
+        auto array = batch.GetColumnByName(name);
+        if (array == nullptr) return Status::InternalError("Missing projected Lance column: " + name);
+        return array;
+    }
+    // Restore the slot shape without copying any values or discarding child nulls. Arrays and
+    // deeper structs are requested as a unit so they retain their own offsets and validity.
+    const auto& fields = slot.type().field_names;
+    std::vector<std::shared_ptr<arrow::Array>> children;
+    children.reserve(fields.size());
+    for (const auto& field : fields) {
+        const auto path = name + "." + path_segment(field);
+        auto child = batch.GetColumnByName(path);
+        if (child == nullptr) return Status::InternalError("Missing projected Lance field: " + path);
+        children.emplace_back(std::move(child));
+    }
+    auto result = arrow::StructArray::Make(children, fields);
+    if (!result.ok()) return Status::DataQualityError("Invalid projected Lance struct: " + result.status().ToString());
+    return std::shared_ptr<arrow::Array>(std::move(result).ValueOrDie());
+}
+
 // Build the conversion plan in descriptor order. The struct converter reads arrays
 // by field name, while the generic plan builder pairs the source types positionally.
 StatusOr<std::shared_ptr<arrow::DataType>> project_lance_type(const std::shared_ptr<arrow::DataType>& source,
                                                               const TypeDescriptor& target) {
+    if (source->id() == arrow::Type::DICTIONARY) {
+        const auto& dict_type = static_cast<const arrow::DictionaryType&>(*source);
+        ASSIGN_OR_RETURN(auto value_type, project_lance_type(dict_type.value_type(), target));
+        return arrow::dictionary(dict_type.index_type(), std::move(value_type), dict_type.ordered());
+    }
     if (target.type == TYPE_STRUCT && source->id() == arrow::Type::STRUCT) {
         const auto& struct_type = static_cast<const arrow::StructType&>(*source);
         std::vector<std::shared_ptr<arrow::Field>> fields;
@@ -84,6 +131,9 @@ StatusOr<std::shared_ptr<arrow::DataType>> project_lance_type(const std::shared_
 // Reject incompatible external schemas before the load converter can insert a
 // permissive fallback cast or hide a nested conversion failure in a child filter.
 Status validate_lance_type(const arrow::DataType* source, const TypeDescriptor& target) {
+    if (source->id() == arrow::Type::DICTIONARY) {
+        return validate_lance_type(static_cast<const arrow::DictionaryType*>(source)->value_type().get(), target);
+    }
     if (target.type == TYPE_ARRAY && target.children.size() == 1 &&
         (source->id() == arrow::Type::LIST || source->id() == arrow::Type::LARGE_LIST ||
          source->id() == arrow::Type::FIXED_SIZE_LIST)) {
@@ -229,7 +279,7 @@ Status convert_lance_temporal(const arrow::Array* array, size_t start, size_t co
     auto& values = static_cast<RunTimeColumnType<LT>*>(column)->get_data();
     values.resize(destination + count);
     for (size_t i = 0; i < count; ++i) {
-        if (nulls != nullptr && nulls[i] != 0) {
+        if ((nulls != nullptr && nulls[i] != 0) || array->IsNull(start + i)) {
             values[destination + i] = DefaultValueGenerator<RunTimeCppType<LT>>::next_value();
             continue;
         }
@@ -271,7 +321,7 @@ Status convert_lance_half(const arrow::Array* array, size_t start, size_t count,
     auto& values = static_cast<RunTimeColumnType<LT>*>(column)->get_data();
     values.resize(destination + count);
     for (size_t i = 0; i < count; ++i) {
-        values[destination + i] = nulls != nullptr && nulls[i] != 0
+        values[destination + i] = (nulls != nullptr && nulls[i] != 0) || array->IsNull(start + i)
                                           ? 0
                                           : arrow::util::Float16::FromBits(source->Value(start + i)).ToFloat();
     }
@@ -284,13 +334,18 @@ Status convert_lance_uint64(const arrow::Array* array, size_t start, size_t coun
     auto& values = static_cast<Decimal128Column*>(column)->get_data();
     values.resize(destination + count);
     for (size_t i = 0; i < count; ++i) {
-        values[destination + i] =
-                nulls != nullptr && nulls[i] != 0 ? 0 : static_cast<int128_t>(source->Value(start + i));
+        values[destination + i] = (nulls != nullptr && nulls[i] != 0) || array->IsNull(start + i)
+                                          ? 0
+                                          : static_cast<int128_t>(source->Value(start + i));
     }
     return Status::OK();
 }
 
 void configure_lance_conversion(const arrow::DataType* source, const TypeDescriptor& target, ConvertFuncTree* plan) {
+    if (source->id() == arrow::Type::DICTIONARY) {
+        configure_lance_conversion(static_cast<const arrow::DictionaryType*>(source)->value_type().get(), target, plan);
+        return;
+    }
     if (source->id() == arrow::Type::UINT64 && target.type == TYPE_DECIMAL128) {
         plan->func = convert_lance_uint64;
     } else if (source->id() == arrow::Type::HALF_FLOAT) {
@@ -333,28 +388,41 @@ LanceNativeReader::~LanceNativeReader() {
 }
 
 Status LanceNativeReader::open(RuntimeState* state, const TupleDescriptor* tuple, const std::string& uri,
-                               const TCloudConfiguration& cloud) {
+                               const TCloudConfiguration& cloud, bool empty_projection) {
     close();
     RETURN_IF_CANCELLED(state);
     _tuple = tuple;
     _mem_tracker = state->instance_mem_tracker_ptr();
     _state = state;
     _max_chunk_size = state->chunk_size();
-    _init_read_fields();
-    if (_field_names.empty()) return Status::NotSupported("Lance scan requires a materialized slot");
+    _empty_projection = empty_projection;
+    if (_tuple->slots().empty()) return Status::NotSupported("Lance scan requires a materialized slot");
     return _open_reader(uri, cloud);
 }
 
-void LanceNativeReader::_init_read_fields() {
-    _field_names.clear();
-    _field_names.reserve(_tuple->slots().size());
-    for (const auto* slot : _tuple->slots()) _field_names.emplace_back(slot->col_name());
+std::vector<std::string> LanceNativeReader::projection_columns(const TupleDescriptor* tuple) {
+    std::vector<std::string> columns;
+    columns.reserve(tuple->slots().size());
+    for (const auto* slot : tuple->slots()) {
+        // The FE slot type already includes all fields used by projections and residual predicates.
+        auto name = path_segment(slot->col_name());
+        if (project_struct_fields(*slot)) {
+            for (const auto& field : slot->type().field_names) {
+                columns.emplace_back(name + "." + path_segment(field));
+            }
+        } else {
+            columns.emplace_back(std::move(name));
+        }
+    }
+    return columns;
 }
 
 Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCloudConfiguration& cloud) {
+    const auto names = _empty_projection ? std::vector<std::string>{} : projection_columns(_tuple);
+    if (!_empty_projection && names.empty()) return Status::NotSupported("Lance scan requires a materialized slot");
     std::vector<SrLanceString> fields;
-    fields.reserve(_field_names.size());
-    for (const auto& name : _field_names) fields.emplace_back(to_lance_string(name));
+    fields.reserve(names.size());
+    for (const auto& name : names) fields.emplace_back(to_lance_string(name));
     // StarRocks cloud properties are normalized into SDK storage options in Rust.
     std::vector<SrLanceStringPair> properties;
     for (const auto& [key, value] : cloud.cloud_properties)
@@ -422,13 +490,29 @@ Status LanceNativeReader::_append_batch_to_read_chunk(ChunkPtr* chunk) {
     const auto remaining_batch = _arrow_batch->num_rows() - _batch_start_idx;
     const auto num_elements = std::min<int64_t>(remaining_batch, _max_chunk_size);
     SCOPED_RAW_TIMER(&_convert_time_ns);
-    RETURN_IF_ERROR(convert_batch(_state, _tuple, _arrow_batch->Slice(_batch_start_idx, num_elements), chunk));
+    RETURN_IF_ERROR(convert_batch(_state, _tuple, _arrow_batch->Slice(_batch_start_idx, num_elements), chunk,
+                                  _empty_projection));
     _batch_start_idx += num_elements;
     return Status::OK();
 }
 
 Status LanceNativeReader::convert_batch(RuntimeState* state, const TupleDescriptor* tuple,
-                                        const std::shared_ptr<arrow::RecordBatch>& batch, ChunkPtr* chunk) {
+                                        const std::shared_ptr<arrow::RecordBatch>& batch, ChunkPtr* chunk,
+                                        bool empty_projection) {
+    if (empty_projection) {
+        if (batch->num_columns() != 0 || tuple->slots().size() != 1) {
+            return Status::InternalError("Invalid Lance empty projection batch or tuple");
+        }
+        // Chunk derives its row count from its first column. Retain the planner's unused
+        // slot as a typed constant, without allocating a default value per row and field.
+        const auto* slot = tuple->slots()[0];
+        auto column = ColumnHelper::create_column(slot->type(), slot->is_nullable());
+        column->append_default();
+        auto result = std::make_shared<Chunk>();
+        result->append_column(ConstColumn::create(std::move(column), batch->num_rows()), slot->id());
+        *chunk = std::move(result);
+        return Status::OK();
+    }
     auto read_chunk = std::make_shared<Chunk>();
     auto dst = std::make_shared<Chunk>();
     ObjectPool pool;
@@ -439,9 +523,7 @@ Status LanceNativeReader::convert_batch(RuntimeState* state, const TupleDescript
     conv_ctx.report_error_message = [&](const std::string&, const std::string&, int64_t) { conversion_error = true; };
     std::vector<Expr*> cast_exprs;
     for (const auto* slot_desc : tuple->slots()) {
-        auto array = batch->GetColumnByName(std::string(slot_desc->col_name()));
-        if (array == nullptr)
-            return Status::InternalError("Missing projected Lance column: " + std::string(slot_desc->col_name()));
+        ASSIGN_OR_RETURN(auto array, projected_column(*batch, *slot_desc));
         if (!slot_desc->is_nullable() && array->null_count() != 0) {
             return Status::DataQualityError("Null in non-nullable Lance column: " + std::string(slot_desc->col_name()));
         }
@@ -466,6 +548,15 @@ Status LanceNativeReader::convert_batch(RuntimeState* state, const TupleDescript
         const auto* slot_desc = tuple->slots()[i];
         ASSIGN_OR_RETURN(auto column, cast_exprs[i]->evaluate_checked(nullptr, read_chunk.get()));
         column = ColumnHelper::unfold_const_column(slot_desc->type(), batch->num_rows(), column);
+        if (!slot_desc->is_nullable()) {
+            if (column->has_null()) {
+                return Status::DataQualityError("Null in non-nullable Lance column: " +
+                                                std::string(slot_desc->col_name()));
+            }
+            if (column->is_nullable()) {
+                column = down_cast<const NullableColumn*>(column.get())->data_column();
+            }
+        }
         dst->append_column(std::move(column), slot_desc->id());
     }
     *chunk = std::move(dst);

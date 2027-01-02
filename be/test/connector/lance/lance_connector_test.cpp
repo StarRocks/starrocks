@@ -21,10 +21,13 @@
 
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
+#include "column/const_column.h"
 #include "column/fixed_length_column.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/query/fragment_runtime_state.h"
 #include "connector/lance/lance_native_reader.h"
+#include "exprs/agg/count.h"
+#include "exprs/expr_context.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors_ext.h"
 #include "runtime/runtime_state.h"
@@ -35,15 +38,20 @@ namespace starrocks::connector {
 class StubLanceScanner final : public LanceNativeReader {
 public:
     explicit StubLanceScanner(int* close_count) : _close_count(close_count) {}
-    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri,
-                const TCloudConfiguration& cloud) override {
+    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri, const TCloudConfiguration& cloud,
+                bool empty_projection = false) override {
+        this->empty_projection = empty_projection;
         this->tuple = tuple;
         this->uri = uri;
         this->cloud = cloud;
         return open_status;
     }
-    Status get_next(RuntimeState*, ChunkPtr* chunk) override {
+    Status get_next(RuntimeState* state, ChunkPtr* chunk) override {
         if (!read_status.ok()) return read_status;
+        if (empty_projection) {
+            auto batch = arrow::RecordBatch::Make(arrow::schema({}), 7, std::vector<std::shared_ptr<arrow::Array>>{});
+            return convert_batch(state, tuple, batch, chunk, true);
+        }
         auto data = Int32Column::create();
         data->append(42);
         *chunk = std::make_shared<Chunk>();
@@ -51,6 +59,7 @@ public:
         return Status::OK();
     }
     void close() override { ++*_close_count; }
+    bool empty_projection = false;
     const TupleDescriptor* tuple = nullptr;
     std::string uri;
     TCloudConfiguration cloud;
@@ -165,6 +174,174 @@ TEST_F(LanceConnectorTest, ProviderAndFullDatasetScan) {
     source->close(_state.get());
     source->close(_state.get());
     EXPECT_EQ(1, _close_count);
+}
+
+TEST_F(LanceConnectorTest, EmptyProjectionRequiresUnusedValuesAndNoFilters) {
+    _plan.hdfs_scan_node.__set_can_use_any_column(true);
+    RuntimeFilterProbeCollector filters;
+    RuntimeFilterProbeDescriptor filter;
+    for (int mode = 0; mode < 4; ++mode) {
+        _plan.hdfs_scan_node.__set_can_use_any_column(mode != 3);
+        LanceDataSourceProvider provider(nullptr, _plan);
+        auto source = provider.create_data_source(_range);
+        // The descriptor alone must prevent optimization, even before its filter arrives.
+        if (mode == 1) filters.descriptors().emplace(1, &filter);
+        if (mode == 2) filters.descriptors().clear();
+        source->set_runtime_filters(&filters);
+        ExprContext predicate(nullptr);
+        if (mode == 2) source->set_predicates({&predicate});
+        ASSERT_OK(source->open(_state.get()));
+        EXPECT_EQ(mode == 0, _scanner->empty_projection);
+        source->close(_state.get());
+    }
+    LanceDataSourceProvider provider(nullptr, _plan);
+    auto source = provider.create_data_source(_range);
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_FALSE(_scanner->empty_projection);
+    source->close(_state.get());
+}
+
+TEST_F(LanceConnectorTest, EmptyProjectionReportsRowsAndProfile) {
+    _plan.hdfs_scan_node.__set_can_use_any_column(true);
+    LanceDataSourceProvider provider(nullptr, _plan);
+    auto source = provider.create_data_source(_range);
+    RuntimeProfile profile("test");
+    source->set_runtime_profile(&profile);
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_EQ("empty", profile.get_child(DataSource::PROFILE_NAME)->get_info_string("LanceProjection").value());
+    ChunkPtr chunk;
+    ASSERT_OK(source->get_next(_state.get(), &chunk));
+    EXPECT_EQ(7, chunk->num_rows());
+    EXPECT_EQ(7, source->raw_rows_read());
+    EXPECT_EQ(7, source->num_rows_read());
+    source->close(_state.get());
+}
+
+TEST_F(LanceConnectorTest, EmptyArrowProjectionPreservesRowsAndSlices) {
+    auto batch = arrow::RecordBatch::Make(arrow::schema({}), 7, std::vector<std::shared_ptr<arrow::Array>>{});
+    for (int64_t rows : {0, 1, 4, 7}) {
+        ChunkPtr chunk;
+        ASSERT_OK(LanceNativeReader::convert_batch(_state.get(), _tuple, batch->Slice(7 - rows, rows), &chunk, true));
+        EXPECT_EQ(rows, chunk->num_rows());
+        EXPECT_EQ(1, chunk->num_columns());
+        EXPECT_TRUE(chunk->is_slot_exist(_tuple->slots()[0]->id()));
+    }
+    ChunkPtr chunk;
+    // A zero-column batch in the ordinary path is a schema error, not permission to invent values.
+    EXPECT_FALSE(LanceNativeReader::convert_batch(_state.get(), _tuple, batch, &chunk).ok());
+}
+
+TEST_F(LanceConnectorTest, WideStructPlaceholderIsConstantAndSurvivesChunkOperations) {
+    TypeDescriptor type(TYPE_STRUCT);
+    for (int i = 0; i < 200; ++i) {
+        type.field_names.push_back("field_" + std::to_string(i));
+        type.children.emplace_back(TYPE_INT);
+    }
+    const auto* tuple = tuple_for_type(type, "wide_struct");
+    ASSERT_NE(nullptr, tuple);
+    ChunkPtr small;
+    ChunkPtr large;
+    for (auto [rows, output] : {std::pair<int64_t, ChunkPtr*>{1, &small}, {8192, &large}}) {
+        auto batch = arrow::RecordBatch::Make(arrow::schema({}), rows, std::vector<std::shared_ptr<arrow::Array>>{});
+        ASSERT_OK(LanceNativeReader::convert_batch(_state.get(), tuple, batch, output, true));
+        ASSERT_TRUE((*output)->get_column_by_index(0)->is_constant());
+        EXPECT_EQ(1, down_cast<const ConstColumn*>((*output)->get_column_by_index(0).get())->data_column()->size());
+    }
+    EXPECT_EQ(small->memory_usage(), large->memory_usage());
+    const auto& data = down_cast<const ConstColumn*>(large->get_column_by_index(0).get())->data_column();
+    ASSERT_TRUE(data->is_nullable());
+    EXPECT_TRUE(down_cast<const NullableColumn*>(data.get())->data_column()->is_struct());
+    auto merged = large->clone_empty_with_slot();
+    merged->append(*large);
+    merged->append(*small);
+    EXPECT_EQ(8193, merged->num_rows());
+    merged->set_num_rows(4097);
+    EXPECT_EQ(4097, merged->num_rows());
+    // Local exchange expands constants before buffering them. Preserve type, slot and rows there too.
+    merged->unpack_and_duplicate_const_columns();
+    EXPECT_EQ(4097, merged->num_rows());
+    EXPECT_TRUE(merged->is_slot_exist(tuple->slots()[0]->id()));
+    EXPECT_FALSE(merged->get_column_by_index(0)->is_constant());
+    EXPECT_TRUE(merged->get_column_by_index(0)->is_null(4096));
+    merged->check_or_die();
+}
+
+TEST_F(LanceConnectorTest, LargeEmptyProjectionBatchSlicesBeforeCount) {
+    LanceNativeReader reader;
+    reader._state = _state.get();
+    reader._tuple = _tuple;
+    reader._empty_projection = true;
+    reader._max_chunk_size = 1024;
+    reader._arrow_batch =
+            arrow::RecordBatch::Make(arrow::schema({}), 32771, std::vector<std::shared_ptr<arrow::Array>>{});
+    CountAggregateFunction<false> aggregate;
+    AggregateCountFunctionState<false> count;
+    size_t batches = 0;
+    while (!reader._batch_is_exhausted()) {
+        ChunkPtr chunk;
+        ASSERT_OK(reader._append_batch_to_read_chunk(&chunk));
+        EXPECT_LE(chunk->num_rows(), 1024);
+        aggregate.update_batch_single_state(nullptr, chunk->num_rows(), nullptr, reinterpret_cast<AggDataPtr>(&count));
+        ++batches;
+    }
+    EXPECT_EQ(33, batches);
+    EXPECT_EQ(32771, count.count);
+}
+
+TEST_F(LanceConnectorTest, EmptyProjectionDoesNotReadPlaceholderColumn) {
+    // This column does not exist in the dataset. Only an actual empty projection can succeed.
+    TypeDescriptor type(TYPE_ARRAY);
+    type.children.push_back(TypeDescriptor(TYPE_FLOAT));
+    const auto* tuple = tuple_for_type(type, "unused_vector");
+    ASSERT_NE(nullptr, tuple);
+    TCloudConfiguration cloud;
+    cloud.__set_cloud_type(TCloudType::DEFAULT);
+    LanceNativeReader reader;
+    ASSERT_OK(reader.open(_state.get(), tuple, LANCE_TEST_DATASET, cloud, true));
+    // The Rust fixture has multi-row batches. Force C++ slicing after Arrow C Data import.
+    reader._max_chunk_size = 1;
+    CountAggregateFunction<false> aggregate;
+    AggregateCountFunctionState<false> count;
+    size_t rows = 0;
+    while (true) {
+        ChunkPtr chunk;
+        auto status = reader.get_next(_state.get(), &chunk);
+        if (status.is_end_of_file()) break;
+        ASSERT_OK(status);
+        ASSERT_EQ(1, chunk->num_rows());
+        ASSERT_TRUE(chunk->get_column_by_index(0)->is_constant());
+        aggregate.update_batch_single_state(nullptr, chunk->num_rows(), nullptr, reinterpret_cast<AggDataPtr>(&count));
+        rows += chunk->num_rows();
+    }
+    EXPECT_EQ(7, rows);
+    EXPECT_EQ(7, count.count);
+    // Reopening must restore real projection and conversion.
+    ASSERT_OK(reader.open(_state.get(), _tuple, LANCE_TEST_DATASET, cloud));
+    ChunkPtr chunk;
+    ASSERT_OK(reader.get_next(_state.get(), &chunk));
+    EXPECT_FALSE(chunk->get_column_by_index(0)->is_null(0));
+    reader.close();
+}
+
+TEST_F(LanceConnectorTest, NativeNullableCountReadsActualValues) {
+    const auto* tuple = tuple_for_type(TypeDescriptor(TYPE_VARCHAR), "label");
+    ASSERT_NE(nullptr, tuple);
+    TCloudConfiguration cloud;
+    cloud.__set_cloud_type(TCloudType::DEFAULT);
+    LanceNativeReader reader;
+    ASSERT_OK(reader.open(_state.get(), tuple, LANCE_TEST_DATASET, cloud));
+    CountNullableAggregateFunction<false> aggregate;
+    AggregateCountFunctionState<false> count;
+    while (true) {
+        ChunkPtr chunk;
+        auto status = reader.get_next(_state.get(), &chunk);
+        if (status.is_end_of_file()) break;
+        ASSERT_OK(status);
+        const Column* column = chunk->get_column_by_index(0).get();
+        aggregate.update_batch_single_state(nullptr, chunk->num_rows(), &column, reinterpret_cast<AggDataPtr>(&count));
+    }
+    EXPECT_EQ(4, count.count); // Seven rows, with NULL labels for 1, 3 and 5.
+    reader.close();
 }
 
 TEST_F(LanceConnectorTest, ForwardsCatalogCloudProperties) {
@@ -580,6 +757,67 @@ TEST_F(LanceConnectorTest, PreservesUnsigned64AcrossNestedShapesAndSlices) {
     }
 }
 
+TEST_F(LanceConnectorTest, ConvertsAndValidatesDictionaryColumnsIncludingNested) {
+    arrow::Int32Builder index_builder;
+    ASSERT_TRUE(index_builder.AppendValues({1, 0}).ok());
+    ASSERT_TRUE(index_builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> indices;
+    ASSERT_TRUE(index_builder.Finish(&indices).ok());
+
+    arrow::StringBuilder str_builder;
+    ASSERT_TRUE(str_builder.AppendValues({"alpha", "beta"}).ok());
+    std::shared_ptr<arrow::Array> str_values;
+    ASSERT_TRUE(str_builder.Finish(&str_values).ok());
+    auto str_dict =
+            arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int32(), arrow::utf8()), indices, str_values)
+                    .ValueOrDie();
+    const auto* varchar_tuple = tuple_for_type(TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH));
+    ASSERT_NE(nullptr, varchar_tuple);
+    ChunkPtr chunk;
+    ASSERT_OK(LanceNativeReader::convert_batch(
+            _state.get(), varchar_tuple,
+            arrow::RecordBatch::Make(arrow::schema({arrow::field("id", str_dict->type())}), 3, {str_dict}), &chunk));
+    EXPECT_EQ("beta", chunk->get_column_by_index(0)->get(0).get_slice().to_string());
+    EXPECT_EQ("alpha", chunk->get_column_by_index(0)->get(1).get_slice().to_string());
+    EXPECT_TRUE(chunk->get_column_by_index(0)->is_null(2));
+
+    // Incompatible dictionary value type must still fail closed with DataQualityError.
+    EXPECT_TRUE(LanceNativeReader::convert_batch(
+                        _state.get(), _tuple,
+                        arrow::RecordBatch::Make(arrow::schema({arrow::field("id", str_dict->type())}), 3, {str_dict}),
+                        &chunk)
+                        .is_data_quality_error());
+
+    // Nested Date32 dictionary must run Lance temporal range validation.
+    for (int32_t days : {0, 2932897}) {
+        arrow::Date32Builder date_builder;
+        ASSERT_TRUE(date_builder.AppendValues({days, 1}).ok());
+        std::shared_ptr<arrow::Array> date_values;
+        ASSERT_TRUE(date_builder.Finish(&date_values).ok());
+        auto date_dict = arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int32(), arrow::date32()), indices,
+                                                            date_values)
+                                 .ValueOrDie();
+        auto struct_array = arrow::StructArray::Make({date_dict}, std::vector<std::string>{"d"}).ValueOrDie();
+        TypeDescriptor struct_type(TYPE_STRUCT);
+        struct_type.field_names = {"d"};
+        struct_type.children = {TypeDescriptor(TYPE_DATE)};
+        const auto* struct_tuple = tuple_for_type(struct_type);
+        ASSERT_NE(nullptr, struct_tuple);
+        auto status = LanceNativeReader::convert_batch(
+                _state.get(), struct_tuple,
+                arrow::RecordBatch::Make(arrow::schema({arrow::field("id", struct_array->type())}), 3, {struct_array}),
+                &chunk);
+        if (days > 2932896) {
+            EXPECT_TRUE(status.is_data_quality_error());
+        } else {
+            ASSERT_OK(status);
+            EXPECT_EQ("1970-01-02", chunk->get_column_by_index(0)->get(0).get_struct()[0].get_date().to_string());
+            EXPECT_EQ("1970-01-01", chunk->get_column_by_index(0)->get(1).get_struct()[0].get_date().to_string());
+            EXPECT_TRUE(chunk->get_column_by_index(0)->get(2).get_struct()[0].is_null());
+        }
+    }
+}
+
 TEST_F(LanceConnectorTest, PreservesUnsignedIntegerRange) {
     const auto* tuple = tuple_for_type(TypeDescriptor(TYPE_BIGINT));
     ASSERT_NE(nullptr, tuple);
@@ -627,6 +865,52 @@ TEST_F(LanceConnectorTest, RejectsNarrowingNestedIntegerSchema) {
     auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", array->type())}), 1, {array});
     ChunkPtr chunk;
     EXPECT_TRUE(LanceNativeReader::convert_batch(_state.get(), tuple, batch, &chunk).is_data_quality_error());
+}
+
+TEST_F(LanceConnectorTest, ReassemblesProjectedLancePathsInSlotOrder) {
+    TypeDescriptor type(TYPE_STRUCT);
+    type.field_names = {"house.id", "quote`d"};
+    type.children = {TypeDescriptor(TYPE_INT), TypeDescriptor(TYPE_INT)};
+    const auto* tuple = tuple_for_type(type, "profile", false);
+    ASSERT_NE(nullptr, tuple);
+    std::vector<std::string> expected = {"profile.`house.id`", "profile.`quote``d`"};
+    EXPECT_EQ(expected, LanceNativeReader::projection_columns(tuple));
+
+    arrow::Int32Builder builder;
+    ASSERT_TRUE(builder.Append(1).ok());
+    ASSERT_TRUE(builder.Append(42).ok());
+    std::shared_ptr<arrow::Array> ids;
+    ASSERT_TRUE(builder.Finish(&ids).ok());
+    ASSERT_TRUE(builder.Append(2).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> values;
+    ASSERT_TRUE(builder.Finish(&values).ok());
+    auto schema = arrow::schema({arrow::field(expected[1], values->type()), arrow::field(expected[0], ids->type())});
+    auto batch = arrow::RecordBatch::Make(schema, 2, {values, ids});
+    ChunkPtr chunk;
+    ASSERT_OK(LanceNativeReader::convert_batch(_state.get(), tuple, batch->Slice(1, 1), &chunk));
+    auto row = chunk->get_column_by_index(0)->get(0);
+    ASSERT_FALSE(row.is_null());
+    ASSERT_EQ(2, row.get_struct().size());
+    EXPECT_EQ(42, row.get_struct()[0].get_int32());
+    EXPECT_TRUE(row.get_struct()[1].is_null());
+
+    auto incomplete = arrow::RecordBatch::Make(arrow::schema({arrow::field(expected[0], ids->type())}), 2, {ids});
+    EXPECT_TRUE(LanceNativeReader::convert_batch(_state.get(), tuple, incomplete, &chunk).is_internal_error());
+}
+
+TEST_F(LanceConnectorTest, KeepsNullableStructsAndArraysIntact) {
+    TypeDescriptor profile(TYPE_STRUCT);
+    profile.field_names = {"city"};
+    profile.children = {TypeDescriptor(TYPE_INT)};
+    const auto* nullable = tuple_for_type(profile, "profile", true);
+    ASSERT_NE(nullptr, nullable);
+    EXPECT_EQ(std::vector<std::string>{"profile"}, LanceNativeReader::projection_columns(nullable));
+    TypeDescriptor array(TYPE_ARRAY);
+    array.children = {profile};
+    const auto* repeated = tuple_for_type(array, "profiles", false);
+    ASSERT_NE(nullptr, repeated);
+    EXPECT_EQ(std::vector<std::string>{"profiles"}, LanceNativeReader::projection_columns(repeated));
 }
 
 TEST_F(LanceConnectorTest, ProjectsStructChildrenByName) {

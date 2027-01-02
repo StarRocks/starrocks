@@ -20,11 +20,17 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.lance.LanceApiConverter;
+import com.starrocks.connector.lance.LanceIndex;
 import com.starrocks.connector.lance.LanceMetadata;
 import com.starrocks.planner.LanceScanNode;
+import com.starrocks.planner.SlotDescriptor;
+import com.starrocks.qe.ShowExecutor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.ShowIndexStmt;
 import com.starrocks.thrift.TCloudType;
 import com.starrocks.thrift.TPlanNode;
+import com.starrocks.thrift.TStructField;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -72,12 +78,59 @@ public class LancePlanTest extends PlanTestBase {
                 new Column("embedding", LanceApiConverter.parseType("fixed_size_list<float32, 128>"))
         );
         LanceTable table = new LanceTable(20001, catalogName, "db1", "vectors_table",
-                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration());
+                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration(),
+                () -> List.of(new LanceIndex("by_vector", "IVF_FLAT", List.of("embedding"), "L2",
+                        List.of(new LanceIndex.Segment("a", List.of(0L)), new LanceIndex.Segment("b", List.of(2L))))));
         metadata.addTable("db1", table);
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
+        metadata.addDatabase(new Database(10002, "team$project"));
+        metadata.addTable("team$project", new LanceTable(20004, catalogName, "team$project", "events",
+                columns, "s3://bucket/team/project/events.lance", 3, metadata.getCloudConfiguration()));
+        metadata.addTable("db1", new LanceTable(20005, catalogName, "db1", "profiles",
+                List.of(new Column("profile", LanceApiConverter.parseType("struct<city:int32,zip:int32,age:int32>"),
+                        false)), "s3://bucket/profiles", 0, metadata.getCloudConfiguration()));
 
         metadataMgr.registerMockedMetadata(catalogName, metadata);
+    }
+
+    @Test
+    public void testSameTableNameInNestedNamespace() throws Exception {
+        ExecPlan plan = getExecPlan("SELECT a.id, b.id FROM lance_catalog.db1.events a "
+                + "JOIN lance_catalog.`team$project`.events b ON a.id = b.id");
+        Map<String, String> locations = new HashMap<>();
+        for (var descriptor : plan.getDescTbl().toThrift().getTableDescriptors()) {
+            locations.put(descriptor.getDbName(), descriptor.getLanceTable().getLance_dataset_uri());
+        }
+        Assertions.assertEquals(Map.of("db1", "s3://bucket/events",
+                "team$project", "s3://bucket/team/project/events.lance"), locations);
+    }
+
+    @Test
+    public void testShowLogicalIndexes() throws Exception {
+        var statement = (ShowIndexStmt) UtFrameUtils.parseStmtWithNewParser(
+                "SHOW INDEX FROM lance_catalog.db1.vectors_table", connectContext);
+        var rows = ShowExecutor.execute(statement, connectContext).getResultRows();
+        Assertions.assertEquals(1, rows.size());
+        Assertions.assertEquals("by_vector", rows.get(0).get(2));
+        Assertions.assertEquals("embedding", rows.get(0).get(4));
+        Assertions.assertEquals("IVF_FLAT", rows.get(0).get(10));
+        Assertions.assertEquals("segments=2", rows.get(0).get(11));
+    }
+
+    @Test
+    public void testStructProjectionKeepsPredicateFieldsAndWholeStructReferences() throws Exception {
+        String from = " FROM lance_catalog.db1.profiles p";
+        assertProfileFields("SELECT p.profile.city" + from, List.of("city"));
+        assertProfileFields("SELECT p.profile.city" + from + " WHERE p.profile.age > 18", List.of("city", "age"));
+        assertProfileFields("SELECT p.profile" + from, List.of("city", "zip", "age"));
+    }
+
+    private void assertProfileFields(String sql, List<String> expected) throws Exception {
+        SlotDescriptor slot = getExecPlan(sql).getScanNodes().get(0).getDesc().getSlots().get(0);
+        Assertions.assertFalse(slot.getIsNullable());
+        Assertions.assertEquals(expected, slot.toThrift().getSlotType().getTypes().get(0).getStruct_fields().stream()
+                .map(TStructField::getName).toList());
     }
 
     @Test

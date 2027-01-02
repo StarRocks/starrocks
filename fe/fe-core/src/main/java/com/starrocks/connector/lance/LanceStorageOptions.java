@@ -14,13 +14,16 @@
 
 package com.starrocks.connector.lance;
 
+import com.starrocks.connector.HdfsEnvironment;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.CloudConfigurationFactory;
 import com.starrocks.credential.CloudType;
 import com.starrocks.thrift.TCloudConfiguration;
+import org.apache.hadoop.conf.Configuration;
 
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -187,5 +190,73 @@ final class LanceStorageOptions {
             options.put("azure_storage_tenant_id", path[1]);
             options.put("azure_storage_client_secret", secret);
         }
+    }
+
+    static Configuration buildHadoopConfiguration(String warehouse, CloudConfiguration configuration) {
+        Configuration conf = new HdfsEnvironment(configuration).getConfiguration();
+        if (configuration.getCloudType() != CloudType.AZURE) {
+            return conf;
+        }
+
+        // Use the same account, credential precedence and SAS normalization as the dataset reader.
+        Map<String, String> options = from(warehouse, configuration);
+        URI uri = URI.create(warehouse);
+        boolean abfs = "abfs".equals(uri.getScheme()) || "abfss".equals(uri.getScheme());
+        String host = uri.getHost();
+        String key = options.get("azure_storage_account_key");
+        String sas = options.get("azure_storage_sas_key");
+        if (key != null) {
+            if (abfs) {
+                conf.set("fs.azure.account.auth.type." + host, "SharedKey");
+            }
+            conf.set("fs.azure.account.key." + host, key);
+        } else if (sas != null) {
+            if (abfs) {
+                conf.set("fs.azure.account.auth.type." + host, "SAS");
+                conf.set("fs.azure.sas.fixed.token." + host, sas);
+            } else {
+                conf.set("fs.azure.sas." + uri.getUserInfo() + "." + host, sas);
+            }
+        } else if (conf.get("azure.blob.oauth2_client_id") != null) {
+            // Native Blob OAuth needs an ABFS provider. ADLS2 already configures its own provider.
+            String dfsHost = options.get("azure_storage_account_name") + ".dfs.core.windows.net";
+            conf.set("fs.azure.account.auth.type." + dfsHost, "OAuth");
+            conf.set("fs.azure.account.oauth2.client.id." + dfsHost, options.get("azure_storage_client_id"));
+            if (options.containsKey("azure_storage_client_secret")) {
+                conf.set("fs.azure.account.oauth.provider.type." + dfsHost,
+                        "org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider");
+                conf.set("fs.azure.account.oauth2.client.secret." + dfsHost, options.get("azure_storage_client_secret"));
+                conf.set("fs.azure.account.oauth2.client.endpoint." + dfsHost,
+                        "https://login.microsoftonline.com/" + options.get("azure_storage_tenant_id") + "/oauth2/token");
+            } else {
+                conf.set("fs.azure.account.oauth.provider.type." + dfsHost,
+                        "org.apache.hadoop.fs.azurebfs.oauth2.MsiTokenProvider");
+            }
+        }
+        return conf;
+    }
+
+    static URI toHadoopListingUri(URI locationUri, Configuration conf) throws URISyntaxException {
+        String scheme = locationUri.getScheme();
+        String host = locationUri.getHost();
+        if (scheme == null || !("wasb".equalsIgnoreCase(scheme) || "wasbs".equalsIgnoreCase(scheme))
+                || host == null || !host.endsWith(".blob.core.windows.net")) {
+            return locationUri;
+        }
+        String container = locationUri.getUserInfo();
+        boolean hasWasbCred = conf.get("fs.azure.account.key." + host) != null
+                || (container != null && !container.isEmpty()
+                && conf.get("fs.azure.sas." + container + "." + host) != null);
+        if (hasWasbCred) {
+            return locationUri;
+        }
+        String account = host.substring(0, host.indexOf('.'));
+        String dfsHost = account + ".dfs.core.windows.net";
+        if (!"OAuth".equals(conf.get("fs.azure.account.auth.type." + dfsHost))) {
+            return locationUri;
+        }
+        String abfsScheme = "wasbs".equalsIgnoreCase(scheme) ? "abfss" : "abfs";
+        return new URI(abfsScheme, locationUri.getUserInfo(), dfsHost, locationUri.getPort(),
+                locationUri.getPath(), null, null);
     }
 }
