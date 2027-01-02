@@ -306,11 +306,7 @@ static Status _create_type_descriptor_by_orc(const TypeDescriptor& origin_type, 
             result->field_names.emplace_back(origin_type.field_names[index]);
             TypeDescriptor& sub_field_type = result->children.emplace_back();
             if (mapping->get_orc_type_child_mapping(index).orc_type == nullptr) {
-<<<<<<< HEAD
                 // missing from the file, read as NULL with the table type
-=======
-                // missing from the file, read as its default with the table type
->>>>>>> 209630d ([BugFix] Fix Iceberg read follow-ups: unknown transforms in SHOW CREATE, TIME/TIMESTAMPTZ defaults, missing struct subfields, filters on default columns (#81311))
                 sub_field_type = origin_type.children.at(index);
                 continue;
             }

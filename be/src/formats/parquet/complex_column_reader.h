@@ -129,25 +129,16 @@ private:
 
 class StructColumnReader final : public ColumnReader {
 public:
-<<<<<<< HEAD
-    explicit StructColumnReader(const ParquetField* parquet_field,
-                                std::map<std::string, std::unique_ptr<ColumnReader>>&& child_readers)
-            : ColumnReader(parquet_field), _child_readers(std::move(child_readers)) {}
-=======
-    // default_columns: one-row columns with the initial-default of subfields the file lacks (absent = NULL).
     // level_source_reader: when no used subfield is in the file, a reader of an unused stored subfield of type
     // level_source_type (which the reader points to), read only for the struct's levels.
     explicit StructColumnReader(const ParquetField* parquet_field,
                                 std::map<std::string, std::unique_ptr<ColumnReader>>&& child_readers,
-                                std::map<std::string, ColumnPtr>&& default_columns = {},
                                 ColumnReaderPtr level_source_reader = nullptr,
                                 std::unique_ptr<TypeDescriptor> level_source_type = nullptr)
             : ColumnReader(parquet_field),
               _child_readers(std::move(child_readers)),
-              _default_columns(std::move(default_columns)),
               _level_source_type(std::move(level_source_type)),
               _level_source_reader(std::move(level_source_reader)) {}
->>>>>>> 209630d ([BugFix] Fix Iceberg read follow-ups: unknown transforms in SHOW CREATE, TIME/TIMESTAMPTZ defaults, missing struct subfields, filters on default columns (#81311))
     ~StructColumnReader() override = default;
 
     Status prepare() override {
@@ -160,9 +151,6 @@ public:
                 RETURN_IF_ERROR(child.second->prepare());
             }
         }
-        if (_level_source_reader != nullptr) {
-            RETURN_IF_ERROR(_level_source_reader->prepare());
-        }
 
         for (const auto& pair : _child_readers) {
             if (pair.second != nullptr) {
@@ -170,15 +158,11 @@ public:
                 return Status::OK();
             }
         }
-<<<<<<< HEAD
-=======
-        if (_def_rep_level_child_reader == nullptr && _level_source_reader != nullptr) {
+
+        if (_level_source_reader != nullptr) {
             _def_rep_level_child_reader = &_level_source_reader;
+            return _level_source_reader->prepare();
         }
-        if (_def_rep_level_child_reader != nullptr) {
-            return Status::OK();
-        }
->>>>>>> 209630d ([BugFix] Fix Iceberg read follow-ups: unknown transforms in SHOW CREATE, TIME/TIMESTAMPTZ defaults, missing struct subfields, filters on default columns (#81311))
 
         return Status::InternalError("No existed parquet subfield column reader in StructColumn");
     }
@@ -203,6 +187,9 @@ public:
                 pair.second->get_levels(def_levels, rep_levels, num_levels);
                 return;
             }
+        }
+        if (_level_source_reader != nullptr) {
+            _level_source_reader->get_levels(def_levels, rep_levels, num_levels);
         }
     }
 
@@ -285,15 +272,10 @@ private:
 
     // _children_readers order is the same as TypeDescriptor children order.
     std::map<std::string, ColumnReaderPtr> _child_readers;
-<<<<<<< HEAD
-    // First non-nullptr child ColumnReader, used to get def & rep levels
-=======
-    std::map<std::string, ColumnPtr> _default_columns;
     // _level_source_reader keeps a pointer to _level_source_type, so the type is declared first.
     std::unique_ptr<TypeDescriptor> _level_source_type;
     ColumnReaderPtr _level_source_reader;
-    // Child ColumnReader whose levels give this struct's def & rep levels, picked in prepare().
->>>>>>> 209630d ([BugFix] Fix Iceberg read follow-ups: unknown transforms in SHOW CREATE, TIME/TIMESTAMPTZ defaults, missing struct subfields, filters on default columns (#81311))
+    // First non-nullptr child ColumnReader (else the level source), used to get def & rep levels
     const std::unique_ptr<ColumnReader>* _def_rep_level_child_reader = nullptr;
 };
 
