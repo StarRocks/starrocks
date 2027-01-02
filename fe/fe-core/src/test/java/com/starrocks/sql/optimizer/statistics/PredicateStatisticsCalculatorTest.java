@@ -76,6 +76,29 @@ public class PredicateStatisticsCalculatorTest {
     }
 
     @Test
+    public void testComparisonOfConstants() {
+        ColumnRefOperator column = new ColumnRefOperator(0, IntegerType.INT, "a", true);
+        Statistics statistics = Statistics.builder().setOutputRowCount(1000)
+                .addColumnStatistic(column, new ColumnStatistic(0, 100, 0, 4, 100)).build();
+        ConstantOperator nullBool = ConstantOperator.createNull(BooleanType.BOOLEAN);
+        assertRows(1000, BinaryType.EQ, ConstantOperator.FALSE, ConstantOperator.FALSE, statistics);
+        assertRows(0, BinaryType.EQ, ConstantOperator.FALSE, ConstantOperator.TRUE, statistics);
+        assertRows(1000, BinaryType.EQ_FOR_NULL, nullBool, nullBool, statistics);
+        assertRows(0, BinaryType.EQ_FOR_NULL, nullBool, ConstantOperator.TRUE, statistics);
+        assertRows(0, BinaryType.GE, nullBool, nullBool, statistics);
+        assertRows(1000, BinaryType.LT, ConstantOperator.createInt(1), ConstantOperator.createInt(2), statistics);
+        // different types: not compared, estimated like an unknown predicate
+        assertRows(250, BinaryType.NE, ConstantOperator.createDouble(1), ConstantOperator.createVarchar(""), statistics);
+    }
+
+    private static void assertRows(double expected, BinaryType type, ConstantOperator left, ConstantOperator right,
+                                   Statistics statistics) {
+        double rows = Statistics.buildFrom(statistics).setOutputRowCount(expected).build().getOutputRowCount();
+        Assertions.assertEquals(rows, PredicateStatisticsCalculator.statisticsCalculate(
+                new BinaryPredicateOperator(type, left, right), statistics).getOutputRowCount(), 0.001);
+    }
+
+    @Test
     public void testDateBinaryPredicate() {
         Statistics.Builder builder = Statistics.builder();
         builder.setOutputRowCount(1000);

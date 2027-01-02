@@ -33,6 +33,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 public class JoinTest extends PlanTestBase {
 
     @Test
@@ -3757,5 +3759,18 @@ public class JoinTest extends PlanTestBase {
                 "  |  \n" +
                 "  0:OlapScanNode\n" +
                 "     TABLE: t0");
+    }
+
+    // The CASE is simplified to a comparison of two constants after the predicate reaches the join
+    @Test
+    public void testConstantComparisonAboveJoin() throws Exception {
+        for (String predicate : List.of("((case when t0.v1 = t1.v5 then 'x' else 'y' end) = 'q') = false",
+                "((case when t0.v1 = t1.v5 then 'x' else 'y' end) is null) = false")) {
+            for (String join : List.of("join", "left join")) {
+                String plan = getFragmentPlan("select t0.v2, t1.v6 from t0 " + join + " t1 on t0.v3 = t1.v4 where "
+                        + predicate);
+                assertContains(plan, "HASH JOIN");
+            }
+        }
     }
 }
