@@ -14,6 +14,8 @@
 
 #include "storage/row_store_encoder_simple.h"
 
+#include <algorithm>
+
 #include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
@@ -78,6 +80,13 @@ Status RowStoreEncoderSimple::encode_columns_to_full_row_column(const Schema& sc
                 char value_buff[size];
                 columns[j]->serialize(i, (uint8_t*)value_buff);
                 buff.append(reinterpret_cast<const char*>(value_buff), size);
+                if (schema.field(idx)->type()->type() == TYPE_CHAR) {
+                    // An older BE reads a char(n) value up to the next '\x00', also past the end of its cell, and it
+                    // skips the null flag in a NOT NULL column too, which has none. The value may come without its
+                    // padding: two '\x00' end it in the cell for both kinds of column, even when it is empty.
+                    buff.append(2, '\0');
+                    size += 2;
+                }
                 offsets.emplace_back(size);
             }
         }
@@ -152,9 +161,12 @@ Status RowStoreEncoderSimple::decode_columns_from_full_row_column(const Schema& 
             // char(n) need strip trailing '\x00'
             auto t = schema.field(j)->type()->type();
             if (t == TYPE_CHAR) {
-                // slice : 0x0 (column separator) + col length (4) + char(n) value
-                auto char_start = s.data + 1 + 4;
-                Slice slice(char_start, strnlen(char_start, col_length));
+                // slice : null flag (1, only in a nullable column) + value length (4) + char(n) value
+                // A cell of an older version has no '\x00' after a value that is as wide as the column. The next cell
+                // follows directly: do not read on into it.
+                const int32_t header_size = (dest_column->is_nullable() ? 1 : 0) + 4;
+                auto char_start = s.data + header_size;
+                Slice slice(char_start, strnlen(char_start, std::max(col_length - header_size, 0)));
                 dest_column->append_datum(slice);
             } else if (t == TYPE_HLL) {
                 ObjectColumn<HyperLogLog>* object_column = down_cast<ObjectColumn<HyperLogLog>*>(dest_column);
