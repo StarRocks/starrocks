@@ -200,7 +200,9 @@ public class KafkaRoutineLoadStartOffsetTest {
         Map<Integer, Long> offsets = Maps.newHashMap();
         List<RoutineLoadTaskInfo> tasks = Deencapsulation.getField(mgr.getJob(JOB_ID), "routineLoadTaskInfoList");
         for (RoutineLoadTaskInfo task : tasks) {
-            offsets.putAll(((KafkaTaskInfo) task).getPartitionIdToOffset());
+            // branch-4.1 has no getter for the offsets a Kafka task starts at
+            Map<Integer, Long> taskStart = Deencapsulation.getField(task, "partitionIdToOffset");
+            offsets.putAll(taskStart);
         }
         return offsets;
     }

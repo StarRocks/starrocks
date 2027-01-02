@@ -70,15 +70,7 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.Load;
 import com.starrocks.metric.RoutineLoadLagTimeMetricMgr;
-<<<<<<< HEAD
-=======
 import com.starrocks.persist.AlterRoutineLoadJobOperationLog;
-import com.starrocks.persist.image.ProtoLists;
-import com.starrocks.persist.image.ProtoMaps;
-import com.starrocks.persist.proto.KafkaPartitionOffsetsPB;
-import com.starrocks.persist.proto.KafkaRoutineLoadJobPB;
-import com.starrocks.persist.proto.RoutineLoadJobPB;
->>>>>>> 64d9887 ([BugFix] Persist the start offsets of Kafka routine load partitions (#89330))
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;

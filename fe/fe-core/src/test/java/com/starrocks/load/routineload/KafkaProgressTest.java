@@ -15,16 +15,10 @@
 package com.starrocks.load.routineload;
 
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 import com.starrocks.common.Pair;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-<<<<<<< HEAD
-import java.util.ArrayList;
-=======
-import java.util.Arrays;
->>>>>>> 64d9887 ([BugFix] Persist the start offsets of Kafka routine load partitions (#89330))
 import java.util.List;
 import java.util.Map;
 

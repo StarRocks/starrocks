@@ -1991,20 +1991,8 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
         writeLock();
         try {
-<<<<<<< HEAD
-=======
-            // A RESUME since the caller checked the state may have created tasks already, which would keep what this
-            // ALTER changes, such as the execution mode, while SHOW reports the new values.
-            if (state != JobState.PAUSED) {
-                throw new DdlException("Only supports modification of PAUSED jobs");
-            }
-            if (jobProperties != null) {
-                // under the lock, so that another ALTER cannot change the execution mode after the check
-                checkAgainstExecutionMode(jobProperties);
-            }
             final RoutineLoadDataSourceProperties completedProperties =
                     dataSourceProperties == null ? null : completeDataSourceProperties(dataSourceProperties);
->>>>>>> 64d9887 ([BugFix] Persist the start offsets of Kafka routine load partitions (#89330))
             AlterRoutineLoadJobOperationLog log = new AlterRoutineLoadJobOperationLog(id,
                     jobProperties, completedProperties, originStatement);
             GlobalStateMgr.getCurrentState().getEditLog().logAlterRoutineLoadJob(log,
