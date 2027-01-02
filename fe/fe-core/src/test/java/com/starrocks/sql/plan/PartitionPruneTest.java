@@ -1562,4 +1562,33 @@ public class PartitionPruneTest extends PlanTestBase {
         FeConstants.runningUnitTest = true;
 
     }
+
+    @Test
+    public void testMinMaxConstantWithNullRangePartition() throws Exception {
+        UtFrameUtils.mockDML();
+        starRocksAssert.withTable("CREATE TABLE t_range_minmax_null (dt date NULL, id int NULL)\n" +
+                "DUPLICATE KEY(dt)\n" +
+                "PARTITION BY RANGE(dt) (\n" +
+                "    PARTITION pnull VALUES [('0000-01-01'), ('0000-01-02')),\n" +
+                "    PARTITION p20250429 VALUES [('2025-04-29'), ('2025-04-30'))\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(id) BUCKETS 1\n" +
+                "PROPERTIES ('replication_num' = '1');");
+        starRocksAssert.getCtx().executeSql("insert into t_range_minmax_null values(null, 1), ('2025-04-29', 1)");
+        FeConstants.runningUnitTest = false;
+        try {
+            // the rows with NULL are in the partition of 0000-01-01
+            for (String sql : new String[] {"select min(dt) from t_range_minmax_null",
+                    "select min(dt), max(dt) from t_range_minmax_null"}) {
+                String plan = getFragmentPlan(sql);
+                assertContains(plan, "TABLE: t_range_minmax_null", "partitions=2/2");
+                assertNotContains(plan, "constant exprs");
+            }
+            starRocksAssert.query("select max(dt) from t_range_minmax_null")
+                    .explainContains("     constant exprs: \n         '2025-04-29'\n");
+        } finally {
+            FeConstants.runningUnitTest = true;
+            starRocksAssert.dropTable("t_range_minmax_null");
+        }
+    }
 }
