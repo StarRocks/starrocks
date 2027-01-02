@@ -125,9 +125,16 @@ private:
 
 class StructColumnReader final : public ColumnReader {
 public:
+    // level_source_reader: when no used subfield is in the file, a reader of an unused stored subfield of type
+    // level_source_type (which the reader points to), read only for the struct's levels.
     explicit StructColumnReader(const ParquetField* parquet_field,
-                                std::map<std::string, std::unique_ptr<ColumnReader>>&& child_readers)
-            : ColumnReader(parquet_field), _child_readers(std::move(child_readers)) {}
+                                std::map<std::string, std::unique_ptr<ColumnReader>>&& child_readers,
+                                ColumnReaderPtr level_source_reader = nullptr,
+                                std::unique_ptr<TypeDescriptor> level_source_type = nullptr)
+            : ColumnReader(parquet_field),
+              _child_readers(std::move(child_readers)),
+              _level_source_type(std::move(level_source_type)),
+              _level_source_reader(std::move(level_source_reader)) {}
     ~StructColumnReader() override = default;
 
     Status prepare() override {
@@ -146,6 +153,11 @@ public:
                 _def_rep_level_child_reader = &(pair.second);
                 return Status::OK();
             }
+        }
+
+        if (_level_source_reader != nullptr) {
+            _def_rep_level_child_reader = &_level_source_reader;
+            return _level_source_reader->prepare();
         }
 
         return Status::InternalError("No existed parquet subfield column reader in StructColumn");
@@ -172,6 +184,9 @@ public:
                 return;
             }
         }
+        if (_level_source_reader != nullptr) {
+            _level_source_reader->get_levels(def_levels, rep_levels, num_levels);
+        }
     }
 
     void set_need_parse_levels(bool need_parse_levels) override {
@@ -179,6 +194,9 @@ public:
             if (pair.second != nullptr) {
                 pair.second->set_need_parse_levels(need_parse_levels);
             }
+        }
+        if (_level_source_reader != nullptr) {
+            _level_source_reader->set_need_parse_levels(need_parse_levels);
         }
     }
 
@@ -204,6 +222,9 @@ public:
                 pair.second->collect_column_io_range(ranges, end_offset, types, active);
             }
         }
+        if (_level_source_reader != nullptr) {
+            _level_source_reader->collect_column_io_range(ranges, end_offset, types, active);
+        }
     }
 
     void select_offset_index(const SparseRange<uint64_t>& range, const uint64_t rg_first_row) override {
@@ -211,6 +232,9 @@ public:
             if (pair.second != nullptr) {
                 pair.second->select_offset_index(range, rg_first_row);
             }
+        }
+        if (_level_source_reader != nullptr) {
+            _level_source_reader->select_offset_index(range, rg_first_row);
         }
     }
 
@@ -242,7 +266,10 @@ private:
 
     // _children_readers order is the same as TypeDescriptor children order.
     std::map<std::string, ColumnReaderPtr> _child_readers;
-    // First non-nullptr child ColumnReader, used to get def & rep levels
+    // _level_source_reader keeps a pointer to _level_source_type, so the type is declared first.
+    std::unique_ptr<TypeDescriptor> _level_source_type;
+    ColumnReaderPtr _level_source_reader;
+    // First non-nullptr child ColumnReader (else the level source), used to get def & rep levels
     const std::unique_ptr<ColumnReader>* _def_rep_level_child_reader = nullptr;
 };
 

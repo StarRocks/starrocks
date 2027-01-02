@@ -15,6 +15,7 @@
 #include "formats/parquet/complex_column_reader.h"
 
 #include "column/array_column.h"
+#include "column/column_helper.h"
 #include "column/map_column.h"
 #include "column/struct_column.h"
 #include "exprs/literal.h"
@@ -229,6 +230,14 @@ Status StructColumnReader::read_range(const Range<uint64_t>& range, const Filter
         } else {
             return Status::InternalError(strings::Substitute("there is no match subfield reader for $1", field_name));
         }
+    }
+
+    if (first_read && _level_source_reader != nullptr) {
+        // No used subfield is in the file: read the level source only for the row count and the struct's nulls.
+        ColumnPtr level_source_column = ColumnHelper::create_column(*_level_source_type, true);
+        RETURN_IF_ERROR(_level_source_reader->read_range(range, filter, level_source_column));
+        real_read = level_source_column->size();
+        first_read = false;
     }
 
     if (UNLIKELY(first_read)) {

@@ -14,6 +14,8 @@
 
 #include "formats/parquet/column_reader_factory.h"
 
+#include <algorithm>
+
 #include "formats/parquet/complex_column_reader.h"
 #include "formats/parquet/scalar_column_reader.h"
 #include "formats/parquet/schema.h"
@@ -23,6 +25,62 @@
 namespace starrocks::parquet {
 
 DEFINE_FAIL_POINT(parquet_reader_returns_global_dict_not_match_status);
+
+const ParquetField* ColumnReaderFactory::find_struct_level_source(const ParquetField& field) {
+    // Its values are read and dropped, so prefer the cheapest to read: a fixed-width scalar, then a byte array, then a
+    // struct, and a list or map (one value per element, not per row) last.
+    auto cost = [](const ParquetField& child) {
+        switch (child.type) {
+        case ColumnType::SCALAR:
+            return child.physical_type == tparquet::Type::BYTE_ARRAY ||
+                                   child.physical_type == tparquet::Type::FIXED_LEN_BYTE_ARRAY
+                           ? 1
+                           : 0;
+        case ColumnType::STRUCT:
+            return 2;
+        default:
+            return 3;
+        }
+    };
+    auto it = std::min_element(field.children.begin(), field.children.end(),
+                               [&](const auto& lhs, const auto& rhs) { return cost(lhs) < cost(rhs); });
+    return it == field.children.end() ? nullptr : &*it;
+}
+
+// The type a level source is read as: a scalar as its physical type, without any conversion; a list, map or struct
+// down to a single leaf, so that only that leaf's column is read.
+static TypeDescriptor level_source_read_type(const ParquetField& field) {
+    switch (field.type) {
+    case ColumnType::ARRAY:
+        return TypeDescriptor::create_array_type(level_source_read_type(field.children[0]));
+    case ColumnType::MAP:
+        // An unknown value type is not read, see ColumnReaderFactory::create.
+        return TypeDescriptor::create_map_type(level_source_read_type(field.children[0]), TYPE_UNKNOWN_DESC);
+    case ColumnType::STRUCT: {
+        const ParquetField* child = ColumnReaderFactory::find_struct_level_source(field);
+        DCHECK(child != nullptr);
+        return TypeDescriptor::create_struct_type({child->name}, {level_source_read_type(*child)});
+    }
+    default:
+        break;
+    }
+    switch (field.physical_type) {
+    case tparquet::Type::BOOLEAN:
+        return TypeDescriptor(TYPE_BOOLEAN);
+    case tparquet::Type::INT32:
+        return TypeDescriptor(TYPE_INT);
+    case tparquet::Type::INT64:
+        return TypeDescriptor(TYPE_BIGINT);
+    case tparquet::Type::INT96:
+        return TypeDescriptor(TYPE_DATETIME);
+    case tparquet::Type::FLOAT:
+        return TypeDescriptor(TYPE_FLOAT);
+    case tparquet::Type::DOUBLE:
+        return TypeDescriptor(TYPE_DOUBLE);
+    default:
+        return TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
+    }
+}
 
 StatusOr<ColumnReaderPtr> ColumnReaderFactory::create(const ColumnReaderOptions& opts, const ParquetField* field,
                                                       const TypeDescriptor& col_type) {
@@ -150,9 +208,18 @@ StatusOr<ColumnReaderPtr> ColumnReaderFactory::create(const ColumnReaderOptions&
         // maybe struct subfield ColumnReader is null
         if (_has_valid_subfield_column_reader(children_readers)) {
             return std::make_unique<StructColumnReader>(field, std::move(children_readers));
-        } else {
+        }
+        const ParquetField* level_source_field = find_struct_level_source(*field);
+        if (level_source_field == nullptr) {
             return nullptr;
         }
+        // All used subfields were added after the file was written: keep the struct's nulls, the subfields read NULL.
+        // Readers keep a pointer to their type, so it lives in the struct reader.
+        auto level_source_type = std::make_unique<TypeDescriptor>(level_source_read_type(*level_source_field));
+        ASSIGN_OR_RETURN(ColumnReaderPtr level_source,
+                         ColumnReaderFactory::create(opts, level_source_field, *level_source_type));
+        return std::make_unique<StructColumnReader>(field, std::move(children_readers), std::move(level_source),
+                                                    std::move(level_source_type));
     } else {
         return std::make_unique<ScalarColumnReader>(field, &opts.row_group_meta->columns[field->physical_column_index],
                                                     &col_type, opts);

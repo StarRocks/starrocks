@@ -198,6 +198,67 @@ TEST_F(IcebergSchemaEvolutionTest, TestStructAddSubfield) {
     EXPECT_EQ("[1, {a:2,b:3,c:4,d:NULL}]", chunk->debug_row(0));
 }
 
+TEST_F(IcebergSchemaEvolutionTest, TestStructOnlyMissingSubfield) {
+    // Only a subfield the file lacks is used: an unused stored subfield gives the struct's levels, so the struct is
+    // not NULL and only the subfield reads NULL.
+    auto file = _create_file(add_struct_subfield_file_path);
+    auto file_reader = std::make_shared<FileReader>(config::vector_chunk_size, file.get(),
+                                                    std::filesystem::file_size(add_struct_subfield_file_path));
+
+    // --------------init context---------------
+    auto ctx = _create_scan_context();
+    TIcebergSchema schema = TIcebergSchema{};
+
+    TIcebergSchemaField field_id{};
+    field_id.__set_field_id(1);
+    field_id.__set_name("id");
+
+    TIcebergSchemaField field_col{};
+    field_col.__set_field_id(2);
+    field_col.__set_name("col");
+
+    TIcebergSchemaField field_col_d{};
+    field_col_d.__set_field_id(6);
+    field_col_d.__set_name("d");
+
+    std::vector<TIcebergSchemaField> subfields{field_col_d};
+    field_col.__set_children(subfields);
+
+    std::vector<TIcebergSchemaField> fields{field_id, field_col};
+    schema.__set_fields(fields);
+    ctx->lake_schema = &schema;
+
+    TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+
+    TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
+    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.field_names.emplace_back("d");
+
+    Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
+
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    ctx->slot_descs = tuple_desc->slots();
+    ctx->scan_range = _create_scan_range(add_struct_subfield_file_path);
+    // --------------finish init context---------------
+
+    Status status = file_reader->init(ctx);
+    if (!status.ok()) {
+        std::cout << status.message() << std::endl;
+    }
+    ASSERT_TRUE(status.ok());
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnHelper::create_column(id, true), chunk->num_columns());
+    chunk->append_column(ColumnHelper::create_column(col, true), chunk->num_columns());
+
+    status = file_reader->get_next(&chunk);
+    ASSERT_TRUE(status.ok());
+    ASSERT_EQ(1, chunk->num_rows());
+
+    EXPECT_EQ("[1, {d:NULL}]", chunk->debug_row(0));
+}
+
 TEST_F(IcebergSchemaEvolutionTest, TestStructEvolutionPadNull) {
     auto file = _create_file(add_struct_subfield_file_path);
     auto file_reader = std::make_shared<FileReader>(config::vector_chunk_size, file.get(),
@@ -266,7 +327,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestStructEvolutionPadNull) {
     ASSERT_TRUE(status.ok());
     ASSERT_EQ(1, chunk->num_rows());
 
-    EXPECT_EQ("[NULL]", chunk->debug_row(0));
+    // col is stored and not null; only its subfield d was added later, so just d reads NULL.
+    EXPECT_EQ("[{d:NULL}]", chunk->debug_row(0));
 }
 
 TEST_F(IcebergSchemaEvolutionTest, TestStructDropSubfield) {
@@ -970,7 +1032,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestWithoutSubfield) {
         ASSERT_TRUE(status.ok());
         ASSERT_EQ(1, chunk->num_rows());
 
-        EXPECT_EQ("[1, NULL]", chunk->debug_row(0));
+        // The struct is stored and not null; only its subfield was added later, so just the subfield reads NULL.
+        EXPECT_EQ("[1, {not_existed:NULL}]", chunk->debug_row(0));
     }
 
     // has no valid column
@@ -1025,7 +1088,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestWithoutSubfield) {
         status = file_reader->get_next(&chunk);
         ASSERT_TRUE(status.ok());
         ASSERT_EQ(1, chunk->num_rows());
-        EXPECT_EQ("[NULL]", chunk->debug_row(0));
+        // The struct is stored and not null; only its subfield was added later, so just the subfield reads NULL.
+        EXPECT_EQ("[{not_existed:NULL}]", chunk->debug_row(0));
     }
 }
 
@@ -1193,7 +1257,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
         ASSERT_TRUE(status.ok());
         ASSERT_EQ(1, chunk->num_rows());
 
-        EXPECT_EQ("[1, {age:10,detail:NULL}]", chunk->debug_row(0));
+        // detail is stored and not null; only its subfield was added later.
+        EXPECT_EQ("[1, {age:10,detail:{not_existed:NULL}}]", chunk->debug_row(0));
     }
     {
         auto file = _create_file(struct_map_array_file_path);
@@ -1269,7 +1334,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
         ASSERT_TRUE(status.ok());
         ASSERT_EQ(1, chunk->num_rows());
 
-        EXPECT_EQ("[1, {1:NULL}]", chunk->debug_row(0));
+        // The map value is stored and not null; only its subfield was added later.
+        EXPECT_EQ("[1, {1:{not_existed:NULL}}]", chunk->debug_row(0));
     }
 
     // test with hive
@@ -1361,6 +1427,76 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
         ASSERT_EQ(1, chunk->num_rows());
 
         EXPECT_EQ("[1, NULL]", chunk->debug_row(0));
+    }
+}
+
+TEST_F(IcebergSchemaEvolutionTest, TestArrayStructOnlyMissingSubfieldWithListSibling) {
+    // The element struct's stored subfields hold only lists and the only used subfield was added after the file was
+    // written: a list still gives the element levels, so the array keeps its rows and the subfield reads NULL.
+    // Files (written by pyarrow, field ids as in the comments):
+    //   required int32 id = 1;
+    //   optional group arr (LIST) = 2 { repeated group list { optional group element = 3 {
+    //     optional group items (LIST) = 4 { repeated group list { optional int32 element = 5; } } } } }
+    //   with rows (1, [{[1,2]}, {[3]}]), (2, []), (3, NULL), (4, [NULL, {NULL}, {[]}]);
+    // and the same with `items` wrapped in `optional group s = 7`, so the list is reached only through a struct.
+    for (const std::string file_name : {"array_struct_only_list_subfield", "array_struct_only_nested_list_subfield"}) {
+        SCOPED_TRACE(file_name);
+        const std::string file_path =
+                "./be/test/formats/parquet/test_data/iceberg_schema_evolution/" + file_name + ".parquet";
+        auto file = _create_file(file_path);
+        auto file_reader = std::make_shared<FileReader>(config::vector_chunk_size, file.get(),
+                                                        std::filesystem::file_size(file_path));
+
+        // --------------init context---------------
+        auto ctx = _create_scan_context();
+        TIcebergSchema schema = TIcebergSchema{};
+
+        TIcebergSchemaField field_id{};
+        field_id.__set_field_id(1);
+        field_id.__set_name("id");
+
+        TIcebergSchemaField field_b{};
+        field_b.__set_field_id(6);
+        field_b.__set_name("b");
+
+        TIcebergSchemaField field_element{};
+        field_element.__set_field_id(3);
+        field_element.__set_name("element");
+        field_element.__set_children({field_b});
+
+        TIcebergSchemaField field_arr{};
+        field_arr.__set_field_id(2);
+        field_arr.__set_name("arr");
+        field_arr.__set_children({field_element});
+
+        schema.__set_fields({field_id, field_arr});
+        ctx->lake_schema = &schema;
+
+        TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
+        TypeDescriptor element = TypeDescriptor::create_struct_type({"b"}, {TypeDescriptor(LogicalType::TYPE_INT)});
+        TypeDescriptor arr = TypeDescriptor::create_array_type(element);
+
+        Utils::SlotDesc slot_descs[] = {{"id", id}, {"arr", arr}, {""}};
+
+        TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+        ctx->slot_descs = tuple_desc->slots();
+        ctx->scan_range = _create_scan_range(file_path);
+        // --------------finish init context---------------
+
+        ASSERT_OK(file_reader->init(ctx));
+
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(ColumnHelper::create_column(id, true), chunk->num_columns());
+        chunk->append_column(ColumnHelper::create_column(arr, true), chunk->num_columns());
+
+        ASSERT_OK(file_reader->get_next(&chunk));
+        ASSERT_EQ(4, chunk->num_rows());
+
+        EXPECT_EQ("[1, [{b:NULL},{b:NULL}]]", chunk->debug_row(0));
+        EXPECT_EQ("[2, []]", chunk->debug_row(1));
+        EXPECT_EQ("[3, NULL]", chunk->debug_row(2));
+        EXPECT_EQ("[4, [NULL,{b:NULL},{b:NULL}]]", chunk->debug_row(3));
     }
 }
 
