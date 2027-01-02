@@ -65,10 +65,8 @@ public class MaterializedViewAggRollupTest extends MaterializedViewTestBase {
                 for (String query : queries) {
                     sql(query).contains("mv0");
                     String thrift = getThriftPlan(query);
-                    if (!query.contains("array_agg_distinct")) {
-                        // count/sum(distinct) roll up through array_unique_agg(ARRAY<DECIMAL128(-1, -1)>).
-                        Assertions.assertTrue(thrift.contains("function_name:array_unique_agg"), thrift);
-                    }
+                    // All of them roll up through array_unique_agg(ARRAY<DECIMAL128(-1, -1)>).
+                    Assertions.assertTrue(thrift.contains("function_name:array_unique_agg"), thrift);
                     // BE builds aggregate results from each function's ret_type and intermediate_type.
                     List<String> aggFns = getAggregateFunctionSignatures(thrift);
                     Assertions.assertFalse(aggFns.isEmpty(), thrift);
@@ -80,6 +78,30 @@ public class MaterializedViewAggRollupTest extends MaterializedViewTestBase {
         } finally {
             starRocksAssert.dropTable("t_rollup_decimal");
         }
+    }
+
+    @Test
+    public void testArrayAggDistinctRollup() {
+        String mvFormat = "CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as select LO_ORDERDATE, LO_CUSTKEY, %s as a " +
+                "from lineorder group by LO_ORDERDATE, LO_CUSTKEY";
+        String queryFormat = "select LO_ORDERDATE, %s from lineorder group by LO_ORDERDATE";
+
+        starRocksAssert.withMaterializedView(String.format(mvFormat, "array_agg_distinct(LO_REVENUE)"), () -> {
+            for (String agg : List.of("array_agg_distinct(LO_REVENUE)", "array_agg(distinct LO_REVENUE)",
+                    "array_length(array_agg_distinct(LO_REVENUE))")) {
+                // the MV column is an array: array_agg can't merge it
+                sql(String.format(queryFormat, agg)).contains("mv0").contains("array_unique_agg")
+                        .notContain("output: array_agg(");
+            }
+        });
+
+        // array_unique_agg does not keep the order
+        String orderedAgg = "array_agg(distinct LO_TAX order by LO_TAX desc)";
+        starRocksAssert.withMaterializedView(String.format(mvFormat, orderedAgg), () -> {
+            sql(String.format(queryFormat, orderedAgg)).nonMatch("mv0");
+            sql("select LO_ORDERDATE, LO_CUSTKEY, " + orderedAgg + " from lineorder group by LO_ORDERDATE, LO_CUSTKEY")
+                    .match("mv0");
+        });
     }
 
     private static List<String> getAggregateFunctionSignatures(String thrift) {
