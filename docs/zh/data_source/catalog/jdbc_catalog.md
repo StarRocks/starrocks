@@ -92,7 +92,7 @@ StarRocks 会缓存 JDBC 数据源的每张表的行数，以避免在查询规�
 以下示例创建了五个不同的 JDBC Catalog。
 
 ```SQL
--- PostgresSQL
+-- PostgreSQL
 CREATE EXTERNAL CATALOG jdbc0
 PROPERTIES
 (

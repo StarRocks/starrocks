@@ -91,7 +91,7 @@ StarRocks は JDBC データソースのテーブルごとの行数をキャッ�
 以下の例では、5 つの異なる JDBC catalog を作成します。
 
 ```SQL
--- PostgresSQL
+-- PostgreSQL
 CREATE EXTERNAL CATALOG jdbc0
 PROPERTIES
 (

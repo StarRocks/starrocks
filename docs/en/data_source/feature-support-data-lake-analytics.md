@@ -387,7 +387,7 @@ Currently, only Iceberg views created through StarRocks are supported. Starting 
 | :------------- | :------------------- |
 | Metadata cache | v3.3+                |
 
-#### Data type correspondance
+#### Data type correspondence
 
 | MySQL             | StarRocks           | Supported Version(s) |
 | :---------------- | :------------------ | :------------------- |
@@ -414,7 +414,7 @@ Currently, only Iceberg views created through StarRocks are supported. Starting 
 
 ### PostgreSQL
 
-#### Data type correspondance
+#### Data type correspondence
 
 | PGSQL     | StarRocks           | Supported Version(s) |
 | :-------- | :------------------ | :------------------- |
