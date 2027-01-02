@@ -1,0 +1,6 @@
+-- name: test_reduce_cast_chain
+-- The inner cast of a cast chain must stay when it overflows to NULL and the outer one does not, and the reverse.
+create table t_cast_chain (id int, l largeint, d double) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t_cast_chain values (1, 5, 127.5), (2, 9223372036854775807, -128.5), (3, 9223372036854775808, -129), (4, -9223372036854775809, 3.7), (5, null, null);
+select id, cast(cast(l as bigint) as double) is null, cast(cast(l as bigint) as float) is null, cast(l as double) is null from t_cast_chain order by id;
+select id, cast(cast(d as bigint) as tinyint), cast(d as tinyint) from t_cast_chain order by id;
