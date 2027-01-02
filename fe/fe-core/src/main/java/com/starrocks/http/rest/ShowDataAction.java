@@ -48,17 +48,47 @@ import com.starrocks.http.BaseRequest;
 import com.starrocks.http.BaseResponse;
 import com.starrocks.http.IllegalArgException;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.OptionalLong;
 
 public class ShowDataAction extends RestBaseAction {
-    private static final Logger LOG = LogManager.getLogger(ShowDataAction.class);
+    private static final String PLAIN_TEXT_CONTENT_TYPE = "text/plain; charset=UTF-8";
+
+    private static final class LookupResult {
+        private enum Status {
+            FOUND,
+            DB_NOT_FOUND,
+            TABLE_NOT_FOUND
+        }
+
+        private static final LookupResult DB_NOT_FOUND = new LookupResult(Status.DB_NOT_FOUND, 0L);
+        private static final LookupResult TABLE_NOT_FOUND = new LookupResult(Status.TABLE_NOT_FOUND, 0L);
+
+        private final Status status;
+        private final long dataSize;
+
+        private LookupResult(Status status, long dataSize) {
+            this.status = status;
+            this.dataSize = dataSize;
+        }
+
+        private static LookupResult found(long dataSize) {
+            return new LookupResult(Status.FOUND, dataSize);
+        }
+
+        private static LookupResult dbNotFound() {
+            return DB_NOT_FOUND;
+        }
+
+        private static LookupResult tableNotFound() {
+            return TABLE_NOT_FOUND;
+        }
+    }
 
     public ShowDataAction(ActionController controller) {
         super(controller);
@@ -74,135 +104,159 @@ public class ShowDataAction extends RestBaseAction {
         return Config.enable_http_auth;
     }
 
-    private long getDataSizeOfTable(Database db, long tableId) {
+    private OptionalLong getDataSizeOfTable(Database db, long tableId) {
         Locker locker = new Locker();
         if (!locker.lockTableAndCheckDbExist(db, tableId, LockType.READ)) {
-            return -1L;
+            return OptionalLong.empty();
         }
         try {
             Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), tableId);
             if (table == null || !table.isNativeTableOrMaterializedView()) {
-                return 0L;
+                return OptionalLong.of(0L);
             }
-            return ((OlapTable) table).getDataSize();
+            return OptionalLong.of(((OlapTable) table).getDataSize());
         } finally {
             locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
         }
     }
 
-    private long getDataSizeOfTable(Database db, String tableName) {
-        long tableId;
+    private LookupResult getDataSizeOfTable(Database db, String tableName) {
         Locker locker = new Locker();
-        if (!locker.lockDatabaseAndCheckExist(db, LockType.INTENTION_SHARED)) {
-            return -1L;
-        }
-        try {
-            Table table = db.getTable(tableName);
-            if (table == null) {
-                return -1L;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            long tableId;
+            if (!locker.lockDatabaseAndCheckExist(db, LockType.READ)) {
+                return LookupResult.dbNotFound();
             }
-            tableId = table.getId();
-        } finally {
-            locker.unLockDatabase(db.getId(), LockType.INTENTION_SHARED);
-        }
+            try {
+                Table table = db.getTable(tableName);
+                if (table == null) {
+                    return LookupResult.tableNotFound();
+                }
+                if (!table.isNativeTableOrMaterializedView()) {
+                    return LookupResult.found(0L);
+                }
+                tableId = table.getId();
+            } finally {
+                locker.unLockDatabase(db.getId(), LockType.READ);
+            }
 
-        if (!locker.lockTableAndCheckDbExist(db, tableId, LockType.READ)) {
-            return -1L;
-        }
-        try {
-            Table lockedTable = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), tableId);
-            if (lockedTable == null || !lockedTable.getName().equals(tableName)) {
-                return -1L;
+            if (!locker.lockTableAndCheckDbExist(db, tableId, LockType.READ)) {
+                return LookupResult.dbNotFound();
             }
-            if (!lockedTable.isNativeTableOrMaterializedView()) {
-                return 0L;
+            try {
+                Table lockedTable = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), tableId);
+                if (lockedTable == null || !lockedTable.getName().equals(tableName)) {
+                    continue;
+                }
+                if (!lockedTable.isNativeTableOrMaterializedView()) {
+                    return LookupResult.found(0L);
+                }
+                return LookupResult.found(((OlapTable) lockedTable).getDataSize());
+            } finally {
+                locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
             }
-            return ((OlapTable) lockedTable).getDataSize();
-        } finally {
-            locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
         }
+        return LookupResult.tableNotFound();
     }
 
-    public long getDataSizeOfDatabase(Database db) {
-        long totalSize = 0;
+    private OptionalLong getDataSizeOfDatabaseIfExist(Database db) {
         List<Long> tableIds = new ArrayList<>();
         Locker locker = new Locker();
-        if (!locker.lockDatabaseAndCheckExist(db, LockType.INTENTION_SHARED)) {
-            return 0;
+        if (!locker.lockDatabaseAndCheckExist(db, LockType.READ)) {
+            return OptionalLong.empty();
         }
         try {
             db.getTables().forEach(x -> tableIds.add(x.getId()));
         } finally {
-            locker.unLockDatabase(db.getId(), LockType.INTENTION_SHARED);
+            locker.unLockDatabase(db.getId(), LockType.READ);
         }
+
+        long totalSize = 0L;
         for (long tableId : tableIds) {
-            long tableSize = getDataSizeOfTable(db, tableId);
-            if (tableSize < 0) {
-                return 0;
+            OptionalLong tableSize = getDataSizeOfTable(db, tableId);
+            if (tableSize.isEmpty()) {
+                return OptionalLong.empty();
             }
-            totalSize += tableSize;
+            totalSize += tableSize.getAsLong();
         }
-        return totalSize;
+        return OptionalLong.of(totalSize);
+    }
+
+    public long getDataSizeOfDatabase(Database db) {
+        return getDataSizeOfDatabaseIfExist(db).orElse(0L);
+    }
+
+    private void sendPlainTextResult(BaseRequest request, BaseResponse response,
+                                     HttpResponseStatus status, String content) {
+        response.setContentType(PLAIN_TEXT_CONTENT_TYPE);
+        response.getContent().append(content);
+        sendResult(request, response, status);
     }
 
     @Override
     protected void executeWithoutPassword(BaseRequest request, BaseResponse response) throws AccessDeniedException {
-        response.setContentType("text/plain; charset=UTF-8");
         requireOperateIfHttpAuthEnabled();
 
         String dbName = request.getSingleParameter("db");
-        if (Strings.isNullOrEmpty(dbName)) {
-            dbName = null;
-        }
+        dbName = Strings.isNullOrEmpty(dbName) ? null : Util.normalizeName(dbName);
         String tableName = request.getSingleParameter("table");
-        if (Strings.isNullOrEmpty(tableName)) {
-            tableName = null;
-        } else {
-            tableName = Util.normalizeName(tableName);
-        }
+        tableName = Strings.isNullOrEmpty(tableName) ? null : Util.normalizeName(tableName);
 
-        ConcurrentHashMap<String, Database> fullNameToDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getFullNameToDb();
-        long totalSize = 0;
+        LocalMetastore localMetastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        long totalSize = 0L;
         if (dbName != null) {
-            Database db = fullNameToDb.get(dbName);
+            Database db = localMetastore.getDb(dbName);
             if (db == null) {
-                response.getContent().append("database " + dbName + " not found.");
-                sendResult(request, response, HttpResponseStatus.NOT_FOUND);
+                sendPlainTextResult(request, response, HttpResponseStatus.NOT_FOUND,
+                        "database " + dbName + " not found.");
                 return;
             }
             if (tableName == null) {
-                totalSize = getDataSizeOfDatabase(db);
-            } else {
-                long tableSize = getDataSizeOfTable(db, tableName);
-                if (tableSize < 0) {
-                    response.getContent().append("table " + tableName + " not found.");
-                    sendResult(request, response, HttpResponseStatus.NOT_FOUND);
+                OptionalLong dbSize = getDataSizeOfDatabaseIfExist(db);
+                if (dbSize.isEmpty()) {
+                    sendPlainTextResult(request, response, HttpResponseStatus.NOT_FOUND,
+                            "database " + dbName + " not found.");
                     return;
                 }
-                totalSize = tableSize;
+                totalSize = dbSize.getAsLong();
+            } else {
+                LookupResult res = getDataSizeOfTable(db, tableName);
+                if (res.status == LookupResult.Status.DB_NOT_FOUND) {
+                    sendPlainTextResult(request, response, HttpResponseStatus.NOT_FOUND,
+                            "database " + dbName + " not found.");
+                    return;
+                }
+                if (res.status == LookupResult.Status.TABLE_NOT_FOUND) {
+                    sendPlainTextResult(request, response, HttpResponseStatus.NOT_FOUND,
+                            "table " + tableName + " not found.");
+                    return;
+                }
+                totalSize = res.dataSize;
             }
         } else {
             if (tableName == null) {
-                for (Database db : fullNameToDb.values()) {
+                for (Database db : localMetastore.getIdToDb().values()) {
                     totalSize += getDataSizeOfDatabase(db);
                 }
             } else {
                 boolean found = false;
-                for (Database db : fullNameToDb.values()) {
-                    long tableSize = getDataSizeOfTable(db, tableName);
-                    if (tableSize >= 0) {
+                for (Database db : localMetastore.getIdToDb().values()) {
+                    if (db.isSystemDatabase()) {
+                        continue;
+                    }
+                    LookupResult res = getDataSizeOfTable(db, tableName);
+                    if (res.status == LookupResult.Status.FOUND) {
                         found = true;
-                        totalSize += tableSize;
+                        totalSize += res.dataSize;
                     }
                 }
                 if (!found) {
-                    response.getContent().append("table " + tableName + " not found.");
-                    sendResult(request, response, HttpResponseStatus.NOT_FOUND);
+                    sendPlainTextResult(request, response, HttpResponseStatus.NOT_FOUND,
+                            "table " + tableName + " not found.");
                     return;
                 }
             }
         }
-        response.getContent().append(String.valueOf(totalSize));
-        sendResult(request, response);
+        sendPlainTextResult(request, response, HttpResponseStatus.OK, String.valueOf(totalSize));
     }
 }

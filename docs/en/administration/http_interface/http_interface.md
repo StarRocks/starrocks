@@ -40,7 +40,7 @@ To facilitate the maintenance of StarRocks clusters, StarRocks provides various 
 | GET                 | `/api/profile?query_id={}`                                      | Get profile information for the specified query ID. If the FE configuration item `authorization_enable_query_profile_access_check` is set to `true`, only the user who ran the query or a user with the SYSTEM-level OPERATE privilege can read it. |
 | GET                 | `/api/query_detail`                                             | Get query details. See [Query detail API](./query_detail.md).                                         |
 | GET                 | `/api/connection`                                               | |
-| GET                 | `/api/show_data?db={}&table={}`                                 | Query the size of the specified database or table (or all databases if omitted).                                      |
+| GET                 | `/api/show_data?db={}&table={}`                                 | Query the data size of a database or table. Both `db` and `table` are optional: omitting both queries all databases, and specifying only `table` sums matching user tables across all databases. Non-native tables and views return `0`. Returns HTTP `404` if the specified database or table does not exist. |
 | POST                | `/api/query_dump`                                               | Get query dump information, see [Query Dump](../../faq/Dump_query.md) for details.                                      |
 | GET                 | `/api/stop`                                                     | |
 | GET                 | `/image`                                                        | |
