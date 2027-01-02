@@ -1,0 +1,41 @@
+-- name: test_routine_load_start_offset_other_fe @multi_fe
+-- A job without offsets starts at the end of the topic, which the leader looks up once. A frontend that becomes the
+-- leader has to go on from there, also in the partitions that got no message since, so the other frontends must have
+-- the offset of every partition by the time the job runs. The topic gets no message during the case. SHOW ROUTINE LOAD
+-- and information_schema ask the leader, so a script compares their progress with the one the other frontend has.
+create database db_${uuid0};
+use db_${uuid0};
+
+create table t (
+    col_0 int not null,
+    col_1 double not null,
+    col_2 string not null,
+    col_3 date not null,
+    col_4 string not null
+) PRIMARY KEY(col_0) DISTRIBUTED BY HASH(col_0) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+
+CREATE ROUTINE LOAD rl_${uuid0} on t
+COLUMNS TERMINATED BY '|',
+COLUMNS (col_0, col_1, col_2, col_3, col_4)
+PROPERTIES (
+"format" = "csv"
+)
+FROM KAFKA (
+"kafka_broker_list" = "${broker_list}",
+"kafka_topic" = "topic-csv-file2"
+);
+
+LOOP {
+  PROPERTY: {"timeout": 60, "interval": 2, "desc": "wait until the job runs"}
+  result=select state from information_schema.routine_load_jobs where name = 'rl_${uuid0}';
+  CHECK: "RUNNING" in ${result}
+} END LOOP
+
+[UC]leader_progress=select progress from information_schema.routine_load_jobs where name = 'rl_${uuid0}';
+observer: sync;
+observer: ADMIN EXECUTE ON FRONTEND 'out.append((globalState.getRoutineLoadMgr().getJobByName("rl_${uuid0}")[0].getProgress().toJsonString() == /${leader_progress}/).toString())';
+
+CLEANUP {
+STOP ROUTINE LOAD FOR db_${uuid0}.rl_${uuid0};
+drop database if exists db_${uuid0} force;
+} END CLEANUP
