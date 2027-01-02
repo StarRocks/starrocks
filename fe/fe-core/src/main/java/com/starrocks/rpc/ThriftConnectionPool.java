@@ -81,6 +81,16 @@ public class ThriftConnectionPool<SERVER_CLIENT extends org.apache.thrift.TServi
     public static ThriftConnectionPool<FrontendService.Client> frontendPool =
             new ThriftConnectionPool<>("FrontendService", backendConfig, Config.thrift_rpc_timeout_ms,
                     frontendMaxIdleMs(Config.thrift_client_timeout_ms));
+    // A dead FE can black-hole the first connect, an in-flight read and a pooled socket's reopen.
+    // Bound each independently. TSocket.setTimeout would also extend the next connect timeout.
+    public static final ThriftConnectionPool<FrontendService.Client> BACKEND_STATUS_POOL =
+            new ThriftConnectionPool<>("FrontendService", backendConfig, 500,
+                    frontendMaxIdleMs(Config.thrift_client_timeout_ms)) {
+                @Override
+                protected void configureTimeout(TSocket socket, int timeoutMs) {
+                    socket.setSocketTimeout(Math.min(timeoutMs, 1500));
+                }
+            };
     public static ThriftConnectionPool<BackendService.Client> backendPool =
             new ThriftConnectionPool<>("BackendService", backendConfig, Config.thrift_rpc_timeout_ms);
     public static ThriftConnectionPool<TFileBrokerService.Client> brokerPool =
@@ -126,6 +136,10 @@ public class ThriftConnectionPool<SERVER_CLIENT extends org.apache.thrift.TServi
         return defaultTimeoutMs;
     }
 
+    protected void configureTimeout(TSocket socket, int timeoutMs) {
+        socket.setTimeout(timeoutMs);
+    }
+
     public boolean reopen(SERVER_CLIENT object, int timeoutMs) {
         boolean ok = true;
         object.getOutputProtocol().getTransport().close();
@@ -133,7 +147,7 @@ public class ThriftConnectionPool<SERVER_CLIENT extends org.apache.thrift.TServi
             object.getOutputProtocol().getTransport().open();
             // transport.open() doesn't set timeout, Maybe the timeoutMs change.
             TSocket socket = (TSocket) object.getOutputProtocol().getTransport();
-            socket.setTimeout(timeoutMs);
+            configureTimeout(socket, timeoutMs);
             ConfigurableTSocket.refreshTransport(object.getInputProtocol().getTransport());
         } catch (TTransportException e) {
             LOG.warn("reopen error", e);
@@ -159,7 +173,7 @@ public class ThriftConnectionPool<SERVER_CLIENT extends org.apache.thrift.TServi
     public SERVER_CLIENT borrowObject(TNetworkAddress address, int timeoutMs) throws Exception {
         SERVER_CLIENT serverClient = pool.borrowObject(address);
         TSocket socket = (TSocket) (serverClient.getOutputProtocol().getTransport());
-        socket.setTimeout(timeoutMs);
+        configureTimeout(socket, timeoutMs);
         ConfigurableTSocket.refreshTransport(serverClient.getInputProtocol().getTransport());
         return serverClient;
     }

@@ -103,6 +103,8 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergMetadata;
 import com.starrocks.connector.paimon.PaimonSinkExtra;
 import com.starrocks.failpoint.FailPointExecutor;
+import com.starrocks.ha.BDBHA;
+import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.http.HttpConnectContext;
 import com.starrocks.http.HttpResultSender;
 import com.starrocks.load.DeleteMgr;
@@ -165,8 +167,10 @@ import com.starrocks.qe.scheduler.slot.BaseSlotTracker;
 import com.starrocks.qe.scheduler.slot.LogicalSlot;
 import com.starrocks.qe.scheduler.slot.QueryQueueOptions;
 import com.starrocks.qe.scheduler.slot.SlotEstimatorFactory;
+import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectContext;
@@ -226,6 +230,7 @@ import com.starrocks.sql.ast.SetCatalogStmt;
 import com.starrocks.sql.ast.SetDefaultRoleStmt;
 import com.starrocks.sql.ast.SetRoleStmt;
 import com.starrocks.sql.ast.SetStmt;
+import com.starrocks.sql.ast.ShowBackendsStmt;
 import com.starrocks.sql.ast.ShowExportStmt;
 import com.starrocks.sql.ast.ShowStmt;
 import com.starrocks.sql.ast.StatementBase;
@@ -282,9 +287,11 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.system.Frontend;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.task.LoadEtlTask;
+import com.starrocks.thrift.FrontendService;
 import com.starrocks.thrift.TDescriptorTable;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TLoadJobType;
+import com.starrocks.thrift.TMasterOpResult;
 import com.starrocks.thrift.TQueryType;
 import com.starrocks.thrift.TResultBatch;
 import com.starrocks.thrift.TSinkCommitInfo;
@@ -314,9 +321,11 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.TException;
 import org.apache.thrift.transport.TTransportException;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -558,6 +567,10 @@ public class StmtExecutor {
 
     private boolean initForwardToLeaderState() {
         if (GlobalStateMgr.getCurrentState().isLeader()) {
+            return false;
+        }
+
+        if (parsedStmt instanceof ShowBackendsStmt && isChangingLeader() && canUseBackendSnapshot()) {
             return false;
         }
 
@@ -1178,8 +1191,19 @@ public class StmtExecutor {
 
             if (isForwardToLeader()) {
                 context.setIsForward(true);
-                forwardToLeader();
-                return;
+                if (!(parsedStmt instanceof ShowBackendsStmt) || !canUseBackendSnapshot()) {
+                    forwardToLeader();
+                    return;
+                }
+                if (forwardShowBackends()) {
+                    return;
+                }
+                // Forwarded statements skipped analysis and authorization. Re-enter the usual local
+                // SHOW path, including the OPERATE / NODE check and local MySQL result handling.
+                leaderOpExecutor = null;
+                context.setIsForward(false);
+                isForwardToLeaderOpt = Optional.of(false);
+                execPlan = generateExecPlan();
             } else {
                 LOG.debug("no need to transfer to Leader. stmt: {}", context.getStmtId());
             }
@@ -1770,14 +1794,114 @@ public class StmtExecutor {
         }
     }
 
+    // Disk and resource reports are leader-only. A local view can have stale heartbeats and
+    // missing reports, so reserve it for elections and honor explicit leader reads.
+    private boolean canUseBackendSnapshot() {
+        if (isProxy || context.getForwardTimes() != 0
+                || context.getSessionVariable().getForwardToLeader() || !RunMode.isSharedNothingMode()
+                || Config.ignore_meta_check) {
+            return false;
+        }
+        GlobalStateMgr state = context.getGlobalStateMgr();
+        return state.getHaProtocol() instanceof BDBHA && state.getNodeMgr().isElectable()
+                && state.getFeType() != FrontendNodeType.INIT && state.canRead();
+    }
+
+    private boolean isChangingLeader() {
+        GlobalStateMgr state = context.getGlobalStateMgr();
+        return state.getFeType() == FrontendNodeType.UNKNOWN || state.isInTransferringToLeader() || !state.isReady();
+    }
+
+    // Returns false only when this FE should serve the diagnostic locally.
+    private boolean forwardShowBackends() throws Exception {
+        GlobalStateMgr state = context.getGlobalStateMgr();
+        // The regular lookup performs a blocking JE admin call when readiness changes.
+        Pair<String, Integer> target = state.getNodeMgr().getCachedLeaderIpAndRpcPort();
+        if (state.isLeader() || (isChangingLeader() && canUseBackendSnapshot())) {
+            return false;
+        }
+        try {
+            forwardToLeader(target, ThriftConnectionPool.BACKEND_STATUS_POOL);
+            return true;
+        } catch (TException failure) {
+            // A pool borrow failure is reported as a plain TException. Never mask an application or
+            // protocol exception, or a leader response (including access denied).
+            if (leaderOpExecutor.getResult() != null
+                    || !(failure instanceof TTransportException || failure.getClass() == TException.class)) {
+                throw failure;
+            }
+            return recoverShowBackends(target, failure);
+        }
+    }
+
+    private boolean checkShowBackendsCancelled() {
+        if (!isCancelled()) {
+            return false;
+        }
+        context.getState().setErrorCode(ErrorCode.ERR_QUERY_INTERRUPTED);
+        context.getState().setError(ErrorCode.ERR_QUERY_INTERRUPTED.formatErrorMsg());
+        return true;
+    }
+
+    private boolean recoverShowBackends(Pair<String, Integer> target, TException failure) throws Exception {
+        // During graceful shutdown the RPC server can stop just before JE reports UNKNOWN.
+        GlobalStateMgr state = context.getGlobalStateMgr();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        long queryDeadline = context.getStartTime() + TimeUnit.SECONDS.toMillis(context.getExecTimeout());
+        while (!context.isKilled() && !Thread.currentThread().isInterrupted()
+                && System.currentTimeMillis() < queryDeadline) {
+            Pair<String, Integer> current = state.getNodeMgr().getCachedLeaderIpAndRpcPort();
+            boolean useLocal = state.isLeader() || isChangingLeader();
+            // Both local and leader-acknowledged KILL QUERY keep the session alive.
+            if (checkShowBackendsCancelled()) {
+                return true;
+            }
+            if (useLocal) {
+                if (!canUseBackendSnapshot()) {
+                    throw failure;
+                }
+                return false;
+            }
+            if (!target.equals(current)) {
+                forwardToLeader(current, ThriftConnectionPool.BACKEND_STATUS_POOL);
+                return true;
+            }
+            if (System.nanoTime() - deadline >= 0) {
+                // A slow but healthy leader must not inherit the short diagnostic timeout.
+                if (failure.getCause() instanceof SocketTimeoutException || failure.getClass() == TException.class) {
+                    forwardToLeader(current, ThriftConnectionPool.frontendPool);
+                    return true;
+                }
+                throw failure;
+            }
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw failure;
+            }
+        }
+        throw failure;
+    }
+
     private void forwardToLeader() throws Exception {
+        forwardToLeader(null, null);
+    }
+
+    private void forwardToLeader(Pair<String, Integer> target, ThriftConnectionPool<FrontendService.Client> pool)
+            throws Exception {
         if (parsedStmt instanceof ExecuteStmt) {
             throw new AnalysisException("ExecuteStmt Statement don't support statement need to be forward to leader");
         }
         try {
             context.incPendingForwardRequest();
-            leaderOpExecutor =
-                    new LeaderOpExecutor(parsedStmt, originStmt, context, redirectStatus, isInternalStmt, deploymentFinished);
+            if (target != null) {
+                leaderOpExecutor = new LeaderOpExecutor(target, parsedStmt, originStmt, context, redirectStatus,
+                        isInternalStmt, deploymentFinished, pool);
+            } else {
+                leaderOpExecutor = new LeaderOpExecutor(parsedStmt, originStmt, context, redirectStatus,
+                        isInternalStmt, deploymentFinished);
+            }
             LOG.debug("need to transfer to Leader. stmt: {}", context.getStmtId());
             leaderOpExecutor.execute();
         } finally {
@@ -2024,8 +2148,15 @@ public class StmtExecutor {
                 checkKillPrivilege(killCtx);
             }
             try {
+                // The session may have moved on to another statement by the time the leader responds.
+                StmtExecutor target = killCtx.getExecutor();
                 forwardToLeader();
                 if (!killConnection) {
+                    TMasterOpResult result = leaderOpExecutor.getResult();
+                    if (target != null && target.parsedStmt instanceof ShowBackendsStmt
+                            && result != null && MysqlStateType.OK.name().equals(result.getState())) {
+                        target.markCancelled();
+                    }
                     return;
                 }
             } catch (Exception e) {
@@ -3120,6 +3251,11 @@ public class StmtExecutor {
                 GlobalStateMgr.getCurrentState().getShowExecutor().execute((ShowStmt) parsedStmt, context);
         if (resultSet == null) {
             // state changed in execute
+            return;
+        }
+        // SHOW BACKENDS has no coordinator to stop while collecting rows. Honor KILL QUERY
+        // before publishing those rows to either the client or the originating FE.
+        if (parsedStmt instanceof ShowBackendsStmt && checkShowBackendsCancelled()) {
             return;
         }
         if (isProxy) {

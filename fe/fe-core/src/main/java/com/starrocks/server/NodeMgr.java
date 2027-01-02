@@ -1122,12 +1122,17 @@ public class NodeMgr {
 
     public Pair<String, Integer> getLeaderIpAndRpcPort() {
         if (GlobalStateMgr.getServingState().isReady()) {
-            return new Pair<>(this.leaderIp, this.leaderRpcPort);
+            return getCachedLeaderIpAndRpcPort();
         } else {
             String leaderNodeName = GlobalStateMgr.getServingState().getHaProtocol().getLeaderNodeName();
             Frontend frontend = frontends.get(leaderNodeName);
             return new Pair<>(frontend.getHost(), frontend.getRpcPort());
         }
+    }
+
+    // Diagnostics can tolerate a missed leader change. Never start network discovery during an election.
+    public Pair<String, Integer> getCachedLeaderIpAndRpcPort() {
+        return Pair.create(leaderIp, leaderRpcPort);
     }
 
     public TNetworkAddress getLeaderRpcEndpoint() {

@@ -63,6 +63,7 @@ import com.starrocks.sql.ast.txn.CommitStmt;
 import com.starrocks.sql.ast.txn.RollbackStmt;
 import com.starrocks.staros.StarMgrServer;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.FrontendService;
 import com.starrocks.thrift.TAuditStatistics;
 import com.starrocks.thrift.TMasterOpRequest;
 import com.starrocks.thrift.TMasterOpResult;
@@ -91,6 +92,7 @@ public class LeaderOpExecutor {
     // the total time of thrift connectTime add readTime and writeTime
     private int thriftTimeoutMs;
     private final Pair<String, Integer> ipAndPort;
+    private final ThriftConnectionPool<FrontendService.Client> poolOverride;
 
     private final CompletableFuture<ArrowFlightSqlResultDescriptor> deploymentFinished;
 
@@ -113,6 +115,14 @@ public class LeaderOpExecutor {
     public LeaderOpExecutor(Pair<String, Integer> ipAndPort, StatementBase parsedStmt, OriginStatement originStmt,
                             ConnectContext ctx, RedirectStatus status, boolean isInternalStmt,
                             CompletableFuture<ArrowFlightSqlResultDescriptor> deploymentFinished) {
+        this(ipAndPort, parsedStmt, originStmt, ctx, status, isInternalStmt, deploymentFinished, null);
+    }
+
+    LeaderOpExecutor(Pair<String, Integer> ipAndPort, StatementBase parsedStmt, OriginStatement originStmt,
+                     ConnectContext ctx, RedirectStatus status, boolean isInternalStmt,
+                     CompletableFuture<ArrowFlightSqlResultDescriptor> deploymentFinished,
+                     ThriftConnectionPool<FrontendService.Client> poolOverride) {
+        this.poolOverride = poolOverride;
         this.ipAndPort = ipAndPort;
         this.originStmt = originStmt;
         this.ctx = ctx;
@@ -242,7 +252,7 @@ public class LeaderOpExecutor {
         LOG.info("Forward statement {} to Leader {}", ctx.getStmtId(), thriftAddress);
 
         result = ThriftRPCRequestExecutor.call(
-                ThriftConnectionPool.frontendPool,
+                poolOverride != null ? poolOverride : ThriftConnectionPool.frontendPool,
                 thriftAddress,
                 thriftTimeoutMs,
                 client -> client.forward(params));
