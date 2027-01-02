@@ -1,0 +1,7 @@
+-- name: test_ngram_search_null_haystack
+CREATE TABLE ngram_null (id INT NOT NULL, a VARCHAR(100), b VARCHAR(100))
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO ngram_null VALUES (1, 'chinese', 'chinese'), (2, NULL, 'chinese'), (3, 'chinese', NULL);
+-- The needle is shorter than a gram.
+SELECT id, ngram_search(a, 'ab', 4), ngram_search_case_insensitive(a, 'ab', 4) FROM ngram_null ORDER BY id;
+SELECT id FROM ngram_null WHERE ngram_search(a, 'ab', 4) = 0 ORDER BY id;

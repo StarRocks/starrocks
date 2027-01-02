@@ -109,7 +109,15 @@ public:
         // and UTF-8-aware tolower; zero means the needle yields no full n-gram
         // (e.g. too short, or empty after folding), so similarity is 0.
         if (state->needle_gram_count == 0) {
-            return ColumnHelper::create_const_column<TYPE_DOUBLE>(0, haystack_column->size());
+            const size_t num_rows = haystack_column->size();
+            if (haystack_column->has_null()) {
+                const auto nulls =
+                        down_cast<const NullableColumn*>(haystack_column.get())->immutable_null_column_data();
+                auto null_column = NullColumn::create();
+                null_column->append_numbers(nulls.data(), nulls.size());
+                return NullableColumn::create(DoubleColumn::create(num_rows, 0), std::move(null_column));
+            }
+            return ColumnHelper::create_const_column<TYPE_DOUBLE>(0, num_rows);
         }
 
         std::vector<NgramHash>* map = state->get_or_create_driver_hashmap();
