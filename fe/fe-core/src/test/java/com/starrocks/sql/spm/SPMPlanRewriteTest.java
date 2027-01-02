@@ -191,6 +191,27 @@ public class SPMPlanRewriteTest extends PlanTestBase {
     }
 
     @Test
+    public void testSPMParenthesizedQueryBody() {
+        // In WITH w AS (...) (SELECT ...) the parenthesized query, a subquery, is the statement's top relation.
+        SPMFunctions.enableSPMParamsPrint = false;
+        CreateBaselinePlanStmt stmt = createBaselinePlanStmt(
+                "with w as (select v1, v2 from t0 where v2 = 1) (select w.v1, t1.v4 from w join t1 on w.v1 = t1.v4)");
+        BaselinePlan baseline = SPMStmtExecutor.execute(connectContext, stmt);
+        assertContains(baseline.getBindSql(), "_spm_const_var(1)");
+
+        SPMPlanner planner = new SPMPlanner(connectContext);
+        List<StatementBase> statements = SqlParser.parse(
+                "with w as (select v1, v2 from t0 where v2 = 20) (select w.v1, t1.v4 from w join t1 on w.v1 = t1.v4)",
+                connectContext.getSessionVariable());
+        StatementBase query = planner.plan(statements.get(0));
+        Assertions.assertNotNull(planner.getBaseline());
+        Assertions.assertEquals(baseline.getId(), planner.getBaseline().getId());
+        Assertions.assertNotEquals(query, statements.get(0));
+        // The query's own constant is bound into the baseline's plan.
+        assertContains(AstToSQLBuilder.toSQL(query), "`v2` = 20");
+    }
+
+    @Test
     public void testSPMRewriteMetrics() {
         long hitBefore = getMetricValue("spm_rewrite_total", "hit");
         long missBefore = getMetricValue("spm_rewrite_total", "miss");
