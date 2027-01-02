@@ -705,6 +705,11 @@ public class Authorizer {
         private boolean found;
 
         @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
+
+        @Override
         public Void visitFunctionCall(FunctionCallExpr expr, Void context) {
             if (isGetQueryProfileBuiltin(expr.getFn())) {
                 found = true;

@@ -18,7 +18,14 @@ import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.Subquery;
 import com.starrocks.sql.ast.pipe.CreatePipeStmt;
 
+import java.util.IdentityHashMap;
+import java.util.Map;
+
 public class AstTraverser<R, C> implements AstVisitorExtendInterface<R, C> {
+    // Walks so far of each CTE body, by identity: every reference to a CTE shares the definition's QueryStatement. Only
+    // kept when maxWalksPerCteBody() sets a limit. It lives as long as the traverser, so use a new one for each statement:
+    // a second walk with the same one would skip the bodies the first has walked.
+    private Map<QueryStatement, Integer> cteBodyWalks;
 
     // ---------------------------------------- Query Statement --------------------------------------------------------------
 
@@ -210,7 +217,39 @@ public class AstTraverser<R, C> implements AstVisitorExtendInterface<R, C> {
             // For recursive CTE, only traverse the non-recursive part (anchor member)
             return null;
         }
+        if (!enterCteBody(node)) {
+            return null;
+        }
         return visit(node.getCteQueryStatement(), context);
+    }
+
+    /**
+     * How many times this traverser walks the body of one CTE; unlimited by default.
+     *
+     * <p>In an analyzed statement every reference to a CTE is a {@link CTERelation} of its own that shares the
+     * definition's query, so an unlimited walk expands the body at the definition and again at each reference. When
+     * CTEs read other CTEs that multiplies at every level: ten levels of four references each are millions of walks
+     * over a statement of a few kilobytes, and planning does some of these walks with the meta lock held.
+     *
+     * <p>A traverser that only gathers what the statement contains should return 1: a later walk of the same body
+     * finds nothing new. The definition is walked before the references, so the one walk is the definition's. A
+     * traverser whose result tells a relation read once from one read several times, as a self join of a CTE is,
+     * should return 2: a body the unlimited walk reaches more than once is then still reached more than once.
+     */
+    protected int maxWalksPerCteBody() {
+        return Integer.MAX_VALUE;
+    }
+
+    /** Counts a walk of the body of {@code node}; false when it has been walked {@link #maxWalksPerCteBody} times. */
+    protected final boolean enterCteBody(CTERelation node) {
+        int maxWalks = maxWalksPerCteBody();
+        if (maxWalks == Integer.MAX_VALUE) {
+            return true;
+        }
+        if (cteBodyWalks == null) {
+            cteBodyWalks = new IdentityHashMap<>();
+        }
+        return cteBodyWalks.merge(node.getCteQueryStatement(), 1, Integer::sum) <= maxWalks;
     }
 
     @Override

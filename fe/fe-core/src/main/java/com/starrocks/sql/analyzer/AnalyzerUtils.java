@@ -368,6 +368,11 @@ public class AnalyzerUtils {
         }
 
         @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
+
+        @Override
         public Void visitFunctionCall(FunctionCallExpr expr, Void context) {
             if (matcher.apply(expr.getFn())) {
                 found = true;
@@ -579,6 +584,8 @@ public class AnalyzerUtils {
     private static class DBCollector implements AstVisitorExtendInterface<Void, Void> {
         private final Map<String, Database> dbs;
         private final ConnectContext session;
+        // every reference to a CTE shares the body of its definition, which has the same databases each time
+        private final Set<QueryStatement> visitedCteBodies = Sets.newIdentityHashSet();
 
         public DBCollector(Map<String, Database> dbs, ConnectContext session) {
             this.dbs = dbs;
@@ -667,7 +674,7 @@ public class AnalyzerUtils {
                 // query statement; expanding it again never ends
                 return null;
             }
-            return visit(node.getCteQueryStatement());
+            return visitedCteBodies.add(node.getCteQueryStatement()) ? visit(node.getCteQueryStatement()) : null;
         }
 
         @Override
@@ -949,6 +956,11 @@ public class AnalyzerUtils {
         // ---------------------------------------- Query Statement --------------------------------------------------------------
 
         @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
+
+        @Override
         public Void visitQueryStatement(QueryStatement statement, Void context) {
             return visit(statement.getQueryRelation());
         }
@@ -1058,6 +1070,10 @@ public class AnalyzerUtils {
             }
             if (cteNameScopes.isEmpty()) {
                 return super.visitCTE(node, context);
+            }
+            if (!enterCteBody(node)) {
+                addCteName(cteNameScopes.peek(), node);
+                return null;
             }
             if (isInRecursiveCteScope() && node.getCteQueryStatement().getQueryRelation()
                     instanceof UnionRelation unionRelation) {
@@ -1703,6 +1719,12 @@ public class AnalyzerUtils {
             this.sourceTables = sourceTables;
         }
 
+        // Callers tell a table read once from one read several times (the optimizer has a path for a single source table)
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 2;
+        }
+
         @Override
         public Void visitTable(TableRelation node, Void context) {
             super.visitTable(node, context);
@@ -1766,6 +1788,12 @@ public class AnalyzerUtils {
             this.tableRelations = tableRelations;
         }
 
+        // Callers tell a table read once from one read several times (MV refresh pushes partition predicates only into the former)
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 2;
+        }
+
         @Override
         public Void visitTable(TableRelation node, Void context) {
             String tblName = node.getTable() != null ? node.getTable().getName() : node.getName().getTbl();
@@ -1780,6 +1808,11 @@ public class AnalyzerUtils {
 
         public ViewRelationsCollector(List<ViewRelation> viewRelations) {
             this.viewRelations = viewRelations;
+        }
+
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
         }
 
         @Override
@@ -1798,6 +1831,12 @@ public class AnalyzerUtils {
             this.tableRelations = tableRelations;
         }
 
+        // Callers tell a table read once from one read several times (incremental MV refresh prunes partitions only for the former)
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 2;
+        }
+
         @Override
         public Void visitTable(TableRelation node, Void context) {
             tableRelations.add(node);
@@ -1811,6 +1850,11 @@ public class AnalyzerUtils {
 
         public TableAndViewRelationsCollector(Map<TableName, Relation> tableRelations) {
             this.allTableAndViewRelations = tableRelations;
+        }
+
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
         }
 
         @Override
@@ -1879,6 +1923,11 @@ public class AnalyzerUtils {
 
         public FileTableFunctionRelationsCollector(List<FileTableFunctionRelation> fileTableFunctionRelations) {
             this.fileTableFunctionRelations = fileTableFunctionRelations;
+        }
+
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
         }
 
         @Override
@@ -2556,6 +2605,11 @@ public class AnalyzerUtils {
         List<FunctionCallExpr> matches = new ArrayList<>();
         new AstTraverser<Void, Void>() {
             @Override
+            protected int maxWalksPerCteBody() {
+                return 1;
+            }
+
+            @Override
             public Void visitFunctionCall(FunctionCallExpr expr, Void context) {
                 if (!matches.isEmpty()) {
                     return null;
@@ -2593,6 +2647,11 @@ public class AnalyzerUtils {
 
     static class NonDeterministicAnalyzeVisitor extends AstTraverser<Void, Void> {
         Optional<String> nonDeterministicFunctionOpt = Optional.empty();
+
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
 
         public Pair<Boolean, String> getResult() {
             return Pair.create(nonDeterministicFunctionOpt.isPresent(), nonDeterministicFunctionOpt.orElse(null));

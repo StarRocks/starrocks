@@ -686,6 +686,15 @@ public class PlannerMetaLocker implements AutoCloseable {
             this.tables = tables;
         }
 
+        /**
+         * The definition is walked before the references, in the scope the analyzer reads the body in. The INSERT of a
+         * CTAS reaches here with references too: its query was analyzed with the CTAS, before planning.
+         */
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
+
         @Override
         public Void visitInsertStatement(InsertStmt node, Void context) {
             TableRef tableRef = node.getTableRef();
@@ -876,6 +885,10 @@ public class PlannerMetaLocker implements AutoCloseable {
             UnionRelation union = AnalyzerUtils.recursiveCteUnion(node, inRecursiveWithClause);
             if (union == null) {
                 super.visitCTE(node, context);
+                declareCte(node);
+                return null;
+            }
+            if (!enterCteBody(node)) {
                 declareCte(node);
                 return null;
             }

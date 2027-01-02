@@ -344,6 +344,11 @@ public class ColumnPrivilege {
         }
 
         @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
+
+        @Override
         public Void visitQueryStatement(QueryStatement statement, Void context) {
             return visit(statement.getQueryRelation());
         }

@@ -3770,6 +3770,11 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         }
         new AstTraverser<Void, Void>() {
             @Override
+            protected int maxWalksPerCteBody() {
+                return 1;
+            }
+
+            @Override
             public Void visitTable(TableRelation node, Void context) {
                 Table table = node.getTable();
                 if (table instanceof IcebergTable) {

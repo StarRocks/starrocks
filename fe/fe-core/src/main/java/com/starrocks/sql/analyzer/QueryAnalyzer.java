@@ -2455,6 +2455,12 @@ public class QueryAnalyzer {
             this.refreshFilesystemExternalTables = refreshFilesystemExternalTables;
         }
 
+        /** The INSERT of a CTAS is analyzed already, so its CTE references are {@link CTERelation}s too. */
+        @Override
+        protected int maxWalksPerCteBody() {
+            return 1;
+        }
+
         public void process(StatementBase node) {
             visit(node);
         }
@@ -2521,6 +2527,10 @@ public class QueryAnalyzer {
             UnionRelation union = AnalyzerUtils.recursiveCteUnion(node, inRecursiveWithClause);
             if (union == null) {
                 super.visitCTE(node, context);
+                declareCte(node);
+                return null;
+            }
+            if (!enterCteBody(node)) {
                 declareCte(node);
                 return null;
             }
