@@ -2559,14 +2559,8 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             if (state != JobState.PAUSED) {
                 throw new DdlException("Only supports modification of PAUSED jobs");
             }
-<<<<<<< HEAD
-=======
-            if (replaced) {
-                throw new DdlException("A refresh of the failover group has just replaced the job, please try again");
-            }
             // again: another ALTER may have replaced the clause that this one leaves out since the check above
             checkIncludeMetadataAfterAlter(routineLoadDesc);
->>>>>>> e237e98d4ec ([BugFix][RB-3361] Check COLUMNS and INCLUDE METADATA of an ALTER ROUTINE LOAD under the lock of the job (#76011))
             if (jobProperties != null) {
                 // under the lock, so that another ALTER cannot change the execution mode after the check
                 checkAgainstExecutionMode(jobProperties);
