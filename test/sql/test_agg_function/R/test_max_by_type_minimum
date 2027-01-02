@@ -1,0 +1,22 @@
+-- name: test_max_by_type_minimum
+CREATE TABLE max_by_minimum (id INT NOT NULL, x INT, b BOOLEAN, i INT)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO max_by_minimum VALUES (1, 7, false, -2147483648), (2, 7, false, -2147483648);
+-- result:
+-- !result
+SELECT max_by(x, b), max_by(x, i), min_by(x, b), min_by(x, i) FROM max_by_minimum;
+-- result:
+7	7	7	7
+-- !result
+SELECT id, max_by(x, b), max_by(x, i) FROM max_by_minimum GROUP BY id ORDER BY id;
+-- result:
+1	7	7
+2	7	7
+-- !result
+SELECT id, max_by(x, b) OVER () FROM max_by_minimum ORDER BY id;
+-- result:
+1	7
+2	7
+-- !result
