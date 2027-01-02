@@ -8,9 +8,9 @@ function: wait_materialized_view_finish()
 function: assert_explain_contains("SELECT k, sum(v) FROM t GROUP BY k", "rollup: mv_agg")
 function: assert_explain_contains("SELECT k, sum(v), rand() FROM t GROUP BY k", "rollup: mv_agg")
 function: assert_explain_not_contains("SELECT k, sum(v) FROM t WHERE rand() < 0.5 GROUP BY k", "rollup: mv_agg")
-SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, sum(v) AS s FROM t WHERE rand() < 0.5 GROUP BY k) x;
-SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, sum(v) AS s FROM (SELECT k, v, rand() AS r FROM t) y WHERE r < 0.5 GROUP BY k) x;
-SELECT sum(v) > 0, sum(v) < 20000 FROM t WHERE rand() < 0.5;
+SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, sum(v) AS s FROM t WHERE random() < 0.5 GROUP BY k) x;
+SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, sum(v) AS s FROM (SELECT k, v, random() AS r FROM t) y WHERE r < 0.5 GROUP BY k) x;
+SELECT sum(v) > 0, sum(v) < 20000 FROM t WHERE random() < 0.5;
 
 CLEANUP {
 DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
