@@ -88,6 +88,9 @@ public class CredentialUtil {
             CloudConfigurationConstants.HADOOP_KERBEROS_KEYTAB_CONTENT,
             CloudConfigurationConstants.HDFS_KERBEROS_KEYTAB_CONTENT_DEPRECATED,
 
+            // Lance Namespace REST catalog
+            "lance.rest.token",
+
             // iceberg rest catalog
             ICEBERG_PREFIX + OAuth2SecurityConfig.OAUTH2_CREDENTIAL,
             ICEBERG_PREFIX + OAuth2SecurityConfig.OAUTH2_TOKEN,

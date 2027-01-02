@@ -27,9 +27,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.lance.Dataset;
 import org.lance.WriteParams;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -39,6 +41,32 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class LanceDirectoryNamespaceTest {
     @TempDir
     Path warehouse;
+
+    @Test
+    void discoverSameNamedTablesInRootAndNestedDirectory() throws Exception {
+        Path nested = Files.createDirectories(warehouse.resolve("team$one/project%20"));
+        Map<Path, String> columns = Map.of(warehouse, "root_id", nested, "project_id");
+        try (RootAllocator allocator = new RootAllocator()) {
+            for (var entry : columns.entrySet()) {
+                Schema schema = new Schema(List.of(Field.nullable(entry.getValue(), ArrowType.Utf8.INSTANCE)));
+                try (Dataset ignored = Dataset.create(allocator, entry.getKey().resolve("events.lance").toString(),
+                        schema, new WriteParams.Builder().build())) {
+                    // Each directory has its own events table with a distinct schema.
+                }
+            }
+        }
+
+        ObjectMapper json = new ObjectMapper();
+        for (var entry : columns.entrySet()) {
+            Path directory = entry.getKey();
+            String root = directory.toUri().toASCIIString();
+            assertEquals("[\"events\"]", LanceDirectoryNamespace.listTables(root, "{}"));
+            JsonNode table = json.readTree(LanceDirectoryNamespace.describeTable(root, "{}", "events"));
+            assertEquals(directory.resolve("events.lance"), Path.of(URI.create(table.get("location").asText())));
+            assertEquals(entry.getValue(), table.at("/schema/fields/0/name").asText());
+            assertFalse(Files.exists(directory.resolve("__manifest")));
+        }
+    }
 
     @Test
     void discoverDatasetsAndReadSchemaWithoutRegistration() throws Exception {
