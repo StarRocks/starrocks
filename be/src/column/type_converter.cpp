@@ -602,6 +602,15 @@ public:
             }
             dst->set(value);
             return Status::OK();
+        } else if constexpr (Type == TYPE_DATE || Type == TYPE_DATETIME) {
+            // TypeInfo::from_string() stores 1400-01-01 for text that is not a date.
+            std::conditional_t<Type == TYPE_DATE, DateValue, TimestampValue> value;
+            if (!value.from_string(slice.data, slice.size)) {
+                dst->set_null();
+                return Status::OK();
+            }
+            dst->set(value);
+            return Status::OK();
         } else {
             std::string source = slice.to_string();
             CppType value;

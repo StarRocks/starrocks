@@ -410,6 +410,30 @@ TEST_F(SchemaChangeTest, convert_date_to_datetime) {
     EXPECT_EQ(dst_value, dst_datum.get_int64());
 }
 
+// Text that is not a date becomes NULL, as CAST does, not 1400-01-01.
+TEST_F(SchemaChangeTest, convert_invalid_varchar_to_date_is_null) {
+    for (LogicalType type : {TYPE_DATE, TYPE_DATETIME}) {
+        auto type_info = get_type_info(type);
+        auto converter = get_type_converter(TYPE_VARCHAR, type);
+        ASSERT_NE(nullptr, converter);
+
+        auto src = BinaryColumn::create();
+        for (const char* text : {"2021-09-28", "abc", "", "2021-02-30", "1400-01-01"}) {
+            src->append(Slice(text));
+        }
+        auto dst = ColumnHelper::create_column(TypeDescriptor(type), true);
+        ASSERT_OK(converter->convert_column(_varchar_type.get(), *src, type_info.get(), dst.get(),
+                                            &_type_info_allocator));
+        const std::string suffix = type == TYPE_DATE ? "" : " 00:00:00";
+        ASSERT_EQ(5, dst->size());
+        EXPECT_EQ("2021-09-28" + suffix, dst->debug_item(0));
+        EXPECT_TRUE(dst->is_null(1));
+        EXPECT_TRUE(dst->is_null(2));
+        EXPECT_TRUE(dst->is_null(3));
+        EXPECT_EQ("1400-01-01" + suffix, dst->debug_item(4));
+    }
+}
+
 TEST_F(SchemaChangeTest, convert_int_to_date_v2) {
     auto src_tablet_schema = gen_tablet_schema("c1", "INT", "REPLACE", 4);
     auto dst_tablet_schema = gen_tablet_schema("c2", "DATE V2", "REPLACE", 3);

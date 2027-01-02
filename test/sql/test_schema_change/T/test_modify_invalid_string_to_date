@@ -1,0 +1,8 @@
+-- name: test_modify_invalid_string_to_date
+-- description: text that is not a date becomes NULL, as CAST does, not 1400-01-01
+create table a1 (r int, c varchar(20) null) duplicate key (r) distributed by hash (r) buckets 1 properties ('replication_num' = '1');
+insert into a1 values (1, '2024-01-05'), (2, 'abc'), (3, null), (4, ''), (5, '2024-02-30'), (6, '1400-01-01');
+alter table a1 modify column c date null;
+function: wait_alter_table_finish()
+select * from a1 order by r;
+select r from a1 where c is null order by r;
