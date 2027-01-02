@@ -15,6 +15,7 @@
 #include "formats/parquet/complex_column_reader.h"
 
 #include "column/array_column.h"
+#include "column/column_helper.h"
 #include "column/map_column.h"
 #include "column/struct_column.h"
 #include "exprs/literal.h"

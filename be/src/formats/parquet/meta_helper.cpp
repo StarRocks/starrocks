@@ -14,6 +14,7 @@
 
 #include "meta_helper.h"
 
+#include "formats/parquet/column_reader_factory.h"
 #include "formats/parquet/metadata.h"
 #include "formats/parquet/schema.h"
 #include "formats/utils.h"
