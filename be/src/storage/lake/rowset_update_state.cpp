@@ -27,17 +27,12 @@
 #include "storage/primary_key_encoder.h"
 #include "storage/rowset/segment_rewriter.h"
 #include "storage/tablet_schema.h"
-<<<<<<< HEAD
+#include "storage/tablet_schema_map.h"
 #include "util/defer_op.h"
 #include "util/phmap/phmap.h"
 #include "util/stack_util.h"
 #include "util/time.h"
 #include "util/trace.h"
-=======
-#include "storage/tablet_schema_map.h"
-#include "storage_primitive/flat_json_config.h"
-#include "storage_primitive/primary_key_encoder.h"
->>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332))
 
 namespace starrocks::lake {
 
@@ -491,14 +486,9 @@ std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateState
     if (params.metadata == nullptr || !params.metadata->has_flat_json_config()) {
         return nullptr;
     }
-<<<<<<< HEAD
     auto flat_json_config = std::make_shared<FlatJsonConfig>();
     flat_json_config->update(params.metadata->flat_json_config());
     return flat_json_config;
-=======
-    auto config = std::make_shared<FlatJsonConfig>();
-    config->update(params.metadata->flat_json_config());
-    return config;
 }
 
 TabletSchemaPtr base_rowset_schema(const RowsetUpdateStateParams& params, uint32_t rowset_id) {
@@ -512,123 +502,6 @@ TabletSchemaPtr base_rowset_schema(const RowsetUpdateStateParams& params, uint32
         return params.tablet_schema;
     }
     return GlobalTabletSchemaMap::Instance()->emplace(schema_it->second).first;
-}
-
-Status RowsetUpdateState::_rewrite_flexible_segment(uint32_t segment_id, const RowsetUpdateStateParams& params,
-                                                    const FileInfo& src,
-                                                    const std::shared_ptr<FlatJsonConfig>& flat_json_config,
-                                                    const std::vector<ColumnId>& value_column_ids,
-                                                    RewriteVectorIndexOptions vector_index_opts,
-                                                    SegmentFileInfo* file_info) {
-    const auto& txn_meta = params.op_write.txn_meta();
-    const size_t num_rows = _upserts[segment_id]->standalone_pk_column()->size();
-    // The current value of every value column of each update row (a default for a new key), in the row
-    // order of the update file: see get_read_columns_ids().
-    MutableColumns& write_columns = _partial_update_states[segment_id].write_columns;
-    RETURN_ERROR_IF_FALSE(write_columns.size() == value_column_ids.size(),
-                          "flexible partial update: base columns do not match the value columns");
-    for (const auto& column : write_columns) {
-        // update_rows() below only DCHECKs its destination rowids.
-        RETURN_ERROR_IF_FALSE(column != nullptr && column->size() == num_rows,
-                              "flexible partial update: base column row count differs from the update rows");
-    }
-
-    ASSIGN_OR_RETURN(auto set_ids, _rowset_ptr->read_column_set_ids(static_cast<int>(segment_id)));
-    if (set_ids.size() != num_rows) {
-        return Status::InternalError(
-                fmt::format("flexible partial update: segment {} has {} rows but {} column-set ids", segment_id,
-                            num_rows, set_ids.size()));
-    }
-    std::vector<std::unordered_set<ColumnUID>> column_sets;
-    column_sets.reserve(txn_meta.distinct_column_sets_size());
-    for (const auto& set_pb : txn_meta.distinct_column_sets()) {
-        column_sets.emplace_back(set_pb.column_unique_ids().begin(), set_pb.column_unique_ids().end());
-    }
-    std::vector<uint8_t> set_used(column_sets.size(), 0);
-    for (int16_t set_id : set_ids) {
-        if (set_id < 0 || static_cast<size_t>(set_id) >= column_sets.size()) {
-            return Status::InternalError(fmt::format("flexible partial update: column-set id {} out of range ({} sets)",
-                                                     set_id, column_sets.size()));
-        }
-        set_used[set_id] = 1;
-    }
-    // The columns that some row of this segment declares. Every other column of the load carries only
-    // placeholders, or is not in the segment at all: the writer writes in a segment only the value columns its
-    // rows declare (MemTable::FlexibleColumns).
-    std::unordered_set<ColumnUID> declared_uids;
-    for (size_t s = 0; s < column_sets.size(); ++s) {
-        if (set_used[s]) {
-            declared_uids.insert(column_sets[s].begin(), column_sets[s].end());
-        }
-    }
-
-    // The value columns the update file holds (partial_update_column_unique_ids also lists the key, which
-    // every row carries) and some row declares, in schema order, read by the tablet schema's column ids.
-    std::unordered_map<ColumnUID, size_t> uid_to_write_pos;
-    for (size_t p = 0; p < value_column_ids.size(); ++p) {
-        uid_to_write_pos.emplace(params.tablet_schema->column(value_column_ids[p]).unique_id(), p);
-    }
-    std::unordered_set<ColumnUID> written_uids(txn_meta.partial_update_column_unique_ids().begin(),
-                                               txn_meta.partial_update_column_unique_ids().end());
-    std::vector<ColumnId> upt_column_ids;
-    for (ColumnId cid : value_column_ids) {
-        const ColumnUID uid = params.tablet_schema->column(cid).unique_id();
-        if (written_uids.count(uid) > 0 && declared_uids.count(uid) > 0) {
-            upt_column_ids.push_back(cid);
-        }
-    }
-    if (!upt_column_ids.empty()) {
-        Schema upt_schema = ChunkHelper::convert_schema(params.tablet_schema, upt_column_ids);
-        OlapReaderStatistics stats;
-        ASSIGN_OR_RETURN(auto iter,
-                         _rowset_ptr->get_segment_iterator_with_schema(static_cast<int>(segment_id), upt_schema,
-                                                                       params.tablet_schema, true, &stats));
-        RETURN_ERROR_IF_FALSE(iter != nullptr, "flexible partial update: the update segment has no rows to read");
-        DeferOp close_iter([&]() { iter->close(); });
-        auto upt_chunk = ChunkFactory::new_chunk(upt_schema, num_rows);
-        auto tmp_chunk = ChunkFactory::new_chunk(upt_schema, DEFAULT_CHUNK_SIZE);
-        while (true) {
-            tmp_chunk->reset();
-            auto st = iter->get_next(tmp_chunk.get());
-            if (st.is_end_of_file()) {
-                break;
-            }
-            RETURN_IF_ERROR(st);
-            TRY_CATCH_BAD_ALLOC(upt_chunk->append(*tmp_chunk));
-        }
-        if (upt_chunk->num_rows() != num_rows) {
-            return Status::InternalError(fmt::format("flexible partial update: segment {} read {} rows, expected {}",
-                                                     segment_id, upt_chunk->num_rows(), num_rows));
-        }
-
-        // A cell takes the update file's value only when the row's column set covers the column; every
-        // other cell keeps the current value already in write_columns, never the placeholder.
-        std::vector<uint32_t> covered_rows;
-        covered_rows.reserve(num_rows);
-        for (size_t c = 0; c < upt_column_ids.size(); ++c) {
-            const ColumnUID uid = params.tablet_schema->column(upt_column_ids[c]).unique_id();
-            covered_rows.clear();
-            for (uint32_t r = 0; r < num_rows; ++r) {
-                if (column_sets[set_ids[r]].count(uid) > 0) {
-                    covered_rows.push_back(r);
-                }
-            }
-            if (covered_rows.empty()) {
-                continue;
-            }
-            const auto& upt_col = upt_chunk->get_column_by_index(c);
-            auto selected = upt_col->clone_empty();
-            TRY_CATCH_BAD_ALLOC(selected->append_selective(*upt_col, covered_rows.data(), 0, covered_rows.size()));
-            RETURN_IF_EXCEPTION(write_columns[uid_to_write_pos.at(uid)]->update_rows(*selected, covered_rows.data()));
-        }
-    }
-
-    // Keys from the update file, every value column from the merge: a complete new segment, without
-    // "__cset__" (the tablet schema has no such column).
-    return SegmentRewriter::rewrite_full_row_lake(src, file_info, params.tablet_schema, flat_json_config,
-                                                  value_column_ids, write_columns, segment_id, params.tablet,
-                                                  std::move(vector_index_opts), &file_info->vector_index_ids);
->>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332))
 }
 
 Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, const RowsetUpdateStateParams& params,
