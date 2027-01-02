@@ -18,6 +18,7 @@
 
 #include "column/column_builder.h"
 #include "column/column_viewer.h"
+#include "column/nullable_column.h"
 #include "column/runtime_type_traits.h"
 #include "exprs/table_function/table_function.h"
 #include "runtime/runtime_state.h"
@@ -62,6 +63,10 @@ public:
 
     Status init(const TFunction& fn, TableFunctionState** state) const override {
         *state = new UnnestBitmapState();
+        const auto& table_fn = fn.table_fn;
+        if (table_fn.__isset.is_left_join) {
+            (*state)->set_is_left_join(table_fn.is_left_join);
+        }
         return Status::OK();
     }
 
@@ -150,6 +155,13 @@ public:
             res_data_col->resize(cur_size);
         }
         res_offset_col->append(cur_size);
+        if (state->get_is_left_join()) {
+            // TableFunctionOperator turns the zero-length bracket of a NULL or empty bitmap into one NULL
+            // row, which it can only append to a nullable column.
+            auto res_null_col = NullColumn::create(res_data_col->size(), 0);
+            return std::make_pair(Columns{NullableColumn::create(std::move(res_data_col), std::move(res_null_col))},
+                                  std::move(res_offset_col));
+        }
         return std::make_pair(Columns{std::move(res_data_col)}, std::move(res_offset_col));
     }
 };

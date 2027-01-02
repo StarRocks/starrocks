@@ -252,8 +252,8 @@ void TableFunctionOperator::_copy_result(Columns& columns, uint32_t max_output_s
     // already bounded by max_output_size - lets Unnest hand back the source elements and offsets by
     // reference for LEFT JOIN as well, rather than materializing the entire chunk expansion.
     //
-    // Gated on is_left_join, which only Unnest and MultiUnnest ever set, so every other table function
-    // runs the same code as before. MultiUnnest is unaffected too: it already emits a length-1 bracket
+    // Gated on is_left_join, which only Unnest, UnnestBitmap and MultiUnnest ever set, so every other table
+    // function runs the same code as before. MultiUnnest is unaffected too: it already emits a length-1 bracket
     // for an empty expansion under LEFT JOIN (multi_unnest.h), so no bracket here is ever zero-length
     // and nothing gets injected twice.
     const bool inject_missing_rows = _table_function_state != nullptr && _table_function_state->get_is_left_join();
@@ -307,7 +307,8 @@ void TableFunctionOperator::_copy_result(Columns& columns, uint32_t max_output_s
             if (_fn_result_required) {
                 for (size_t i = 0; i < _fn_result_slots.size(); ++i) {
                     // ArrayColumn guarantees nullable elements (see its constructor), and the rebuild
-                    // path already relies on this to append its own NULLs.
+                    // path already relies on this to append its own NULLs. UnnestBitmap returns a nullable
+                    // column under LEFT JOIN.
                     DCHECK(columns[_outer_slots.size() + i]->is_nullable());
                     down_cast<NullableColumn*>(columns[_outer_slots.size() + i]->as_mutable_raw_ptr())->append_nulls(1);
                 }
