@@ -2244,4 +2244,19 @@ public class MVRewriteTest extends StarRocksTestBase {
             collectConstants(child, constants);
         }
     }
+
+    // A materialized view with complex expressions is not handled by MaterializedViewRule.
+    @Test
+    public void testNonDeterministicFunctionOnComplexExpressionMV() throws Exception {
+        String createMVSQL = "create materialized view " + EMPS_MV_NAME + " as select deptno, sum(salary + 1) as s from "
+                + EMPS_TABLE_NAME + " group by deptno;";
+        starRocksAssert.withMaterializedView(createMVSQL);
+
+        starRocksAssert.query("select deptno, r < 0.5, sum(salary + 1) from (select deptno, salary, rand() as r from "
+                + EMPS_TABLE_NAME + ") t group by deptno, r < 0.5").explainWithout(EMPS_MV_NAME);
+        starRocksAssert.query("select deptno, sum(salary + 1) from " + EMPS_TABLE_NAME + " where rand() < 0.5 " +
+                "group by deptno").explainWithout(EMPS_MV_NAME);
+        starRocksAssert.query("select deptno, sum(salary + 1), rand() from " + EMPS_TABLE_NAME + " group by deptno")
+                .explainContains(EMPS_MV_NAME);
+    }
 }
