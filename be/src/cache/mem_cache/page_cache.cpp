@@ -36,6 +36,8 @@
 
 #include <malloc.h>
 
+#include <functional>
+
 #include "runtime/current_thread.h"
 #include "util/defer_op.h"
 #include "util/lru_cache.h"
@@ -55,38 +57,44 @@ METRIC_DEFINE_UINT_GAUGE(page_cache_release_evict_count, MetricUnit::OPERATIONS)
 METRIC_DEFINE_UINT_GAUGE(page_cache_capacity, MetricUnit::BYTES);
 METRIC_DEFINE_UINT_GAUGE(page_cache_pinned_count, MetricUnit::BYTES);
 
+StoragePageCache::~StoragePageCache() {
+    if (_metrics_registry != nullptr) {
+        for (const auto& hook_name : _registered_metric_hooks) {
+            _metrics_registry->deregister_hook(hook_name);
+        }
+        _registered_metric_hooks.clear();
+        _metrics_registry = nullptr;
+    }
+}
+
 void StoragePageCache::init_metrics() {
-    StarRocksMetrics::instance()->metrics()->register_metric("page_cache_lookup_count", &page_cache_lookup_count);
-    StarRocksMetrics::instance()->metrics()->register_hook(
-            "page_cache_lookup_count", [this]() { page_cache_lookup_count.set_value(get_lookup_count()); });
+    MetricRegistry* metrics = StarRocksMetrics::instance()->metrics();
+    if (metrics == nullptr) {
+        return;
+    }
+    _metrics_registry = metrics;
 
-    StarRocksMetrics::instance()->metrics()->register_metric("page_cache_hit_count", &page_cache_hit_count);
-    StarRocksMetrics::instance()->metrics()->register_hook(
-            "page_cache_hit_count", [this]() { page_cache_hit_count.set_value(get_hit_count()); });
+    auto register_metric_and_hook = [&](const std::string& name, Metric* metric, const std::function<void()>& hook) {
+        metrics->register_metric(name, metric);
+        if (metrics->register_hook(name, hook)) {
+            _registered_metric_hooks.emplace_back(name);
+        }
+    };
 
-    StarRocksMetrics::instance()->metrics()->register_metric("page_cache_insert_count", &page_cache_insert_count);
-    StarRocksMetrics::instance()->metrics()->register_hook(
-            "page_cache_insert_count", [this]() { page_cache_insert_count.set_value(get_insert_count()); });
-
-    StarRocksMetrics::instance()->metrics()->register_metric("page_cache_insert_evict_count",
-                                                             &page_cache_insert_evict_count);
-    StarRocksMetrics::instance()->metrics()->register_hook("page_cache_insert_evict_count", [this]() {
-        page_cache_insert_evict_count.set_value(get_insert_evict_count());
-    });
-
-    StarRocksMetrics::instance()->metrics()->register_metric("page_cache_release_evict_count",
-                                                             &page_cache_release_evict_count);
-    StarRocksMetrics::instance()->metrics()->register_hook("page_cache_release_evict_count", [this]() {
-        page_cache_release_evict_count.set_value(get_release_evict_count());
-    });
-
-    StarRocksMetrics::instance()->metrics()->register_metric("page_cache_capacity", &page_cache_capacity);
-    StarRocksMetrics::instance()->metrics()->register_hook("page_cache_capacity",
-                                                           [this]() { page_cache_capacity.set_value(get_capacity()); });
-
-    StarRocksMetrics::instance()->metrics()->register_metric("page_cache_pinned_count", &page_cache_pinned_count);
-    StarRocksMetrics::instance()->metrics()->register_hook(
-            "page_cache_pinned_count", [this]() { page_cache_pinned_count.set_value(get_pinned_count()); });
+    register_metric_and_hook("page_cache_lookup_count", &page_cache_lookup_count,
+                             [this]() { page_cache_lookup_count.set_value(get_lookup_count()); });
+    register_metric_and_hook("page_cache_hit_count", &page_cache_hit_count,
+                             [this]() { page_cache_hit_count.set_value(get_hit_count()); });
+    register_metric_and_hook("page_cache_insert_count", &page_cache_insert_count,
+                             [this]() { page_cache_insert_count.set_value(get_insert_count()); });
+    register_metric_and_hook("page_cache_insert_evict_count", &page_cache_insert_evict_count,
+                             [this]() { page_cache_insert_evict_count.set_value(get_insert_evict_count()); });
+    register_metric_and_hook("page_cache_release_evict_count", &page_cache_release_evict_count,
+                             [this]() { page_cache_release_evict_count.set_value(get_release_evict_count()); });
+    register_metric_and_hook("page_cache_capacity", &page_cache_capacity,
+                             [this]() { page_cache_capacity.set_value(get_capacity()); });
+    register_metric_and_hook("page_cache_pinned_count", &page_cache_pinned_count,
+                             [this]() { page_cache_pinned_count.set_value(get_pinned_count()); });
 }
 
 void StoragePageCache::prune() {
