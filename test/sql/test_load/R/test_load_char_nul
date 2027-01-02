@@ -1,0 +1,317 @@
+-- name: test_char_nul_predicates
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (id int, c char(4)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t select generate_series, concat('b', unhex('00'), 'x') from table(generate_series(1, 4096));
+-- result:
+-- !result
+select hex(c), length(c), count(*) from t group by hex(c), length(c);
+-- result:
+62	1	4096
+-- !result
+select count(*) from t where c = 'b';
+-- result:
+4096
+-- !result
+select count(*) from t where c in ('b', 'zz');
+-- result:
+4096
+-- !result
+select count(*) from t where c != 'b';
+-- result:
+0
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_bloom_filter
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (id int, c char(4)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1", "bloom_filter_columns" = "c");
+-- result:
+-- !result
+insert into t select generate_series, if(generate_series % 2 = 0, concat('b', unhex('00'), 'x'), concat('q', generate_series % 1000)) from table(generate_series(1, 4096));
+-- result:
+-- !result
+select count(*) from t where c = 'b';
+-- result:
+2048
+-- !result
+select count(*) from t where hex(c) = '62';
+-- result:
+2048
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_sort_key
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k1 char(4), k2 int) duplicate key(k1, k2) distributed by hash(k2) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t select 'b', generate_series from table(generate_series(0, 4999)) union all select concat('b', unhex('00'), 'x'), generate_series from table(generate_series(0, 4999));
+-- result:
+-- !result
+select count(*) from t where k1 = 'b';
+-- result:
+10000
+-- !result
+select count(*) from t where k1 = 'b' and k2 = 7;
+-- result:
+2
+-- !result
+select count(*) from t where k1 = 'b' and k2 < 100;
+-- result:
+200
+-- !result
+select count(*) from t where k1 >= 'b' and k1 <= 'b';
+-- result:
+10000
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_bucket_pruning
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k1 char(4), id int) duplicate key(k1) distributed by hash(k1) buckets 8 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t select 'b', generate_series from table(generate_series(1, 100));
+-- result:
+-- !result
+insert into t select concat('b', unhex('00'), substr('abcdefghijklmnopqrstuvwxyz', 1 + generate_series % 26, 1)), generate_series from table(generate_series(1, 260));
+-- result:
+-- !result
+function: assert_explain_contains("select count(*) from t where k1 = 'b'", "tabletRatio=1/8")
+-- result:
+None
+-- !result
+select count(*) from t where k1 = 'b';
+-- result:
+360
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_list_partition
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+set enable_insert_strict = true;
+-- result:
+-- !result
+set insert_max_filter_ratio = 0;
+-- result:
+-- !result
+create table t (c char(4), id int) duplicate key(c) partition by list(c) (partition p_b values in ('b'), partition p_q values in ('q')) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t values (concat('b', unhex('00'), 'x'), 1), ('b', 2);
+-- result:
+-- !result
+select count(*) from t partition (p_b);
+-- result:
+2
+-- !result
+select count(*) from t where c = 'b';
+-- result:
+2
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_automatic_list_partition
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (c char(4), id int) duplicate key(c) partition by (c) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t values (concat('b', unhex('00'), 'x'), 1), ('b', 2);
+-- result:
+-- !result
+select partition_name from information_schema.partitions_meta where db_name = 'db_${uuid0}' and table_name = 't' and partition_name not like '%shadow%' order by partition_name;
+-- result:
+pb
+-- !result
+select count(*) from t partition (pb);
+-- result:
+2
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_unique_key
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k1 char(4), k2 int, v varchar(8)) unique key(k1, k2) distributed by hash(k2) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t values ('b', 1, 'v1'), ('b', 2, 'v2'), (concat('b', unhex('00'), 'x'), 1, 'v3');
+-- result:
+-- !result
+select hex(k1), k2, v from t order by k2, v;
+-- result:
+62	1	v3
+62	2	v2
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_agg_key
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k1 char(4), k2 int, v int sum) aggregate key(k1, k2) distributed by hash(k2) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t values ('b', 1, 10), ('b', 2, 20), (concat('b', unhex('00'), 'x'), 1, 5);
+-- result:
+-- !result
+select hex(k1), k2, v from t order by k2, v;
+-- result:
+62	1	15
+62	2	20
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_length_check
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+set enable_insert_strict = true;
+-- result:
+-- !result
+set insert_max_filter_ratio = 0;
+-- result:
+-- !result
+create table t (id int, c char(4)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t values (1, concat('b', unhex('00'), 'xxxx'));
+-- result:
+[REGEX].*Insert has filtered data.*
+-- !result
+select count(*) from t;
+-- result:
+0
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_check_bytes_after_nul @sequential
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (id int, c char(4)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul');
+-- result:
+1	false
+-- !result
+shell: if [ "$(${mysql_cmd} -Ne "select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul' and value = 'false') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths')")" = "1" ]; then touch /tmp/test_char_nul_check_bytes_after_nul_${uuid0} && echo 0; else echo 1; fi
+-- result:
+0
+0
+-- !result
+shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'true' where name = 'enable_check_char_bytes_after_nul'" && echo 0; else echo 1; fi
+-- result:
+0
+0
+-- !result
+select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul');
+-- result:
+1	true
+-- !result
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "label:sl_${uuid0}" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -H "log_rejected_record_num:-1" -d '[{"id": 1, "c": "b\u0000x"}, {"id": 2, "c": "b\u0000\u0000"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+-- result:
+0
+Success
+1
+1
+-- !result
+select id, hex(c), length(c) from t order by id;
+-- result:
+2	62	1
+-- !result
+set enable_insert_strict = true;
+-- result:
+-- !result
+set insert_max_filter_ratio = 0;
+-- result:
+-- !result
+insert into t with label ins_${uuid0} values (3, concat('b', unhex('00'), 'x'));
+-- result:
+[REGEX].*Insert has filtered data.*
+-- !result
+select tracking_log like "%CHAR value has non-NUL bytes after a NUL byte. Column: 'c'%" from information_schema.load_tracking_logs where label = 'ins_${uuid0}';
+-- result:
+1
+-- !result
+select count(*) from t;
+-- result:
+1
+-- !result
+shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'false' where name = 'enable_check_char_bytes_after_nul'" && echo 0; else echo 1; fi
+-- result:
+0
+0
+-- !result
+select distinct value from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul';
+-- result:
+false
+-- !result
+CLEANUP {
+shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'false' where name = 'enable_check_char_bytes_after_nul'" && rm -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0}; fi
+drop database if exists db_${uuid0} force;
+} END CLEANUP
