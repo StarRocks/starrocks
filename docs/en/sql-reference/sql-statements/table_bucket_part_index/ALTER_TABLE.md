@@ -935,9 +935,17 @@ Currently, StarRocks supports modifying the following table properties:
 - `enable_statistic_auto_collect`
 - `tablet_reshard_target_size` (range-distributed tables only; set it to `""` to remove it). See [Modify the tablet size](#modify-the-tablet-size). Supported from v4.2.1 onwards.
 
+The following properties control the table's internal binary log (binlog). Only Duplicate Key tables in shared-nothing clusters support binlog. These properties do not provide a CDC subscription or configure ingestion from MySQL.
+
+- `binlog_enable` enables binary logging. The default is `false`.
+- `binlog_ttl_second` sets the retention period in seconds.
+- `binlog_max_size` sets the retention threshold in bytes per tablet. It includes both binlog files and the rowsets they reference.
+
+The two retention settings default to the FE configuration items of the same names. Use `SHOW CREATE TABLE` to check the table settings.
+
 :::note
 
-- In most cases, you are only allowed to modify one property at a time. You can only modify multiple properties at a time only if these properties have the same prefix. Currently, only `dynamic_partition.` and `binlog.` are supported.
+- In most cases, you are only allowed to modify one property at a time. You can only modify multiple properties at a time only if these properties have the same prefix. Currently, only `dynamic_partition.` and `binlog_` are supported.
 - You can also modify the properties by merging into the above operation on column. See the [following examples](#examples).
 
 :::

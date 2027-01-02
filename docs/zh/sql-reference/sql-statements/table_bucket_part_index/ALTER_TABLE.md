@@ -931,9 +931,17 @@ SET ("key" = "value")
 - `enable_statistic_auto_collect`
 - `tablet_reshard_target_size`（仅适用于 Range 分布表；设置为 `""` 即可删除）。参见[调整 Tablet 大小](#调整-tablet-大小)。自 v4.2.1 起支持。
 
+以下属性用于配置表的内部二进制日志（Binlog）。仅存算一体集群中的明细表（Duplicate Key）支持 Binlog。这些属性不提供 CDC 订阅功能，也不用于配置从 MySQL 导入数据。
+
+- `binlog_enable` 指定是否开启 Binlog，默认为 `false`。
+- `binlog_ttl_second` 指定 Binlog 的保留时间，单位为秒。
+- `binlog_max_size` 指定每个 Tablet 的保留空间阈值，单位为字节。计算时包括 Binlog 文件及其引用的 Rowset。
+
+两个保留参数的默认值取自同名的 FE 配置项。可通过 `SHOW CREATE TABLE` 查看表的配置。
+
 :::note
 
-- 在大多数情况下，只允许一次修改一个属性。只有在这些属性具有相同前缀时，才可以一次修改多个属性。目前，仅支持`dynamic_partition.`和`binlog.`。
+- 在大多数情况下，只允许一次修改一个属性。只有在这些属性具有相同前缀时，才可以一次修改多个属性。目前，仅支持`dynamic_partition.`和`binlog_`。
 - 还可以通过合并到上述列操作中来修改属性。请参见[以下示例](#examples)。
 
 :::
