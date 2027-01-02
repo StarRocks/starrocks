@@ -28,6 +28,14 @@ True
 SET enable_materialized_view_multi_stages_rewrite = true;
 -- result:
 -- !result
+function: assert_explain_not_contains("SELECT x.k, d.n FROM (SELECT id, k, rand() AS r FROM t) x JOIN d ON x.id = d.id WHERE x.r < 0.5", "mv_join")
+-- result:
+None
+-- !result
+function: assert_explain_not_contains("SELECT x.k, d.n FROM (SELECT id, k FROM t WHERE rand() < 0.5) x JOIN d ON x.id = d.id", "mv_join")
+-- result:
+None
+-- !result
 SELECT count(*), max(k) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE t.k < (SELECT 20)) x;
 -- result:
 2000	19
@@ -42,6 +50,14 @@ SELECT count(*), max(n) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE
 -- !result
 SET enable_materialized_view_multi_stages_rewrite = false;
 -- result:
+-- !result
+function: assert_explain_not_contains("SELECT x.k, d.n FROM (SELECT id, k, rand() AS r FROM t) x JOIN d ON x.id = d.id WHERE x.r < 0.5", "mv_join")
+-- result:
+None
+-- !result
+function: assert_explain_not_contains("SELECT x.k, d.n FROM (SELECT id, k FROM t WHERE rand() < 0.5) x JOIN d ON x.id = d.id", "mv_join")
+-- result:
+None
 -- !result
 SELECT count(*), max(k) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE t.k < (SELECT 20)) x;
 -- result:
