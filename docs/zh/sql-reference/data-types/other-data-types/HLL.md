@@ -32,6 +32,10 @@ HLL 使用的存储空间由哈希值中的不同值决定。存储空间因以�
 
 - HLL_CARDINALITY(hll)：该函数用于估算单个 hll 列的基数。
 
+- HLL_SERIALIZE(HLL)，将 HLL 值序列化为字节序列，以 `VARCHAR` 类型返回。
+
+- HLL_DESERIALIZE(VARCHAR)，从 `HLL_SERIALIZE` 返回的字节序列中恢复 HLL 值。
+
 - [HLL_HASH(column_name)](../../sql-functions/scalar-functions/hll_hash.md)：生成 HLL 列类型，用于插入或导入。请参阅导入使用说明。
 
 - [HLL_EMPTY](../../sql-functions/scalar-functions/hll_empty.md)：生成空的 HLL 列，用于在插入或导入时填充默认值。请参阅导入使用说明。
