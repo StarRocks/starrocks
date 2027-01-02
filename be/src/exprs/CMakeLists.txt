@@ -160,7 +160,11 @@ endif()
 
 if (WITH_WASM_UDF)
   set(EXPR_FILES ${EXPR_FILES}
-      udf/wasm/wasm_runtime.cpp)
+      udf/wasm/wasm_runtime.cpp
+      udf/wasm/wasm_module_service.cpp
+      udf/wasm/wasm_udf.cpp)
+else()
+  set(EXPR_FILES ${EXPR_FILES} udf/wasm/wasm_udf_disabled.cpp)
 endif()
 
 ADD_BE_LIB(Expr ${EXPR_FILES})

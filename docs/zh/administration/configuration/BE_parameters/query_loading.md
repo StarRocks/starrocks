@@ -1604,6 +1604,42 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：是否使用匿名 mmap 方式分配 chunk（MAP_ANONYMOUS | MAP_PRIVATE）。开启会产生大量 VM 映射，需提高 `vm.max_map_count` 并设置较大的 `chunk_reserved_bytes_limit`，否则可能因频繁映射/解除映射造成性能问题。
 - 引入版本：v3.2.0
 
+### wasm_udf_call_timeout_ms
+
+- 默认值：300000
+- 类型：Int
+- 单位：毫秒
+- 是否动态：是
+- 描述：[WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) 单次调用（处理一批数据行）的最长运行时间。超时的调用会被中止，查询失败。`0` 表示不限制。
+- 引入版本：-
+
+### wasm_udf_compile_thread_num
+
+- 默认值：2
+- 类型：Int
+- 单位：-
+- 是否动态：否
+- 描述：BE 可同时编译的 [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) 模块数量。调用尚未编译模块的查询会先等待编译完成再开始执行。每个模块的函数还会在其自身的线程上并行编译。
+- 引入版本：-
+
+### wasm_udf_max_memory_mb
+
+- 默认值：1024
+- 类型：Int
+- 单位：MB
+- 是否动态：是
+- 描述：[WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) 单个实例最多可使用的内存。每个执行 WebAssembly UDF 的 Pipeline Driver 使用各自的实例。UDF 需要更多内存时，查询失败。修改后仅对之后创建的实例生效。
+- 引入版本：-
+
+### wasm_udf_module_cache_mb
+
+- 默认值：1024
+- 类型：Int
+- 单位：MB
+- 是否动态：是
+- 描述：BE 在内存中为后续查询保留的 [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) 模块编译结果大小。缓存满时，丢弃最久未使用的模块；正在运行的查询所用的模块会保留到查询结束。
+- 引入版本：-
+
 ### write_buffer_size
 
 - 默认值：104857600

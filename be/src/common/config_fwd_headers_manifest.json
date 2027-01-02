@@ -423,7 +423,9 @@
         "python_worker_max_per_driver",
         "python_udf_rpc_timeout_ms",
         "wasm_udf_max_memory_mb",
-        "wasm_udf_call_timeout_ms"
+        "wasm_udf_call_timeout_ms",
+        "wasm_udf_compile_thread_num",
+        "wasm_udf_module_cache_mb"
       ]
     },
     {

@@ -63,9 +63,11 @@ public:
     using FuncType = TFunctionBinaryType::type;
     static constexpr const char* JAVA_UDF_SUFFIX = ".jar";
     static constexpr const char* PY_UDF_SUFFIX = ".py.zip";
+    static constexpr const char* WASM_UDF_SUFFIX = ".wasm";
     static constexpr FuncType UDF_TYPE_UNKNOWN = TFunctionBinaryType::BUILTIN;
     static constexpr FuncType UDF_TYPE_JAVA = TFunctionBinaryType::SRJAR;
     static constexpr FuncType UDF_TYPE_PYTHON = TFunctionBinaryType::PYTHON;
+    static constexpr FuncType UDF_TYPE_WASM = TFunctionBinaryType::WASM;
 
     using UserFunctionCacheEntryPtr = std::shared_ptr<UserFunctionCacheEntry>;
     // local_dir is the directory which contain cached library.
@@ -111,6 +113,7 @@ public:
 
 private:
     FuncType _get_function_type(const std::string& url);
+    static Status _unsupported_type(FuncType type, const std::string& url);
     Status _load_cached_lib();
     Status _load_entry_from_lib(const std::string& dir, const std::string& file,
                                 TCloudConfiguration& cloud_configuration);

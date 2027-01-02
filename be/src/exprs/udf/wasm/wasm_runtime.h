@@ -27,7 +27,7 @@
 
 // The WebAssembly sandbox of the BE, on wasmtime: modules compiled once, and instances that run them in the BE
 // process under the limits of their query. Built only WITH_WASM_UDF. What a UDF module exports and how it is called
-// are not its concern.
+// are not here but in wasm_udf.h.
 namespace starrocks {
 
 class MemTracker;

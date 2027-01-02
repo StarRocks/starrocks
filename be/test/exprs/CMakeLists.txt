@@ -123,6 +123,7 @@ set(EXPR_TEST_FILES
     udf/udf_call_stub_test.cpp
     udf/udf_strict_test.cpp
     udf/wasm_runtime_test.cpp
+    udf/wasm_udf_test.cpp
     unary_function_test.cpp
     unnest_core_test.cpp
     unnest_variant_test.cpp
