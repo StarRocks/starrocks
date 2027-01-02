@@ -27,9 +27,9 @@
 #include "exprs/agg/aggregate_factory.h"
 #include "exprs/agg/aggregate_state_allocator.h"
 #include "exprs/function_context.h"
+#include "runtime/decimalv2_value.h"
 #include "runtime/mem_pool.h"
 #include "runtime/memory/counting_allocator.h"
-#include "types/decimalv2_value.h"
 
 namespace starrocks {
 namespace {
