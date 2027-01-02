@@ -99,7 +99,7 @@ int64_t TimestampValue::diff_microsecond(TimestampValue other) const {
            (timestamp::to_time(_timestamp) - timestamp::to_time(other._timestamp));
 }
 
-bool TimestampValue::from_string(const char* date_str, size_t len) {
+bool TimestampValue::from_string_general(const char* date_str, size_t len) {
     date::ToDatetimeResult res;
     const auto [is_valid, is_only_date] = date::from_string_to_datetime(date_str, len, &res);
     if (!is_valid) {

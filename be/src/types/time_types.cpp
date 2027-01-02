@@ -592,25 +592,6 @@ std::pair<bool, bool> date::from_string_to_datetime(const char* date_str, size_t
     return {from_string(date_str, len, &year, &month, &day, &hour, &minute, &second, &microsecond), false};
 }
 
-JulianDate date::from_date(int year, int month, int day) {
-    JulianDate century;
-    JulianDate julian;
-
-    if (month > 2) {
-        month += 1;
-        year += 4800;
-    } else {
-        month += 13;
-        year += 4799;
-    }
-
-    century = year / 100;
-    julian = year * 365 - 32167;
-    julian += year / 4 - century + century / 4;
-    julian += 7834 * month / 256 + day;
-    return julian;
-}
-
 JulianDate date::from_date_literal(uint64_t date_literal) {
     if (date_literal >= CACHE_DATE_LITERAL_START && date_literal < CACHE_DATE_LITERAL_END) {
         return g_date_literal_to_julian_cache[date_literal - CACHE_DATE_LITERAL_START];
@@ -633,10 +614,6 @@ JulianDate date::from_mysql_date(uint32_t mysql_date) {
     int day = mysql_date & 31;
 
     return from_date(year, month, day);
-}
-
-bool date::is_leap(int year) {
-    return ((year % 4) == 0) && ((year % 100 != 0) || ((year % 400) == 0 && year));
 }
 
 bool date::is_leap_for_julian(int year) {

@@ -18,6 +18,8 @@
 #define private public
 
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <string>
@@ -322,6 +324,64 @@ TEST(TimestampValueTest, from_unixtime_with_offset_matches_cctz) {
             got_dtv.to_string(got_buf);
             ASSERT_STREQ(want_buf, got_buf) << name << " second=" << second;
         }
+    }
+}
+
+// The inline "YYYY-MM-DD HH:MM:SS[.ffffff]" path of from_string() must decide exactly as the general
+// parser does, and must be taken for every valid string of that shape.
+TEST(TimestampValueTest, from_string_fast_path_matches_general) {
+    auto expect_same = [](const std::string& str) {
+        TimestampValue fast{0};
+        TimestampValue general{0};
+        bool fast_ok = fast.from_string(str.data(), str.size());
+        bool general_ok = general.from_string_general(str.data(), str.size());
+        ASSERT_EQ(general_ok, fast_ok) << str;
+        if (general_ok) {
+            ASSERT_EQ(general._timestamp, fast._timestamp) << str;
+        }
+    };
+
+    char buf[64];
+    for (int year : {0, 1970, 2000, 2023, 2024, 2100, 9999}) {
+        for (int month : {0, 1, 2, 12, 13}) {
+            for (int day : {0, 1, 28, 29, 30, 31, 32}) {
+                for (int hms : {0, 1, 235959, 240000, 236000, 235960, 123456}) {
+                    for (char sep : {' ', 'T'}) {
+                        snprintf(buf, sizeof(buf), "%04d-%02d-%02d%c%02d:%02d:%02d", year, month, day, sep, hms / 10000,
+                                 hms / 100 % 100, hms % 100);
+                        expect_same(buf);
+                        Timestamp ts;
+                        bool valid = date::check(year, month, day) && hms / 10000 < 24 && hms / 100 % 100 < 60 &&
+                                     hms % 100 < 60;
+                        ASSERT_EQ(valid, TimestampValue::parse_common_datetime(buf, strlen(buf), &ts)) << buf;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fractions of every length, and what follows the seconds.
+    const std::string base = "2024-02-29 23:59:58";
+    for (const char* tail :
+         {"",     ".",   ".1", ".12",   ".123", ".1234", ".12345", ".123456", ".1234567", ".000001", ".999999",
+          ".12a", ".-1", "Z",  ".123Z", " ",    "  ",    ".123 ",  "+08:00",  ":",        "1"}) {
+        expect_same(base + tail);
+        expect_same("2024-02-29T23:59:58" + std::string(tail));
+    }
+
+    // A wrong byte at each position, other separators, and other shapes.
+    for (size_t pos = 0; pos < base.size(); ++pos) {
+        for (char c : {'0', '9', '-', ' ', ':', 'T', '/', 'a', '\t', static_cast<char>(0x80)}) {
+            std::string str = base;
+            str[pos] = c;
+            expect_same(str);
+            expect_same(str + ".5");
+        }
+    }
+    for (const char* str : {"2024-02-29", "2024-02-29 ", "2024-02-29  23:59:58", " 2024-02-29 23:59:58",
+                            "2024-02-29 23:59:58 ", "2024-02-29 23:59", "2024-02-29 3:59:58", "20240229235958",
+                            "2024-02-29\t23:59:58", "2024/02/29 23:59:58", "2024-02-29t23:59:58"}) {
+        expect_same(str);
     }
 }
 

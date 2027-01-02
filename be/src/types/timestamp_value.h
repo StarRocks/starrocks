@@ -123,6 +123,12 @@ public:
 
     bool from_string(const char* date_str, size_t len);
 
+    // from_string() for everything but its "YYYY-MM-DD HH:MM:SS[.ffffff]" fast path.
+    bool from_string_general(const char* date_str, size_t len);
+
+    // The "YYYY-MM-DD HH:MM:SS[.ffffff]" fast path of from_string().
+    static bool parse_common_datetime(const char* str, size_t len, Timestamp* timestamp);
+
     int64_t to_unix_second() const;
     int64_t to_unix_microsecond() const;
     int64_t to_unixtime() const;
@@ -299,6 +305,54 @@ void TimestampValue::floor_to_week_period(long period) {
 template <bool end>
 void TimestampValue::floor_to_quarter_period(long period) {
     TimestampValue::floor_to_month_period<end>(period * 3);
+}
+
+// "YYYY-MM-DD HH:MM:SS" with a 'T' or a space before the time and an optional fraction of up to six
+// digits is the common case, and the first shape date::from_string_to_datetime() tries. Parse it inline
+// with the same checks; returns false for anything else, which the general parser then decides as before.
+inline bool TimestampValue::parse_common_datetime(const char* str, size_t len, Timestamp* timestamp) {
+    if (len < 19 || len > 26) {
+        return false;
+    }
+    JulianDate julian;
+    if (!DateValue::parse_ten_byte_date(str, &julian) || (str[10] != ' ' && str[10] != 'T')) {
+        return false;
+    }
+    const auto digit = [str](size_t i) { return static_cast<uint32_t>(static_cast<unsigned char>(str[i])) - '0'; };
+    const uint32_t h0 = digit(11), h1 = digit(12), m0 = digit(14), m1 = digit(15), s0 = digit(17), s1 = digit(18);
+    if (!(h0 <= 9 && h1 <= 9 && m0 <= 9 && m1 <= 9 && s0 <= 9 && s1 <= 9 && str[13] == ':' && str[16] == ':')) {
+        return false;
+    }
+    const int hour = h0 * 10 + h1;
+    const int minute = m0 * 10 + m1;
+    const int second = s0 * 10 + s1;
+    if (hour > 23 || minute > 59 || second > 59) {
+        return false;
+    }
+    int microsecond = 0;
+    if (len > 19) {
+        if (str[19] != '.') {
+            return false;
+        }
+        // Up to six digits, scaled to microseconds: ".5" is 500000.
+        int scale = 100000;
+        for (size_t i = 20; i < len; ++i, scale /= 10) {
+            const uint32_t d = digit(i);
+            if (d > 9) {
+                return false;
+            }
+            microsecond += d * scale;
+        }
+    }
+    *timestamp = timestamp::from_julian_and_time(julian, timestamp::from_time(hour, minute, second, microsecond));
+    return true;
+}
+
+inline bool TimestampValue::from_string(const char* date_str, size_t len) {
+    if (parse_common_datetime(date_str, len, &_timestamp)) {
+        return true;
+    }
+    return from_string_general(date_str, len);
 }
 
 inline bool operator==(const TimestampValue& lhs, const TimestampValue& rhs) {
