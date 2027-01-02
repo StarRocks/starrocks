@@ -69,6 +69,8 @@ public:
 
     virtual size_t size() const = 0;
     virtual void clear() = 0;
+
+    void insert_null() { _has_null = true; }
 };
 
 template <LogicalType Type>
@@ -147,9 +149,8 @@ public:
         return set;
     }
 
-    void insert_null() { _has_null = true; }
-
     void merge(const RuntimeFilter* rf) override {
+        RuntimeFilter::merge(rf);
         ScopedPtr ptr;
         if (_values.Read(&ptr) != 0) {
             CHECK(false) << "unreachable path";

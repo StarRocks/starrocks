@@ -1,0 +1,8 @@
+-- name: test_agg_in_runtime_filter_null_group
+CREATE TABLE t (id BIGINT, k INT NULL, z INT NOT NULL, v INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(z) BUCKETS 4 PROPERTIES ("replication_num" = "1");
+INSERT INTO t SELECT generate_series, IF(generate_series % 11 = 0, NULL, generate_series % 11), IF(generate_series % 11 = 0, -6, generate_series % 11), 1 FROM TABLE(generate_series(1, 300000));
+INSERT INTO t SELECT generate_series + 300000, NULL, -6, 1 FROM TABLE(generate_series(1, 1000000));
+set pipeline_dop = 4;
+SELECT k, z, count(v) FROM t GROUP BY k, z LIMIT 11;
+set agg_in_filter_limit = 0;
+SELECT k, z, count(v) FROM t GROUP BY k, z LIMIT 11;
