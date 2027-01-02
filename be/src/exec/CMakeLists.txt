@@ -75,6 +75,7 @@ set(EXEC_FILES
     hash_join_node.cpp
     hash_join_components.cpp
     join/join_hash_table_descriptor.cpp
+    join/null_aware_key_index.cpp
     join/join_key_constructor.cpp
     join/join_hash_map.cpp
     topn_node.cpp

@@ -16,10 +16,22 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "column/binary_column.h"
+#include "column/column_helper.h"
+#include "common/config.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/exec_env.h"
 #include "runtime/mem_tracker.h"
 #include "testutil/assert.h"
+#include "util/cpu_info.h"
 
 namespace starrocks {
 
@@ -2895,6 +2907,310 @@ TEST_F(JoinHashMapTest, NullAwareAntiJoinTest) {
     ASSERT_EQ(probe_state.probe_match_index[0], build_row_count);
     // value in probe table not hit hash table match all null value rows in build table
     ASSERT_EQ(probe_state.probe_match_index[1], 1);
+}
+
+// The candidates of NullAwareKeyIndex must be the same as those of a comparison with all build rows.
+// NOLINTNEXTLINE
+TEST_F(JoinHashMapTest, NullAwareKeyIndexTest) {
+    constexpr size_t num_keys = 3;
+    constexpr uint32_t build_rows = 500;
+    constexpr uint32_t probe_rows = 60;
+    std::mt19937 rng(1);
+
+    auto create_keys = [&](uint32_t rows, int null_percent, Columns* keys, Buffer<uint8_t>* nulls) {
+        keys->clear();
+        nulls->assign(rows, 0);
+        for (size_t k = 0; k < num_keys; k++) {
+            auto column = create_nullable_column(TYPE_INT);
+            for (uint32_t i = 0; i < rows; i++) {
+                if (static_cast<int>(rng() % 100) < null_percent) {
+                    column->append_nulls(1);
+                    (*nulls)[i] = 1;
+                } else {
+                    column->append_datum(Datum(static_cast<int32_t>(rng() % 6)));
+                }
+            }
+            keys->emplace_back(std::move(column));
+        }
+    };
+
+    for (bool only_key_conjuncts : {false, true}) {
+        for (int build_null_percent : {0, 1, 40}) {
+            for (int probe_null_percent : {0, 30}) {
+                JoinHashTableItems items;
+                items.row_count = build_rows;
+                items.only_null_aware_key_conjuncts = only_key_conjuncts;
+                for (size_t k = 0; k < num_keys; k++) {
+                    items.join_keys.emplace_back(JoinKeyDesc{&_int_type, false, nullptr});
+                }
+                // Row 0 is not a real row.
+                create_keys(build_rows + 1, build_null_percent, &items.key_columns, &items.build_key_nulls);
+                if (build_null_percent == 0) {
+                    items.build_key_nulls.clear();
+                }
+                Columns probe_keys;
+                Buffer<uint8_t> probe_nulls;
+                create_keys(probe_rows, probe_null_percent, &probe_keys, &probe_nulls);
+
+                auto index = std::make_shared<NullAwareKeyIndex>(items);
+                NullAwareKeyIndex::ProbeState state;
+                const uint8_t* is_nulls = probe_null_percent == 0 ? nullptr : probe_nulls.data();
+                index->prepare_probe(probe_keys, probe_rows, is_nulls, &state);
+                // The table for the build rows with a NULL is created at once.
+                ASSERT_EQ(index->memory_usage() != 0, build_null_percent != 0);
+                ASSERT_EQ(state.active, build_null_percent != 0 || probe_null_percent != 0);
+                if (!state.active) {
+                    continue;
+                }
+
+                for (uint32_t i = 0; i < probe_rows; i++) {
+                    Buffer<uint32_t> expected;
+                    for (uint32_t j = 1; j <= build_rows; j++) {
+                        bool has_null = false;
+                        bool match = true;
+                        for (size_t k = 0; k < num_keys; k++) {
+                            const auto l = probe_keys[k]->get(i);
+                            const auto r = items.key_columns[k]->get(j);
+                            if (l.is_null() || r.is_null()) {
+                                has_null = true;
+                            } else {
+                                match &= l.get_int32() == r.get_int32();
+                            }
+                        }
+                        if (has_null && match) {
+                            expected.emplace_back(j);
+                        }
+                    }
+
+                    index->find_candidates(probe_keys, is_nulls, i, &state);
+                    auto actual = state.candidates;
+                    std::sort(actual.begin(), actual.end());
+                    if (only_key_conjuncts) {
+                        // one row for each set of NULL keys is enough
+                        ASSERT_EQ(actual.empty(), expected.empty());
+                        ASSERT_LE(actual.size(), 1 << num_keys);
+                        ASSERT_TRUE(std::includes(expected.begin(), expected.end(), actual.begin(), actual.end()));
+                    } else {
+                        ASSERT_EQ(actual, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// There is a limit for the number of tables, and only 64 keys are compared. No match may be lost because of that.
+// NOLINTNEXTLINE
+TEST_F(JoinHashMapTest, NullAwareKeyIndexManyKeysTest) {
+    constexpr size_t num_keys = 70;
+    constexpr uint32_t num_rows = num_keys;
+    for (bool build_nulls : {false, true}) {
+        JoinHashTableItems items;
+        items.row_count = num_rows;
+        items.only_null_aware_key_conjuncts = true;
+        items.build_key_nulls.assign(num_rows + 1, build_nulls);
+        Columns probe_keys;
+        const Buffer<uint8_t> probe_nulls(num_rows, !build_nulls);
+        // Key i is NULL in row i of one side, all other keys have the row number as value.
+        for (size_t k = 0; k < num_keys; k++) {
+            items.join_keys.emplace_back(JoinKeyDesc{&_int_type, false, nullptr});
+            auto build_column = create_nullable_column(TYPE_INT);
+            auto probe_column = create_nullable_column(TYPE_INT);
+            build_column->append_default();
+            for (uint32_t i = 0; i < num_rows; i++) {
+                const Datum value(static_cast<int32_t>(i));
+                build_column->append_datum(build_nulls && i == k ? Datum() : value);
+                probe_column->append_datum(!build_nulls && i == k ? Datum() : value);
+            }
+            items.key_columns.emplace_back(std::move(build_column));
+            probe_keys.emplace_back(std::move(probe_column));
+        }
+
+        auto index = std::make_shared<NullAwareKeyIndex>(items);
+        NullAwareKeyIndex::ProbeState state;
+        const uint8_t* is_nulls = build_nulls ? nullptr : probe_nulls.data();
+        index->prepare_probe(probe_keys, num_rows, is_nulls, &state);
+        for (uint32_t i = 0; i < num_rows; i++) {
+            index->find_candidates(probe_keys, is_nulls, i, &state);
+            ASSERT_EQ(std::count(state.candidates.begin(), state.candidates.end(), i + 1), 1) << i;
+        }
+    }
+}
+
+// Several probers use the index at the same time.
+// NOLINTNEXTLINE
+TEST_F(JoinHashMapTest, NullAwareKeyIndexConcurrentTest) {
+    constexpr size_t num_keys = 3;
+    constexpr uint32_t num_rows = 5000;
+    JoinHashTableItems items;
+    items.row_count = num_rows;
+    Columns probe_keys;
+    Buffer<uint8_t> probe_nulls(num_rows + 1, 0);
+    for (size_t k = 0; k < num_keys; k++) {
+        items.join_keys.emplace_back(JoinKeyDesc{&_int_type, false, nullptr});
+        auto build_column = create_nullable_column(TYPE_INT);
+        auto probe_column = create_nullable_column(TYPE_INT);
+        for (uint32_t i = 0; i <= num_rows; i++) {
+            const Datum value(static_cast<int32_t>(i));
+            const bool is_null = ((i % 7) >> k) & 1;
+            build_column->append_datum(value);
+            probe_column->append_datum(is_null ? Datum() : value);
+            probe_nulls[i] |= is_null;
+        }
+        items.key_columns.emplace_back(std::move(build_column));
+        probe_keys.emplace_back(std::move(probe_column));
+    }
+
+    auto index = std::make_shared<NullAwareKeyIndex>(items);
+    std::atomic<size_t> num_errors = 0;
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < 8; t++) {
+        threads.emplace_back([&]() {
+            NullAwareKeyIndex::ProbeState state;
+            index->prepare_probe(probe_keys, num_rows + 1, probe_nulls.data(), &state);
+            for (uint32_t i = 1; i <= num_rows; i++) {
+                index->find_candidates(probe_keys, probe_nulls.data(), i, &state);
+                const bool ok = probe_nulls[i] == 0 ? state.candidates.empty()
+                                                    : state.candidates.size() == 1 && state.candidates[0] == i;
+                num_errors += !ok;
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    ASSERT_EQ(num_errors, 0);
+}
+
+// Runs NOT IN with an other conjunct from build to probe. The rows with a NULL key have more pairs than a chunk can hold.
+// NOLINTNEXTLINE
+TEST_F(JoinHashMapTest, NullAwareAntiJoinWithOtherConjunctTest) {
+    TDescriptorTableBuilder row_desc_builder;
+    add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_INT, true);
+    add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_INT, true);
+    auto probe_record_desc = create_probe_desc(&row_desc_builder);
+    auto build_record_desc = create_build_desc(&row_desc_builder);
+
+    constexpr int32_t NULL_VALUE = -1;
+    using Row = std::array<int32_t, 3>;
+    auto create_chunk = [&](const std::vector<Row>& rows, SlotId first_slot) {
+        auto chunk = std::make_shared<Chunk>();
+        for (size_t c = 0; c < 3; c++) {
+            auto column = create_nullable_column(TYPE_INT);
+            for (const auto& row : rows) {
+                if (row[c] == NULL_VALUE) {
+                    column->append_nulls(1);
+                } else {
+                    column->append_datum(Datum(row[c]));
+                }
+            }
+            chunk->append_column(std::move(column), first_slot + c);
+        }
+        return chunk;
+    };
+    // The third column is the row id, the correlated condition is that the ids are different.
+    auto is_match = [&](const Row& probe, const Row& build, size_t num_keys, bool correlated) {
+        for (size_t k = 0; k < num_keys; k++) {
+            if (probe[k] != NULL_VALUE && build[k] != NULL_VALUE && probe[k] != build[k]) {
+                return false;
+            }
+        }
+        return !correlated || probe[2] != build[2];
+    };
+
+    constexpr int32_t chunk_size = 256;
+    _runtime_state->set_chunk_size(chunk_size);
+    // A hash table without collisions is probed in a different way.
+    CpuInfo::init();
+    _runtime_state->_query_options.__set_enable_hash_join_range_direct_mapping_opt(true);
+    std::vector<Row> probe_rows;
+    for (int32_t i = 0; i < chunk_size; i++) {
+        probe_rows.push_back({i % 60 == 1 ? NULL_VALUE : i, i % 90 == 2 ? NULL_VALUE : i % 7, i});
+    }
+
+    // SMALL: a row with a NULL key fills only a part of the first chunk.
+    enum BuildType { UNIQUE, SMALL, WITH_NULLS, DUPLICATES };
+    for (auto build_type : {UNIQUE, SMALL, WITH_NULLS, DUPLICATES}) {
+        std::vector<Row> build_rows;
+        for (int32_t i = 0; i < (build_type == SMALL ? 200 : 700); i++) {
+            const bool is_null = build_type == WITH_NULLS && i % 3 == 0;
+            const int32_t key = build_type == DUPLICATES ? i % 5 : i;
+            build_rows.push_back({is_null && i % 2 == 0 ? 200 : key, is_null ? NULL_VALUE : key % 7, i});
+        }
+        for (size_t num_keys : {1, 2}) {
+            for (bool correlated : {false, true}) {
+                SCOPED_TRACE(fmt::format("build {} keys {} correlated {}", static_cast<int>(build_type), num_keys,
+                                         correlated));
+                HashTableParam param = create_table_param(TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN, 6);
+                param.with_other_conjunct = true;
+                param.only_null_aware_key_conjuncts = !correlated && num_keys > 1;
+                for (size_t k = 0; k < num_keys; k++) {
+                    param.join_keys.emplace_back(JoinKeyDesc{&_int_type, false, nullptr});
+                }
+                param.probe_row_desc = probe_record_desc.get();
+                param.build_row_desc = build_record_desc.get();
+
+                auto build_chunk = create_chunk(build_rows, 3);
+                auto probe_chunk = create_chunk(probe_rows, 0);
+                Columns build_keys(build_chunk->columns().begin(), build_chunk->columns().begin() + num_keys);
+                Columns probe_keys(probe_chunk->columns().begin(), probe_chunk->columns().begin() + num_keys);
+
+                JoinHashTable hash_table;
+                hash_table.create(param);
+                hash_table.append_chunk(build_chunk, build_keys);
+                ASSERT_OK(hash_table.build(_runtime_state.get()));
+                if (num_keys == 1) {
+                    ASSERT_EQ(hash_table.table_items()->is_collision_free_and_unique,
+                              build_type == UNIQUE || build_type == SMALL);
+                }
+
+                std::vector<int32_t> actual;
+                bool has_remain = true;
+                while (has_remain) {
+                    ChunkPtr result = std::make_shared<Chunk>();
+                    ASSERT_OK(hash_table.probe(_runtime_state.get(), probe_keys, &probe_chunk, &result, &has_remain));
+                    const size_t num_rows = result->num_columns() == 0 ? 0 : result->num_rows();
+                    ASSERT_LE(num_rows, _runtime_state->chunk_size());
+                    if (num_rows == 0) {
+                        continue;
+                    }
+                    auto get_row = [&](size_t i, SlotId first_slot) {
+                        Row row;
+                        for (size_t c = 0; c < 3; c++) {
+                            const auto datum = result->get_column_by_slot_id(first_slot + c)->get(i);
+                            row[c] = datum.is_null() ? NULL_VALUE : datum.get_int32();
+                        }
+                        return row;
+                    };
+                    Filter filter(num_rows);
+                    std::vector<int32_t> probe_ids(num_rows);
+                    for (size_t i = 0; i < num_rows; i++) {
+                        const Row probe = get_row(i, 0);
+                        const Row build = get_row(i, 3);
+                        probe_ids[i] = probe[2];
+                        // Without a matching row, all build columns are NULL.
+                        filter[i] = build[2] != NULL_VALUE && is_match(probe, build, num_keys, correlated);
+                    }
+                    hash_table.remove_duplicate_index(&filter);
+                    for (size_t i = 0; i < num_rows; i++) {
+                        if (filter[i]) {
+                            actual.emplace_back(probe_ids[i]);
+                        }
+                    }
+                }
+
+                std::vector<int32_t> expected;
+                for (const auto& probe : probe_rows) {
+                    if (std::none_of(build_rows.begin(), build_rows.end(),
+                                     [&](const Row& build) { return is_match(probe, build, num_keys, correlated); })) {
+                        expected.emplace_back(probe[2]);
+                    }
+                }
+                ASSERT_EQ(actual, expected);
+                hash_table.close();
+            }
+        }
+    }
 }
 
 // NOLINTNEXTLINE

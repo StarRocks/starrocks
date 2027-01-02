@@ -1675,6 +1675,12 @@ template <bool first_probe, bool is_collision_free_and_unique>
 void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other_conjunct(
         RuntimeState* state, const Buffer<CppType>& build_data, const Buffer<CppType>& probe_data) {
     size_t match_count = 0;
+    // With several keys, the index finds the build rows to be checked because of a NULL key.
+    const auto& null_aware_key_index = _table_items->null_aware_key_index;
+    auto& null_aware_key_state = _probe_state->null_aware_key_state;
+    const uint8_t* probe_nulls = _probe_state->null_array != nullptr ? _probe_state->null_array->data() : nullptr;
+    // The other build rows with the same keys give the same result.
+    const bool match_once = is_collision_free_and_unique || _table_items->only_null_aware_key_conjuncts;
 
     size_t i = _probe_state->cur_probe_index;
     if constexpr (!first_probe) {
@@ -1692,12 +1698,40 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
         for (size_t j = 0; j < state->chunk_size(); j++) {
             _probe_state->probe_match_index[j] = 0;
         }
+        if (null_aware_key_index != nullptr) {
+            if (null_aware_key_state.owner != null_aware_key_index) {
+                null_aware_key_state = {};
+                null_aware_key_state.owner = null_aware_key_index;
+            }
+            null_aware_key_index->prepare_probe(*_probe_state->key_columns, _probe_state->probe_row_count, probe_nulls,
+                                                &null_aware_key_state);
+        }
     }
 
     size_t probe_row_count = _probe_state->probe_row_count;
     for (; i < probe_row_count; i++) {
         size_t build_index = _probe_state->next[i];
-        if (_probe_state->null_array != nullptr && (*_probe_state->null_array)[i] == 1) {
+        if (null_aware_key_index != nullptr) {
+            if (null_aware_key_state.active) {
+                if (_probe_state->cur_nullaware_build_index == 1) {
+                    null_aware_key_index->find_candidates(*_probe_state->key_columns, probe_nulls, i,
+                                                          &null_aware_key_state);
+                }
+                const auto& candidates = null_aware_key_state.candidates;
+                for (size_t c = _probe_state->cur_nullaware_build_index; c <= candidates.size(); c++) {
+                    const uint32_t j = candidates[c - 1];
+                    MATCH_RIGHT_TABLE_ROWS()
+                    if (UNLIKELY(match_count > state->chunk_size())) {
+                        _probe_state->cur_probe_index = i;
+                        _probe_state->cur_build_index = j;
+                        _probe_state->cur_nullaware_build_index = c + 1;
+                        _probe_state->has_remain = true;
+                        _probe_state->count = state->chunk_size();
+                        return;
+                    }
+                }
+            }
+        } else if (_probe_state->null_array != nullptr && (*_probe_state->null_array)[i] == 1) {
             // when left table col value is null needs match all rows in right table
             for (size_t j = _probe_state->cur_nullaware_build_index; j < _table_items->row_count + 1; j++) {
                 MATCH_RIGHT_TABLE_ROWS()
@@ -1725,8 +1759,17 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
                 match_count++;
                 _probe_state->cur_row_match_count++;
 
-                if constexpr (!is_collision_free_and_unique) {
-                    RETURN_IF_CHUNK_FULL()
+                // A row with a NULL key may have filled the chunk, so check it for a unique hash table too.
+                if (UNLIKELY(match_count > state->chunk_size())) {
+                    _probe_state->next[i] = match_once ? 0 : _table_items->next[build_index];
+                    _probe_state->cur_probe_index = i;
+                    _probe_state->cur_build_index = build_index;
+                    _probe_state->has_remain = true;
+                    _probe_state->count = state->chunk_size();
+                    return;
+                }
+                if (match_once) {
+                    break;
                 }
             }
 
@@ -1742,6 +1785,7 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
             _probe_state->build_index[match_count] = 0;
             match_count++;
 
+            build_index = 0;
             RETURN_IF_CHUNK_FULL()
         }
         _probe_state->cur_row_match_count = 0;
