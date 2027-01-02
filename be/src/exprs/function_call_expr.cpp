@@ -31,9 +31,15 @@
 #include "exprs/expr_context.h"
 #include "gutil/strings/substitute.h"
 #include "runtime/current_thread.h"
+#include "runtime/runtime_state.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
+
+static bool is_column_ref(const Expr* expr) {
+    const auto type = expr->node_type();
+    return type == TExprNodeType::SLOT_REF || type == TExprNodeType::PLACEHOLDER_EXPR;
+}
 
 DEFINE_FAIL_POINT(expr_prepare_failed);
 DEFINE_FAIL_POINT(expr_prepare_fragment_local_call_failed);
@@ -260,6 +266,12 @@ bool VectorizedFunctionCallExpr::ngram_bloom_filter(ExprContext* context, const 
     }
 
     FunctionContext* fn_ctx = context->fn_context(_fn_context_index);
+    // Only a case-insensitive index holds the ngrams of lower(column). Checked before the cached state for the same
+    // reason as gram_num.
+    if (!is_column_ref(_children[0]) && (reader_options.index_case_sensitive || !_is_like_on_ascii_lower(fn_ctx))) {
+        return true;
+    }
+
     std::unique_ptr<NgramBloomFilterState>& ngram_state = fn_ctx->get_ngram_state();
 
     // initialize ngram_state: determine whether this index useful or not, split needle into ngram_set if useful
@@ -332,15 +344,37 @@ bool VectorizedFunctionCallExpr::ngram_bloom_filter(ExprContext* context, const 
     }
 }
 
-bool VectorizedFunctionCallExpr::support_ngram_bloom_filter(ExprContext* context) const {
-    FunctionContext* fn_ctx = context->fn_context(_fn_context_index);
-    // if second argument is not const, don't support
-    if (!fn_ctx->is_notnull_constant_column(1)) {
+// A case-insensitive index lowers each value with ICU. lower() that only folds ASCII letters leaves a value that ICU
+// lowers to the same string, so a match in lower(column) is a match in the indexed value. lower() with UTF-8 support
+// does not lower every character the way ICU does (for example U+0130), so it is not used.
+bool VectorizedFunctionCallExpr::_is_like_on_ascii_lower(FunctionContext* fn_ctx) const {
+    if (_fn_desc->name != "LIKE") {
         return false;
     }
+    const auto* lower = dynamic_cast<const VectorizedFunctionCallExpr*>(_children[0]);
+    if (lower == nullptr || lower->_fn_desc == nullptr || lower->_children.size() != 1 ||
+        !is_column_ref(lower->_children[0])) {
+        return false;
+    }
+    if (lower->_fn_desc->name != "lower" && lower->_fn_desc->name != "lcase") {
+        return false;
+    }
+    return fn_ctx->state() != nullptr && !fn_ctx->state()->lower_upper_support_utf8();
+}
 
-    return _fn_desc->name == "LIKE" || _fn_desc->name == "ngram_search" ||
-           _fn_desc->name == "ngram_search_case_insensitive";
+bool VectorizedFunctionCallExpr::support_ngram_bloom_filter(ExprContext* context) const {
+    FunctionContext* fn_ctx = context->fn_context(_fn_context_index);
+    if (_fn_desc->name != "LIKE" && _fn_desc->name != "ngram_search" &&
+        _fn_desc->name != "ngram_search_case_insensitive") {
+        return false;
+    }
+    // The index holds the ngrams of the column itself, not those of an expression such as reverse(column). LIKE on
+    // lower(column) is the exception: a case-insensitive index holds its ngrams, see ngram_bloom_filter().
+    if (!is_column_ref(_children[0]) && !_is_like_on_ascii_lower(fn_ctx)) {
+        return false;
+    }
+    // if second argument is not const, don't support
+    return fn_ctx->is_notnull_constant_column(1);
 }
 
 // return false if this index can not be used, otherwise set ngram_set and return true
@@ -365,6 +399,13 @@ bool VectorizedFunctionCallExpr::split_normal_string_to_ngram(const Slice& needl
         }
     } else {
         // gram_num is not a usable constant: the index cannot be matched against it.
+        return false;
+    }
+
+    // The index holds ngrams of characters. Without UTF-8 support ngram_search compares ngrams of bytes, which two
+    // strings can share without sharing any ngram of characters.
+    const bool utf8 = fn_ctx->state() != nullptr && fn_ctx->state()->ngram_search_support_utf8();
+    if (!utf8 && !validate_ascii_fast(needle.data, needle.size)) {
         return false;
     }
 
@@ -444,6 +485,10 @@ bool VectorizedFunctionCallExpr::split_like_string_to_ngram(const Slice& needle,
                 ngram_set.push_back(std::move(cur_valid_grams));
                 cur_valid_grams.clear();
                 cur_valid_grams_num = 0;
+                // an escaped character is one gram, do not stop between the backslash and the character
+                if (needle[cur_grams_begin_index] == '\\' && cur_grams_begin_index + 1 < needle.size) {
+                    ++cur_grams_begin_index;
+                }
                 cur_grams_begin_index +=
                         UTF8_BYTE_LENGTH_TABLE[static_cast<unsigned char>(needle.data[cur_grams_begin_index])];
                 break;

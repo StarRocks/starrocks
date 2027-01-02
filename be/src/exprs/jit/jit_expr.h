@@ -42,6 +42,15 @@ public:
 
     Status prepare_impl(RuntimeState* state, ExprContext* context);
 
+    bool support_ngram_bloom_filter(ExprContext* context) const override {
+        return _expr->support_ngram_bloom_filter(context);
+    }
+
+    bool ngram_bloom_filter(ExprContext* context, const BloomFilter* bf,
+                            const NgramBloomFilterReaderOptions& reader_options) const override {
+        return _expr->ngram_bloom_filter(context, bf, reader_options);
+    }
+
 protected:
     // Compile the expression into native code and retrieve the function pointer.
     // if compile failed, fallback to original expr.

@@ -23,6 +23,7 @@
 #include "column/column_viewer.h"
 #include "column/fixed_length_column.h"
 #include "common/bloom_filter.h"
+#include "exprs/binary_predicate.h"
 #include "exprs/expr_context.h"
 #include "exprs/exprs_test_helper.h"
 #include "exprs/function_call_expr.h"
@@ -529,18 +530,53 @@ protected:
                 builder.append_null();
                 continue;
             }
-            Slice slice(value);
-            builder.append(slice);
-            // These test inputs are ASCII, so each four-byte window is a gram.
-            for (size_t i = 0; i + _options.index_gram_num <= slice.size; ++i) {
-                _bf->add_bytes(slice.data + i, _options.index_gram_num);
-            }
+            builder.append(Slice(value));
+            add_grams(value);
         }
         _input = builder.build(false);
         return _input;
     }
 
+    void add_grams(const std::string& value) {
+        // These test inputs are ASCII, so each four-byte window is a gram.
+        for (size_t i = 0; i + _options.index_gram_num <= value.size(); ++i) {
+            _bf->add_bytes(value.data() + i, _options.index_gram_num);
+        }
+    }
+
+    Expr* make_column(const ColumnPtr& input) {
+        TExprNode argument;
+        argument.node_type = TExprNodeType::SLOT_REF;
+        argument.type = gen_type_desc(TPrimitiveType::VARCHAR);
+        return _pool.add(new MockColumnExpr(argument, input));
+    }
+
+    Expr* make_lower(Expr* argument) {
+        TFunction function;
+        TFunctionName name;
+        name.__set_function_name("lower");
+        function.__set_name(name);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_fid(30140);
+        function.__set_has_var_args(false);
+        function.__set_arg_types({gen_type_desc(TPrimitiveType::VARCHAR)});
+        function.__set_ret_type(gen_type_desc(TPrimitiveType::VARCHAR));
+
+        TExprNode node;
+        node.node_type = TExprNodeType::FUNCTION_CALL;
+        node.num_children = 1;
+        node.type = gen_type_desc(TPrimitiveType::VARCHAR);
+        node.__set_fn(function);
+        auto* lower = _pool.add(new VectorizedFunctionCallExpr(node));
+        lower->add_child(argument);
+        return lower;
+    }
+
     Expr* make_like(const ColumnPtr& input, const std::string& pattern) {
+        return make_like(make_column(input), pattern);
+    }
+
+    Expr* make_like(Expr* haystack, const std::string& pattern) {
         TFunction function;
         TFunctionName name;
         name.__set_function_name("LIKE");
@@ -561,7 +597,7 @@ protected:
         TExprNode argument;
         argument.node_type = TExprNodeType::SLOT_REF;
         argument.type = gen_type_desc(TPrimitiveType::VARCHAR);
-        like->add_child(_pool.add(new MockColumnExpr(argument, input)));
+        like->add_child(haystack);
         like->add_child(_pool.add(new MockConstVectorizedExpr<TYPE_VARCHAR>(argument, pattern)));
         return like;
     }
@@ -695,6 +731,92 @@ TEST_F(NgramBloomFilterNotPredicateTest, ConjunctionStillPrunesUsingPositiveChil
     EXPECT_TRUE(_context->support_ngram_bloom_filter());
     EXPECT_FALSE(_context->ngram_bloom_filter(_bf.get(), _options));
     check_rows({0, 0, -1});
+}
+
+TEST_F(NgramBloomFilterNotPredicateTest, DisjunctionPrunesOnlyIfEveryBranchIsMissing) {
+    auto input = make_input({"keep", "skip", nullptr});
+    auto* missing = make_like(input, "%absent%");
+    ASSERT_NO_FATAL_FAILURE(prepare(make_compound(TExprOpcode::COMPOUND_OR, {missing, make_like(input, "%keep%")})));
+    EXPECT_TRUE(_context->support_ngram_bloom_filter());
+    EXPECT_TRUE(_context->ngram_bloom_filter(_bf.get(), _options));
+    check_rows({1, 0, -1});
+}
+
+TEST_F(NgramBloomFilterNotPredicateTest, DisjunctionOfMissingBranchesPrunes) {
+    auto input = make_input({"alpha"});
+    ASSERT_NO_FATAL_FAILURE(prepare(
+            make_compound(TExprOpcode::COMPOUND_OR, {make_like(input, "%absent%"), make_like(input, "%keep%")})));
+    EXPECT_TRUE(_context->support_ngram_bloom_filter());
+    EXPECT_FALSE(_context->ngram_bloom_filter(_bf.get(), _options));
+}
+
+TEST_F(NgramBloomFilterNotPredicateTest, DisjunctionWithUnsupportedBranchKeepsPage) {
+    auto input = make_input({"alpha"});
+    auto* not_like = make_compound(TExprOpcode::COMPOUND_NOT, {make_like(input, "%absent%")});
+    ASSERT_NO_FATAL_FAILURE(prepare(make_compound(TExprOpcode::COMPOUND_OR, {not_like, make_like(input, "%keep%")})));
+    EXPECT_FALSE(_context->support_ngram_bloom_filter());
+    EXPECT_TRUE(_context->ngram_bloom_filter(_bf.get(), _options));
+    check_rows({1});
+}
+
+// "x = false" is true for the rows that do not match.
+TEST_F(NgramBloomFilterNotPredicateTest, ComparisonOfLikeKeepsPage) {
+    auto input = make_input({"alpha"});
+    TExprNode node;
+    node.node_type = TExprNodeType::BINARY_PRED;
+    node.__set_opcode(TExprOpcode::EQ);
+    node.num_children = 2;
+    node.__set_child_type(TPrimitiveType::BOOLEAN);
+    node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+    auto* eq = _pool.add(VectorizedBinaryPredicateFactory::from_thrift(node));
+    TExprNode literal;
+    literal.node_type = TExprNodeType::BOOL_LITERAL;
+    literal.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+    eq->add_child(make_like(input, "%absent%"));
+    eq->add_child(_pool.add(new MockConstVectorizedExpr<TYPE_BOOLEAN>(literal, false)));
+    ASSERT_NO_FATAL_FAILURE(prepare(eq));
+    EXPECT_FALSE(_context->support_ngram_bloom_filter());
+    EXPECT_TRUE(_context->ngram_bloom_filter(_bf.get(), _options));
+    check_rows({1});
+}
+
+// A case-insensitive index holds the lowered ngrams, so LIKE on lower(column) can prune by it, but not by a
+// case-sensitive one.
+TEST_F(NgramBloomFilterNotPredicateTest, LikeOnLowerPrunesOnlyCaseInsensitiveIndex) {
+    auto input = make_input({"STARROCKS"});
+    // A case-insensitive index holds the grams of the lowered value.
+    add_grams("starrocks");
+    ASSERT_NO_FATAL_FAILURE(prepare(make_like(make_lower(make_column(input)), "%absent%")));
+    EXPECT_TRUE(_context->support_ngram_bloom_filter());
+    EXPECT_TRUE(_context->ngram_bloom_filter(_bf.get(), _options));
+    _options.index_case_sensitive = false;
+    EXPECT_FALSE(_context->ngram_bloom_filter(_bf.get(), _options));
+    check_rows({0});
+}
+
+TEST_F(NgramBloomFilterNotPredicateTest, LikeOnLowerKeepsMatchingPage) {
+    auto input = make_input({"STARROCKS"});
+    add_grams("starrocks");
+    _options.index_case_sensitive = false;
+    ASSERT_NO_FATAL_FAILURE(prepare(make_like(make_lower(make_column(input)), "%Rocks%")));
+    EXPECT_TRUE(_context->support_ngram_bloom_filter());
+    EXPECT_TRUE(_context->ngram_bloom_filter(_bf.get(), _options));
+    _context->close(&_state);
+    _context.reset();
+
+    ASSERT_NO_FATAL_FAILURE(prepare(make_like(make_lower(make_column(input)), "%rocks%")));
+    EXPECT_TRUE(_context->ngram_bloom_filter(_bf.get(), _options));
+    check_rows({1});
+}
+
+// lower() with UTF-8 support does not lower every character as the index does.
+TEST_F(NgramBloomFilterNotPredicateTest, LikeOnUtf8LowerKeepsPage) {
+    _state._query_options.__set_lower_upper_support_utf8(true);
+    auto input = make_input({"starrocks"});
+    _options.index_case_sensitive = false;
+    ASSERT_NO_FATAL_FAILURE(prepare(make_like(make_lower(make_column(input)), "%absent%")));
+    EXPECT_FALSE(_context->support_ngram_bloom_filter());
+    EXPECT_TRUE(_context->ngram_bloom_filter(_bf.get(), _options));
 }
 
 } // namespace starrocks

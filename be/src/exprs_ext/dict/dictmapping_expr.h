@@ -47,6 +47,15 @@ public:
 
     bool is_dictmapping_expr() const override { return true; }
 
+    bool support_ngram_bloom_filter(ExprContext* context) const override {
+        return get_child(1)->support_ngram_bloom_filter(context);
+    }
+
+    bool ngram_bloom_filter(ExprContext* context, const BloomFilter* bf,
+                            const NgramBloomFilterReaderOptions& reader_options) const override {
+        return get_child(1)->ngram_bloom_filter(context, bf, reader_options);
+    }
+
     template <class Rewrite>
     Status rewrite(Rewrite&& rewriter) {
         std::call_once(*_rewrite_once_flag, [&]() {

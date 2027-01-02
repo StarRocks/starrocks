@@ -184,7 +184,7 @@ public:
     virtual JitScore compute_jit_score(RuntimeState* state) const;
 #endif
 
-    // Return true if this expr or any of its children support ngram bloom filter, otherwise return flase
+    // Return true if a page can be skipped for this conjunct when it lacks the searched ngrams
     virtual bool support_ngram_bloom_filter(ExprContext* context) const;
 
     // Return false to filter out a data page.
@@ -209,6 +209,9 @@ public:
     virtual Status do_for_each_child(const std::function<Status(Expr*)>& callback);
 
 protected:
+    // For a comparison of a similarity with a literal: true if a similarity of 0 does not satisfy it.
+    bool _rejects_zero_similarity(ExprContext* context) const;
+
     friend class MathFunctions;
     friend class StringFunctions;
     friend class ExecNode;

@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "base/failpoint/fail_point.h"
+#include "column/column_helper.h"
 #include "exprs/expr_context.h"
 #include "runtime/current_thread.h"
 
@@ -411,25 +412,57 @@ JitScore Expr::compute_jit_score(RuntimeState* state) const {
 }
 #endif
 
+// A page is skipped when none of its values contains the searched ngrams. That is only right for a conjunct that cannot
+// be true on such a value: AND and OR of supported conjuncts, and a comparison that rejects a similarity of 0. Any
+// other expression, such as IF or COALESCE, may turn the missing match into true.
 bool Expr::support_ngram_bloom_filter(ExprContext* context) const {
-    bool support = false;
-    for (auto& child : _children) {
-        if (child->support_ngram_bloom_filter(context)) {
-            return true;
+    auto supports = [context](const Expr* child) { return child->support_ngram_bloom_filter(context); };
+    if (_node_type == TExprNodeType::COMPOUND_PRED) {
+        if (_opcode == TExprOpcode::COMPOUND_AND) {
+            return std::any_of(_children.begin(), _children.end(), supports);
         }
+        return _opcode == TExprOpcode::COMPOUND_OR && std::all_of(_children.begin(), _children.end(), supports);
     }
-    return support;
+    if (_node_type == TExprNodeType::BINARY_PRED) {
+        return _children[0]->type().type == TYPE_DOUBLE && supports(_children[0]) &&
+               (is_index_only_filter() || _rejects_zero_similarity(context));
+    }
+    return false;
 }
 
 bool Expr::ngram_bloom_filter(ExprContext* context, const BloomFilter* bf,
                               const NgramBloomFilterReaderOptions& reader_options) const {
-    bool no_need_to_filt = true;
-    for (auto& child : _children) {
-        if (!child->ngram_bloom_filter(context, bf, reader_options)) {
-            return false;
-        }
+    if (!support_ngram_bloom_filter(context)) {
+        return true;
     }
-    return no_need_to_filt;
+    auto may_match = [&](const Expr* child) { return child->ngram_bloom_filter(context, bf, reader_options); };
+    if (_opcode == TExprOpcode::COMPOUND_OR) {
+        return std::any_of(_children.begin(), _children.end(), may_match);
+    }
+    return std::all_of(_children.begin(), _children.end(), [&](const Expr* child) {
+        return !child->support_ngram_bloom_filter(context) || may_match(child);
+    });
+}
+
+bool Expr::_rejects_zero_similarity(ExprContext* context) const {
+    Expr* bound = _children[1];
+    if (!bound->is_constant() || !bound->children().empty() || bound->type().type != TYPE_DOUBLE) {
+        return false;
+    }
+    auto column = bound->evaluate_const(context);
+    if (!column.ok() || column.value() == nullptr || column.value()->has_null()) {
+        return false;
+    }
+    const double value = ColumnHelper::get_const_value<TYPE_DOUBLE>(column.value());
+    switch (_opcode) {
+    case TExprOpcode::GT:
+        return value >= 0;
+    case TExprOpcode::GE:
+    case TExprOpcode::EQ:
+        return value > 0;
+    default:
+        return false;
+    }
 }
 
 bool Expr::is_index_only_filter() const {
