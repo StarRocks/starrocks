@@ -14,7 +14,7 @@
 
 package com.starrocks.sql.plan;
 
-import com.starrocks.sql.ast.expression.LambdaArgument;
+import com.starrocks.sql.ast.LambdaArgument;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
