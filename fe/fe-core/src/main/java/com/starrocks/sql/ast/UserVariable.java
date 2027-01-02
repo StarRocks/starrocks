@@ -130,9 +130,16 @@ public class UserVariable extends SetListItem {
 
         int lengthOffset = getOffset(bytes);
 
+        //JSON type will be stored as string type
+        if (targetType.isJsonType()) {
+            targetType = VarcharType.VARCHAR;
+        }
+
         // process null value
+        // Keep the type of the subquery. A NULL result and a non-NULL result must give the same variable type,
+        // or a function that needs an array argument rejects the variable when the subquery returns NULL.
         if (lengthOffset == -1) {
-            return NullLiteral.create(VarcharType.VARCHAR);
+            return NullLiteral.create(targetType);
         }
 
         String value;
@@ -141,11 +148,6 @@ public class UserVariable extends SetListItem {
         } catch (Exception e) {
             throw new SemanticException("unable decode bytes to string. bytes offset: %s, bytes length: %s",
                     lengthOffset, bytes.length);
-        }
-
-        //JSON type will be stored as string type
-        if (targetType.isJsonType()) {
-            targetType = VarcharType.VARCHAR;
         }
 
         if (targetType.isScalarType()) {

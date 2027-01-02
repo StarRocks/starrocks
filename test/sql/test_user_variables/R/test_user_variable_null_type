@@ -1,0 +1,51 @@
+-- name: test_user_variable_null_type
+CREATE TABLE t_null_type (pk BIGINT, activity STRING, amount INT) DUPLICATE KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+SET @arr = (SELECT ARRAY_AGG(activity) FROM t_null_type);
+-- result:
+-- !result
+SELECT @arr;
+-- result:
+None
+-- !result
+SELECT ARRAY_CONTAINS(ARRAY_CONCAT(@arr), "a");
+-- result:
+None
+-- !result
+SELECT ARRAY_LENGTH(@arr);
+-- result:
+None
+-- !result
+SELECT /*+ SET_USER_VARIABLE(@hint_arr = (SELECT ARRAY_AGG(activity) FROM t_null_type)) */ ARRAY_CONTAINS(ARRAY_CONCAT(@hint_arr), "a");
+-- result:
+None
+-- !result
+SET @num = (SELECT MAX(amount) FROM t_null_type);
+-- result:
+-- !result
+SELECT @num, @num + 1;
+-- result:
+None	None
+-- !result
+INSERT INTO t_null_type VALUES (1, "a", 10);
+-- result:
+-- !result
+SET @arr = (SELECT ARRAY_AGG(activity) FROM t_null_type);
+-- result:
+-- !result
+SELECT ARRAY_CONTAINS(ARRAY_CONCAT(@arr), "a");
+-- result:
+1
+-- !result
+SELECT ARRAY_LENGTH(@arr);
+-- result:
+1
+-- !result
+SET @num = (SELECT MAX(amount) FROM t_null_type);
+-- result:
+-- !result
+SELECT @num, @num + 1;
+-- result:
+10	11
+-- !result
