@@ -41,6 +41,7 @@
 #include "common/config_primary_key_fwd.h"
 #include "common/config_rowset_fwd.h"
 #include "common/config_storage_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/logging.h"
 #include "fs/bundle_file.h"
 #include "fs/fs.h"
@@ -5604,6 +5605,162 @@ TEST_P(LakePrimaryKeyPublishTest, native_geo_primary_key_lifecycle) {
     ASSERT_NO_FATAL_FAILURE(read_version(version + 1, data.final_rows(data.kReinserted)));
     ASSERT_NO_FATAL_FAILURE(publish(version + 2, {{data.kUpdated}}, false));
     ASSERT_NO_FATAL_FAILURE(read_version(version + 2, data.final_rows(data.kUpdated)));
+}
+
+TEST_P(LakePrimaryKeyPublishTest, native_geo_partial_updates) {
+    using Data = PrimaryKeyGeoTestData;
+    using ColumnSets = std::vector<std::vector<std::vector<std::string>>>;
+    Data data;
+    ConfigResetGuard<bool> spill(&config::enable_load_spill, false);
+    auto run = [&](PartialUpdateMode mode, bool flexible) {
+        SCOPED_TRACE(fmt::format("mode={} flexible={}", PartialUpdateMode_Name(mode), flexible));
+        auto columns = data.columns();
+        if (flexible) columns.resize(Data::kScalarColumns + 2);
+        _tablet_metadata = generate_simple_tablet_metadata(PRIMARY_KEYS, 0);
+        _tablet_metadata->set_enable_persistent_index(true);
+        _tablet_metadata->set_persistent_index_type(PersistentIndexTypePB::CLOUD_NATIVE);
+        auto* schema = _tablet_metadata->mutable_schema();
+        schema->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+        constexpr int uid_base = 10; // Keep storage UIDs distinct from positions and input slots.
+        schema->set_next_column_unique_id(uid_base + columns.size());
+        for (int i = 0; i < columns.size(); ++i)
+            ASSERT_OK(t_column_to_pb_column(uid_base + i, columns[i], schema->add_column()));
+        ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+        _tablet_schema = TabletSchema::create(*schema);
+        _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+        const auto tablet_id = _tablet_metadata->id();
+        auto descriptors = data.slots();
+
+        auto publish = [&](int version, const Data::Batches& batches, const Data::ColumnIds& ids,
+                           PartialUpdateMode write_mode, const ColumnSets& sets = {}) {
+            SCOPED_TRACE(version);
+            const auto txn = next_id();
+            auto slots = data.select_slots(descriptors, ids);
+            constexpr SlotId cset_slot = Data::kColumns + 1;
+            SlotDescriptor cset(cset_slot, LOAD_CSET_COLUMN, TypeDescriptor(TYPE_SMALLINT));
+            auto* registry = FlexiblePartialUpdateRegistry::instance();
+            auto dictionary = sets.empty() ? nullptr : registry->retain(txn);
+            DeferOp release([&] {
+                if (dictionary) registry->release(txn);
+            });
+            if (dictionary) slots.insert(std::prev(slots.end()), &cset);
+            ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
+                                                 .set_tablet_manager(_tablet_mgr.get())
+                                                 .set_tablet_id(tablet_id)
+                                                 .set_txn_id(txn)
+                                                 .set_partition_id(_partition_id)
+                                                 .set_mem_tracker(_mem_tracker.get())
+                                                 .set_schema_id(_tablet_schema->id())
+                                                 .set_slot_descriptors(&slots)
+                                                 .set_profile(&_dummy_runtime_profile)
+                                                 .set_partial_update_mode(write_mode)
+                                                 .set_flexible_partial_update(dictionary != nullptr)
+                                                 .build());
+            ASSERT_OK(writer->open());
+            for (size_t i = 0; i < batches.size(); ++i) {
+                auto chunk = data.partial_chunk(*_schema, batches[i], ids);
+                if (dictionary) {
+                    auto set_ids = Int16Column::create();
+                    auto ops = Int8Column::create();
+                    for (size_t j = 0; j < batches[i].size(); ++j) {
+                        const auto id = dictionary->intern(sets[i][j]);
+                        ASSERT_NE(kInvalidColumnSetId, id);
+                        set_ids->append(static_cast<int16_t>(id));
+                        ops->append(batches[i][j].marker == 0 ? TOpType::DELETE : TOpType::UPSERT);
+                    }
+                    chunk->append_column(std::move(set_ids), cset_slot);
+                    chunk->update_column(std::move(ops), Data::kColumns);
+                }
+                std::vector<uint32_t> indexes(chunk->num_rows());
+                std::iota(indexes.begin(), indexes.end(), 0);
+                ASSERT_OK(writer->write(*chunk, indexes.data(), indexes.size()));
+                if ((dictionary && i == 0) || (i == 1 && batches.size() == 3)) ASSERT_OK(writer->flush());
+            }
+            ASSIGN_OR_ABORT(auto log, writer->finish_with_txnlog());
+            writer->close();
+            if (write_mode != PartialUpdateMode::UNKNOWN_MODE) {
+                const auto& op = log->op_write();
+                EXPECT_EQ(write_mode, op.txn_meta().partial_update_mode());
+                EXPECT_EQ(dictionary != nullptr, op.txn_meta().flexible_partial_update());
+                const auto files = batches.size() > 1 ? 2 : 1;
+                EXPECT_EQ(files, op.rowset().segment_metas_size());
+            }
+            ASSERT_OK(publish_single_version(tablet_id, version, txn).status());
+        };
+        auto read_version = [&](int version, const Data::PartialExpected& expected) {
+            SCOPED_TRACE(version);
+            ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+            ASSERT_NO_FATAL_FAILURE(
+                    data.check_schema(*TabletSchema::create(metadata->schema()), columns.size(), uid_base));
+            ASSIGN_OR_ABORT(auto chunk, read(tablet_id, version));
+            ASSERT_EQ(columns.size(), chunk->num_columns());
+            data.check_partial_rows(*chunk, expected);
+        };
+        auto verify = [&](int version, const Data::ColumnIds& geo) {
+            ASSIGN_OR_ABORT(auto original, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
+            ASSERT_EQ(1, original->rowsets_size());
+            const auto segment = original->rowsets(0).id();
+            DelVector deleted;
+            ASSERT_OK(_primary_key_mgr->get_del_vec_in_meta({tablet_id, segment}, version, true, &deleted));
+            ASSERT_GT(deleted.cardinality(), 0);
+            EXPECT_TRUE(deleted.roaring()->contains(0));
+            if (data.is_column_mode(mode)) {
+                ASSIGN_OR_ABORT(auto current, _tablet_mgr->get_tablet_metadata(tablet_id, version - 1));
+                const auto groups = current->dcg_meta().dcgs().find(segment);
+                ASSERT_NE(current->dcg_meta().dcgs().end(), groups);
+                EXPECT_GE(groups->second.versions_size(), 2);
+                std::set<int> uids;
+                for (int i = 0; i < groups->second.versions_size(); ++i) {
+                    if (groups->second.versions(i) == version - 1) {
+                        const auto& ids = groups->second.unique_column_ids(i).column_ids();
+                        uids.insert(ids.begin(), ids.end());
+                        EXPECT_FALSE(groups->second.column_files(i).empty());
+                    }
+                }
+                std::set<int> expected_uids;
+                for (auto id = std::next(geo.begin()); id != geo.end(); ++id) expected_uids.insert(uid_base + *id);
+                EXPECT_EQ(expected_uids, uids);
+            }
+        };
+        auto compact = [&](int version, const Data::PartialExpected& expected) {
+            ASSIGN_OR_ABORT(auto before, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+            auto inputs = Rowset::get_rowsets(_tablet_mgr.get(), before);
+            ASSERT_GT(inputs.size(), 1);
+            const auto txn = next_id();
+            CompactionTaskContext context(txn, tablet_id, version, false, false, nullptr);
+            ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(&context, std::move(inputs)));
+            ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+            ASSIGN_OR_ABORT(auto compacted, publish_single_version(tablet_id, version + 1, txn));
+            ASSERT_EQ(1, compacted->rowsets_size());
+            EXPECT_GT(compacted->rowsets(0).id(), before->rowsets(before->rowsets_size() - 1).id());
+            _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+            _tablet_mgr->metacache()->prune();
+            read_version(version + 1, expected);
+        };
+        if (!flexible) {
+            data.write_partial_history(mode, publish, read_version, verify, compact, 1);
+            return;
+        }
+        const Data::ColumnIds all{0, 1, 2, 3, 4};
+        ASSERT_NO_FATAL_FAILURE(publish(2, {{{1, 1, 1}, {3, 2, 2}}}, all, PartialUpdateMode::UNKNOWN_MODE));
+        // Marker zero encodes the DELETE in the mixed operation batch.
+        ASSERT_NO_FATAL_FAILURE(publish(3, {{{1, 4, 4}, {1, 6, 6}, {3, 0, 2}}, {{1, 12, 12}, {2, 14, 14}}}, all, mode,
+                                        {{{"c0", "c4"}, {"c0", "c1"}, {"c0"}}, {{"c0", "c3"}, {"c0", "c1", "c4"}}}));
+        ASSERT_NO_FATAL_FAILURE(read_version(2, Data::PartialExpected({{1, {0, 1, 1, 1, 1}}, {3, {0, 2, 2, 2, 2}}})));
+        const Data::PartialExpected expected{{1, {0, 6, 1, 12, 4}}, {2, {0, 14, 0, 0, 14}}};
+        ASSERT_NO_FATAL_FAILURE(read_version(3, expected));
+        ASSERT_NO_FATAL_FAILURE(verify(3, {}));
+        ASSERT_NO_FATAL_FAILURE(compact(3, expected));
+        auto updated = expected;
+        updated.at(1)[3] = 16;
+        ASSERT_NO_FATAL_FAILURE(publish(5, {{{1, 16, 16}}}, all, mode, {{{"c0", "c3"}}}));
+        ASSERT_NO_FATAL_FAILURE(read_version(5, updated));
+    };
+    for (auto mode : {PartialUpdateMode::ROW_MODE, PartialUpdateMode::AUTO_MODE, PartialUpdateMode::COLUMN_UPSERT_MODE,
+                      PartialUpdateMode::COLUMN_UPDATE_MODE}) {
+        ASSERT_NO_FATAL_FAILURE(run(mode, false));
+    }
+    ASSERT_NO_FATAL_FAILURE(run(PartialUpdateMode::ROW_MODE, true));
 }
 
 INSTANTIATE_TEST_SUITE_P(LakePrimaryKeyPublishTest, LakePrimaryKeyPublishTest,
