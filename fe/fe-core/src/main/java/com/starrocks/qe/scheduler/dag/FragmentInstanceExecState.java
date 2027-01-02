@@ -100,17 +100,9 @@ public class FragmentInstanceExecState {
     private final long lastMissingHeartbeatTime;
     private final long lastStartTime;
 
-<<<<<<< HEAD
-=======
     // Whether the state is FAILED because of the deployment and not because of a report from the worker.
     private boolean deploymentFailed = false;
-    // Whether the deployment failed without an answer from the worker: the RPC failed, timed out or was interrupted
-    // after the request had been sent. The worker may then run the instance although its state is FAILED.
-    private boolean deploymentOutcomeUnknown = false;
-    // Whether the worker reported the final status of an instance whose deployment outcome was unknown.
-    private boolean doneReportedAfterUnknownDeployment = false;
 
->>>>>>> a9e338a ([BugFix] Keep the final report of an instance in the query profile when the query ends (#88305))
     private FragmentInstance fragmentInstance;
 
     /**
@@ -337,7 +329,7 @@ public class FragmentInstanceExecState {
             transitionState(State.DEPLOYING, State.EXECUTING);
         } else {
             MetricRepo.COUNTER_BRPC_EXEC_PLAN_FRAGMENT_ERROR.increase(1L);
-            transitionState(State.DEPLOYING, State.FAILED);
+            failDeployment();
 
             if (errMsg == null) {
                 errMsg = "exec rpc error.";
@@ -554,17 +546,13 @@ public class FragmentInstanceExecState {
         }
     }
 
-<<<<<<< HEAD
-=======
-    private synchronized void failDeployment(boolean outcomeUnknown) {
+    private synchronized void failDeployment() {
         if (state == State.DEPLOYING) {
             state = State.FAILED;
             deploymentFailed = true;
-            deploymentOutcomeUnknown = outcomeUnknown;
         }
     }
 
->>>>>>> a9e338a ([BugFix] Keep the final report of an instance in the query profile when the query ends (#88305))
     public State getState() {
         return state;
     }
