@@ -18,10 +18,7 @@
 
 #include <functional>
 #include <iostream>
-<<<<<<< HEAD
-=======
 #include <map>
->>>>>>> 433c7acc8b9 ([BugFix][RB-2877] Read a CHAR column default without its zero padding (#75209))
 #include <string>
 
 #include "base/testutil/assert.h"
