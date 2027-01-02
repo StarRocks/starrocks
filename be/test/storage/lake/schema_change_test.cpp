@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <functional>
 #include <numeric>
 #include <thread>
@@ -37,6 +38,9 @@
 #include "fs/fs_util.h"
 #include "gutil/strings/substitute.h"
 #include "storage/chunk_helper.h"
+#include "storage/geo_rollup_test_data.h"
+#include "storage/lake/compaction_task.h"
+#include "storage/lake/compaction_task_context.h"
 #include "storage/lake/delta_writer.h"
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
@@ -146,6 +150,116 @@ protected:
 
     int64_t _partition_id = 100;
 };
+
+class NativeGeoRollupTest : public TestBase {
+public:
+    NativeGeoRollupTest() : TestBase("lake_native_geo_rollup") { clear_and_init_test_dir(); }
+};
+
+TEST_F(NativeGeoRollupTest, duplicate_rollup) {
+    GeoRollupTestData data;
+    ASSERT_NO_FATAL_FAILURE(data.init());
+    const auto partition_id = next_id();
+    auto create = [&](TabletMetadata* metadata, const TTabletSchema& schema) {
+        metadata->set_id(next_id());
+        metadata->set_version(1);
+        metadata->set_next_rowset_id(1);
+        RETURN_IF_ERROR(convert_t_schema_to_pb_schema(schema, metadata->mutable_schema()));
+        return _tablet_mgr->put_tablet_metadata(*metadata);
+    };
+    const auto base_thrift = data.schema(next_id(), false);
+    const auto target_thrift = data.schema(next_id(), true);
+    TabletMetadata base, target;
+    ASSERT_OK(create(&base, base_thrift));
+    ASSERT_OK(create(&target, target_thrift));
+    auto write = [&](const TabletMetadata& tablet, int version, int batch) {
+        const auto txn = next_id();
+        ASSIGN_OR_RETURN(auto writer, DeltaWriterBuilder()
+                                              .set_tablet_manager(_tablet_mgr.get())
+                                              .set_tablet_id(tablet.id())
+                                              .set_txn_id(txn)
+                                              .set_partition_id(partition_id)
+                                              .set_schema_id(tablet.schema().id())
+                                              .set_mem_tracker(_mem_tracker.get())
+                                              .build());
+        DeferOp close([&] { writer->close(); });
+        RETURN_IF_ERROR(writer->open());
+        auto schema = TabletSchema::create(tablet.schema());
+        const uint32_t indexes[] = {0, 1};
+        for (int chunk = 0; chunk < data.kChunksPerRowset; ++chunk) {
+            const int first = batch * data.kRowsPerRowset + chunk * data.kChunkRows;
+            RETURN_IF_ERROR(writer->write(*data.chunk(*schema->schema(), first), indexes, data.kChunkRows));
+        }
+        RETURN_IF_ERROR(writer->finish_with_txnlog().status());
+        return publish_single_version(tablet.id(), version, txn).status();
+    };
+    auto check = [&](TabletManager* manager, int64_t id, int version, bool rollup, int rows) {
+        ASSIGN_OR_ABORT(auto metadata, manager->get_tablet_metadata(id, version, false));
+        ASSERT_EQ(id, metadata->id());
+        EXPECT_EQ(rollup ? target_thrift.id : base_thrift.id, metadata->schema().id());
+        EXPECT_EQ(0, metadata->schema().schema_version());
+        RecordProperty(std::string(rollup ? "target_v" : "base_v") + std::to_string(version),
+                       metadata->ShortDebugString());
+        auto schema = TabletSchema::create(metadata->schema());
+        TabletReader reader(manager, metadata, *schema->schema());
+        ASSERT_OK(reader.prepare());
+        ASSERT_OK(reader.open(TabletReaderParams()));
+        ASSERT_NO_FATAL_FAILURE(data.check(&reader, *schema, rollup, rows));
+    };
+    int version = 1;
+    for (int batch = 0; batch < data.kHistory; ++batch) {
+        ASSERT_OK(write(base, ++version, batch));
+    }
+    ASSERT_NO_FATAL_FAILURE(check(_tablet_mgr.get(), base.id(), version, false, data.kHistory * data.kRowsPerRowset));
+
+    const auto alter_txn = next_id();
+    TAlterTabletReqV2 request;
+    request.__set_base_tablet_id(base.id());
+    request.__set_new_tablet_id(target.id());
+    request.__set_txn_id(alter_txn);
+    request.__set_alter_version(version);
+    request.__set_base_tablet_read_schema(base_thrift);
+    data.set_rollup_request(&request);
+    ASSERT_OK(SchemaChangeHandler(_tablet_mgr.get()).process_alter_tablet(request));
+    ASSIGN_OR_ABORT(auto log, _tablet_mgr->get_txn_log(target.id(), alter_txn));
+    ASSERT_EQ(target.id(), log->tablet_id());
+    ASSERT_TRUE(log->has_op_schema_change());
+    const auto& op = log->op_schema_change();
+    ASSERT_EQ(version, op.alter_version());
+    ASSERT_EQ(data.kHistory, op.rowsets_size());
+    for (const auto& rowset : op.rowsets()) {
+        EXPECT_EQ(data.kRowsPerRowset, rowset.num_rows());
+        EXPECT_GT(rowset.segment_metas_size(), 0);
+    }
+    TxnInfoPB alter_info;
+    alter_info.set_txn_id(alter_txn);
+    ASSERT_OK(publish_version(_tablet_mgr.get(), target.id(), 1, ++version, std::span<const TxnInfoPB>(&alter_info, 1),
+                              false)
+                      .status());
+    ASSERT_NO_FATAL_FAILURE(check(_tablet_mgr.get(), target.id(), version, true, data.kHistory * data.kRowsPerRowset));
+    ASSERT_OK(write(target, ++version, data.kHistory));
+    ASSERT_NO_FATAL_FAILURE(check(_tablet_mgr.get(), target.id(), version, true, data.kRows));
+
+    ASSIGN_OR_ABORT(auto before_compaction, _tablet_mgr->get_tablet_metadata(target.id(), version));
+    const auto compact_txn = next_id();
+    // A tiny rollup is below the automatic size-tiered compaction threshold.
+    CompactionTaskContext context(compact_txn, target.id(), version, true, false, nullptr);
+    ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(&context));
+    ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+    ASSIGN_OR_ABORT(auto compact_log, _tablet_mgr->get_txn_log(target.id(), compact_txn));
+    const auto& compaction = compact_log->op_compaction();
+    ASSERT_GT(compaction.input_rowsets_size(), 1);
+    ASSIGN_OR_ABORT(auto compacted, publish_single_version(target.id(), ++version, compact_txn));
+    ASSERT_LT(compacted->rowsets_size(), before_compaction->rowsets_size());
+    const auto& inputs = compaction.input_rowsets();
+    for (const auto& rowset : compacted->rowsets()) {
+        ASSERT_EQ(inputs.end(), std::find(inputs.begin(), inputs.end(), rowset.id()));
+    }
+    ASSERT_TRUE(std::any_of(compacted->rowsets().begin(), compacted->rowsets().end(),
+                            [version](const auto& rowset) { return rowset.version() == version; }));
+    TabletManager reopened(_tablet_mgr->location_provider(), 0, 0);
+    ASSERT_NO_FATAL_FAILURE(check(&reopened, target.id(), version, true, data.kRows));
+}
 
 class SchemaChangeAddColumnTest : public SchemaChangeTest {
 public:
