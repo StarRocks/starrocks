@@ -65,6 +65,10 @@ public:
     OlapReaderStatistics* stats = nullptr;
 
     std::optional<size_t> segment_rows = std::nullopt;
+
+    // The length that a dictionary has its words padded to with zero bytes, 0 if it does not pad them. Only an inverted
+    // index without a parser on a CHAR column does.
+    size_t padded_length = 0;
 };
 
 } // namespace starrocks

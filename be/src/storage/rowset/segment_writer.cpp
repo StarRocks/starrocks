@@ -43,19 +43,9 @@
 #include "column/datum_tuple.h"
 #include "column/nullable_column.h"
 #include "column/schema.h"
-<<<<<<< HEAD
 #include "common/config.h"
 #include "common/logging.h" // LOG
 #include "fs/fs.h"          // FileSystem
-=======
-#include "common/config_json_flat_fwd.h"
-#include "common/config_primary_key_fwd.h"
-#include "common/config_rowset_fwd.h"
-#include "common/config_scan_io_fwd.h"
-#include "common/logging.h"            // LOG
-#include "common/system/master_info.h" // get_master_run_mode
-#include "fs/fs.h"                     // FileSystem
->>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
 #include "gen_cpp/lake_types.pb.h"
 #include "gen_cpp/segment.pb.h"
 #include "storage/index/index_descriptor.h"
@@ -449,25 +439,6 @@ Status SegmentWriter::_write_raw_data(const std::vector<Slice>& slices) {
     return Status::OK();
 }
 
-<<<<<<< HEAD
-=======
-// Sort-key positions only: materializing the whole row allocates tens of GB when a value column holds a huge ARRAY.
-Status SegmentWriter::_append_sort_key_index_entry(const Chunk& chunk, size_t row) {
-    TRY_CATCH_BAD_ALLOC({
-        std::vector<Datum> values(chunk.num_columns());
-        for (uint32_t idx : _sort_column_indexes) {
-            // SeekTuple encodes an out-of-range sort column as NULL; leave the slot unset rather than indexing OOB.
-            if (idx < values.size()) {
-                values[idx] = chunk.get_column_by_index(idx)->get(row);
-            }
-        }
-        SeekTuple tuple(*chunk.schema(), std::move(values));
-        size_t keys = _tablet_schema->num_short_key_columns();
-        RETURN_IF_ERROR(_index_builder->add_item(tuple.short_key_encode(keys, _sort_column_indexes, 0)));
-    });
-    return Status::OK();
-}
-
 // Whether a value of the CHAR column |column|, other than a NULL, takes less than |length| bytes.
 static bool has_unpadded_value(const Column& column, const BinaryColumn& values, size_t length) {
     const size_t num_rows = column.size();
@@ -481,14 +452,13 @@ static bool has_unpadded_value(const Column& column, const BinaryColumn& values,
     // each value.
     const uint8_t* nulls =
             has_null ? down_cast<const NullableColumn&>(column).immutable_null_column_data().data() : nullptr;
-    return values.get_offset().visit_storage([&](const auto& offsets) {
-        bool unpadded = false;
-        for (size_t row = 0; row < num_rows; ++row) {
-            const bool is_null = nulls != nullptr && nulls[row] != 0;
-            unpadded |= !is_null & (offsets[row + 1] - offsets[row] < length);
-        }
-        return unpadded;
-    });
+    const auto& offsets = values.get_offset();
+    bool unpadded = false;
+    for (size_t row = 0; row < num_rows; ++row) {
+        const bool is_null = nulls != nullptr && nulls[row] != 0;
+        unpadded |= !is_null & (offsets[row + 1] - offsets[row] < length);
+    }
+    return unpadded;
 }
 
 // A segment stores a CHAR value zero-padded to the column's length, and a predicate looks up the padded value in the
@@ -496,7 +466,12 @@ static bool has_unpadded_value(const Column& column, const BinaryColumn& values,
 // but values that were read back from a segment or computed by an expression come without the padding. Add it here, on
 // the way every value takes to a segment.
 static Status append_char_column(ColumnWriter* writer, const Column& column, size_t length) {
-    const auto* values = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(&column));
+    const Column* data_column = ColumnHelper::get_data_column(&column);
+    if (!data_column->is_binary()) {
+        // Not a BinaryColumn, for example a LargeBinaryColumn with its 64-bit offsets: hand it over as it is.
+        return writer->append(column);
+    }
+    const auto* values = down_cast<const BinaryColumn*>(data_column);
     if (!has_unpadded_value(column, *values, length)) {
         return writer->append(column);
     }
@@ -537,7 +512,6 @@ static Status append_char_column(ColumnWriter* writer, const Column& column, siz
     return writer->append(*batch);
 }
 
->>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
 Status SegmentWriter::append_chunk(const Chunk& chunk) {
     size_t chunk_num_rows = chunk.num_rows();
     size_t chunk_num_columns = chunk.num_columns();

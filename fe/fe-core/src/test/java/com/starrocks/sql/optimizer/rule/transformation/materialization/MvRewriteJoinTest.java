@@ -389,4 +389,112 @@ public class MvRewriteJoinTest extends MVTestBase {
         starRocksAssert.dropMaterializedView("test_mv1");
         starRocksAssert.dropMaterializedView("test_mv2");
     }
+
+    // Runs `checker` on two joinable tables with multi-stage mv rewrite turned on and off.
+    private void withFilterTables(String mv, ExceptionRunnable checker) throws Exception {
+        boolean prev = connectContext.getSessionVariable().isEnableMaterializedViewMultiStagesRewrite();
+        starRocksAssert.withTable("CREATE TABLE t_filter (id INT NOT NULL, k INT NOT NULL, v INT)\n" +
+                " DUPLICATE KEY(id)\n" +
+                " PARTITION BY RANGE(k) (\n" +
+                "   PARTITION p0 VALUES [('0'), ('10')),\n" +
+                "   PARTITION p1 VALUES [('10'), ('20')),\n" +
+                "   PARTITION p2 VALUES [('20'), ('30')))\n" +
+                " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');");
+        starRocksAssert.withTable("CREATE TABLE d_filter (id INT NOT NULL, n INT)\n" +
+                " DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');");
+        try {
+            cluster.runSql("test", "insert into t_filter values (1, 5, 1), (2, 15, 2), (3, 25, 3);");
+            cluster.runSql("test", "insert into d_filter values (1, 1), (2, 2), (3, 3);");
+            createAndRefreshMv(mv);
+            for (boolean multiStages : new boolean[] {true, false}) {
+                connectContext.getSessionVariable().setEnableMaterializedViewMultiStagesRewrite(multiStages);
+                checker.run();
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableMaterializedViewMultiStagesRewrite(prev);
+            starRocksAssert.dropMaterializedView("mv_filter");
+            starRocksAssert.dropTable("t_filter");
+            starRocksAssert.dropTable("d_filter");
+        }
+    }
+
+    private static String filterMv(String query) {
+        return "CREATE MATERIALIZED VIEW mv_filter DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES('replication_num'='1') AS " + query;
+    }
+
+    // EliminateJoinWithConstantRule turns the join with the constant subquery into a filter above the scan. The mv
+    // rewrite used to ignore predicates in filter nodes, so the query returned all rows of the mv.
+    @Test
+    public void testMVRewriteJoinWithConstantScalarSubquery() throws Exception {
+        String join = "select t.k, d.n from t_filter t join d_filter d on t.id = d.id where ";
+        withFilterTables(filterMv("select t.id, t.k, d.n from t_filter t join d_filter d on t.id = d.id"), () -> {
+            String plan = getFragmentPlan(join + "t.k < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k < 20");
+
+            plan = getFragmentPlan(join + "t.k = (select 5)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k = 5");
+
+            plan = getFragmentPlan(join + "d.n < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "n < 20");
+        });
+    }
+
+    @Test
+    public void testMVRewriteAggJoinWithConstantScalarSubquery() throws Exception {
+        String mv = "select t.k, d.n, count(*) as c from t_filter t join d_filter d on t.id = d.id group by t.k, d.n";
+        withFilterTables(filterMv(mv), () -> {
+            String plan = getFragmentPlan("select t.k, d.n, count(*) from t_filter t join d_filter d on t.id = d.id " +
+                    "where t.k < (select 20) group by t.k, d.n");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k < 20");
+        });
+    }
+
+    @Test
+    public void testMVRewriteConstantScalarSubqueryWithMvPredicate() throws Exception {
+        String join = "select t.id, t.k, d.n from t_filter t join d_filter d on t.id = d.id where ";
+        // the mv has more rows than the query needs
+        withFilterTables(filterMv(join + "t.k < 28"), () -> {
+            String plan = getFragmentPlan(join + "t.k < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k < 20");
+        });
+        // the mv lacks rows which the query needs, so the base table has to be read
+        withFilterTables(filterMv(join + "t.k < 10"), () -> {
+            String plan = getFragmentPlan(join + "t.k < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: t_filter");
+        });
+    }
+
+    @Test
+    public void testMVRewritePartitionPruneWithConstantScalarSubquery() throws Exception {
+        String mv = "CREATE MATERIALIZED VIEW mv_filter PARTITION BY k DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES('replication_num'='1')\n" +
+                "AS select t.id, t.k, d.n from t_filter t join d_filter d on t.id = d.id";
+        withFilterTables(mv, () -> {
+            String plan = getFragmentPlan("select t.k, d.n from t_filter t join d_filter d on t.id = d.id " +
+                    "where t.k < (select 10)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "partitions=1/3");
+        });
+    }
+
+    @Test
+    public void testMVRewriteOuterJoinWithConstantScalarSubquery() throws Exception {
+        withFilterTables(filterMv("select t.id, t.k, d.n from t_filter t left join d_filter d on t.id = d.id"), () -> {
+            String plan = getFragmentPlan("select t.k, d.n from t_filter t left join d_filter d on t.id = d.id " +
+                    "where t.k < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k < 20");
+
+            // a filter on the null-extended side must not be moved above the join
+            plan = getFragmentPlan("select t.k, d.n from t_filter t left join " +
+                    "(select * from d_filter where n < (select 20)) d on t.id = d.id");
+            PlanTestBase.assertNotContains(plan, "mv_filter");
+        });
+    }
 }

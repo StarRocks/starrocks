@@ -16,7 +16,6 @@
 
 #include <gtest/gtest.h>
 
-#include "base/testutil/assert.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/datum.h"
@@ -25,6 +24,7 @@
 #include "gutil/stringprintf.h"
 #include "storage/chunk_helper.h"
 #include "storage/row_store_encoder_factory.h"
+#include "testutil/assert.h"
 
 using namespace std;
 
@@ -149,8 +149,6 @@ TEST(RowStoreEncoderTest, testEncodeFullRowColumn) {
     common_encode_decode(simple_row_encoder, schema, schema_with_row, pchunk, n);
     std::cout << "---------- simple encode end --------" << std::endl;
 }
-<<<<<<< HEAD
-=======
 
 // A CHAR value may come to the encoder without its zero padding, and an older version wrote no zero byte after a value
 // that is as wide as the column: it must be read back without a byte of the next cell.
@@ -176,7 +174,7 @@ TEST(RowStoreEncoderTest, testCharColumn) {
     // The value in the row, and the value that is read back. The last row is NULL in the nullable column.
     const std::vector<std::pair<std::string, std::string>> values{
             {std::string("paid\0\0\0\0", 8), "paid"}, {"paid", "paid"}, {"fullsize", "fullsize"}, {"", ""}, {"a", "a"}};
-    auto chunk = ChunkFactory::new_chunk(schema, values.size());
+    auto chunk = ChunkHelper::new_chunk(schema, values.size());
     for (size_t i = 0; i < values.size(); i++) {
         const Datum value{Slice(values[i].first)};
         chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(i)));
@@ -202,7 +200,7 @@ TEST(RowStoreEncoderTest, testCharColumn) {
         const std::vector<uint32_t> column_ids{1, 2, 3, 4};
         MutableColumns columns;
         for (uint32_t id : column_ids) {
-            columns.emplace_back(ChunkFactory::column_from_field(*schema.field(id)));
+            columns.emplace_back(ChunkHelper::column_from_field(*schema.field(id)));
         }
         ASSERT_OK(encoder->decode_columns_from_full_row_column(schema, *full_row, column_ids, &columns));
         for (size_t i = 0; i < values.size(); i++) {
@@ -228,5 +226,4 @@ TEST(RowStoreEncoderTest, testCharColumn) {
         }
     }
 }
->>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
 } // namespace starrocks

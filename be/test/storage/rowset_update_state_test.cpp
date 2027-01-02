@@ -19,12 +19,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
-<<<<<<< HEAD
-=======
 #include <optional>
-#include <string>
-#include <vector>
->>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
 
 #include "column/datum_tuple.h"
 #include "fs/fs_memory.h"
@@ -97,12 +92,8 @@ public:
         auto col0 = chunk->get_column_raw_ptr_by_index(0);
         auto col1 = chunk->get_column_raw_ptr_by_index(1);
         auto col2 = chunk->get_column_raw_ptr_by_index(2);
-<<<<<<< HEAD
-        for (long key : keys) {
-=======
         const bool is_char = schema.field(2)->type()->type() == TYPE_CHAR;
-        for (int64_t key : keys) {
->>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
+        for (long key : keys) {
             col0->append_datum(Datum(key));
             col1->append_datum(Datum((int16_t)(key % 100 + 1)));
             const std::string char_value = std::to_string(key);
@@ -119,7 +110,8 @@ public:
     }
 
     TabletSharedPtr create_tablet(int64_t tablet_id, int32_t schema_hash,
-                                  const TTypeDesc& v2_type = ExprsTestHelper::IntTTypeDesc, bool v2_is_nullable = false,
+                                  TPrimitiveType::type v2_type = TPrimitiveType::INT, int32_t v2_length = 0,
+                                  bool v2_is_nullable = false,
                                   const std::optional<std::string>& v2_default_value = std::nullopt) {
         TCreateTabletReq request;
         request.tablet_id = tablet_id;
@@ -145,15 +137,12 @@ public:
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-<<<<<<< HEAD
-        k3.column_type.type = TPrimitiveType::INT;
-=======
-        k3.__set_type_desc(v2_type);
+        k3.column_type.type = v2_type;
+        k3.column_type.__set_len(v2_length);
         k3.__set_is_allow_null(v2_is_nullable);
         if (v2_default_value.has_value()) {
             k3.__set_default_value(*v2_default_value);
         }
->>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
         request.tablet_schema.columns.emplace_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -330,8 +319,7 @@ TEST_F(RowsetUpdateStateTest, backfilled_char_values_are_not_padded) {
     for (const auto& omitted : omitted_columns) {
         SCOPED_TRACE(std::string(omitted.is_nullable ? "NULL" : "NOT NULL") + ", default " +
                      omitted.default_value.value_or("none"));
-        _tablet = create_tablet(rand(), rand(), ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::CHAR, 255),
-                                omitted.is_nullable, omitted.default_value);
+        _tablet = create_tablet(rand(), rand(), TPrimitiveType::CHAR, 255, omitted.is_nullable, omitted.default_value);
         ASSERT_OK(_tablet->rowset_commit(2, create_rowset(_tablet, keys), 0));
         ASSERT_EQ(N, read_tablet(_tablet, 2));
 

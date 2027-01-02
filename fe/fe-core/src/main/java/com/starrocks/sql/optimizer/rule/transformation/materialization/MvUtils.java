@@ -741,8 +741,8 @@ public class MvUtils {
 
     // for A inner join B A.a = B.b;
     // A.a is not null and B.b is not null can be deduced from join.
-    // This function only extracts predicates from inner/semi join and scan node,
-    // which scan node will exclude IsNullPredicateOperator predicates if it's not null
+    // This function only extracts predicates from inner/semi join, filter and scan node,
+    // which filter and scan node will exclude IsNullPredicateOperator predicates if it's not null
     // and its column ref is in the join's keys
     public static Set<ScalarOperator> getPredicateForRewrite(OptExpression root) {
         Set<ScalarOperator> result = Sets.newHashSet();
@@ -755,7 +755,23 @@ public class MvUtils {
                 return null;
             }
 
+            @Override
             public Object visitLogicalTableScan(OptExpression optExpression, ColumnRefSet context) {
+                collectConjuncts(optExpression, context);
+                return null;
+            }
+
+            // A predicate may still be in a filter node: it was not pushed down yet, or it cannot be pushed down.
+            // The rewrite replaces the whole tree, so a predicate which is not collected here is lost.
+            @Override
+            public Object visitLogicalFilter(OptExpression optExpression, ColumnRefSet context) {
+                OptExpression child = optExpression.inputAt(0);
+                child.getOp().accept(this, child, context);
+                collectConjuncts(optExpression, context);
+                return null;
+            }
+
+            private void collectConjuncts(OptExpression optExpression, ColumnRefSet context) {
                 List<ScalarOperator> conjuncts = Utils.extractConjuncts(optExpression.getOp().getPredicate());
                 for (ScalarOperator conjunct : conjuncts) {
                     if (!isValidPredicate(conjunct)) {
@@ -772,7 +788,6 @@ public class MvUtils {
                     }
                     result.add(conjunct);
                 }
-                return null;
             }
 
             public Object visitLogicalJoin(OptExpression optExpression, ColumnRefSet context) {

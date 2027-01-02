@@ -22,11 +22,7 @@
 
 #include "column/array_column.h"
 #include "column/chunk.h"
-<<<<<<< HEAD
-=======
-#include "column/chunk_factory.h"
 #include "column/column_helper.h"
->>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
 #include "column/datum_convert.h"
 #include "column/datum_tuple.h"
 #include "column/fixed_length_column.h"
@@ -1847,14 +1843,14 @@ TEST_F(LakePartialUpdateCharDefaultTest, get_column_values_does_not_pad_default_
     MutableColumns read_columns;
     for (auto column_id : read_column_ids) {
         const auto& column = tablet_schema->column(column_id);
-        read_columns.emplace_back(ChunkFactory::column_from_field_type(column.type(), column.is_nullable()));
+        read_columns.emplace_back(ChunkHelper::column_from_field_type(column.type(), column.is_nullable()));
     }
     Tablet tablet(_tablet_mgr.get(), metadata->id());
     const TabletMetadataPtr read_metadata = metadata;
     const TxnLogPB_OpWrite op_write;
     RssidFileInfoContainer container;
     const RowsetUpdateStateParams params{op_write, tablet_schema, read_metadata, &tablet, container};
-    ASSERT_OK(_primary_key_mgr->get_column_values(params, read_column_ids, /*with_default=*/true, {}, &read_columns));
+    ASSERT_OK(_update_mgr->get_column_values(params, read_column_ids, /*with_default=*/true, {}, &read_columns));
 
     for (const auto& column : read_columns) {
         ASSERT_EQ(1, column->size());
