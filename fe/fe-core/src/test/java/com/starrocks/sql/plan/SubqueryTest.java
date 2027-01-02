@@ -2221,4 +2221,76 @@ public class SubqueryTest extends PlanTestBase {
                 "select v4 from t1 where exists (select 1 from t2 where t2.v7 = t1.v4)");
         assertContains(plan, "LEFT SEMI JOIN");
     }
+
+    // A group that HAVING rejects makes the subquery return no row, so its value is NULL. An outer row without any
+    // match has a count of 0, on which HAVING is evaluated too.
+    @Test
+    public void testCorrelatedScalarSubqueryWithHaving() throws Exception {
+        String having = " from t1 where t1.v4 = t0.v1 having ";
+        String plan = getFragmentPlan("select v1, (select count(*)" + having + "count(*) < 2) from t0");
+        assertNotContains(plan, "having:", "other join predicates");
+        assertContains(plan, "CASE WHEN 9: ifnull < 2 THEN 9: ifnull END", "ifnull(7: count, 0)");
+
+        plan = getFragmentPlan("select v1, (select count(*) + 1" + having + "sum(v5) > 1) from t0");
+        assertNotContains(plan, "having:", "other join predicates");
+        assertContains(plan, "CASE WHEN", ": sum > 1 THEN ifnull(");
+
+        plan = getFragmentPlan("select v1, (select ifnull(sum(v5), 7)" + having + "sum(v5) > 1) from t0");
+        assertNotContains(plan, "having:", "other join predicates");
+        assertContains(plan, "CASE WHEN", ": sum > 1 THEN ifnull(");
+
+        // HAVING rejects a count of 0 as well. Both are NULL without an ifnull, and HAVING filters the groups below the join.
+        for (String condition : new String[] {"count(*) > 1", "sum(v5) > 1", "count(*) > 0 and sum(v5) is null"}) {
+            plan = getFragmentPlan("select v1, (select count(*)" + having + condition + ") from t0");
+            assertContains(plan, "having:");
+            assertNotContains(plan, "CASE WHEN", "ifnull(");
+        }
+        plan = getFragmentPlan("select v1 from t0 where v2 = (select count(*)" + having + "count(*) > 1)");
+        assertContains(plan, "having: 7: count > 1");
+        assertNotContains(plan, "ifnull(");
+
+        // sum is NULL for a missing group too, so its HAVING still filters the groups below the join
+        plan = getFragmentPlan("select v1, (select sum(v5)" + having + "sum(v5) > 1) from t0");
+        assertContains(plan, "having:");
+        assertNotContains(plan, "CASE WHEN");
+    }
+
+    // Besides count, other functions return 0 when no row matches.
+    @Test
+    public void testCorrelatedScalarSubqueryWithZeroAggregates() throws Exception {
+        String from = " from t1 where t1.v4 = t0.v1";
+        for (String function : new String[] {"count(distinct v5)", "count_if(v5 > 1)", "multi_distinct_count(v5)", "ndv(v5)",
+                "approx_count_distinct(v5)", "approx_count_distinct_hll_sketch(v5)", "ds_hll_count_distinct(v5)",
+                "ds_theta_count_distinct(v5)", "bitmap_union_count(to_bitmap(v5))", "bitmap_union_int(v5)",
+                "hll_union_agg(hll_hash(v5))", "ndv_merge(ndv_state(v5))"}) {
+            String plan = getFragmentPlan("select v1, (select " + function + from + ") from t0");
+            assertContains(plan, "ifnull(");
+
+            for (String select : new String[] {function, "count(*)"}) {
+                plan = getFragmentPlan("select v1, (select " + select + from + " having " + function + " = 0) from t0");
+                assertContains(plan, "CASE WHEN", "ifnull(");
+                assertNotContains(plan, "having:", "other join predicates");
+            }
+
+            plan = getFragmentPlan("select v1, (select " + function + from + " having " + function + " > 1) from t0");
+            assertContains(plan, "having:");
+            assertNotContains(plan, "CASE WHEN", "ifnull(");
+        }
+
+        // NULL when no row matches
+        for (String function : new String[] {"sum(v5)", "ndv_if(v5, v5 > 1)", "stddev(v5)", "avg_merge(avg_state(v5))",
+                "group_concat(cast(v5 as varchar))"}) {
+            assertNotContains(getFragmentPlan("select v1, (select " + function + from + ") from t0"), "ifnull(");
+            String plan = getFragmentPlan("select v1, (select count(*)" + from + " having " + function + " is null) from t0");
+            assertContains(plan, "CASE WHEN", "IS NULL THEN");
+            assertNotContains(plan, "having:", "other join predicates");
+        }
+
+        // approx_top_k returns an empty array when no row matches, which is not handled: only count is changed to 0
+        String unknown = from + " having array_length(approx_top_k(v5)) = 0";
+        String plan = getFragmentPlan("select v1, (select count(*)" + unknown + ") from t0");
+        assertContains(plan, "ifnull(");
+        assertNotContains(plan, "CASE WHEN");
+        assertNotContains(getFragmentPlan("select v1, (select ndv(v5)" + unknown + ") from t0"), "ifnull(", "CASE WHEN");
+    }
 }
