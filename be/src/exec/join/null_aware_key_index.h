@@ -21,8 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "column/vectorized_fwd.h"
-#include "runtime/memory/column_allocator.h"
+#include "column/column.h"
 
 namespace starrocks {
 
