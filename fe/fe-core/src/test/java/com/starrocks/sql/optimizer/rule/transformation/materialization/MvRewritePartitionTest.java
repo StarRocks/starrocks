@@ -882,6 +882,60 @@ public class MvRewritePartitionTest extends MVTestBase {
     }
 
     @Test
+    public void testScanPartitionLimitKeepsUnionRewriteWithinLimit() throws Exception {
+        SessionVariable session = connectContext.getSessionVariable();
+        int oldLimit = session.getScanOlapPartitionNumLimit();
+        String oldMode = session.getMaterializedViewRewriteMode();
+        boolean oldRewrite = session.isEnableMaterializedViewRewrite();
+        boolean oldUnionRewrite = session.isEnableMaterializedViewUnionRewrite();
+        boolean oldMultiStage = session.isEnableMaterializedViewMultiStagesRewrite();
+        try {
+            session.setScanOlapPartitionNumLimit(0);
+            session.setMaterializedViewRewriteMode("FORCE");
+            session.setEnableMaterializedViewRewrite(true);
+            session.setEnableMaterializedViewUnionRewrite(true);
+            starRocksAssert.withTable("CREATE TABLE mv_scan_limit_union_base (id INT NOT NULL, dt DATE NOT NULL) " +
+                    "DUPLICATE KEY(id, dt) PARTITION BY RANGE(dt) (" +
+                    "PARTITION p1 VALUES LESS THAN ('2023-03-08'), " +
+                    "PARTITION p2 VALUES LESS THAN ('2023-03-09'), " +
+                    "PARTITION p3 VALUES LESS THAN ('2023-03-10')) " +
+                    "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+            cluster.runSql(DB_NAME, "INSERT INTO mv_scan_limit_union_base VALUES " +
+                    "(1, '2023-03-07'), (2, '2023-03-08'), (3, '2023-03-09')");
+            starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW mv_scan_limit_union " +
+                    "DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES ('replication_num'='1') " +
+                    "AS SELECT id, dt FROM mv_scan_limit_union_base WHERE dt < '2023-03-09'");
+            refreshMaterializedView(DB_NAME, "mv_scan_limit_union");
+
+            // The base scan selects 3 partitions before the rewrite, and 1 once the compensation predicate is applied.
+            String query = "SELECT id, dt FROM mv_scan_limit_union_base WHERE dt < '2023-03-10'";
+            for (boolean multiStage : new boolean[] {true, false}) {
+                session.setEnableMaterializedViewMultiStagesRewrite(multiStage);
+                for (int limit : new int[] {0, 1, 2}) {
+                    session.setScanOlapPartitionNumLimit(limit);
+                    PlanTestBase.assertContains(getFragmentPlan(query), "UNION", "TABLE: mv_scan_limit_union\n",
+                            "partitions=1/1", "TABLE: mv_scan_limit_union_base\n", "partitions=1/3");
+                }
+            }
+
+            // Without the MV, the base table really has to scan 3 partitions.
+            session.setEnableMaterializedViewRewrite(false);
+            StarRocksPlannerException error =
+                    Assertions.assertThrows(StarRocksPlannerException.class, () -> getFragmentPlan(query));
+            Assertions.assertTrue(error.getMessage().contains("number of partitions to be scanned: 3"),
+                    error.getMessage());
+        } finally {
+            session.setScanOlapPartitionNumLimit(oldLimit);
+            session.setMaterializedViewRewriteMode(oldMode);
+            session.setEnableMaterializedViewRewrite(oldRewrite);
+            session.setEnableMaterializedViewUnionRewrite(oldUnionRewrite);
+            session.setEnableMaterializedViewMultiStagesRewrite(oldMultiStage);
+            starRocksAssert.dropMaterializedView("mv_scan_limit_union");
+            starRocksAssert.dropTable("mv_scan_limit_union_base");
+        }
+    }
+
+    @Test
     public void testMVRewriteWithHaving() throws Exception {
         starRocksAssert.withTable("CREATE TABLE `test_pt` (\n" +
                 "  `id` int(11) NULL,\n" +

@@ -238,9 +238,15 @@ public abstract class BaseMaterializedViewRewriteRule extends TransformationRule
                 continue;
             }
 
-            // An over-limit candidate must not hide a legal base plan or another MV.
+            // An over-limit MV must not hide a legal base plan or another MV. Only check the scans of the MV itself:
+            // the query's own scans in a union rewrite keep the partitions selected before the rewrite until they are
+            // pruned again with the compensation predicates, and they never select more partitions than the base plan.
             int partitionLimit = context.getSessionVariable().getScanOlapPartitionNumLimit();
+            long mvId = mvContext.getMv().getId();
             if (partitionLimit > 0 && MvUtils.getOlapScanNode(candidate).stream().anyMatch(scan -> {
+                if (scan.getTable().getId() != mvId) {
+                    return false;
+                }
                 List<Long> selectedPartitionIds = scan.getSelectedPartitionId();
                 return selectedPartitionIds == null || selectedPartitionIds.size() > partitionLimit;
             })) {
