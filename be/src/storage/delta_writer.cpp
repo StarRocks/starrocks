@@ -568,7 +568,13 @@ Status DeltaWriter::close() {
 
 Status DeltaWriter::manual_flush() {
     SCOPED_THREAD_LOCAL_MEM_SETTER(_mem_tracker, false);
-    return flush_memtable_async(false);
+    auto st = flush_memtable_async(false);
+    if (!st.ok()) {
+        // The rows of the memtable are gone, and nobody waits for this flush. So the next write or the commit has to
+        // fail.
+        _set_state(kAborted, st);
+    }
+    return st;
 }
 
 Status DeltaWriter::flush_memtable_async(bool eos) {
@@ -582,6 +588,7 @@ Status DeltaWriter::flush_memtable_async(bool eos) {
     if (_mem_table != nullptr && _opt.miss_auto_increment_column && _replica_state == Primary &&
         _mem_table->get_result_chunk() != nullptr) {
         RETURN_IF_ERROR(_fill_auto_increment_id(*_mem_table->get_result_chunk()));
+        _has_flushed_deletes |= _mem_table->has_deletes();
     }
     if (_replica_state == Primary) {
         // have secondary replica
@@ -918,11 +925,15 @@ Status DeltaWriter::_fill_auto_increment_id(Chunk& chunk) {
                               PrimaryKeyEncodingType::PK_ENCODING_TYPE_V1);
     MutableColumnPtr upserts = std::move(col);
 
-    std::vector<uint64_t> rss_rowids;
-    rss_rowids.resize(upserts->size());
+    std::vector<uint64_t> rss_rowids(upserts->size(), (uint64_t)((uint32_t)-1) << 32);
 
     // 2. probe index
-    RETURN_IF_ERROR(_tablet->updates()->get_rss_rowids_by_pk(_tablet.get(), *upserts, nullptr, &rss_rowids));
+    // Not when this load has already deleted keys: the index still has them, but a row that writes one of them again is
+    // a new row when the rowset is applied, and apply drops a new row that has no id. So every row gets an id, as if no
+    // key existed. Apply does not use it for a key that exists.
+    if (!_has_flushed_deletes) {
+        RETURN_IF_ERROR(_tablet->updates()->get_rss_rowids_by_pk(_tablet.get(), *upserts, nullptr, &rss_rowids));
+    }
 
     Filter filter;
     uint32_t gen_num = 0;
