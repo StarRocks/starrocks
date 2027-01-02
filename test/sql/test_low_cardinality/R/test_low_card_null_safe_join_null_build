@@ -1,0 +1,31 @@
+-- name: test_low_card_null_safe_join_null_build
+create table t (k varchar(30) null, v int null) duplicate key (k) distributed by hash (k) buckets 2 properties ('replication_num' = '1');
+-- result:
+-- !result
+insert into t select if(n % 10 = 0, null, concat('k', n % 7)), n from table(generate_series(1, 60)) g(n);
+-- result:
+-- !result
+analyze full table t with sync mode;
+function: wait_global_dict_ready('k', 't')
+-- result:
+
+-- !result
+set cbo_enable_low_cardinality_optimize_for_join = true;
+-- result:
+-- !result
+select count(*), sum(p.v) from t p join [broadcast] (select k from t order by 1 limit 2 offset 3) b on p.k <=> b.k;
+-- result:
+12	420
+-- !result
+select count(*), sum(p.v) from t p join [shuffle] (select k from t order by 1 limit 2 offset 3) b on p.k <=> b.k;
+-- result:
+12	420
+-- !result
+select count(*), sum(p.v) from t p join [broadcast] (select k from t order by 1 limit 2 offset 5) b on p.k <=> b.k;
+-- result:
+14	462
+-- !result
+select count(*), sum(p.v) from t p join [broadcast] (select k from t order by 1 limit 2 offset 3) b on p.k = b.k;
+-- result:
+0	None
+-- !result
