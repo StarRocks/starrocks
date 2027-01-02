@@ -50,14 +50,22 @@ int JsonColumn::compare_at(size_t left_idx, size_t right_idx, const starrocks::C
     return x->compare(*y);
 }
 
+static constexpr size_t kMaxReusedJsonTextBytes = 1 << 20;
+
 void JsonColumn::put_mysql_row_buffer(starrocks::MysqlRowBuffer* buf, size_t idx, bool is_binary_protocol) const {
     JsonValue* value = get_object(idx);
     DCHECK(value != nullptr);
-    auto json_str = value->to_string();
-    if (!json_str.ok()) {
+    // Reuse one buffer per thread instead of a new string per row; drop it when a large
+    // value has grown it, so an idle thread does not keep megabytes.
+    static thread_local std::string json_str;
+    json_str.clear();
+    if (!value->append_to_string(&json_str).ok()) {
         buf->push_null();
     } else {
-        buf->push_string(json_str->data(), json_str->size(), '\'');
+        buf->push_string(json_str.data(), json_str.size(), '\'');
+    }
+    if (json_str.capacity() > kMaxReusedJsonTextBytes) {
+        std::string().swap(json_str);
     }
 }
 
