@@ -47,31 +47,60 @@ concept HashFunctionConcept = requires(HashFunction h, const void* data, int32_t
 
 // Hash function type tags
 struct FNVHash {
-    [[always_inline]] static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
+    ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
         return HashUtil::fnv_hash(data, bytes, seed);
     }
 };
 
 struct CRC32Hash {
-    [[always_inline]] static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
+    ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
         return HashUtil::zlib_crc_hash(data, bytes, seed);
     }
 };
 
 struct MurmurHash3Hash {
-    [[always_inline]] static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
+    ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
         return HashUtil::murmur_hash3_32(data, bytes, seed);
     }
 };
 
 struct XXHash3 {
-    // Call the header-inlined XXH3 directly instead of HashUtil::xx_hash3_64, which is an out-of-line
-    // function. For fixed-length columns `bytes` is a compile-time constant here, so the compiler drops
-    // XXH3's length dispatch and inlines the 4-8 byte (or 16 byte) path into the row loop. The result
-    // is bit-identical to HashUtil::xx_hash3_64, so exchange routing and partitioned runtime filters
-    // stay consistent across BE versions.
-    [[always_inline]] static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
+    ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
         return static_cast<uint32_t>(XXH3_64bits_withSeed(data, static_cast<size_t>(bytes), seed));
+    }
+
+    // Compile-time width dispatch for fixed-length columns: calling the XXH_FORCE_INLINE helpers
+    // directly ensures GCC inlines the fixed-width path (XXH3_64bits_withSeed is only `inline`,
+    // not `always_inline`). For <= 8 byte keys, leaving x86_64 unguarded enables AVX2/AVX-512
+    // auto-vectorization once SelectorRange::for_each caches the loop bound; for > 8 byte keys,
+    // XXH_COMPILER_GUARD keeps 64x64->128-bit widening multiplies scalar so Clang does not emit
+    // slower emulated vector multiplies/gathers on Intel Xeon, while ARM64 guards <= 16 byte keys
+    // because ARMv8 NEON lacks native 64-bit integer multiply.
+    template <int32_t Bytes>
+    ALWAYS_INLINE static uint32_t hash_fixed(const void* data, uint32_t seed) {
+        if constexpr (Bytes <= 8) {
+            uint64_t h = XXH3_len_0to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes), XXH3_kSecret,
+                                            seed);
+#if defined(__aarch64__)
+            // ARMv8 NEON lacks native 64-bit integer multiply, so prevent scalar-to-NEON lane
+            // extraction on fixed-width loops.
+            XXH_COMPILER_GUARD(h);
+#endif
+            return static_cast<uint32_t>(h);
+        } else if constexpr (Bytes <= 16) {
+            uint64_t h = XXH3_len_9to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes), XXH3_kSecret,
+                                            seed);
+            // Keep 64x64->128-bit widening multiplies scalar across compilers and microarchitectures.
+            XXH_COMPILER_GUARD(h);
+            return static_cast<uint32_t>(h);
+        } else {
+            static_assert(Bytes <= 128);
+            uint64_t h = XXH3_len_17to128_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes),
+                                              XXH3_kSecret, sizeof(XXH3_kSecret), seed);
+            // Keep 64x64->128-bit widening multiplies scalar across compilers and microarchitectures.
+            XXH_COMPILER_GUARD(h);
+            return static_cast<uint32_t>(h);
+        }
     }
 };
 
@@ -106,7 +135,10 @@ struct SelectorRange {
 
     template <class Fn>
     void for_each(Fn&& fn) {
-        for (uint32_t i = from; i < to; i++) {
+        // Cache `to` in a local so `uint32_t*` hash writes cannot alias `this->to` across
+        // the virtual visitor boundary, enabling loop auto-vectorization for fixed-width columns.
+        const uint32_t end = to;
+        for (uint32_t i = from; i < end; i++) {
             fn(i);
         }
     }
@@ -201,6 +233,8 @@ public:
                     DCHECK(false) << "Unsupported type for MurmurHash3: " << std::type_index(typeid(T)).name();
                 }
                 *hash = hash_value;
+            } else if constexpr (std::is_same_v<HashFunction, XXHash3>) {
+                *hash = XXHash3::hash_fixed<sizeof(T)>(&value, *hash);
             } else {
                 *hash = HashFunction::hash(&value, sizeof(T), *hash);
             }
@@ -309,6 +343,13 @@ public:
                     for (uint32_t idx = cursor; idx < next; ++idx) {
                         if (!_selector.select(idx)) continue;
                         mix_null(idx);
+                    }
+                } else if (next == cursor + 1) {
+                    // Single-row non-null run: use SelectorSingle to avoid vectorized loop-prologue
+                    // overhead on columns with heavily scattered NULLs.
+                    if (_selector.select(cursor)) {
+                        ColumnHashVisitor<HashFunction, SelectorSingle> visitor(slot(cursor), SelectorSingle(cursor));
+                        (void)column.data_column()->accept(&visitor);
                     }
                 } else {
                     SelectorType new_selector = _selector;
@@ -441,7 +482,7 @@ public:
     }
 
 private:
-    [[always_inline]] uint32_t* slot(uint32_t idx) const {
+    ALWAYS_INLINE uint32_t* slot(uint32_t idx) const {
         if constexpr (std::is_same_v<SelectorType, SelectorSingle>) {
             return _hashes;
         } else if constexpr (std::is_same_v<SelectorType, SelectorRangeRebased>) {

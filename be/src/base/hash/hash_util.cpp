@@ -108,25 +108,27 @@ static uint64_t crc64_init_stub(const void* data, int32_t bytes, uint64_t hash) 
 }
 
 uint64_t HashUtil::xx_hash3_64(const void* key, int32_t len, uint64_t seed) {
-    return XXH3_64bits_withSeed(key, len, seed);
+    return XXH3_64bits_withSeed(key, UNLIKELY(len < 0) ? 0 : static_cast<size_t>(len), seed);
 }
 
 uint32_t HashUtil::xx_hash32(const void* key, int32_t len, uint32_t seed) {
-    return XXH32(key, len, seed);
+    return XXH32(key, UNLIKELY(len < 0) ? 0 : static_cast<size_t>(len), seed);
 }
 
 uint64_t HashUtil::xx_hash64(const void* key, int32_t len, uint64_t seed) {
-    return XXH64(key, len, seed);
+    return XXH64(key, UNLIKELY(len < 0) ? 0 : static_cast<size_t>(len), seed);
 }
 
 uint64_t HashUtil::hash64_fallback(const void* data, int32_t bytes, uint64_t seed) {
     uint64_t hash = 0;
-    murmur_hash3_x64_64(data, bytes, seed, &hash);
+    murmur_hash3_x64_64(data, UNLIKELY(bytes < 0) ? 0 : bytes, seed, &hash);
     return hash;
 }
 
 #ifdef __SSE4_2__
 static uint32_t crc_hash_sse42(const void* data, int32_t bytes, uint32_t hash) {
+    bytes = UNLIKELY(bytes < 0) ? 0 : bytes;
+
     uint32_t words = bytes / sizeof(uint32_t);
     bytes = bytes % sizeof(uint32_t);
 
@@ -149,6 +151,8 @@ static uint32_t crc_hash_sse42(const void* data, int32_t bytes, uint32_t hash) {
 }
 
 static uint64_t crc_hash64_sse42(const void* data, int32_t bytes, uint64_t hash) {
+    bytes = UNLIKELY(bytes < 0) ? 0 : bytes;
+
     uint32_t words = bytes / sizeof(uint32_t);
     bytes = bytes % sizeof(uint32_t);
 
@@ -176,17 +180,23 @@ static uint64_t crc_hash64_sse42(const void* data, int32_t bytes, uint64_t hash)
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 static uint32_t crc_hash_arm64(const void* data, int32_t bytes, uint32_t hash) {
-    uint32_t words = bytes / sizeof(uint32_t);
-    bytes = bytes % sizeof(uint32_t);
+    bytes = UNLIKELY(bytes < 0) ? 0 : bytes;
 
     const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
 
-    while (words--) {
+    while (bytes >= static_cast<int32_t>(sizeof(uint64_t))) {
+        hash = __crc32cd(hash, unaligned_load<uint64_t>(p));
+        p += sizeof(uint64_t);
+        bytes -= sizeof(uint64_t);
+    }
+
+    if (bytes & 4) {
         hash = __crc32cw(hash, unaligned_load<uint32_t>(p));
         p += sizeof(uint32_t);
     }
 
-    while (bytes--) {
+    int32_t tail = bytes & 3;
+    while (tail--) {
         hash = __crc32cb(hash, *p);
         ++p;
     }
@@ -198,6 +208,8 @@ static uint32_t crc_hash_arm64(const void* data, int32_t bytes, uint32_t hash) {
 }
 
 static uint64_t crc_hash64_arm64(const void* data, int32_t bytes, uint64_t hash) {
+    bytes = UNLIKELY(bytes < 0) ? 0 : bytes;
+
     uint32_t words = bytes / sizeof(uint32_t);
     bytes = bytes % sizeof(uint32_t);
 
