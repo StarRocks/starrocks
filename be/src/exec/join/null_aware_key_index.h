@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
-#pragma once
 
 #include <atomic>
 #include <cstdint>
@@ -23,6 +22,7 @@
 #include <vector>
 
 #include "column/vectorized_fwd.h"
+#include "runtime/memory/column_allocator.h"
 
 namespace starrocks {
 

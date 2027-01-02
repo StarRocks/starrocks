@@ -16,8 +16,6 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
-=======
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -26,12 +24,9 @@
 #include <thread>
 #include <vector>
 
-#include "base/testutil/assert.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
-#include "common/config_exec_fwd.h"
-#include "common/system/cpu_info.h"
->>>>>>> db18256 ([BugFix] Fix multi-column NOT IN dropping wrong rows on NULL tuple columns (#75322))
+#include "common/config.h"
 #include "exec/join/join_hash_map.hpp"
 #include "exec/join/join_hash_map_helper.h"
 #include "exec/join/join_hash_map_method.h"
@@ -42,6 +37,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/mem_tracker.h"
 #include "testutil/assert.h"
+#include "util/cpu_info.h"
 
 namespace starrocks {
 
