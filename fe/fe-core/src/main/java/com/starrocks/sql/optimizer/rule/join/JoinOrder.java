@@ -503,6 +503,13 @@ public abstract class JoinOrder {
                 if (isTopJoin) {
                     onPredicates.add(edge.predicate);
                 }
+            } else if (edge.vertexes.cardinality() == 1) {
+                // A predicate on one atom never touches both sides either. It is usually pushed down to the atom
+                // before, but not when the push down of join predicates is off to keep joins as written for the
+                // materialized view rewrite. Put it on the join that has this atom as its child, there is exactly one.
+                if (edge.vertexes.equals(left) || edge.vertexes.equals(right)) {
+                    onPredicates.add(edge.predicate);
+                }
             } else if (contains(joinBitSet, edge.vertexes) &&
                     left.intersects(edge.vertexes) &&
                     right.intersects(edge.vertexes)) {
