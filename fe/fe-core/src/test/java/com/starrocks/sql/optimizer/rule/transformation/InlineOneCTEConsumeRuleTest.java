@@ -39,7 +39,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.rule.RuleSet;
 import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.sql.optimizer.task.TaskScheduler;
-import com.starrocks.type.Type;
+import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -59,12 +59,12 @@ public class InlineOneCTEConsumeRuleTest {
     @Test
     public void testInlinePassLeavesNoOrphanConsumeForDirectlyNestedConsumes() {
         ColumnRefFactory factory = new ColumnRefFactory();
-        ColumnRefOperator produced = factory.create("v", Type.BIGINT, true);
-        ColumnRefOperator reused = factory.create("w", Type.BIGINT, true);
-        ColumnRefOperator reusedLeft = factory.create("w_left", Type.BIGINT, true);
-        ColumnRefOperator reusedRight = factory.create("w_right", Type.BIGINT, true);
-        ColumnRefOperator consumedByC = factory.create("c_v", Type.BIGINT, true);
-        ColumnRefOperator consumedByQuery = factory.create("q_v", Type.BIGINT, true);
+        ColumnRefOperator produced = factory.create("v", IntegerType.BIGINT, true);
+        ColumnRefOperator reused = factory.create("w", IntegerType.BIGINT, true);
+        ColumnRefOperator reusedLeft = factory.create("w_left", IntegerType.BIGINT, true);
+        ColumnRefOperator reusedRight = factory.create("w_right", IntegerType.BIGINT, true);
+        ColumnRefOperator consumedByC = factory.create("c_v", IntegerType.BIGINT, true);
+        ColumnRefOperator consumedByQuery = factory.create("q_v", IntegerType.BIGINT, true);
 
         // Query:
         // WITH a AS (VALUES v), b AS (VALUES w), c AS (SELECT * FROM a)
@@ -125,9 +125,9 @@ public class InlineOneCTEConsumeRuleTest {
     @Test
     public void testTransformUnwrapsDirectlyNestedInlinedConsume() {
         ColumnRefFactory factory = new ColumnRefFactory();
-        ColumnRefOperator produced = factory.create("v", Type.BIGINT, true);
-        ColumnRefOperator consumedByC = factory.create("c_v", Type.BIGINT, true);
-        ColumnRefOperator consumedByQuery = factory.create("q_v", Type.BIGINT, true);
+        ColumnRefOperator produced = factory.create("v", IntegerType.BIGINT, true);
+        ColumnRefOperator consumedByC = factory.create("c_v", IntegerType.BIGINT, true);
+        ColumnRefOperator consumedByQuery = factory.create("q_v", IntegerType.BIGINT, true);
 
         OptExpression body = values(consumedByQuery);
         OptExpression consumeC = consume(3, consumedByQuery, consumedByC,
