@@ -541,6 +541,32 @@ public class AggregatePushDownTest extends PlanTestBase {
     }
 
     @Test
+    public void testNullSupplyingSideKeepsAggregateOfNullTolerantFunction() throws Exception {
+        // the subfield push down is off as it moves the expression below the join on its own
+        connectContext.getSessionVariable().setCboPruneSubfield(false);
+        try {
+            for (String agg : List.of("max(array_length(array_repeat(b.v5, 2)))",
+                    "max(hll_cardinality(hll_deserialize(cast(b.v5 as string))))",
+                    "max(ngram_search(cast(b.v5 as string), 'abcd', 4))",
+                    "max(ngram_search_case_insensitive(cast(b.v5 as string), 'abcd', 4))",
+                    "max(json_length(parse_json('{\"a\": 1}'), cast(b.v5 as string)))",
+                    "max(array_length(regexp_split('a,b', ',', cast(b.v5 as int))))",
+                    "max(from_binary(to_binary('ab', 'utf8'), cast(b.v5 as string)))",
+                    "max(hex(to_binary('ab', cast(b.v5 as string))))")) {
+                assertAggregateCount(1, "select a.v1, " + agg + " from t0 a left join t1 b on a.v1 = b.v4 group by a.v1");
+            }
+            // a NULL first argument gives NULL
+            for (String agg : List.of("max(json_length(parse_json(cast(b.v5 as string)), '$.a'))",
+                    "max(array_length(regexp_split(cast(b.v5 as string), ',')))",
+                    "max(hex(to_binary(cast(b.v5 as string), 'utf8')))")) {
+                assertAggregateCount(2, "select a.v1, " + agg + " from t0 a left join t1 b on a.v1 = b.v4 group by a.v1");
+            }
+        } finally {
+            connectContext.getSessionVariable().setCboPruneSubfield(true);
+        }
+    }
+
+    @Test
     public void testNullSupplyingSidePushesAggregateNullOnNullRow() throws Exception {
         for (String agg : List.of("max(b.v5)", "sum(b.v5 + 1)", "sum(b.v5 * b.v6)", "max(cast(b.v5 as string))",
                 "min(abs(b.v5))", "max(b.v5 > 1)", "sum(case when b.v6 = 1 then b.v5 end)",

@@ -1,0 +1,20 @@
+-- name: test_outer_join_null_tolerant_function
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE a_${uuid0} (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE b_${uuid0} (k INT NOT NULL, v INT, s VARCHAR(20)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO a_${uuid0} VALUES (1), (2), (3);
+INSERT INTO b_${uuid0} VALUES (1, 10, '$.a'), (2, NULL, NULL);
+-- these functions return a value for a NULL argument. expected for k = 3, which has no match: the same as for k = 2
+SELECT a.k, array_repeat(b.v, 2), array_length(array_repeat(b.v, 2)) FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.k = b.k ORDER BY a.k;
+SELECT a.k, array_length(array_repeat(b.v, 2)) FROM b_${uuid0} b RIGHT JOIN a_${uuid0} a ON a.k = b.k ORDER BY a.k;
+SELECT a.k, json_length(parse_json('{"a": [1, 2]}'), b.s) FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.k = b.k ORDER BY a.k;
+SET cbo_push_down_aggregate_mode = 1;
+SELECT a.k, max(array_length(array_repeat(b.v, 2))) FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.k = b.k GROUP BY a.k ORDER BY a.k;
+SELECT a.k, max(json_length(parse_json('{"a": [1, 2]}'), b.s)) FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.k = b.k GROUP BY a.k ORDER BY a.k;
+SELECT a.k, max(hll_cardinality(hll_deserialize(b.s))) FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.k = b.k GROUP BY a.k ORDER BY a.k;
+SELECT a.k, max(ngram_search(b.s, 'ab', 4)) FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.k = b.k GROUP BY a.k ORDER BY a.k;
+SELECT a.k, max(array_length(regexp_split('a,b,c', ',', b.v))) FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.k = b.k GROUP BY a.k ORDER BY a.k;
+-- a NULL first argument still gives NULL
+SELECT a.k, max(json_length(parse_json(b.s))), max(array_length(regexp_split(b.s, 'a'))) FROM a_${uuid0} a LEFT JOIN b_${uuid0} b ON a.k = b.k GROUP BY a.k ORDER BY a.k;
+SET cbo_push_down_aggregate_mode = -1;
