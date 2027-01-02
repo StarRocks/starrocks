@@ -1834,6 +1834,15 @@ public class StmtExecutor {
         }
     }
 
+    private boolean checkShowBackendsCancelled() {
+        if (!isCancelled()) {
+            return false;
+        }
+        context.getState().setErrorCode(ErrorCode.ERR_QUERY_INTERRUPTED);
+        context.getState().setError(ErrorCode.ERR_QUERY_INTERRUPTED.formatErrorMsg());
+        return true;
+    }
+
     private boolean recoverShowBackends(Pair<String, Integer> target, TException failure) throws Exception {
         // During graceful shutdown the RPC server can stop just before JE reports UNKNOWN.
         GlobalStateMgr state = context.getGlobalStateMgr();
@@ -1844,9 +1853,7 @@ public class StmtExecutor {
             Pair<String, Integer> current = state.getNodeMgr().getCachedLeaderIpAndRpcPort();
             boolean useLocal = state.isLeader() || isChangingLeader();
             // Both local and leader-acknowledged KILL QUERY keep the session alive.
-            if (isCancelled()) {
-                context.getState().setErrorCode(ErrorCode.ERR_QUERY_INTERRUPTED);
-                context.getState().setError(ErrorCode.ERR_QUERY_INTERRUPTED.formatErrorMsg());
+            if (checkShowBackendsCancelled()) {
                 return true;
             }
             if (useLocal) {
@@ -3244,6 +3251,11 @@ public class StmtExecutor {
                 GlobalStateMgr.getCurrentState().getShowExecutor().execute((ShowStmt) parsedStmt, context);
         if (resultSet == null) {
             // state changed in execute
+            return;
+        }
+        // SHOW BACKENDS has no coordinator to stop while collecting rows. Honor KILL QUERY
+        // before publishing those rows to either the client or the originating FE.
+        if (parsedStmt instanceof ShowBackendsStmt && checkShowBackendsCancelled()) {
             return;
         }
         if (isProxy) {

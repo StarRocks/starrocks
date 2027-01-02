@@ -17,6 +17,7 @@ package com.starrocks.qe;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.Pair;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.common.proc.BackendsProcDir;
 import com.starrocks.ha.BDBHA;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.ha.HAProtocol;
@@ -51,6 +52,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -266,6 +268,54 @@ public class ShowBackendsHATest {
         assertEquals(List.of("f2", "f2"), targets);
         assertEquals(List.of(ThriftConnectionPool.BACKEND_STATUS_POOL, ThriftConnectionPool.frontendPool), pools);
         assertEquals(0, results);
+    }
+
+    @Test
+    public void cancelledProxyDoesNotReturnBackendRows() throws Exception {
+        assertCancelledShowBackends(true);
+    }
+
+    @Test
+    public void cancelledLocalShowDoesNotReturnBackendRows() throws Exception {
+        assertCancelledShowBackends(false);
+    }
+
+    private void assertCancelledShowBackends(boolean proxy) throws Exception {
+        role = FrontendNodeType.LEADER;
+        StmtExecutor executor = newShowExecutor();
+        if (proxy) {
+            executor.setProxy();
+        }
+        context.setExecutor(executor);
+        new MockUp<BackendsProcDir>() {
+            @Mock
+            public List<List<String>> getClusterBackendInfos() {
+                // The leader receives KILL QUERY while SHOW BACKENDS is still collecting rows.
+                context.kill(false, "killed manually");
+                return List.of();
+            }
+        };
+
+        executor.execute();
+
+        assertTrue(context.getState().isError());
+        assertEquals(ErrorCode.ERR_QUERY_INTERRUPTED, context.getState().getErrorCode());
+        assertNull(executor.getProxyResultSet());
+        assertEquals(0, results);
+        assertFalse(context.isKilled());
+    }
+
+    @Test
+    public void successfulProxyReturnsBackendRows() throws Exception {
+        role = FrontendNodeType.LEADER;
+        StmtExecutor executor = newShowExecutor();
+        executor.setProxy();
+        context.setExecutor(executor);
+
+        executor.execute();
+
+        assertEquals(QueryState.MysqlStateType.EOF, context.getState().getStateType());
+        assertNotNull(executor.getProxyResultSet());
     }
 
     @Test
