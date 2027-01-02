@@ -572,7 +572,6 @@ public class MvRewritePreprocessor {
     }
 
     /**
-<<<<<<< HEAD
      * Return an invalid result if the given plan contexts are non-empty and none of them is a valid mv plan,
      * otherwise null (meaning the plan contexts do not rule the mv out).
      */
@@ -591,7 +590,9 @@ public class MvRewritePreprocessor {
         OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), message);
         return MVPlanValidationResult.invalid(MVPlanValidationResult.Reason.UNSUPPORTED_DEFINITION,
                 "no valid plan: " + message);
-=======
+    }
+
+    /**
      * Why the mv can no longer answer queries on its external base tables, or null. Such a table can change a column's
      * type (e.g. an Iceberg INT -> BIGINT promote) without a new snapshot, so the mv stays fresh and active until a
      * refresh checks its schema, and a rewrite would read the mv's column as the new type.
@@ -632,7 +633,6 @@ public class MvRewritePreprocessor {
             }
         }
         return null;
->>>>>>> 519b160 ([BugFix] Skip MV rewrite when an external base column's type changed (backport #87474) (#87554))
     }
 
     private List<MaterializedViewWrapper> chooseBestRelatedMVsByCorrelations(Set<Table> queryTables,
