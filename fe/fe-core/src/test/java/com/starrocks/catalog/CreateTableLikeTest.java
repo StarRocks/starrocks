@@ -36,10 +36,12 @@ package com.starrocks.catalog;
 
 import com.google.common.collect.Lists;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.ExceptionChecker;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AstToStringBuilder;
+import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.CreateDbStmt;
 import com.starrocks.sql.ast.CreateTableLikeStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
@@ -116,6 +118,42 @@ public class CreateTableLikeTest {
         MysqlTable existedTbl = (MysqlTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
                     .getTable(existedDb.getFullName(), existedTblName);
         checkTableEqual(newTbl, existedTbl);
+    }
+
+    @Test
+    public void testLikeCopiesBinlogSettingsWithoutVersion() throws Exception {
+        createTable("CREATE TABLE test.binlog_src (k INT, v INT) DUPLICATE KEY(k) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num'='1', "
+                + "'binlog_enable'='true', 'binlog_max_size'='1048576', 'binlog_ttl_second'='600')");
+        AlterTableStmt alter = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(
+                "ALTER TABLE test.binlog_src SET ('binlog_ttl_second'='3600')", connectContext);
+        GlobalStateMgr.getCurrentState().getLocalMetastore().alterTable(connectContext, alter);
+
+        createTableLike("CREATE TABLE test2.binlog_copy LIKE test.binlog_src");
+        OlapTable copy = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("test2", "binlog_copy");
+        Assertions.assertTrue(copy.isBinlogEnabled());
+        Assertions.assertEquals(3600, copy.getCurBinlogConfig().getBinlogTtlSecond());
+        Assertions.assertEquals(1048576, copy.getCurBinlogConfig().getBinlogMaxSize());
+        Assertions.assertEquals(0, copy.getBinlogVersion());
+
+        createTableLike("CREATE TABLE test.binlog_off PROPERTIES ('binlog_enable'='false') LIKE test.binlog_src");
+        OlapTable disabled = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("test", "binlog_off");
+        Assertions.assertFalse(disabled.isBinlogEnabled());
+        Assertions.assertEquals(3600, disabled.getCurBinlogConfig().getBinlogTtlSecond());
+
+        OlapTable source = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("test", "binlog_src");
+        Assertions.assertTrue(source.isBinlogEnabled());
+        Assertions.assertEquals(1, source.getBinlogVersion());
+        List<String> ddl = Lists.newArrayList();
+        AstToStringBuilder.getDdlStmt(source, ddl, null, null, false, true);
+        Assertions.assertTrue(ddl.get(0).contains("binlog_version"));
+
+        DdlException error = Assertions.assertThrows(DdlException.class, () -> createTableLike(
+                "CREATE TABLE test.binlog_bad PROPERTIES ('binlog_version'='42') LIKE test.binlog_src"));
+        Assertions.assertTrue(error.getMessage().contains("binlog_version"), error.getMessage());
     }
 
     @Test

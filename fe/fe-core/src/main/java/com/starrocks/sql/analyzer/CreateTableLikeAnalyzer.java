@@ -66,8 +66,8 @@ public class CreateTableLikeAnalyzer {
                 throw new SemanticException("temporary table only support olap engine");
             }
         }
-        AstToStringBuilder.getDdlStmt(targetTableName.getDb(), table, createTableStmt, null,
-                null, false, false, stmt instanceof CreateTemporaryTableLikeStmt);
+        AstToStringBuilder.getDdlStmtForCreateTableLike(targetTableName.getDb(), table, createTableStmt,
+                stmt instanceof CreateTemporaryTableLikeStmt);
         if (createTableStmt.isEmpty()) {
             ErrorReport.reportSemanticException(ErrorCode.ERROR_CREATE_TABLE_LIKE_EMPTY, "CREATE");
         }

@@ -44,6 +44,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.View;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.PrintableMap;
+import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.credential.CredentialUtil;
 import com.starrocks.sql.ast.KeysType;
@@ -96,6 +97,19 @@ public class AstToStringBuilder {
                                   List<String> addPartitionStmt,
                                   List<String> createRollupStmt, boolean separatePartition, boolean hidePassword,
                                   boolean isTemporary) {
+        getDdlStmt(dbName, table, createTableStmt, addPartitionStmt, createRollupStmt, separatePartition,
+                hidePassword, isTemporary, false);
+    }
+
+    static void getDdlStmtForCreateTableLike(String dbName, Table table, List<String> createTableStmt,
+                                             boolean isTemporary) {
+        getDdlStmt(dbName, table, createTableStmt, null, null, false, false, isTemporary, true);
+    }
+
+    private static void getDdlStmt(String dbName, Table table, List<String> createTableStmt,
+                                   List<String> addPartitionStmt, List<String> createRollupStmt,
+                                   boolean separatePartition, boolean hidePassword, boolean isTemporary,
+                                   boolean forCreateTableLike) {
         // 1. create table
         // 1.1 materialized view
         if (table.isMaterializedView()) {
@@ -235,7 +249,12 @@ public class AstToStringBuilder {
 
             // properties
             sb.append("\nPROPERTIES (\n");
-            sb.append(new PrintableMap<>(olapTable.getProperties(), "=", true, true, hidePassword).toString());
+            Map<String, String> properties = olapTable.getProperties();
+            if (forCreateTableLike) {
+                // The binlog version belongs to the source table. The new table starts its own version at zero.
+                properties.remove(PropertyAnalyzer.PROPERTIES_BINLOG_VERSION);
+            }
+            sb.append(new PrintableMap<>(properties, "=", true, true, hidePassword).toString());
             sb.append("\n)");
         } else if (table.getType() == Table.TableType.MYSQL) {
             MysqlTable mysqlTable = (MysqlTable) table;
