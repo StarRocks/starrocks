@@ -18,6 +18,8 @@ import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Status;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.StmtExecutor;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.thrift.TGlobalDict;
@@ -28,6 +30,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -53,6 +56,10 @@ public class CacheDictManagerRunningCollectionTest extends PlanTestBase {
     private final AtomicInteger maxRunning = new AtomicInteger();
     private final Semaphore mayEnd = new Semaphore(0);
     private volatile boolean failScan = false;
+    // Whether a cancelled collection stops at once, or only when the test lets it end.
+    private volatile boolean stopWhenCancelled = false;
+    private volatile ConnectContext scanContext;
+    private ColumnId column = COLUMN;
     private CacheDictManager mgr;
     private OlapTable table;
 
@@ -73,13 +80,20 @@ public class CacheDictManagerRunningCollectionTest extends PlanTestBase {
         table.maySetDatabaseId(connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test").getId());
         new MockUp<StatisticExecutor>() {
             @Mock
-            public Pair<List<TStatisticData>, Status> queryDictSync(Long dbId, Long tableId, ColumnId columnId)
-                    throws Exception {
+            public Pair<List<TStatisticData>, Status> queryDictSync(ConnectContext context, Long dbId, Long tableId,
+                                                                    ColumnId columnId) throws Exception {
+                scanContext = context;
                 // The n-th collection returns version n.
                 int version = started.incrementAndGet();
                 maxRunning.accumulateAndGet(running.incrementAndGet(), Math::max);
                 try {
-                    assertTrue(mayEnd.tryAcquire(60, TimeUnit.SECONDS));
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                    while (!mayEnd.tryAcquire(10, TimeUnit.MILLISECONDS)) {
+                        assertTrue(System.nanoTime() < deadline);
+                        if (stopWhenCancelled && context.isStatementCancelled()) {
+                            throw new RuntimeException("cancelled");
+                        }
+                    }
                 } finally {
                     running.decrementAndGet();
                 }
@@ -104,7 +118,7 @@ public class CacheDictManagerRunningCollectionTest extends PlanTestBase {
     }
 
     private boolean lookup() {
-        return mgr.hasGlobalDict(table, COLUMN, 0L);
+        return mgr.hasGlobalDict(table, column, 0L);
     }
 
     private void startCollection() {
@@ -163,6 +177,61 @@ public class CacheDictManagerRunningCollectionTest extends PlanTestBase {
 
         mayEnd.release(2);
         assertEquals(2, read.get(30, TimeUnit.SECONDS).orElseThrow().getVersion());
+        assertEquals(1, maxRunning.get());
+    }
+
+    // The collection stops without being let to end, and the column is collected again.
+    private void assertCancelsTheCollection(Runnable invalidate) {
+        stopWhenCancelled = true;
+        startCollection();
+        assertFalse(scanContext.isStatementCancelled());
+        invalidate.run();
+        assertTrue(scanContext.isStatementCancelled());
+        await().atMost(30, TimeUnit.SECONDS).until(() -> running.get() == 0);
+
+        startCollection();
+        assertFalse(scanContext.isStatementCancelled());
+        mayEnd.release(1);
+        await().atMost(30, TimeUnit.SECONDS).until(this::lookup);
+        assertEquals(2, started.get());
+        assertEquals(1, maxRunning.get());
+    }
+
+    @Test
+    public void testInvalidationCancelsTheCollection() {
+        assertCancelsTheCollection(() -> mgr.removeGlobalDict(table, COLUMN));
+    }
+
+    @Test
+    public void testLoadNotCheckedAgainstTheDictCancelsTheCollection() {
+        assertCancelsTheCollection(() -> mgr.removeGlobalDictsNotValidatedBy(table, List.of()));
+    }
+
+    @Test
+    public void testJsonInvalidationCancelsTheSubfieldCollection() {
+        column = ColumnId.create("j1.f1");
+        assertCancelsTheCollection(() -> mgr.removeGlobalDictForJson(table.getId(), ColumnId.create("j1")));
+    }
+
+    @Test
+    public void testInvalidationCancelsTheDeployedQuery() {
+        startCollection();
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        scanContext.setExecutor(executor);
+        mgr.removeGlobalDict(table, COLUMN);
+        Mockito.verify(executor, Mockito.timeout(30_000)).cancel(Mockito.anyString());
+    }
+
+    @Test
+    public void testSyncReadDoesNotReturnTheEmptyOfASkippedCollection() throws Exception {
+        startCollection();
+        mgr.removeGlobalDict(table, COLUMN);
+        // Leaves the empty entry of a skipped collection, which only hasGlobalDict drops.
+        assertTrue(mgr.getGlobalDict(table.getId(), COLUMN).isEmpty());
+        assertTrue(mgr.hasGlobalDict(table.getId(), COLUMN));
+
+        mayEnd.release(2);
+        assertEquals(2, mgr.getGlobalDictSync(table, COLUMN).orElseThrow().getVersion());
         assertEquals(1, maxRunning.get());
     }
 }

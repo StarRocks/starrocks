@@ -17,6 +17,7 @@ package com.starrocks.planner;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
@@ -26,6 +27,7 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.lake.LakeTablet;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
@@ -58,6 +60,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
+import static com.starrocks.sql.common.ErrorType.USER_ERROR;
 
 public class MetaScanNode extends AbstractOlapTableScanNode {
     private static final Logger LOG = LogManager.getLogger(MetaScanNode.class);
@@ -106,14 +109,22 @@ public class MetaScanNode extends AbstractOlapTableScanNode {
                 }
             }
             WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
-            // partial results are ok and can be handled by the fallback mechanism.
-            Map<Long, List<Long>> locations = warehouseManager.getAllComputeNodeIdsAssignToTablets(computeResource, allTabletIds);
-            if (locations != null) {
-                tabletLocationInfo = locations;
+            // The same batches the lookup makes itself, so that a cancelled statement stops between two of them.
+            int batchSize = Math.max(1, Config.star_client_get_shard_info_batch_size);
+            for (List<Long> batch : Lists.partition(allTabletIds, batchSize)) {
+                checkCancelled();
+                // partial results are ok and can be handled by the fallback mechanism.
+                Map<Long, List<Long>> locations =
+                        warehouseManager.getAllComputeNodeIdsAssignToTablets(computeResource, batch);
+                if (locations == null) {
+                    break;
+                }
+                tabletLocationInfo.putAll(locations);
             }
         }
 
         for (PhysicalPartition partition : partitions) {
+            checkCancelled();
             MaterializedIndex index = partition.getQueryableBaseIndex();
             int schemaHash = olapTable.getSchemaHashByIndexMetaId(index.getMetaId());
             List<Tablet> tablets = index.getTablets();
@@ -193,6 +204,15 @@ public class MetaScanNode extends AbstractOlapTableScanNode {
 
                 result.add(scanRangeLocations);
             }
+        }
+    }
+
+    // A meta scan reads every tablet of the table, so on a large table a cancelled one is worth stopping early.
+    private void checkCancelled() {
+        ConnectContext context = ConnectContext.get();
+        if (context != null && context.isStatementCancelled()) {
+            throw new StarRocksPlannerException("statement cancelled while planning the meta scan of table " +
+                    olapTable.getName(), USER_ERROR);
         }
     }
 
