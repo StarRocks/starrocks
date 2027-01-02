@@ -1130,7 +1130,7 @@ void TabletManager::sweep_shutdown_tablet(const DroppedTabletInfo& info,
     }
 
     if (info.flag == kMoveFilesToTrash) {
-        st = _move_tablet_directories_to_trash(tablet);
+        st = _move_tablet_directories_to_trash(tablet, info.recovery_snapshot_written);
     } else if (info.flag == kDeleteFiles) {
         st = _remove_tablet_directories(tablet);
     } else {
@@ -1149,12 +1149,12 @@ void TabletManager::sweep_shutdown_tablet(const DroppedTabletInfo& info,
     if (remove_meta) {
         st = _remove_tablet_meta(tablet);
         // if we fail to remove tablet meta, we should retry later
-        if (st.ok() || st.is_not_found()) {
-            finished_tablets.push_back(info);
-        } else {
+        if (!st.ok() && !st.is_not_found()) {
             LOG(ERROR) << "Fail to remove tablet meta of tablet " << tablet->tablet_id() << ": " << st;
+            return;
         }
     }
+    finished_tablets.push_back(info);
 }
 
 Status TabletManager::start_trash_sweep() {
@@ -1211,7 +1211,13 @@ Status TabletManager::start_trash_sweep() {
         std::unique_lock l(_shutdown_tablets_lock);
         for (const auto& tablet_info_finished : finished_tablets) {
             auto& tablet_finished = tablet_info_finished.tablet;
-            _shutdown_tablets.erase(tablet_finished->tablet_id());
+            auto it = _shutdown_tablets.find(tablet_finished->tablet_id());
+            if (it != _shutdown_tablets.end() && it->second.tablet == tablet_finished) {
+                _shutdown_tablets.erase(it);
+            } else {
+                // A concurrent drop can move this entry to the redundant queue after the sweep starts.
+                _shutdown_tablets_redundant_map.erase(tablet_finished->tablet_uid());
+            }
         }
 
         for (const auto& tablet_info_finished : finished_tablets_redundant) {
@@ -1222,7 +1228,7 @@ Status TabletManager::start_trash_sweep() {
     return Status::OK();
 }
 
-Status TabletManager::delete_shutdown_tablet(int64_t tablet_id) {
+Status TabletManager::delete_shutdown_tablet(int64_t tablet_id, const DataDir* expected_dir) {
     DroppedTabletInfo to_delete;
     {
         std::shared_lock l(_shutdown_tablets_lock);
@@ -1231,6 +1237,10 @@ Status TabletManager::delete_shutdown_tablet(int64_t tablet_id) {
             return Status::NotFound(fmt::format("tablet: {} not found in shutdown tables", tablet_id));
         }
         DroppedTabletInfo& info = _shutdown_tablets[tablet_id];
+        if (expected_dir != nullptr && info.tablet->data_dir() != expected_dir) {
+            return Status::ResourceBusy(
+                    fmt::format("shutdown tablet {} on {} is pending trash sweep", tablet_id, expected_dir->path()));
+        }
         if (info.tablet.use_count() != 1) {
             // there is usage, can not delete it
             return Status::ResourceBusy(fmt::format("used in somewhere, use count:{}", info.tablet.use_count()));
@@ -1898,9 +1908,13 @@ Status TabletManager::_remove_tablet_directories(const TabletSharedPtr& tablet) 
     return fs::remove_all(tablet->tablet_id_path());
 }
 
-Status TabletManager::_move_tablet_directories_to_trash(const TabletSharedPtr& tablet) {
+Status TabletManager::_move_tablet_directories_to_trash(const TabletSharedPtr& tablet, bool recovery_snapshot_written) {
     if (config::trash_file_expire_time_sec == 0) {
         return _remove_tablet_directories(tablet);
+    }
+    // The duplicate shutdown path may already have saved the recovery snapshot before clearing PK metadata.
+    if (recovery_snapshot_written) {
+        return move_to_trash(tablet->tablet_id_path());
     }
     // take snapshot of tablet meta for recovery
     if (tablet->keys_type() == KeysType::PRIMARY_KEYS) {
@@ -1937,14 +1951,17 @@ std::unordered_map<TTabletId, vector<pair<uint32_t, uint32_t>>> TabletManager::g
 void TabletManager::_add_shutdown_tablet_unlocked(int64_t tablet_id, DroppedTabletInfo&& drop_info) {
     auto iter = _shutdown_tablets.find(tablet_id);
     if (iter != _shutdown_tablets.end()) {
-        if ((iter->second).tablet != nullptr) {
+        auto& previous = iter->second;
+        if (previous.tablet != nullptr) {
             // Re-check the on-disk meta before destructive cleanup. During rapid re-migration
             // a stale shutdown entry may still exist after ownership has already moved to a
             // newer tablet instance on the same path. For PK tablets, _remove_tablet_meta()
             // can clear rowset meta by tablet_id, so running it from the stale entry would
             // wipe the new tablet's metadata. When uid/state no longer matches, leave this
             // entry to the normal shutdown queues instead of eagerly clearing meta here.
-            auto& tablet = (iter->second).tablet;
+            auto& tablet = previous.tablet;
+            const bool needs_recovery_snapshot =
+                    previous.flag == kMoveFilesToTrash && tablet->keys_type() == KeysType::PRIMARY_KEYS;
             TabletMeta tablet_meta;
             Status st = TabletMetaManager::get_tablet_meta(tablet->data_dir(), tablet->tablet_id(),
                                                            tablet->schema_hash(), &tablet_meta);
@@ -1955,14 +1972,29 @@ void TabletManager::_add_shutdown_tablet_unlocked(int64_t tablet_id, DroppedTabl
                           << ". tablet_id=" << tablet->tablet_id() << ", path=" << tablet->data_dir()->path()
                           << ", state=" << tablet_meta.tablet_state();
             } else {
-                // just try to remove the tablet meta. if failed, it will be removed in sweep_shutdown_tablet
-                st = _remove_tablet_meta(tablet);
-                if (!st.ok()) {
-                    LOG(WARNING) << "Fail to remove previous tablet meta, id: " << tablet_id << " status: " << st;
+                // Clearing PK metadata makes it impossible for the sweep to build a recovery snapshot.
+                // Save it first, and leave referenced tablets or failed snapshots for the normal sweep.
+                bool can_remove_meta = true;
+                if (needs_recovery_snapshot) {
+                    can_remove_meta = false;
+                    if (st.ok() && tablet.use_count() == 1) {
+                        st = SnapshotManager::instance()->make_snapshot_on_tablet_meta(tablet);
+                        can_remove_meta = st.ok();
+                        previous.recovery_snapshot_written = can_remove_meta;
+                        if (!st.ok()) {
+                            LOG(WARNING) << "Fail to snapshot previous shutdown tablet " << tablet_id << ": " << st;
+                        }
+                    }
+                }
+                if (can_remove_meta) {
+                    st = _remove_tablet_meta(tablet);
+                    if (!st.ok()) {
+                        LOG(WARNING) << "Fail to remove previous tablet meta, id: " << tablet_id << " status: " << st;
+                    }
                 }
             }
         }
-        auto drop_info_redundant = iter->second;
+        auto drop_info_redundant = previous;
         auto tablet_uid = (drop_info_redundant.tablet)->tablet_uid();
         _shutdown_tablets.erase(iter);
         _shutdown_tablets_redundant_map.emplace(tablet_uid, std::move(drop_info_redundant));

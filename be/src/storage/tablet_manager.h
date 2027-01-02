@@ -193,7 +193,7 @@ public:
         return _shutdown_tablets.size();
     }
 
-    Status delete_shutdown_tablet(int64_t tablet_id);
+    Status delete_shutdown_tablet(int64_t tablet_id, const DataDir* expected_dir = nullptr);
 
     Status delete_shutdown_tablet_before_clone(int64_t tablet_id);
 
@@ -225,6 +225,7 @@ private:
     struct DroppedTabletInfo {
         TabletSharedPtr tablet;
         TabletDropFlag flag;
+        bool recovery_snapshot_written = false;
     };
 
     class LockTable {
@@ -290,7 +291,8 @@ private:
 
     static Status _remove_tablet_meta(const TabletSharedPtr& tablet);
     static Status _remove_tablet_directories(const TabletSharedPtr& tablet);
-    static Status _move_tablet_directories_to_trash(const TabletSharedPtr& tablet);
+    static Status _move_tablet_directories_to_trash(const TabletSharedPtr& tablet,
+                                                    bool recovery_snapshot_written = false);
 
     std::vector<TabletsShard> _tablets_shards;
     TableMetricsManager* _table_metrics_mgr = nullptr;

@@ -175,7 +175,7 @@ Status EngineStorageMigrationTask::_storage_migrate(TabletSharedPtr tablet) {
             // Try to delete it right now.
             // If delete success, go on the process, or return failure.
             // If there is queries running on the tablet, should return failure
-            Status st = StorageEngine::instance()->tablet_manager()->delete_shutdown_tablet(_tablet_id);
+            Status st = StorageEngine::instance()->tablet_manager()->delete_shutdown_tablet(_tablet_id, _dest_store);
             if (st.ok() || st.is_not_found()) {
                 // delete tablet from shutdown tablets successully, and continue the migration
                 LOG(INFO) << "Successfully delete stale TABLET_SHUTDOWN tablet:" << _tablet_id
