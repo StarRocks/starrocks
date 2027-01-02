@@ -1392,8 +1392,12 @@ public class MvUtils {
                     newInlineViewPlan = OptExpression.create(
                             new LogicalProjectOperator(newColumnRefMap), newInlineViewPlan);
                 }
+                // The cloned plan has no logical property, and deriving from an ancestor that already has one
+                // stops there, so derive it before attaching.
+                deriveLogicalProperty(newInlineViewPlan);
                 parent.setChild(index, newInlineViewPlan);
             } else {
+                deriveLogicalProperty(inlineViewPlan);
                 parent.setChild(index, inlineViewPlan);
             }
             return;
