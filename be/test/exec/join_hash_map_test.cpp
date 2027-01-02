@@ -3096,8 +3096,8 @@ TEST_F(JoinHashMapTest, NullAwareAntiJoinWithOtherConjunctTest) {
     TDescriptorTableBuilder row_desc_builder;
     add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_INT, true);
     add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_INT, true);
-    auto probe_record_desc = create_probe_desc(&row_desc_builder);
-    auto build_record_desc = create_build_desc(&row_desc_builder);
+    auto probe_row_desc = create_probe_desc(&row_desc_builder);
+    auto build_row_desc = create_build_desc(&row_desc_builder);
 
     constexpr int32_t NULL_VALUE = -1;
     using Row = std::array<int32_t, 3>;
@@ -3155,8 +3155,8 @@ TEST_F(JoinHashMapTest, NullAwareAntiJoinWithOtherConjunctTest) {
                 for (size_t k = 0; k < num_keys; k++) {
                     param.join_keys.emplace_back(JoinKeyDesc{&_int_type, false, nullptr});
                 }
-                param.probe_record_desc = probe_record_desc.get();
-                param.build_record_desc = build_record_desc.get();
+                param.probe_row_desc = probe_row_desc.get();
+                param.build_row_desc = build_row_desc.get();
 
                 auto build_chunk = create_chunk(build_rows, 3);
                 auto probe_chunk = create_chunk(probe_rows, 0);
