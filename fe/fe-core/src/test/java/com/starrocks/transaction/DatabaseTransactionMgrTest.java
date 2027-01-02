@@ -1073,7 +1073,7 @@ public class DatabaseTransactionMgrTest {
     public void testGetTransactionIdByCoordinateBe() throws StarRocksException {
         DatabaseTransactionMgr masterDbTransMgr =
                 masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
-        List<Pair<Long, Long>> transactionInfoList = masterDbTransMgr.getTransactionIdByCoordinateBe("be1", 10);
+        List<Pair<Long, Long>> transactionInfoList = masterDbTransMgr.getTransactionIdByCoordinateBe(-1, "be1", 10);
         assertEquals(6, transactionInfoList.size());
         assertEquals(GlobalStateMgrTestUtil.testDbId1, transactionInfoList.get(0).first.longValue());
         assertEquals(TransactionStatus.PREPARE,
