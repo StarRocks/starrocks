@@ -514,6 +514,13 @@ public class LoadPlanner {
             boolean enableAutomaticPartition;
             if (fileGroups != null && fileGroups.stream().anyMatch(BrokerFileGroup::isSpecifyPartition)) {
                 enableAutomaticPartition = false;
+            } else if (streamLoadInfo != null && streamLoadInfo.isSpecifiedPartitions()
+                    && !streamLoadInfo.getPartitions().getPartitionNames().isEmpty()) {
+                // A stream or routine load that names its partitions writes only to them, as StreamLoadPlanner plans
+                // it: the BE filters a row outside them. With automatic partitioning on, the BE asks the FE for that
+                // row's partition instead, which creates one or hands back an existing one the load did not name.
+                // A header of only commas names none, and getAllPartitionIds() returns all of the table's partitions.
+                enableAutomaticPartition = false;
             } else {
                 enableAutomaticPartition = olapTable.supportedAutomaticPartition();
             }
