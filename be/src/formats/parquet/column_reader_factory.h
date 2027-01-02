@@ -31,6 +31,10 @@ public:
     static StatusOr<ColumnReaderPtr> create(ColumnReaderPtr raw_reader, const GlobalDictMap* dict, const SlotId slot_id,
                                             int64_t num_rows);
 
+    // For an Iceberg struct none of whose used subfields is in the file: the stored subfield to read only for the
+    // struct's levels (nulls and row count), or nullptr if there is none.
+    static const ParquetField* find_struct_level_source(const ParquetField& field);
+
 private:
     // for struct type without schema change
     static void get_subfield_pos_with_pruned_type(const ParquetField& field, const TypeDescriptor& col_type,
