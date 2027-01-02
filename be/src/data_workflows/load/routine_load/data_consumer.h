@@ -180,13 +180,23 @@ public:
                          bool stop_at_eof = true);
 
     // get the partitions ids of the topic
-    Status get_partition_meta(std::vector<int32_t>* partition_ids, int timeout);
+    // If this fails, the consumer is closed when that may bring up the reason, unless keep_open is set.
+    Status get_partition_meta(std::vector<int32_t>* partition_ids, int timeout, bool keep_open = false);
 
     // get beginning or latest offset of partitions
     Status get_partition_offset(std::vector<int32_t>* partition_ids, std::vector<int64_t>* beginning_offsets,
                                 std::vector<int64_t>* latest_offsets, int timeout);
 
 private:
+    // For many partitions: three round trips, however many partitions there are.
+    Status _get_partition_offset_at_once(const std::vector<int32_t>& partition_ids,
+                                         std::vector<int64_t>* beginning_offsets, std::vector<int64_t>* latest_offsets,
+                                         int timeout);
+    // Gets the offsets of the partitions at RD_KAFKA_OFFSET_BEGINNING or RD_KAFKA_OFFSET_END in one round trip. Times out
+    // when MonotonicMillis() reaches deadline_ms.
+    Status _query_offsets_at(int64_t position, const std::vector<int32_t>& partition_ids, int64_t deadline_ms,
+                             std::vector<int64_t>* offsets);
+
     std::string _brokers;
     std::string _topic;
     std::string _group_id;
