@@ -23,6 +23,7 @@ import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
 import com.starrocks.sql.optimizer.statistics.CacheDictManager;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
+import com.starrocks.type.JsonType;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
@@ -142,5 +143,76 @@ public class CacheDictManagerTest {
         } finally {
             UtFrameUtils.tearDownForPersisTest();
         }
+    }
+
+    /**
+     * A partition that already holds data and comes back into the table (RECOVER PARTITION, RESTORE, a temporary
+     * partition replacing a formal one) keeps the visible version time of its last load, so the dict version check
+     * cannot tell that a dict collected after it was dropped lacks its values. Adding it drops the table's dicts,
+     * JSON subfield dicts included. A newly created, never loaded partition adds no value and leaves them in place.
+     */
+    @Test
+    public void testAddingALoadedPartitionDropsTheDicts() {
+        Column c1 = new Column("c1", VarcharType.VARCHAR);
+        Column j1 = new Column("j1", JsonType.JSON);
+        OlapTable table = new OlapTable(30101L, "dict_recover_t", List.of(c1, j1), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new RandomDistributionInfo(1));
+        AsyncLoadingCache<ColumnIdentifier, Optional<ColumnDict>> cache =
+                Deencapsulation.getField(CacheDictManager.getInstance(), "dictStatistics");
+        ColumnIdentifier column = new ColumnIdentifier(table.getId(), c1.getColumnId());
+        ColumnIdentifier jsonField = new ColumnIdentifier(table.getId(), ColumnId.create("j1.f1"));
+        try {
+            putDict(cache, column);
+            putDict(cache, jsonField);
+
+            // Created by ADD PARTITION or dynamic partitioning: still at the init version, so the dicts stay.
+            Partition created = new Partition(30102L, 30103L, "p_created", new MaterializedIndex(), null);
+            table.addPartition(created);
+            Assertions.assertTrue(cache.asMap().containsKey(column));
+            Assertions.assertTrue(cache.asMap().containsKey(jsonField));
+
+            // Recovered with the data of an earlier load: the dicts may lack its values.
+            Partition recovered = new Partition(30104L, 30105L, "p_recovered", new MaterializedIndex(), null);
+            recovered.getDefaultPhysicalPartition().updateVisibleVersion(
+                    PhysicalPartition.PARTITION_INIT_VERSION + 1, 1000L);
+            table.addPartition(recovered);
+            Assertions.assertFalse(cache.asMap().containsKey(column));
+            Assertions.assertFalse(cache.asMap().containsKey(jsonField));
+        } finally {
+            cache.synchronous().invalidate(column);
+            cache.synchronous().invalidate(jsonField);
+        }
+    }
+
+    /**
+     * An external OLAP table rebuilds every partition through addPartition on each meta sync, so it must not drop
+     * its dicts there: a load into the source table already makes them out of date through the version check.
+     */
+    @Test
+    public void testExternalOlapTableMetaSyncKeepsTheDicts() {
+        Column c1 = new Column("c1", VarcharType.VARCHAR);
+        ExternalOlapTable table = new ExternalOlapTable();
+        table.setId(30201L);
+        table.setNewFullSchema(List.of(c1));
+        AsyncLoadingCache<ColumnIdentifier, Optional<ColumnDict>> cache =
+                Deencapsulation.getField(CacheDictManager.getInstance(), "dictStatistics");
+        ColumnIdentifier column = new ColumnIdentifier(table.getId(), c1.getColumnId());
+        try {
+            putDict(cache, column);
+            Partition synced = new Partition(30202L, 30203L, "p_synced", new MaterializedIndex(), null);
+            synced.getDefaultPhysicalPartition().updateVisibleVersion(
+                    PhysicalPartition.PARTITION_INIT_VERSION + 1, 1000L);
+            table.addPartition(synced);
+            Assertions.assertTrue(cache.asMap().containsKey(column));
+        } finally {
+            cache.synchronous().invalidate(column);
+        }
+    }
+
+    private static void putDict(AsyncLoadingCache<ColumnIdentifier, Optional<ColumnDict>> cache,
+                                ColumnIdentifier column) {
+        ColumnDict dict = new ColumnDict(
+                ImmutableMap.of(ByteBuffer.wrap("a".getBytes(StandardCharsets.UTF_8)), 1), Long.MAX_VALUE);
+        cache.put(column, CompletableFuture.completedFuture(Optional.of(dict)));
     }
 }

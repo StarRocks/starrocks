@@ -405,6 +405,16 @@ public class ExternalOlapTable extends OlapTable {
     }
 
     /**
+     * Keeps the dicts. Every meta sync rebuilds all partitions through addPartition, loaded ones included, so
+     * dropping the dicts there would drop them on every load into the source table, and count each drop toward
+     * the dict thrash guard. The partitions carry the source cluster's visible version times, so a load there
+     * already makes a dict out of date through the version check.
+     */
+    @Override
+    protected void invalidateGlobalDictsForAddedData() {
+    }
+
+    /**
      * Not a lock target, although it lives in an internal database. The data is on another cluster, and the
      * published table is never written once created: ALTER and TRUNCATE reject it, and no INSERT ever syncs it
      * -- every INSERT, and the EXPLAIN of one, syncs a private copy before the lock is taken and plans on that

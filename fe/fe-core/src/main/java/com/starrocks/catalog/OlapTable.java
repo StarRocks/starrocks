@@ -1605,6 +1605,45 @@ public class OlapTable extends Table {
     public void addPartition(Partition partition) {
         attachPartition(partition);
         invalidateMinMaxStats();
+        if (hasBeenLoaded(partition)) {
+            invalidateGlobalDictsForAddedData();
+        }
+    }
+
+    // True if any physical partition of the partition was loaded at least once, i.e. it may hold rows.
+    private static boolean hasBeenLoaded(Partition partition) {
+        for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+            if (physicalPartition.getVisibleVersion() != PhysicalPartition.PARTITION_INIT_VERSION) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Drop this table's cached low-cardinality global dicts, because a partition that already holds data
+     * was just put into the formal list: RECOVER PARTITION, RESTORE, or a temporary partition replacing a
+     * formal one.
+     *
+     * <p>A global dict must hold every value the table can return, but the dict version check cannot see
+     * such a partition: the dict version is getGlobalDictVersionTime(), the newest visible version time of
+     * the loaded partitions, and the partition keeps the visible version time of its last load, which may be
+     * older than a dict collected after it was dropped. A dict that lacks its values then keeps passing the
+     * check, and every query decoding the column fails ("Dict Decode failed") until the next load into the
+     * table.
+     *
+     * <p>A newly created partition is still at PARTITION_INIT_VERSION and holds no rows, so it adds no
+     * value to any dict and is skipped. Like invalidateMinMaxStats, this runs on the leader and on edit-log
+     * replay, so every FE drops its own copy of the dicts.
+     */
+    protected void invalidateGlobalDictsForAddedData() {
+        IDictManager dictManager = IDictManager.getInstance();
+        for (Column column : getColumns()) {
+            dictManager.removeGlobalDict(this, column.getColumnId());
+            if (column.getType().isJsonType()) {
+                dictManager.removeGlobalDictForJson(getId(), column.getColumnId());
+            }
+        }
     }
 
     /**
