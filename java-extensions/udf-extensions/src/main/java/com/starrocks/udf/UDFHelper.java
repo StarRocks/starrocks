@@ -538,20 +538,36 @@ public class UDFHelper {
 
     private static void copyDataToBinaryColumn(int numRows, byte[][] byteRes, int[] offsets, byte[] nulls,
                                                long columnAddr) {
-        byte[] bytes = new byte[offsets[numRows - 1]];
-        int dst = 0;
-        for (int i = 0; i < numRows; i++) {
-            for (int j = 0; j < byteRes[i].length; j++) {
-                bytes[dst++] = byteRes[i][j];
-            }
-        }
-        final long bytesAddr = resizeStringData(columnAddr, offsets[numRows - 1]);
+        final int totalBytes = totalLength(byteRes);
+        final long bytesAddr = resizeStringData(columnAddr, totalBytes);
         final long[] addrs = getAddrs(columnAddr);
         Platform.copyMemory(nulls, Platform.BYTE_ARRAY_OFFSET, null, addrs[0], numRows);
 
         Platform.copyMemory(offsets, Platform.INT_ARRAY_OFFSET, null, addrs[1] + 4, numRows * 4L);
 
-        Platform.copyMemory(bytes, Platform.BYTE_ARRAY_OFFSET, null, bytesAddr, offsets[numRows - 1]);
+        copyRows(byteRes, bytesAddr);
+    }
+
+    // The rows are written to native memory without bounds checks, so a total that does not fit the int size of the
+    // column buffer must fail here, before the buffer is resized.
+    static int totalLength(byte[][] rows) {
+        long total = 0;
+        for (byte[] row : rows) {
+            total += row.length;
+        }
+        if (total > Integer.MAX_VALUE) {
+            throw new IllegalStateException("UDF result of a batch is too large: " + total + " bytes, the limit is "
+                    + Integer.MAX_VALUE);
+        }
+        return (int) total;
+    }
+
+    // Write the rows one after another to the native memory at addr.
+    static void copyRows(byte[][] rows, long addr) {
+        for (byte[] row : rows) {
+            Platform.copyMemory(row, Platform.BYTE_ARRAY_OFFSET, null, addr, row.length);
+            addr += row.length;
+        }
     }
 
     private static void getStringBoxedResult(int numRows, String[] column, long columnAddr) {
