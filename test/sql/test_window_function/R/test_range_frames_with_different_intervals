@@ -1,0 +1,19 @@
+-- name: test_range_frames_with_different_intervals
+CREATE TABLE range_intervals (id INT NOT NULL, d DATE, v INT)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO range_intervals VALUES (1, '2024-01-01', 1), (2, '2024-01-03', 2), (3, '2024-01-20', 4), (4, NULL, 8);
+-- result:
+-- !result
+SELECT id,
+       SUM(v) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS one_day,
+       SUM(v) OVER (ORDER BY d RANGE BETWEEN INTERVAL 7 DAY PRECEDING AND CURRENT ROW) AS seven_days,
+       SUM(v) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW) AS one_month
+FROM range_intervals ORDER BY id;
+-- result:
+1	1	1	1
+2	2	3	3
+3	4	4	7
+4	8	8	8
+-- !result
