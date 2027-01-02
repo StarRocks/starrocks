@@ -134,6 +134,13 @@ private:
 
 using SegmentPKEncodeResultPtr = std::unique_ptr<SegmentPKEncodeResult>;
 
+// The schema to open the segments of base rowset |rowset_id| with: the one the rowset was written with, as in a
+// scan. That is params.tablet_schema, unless rowset_to_schema maps the rowset to an older schema. Such a segment
+// must not be opened with the current schema, because the sub-columns of a STRUCT column are matched to the file
+// by position: after ADD FIELD the open fails, and after DROP FIELD a field gets the values of another one. The
+// columns to read are still taken from params.tablet_schema.
+TabletSchemaPtr base_rowset_schema(const RowsetUpdateStateParams& params, uint32_t rowset_id);
+
 class RowsetUpdateState {
 public:
     RowsetUpdateState();
