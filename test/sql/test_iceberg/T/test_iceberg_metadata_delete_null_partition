@@ -1,0 +1,63 @@
+-- name: test_iceberg_metadata_delete_null_partition
+function: create_catalog("iceberg_del_null_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${hive_metastore_uris}", "enable_iceberg_metadata_cache": "false"})
+create database iceberg_del_null_${uuid0}.db_${uuid0}
+properties ("location" = "${storage_root}/test_metadata_delete_null_partition/${uuid0}/db");
+
+-- A comparison is NULL on a NULL partition value: keep those rows
+create table iceberg_del_null_${uuid0}.db_${uuid0}.t1 (id INT, p_s STRING, p_i INT) PARTITION BY (p_s, p_i);
+insert into iceberg_del_null_${uuid0}.db_${uuid0}.t1 values (1, 'abc', 1), (2, 'b', 2), (3, NULL, 3), (4, 'abc', NULL), (5, 'a', 4), (6, '2024-01-01', 6);
+function: assert_explain_contains("delete from iceberg_del_null_${uuid0}.db_${uuid0}.t1 where p_i < 2", "ICEBERG METADATA DELETE")
+delete from iceberg_del_null_${uuid0}.db_${uuid0}.t1 where p_i < 2;
+select * from iceberg_del_null_${uuid0}.db_${uuid0}.t1 order by id;
+
+-- != is NULL on a NULL partition value
+create table iceberg_del_null_${uuid0}.db_${uuid0}.t2 (id INT, p_s STRING, p_i INT) PARTITION BY (p_s, p_i);
+insert into iceberg_del_null_${uuid0}.db_${uuid0}.t2 values (1, 'abc', 1), (2, 'b', 2), (3, NULL, 3), (4, 'abc', NULL), (5, 'a', 4), (6, '2024-01-01', 6);
+function: assert_explain_contains("delete from iceberg_del_null_${uuid0}.db_${uuid0}.t2 where p_s != 'abc'", "ICEBERG METADATA DELETE")
+delete from iceberg_del_null_${uuid0}.db_${uuid0}.t2 where p_s != 'abc';
+select * from iceberg_del_null_${uuid0}.db_${uuid0}.t2 order by id;
+
+-- NOT IN is NULL on a NULL partition value
+create table iceberg_del_null_${uuid0}.db_${uuid0}.t3 (id INT, p_s STRING, p_i INT) PARTITION BY (p_s, p_i);
+insert into iceberg_del_null_${uuid0}.db_${uuid0}.t3 values (1, 'abc', 1), (2, 'b', 2), (3, NULL, 3), (4, 'abc', NULL), (5, 'a', 4), (6, '2024-01-01', 6);
+function: assert_explain_contains("delete from iceberg_del_null_${uuid0}.db_${uuid0}.t3 where p_s not in ('abc', 'b')", "ICEBERG METADATA DELETE")
+delete from iceberg_del_null_${uuid0}.db_${uuid0}.t3 where p_s not in ('abc', 'b');
+select * from iceberg_del_null_${uuid0}.db_${uuid0}.t3 order by id;
+
+-- NOT of a comparison is still NULL on a NULL partition value
+create table iceberg_del_null_${uuid0}.db_${uuid0}.t4 (id INT, p_s STRING, p_i INT) PARTITION BY (p_s, p_i);
+insert into iceberg_del_null_${uuid0}.db_${uuid0}.t4 values (1, 'abc', 1), (2, 'b', 2), (3, NULL, 3), (4, 'abc', NULL), (5, 'a', 4), (6, '2024-01-01', 6);
+function: assert_explain_contains("delete from iceberg_del_null_${uuid0}.db_${uuid0}.t4 where not (p_i < 2)", "ICEBERG METADATA DELETE")
+delete from iceberg_del_null_${uuid0}.db_${uuid0}.t4 where not (p_i < 2);
+select * from iceberg_del_null_${uuid0}.db_${uuid0}.t4 order by id;
+
+-- IS NULL is TRUE on a NULL partition value: delete those rows
+create table iceberg_del_null_${uuid0}.db_${uuid0}.t5 (id INT, p_s STRING, p_i INT) PARTITION BY (p_s, p_i);
+insert into iceberg_del_null_${uuid0}.db_${uuid0}.t5 values (1, 'abc', 1), (2, 'b', 2), (3, NULL, 3), (4, 'abc', NULL), (5, 'a', 4), (6, '2024-01-01', 6);
+function: assert_explain_contains("delete from iceberg_del_null_${uuid0}.db_${uuid0}.t5 where p_i is null or p_i > 3", "ICEBERG METADATA DELETE")
+delete from iceberg_del_null_${uuid0}.db_${uuid0}.t5 where p_i is null or p_i > 3;
+select * from iceberg_del_null_${uuid0}.db_${uuid0}.t5 order by id;
+
+-- A prefix LIKE on a nullable partition column without a NULL value is a metadata delete
+create table iceberg_del_null_${uuid0}.db_${uuid0}.t6 (id INT, p_s STRING, p_i INT) PARTITION BY (p_s, p_i);
+insert into iceberg_del_null_${uuid0}.db_${uuid0}.t6 values (1, 'abc', 1), (2, 'b', 2), (3, 'c', 3), (4, 'abc', NULL), (5, 'a', 4), (6, '2024-01-01', 6);
+function: assert_explain_contains("delete from iceberg_del_null_${uuid0}.db_${uuid0}.t6 where p_s like 'a%'", "ICEBERG METADATA DELETE")
+delete from iceberg_del_null_${uuid0}.db_${uuid0}.t6 where p_s like 'a%';
+select * from iceberg_del_null_${uuid0}.db_${uuid0}.t6 order by id;
+
+-- A cast the FE cannot fold is deleted row by row
+create table iceberg_del_null_${uuid0}.db_${uuid0}.t7 (id INT, p_s STRING, p_i INT) PARTITION BY (p_s, p_i);
+insert into iceberg_del_null_${uuid0}.db_${uuid0}.t7 values (1, 'abc', 1), (2, 'b', 2), (3, NULL, 3), (4, 'abc', NULL), (5, 'a', 4), (6, '2024-01-01', 6);
+function: assert_explain_not_contains("delete from iceberg_del_null_${uuid0}.db_${uuid0}.t7 where cast(p_s as date) is null", "ICEBERG METADATA DELETE")
+delete from iceberg_del_null_${uuid0}.db_${uuid0}.t7 where cast(p_s as date) is null;
+select * from iceberg_del_null_${uuid0}.db_${uuid0}.t7 order by id;
+
+drop table iceberg_del_null_${uuid0}.db_${uuid0}.t1 force;
+drop table iceberg_del_null_${uuid0}.db_${uuid0}.t2 force;
+drop table iceberg_del_null_${uuid0}.db_${uuid0}.t3 force;
+drop table iceberg_del_null_${uuid0}.db_${uuid0}.t4 force;
+drop table iceberg_del_null_${uuid0}.db_${uuid0}.t5 force;
+drop table iceberg_del_null_${uuid0}.db_${uuid0}.t6 force;
+drop table iceberg_del_null_${uuid0}.db_${uuid0}.t7 force;
+drop database iceberg_del_null_${uuid0}.db_${uuid0};
+drop catalog iceberg_del_null_${uuid0};
