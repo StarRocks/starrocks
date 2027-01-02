@@ -303,6 +303,13 @@ Status HiveDataSource::open(RuntimeState* state) {
         _no_more_chunks = true;
         return Status::OK();
     }
+    // Only direct, unfiltered Hive scans receive this hint. A range has one constant ordering key.
+    const auto& node = _provider->_hdfs_scan_node;
+    if (node.__isset.hive_partition_topn_limit && node.hive_partition_topn_limit > 0 && _conjunct_ctxs.empty() &&
+        !node.enable_global_late_materialization &&
+        (_scan_range.file_format == THdfsFileFormat::PARQUET || _scan_range.file_format == THdfsFileFormat::ORC)) {
+        _partition_topn.reset(node.hive_partition_topn_limit);
+    }
     _init_global_late_materialization_context(state);
     RETURN_IF_ERROR(_init_scanner(state));
     return Status::OK();
@@ -1178,6 +1185,15 @@ Status HiveDataSource::get_next(RuntimeState* state, ChunkPtr* chunk) {
     // The column order of chunk is required to be invariable. In order to simplify the logic of each scanner,
     // we force to reorder the columns of chunk, so scanner doesn't have to care about the column order anymore.
     // The overhead of reorder is negligible because we only swap columns.
+    const size_t count = _partition_topn.take((*chunk)->num_rows());
+    if (_partition_topn.exhausted()) {
+        if (count < (*chunk)->num_rows()) {
+            (*chunk)->set_num_rows(count);
+        }
+        _no_more_chunks = true;
+        auto* stopped = ADD_COUNTER(_runtime_profile, "PartitionTopNEarlyStopRanges", TUnit::UNIT);
+        COUNTER_UPDATE(stopped, 1);
+    }
     RuntimeChunkHelper::reorder_chunk(*_tuple_desc, chunk->get());
 
     return Status::OK();

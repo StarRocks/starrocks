@@ -27,6 +27,30 @@ namespace starrocks::connector {
 
 class HiveConnectorTest : public ::testing::Test {};
 
+TEST_F(HiveConnectorTest, partition_topn_budget_is_range_local) {
+    HivePartitionTopNBudget first;
+    HivePartitionTopNBudget second;
+    EXPECT_EQ(4096, first.take(4096));
+    first.reset(3);
+    second.reset(3);
+    EXPECT_EQ(0, first.take(0));
+    EXPECT_EQ(2, first.take(2));
+    EXPECT_FALSE(first.exhausted());
+    EXPECT_EQ(1, first.take(4096));
+    EXPECT_TRUE(first.exhausted());
+    EXPECT_EQ(0, first.take(1));
+    EXPECT_EQ(3, second.take(3));
+    EXPECT_TRUE(second.exhausted());
+    first.reset(4);
+    EXPECT_EQ(4, first.take(4));
+    EXPECT_TRUE(first.exhausted());
+    first.reset(-1);
+    EXPECT_FALSE(first.exhausted());
+    EXPECT_EQ(4096, first.take(4096));
+    first.reset(0);
+    EXPECT_EQ(4096, first.take(4096));
+}
+
 // Test HiveConnector type
 TEST_F(HiveConnectorTest, test_connector_type) {
     HiveConnector connector;
