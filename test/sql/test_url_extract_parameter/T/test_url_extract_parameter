@@ -118,3 +118,11 @@ create table t_url_extract_parameter(c0 varchar(200), c1 varchar(200))
 insert into t_url_extract_parameter values ('http://host:80/123?k=1&v=1', 'k'), ('/123?k=1&v=1', 'v'), ('', 'k'), ('','');
 select c0, c1, url_extract_parameter(c0, c1) from t_url_extract_parameter order by 1,2;
 select url_extract_parameter('http://host:80/123?k=1&v=1', 'k'), url_extract_parameter('/123?k=1&v=1', 'v'), url_extract_parameter('', 'k'), url_extract_parameter('','');
+
+-- name: test_parse_url_delimiters_in_later_components
+CREATE TABLE t_parse_url_delimiters (id INT, c0 VARCHAR(255))
+        DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES('replication_num'='1');
+insert into t_parse_url_delimiters values (1, 'https://a.com/p#f?x=1'), (2, 'https://a.com?x=/y'), (3, 'https://a.com#u@b.com'), (4, 'https://a.com/@user'), (5, 'https://a.com/#/route?id=1');
+select id, parse_url(c0, 'AUTHORITY'), parse_url(c0, 'HOST'), parse_url(c0, 'USERINFO'), parse_url(c0, 'PATH'), parse_url(c0, 'FILE'), parse_url(c0, 'QUERY'), url_extract_parameter(c0, 'id') from t_parse_url_delimiters order by id;
