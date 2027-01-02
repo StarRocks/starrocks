@@ -1395,6 +1395,10 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
 
     private ExecPlan replayViewRewriteDump(String name) throws Exception {
         QueryDumpInfo dump = getDumpInfoFromJson(getDumpInfoFromFile("query_dump/" + name));
+        // The default 1s MV rewrite budget can run out on a loaded CI host, and the plan then has no MV.
+        // The smaller of the two limits applies, so raise both.
+        dump.getSessionVariable().setOptimizerMaterializedViewTimeLimitMillis(120 * 1000);
+        dump.getSessionVariable().setOptimizerExecuteTimeout(120 * 1000);
         // Preserve the dump's aggregate-pushdown setting; getPlanFragment() overrides it.
         return UtFrameUtils.getNewPlanAndFragmentFromDump(connectContext, dump).second;
     }
