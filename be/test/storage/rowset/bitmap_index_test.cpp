@@ -383,6 +383,82 @@ TEST_F(BitmapIndexTest, optional_idg_absent_dictionary_key_is_not_a_missing_file
     EXPECT_EQ(missing_before, StorageMetrics::instance()->lake_idg_files_missing_total.value());
 }
 
+// A term as long as the column has no padding, and `=` and IN come with theirs: one lookup finds either.
+TEST_F(BitmapIndexTest, find_term_looks_up_a_full_length_term_once) {
+    const std::vector<Slice> words = {Slice("open\0\0", 6), Slice("paid\0\0", 6), Slice("window")};
+    std::string filename = kTestDir + "/find_term_full_length";
+    ColumnIndexMetaPB meta;
+    write_index_file<TYPE_CHAR>(filename, words.data(), words.size(), 0, &meta);
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(filename));
+    _opts.read_file = rfile.get();
+    _opts.use_page_cache = false;
+    _opts.padded_length = 6;
+    BitmapIndexReader reader;
+    ASSIGN_OR_ABORT(auto first_load, reader.load(_opts, meta.bitmap_index()));
+    ASSERT_TRUE(first_load);
+    SegmentBitmapIndexIterator* raw_iter = nullptr;
+    ASSERT_OK(reader.new_iterator(_opts, &raw_iter));
+    std::unique_ptr<SegmentBitmapIndexIterator> iter(raw_iter);
+
+    const auto pages_before = _stats.total_pages_num;
+    ASSIGN_OR_ABORT(auto window, iter->find_term(Slice("window")));
+    EXPECT_EQ(Range<>(2, 3), window);
+    ASSIGN_OR_ABORT(auto padded, iter->find_term(words[1]));
+    EXPECT_EQ(Range<>(1, 2), padded);
+    ASSIGN_OR_ABORT(auto absent, iter->find_term(Slice("widget")));
+    EXPECT_EQ(Range<>(), absent);
+    EXPECT_EQ(pages_before + 1, _stats.total_pages_num);
+
+    // A second iterator looks up where the words of a shorter term end.
+    ASSIGN_OR_ABORT(auto paid, iter->find_term(Slice("paid")));
+    EXPECT_EQ(Range<>(1, 2), paid);
+    EXPECT_EQ(pages_before + 2, _stats.total_pages_num);
+}
+
+// A page that the storage misses is not the end of the dictionary: find_term() would take every word that follows the
+// term for the term. The failure leaves the iterator at the word, where the next predicate goes on.
+TEST_F(BitmapIndexTest, find_term_fails_on_a_missing_dictionary_page) {
+    // "paid" is the last word of its page, the first one of the dictionary.
+    const std::string filler(PageBuilderOptions().data_page_size - 20, 'a');
+    const std::vector<Slice> words = {Slice(filler), Slice("paid"), Slice("pear")};
+    std::string filename = kTestDir + "/find_term_missing_page";
+    ColumnIndexMetaPB meta;
+    write_index_file<TYPE_CHAR>(filename, words.data(), words.size(), 0, &meta);
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(filename));
+    FaultingBitmapInputStream stream(rfile->stream());
+    _opts.read_file = &stream;
+    _opts.use_page_cache = false;
+    _opts.padded_length = filler.size();
+    BitmapIndexReader reader;
+    ASSIGN_OR_ABORT(auto first_load, reader.load(_opts, meta.bitmap_index()));
+    ASSERT_TRUE(first_load);
+    PagePointer first_page;
+    PagePointer second_page;
+    ASSERT_TRUE(reader._dict_column_reader->data_page_at_or_after(&words[1], &first_page));
+    ASSERT_TRUE(reader._dict_column_reader->data_page_at_or_after(&words[2], &second_page));
+    ASSERT_NE(first_page.offset, second_page.offset);
+
+    SegmentBitmapIndexIterator* raw_iter = nullptr;
+    ASSERT_OK(reader.new_iterator(_opts, &raw_iter));
+    std::unique_ptr<SegmentBitmapIndexIterator> iter(raw_iter);
+    stream.failure = Status::NotFound("deleted segment file");
+    stream.failure_offset = second_page.offset;
+    EXPECT_TRUE(iter->find_term(Slice("pear")).status().is_io_error());
+    EXPECT_TRUE(iter->find_term(Slice("paid")).status().is_io_error()); // the word after it is on the second page
+    EXPECT_EQ(2, stream.failed_reads);
+
+    stream.failure = Status::OK();
+    auto column = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
+    size_t n = 2;
+    ASSERT_OK(iter->next_batch_dictionary(&n, column.get()));
+    EXPECT_EQ("['paid', 'pear']", column->debug_string());
+
+    ASSIGN_OR_ABORT(auto paid, iter->find_term(Slice("paid")));
+    EXPECT_EQ(Range<>(1, 2), paid);
+    ASSIGN_OR_ABORT(auto pear, iter->find_term(Slice("pear")));
+    EXPECT_EQ(Range<>(2, 3), pear);
+}
+
 TEST_F(BitmapIndexTest, test_invert) {
     size_t num_uint8_rows = 1024 * 10;
     int* val = new int[num_uint8_rows];

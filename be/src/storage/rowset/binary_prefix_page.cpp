@@ -304,7 +304,8 @@ Status BinaryPrefixPageDecoder<Type>::next_batch(const SparseRange<>& range, Col
     if constexpr (Type == TYPE_CHAR) {
         while (to_read > 0) {
             RETURN_IF_ERROR(seek_to_position_in_page(iter.begin()));
-            bool ok = dst->append_strings(std::vector<Slice>{_current_value});
+            size_t first_len = strnlen(reinterpret_cast<const char*>(_current_value.data()), _current_value.size());
+            bool ok = dst->append_strings(std::vector<Slice>{Slice(_current_value.data(), first_len)});
             DCHECK(ok);
             Range<> r = iter.next(to_read);
             for (size_t i = 1; i < r.span_size(); ++i) {

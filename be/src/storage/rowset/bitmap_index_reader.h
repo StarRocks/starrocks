@@ -211,6 +211,15 @@ public:
     // Returns other error status otherwise.
     Status seek_dictionary(const void* value, bool* exact_match) override;
 
+    // The ordinals of the words of a string dictionary that stand for |term|, empty if there is none: |term| itself and,
+    // if the words are padded (IndexReadOptions::padded_length), |term| followed by a zero byte. A scan cuts a CHAR
+    // value at its first zero byte, while the dictionary holds the value as the segment stores it: padded with zero
+    // bytes to the length of the column by most writes, not padded by some, and both can meet in one segment. These
+    // words are next to each other in the dictionary, and no row has two of them. A |term| as long as the column has no
+    // padding, and one that holds a zero byte is a value with its padding, which `=` and IN look up: either stands for
+    // that one word, and is looked up once.
+    StatusOr<Range<>> find_term(const Slice& term);
+
     StatusOr<Buffer<rowid_t>> seek_dictionary_by_predicate(const DictPredicate& predicate, const Slice& from_value,
                                                            size_t search_size);
 
@@ -243,6 +252,9 @@ public:
 
     rowid_t current_ordinal() const override { return _current_rowid; }
 
+    // The type that the dictionary is stored with. BitmapIndexReader::type_info() is VARCHAR for a CHAR column as well.
+    LogicalType dict_type() const { return _reader->_dict_column_reader->type_info()->type(); }
+
     // Fetches the pages through |file|, which must be the file the iterator reads, ahead of the reads. A page the memory
     // page cache holds is not fetched when |use_page_cache| is set, since the read takes it from there. Not set by
     // default: the iterator then prefetches nothing.
@@ -274,6 +286,8 @@ private:
     IndexReadOptions _opts;
     std::unique_ptr<IndexedColumnIterator> _dict_column_iter;
     std::unique_ptr<IndexedColumnIterator> _bitmap_column_iter;
+    // Created by find_term().
+    std::unique_ptr<IndexedColumnIterator> _term_end_iter;
     // Created by _init_ngram_iterators().
     mutable std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
     mutable std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
