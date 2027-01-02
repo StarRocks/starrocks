@@ -389,4 +389,209 @@ public class MvRewriteJoinTest extends MVTestBase {
         starRocksAssert.dropMaterializedView("test_mv1");
         starRocksAssert.dropMaterializedView("test_mv2");
     }
+<<<<<<< HEAD
+=======
+
+    // Regression test for s026: FETCH/LOOKUP slot must honor the storage column's
+    // isAllowNull when MV rewrite produces a Project whose target ColumnRef inherits
+    // a stale nullable=false from the original (pre-rewrite) PK-table scan.
+    @Test
+    public void testMVRewriteFullOuterJoinLazyMaterialization() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t1_s026 (\n" +
+                " id BIGINT, dt DATE, region VARCHAR(32), name VARCHAR(64))\n" +
+                " PRIMARY KEY(id, dt, region) DISTRIBUTED BY HASH(id) BUCKETS 4\n" +
+                " PROPERTIES('replication_num'='1');");
+        starRocksAssert.withTable("CREATE TABLE t2_s026 (\n" +
+                " id BIGINT, dt DATE, region VARCHAR(32), amount DECIMAL(18, 2))\n" +
+                " PRIMARY KEY(id, dt, region) DISTRIBUTED BY HASH(id) BUCKETS 4\n" +
+                " PROPERTIES('replication_num'='1');");
+        cluster.runSql("test", "insert into t1_s026 values " +
+                "(1,'2026-01-15','north','alice'),(2,'2026-01-15','south','bob');");
+        cluster.runSql("test", "insert into t2_s026 values " +
+                "(1,'2026-01-15','north',100),(2,'2026-01-15','south',200);");
+
+        createAndRefreshMv("CREATE MATERIALIZED VIEW mv_s026\n" +
+                "DISTRIBUTED BY HASH(dt) BUCKETS 4\n" +
+                "REFRESH ON_CHANGE\n" +
+                "PROPERTIES('replication_num'='1')\n" +
+                "AS SELECT a.dt, a.region, SUM(b.amount) AS total_amount, COUNT(*) AS cnt\n" +
+                "FROM t1_s026 a FULL OUTER JOIN t2_s026 b ON a.id = b.id\n" +
+                "GROUP BY a.dt, a.region;");
+
+        boolean prevGlm = connectContext.getSessionVariable().isEnableGlobalLateMaterialization();
+        try {
+            connectContext.getSessionVariable().setEnableGlobalLateMaterialization(true);
+            connectContext.getSessionVariable().setEnableGlobalLateMaterializationCostBased(false);
+
+            String query = "SELECT a.dt, a.region, SUM(b.amount), COUNT(*)\n" +
+                    "FROM t1_s026 a FULL OUTER JOIN t2_s026 b ON a.id = b.id\n" +
+                    "GROUP BY a.dt, a.region\n" +
+                    "ORDER BY a.dt LIMIT 10;";
+            String plan = getFragmentPlan(query, TExplainLevel.COSTS);
+            // Sanity: query is rewritten to MV and FETCH path is taken.
+            PlanTestBase.assertContains(plan, "mv_s026");
+            PlanTestBase.assertContains(plan, "FETCH");
+            // Bug repro: the lazily-fetched region slot used to be emitted as nullable=false
+            // because it inherited from the pre-rewrite t1_s026.region (PK column, NOT NULL).
+            // After the fix, the slot's nullable is widened by the storage column's isAllowNull.
+            PlanTestBase.assertNotContains(plan, "[region, VARCHAR(1048576), false]");
+            PlanTestBase.assertContains(plan, "[region, VARCHAR(1048576), true]");
+        } finally {
+            connectContext.getSessionVariable().setEnableGlobalLateMaterialization(prevGlm);
+            starRocksAssert.dropMaterializedView("mv_s026");
+            starRocksAssert.dropTable("t1_s026");
+            starRocksAssert.dropTable("t2_s026");
+        }
+    }
+
+    // The MV rewrite renames the MV scan's bucket column right above the scan, and global late
+    // materialization defers it below that rename and fetches it back only under the renamed id. A
+    // bucket-shuffle join on that column used to keep the pre-rename id in its probe-side distribution,
+    // which no translated node produces: "Cannot convert ColumnRefOperator to Expr".
+    @Test
+    public void testMVRewriteLateMaterializedBucketShuffleColumn() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t1_glm_bs (\n" +
+                " c1 INT NOT NULL, c2 VARCHAR(50) NULL, c3 TINYINT NULL)\n" +
+                " DUPLICATE KEY(c1) DISTRIBUTED BY HASH(c1) BUCKETS 3\n" +
+                " PROPERTIES('replication_num'='1');");
+        cluster.runSql("test", "insert into t1_glm_bs values (1,'a',1),(2,'b',2),(3,'c',3),(4,'d',3);");
+        createAndRefreshMv("CREATE MATERIALIZED VIEW mv_glm_bs\n" +
+                "DISTRIBUTED BY HASH(c1) BUCKETS 3\n" +
+                "REFRESH MANUAL\n" +
+                "PROPERTIES('replication_num'='1')\n" +
+                "AS SELECT c1, c2, c3 FROM t1_glm_bs;");
+        // without row counts the join below is planned as BUCKET_SHUFFLE(S) and the bug does not show
+        PlanTestBase.setTableStatistics((OlapTable) getTable("test", "t1_glm_bs"), 6);
+        PlanTestBase.setTableStatistics(getMv("test", "mv_glm_bs"), 6);
+
+        boolean prevGlm = connectContext.getSessionVariable().isEnableGlobalLateMaterialization();
+        boolean prevCostBased = connectContext.getSessionVariable().isEnableGlobalLateMaterializationCostBased();
+        try {
+            connectContext.getSessionVariable().setEnableGlobalLateMaterialization(true);
+            connectContext.getSessionVariable().setEnableGlobalLateMaterializationCostBased(false);
+
+            String query = "SELECT c3 = (SELECT max(c1) FROM t1_glm_bs x2), " +
+                    "c3 IN (SELECT c3 FROM t1_glm_bs x3), " +
+                    "c1 NOT IN (SELECT c1 FROM t1_glm_bs x4), " +
+                    "EXISTS (SELECT c1 FROM t1_glm_bs x5) FROM t1_glm_bs";
+            String plan = getFragmentPlan(query);
+            PlanTestBase.assertContains(plan, "mv_glm_bs");
+            PlanTestBase.assertContains(plan, "FETCH");
+            PlanTestBase.assertContains(plan, "LEFT OUTER JOIN (BUCKET_SHUFFLE)");
+        } finally {
+            connectContext.getSessionVariable().setEnableGlobalLateMaterialization(prevGlm);
+            connectContext.getSessionVariable().setEnableGlobalLateMaterializationCostBased(prevCostBased);
+            starRocksAssert.dropMaterializedView("mv_glm_bs");
+            starRocksAssert.dropTable("t1_glm_bs");
+        }
+    }
+
+    // Runs `checker` on two joinable tables with multi-stage mv rewrite turned on and off.
+    private void withFilterTables(String mv, ExceptionRunnable checker) throws Exception {
+        boolean prev = connectContext.getSessionVariable().isEnableMaterializedViewMultiStagesRewrite();
+        starRocksAssert.withTable("CREATE TABLE t_filter (id INT NOT NULL, k INT NOT NULL, v INT)\n" +
+                " DUPLICATE KEY(id)\n" +
+                " PARTITION BY RANGE(k) (\n" +
+                "   PARTITION p0 VALUES [('0'), ('10')),\n" +
+                "   PARTITION p1 VALUES [('10'), ('20')),\n" +
+                "   PARTITION p2 VALUES [('20'), ('30')))\n" +
+                " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');");
+        starRocksAssert.withTable("CREATE TABLE d_filter (id INT NOT NULL, n INT)\n" +
+                " DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1');");
+        try {
+            cluster.runSql("test", "insert into t_filter values (1, 5, 1), (2, 15, 2), (3, 25, 3);");
+            cluster.runSql("test", "insert into d_filter values (1, 1), (2, 2), (3, 3);");
+            createAndRefreshMv(mv);
+            for (boolean multiStages : new boolean[] {true, false}) {
+                connectContext.getSessionVariable().setEnableMaterializedViewMultiStagesRewrite(multiStages);
+                checker.run();
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableMaterializedViewMultiStagesRewrite(prev);
+            starRocksAssert.dropMaterializedView("mv_filter");
+            starRocksAssert.dropTable("t_filter");
+            starRocksAssert.dropTable("d_filter");
+        }
+    }
+
+    private static String filterMv(String query) {
+        return "CREATE MATERIALIZED VIEW mv_filter DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES('replication_num'='1') AS " + query;
+    }
+
+    // EliminateJoinWithConstantRule turns the join with the constant subquery into a filter above the scan. The mv
+    // rewrite used to ignore predicates in filter nodes, so the query returned all rows of the mv.
+    @Test
+    public void testMVRewriteJoinWithConstantScalarSubquery() throws Exception {
+        String join = "select t.k, d.n from t_filter t join d_filter d on t.id = d.id where ";
+        withFilterTables(filterMv("select t.id, t.k, d.n from t_filter t join d_filter d on t.id = d.id"), () -> {
+            String plan = getFragmentPlan(join + "t.k < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k < 20");
+
+            plan = getFragmentPlan(join + "t.k = (select 5)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k = 5");
+
+            plan = getFragmentPlan(join + "d.n < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "n < 20");
+        });
+    }
+
+    @Test
+    public void testMVRewriteAggJoinWithConstantScalarSubquery() throws Exception {
+        String mv = "select t.k, d.n, count(*) as c from t_filter t join d_filter d on t.id = d.id group by t.k, d.n";
+        withFilterTables(filterMv(mv), () -> {
+            String plan = getFragmentPlan("select t.k, d.n, count(*) from t_filter t join d_filter d on t.id = d.id " +
+                    "where t.k < (select 20) group by t.k, d.n");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k < 20");
+        });
+    }
+
+    @Test
+    public void testMVRewriteConstantScalarSubqueryWithMvPredicate() throws Exception {
+        String join = "select t.id, t.k, d.n from t_filter t join d_filter d on t.id = d.id where ";
+        // the mv has more rows than the query needs
+        withFilterTables(filterMv(join + "t.k < 28"), () -> {
+            String plan = getFragmentPlan(join + "t.k < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k < 20");
+        });
+        // the mv lacks rows which the query needs, so the base table has to be read
+        withFilterTables(filterMv(join + "t.k < 10"), () -> {
+            String plan = getFragmentPlan(join + "t.k < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: t_filter");
+        });
+    }
+
+    @Test
+    public void testMVRewritePartitionPruneWithConstantScalarSubquery() throws Exception {
+        String mv = "CREATE MATERIALIZED VIEW mv_filter PARTITION BY k DISTRIBUTED BY RANDOM REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES('replication_num'='1')\n" +
+                "AS select t.id, t.k, d.n from t_filter t join d_filter d on t.id = d.id";
+        withFilterTables(mv, () -> {
+            String plan = getFragmentPlan("select t.k, d.n from t_filter t join d_filter d on t.id = d.id " +
+                    "where t.k < (select 10)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "partitions=1/3");
+        });
+    }
+
+    @Test
+    public void testMVRewriteOuterJoinWithConstantScalarSubquery() throws Exception {
+        withFilterTables(filterMv("select t.id, t.k, d.n from t_filter t left join d_filter d on t.id = d.id"), () -> {
+            String plan = getFragmentPlan("select t.k, d.n from t_filter t left join d_filter d on t.id = d.id " +
+                    "where t.k < (select 20)");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k < 20");
+
+            // a filter on the null-extended side must not be moved above the join
+            plan = getFragmentPlan("select t.k, d.n from t_filter t left join " +
+                    "(select * from d_filter where n < (select 20)) d on t.id = d.id");
+            PlanTestBase.assertNotContains(plan, "mv_filter");
+        });
+    }
+>>>>>>> 923e832 ([BugFix] Keep predicates of filter nodes in materialized view rewrite (#89414))
 }
