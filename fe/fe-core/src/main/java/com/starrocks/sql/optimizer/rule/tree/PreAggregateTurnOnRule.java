@@ -31,6 +31,7 @@ import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalFilterOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
@@ -100,6 +101,16 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             return null;
         }
 
+        // input(0) is the materialized CTE producer, which may be consumed in joins, filters, or multiple places
+        // inside input(1). Start the producer from an empty context so outer state only flows to input(1) and
+        // inner aggregates in the producer cannot leak into the consumer subtree.
+        @Override
+        public Void visitPhysicalCTEAnchor(OptExpression optExpression, PreAggregationContext context) {
+            process(optExpression.inputAt(0), new PreAggregationContext());
+            process(optExpression.inputAt(1), context);
+            return null;
+        }
+
         // The aggregate above a set operation refers to the set operation's own output columns, so nothing
         // it records applies to the scans of a branch. All branches also used to share the one mutable
         // context: an aggregate in one branch ("Only save the recently aggregate") stayed in it for the next
@@ -158,20 +169,52 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             context.joinPredicates = context.joinPredicates.stream().filter(Objects::nonNull)
                     .map(rewriter::rewriteWithoutClone)
                     .collect(Collectors.toList());
+
+            context.filterPredicates = context.filterPredicates.stream().filter(Objects::nonNull)
+                    .map(rewriter::rewriteWithoutClone)
+                    .collect(Collectors.toList());
         }
 
         @Override
         public Void visitPhysicalHashAggregate(OptExpression optExpression, PreAggregationContext context) {
             PhysicalHashAggregateOperator aggregate = (PhysicalHashAggregateOperator) optExpression.getOp();
-            // Only save the recently aggregate
-            context.aggregations =
+            // Only save the recently aggregate in a fresh branch-local context
+            PreAggregationContext aggContext = new PreAggregationContext();
+            aggContext.aggregations =
                     aggregate.getAggregations().values().stream().map(CallOperator::clone).collect(Collectors.toList());
-            context.groupings =
+            aggContext.groupings =
                     aggregate.getGroupBys().stream().map(ScalarOperator::clone).collect(Collectors.toList());
-            context.notPreAggregationJoin = false;
-            context.notPreAggregationReason = null;
 
-            return process(optExpression.inputAt(0), context);
+            return process(optExpression.inputAt(0), aggContext);
+        }
+
+        // A filter between the aggregation and the scan (e.g. a predicate pulled out of the scan by
+        // PullUpScanPredicateRule) must be checked at the scan together with pushed-down predicates.
+        @Override
+        public Void visitPhysicalFilter(OptExpression optExpression, PreAggregationContext context) {
+            PhysicalFilterOperator filter = (PhysicalFilterOperator) optExpression.getOp();
+            if (filter.getPredicate() != null) {
+                context.filterPredicates.add(filter.getPredicate().clone());
+            }
+            return visit(optExpression, context);
+        }
+
+        // An AI function runs on every row the scan returns (and sends its inputs to a model provider),
+        // and a filter above it can drop rows by the result. With pre-aggregation on, the scan can merge
+        // rows of different keys or return unmerged superseded versions, feeding wrong rows to the provider.
+        @Override
+        public Void visitPhysicalAIProject(OptExpression optExpression, PreAggregationContext context) {
+            context.notPreAggregationReason = "Has AI function between aggregation and scan";
+            return visit(optExpression, context);
+        }
+
+        // A table function expands or drops each row the scan returns, and a filter above it can drop rows
+        // by its output. With pre-aggregation on, merged rows of different keys or unmerged superseded
+        // versions feed wrong inputs to the table function.
+        @Override
+        public Void visitPhysicalTableFunction(OptExpression optExpression, PreAggregationContext context) {
+            context.notPreAggregationReason = "Has table function between aggregation and scan";
+            return visit(optExpression, context);
         }
 
         // A window function computes its result over the rows the scan returns, and a filter or a limit above it can
@@ -212,11 +255,28 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
                 scan.setTurnOffReason(context.notPreAggregationReason);
                 return null;
             }
+            ScalarOperator scanAndJoinPredicates =
+                    Utils.compoundAnd(scan.getPredicate(), Utils.compoundAnd(context.joinPredicates));
+            ScalarOperator filterPredicates = Utils.compoundAnd(context.filterPredicates);
+            ScalarOperator allPredicates = Utils.compoundAnd(scanAndJoinPredicates, filterPredicates);
+            if (allPredicates != null && Utils.hasNonDeterministicFunc(allPredicates)) {
+                scan.setTurnOffReason("Predicates include non-deterministic function");
+                return null;
+            }
             // check has value conjunct
-            List<ColumnRefOperator> predicateColRefs =
-                    Utils.extractColumnRef(Utils.compoundAnd(scan.getPredicate(), Utils.compoundAnd(context.joinPredicates)));
+            Map<ColumnRefOperator, Column> refColumnMap = scan.getColRefToColumnMetaMap();
+            List<ColumnRefOperator> filterColRefs = Utils.extractColumnRef(filterPredicates);
+            if (filterColRefs.stream().anyMatch(ref -> !refColumnMap.containsKey(ref))) {
+                scan.setTurnOffReason("Predicates include columns not bound to table " + scan.getTable().getName());
+                return null;
+            }
+            if (filterColRefs.stream().anyMatch(ref -> !refColumnMap.get(ref).isKey())) {
+                scan.setTurnOffReason("Predicates include the value column");
+                return null;
+            }
+            List<ColumnRefOperator> predicateColRefs = Utils.extractColumnRef(scanAndJoinPredicates);
             boolean allKeyConjunct = predicateColRefs.stream()
-                    .map(ref -> scan.getColRefToColumnMetaMap().get(ref)).filter(Objects::nonNull)
+                    .map(refColumnMap::get).filter(Objects::nonNull)
                     .allMatch(Column::isKey);
             if (!allKeyConjunct) {
                 scan.setTurnOffReason("Predicates include the value column");
@@ -454,6 +514,12 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             return visitPhysicalJoin(optExpr, context);
         }
 
+        private PreAggregationContext createDisableJoinContext() {
+            PreAggregationContext disableContext = new PreAggregationContext();
+            disableContext.notPreAggregationJoin = true;
+            return disableContext;
+        }
+
         public Void visitPhysicalJoin(OptExpression optExpression, PreAggregationContext context) {
             PhysicalJoinOperator joinOperator = (PhysicalJoinOperator) optExpression.getOp();
             OptExpression leftChild = optExpression.getInputs().get(0);
@@ -466,12 +532,8 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
                     rightOutputColumns, Utils.extractConjuncts(joinOperator.getOnPredicate()));
             // cross join can not do pre-aggregation
             if (joinOperator.getJoinType().isCrossJoin() || eqOnPredicates.isEmpty()) {
-                context.notPreAggregationJoin = true;
-                context.groupings.clear();
-                context.aggregations.clear();
-                process(optExpression.inputAt(0), context);
-                // Avoid left child modify context will effect right child
-                process(optExpression.inputAt(1), context);
+                process(leftChild, createDisableJoinContext());
+                process(rightChild, createDisableJoinContext());
                 return null;
             }
 
@@ -503,21 +565,22 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             if (joinOperator.getPredicate() != null) {
                 context.joinPredicates.add(joinOperator.getPredicate().clone());
             }
-
-            PreAggregationContext disableContext = new PreAggregationContext();
-            disableContext.notPreAggregationJoin = true;
+            if (!context.filterPredicates.isEmpty()) {
+                context.joinPredicates.addAll(context.filterPredicates);
+                context.filterPredicates.clear();
+            }
 
             if (checkLeft) {
                 context.groupings = leftGroupOperator;
                 process(leftChild, context);
-                process(rightChild, disableContext);
+                process(rightChild, createDisableJoinContext());
             } else if (checkRight) {
                 context.groupings = rightGroupOperator;
                 process(rightChild, context);
-                process(leftChild, disableContext);
+                process(leftChild, createDisableJoinContext());
             } else {
-                process(leftChild, disableContext);
-                process(rightChild, disableContext);
+                process(leftChild, createDisableJoinContext());
+                process(rightChild, createDisableJoinContext());
             }
             return null;
         }
@@ -531,5 +594,6 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
         public List<ScalarOperator> aggregations = Lists.newArrayList();
         public List<ScalarOperator> groupings = Lists.newArrayList();
         public List<ScalarOperator> joinPredicates = Lists.newArrayList();
+        public List<ScalarOperator> filterPredicates = Lists.newArrayList();
     }
 }
