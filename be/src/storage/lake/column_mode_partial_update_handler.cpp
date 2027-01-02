@@ -254,9 +254,10 @@ Status ColumnModePartialUpdateHandler::_read_from_source_segment_and_update(
     }
     uint32_t rowset_id = params.container.rssid_to_rowid().at(rssid);
     // 2. load segment meta.
-    ASSIGN_OR_RETURN(auto segment, params.tablet->tablet_mgr()->load_segment(
-                                           fileinfo, rssid - rowset_id /* segment id inside rowset */,
-                                           &footer_size_hint, lake_io_opts, true, params.tablet_schema));
+    ASSIGN_OR_RETURN(auto segment,
+                     params.tablet->tablet_mgr()->load_segment(
+                             fileinfo, rssid - rowset_id /* segment id inside rowset */, &footer_size_hint,
+                             lake_io_opts, true, base_rowset_schema(params, rowset_id)));
     SegmentReadOptions seg_options;
     ASSIGN_OR_RETURN(seg_options.fs, FileSystemFactory::CreateSharedFromString(fileinfo.path));
     seg_options.stats = &stats;
