@@ -1,0 +1,84 @@
+-- name: test_char_default_existing_rows
+-- Rows written before ADD COLUMN are in a segment without the column and read its default. A CHAR default must read like
+-- a CHAR value that was written, without the zero bytes that pad it to the declared length in a file.
+create database db_${uuid0};
+use db_${uuid0};
+create table dim (c char(10), v int) duplicate key(c) distributed by hash(c) buckets 1 properties ("replication_num" = "1");
+insert into dim values ('abc', 7);
+create table t1 (k int not null) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "fast_schema_evolution" = "true");
+insert into t1 values (1), (2), (3);
+alter table t1 add column c char(10) null default 'abc';
+[UC]function: wait_alter_table_finish()
+alter table t1 add column d char(10) not null default 'abc';
+[UC]function: wait_alter_table_finish()
+alter table t1 add column n char(10) null default 'NULL';
+[UC]function: wait_alter_table_finish()
+insert into t1 (k) values (4);
+[ORDER]select k, hex(c), length(c), hex(d), length(d) from t1 order by k;
+select count(*) from t1 where c = 'abc';
+select count(*) from t1 where d = 'abc';
+select count(*) from t1 where c in ('abc', 'zz');
+select count(*) from t1 where c > 'abc';
+select count(*) from t1 where trim(c) = 'abc';
+select c, count(*) from t1 group by c;
+select count(*), max(dim.v) from t1 join dim on t1.c = dim.c;
+select length(min(c)), length(max(c)) from t1[_META_];
+-- The text NULL is a default like any other.
+select count(*) from t1 where n = 'NULL';
+select count(*) from t1 where n is null;
+select hex(n), count(*) from t1 group by n;
+
+create table t2 (k int not null) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "fast_schema_evolution" = "false");
+insert into t2 values (1), (2), (3);
+alter table t2 add column c char(10) null default 'abc';
+function: wait_alter_table_finish()
+insert into t2 (k) values (4);
+select count(*) from t2 where c = 'abc';
+select c, count(*) from t2 group by c;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_default_key_column
+-- A CHAR key column added to a UNIQUE KEY table: an old row and a new row with the same key are one row, and a range on
+-- the sort key finds it.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k1 varchar(10) not null, v int) unique key(k1) distributed by hash(k1) buckets 1 properties ("replication_num" = "1");
+insert into t values ('a', 1), ('b', 1);
+alter table t add column k2 char(10) key null default 'abc' after k1;
+[UC]function: wait_alter_table_finish()
+insert into t (k1, k2, v) values ('a', 'abc', 2);
+[ORDER]select k1, hex(k2), v from t order by k1, v;
+select k1, v from t where k1 = 'b' and k2 = 'abc';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_default_partial_update_new_keys
+-- A partial update that inserts new keys writes the default of the columns it does not list. A bloom filter holds the
+-- padded bytes of a CHAR value and is looked up with the padded predicate value, so the default must be stored padded,
+-- and so must the empty string that a NOT NULL column without a default takes.
+-- The first insert is not a partial update: an insert into a partition that was never written is planned as a plain one.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k int not null, v int, c char(10) null default 'abc', d char(10) not null default 'abc', e char(10) null, f char(10) not null) primary key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "bloom_filter_columns" = "c,d,f");
+insert into t values (0, 0, 'seed', 'seed', 'seed', 'seed');
+set partial_update_mode = 'row';
+insert into t (k, v) select generate_series, 1 from table(generate_series(1, 4096));
+select count(*) from t where c = 'abc';
+select count(*) from t where d = 'abc';
+select count(*) from t where e is null;
+select count(*) from t where f = '';
+set partial_update_mode = 'column';
+insert into t (k, v) select generate_series, 1 from table(generate_series(4097, 8192));
+select count(*) from t where c = 'abc';
+select count(*) from t where d = 'abc';
+select count(*) from t where e is null;
+select count(*) from t where f = '';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
