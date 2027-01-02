@@ -116,6 +116,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
+import com.starrocks.sql.optimizer.rule.NonDeterministicVisitor;
 import com.starrocks.sql.optimizer.rule.Rule;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.rule.mv.MVUtils;
@@ -1519,6 +1520,22 @@ public class MvUtils {
     }
 
     /**
+     * Whether a non-deterministic function is evaluated below a join or an aggregation, eg:
+     *  select k, r < 0.5, sum(v) from (select k, v, rand() as r from t) x group by k, r < 0.5
+     *  select x.id, x.r, d.n from (select id, rand() as r from t) x join d on x.id = d.id
+     * It has to be evaluated on the rows of the base table, but the mv only has the rows after the join or aggregation.
+     */
+    private static boolean hasNonDeterministicFuncBelowJoinOrAgg(OptExpression root) {
+        Operator operator = root.getOp();
+        if (operator instanceof LogicalJoinOperator || operator instanceof LogicalAggregationOperator) {
+            NonDeterministicVisitor visitor = new NonDeterministicVisitor(
+                    call -> FunctionSet.nonDeterministicFunctions.contains(call.getFnName()));
+            return root.getInputs().stream().anyMatch(child -> child.getOp().accept(visitor, child, null));
+        }
+        return root.getInputs().stream().anyMatch(MvUtils::hasNonDeterministicFuncBelowJoinOrAgg);
+    }
+
+    /**
      * Return the query predicate split with/without compensate :
      * - with compensate    : deducing from the selected partition ids.
      * - without compensate : only get the partition predicate from pruned partitions of scan operator
@@ -1531,6 +1548,12 @@ public class MvUtils {
                                                         ColumnRefFactory queryColumnRefFactory,
                                                         ReplaceColumnRefRewriter queryColumnRefRewriter,
                                                         Rule rule) {
+        if (hasNonDeterministicFuncBelowJoinOrAgg(queryExpression)) {
+            logMVRewrite(mvContext.getOptimizerContext(), rule, "Query has a non-deterministic function below " +
+                    "a join or an aggregation, which cannot be evaluated on the mv.");
+            return null;
+        }
+
         // Cache partition predicate predicates because it's expensive time costing if there are too many
         // materialized views or
         // query expressions are too complex.
