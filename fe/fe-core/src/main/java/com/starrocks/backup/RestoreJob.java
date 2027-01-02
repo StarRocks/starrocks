@@ -1361,7 +1361,7 @@ public class RestoreJob extends AbstractJob {
                         .setBloomFilterColumnNames(bfColumns)
                         .setBloomFilterFpp(bfFpp)
                         .setZstdCompressionColumns(zstdCompressionColumns, localTbl.getZstdCompressionPageSizes())
-                        .setIndexes(localTbl.getCopiedIndexes())
+                        .setIndexes(localTbl.getIndexesByMetaId(restoredIdx.getMetaId()))
                         .setPrimaryKeyEncodingType(localTbl.getPrimaryKeyEncodingType())
                         .build().toTabletSchema();
                 for (Tablet restoreTablet : restoredIdx.getTablets()) {

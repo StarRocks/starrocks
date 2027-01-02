@@ -282,7 +282,7 @@ public class TabletTaskExecutor {
                 .setShortKeyColumnCount(indexMeta.getShortKeyColumnCount())
                 .setSchemaHash(indexMeta.getSchemaHash())
                 .setStorageType(indexMeta.getStorageType())
-                .setIndexes(table.getIndexes())
+                .setIndexes(table.getIndexesByMetaId(index.getMetaId()))
                 .setSortKeyIndexes(indexMeta.getSortKeyIdxes())
                 .setSortKeyUniqueIds(indexMeta.getSortKeyUniqueIds())
                 .setBloomFilterColumnNames(table.getBfColumnIds())
