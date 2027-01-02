@@ -55,9 +55,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Supplier;
 
 import static com.starrocks.statistic.StatisticExecutor.queryDictSync;
 
@@ -152,7 +155,8 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                 CompletableFuture<Optional<ColumnDict>> asyncLoad(
                         @NonNull ColumnIdentifier columnIdentifier,
                         @NonNull Executor executor) {
-                    CompletableFuture<Optional<ColumnDict>> future = CompletableFuture.supplyAsync(() -> {
+                    CompletableFuture<Optional<ColumnDict>> future = new CompletableFuture<>();
+                    DictCollection collection = new DictCollection(columnIdentifier, future, () -> {
                         try {
                             long tableId = columnIdentifier.getTableId();
                             ColumnId columnName = columnIdentifier.getColumnName();
@@ -181,7 +185,20 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                         } catch (Exception e) {
                             throw new CompletionException(e);
                         }
-                    }, executor);
+                    });
+                    try {
+                        executor.execute(collection);
+                    } catch (RejectedExecutionException e) {
+                        // dict_collect_reject_policy = queue: the queue stayed full. Unlike the ignore policy, the
+                        // pool does not log it.
+                        LOG.warn("{} was not run: {}", collection, e.getMessage());
+                        collection.onRejected(e);
+                    }
+                    if (future.isCancelled()) {
+                        // The pool did not run it: nothing to clean up, and the cleanup below would go to the
+                        // same full pool.
+                        return future;
+                    }
                     // Rejected columns are also in NO_DICT_STRING_COLUMNS (which short-circuits lookups),
                     // so their cached empty is redundant and never invalidated -- drop it so empties can't
                     // pile up under the byte cap. Async so it runs after Caffeine stores the entry.
@@ -318,7 +335,7 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             try {
                 realResult = result.get();
             } catch (Exception e) {
-                LOG.warn(String.format("get dict cache for %d: %s failed", tableId, columnName), e);
+                logFailedLookup(tableId, columnName, e);
                 return false;
             }
             if (!realResult.isPresent()) {
@@ -591,7 +608,7 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             try {
                 return columnFuture.get();
             } catch (Exception e) {
-                LOG.warn(String.format("get dict cache for %d: %s failed", tableId, columnName), e);
+                logFailedLookup(tableId, columnName, e);
             }
         }
         return Optional.empty();
@@ -612,9 +629,58 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         try {
             return columnFuture.get();
         } catch (Exception e) {
-            LOG.warn(String.format("get dict cache for %d: %s failed", tableId, columnName), e);
+            logFailedLookup(tableId, columnName, e);
         }
         return Optional.empty();
+    }
+
+    private static void logFailedLookup(long tableId, ColumnId columnName, Exception e) {
+        if (e instanceof CancellationException) {
+            // A collection the pool did not run, already logged when it was dropped or rejected.
+            LOG.debug("dict collection for {}: {} was not run", tableId, columnName, e);
+        } else {
+            LOG.warn(String.format("get dict cache for %d: %s failed", tableId, columnName), e);
+        }
+    }
+
+    /**
+     * A dict collection on the collect pool. One the pool does not run fails its future, so Caffeine drops the entry
+     * and a later lookup collects again. Otherwise the future never completes: until a load or a DROP removes the
+     * entry, the column has no dict on this FE and getGlobalDictSync waits forever. It completes as cancelled: the
+     * rejection is already logged once, and Caffeine logs any other failure with its stack trace.
+     */
+    private static final class DictCollection implements ThreadPoolManager.Rejectable {
+        private final ColumnIdentifier column;
+        private final CompletableFuture<Optional<ColumnDict>> future;
+        private final Supplier<Optional<ColumnDict>> collect;
+
+        DictCollection(ColumnIdentifier column, CompletableFuture<Optional<ColumnDict>> future,
+                       Supplier<Optional<ColumnDict>> collect) {
+            this.column = column;
+            this.future = future;
+            this.collect = collect;
+        }
+
+        @Override
+        public void run() {
+            try {
+                future.complete(collect.get());
+            } catch (Throwable t) {
+                future.completeExceptionally(t);
+            }
+        }
+
+        @Override
+        public void onRejected(RejectedExecutionException e) {
+            CancellationException notRun = new CancellationException("the dict collect pool did not run " + this);
+            notRun.initCause(e);
+            future.completeExceptionally(notRun);
+        }
+
+        @Override
+        public String toString() {
+            return "dict collection for table:" + column.getTableId() + " column:" + column.getColumnName();
+        }
     }
 
     // TODO(murphy) support an efficient dict cache for JSON subfields

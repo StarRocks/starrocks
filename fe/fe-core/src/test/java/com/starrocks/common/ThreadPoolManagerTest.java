@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -255,6 +256,50 @@ public class ThreadPoolManagerTest {
             });
             Assertions.assertThrows(RejectedExecutionException.class, () -> executor.execute(() -> {
             }));
+        } finally {
+            occupied.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * A cache pool drops a task once every thread is busy, without telling the submitter. A Rejectable task is told,
+     * so it can fail a future it was to complete; any other task is only dropped, as before.
+     */
+    @Test
+    public void testCacheThreadPoolTellsARejectableTaskItWasDropped() throws InterruptedException {
+        ThreadPoolExecutor executor = ThreadPoolManager.newDaemonCacheThreadPool(1, "test_rejectable_pool", false);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch occupied = new CountDownLatch(1);
+        try {
+            executor.execute(() -> {
+                started.countDown();
+                try {
+                    occupied.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            Assertions.assertTrue(started.await(10, TimeUnit.SECONDS));
+
+            List<RejectedExecutionException> rejections = new ArrayList<>();
+            boolean[] ran = {false};
+            executor.execute(new ThreadPoolManager.Rejectable() {
+                @Override
+                public void run() {
+                    ran[0] = true;
+                }
+
+                @Override
+                public void onRejected(RejectedExecutionException e) {
+                    rejections.add(e);
+                }
+            });
+            Assertions.assertEquals(1, rejections.size());
+            Assertions.assertFalse(ran[0]);
+            // A plain task is still dropped without an exception.
+            executor.execute(() -> {
+            });
         } finally {
             occupied.countDown();
             executor.shutdownNow();

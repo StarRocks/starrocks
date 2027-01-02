@@ -77,8 +77,8 @@ import java.util.concurrent.TimeUnit;
  * parallelism.
  * <li>newDaemonCacheThreadPool(maxNumThread): core 0 over a SynchronousQueue. A task goes to an idle thread, else
  * a new thread starts, up to maxNumThread; idle threads exit after KEEP_ALIVE_TIME. With every thread busy the task
- * is logged and dropped, and a Future returned by submit() never completes. Use it only for work that may be
- * skipped, such as best-effort cache loads.
+ * is logged and dropped, and a Future returned by submit() never completes; a {@link Rejectable} task is told it was
+ * dropped, so it can fail its own future. Use it only for work that may be skipped, such as best-effort cache loads.
  * <li>newDaemonCacheThreadPool(maxNumThread, queueSize): core = max = maxNumThread over a bounded queue, with core
  * threads timing out. It grows like a fixed pool, then queues up to queueSize, then blocks the submitter for up to
  * 5 s and rejects. An idle pool shrinks to zero threads.
@@ -344,7 +344,16 @@ public class ThreadPoolManager {
     }
 
     /**
-     * A handler for rejected task that discards and log it, used for cached thread pool
+     * A task that must know when the pool drops it. {@link LogDiscardPolicy} drops a task without telling its
+     * submitter, so a future the task was to complete would otherwise never complete.
+     */
+    public interface Rejectable extends Runnable {
+        void onRejected(RejectedExecutionException e);
+    }
+
+    /**
+     * A handler for rejected task that discards and log it, used for cached thread pool. A {@link Rejectable}
+     * task is told it was dropped.
      */
     static class LogDiscardPolicy implements RejectedExecutionHandler {
 
@@ -358,7 +367,11 @@ public class ThreadPoolManager {
 
         @Override
         public void rejectedExecution(Runnable r, ThreadPoolExecutor executor) {
-            LOG.warn("Task " + r.toString() + " rejected from " + threadPoolName + " " + executor.toString());
+            String msg = "Task " + r.toString() + " rejected from " + threadPoolName + " " + executor.toString();
+            LOG.warn(msg);
+            if (r instanceof Rejectable rejectable) {
+                rejectable.onRejected(new RejectedExecutionException(msg));
+            }
         }
     }
 
