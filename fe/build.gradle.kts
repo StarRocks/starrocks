@@ -308,6 +308,9 @@ subprojects {
         exclude(group = "org.eclipse.jetty", module = "jetty-client")
         exclude(group = "org.eclipse.jetty", module = "jetty-security")
         exclude(group = "org.eclipse.jetty", module = "jetty-http")
+        // grpc-netty-shaded 1.76.0 bundles Netty 4.1.124.Final (CVE-2026-75595);
+        // FE uses unshaded io.grpc:grpc-netty backed by patched io.netty.version
+        exclude(group = "io.grpc", module = "grpc-netty-shaded")
     }
 
     // Resolve capability conflicts: at.yawk.lz4:lz4-java replaces org.lz4:lz4-java and org.lz4:lz4-pure-java
