@@ -454,6 +454,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: 共有データクラスタにおける Tablet メタデータキャッシュの容量の下限。BE プロセスのメモリ使用量が `memory_high_level` を超えると、Tablet メタデータキャッシュと Segment メタデータキャッシュは容量を現在の使用量より小さくし、最も長く使われていないエントリを追い出します。解放するメモリ量は、各キャッシュの使用量が下限（この項目と `lake_segment_metadata_cache_min_limit`）を超えている分に比例して両キャッシュに配分されます。`memory_high_level` を超えた分は約 50 秒かけて段階的に解放されます。使用量が `memory_urgent_level` も超えた場合は、`memory_urgent_level` を超えた分が即座に解放されます。使用量が `memory_high_level` を下回ると、容量は約 200 秒かけて `lake_tablet_metadata_cache_limit_percent` と `lake_segment_metadata_cache_limit_percent` で設定された値まで段階的に戻ります。チェックは 10 秒ごとに行われます。この値が `lake_tablet_metadata_cache_limit_percent` で設定された容量より大きい場合、キャッシュはその容量のまま縮小しません。
 - 導入バージョン: v4.2.1
 
+### lake_tablet_num_rows_parallel_load
+
+- デフォルト: true
+- タイプ: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: 共有データクラスタで、クエリの Fragment がタブレットの行数を並列に読み取るかどうか。Lake スキャンは、タブレットをより小さなスキャン範囲に分割するかどうかを判断するために、タブレットメタデータから各タブレットの行数を読み取ります。有効にすると、ノードのメタデータキャッシュにヒットしない読み取りは 1 つずつ順番に行わず、Segment ロードスレッドプール（スレッド数は `load_segment_thread_pool_num_max` で設定）で並列に実行され、コールドなノードでの Fragment の準備時間を短縮します。タブレットが Fragment の各ドライバーに個別に割り当てられている場合も同様で、最初のドライバーが判断する前に、すべてのドライバーのタブレットの行数をまとめて読み取ります。メタデータキャッシュにある行数は呼び出し元のスレッドで読み取ります。無効にすると、読み取りは逐次実行されます。
+- 導入バージョン: -
+
 ### lake_vacuum_enable_task_timeout
 
 - デフォルト: true

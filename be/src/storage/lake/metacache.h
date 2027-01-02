@@ -56,8 +56,10 @@ public:
 
     // |count_stats| false leaves the lookup out of the tablet metadata cache hit and miss counters, for a probe whose
     // miss does not lead to a read from storage (e.g. publish checking whether the version it is about to build
-    // already exists) or for a second lookup of a key the caller has already counted.
+    // already exists) or for a second lookup of a key the caller has already counted. A caller that looks up without
+    // counting, reads from storage on a miss, and uses what it finds counts the hit with count_tablet_metadata_hit().
     std::shared_ptr<const TabletMetadataPB> lookup_tablet_metadata(const MetacacheKey& key, bool count_stats = true);
+    void count_tablet_metadata_hit();
 
     std::shared_ptr<const TxnLogPB> lookup_txn_log(const MetacacheKey& key);
 

@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -87,6 +88,12 @@ public:
             const std::vector<TScanRangeParams>& scan_ranges, int node_id, int32_t pipeline_dop,
             bool enable_tablet_internal_parallel, TTabletInternalParallelMode::type tablet_internal_parallel_mode,
             size_t num_total_scan_ranges, size_t scan_parallelism = 0);
+
+    // See ScanNode::prepare_morsel_queues().
+    virtual void prepare_morsel_queues(
+            const std::vector<TScanRangeParams>& scan_ranges,
+            const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq,
+            bool enable_tablet_internal_parallel) {}
 
     int64_t get_scan_dop() const { return scan_dop; }
 

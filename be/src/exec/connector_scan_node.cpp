@@ -726,6 +726,14 @@ bool ConnectorScanNode::always_shared_scan() const {
     return _data_source_provider->always_shared_scan();
 }
 
+void ConnectorScanNode::prepare_morsel_queues(
+        const std::vector<TScanRangeParams>& scan_ranges,
+        const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq,
+        bool enable_tablet_internal_parallel) {
+    _data_source_provider->prepare_morsel_queues(scan_ranges, scan_ranges_per_driver_seq,
+                                                 enable_tablet_internal_parallel);
+}
+
 StatusOr<pipeline::MorselQueueBuilderPtr> ConnectorScanNode::convert_scan_range_to_morsel_queue_builder(
         const std::vector<TScanRangeParams>& scan_ranges, int node_id, int32_t pipeline_dop,
         bool enable_tablet_internal_parallel, TTabletInternalParallelMode::type tablet_internal_parallel_mode,

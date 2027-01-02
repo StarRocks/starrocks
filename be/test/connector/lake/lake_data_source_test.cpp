@@ -41,6 +41,7 @@
 #include "common/logging.h"
 #include "common/object_pool.h"
 #include "common/runtime_profile.h"
+#include "common/thread/threadpool.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/query/fragment_runtime_state.h"
 #include "compute_env/query/global_late_materialization_context.h"
@@ -49,6 +50,8 @@
 #include "connector/lake/lake_global_late_materialization_context.h"
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
 #include "exec_primitive/runtime_filter/runtime_filter_probe.h"
+#include "exprs/expr_executor.h"
+#include "exprs/expr_factory.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
 #include "fs/remote_read_context.h"
@@ -903,6 +906,286 @@ TEST_F(LakeDataSourceTest, non_not_found_metadata_failure_keeps_its_status) {
             TTabletInternalParallelMode::type::FORCE_SPLIT, scan_ranges.size());
     ASSERT_TRUE(builder.status().is_corruption()) << builder.status().to_string();
     ASSERT_FALSE(builder.status().is_lake_meta_version_not_found());
+}
+
+// The tablet row counts of a fragment's scan ranges are the same whether they are read one after another or in
+// parallel on the load segment thread pool, and a failed read keeps its status in both modes.
+TEST_F(LakeDataSourceTest, get_tablet_num_rows_serial_and_parallel) {
+    std::vector<std::unique_ptr<TabletMetadata>> metas;
+    std::vector<int64_t> expected;
+    for (int i = 1; i <= 10; ++i) {
+        auto meta = std::make_unique<TabletMetadata>();
+        meta->set_id(next_id());
+        meta->set_version(2);
+        *meta->mutable_schema() = _tablet_metadata->schema();
+        auto* rowset = meta->add_rowsets();
+        rowset->set_id(1);
+        rowset->set_overlapped(false);
+        rowset->set_num_rows(i * 10);
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*meta));
+        expected.push_back(i * 10);
+        metas.emplace_back(std::move(meta));
+    }
+    std::vector<TabletMetadata*> raw;
+    for (auto& m : metas) {
+        raw.push_back(m.get());
+    }
+    auto scan_ranges = create_scan_ranges(raw);
+
+    auto runtime_state = create_runtime_state_for_test();
+    auto plan_node = create_lake_plan_node();
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+    provider._runtime_state = runtime_state.get();
+    // The test process has no load segment thread pool.
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("tablet_num_rows_test").set_min_threads(0).set_max_threads(4).build(&pool));
+    provider.set_metadata_load_pool(pool.get());
+
+    auto saved_parallel = config::lake_tablet_num_rows_parallel_load;
+    DeferOp restore([&]() { config::lake_tablet_num_rows_parallel_load = saved_parallel; });
+    // Empty the metadata cache first: a cached tablet is read inline, without a task.
+    // {parallel, tasks}: serial, parallel
+    for (auto [parallel, tasks] : std::vector<std::pair<bool, int64_t>>{{false, 0}, {true, 10}}) {
+        config::lake_tablet_num_rows_parallel_load = parallel;
+        _tablet_mgr->prune_metacache();
+        const int64_t executed = pool->total_executed_tasks();
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, &rows));
+        EXPECT_EQ(expected, rows) << "parallel=" << parallel;
+        pool->wait();
+        EXPECT_EQ(tasks, pool->total_executed_tasks() - executed) << "parallel=" << parallel;
+    }
+    config::lake_tablet_num_rows_parallel_load = true;
+    // Every metadata cached now: the parallel mode reads them all inline, and counts each as a cache hit.
+    {
+        const int64_t executed = pool->total_executed_tasks();
+        const uint64_t hits = lake::Metacache::TEST_tablet_metadata_hit_count();
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(scan_ranges, &rows));
+        EXPECT_EQ(expected, rows);
+        pool->wait();
+        EXPECT_EQ(0, pool->total_executed_tasks() - executed);
+        EXPECT_EQ(scan_ranges.size(), lake::Metacache::TEST_tablet_metadata_hit_count() - hits);
+    }
+    // Two uncached tablets are read in parallel; a single one is read inline.
+    for (auto [n, tasks] : std::vector<std::pair<size_t, int64_t>>{{2, 2}, {1, 0}}) {
+        _tablet_mgr->prune_metacache();
+        const int64_t executed = pool->total_executed_tasks();
+        std::vector<TScanRangeParams> few(scan_ranges.begin(), scan_ranges.begin() + n);
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(few, &rows));
+        EXPECT_EQ(std::vector<int64_t>(expected.begin(), expected.begin() + n), rows);
+        pool->wait();
+        EXPECT_EQ(tasks, pool->total_executed_tasks() - executed) << "n=" << n;
+    }
+
+    // Two uncached tablets of one partition: each round has one read, which runs inline.
+    {
+        auto one_partition = std::vector<TScanRangeParams>(scan_ranges.begin(), scan_ranges.begin() + 2);
+        for (auto& range : one_partition) {
+            range.scan_range.internal_scan_range.__set_partition_id(7);
+        }
+        _tablet_mgr->prune_metacache();
+        const int64_t executed = pool->total_executed_tasks();
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(one_partition, &rows));
+        EXPECT_EQ(std::vector<int64_t>(expected.begin(), expected.begin() + 2), rows);
+        pool->wait();
+        EXPECT_EQ(0, pool->total_executed_tasks() - executed);
+    }
+
+    // With partition ids, the first tablet of each partition is read before the others; the counts do not change.
+    auto with_partitions = scan_ranges;
+    for (size_t i = 0; i < with_partitions.size(); ++i) {
+        with_partitions[i].scan_range.internal_scan_range.__set_partition_id(static_cast<int64_t>(i % 3));
+    }
+    for (bool parallel : {false, true}) {
+        config::lake_tablet_num_rows_parallel_load = parallel;
+        _tablet_mgr->prune_metacache();
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(with_partitions, &rows));
+        EXPECT_EQ(expected, rows) << "parallel=" << parallel;
+    }
+
+    // A version that does not exist: the parallel read reports it as LakeMetaVersionNotFound, as the serial one does.
+    auto missing = scan_ranges;
+    missing[5].scan_range.internal_scan_range.__set_version(std::to_string(metas[5]->version() + 100));
+    for (bool parallel : {false, true}) {
+        config::lake_tablet_num_rows_parallel_load = parallel;
+        _tablet_mgr->prune_metacache();
+        std::vector<int64_t> rows;
+        auto st = provider._get_tablet_num_rows(missing, &rows);
+        EXPECT_TRUE(st.is_lake_meta_version_not_found()) << "parallel=" << parallel << " " << st;
+    }
+}
+
+// With per-driver ranges, prepare_morsel_queues() loads the metadata of every driver's tablets into the cache, so the
+// split decisions that run one driver after another read none of it themselves.
+TEST_F(LakeDataSourceTest, prepare_morsel_queues_loads_per_driver_metadata) {
+    std::vector<std::unique_ptr<TabletMetadata>> metas;
+    std::vector<TabletMetadata*> raw;
+    for (int i = 0; i < 6; ++i) {
+        auto meta = std::make_unique<TabletMetadata>();
+        meta->set_id(next_id());
+        meta->set_version(2);
+        *meta->mutable_schema() = _tablet_metadata->schema();
+        auto* rowset = meta->add_rowsets();
+        rowset->set_id(1);
+        rowset->set_overlapped(false);
+        rowset->set_num_rows(100);
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*meta));
+        raw.push_back(meta.get());
+        metas.emplace_back(std::move(meta));
+    }
+    auto scan_ranges = create_scan_ranges(raw);
+    std::map<int32_t, std::vector<TScanRangeParams>> per_driver;
+    for (size_t i = 0; i < scan_ranges.size(); ++i) {
+        per_driver[static_cast<int32_t>(i / 2)].push_back(scan_ranges[i]);
+    }
+    auto cached = [&]() {
+        int n = 0;
+        for (auto* meta : raw) {
+            auto key = lake::MetacacheKey::tablet_metadata(
+                    _tablet_mgr->tablet_metadata_location(meta->id(), meta->version()));
+            n += _tablet_mgr->metacache()->lookup_tablet_metadata(key, /*count_stats=*/false) != nullptr;
+        }
+        return n;
+    };
+
+    auto runtime_state = create_runtime_state_for_test();
+    auto plan_node = create_lake_plan_node();
+    plan_node.lake_scan_node.__set_use_prepared_physical_split_scan(true);
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+    provider._runtime_state = runtime_state.get();
+    provider._enable_lake_prepared_physical_split_scan = true;
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_OK(ThreadPoolBuilder("prepare_morsel_queues_test").set_min_threads(0).set_max_threads(4).build(&pool));
+    provider.set_metadata_load_pool(pool.get());
+    auto saved_parallel = config::lake_tablet_num_rows_parallel_load;
+    DeferOp restore([&]() { config::lake_tablet_num_rows_parallel_load = saved_parallel; });
+    config::lake_tablet_num_rows_parallel_load = true;
+
+    // Nothing to load: no per-driver ranges, tablet internal parallel off, or prepared split off.
+    _tablet_mgr->prune_metacache();
+    provider.prepare_morsel_queues(scan_ranges, {}, true);
+    provider.prepare_morsel_queues({}, per_driver, false);
+    provider._enable_lake_prepared_physical_split_scan = false;
+    provider.prepare_morsel_queues({}, per_driver, true);
+    provider._enable_lake_prepared_physical_split_scan = true;
+    pool->wait();
+    EXPECT_EQ(0, pool->total_executed_tasks());
+    EXPECT_EQ(0, cached());
+
+    // With the parallel reads off, the split decisions read serially anyway: nothing loaded here.
+    config::lake_tablet_num_rows_parallel_load = false;
+    provider.prepare_morsel_queues({}, per_driver, true);
+    config::lake_tablet_num_rows_parallel_load = true;
+    pool->wait();
+    EXPECT_EQ(0, pool->total_executed_tasks());
+    EXPECT_EQ(0, cached());
+
+    // All six tablets loaded in parallel, though each driver has two.
+    provider.prepare_morsel_queues({}, per_driver, true);
+    pool->wait();
+    EXPECT_EQ(6, pool->total_executed_tasks());
+    EXPECT_EQ(6, cached());
+    EXPECT_EQ(6, provider._preloaded_tablet_num_rows.size());
+    // All cached now: nothing submitted.
+    provider.prepare_morsel_queues({}, per_driver, true);
+    pool->wait();
+    EXPECT_EQ(6, pool->total_executed_tasks());
+    // The split decision of a driver takes the kept counts, without reading the metadata.
+    provider._preloaded_tablet_num_rows[raw[0]->id()] = 12345;
+    {
+        std::vector<int64_t> rows;
+        ASSERT_OK(provider._get_tablet_num_rows(per_driver[0], &rows));
+        EXPECT_EQ((std::vector<int64_t>{12345, 100}), rows);
+    }
+
+    // A missing version is not an error here: the split decision that needs it reports it.
+    auto bad = per_driver;
+    bad[0][0].scan_range.internal_scan_range.__set_version("1000");
+    _tablet_mgr->prune_metacache();
+    provider.prepare_morsel_queues({}, bad, true);
+    pool->wait();
+    EXPECT_EQ(5, cached());
+    EXPECT_TRUE(provider._preloaded_tablet_num_rows.empty());
+
+    // Dynamic partition pruning: with the conjunct p = 3, the tablets of partition [1, 2] are scanned by no driver, so
+    // their metadata is not loaded. Tablets 0, 2 and 4 are in [1, 2], 1, 3 and 5 in [2, 4].
+    TDescriptorTableBuilder desc_builder;
+    TTupleDescriptorBuilder tuple_builder;
+    tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                   .type(LogicalType::TYPE_INT)
+                                   .column_name("p")
+                                   .column_pos(0)
+                                   .nullable(false)
+                                   .build());
+    tuple_builder.build(&desc_builder);
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(runtime_state.get(), runtime_state->obj_pool(), desc_builder.desc_tbl(), &desc_tbl,
+                                    config::vector_chunk_size));
+    runtime_state->set_desc_tbl(desc_tbl);
+    auto* tuple = desc_tbl->get_tuple_descriptor(0);
+    ASSERT_NE(nullptr, tuple);
+    TExpr predicate;
+    {
+        TExprNode eq;
+        eq.__set_node_type(TExprNodeType::BINARY_PRED);
+        eq.__set_opcode(TExprOpcode::EQ);
+        eq.__set_child_type(TPrimitiveType::INT);
+        eq.__set_type(TYPE_BOOLEAN_DESC.to_thrift());
+        eq.__set_num_children(2);
+        TExprNode slot;
+        slot.__set_node_type(TExprNodeType::SLOT_REF);
+        slot.__set_type(TYPE_INT_DESC.to_thrift());
+        slot.__set_num_children(0);
+        TSlotRef slot_ref;
+        slot_ref.__set_tuple_id(tuple->id());
+        slot_ref.__set_slot_id(tuple->slots()[0]->id());
+        slot.__set_slot_ref(slot_ref);
+        TExprNode literal;
+        literal.__set_node_type(TExprNodeType::INT_LITERAL);
+        literal.__set_type(TYPE_INT_DESC.to_thrift());
+        literal.__set_num_children(0);
+        TIntLiteral int_literal;
+        int_literal.__set_value(3);
+        literal.__set_int_literal(int_literal);
+        predicate.nodes = {eq, slot, literal};
+    }
+    ExprContext* predicate_ctx = nullptr;
+    ASSERT_OK(ExprFactory::create_expr_tree(runtime_state->obj_pool(), predicate, &predicate_ctx, runtime_state.get()));
+    std::vector<ExprContext*> predicate_ctxs{predicate_ctx};
+    ASSERT_OK(ExprExecutor::prepare(predicate_ctxs, runtime_state.get()));
+    ASSERT_OK(ExprExecutor::open(predicate_ctxs, runtime_state.get()));
+    DeferOp close_predicate([&]() {
+        provider._partition_conjunct_ctxs.clear();
+        ExprExecutor::close(predicate_ctxs, runtime_state.get());
+    });
+    provider._partition_conjunct_ctxs = predicate_ctxs;
+
+    auto partitioned = per_driver;
+    for (auto& [driver, ranges] : partitioned) {
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            TKeyRange range;
+            range.__set_column_type(TPrimitiveType::INT);
+            range.__set_column_name("p");
+            range.__set_begin_key(i == 0 ? 1 : 2);
+            range.__set_end_key(i == 0 ? 2 : 4);
+            ranges[i].scan_range.internal_scan_range.__set_partition_column_ranges({range});
+        }
+    }
+    _tablet_mgr->prune_metacache();
+    provider.prepare_morsel_queues({}, partitioned, true);
+    pool->wait();
+    for (size_t i = 0; i < raw.size(); ++i) {
+        auto key = lake::MetacacheKey::tablet_metadata(
+                _tablet_mgr->tablet_metadata_location(raw[i]->id(), raw[i]->version()));
+        EXPECT_EQ(i % 2 == 1, _tablet_mgr->metacache()->lookup_tablet_metadata(key, false) != nullptr) << i;
+        EXPECT_EQ(i % 2 == 1, provider._preloaded_tablet_num_rows.count(raw[i]->id()) == 1) << i;
+    }
 }
 
 TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate) {

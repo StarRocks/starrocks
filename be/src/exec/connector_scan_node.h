@@ -66,6 +66,9 @@ public:
             const std::vector<TScanRangeParams>& scan_ranges, int node_id, int32_t pipeline_dop,
             bool enable_tablet_internal_parallel, TTabletInternalParallelMode::type tablet_internal_parallel_mode,
             size_t num_total_scan_ranges) override;
+    void prepare_morsel_queues(const std::vector<TScanRangeParams>& scan_ranges,
+                               const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq,
+                               bool enable_tablet_internal_parallel) override;
 
     size_t estimated_scan_row_bytes() const { return _estimated_scan_row_bytes; }
 

@@ -27,6 +27,7 @@
 #include "storage_primitive/predicate_tree/predicate_tree.hpp"
 
 namespace starrocks {
+class ThreadPool;
 class TabletSchema;
 class TabletMetadataPB;
 class SlotDescriptor;
@@ -412,9 +413,17 @@ public:
             bool enable_tablet_internal_parallel, TTabletInternalParallelMode::type tablet_internal_parallel_mode,
             size_t num_total_scan_ranges, size_t scan_parallelism = 0) override;
 
+    // When every driver has scan ranges of its own, the split decision runs once per driver, one driver after another,
+    // and each reads the metadata of only its own few tablets. Read the row counts of all the drivers' tablets here
+    // instead, in parallel as _get_tablet_num_rows() does, and keep them for those decisions.
+    void prepare_morsel_queues(const std::vector<TScanRangeParams>& scan_ranges,
+                               const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq,
+                               bool enable_tablet_internal_parallel) override;
+
     // for ut
     void set_lake_tablet_manager(lake::TabletManager* tablet_manager) { _tablet_manager = tablet_manager; }
     lake::TabletManager* tablet_manager() const { return _tablet_manager; }
+    void set_metadata_load_pool(ThreadPool* pool) { _metadata_load_pool = pool; }
 
     // possiable physical distribution optimize of data source
     bool sorted_by_keys_per_tablet() const override {
@@ -461,7 +470,11 @@ protected:
 
     // for ut
     lake::TabletManager* _tablet_manager = nullptr;
+    // for ut: the pool of the parallel metadata reads, instead of the load segment thread pool.
+    ThreadPool* _metadata_load_pool = nullptr;
 
+    // Tablet id -> row count, read by prepare_morsel_queues() for the split decisions of all the drivers.
+    std::unordered_map<int64_t, int64_t> _preloaded_tablet_num_rows;
     bool _could_split = false;
     bool _could_split_physically = false;
     bool _enable_lake_prepared_physical_split_scan = false;
@@ -470,6 +483,11 @@ protected:
 private:
     Status validate_grouped_scan() const;
     Status validate_scan_range(const TScanRange& range) const;
+    // The row count of the tablet of each of |scan_ranges|, read from its metadata at the range's version. With
+    // lake_tablet_num_rows_parallel_load on, the reads that miss the metadata cache run in parallel on the load segment
+    // thread pool.
+    Status _get_tablet_num_rows(const std::vector<TScanRangeParams>& scan_ranges,
+                                std::vector<int64_t>* tablet_num_rows) const;
     StatusOr<bool> _could_tablet_internal_parallel(const std::vector<TScanRangeParams>& scan_ranges,
                                                    int32_t pipeline_dop, size_t num_total_scan_ranges,
                                                    TTabletInternalParallelMode::type tablet_internal_parallel_mode,

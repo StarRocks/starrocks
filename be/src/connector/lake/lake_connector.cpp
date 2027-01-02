@@ -31,6 +31,7 @@
 #include "common/config_starlet_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "common/object_pool.h"
+#include "common/thread/threadpool.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/global_dict/parser.h"
 #include "compute_env/query/fragment_runtime_state.h"
@@ -52,11 +53,14 @@
 #include "platform/key_cache.h"
 #include "runtime/chunk_helper.h"
 #include "runtime/current_thread.h"
+#include "runtime/runtime_env.h"
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
 #include "storage/extends_column_utils.h"
 #include "storage/flat_json_metrics.h"
+#include "storage/lake/metacache.h"
+#include "storage/lake/parallel_task_runner.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/table_schema_service.h"
 #include "storage/lake/tablet.h"
@@ -2248,6 +2252,56 @@ Status LakeDataSourceProvider::validate_scan_range(const TScanRange& range) cons
     return Status::OK();
 }
 
+void LakeDataSourceProvider::prepare_morsel_queues(
+        const std::vector<TScanRangeParams>& scan_ranges,
+        const std::map<int32_t, std::vector<TScanRangeParams>>& scan_ranges_per_driver_seq,
+        bool enable_tablet_internal_parallel) {
+    // Without per-driver ranges, the single split decision reads all the tablets at once. A grouped scan reads no
+    // metadata to decide. Without prepared split, the decision reads metadata only under force_split or when the
+    // tablets are fewer than pipeline_dop, which is rare with per-driver ranges: each driver then reads its own.
+    // With the parallel reads off, loading here would gain nothing: the same reads would run one after another.
+    _preloaded_tablet_num_rows.clear();
+    if (scan_ranges_per_driver_seq.empty() || !enable_tablet_internal_parallel || _is_grouped_scan ||
+        !_enable_lake_prepared_physical_split_scan || !config::lake_tablet_num_rows_parallel_load) {
+        return;
+    }
+    std::vector<TScanRangeParams> all_ranges;
+    auto collect = [&](const std::vector<TScanRangeParams>& ranges) {
+        for (const auto& range : ranges) {
+            if ((range.__isset.empty && range.empty) || !range.scan_range.__isset.internal_scan_range) {
+                continue;
+            }
+            all_ranges.push_back(range);
+        }
+    };
+    collect(scan_ranges);
+    for (const auto& [_, ranges] : scan_ranges_per_driver_seq) {
+        collect(ranges);
+    }
+    // The same dynamic partition pruning as convert_scan_range_to_morsel_queue_builder(): do not load the metadata of
+    // a tablet that no driver scans.
+    if (!_partition_conjunct_ctxs.empty() && _runtime_state != nullptr) {
+        const auto* tuple_desc = _runtime_state->desc_tbl().get_tuple_descriptor(_t_lake_scan_node.tuple_id);
+        std::vector<TScanRangeParams> pruned;
+        if (prune_scan_ranges_by_partition_conjuncts(_runtime_state, tuple_desc, _partition_conjunct_ctxs, all_ranges,
+                                                     &pruned)
+                    .ok()) {
+            all_ranges = std::move(pruned);
+        }
+    }
+    // Keep the counts, so that the split decisions of the drivers do not look the metadata up again.
+    std::vector<int64_t> num_rows;
+    auto st = _get_tablet_num_rows(all_ranges, &num_rows);
+    if (!st.ok()) {
+        // Not reported here: the split decision that needs the metadata reads it again and reports it.
+        LOG(WARNING) << "Fail to load the tablet metadata of scan node " << _plan_node_id << ": " << st;
+        return;
+    }
+    for (size_t i = 0; i < all_ranges.size(); ++i) {
+        _preloaded_tablet_num_rows[all_ranges[i].scan_range.internal_scan_range.tablet_id] = num_rows[i];
+    }
+}
+
 StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         const std::vector<TScanRangeParams>& scan_ranges, int32_t pipeline_dop, size_t num_total_scan_ranges,
         TTabletInternalParallelMode::type tablet_internal_parallel_mode, int64_t* scan_parallelism,
@@ -2263,18 +2317,13 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
         return false;
     }
 
+    std::vector<int64_t> tablet_num_rows;
+    RETURN_IF_ERROR(_get_tablet_num_rows(scan_ranges, &tablet_num_rows));
     int64_t num_table_rows = 0;
     int64_t max_tablet_rows = 0;
-    for (const auto& tablet_scan_range : scan_ranges) {
-        const auto& internal_scan_range = tablet_scan_range.scan_range.internal_scan_range;
-        int64_t version = std::stoll(internal_scan_range.version);
-        auto tablet_num_rows_or = _tablet_manager->get_tablet_num_rows(internal_scan_range.tablet_id, version);
-        if (!tablet_num_rows_or.ok()) {
-            return as_lake_meta_version_status(internal_scan_range, version, tablet_num_rows_or.status());
-        }
-        auto tablet_num_rows = tablet_num_rows_or.value();
-        num_table_rows += static_cast<int64_t>(tablet_num_rows);
-        max_tablet_rows = std::max(max_tablet_rows, static_cast<int64_t>(tablet_num_rows));
+    for (int64_t rows : tablet_num_rows) {
+        num_table_rows += rows;
+        max_tablet_rows = std::max(max_tablet_rows, rows);
     }
 
     ASSIGN_OR_RETURN(*splitted_scan_rows, _compute_splitted_scan_rows());
@@ -2319,6 +2368,105 @@ StatusOr<bool> LakeDataSourceProvider::_could_tablet_internal_parallel(
     }
 
     return could;
+}
+
+Status LakeDataSourceProvider::_get_tablet_num_rows(const std::vector<TScanRangeParams>& scan_ranges,
+                                                    std::vector<int64_t>* tablet_num_rows) const {
+    tablet_num_rows->assign(scan_ranges.size(), 0);
+    auto read_one = [&](size_t i) -> Status {
+        const auto& internal_scan_range = scan_ranges[i].scan_range.internal_scan_range;
+        int64_t version = std::stoll(internal_scan_range.version);
+        auto rows_or = _tablet_manager->get_tablet_num_rows(internal_scan_range.tablet_id, version);
+        if (!rows_or.ok()) {
+            return as_lake_meta_version_status(internal_scan_range, version, rows_or.status());
+        }
+        (*tablet_num_rows)[i] = static_cast<int64_t>(rows_or.value());
+        return Status::OK();
+    };
+    // The counts that prepare_morsel_queues() has read for all the drivers.
+    std::vector<size_t> to_read;
+    for (size_t i = 0; i < scan_ranges.size(); ++i) {
+        auto it = _preloaded_tablet_num_rows.find(scan_ranges[i].scan_range.internal_scan_range.tablet_id);
+        if (it != _preloaded_tablet_num_rows.end()) {
+            (*tablet_num_rows)[i] = it->second;
+        } else {
+            to_read.push_back(i);
+        }
+    }
+    ThreadPool* pool = _metadata_load_pool;
+    if (pool == nullptr && RuntimeEnv::GetInstance() != nullptr) {
+        pool = RuntimeEnv::GetInstance()->load_segment_thread_pool();
+    }
+    if (!config::lake_tablet_num_rows_parallel_load || pool == nullptr) {
+        for (size_t i : to_read) {
+            RETURN_IF_ERROR(read_one(i));
+        }
+        return Status::OK();
+    }
+    // A tablet whose metadata is cached is read here, without a task, so that a hot query never waits in the pool
+    // behind other queries' reads.
+    std::vector<size_t> misses;
+    for (size_t i : to_read) {
+        const auto& range = scan_ranges[i].scan_range.internal_scan_range;
+        const auto location = _tablet_manager->tablet_metadata_location(range.tablet_id, std::stoll(range.version));
+        // Not counted here: a miss is counted by the read that follows it.
+        auto metadata = _tablet_manager->metacache()->lookup_tablet_metadata(
+                lake::MetacacheKey::tablet_metadata(location), /*count_stats=*/false);
+        if (metadata != nullptr) {
+            _tablet_manager->metacache()->count_tablet_metadata_hit();
+            // The sum that get_tablet_num_rows() computes, without looking the metadata up again.
+            int64_t num_rows = 0;
+            for (const auto& rowset : metadata->rowsets()) {
+                num_rows += rowset.num_rows();
+            }
+            (*tablet_num_rows)[i] = num_rows;
+        } else {
+            misses.push_back(i);
+        }
+    }
+    if (misses.size() <= 1) {
+        for (size_t i : misses) {
+            RETURN_IF_ERROR(read_one(i));
+        }
+        return Status::OK();
+    }
+
+    // One task per tablet: on a cold node each read is a remote GET. ParallelTaskRunner carries this thread's trace and
+    // remote read context, the query's here, into the tasks; they also charge their memory to this thread's tracker.
+    //
+    // A bundled partition keeps the metadata of all its tablets in one file. The first read of the partition probes
+    // for a per-tablet file, finds none, reads the bundle and remembers that the partition is bundled; later reads go
+    // to the bundle directly, and concurrent reads of it share one IO. Read the first tablet of every partition before
+    // the others, so that the others do not each send that probe to the object store. A range without a partition id
+    // counts as a partition of its own.
+    std::vector<size_t> first_of_partition;
+    std::vector<size_t> others;
+    std::set<std::pair<bool, int64_t>> seen_partitions;
+    for (size_t i : misses) {
+        const auto& range = scan_ranges[i].scan_range.internal_scan_range;
+        auto key = range.__isset.partition_id ? std::make_pair(true, range.partition_id)
+                                              : std::make_pair(false, range.tablet_id);
+        (seen_partitions.insert(key).second ? first_of_partition : others).push_back(i);
+    }
+    ScopedRemoteReadContext remote_read_scope(query_remote_read_context(_runtime_state));
+    MemTracker* mem_tracker = CurrentThread::mem_tracker();
+    auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    auto read_in_parallel = [&](const std::vector<size_t>& indexes) -> Status {
+        // A single read gains nothing from a task, and could wait in the pool behind other queries' work.
+        if (indexes.size() == 1) {
+            return read_one(indexes[0]);
+        }
+        lake::ParallelTaskRunner runner(token.get());
+        for (size_t i : indexes) {
+            runner.run([&read_one, mem_tracker, i]() {
+                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+                return read_one(i);
+            });
+        }
+        return runner.join();
+    };
+    RETURN_IF_ERROR(read_in_parallel(first_of_partition));
+    return read_in_parallel(others);
 }
 
 StatusOr<int64_t> LakeDataSourceProvider::_compute_splitted_scan_rows() const {
