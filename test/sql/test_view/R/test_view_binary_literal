@@ -1,0 +1,51 @@
+-- name: test_view_binary_literal
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table tb (k int, b varbinary(16)) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+-- row 2 holds the bytes of the string '6161'
+insert into tb values (1, X'6161'), (2, X'36313631');
+-- result:
+-- !result
+-- a binary literal keeps its bytes once the view definition is parsed again
+create view v_lit as select X'6161' as b, X'' as e;
+-- result:
+-- !result
+select hex(b), length(b), length(e) from v_lit;
+-- result:
+6161	2	0
+-- !result
+create view v_where as select k from tb where b = X'6161';
+-- result:
+-- !result
+select * from v_where;
+-- result:
+1
+-- !result
+create view v_in as select k from tb where b in (X'6161', X'00ff');
+-- result:
+-- !result
+select * from v_in;
+-- result:
+1
+-- !result
+create view v_array as select [X'6161', X'00ff'] as a;
+-- result:
+-- !result
+select hex(a[1]), hex(a[2]) from v_array;
+-- result:
+6161	00FF
+-- !result
+-- a string of hex digits stays a string literal
+create view v_str as select '6161' as s;
+-- result:
+-- !result
+select typeof(s), s from v_str;
+-- result:
+varchar	6161
+-- !result
