@@ -214,4 +214,29 @@ public class PredicateSplitTest {
         Assertions.assertNull(result.getResidualPredicates());
         Assertions.assertEquals(ConstantOperator.FALSE, result.getRangePredicates());
     }
+
+    @Test
+    public void testOrOfRangesWithoutBound() {
+        ColumnRefFactory columnRefFactory = new ColumnRefFactory();
+        ColumnRefOperator a = columnRefFactory.create("a", IntegerType.INT, true);
+        ColumnRefOperator b = columnRefFactory.create("b", IntegerType.INT, true);
+        // it is not TRUE if a is NULL
+        ScalarOperator notNull = CompoundPredicateOperator.or(
+                BinaryPredicateOperator.le(a, ConstantOperator.createInt(10)),
+                BinaryPredicateOperator.gt(a, ConstantOperator.createInt(5)));
+        ScalarOperator range = BinaryPredicateOperator.gt(b, ConstantOperator.createInt(1));
+
+        PredicateSplit split = PredicateSplit.splitPredicate(notNull);
+        Assertions.assertNull(split.getRangePredicates());
+        Assertions.assertEquals(notNull, split.getResidualPredicates());
+
+        split = PredicateSplit.splitPredicate(CompoundPredicateOperator.and(range, notNull));
+        Assertions.assertEquals(range, split.getRangePredicates());
+        Assertions.assertEquals(notNull, split.getResidualPredicates());
+
+        ScalarOperator or = CompoundPredicateOperator.or(notNull, range);
+        split = PredicateSplit.splitPredicate(or);
+        Assertions.assertNull(split.getRangePredicates());
+        Assertions.assertEquals(or, split.getResidualPredicates());
+    }
 }

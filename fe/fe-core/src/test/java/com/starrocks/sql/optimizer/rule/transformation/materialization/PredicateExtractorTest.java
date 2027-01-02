@@ -90,9 +90,8 @@ public class PredicateExtractorTest {
 
             PredicateExtractor extractor = new PredicateExtractor();
             RangePredicate rangeOperator = compound3.accept(extractor, new PredicateExtractor.PredicateExtractorContext());
-            Assertions.assertTrue(rangeOperator instanceof ColumnRangePredicate);
-            ColumnRangePredicate columnRangePredicate1 = (ColumnRangePredicate) rangeOperator;
-            Assertions.assertEquals("col2", columnRangePredicate1.getColumnRef().getName());
+            // col1 >= 10 or col1 < 30 is true for each value but not for NULL, so it is not a range
+            Assertions.assertNull(rangeOperator);
 
             BinaryPredicateOperator binary5 = BinaryPredicateOperator.ge(col1, DATA.get(type).get(4));
             CompoundPredicateOperator compound4 = CompoundPredicateOperator.or(binary2,  binary5).cast();

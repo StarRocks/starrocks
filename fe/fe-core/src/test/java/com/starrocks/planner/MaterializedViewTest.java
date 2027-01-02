@@ -5899,6 +5899,18 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
     }
 
     @Test
+    public void testRewriteWithOrOfRangesWithoutBound() {
+        // the predicate removes the rows where salary is NULL
+        String where = " where salary <= 10 or salary > 5";
+        testRewriteFail("select deptno, sum(empid) as s from emps group by deptno",
+                "select deptno, sum(empid) as s from emps" + where + " group by deptno");
+        testRewriteOK("select empid, salary from emps", "select empid from emps" + where)
+                .contains("salary <= 10", " OR ", "salary > 5");
+        testRewriteOK("select empid, salary from emps" + where, "select empid from emps" + where);
+        testRewriteOK("select empid, salary from emps" + where, "select empid from emps").contains("UNION");
+    }
+
+    @Test
     public void testAggregateToProjection() {
         // If agg push down is open, cannot rewrite.
         String mv = "select lo_orderkey from lineorder group by lo_orderkey";
