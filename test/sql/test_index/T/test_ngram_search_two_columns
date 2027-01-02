@@ -1,0 +1,7 @@
+-- name: test_ngram_search_two_columns
+CREATE TABLE ngram_columns (id INT NOT NULL, a VARCHAR(100), b VARCHAR(100))
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO ngram_columns VALUES (1, 'chinese', 'chinese'), (2, NULL, 'chinese'), (3, 'chinese', NULL), (4, 'x', 'chinese');
+-- A SELECT without a WHERE clause returns every row.
+SELECT id, ngram_search(a, b, 4) FROM ngram_columns ORDER BY id;
+SELECT id, ngram_search(concat(a, b), 'chinese', 4) IS NULL FROM ngram_columns ORDER BY id;
