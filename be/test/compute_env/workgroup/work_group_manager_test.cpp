@@ -16,8 +16,11 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <future>
 #include <limits>
 #include <optional>
+#include <shared_mutex>
 
 #include "base/metrics.h"
 #include "base/testutil/assert.h"
@@ -376,5 +379,84 @@ PARALLEL_TEST(WorkGroupManagerTest, test_if_unused_memory_pools_are_cleaned_up) 
         EXPECT_EQ(_manager->list_memory_pools().size(), 0);
     }
     _manager->destroy();
+}
+
+namespace {
+// The metrics collector holds the hooks lock of the registry while it runs work_group_metrics_hook, and this hook
+// takes WorkGroupManager::_mutex. Thus add_workgroup() must not wait for the hooks lock while it holds _mutex.
+// Otherwise the two threads wait for each other.
+//
+// This test holds the hooks lock directly, as the collector does. It does not run the hooks, so that a failure cannot
+// become a deadlock in the test itself.
+void check_add_workgroup_does_not_wait_for_metrics_hooks(const TWorkGroup& twg) {
+    MetricRegistry registry("test");
+    PipelineExecutorSetConfig config{10, 1, 1, 1, CpuUtil::CpuIds{}, false, false, nullptr};
+    WorkGroupManager manager(config, &registry, make_fake_driver_queue_factory(), unused_driver_executor_factory());
+
+    std::shared_lock hooks_lock(registry._hooks_mutex);
+    auto added = std::async(std::launch::async, [&] { manager.add_workgroup(std::make_shared<WorkGroup>(twg)); });
+    const auto status = added.wait_for(std::chrono::seconds(10));
+    // Release the lock before the assertion, so that add_workgroup() can complete after a failure.
+    hooks_lock.unlock();
+    added.wait();
+    EXPECT_EQ(std::future_status::ready, status) << "add_workgroup() waited for the hooks lock of the registry";
+
+    manager.destroy();
+}
+} // namespace
+
+PARALLEL_TEST(WorkGroupManagerTest, add_workgroup_with_mem_pool_does_not_wait_for_metrics_hooks) {
+    check_add_workgroup_does_not_wait_for_metrics_hooks(create_twg(140, 1, "wg140", "test_pool_140", 0.5));
+}
+
+PARALLEL_TEST(WorkGroupManagerTest, add_workgroup_with_default_mem_pool_does_not_wait_for_metrics_hooks) {
+    check_add_workgroup_does_not_wait_for_metrics_hooks(create_twg(141, 1, "wg141", WorkGroup::DEFAULT_MEM_POOL, 0.5));
+}
+
+PARALLEL_TEST(WorkGroupManagerTest, metrics_hooks_update_metrics) {
+    MetricRegistry registry("test");
+    PipelineExecutorSetConfig config{10, 1, 1, 1, CpuUtil::CpuIds{}, false, false, nullptr};
+    auto driver_queue_factory = [](pipeline::DriverQueueMetrics*) {
+        auto queue = std::make_unique<FakeDriverQueue>();
+        queue->stats = {{.accu_time_ns = 300, .wait_time_ns = 200, .schedule_count = 2}};
+        return queue;
+    };
+    WorkGroupManager manager(config, &registry, driver_queue_factory, unused_driver_executor_factory());
+
+    // The hooks are registered before the first workgroup exists.
+    registry.trigger_hook();
+
+    manager.add_workgroup(std::make_shared<WorkGroup>(create_twg(142, 1, "wg142", "test_pool_142", 0.5)));
+    registry.trigger_hook();
+
+    auto* accu_time = registry.get_metric("resource_group_driver_queue_level_accu_time_ns",
+                                          MetricLabels().add("name", "wg142").add("level", "0"));
+    ASSERT_NE(nullptr, accu_time);
+    EXPECT_EQ("300", accu_time->to_string());
+
+    auto* pool_workgroups =
+            registry.get_metric("mem_pool_workgroup_count", MetricLabels().add("name", "test_pool_142"));
+    ASSERT_NE(nullptr, pool_workgroups);
+    EXPECT_EQ("1", pool_workgroups->to_string());
+
+    manager.destroy();
+}
+
+PARALLEL_TEST(WorkGroupManagerTest, metrics_hooks_are_deregistered_on_destruction) {
+    MetricRegistry registry("test");
+    PipelineExecutorSetConfig config{10, 1, 1, 1, CpuUtil::CpuIds{}, false, false, nullptr};
+    {
+        WorkGroupManager manager(config, &registry, make_fake_driver_queue_factory(), unused_driver_executor_factory());
+        manager.add_workgroup(std::make_shared<WorkGroup>(create_twg(143, 1, "wg143", "test_pool_143", 0.5)));
+        // The names are in use while the manager exists.
+        EXPECT_FALSE(registry.register_hook("work_group_metrics_hook", [] {}));
+        EXPECT_FALSE(registry.register_hook("mem_pool_metrics_hook", [] {}));
+        manager.destroy();
+    }
+
+    // The registry has no hook that refers to the destroyed manager.
+    registry.trigger_hook();
+    EXPECT_TRUE(registry.register_hook("work_group_metrics_hook", [] {}));
+    EXPECT_TRUE(registry.register_hook("mem_pool_metrics_hook", [] {}));
 }
 } // namespace starrocks::workgroup

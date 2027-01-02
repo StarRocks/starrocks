@@ -29,6 +29,10 @@
 
 namespace starrocks::workgroup {
 
+namespace {
+const char* const kWorkGroupMetricsHookName = "work_group_metrics_hook";
+} // namespace
+
 // ------------------------------------------------------------------------------------
 // WorkGroupMetrics
 // ------------------------------------------------------------------------------------
@@ -131,9 +135,19 @@ WorkGroupManager::WorkGroupManager(PipelineExecutorSetConfig executors_manager_c
           _metrics(metrics),
           _shared_mem_tracker_manager(metrics) {
     DCHECK(_driver_queue_factory != nullptr);
+    // Register the hook here, before any workgroup exists and with no lock held.
+    // MetricRegistry runs the hook with its hooks lock held, and the hook takes WorkGroupManager::_mutex. Thus
+    // register_hook() must not be called with WorkGroupManager::_mutex held.
+    if (_metrics != nullptr) {
+        _metrics_hook_registered = _metrics->register_hook(kWorkGroupMetricsHookName, [this] { update_metrics(); });
+    }
 }
 
 WorkGroupManager::~WorkGroupManager() {
+    // Deregister the hook before _mutex is taken, for the same lock order as in the constructor.
+    if (_metrics_hook_registered) {
+        _metrics->deregister_hook(kWorkGroupMetricsHookName);
+    }
     std::unique_lock write_lock(_mutex);
     unregister_default_workgroup_unlocked();
 }
@@ -172,9 +186,6 @@ void WorkGroupManager::add_metrics_unlocked(const WorkGroupPtr& wg, UniqueLockTy
     if (_metrics == nullptr) {
         return;
     }
-    std::call_once(init_metrics_once_flag,
-                   [this] { _metrics->register_hook("work_group_metrics_hook", [this] { update_metrics(); }); });
-
     if (_wg_metrics.count(wg->name()) == 0) {
         // Unlock when register_metric to avoid deadlock, since update_metric would take the MetricRegistry::mutex then WorkGroupManager::mutex
         unique_lock.unlock();
