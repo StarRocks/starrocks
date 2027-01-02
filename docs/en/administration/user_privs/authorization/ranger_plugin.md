@@ -127,6 +127,29 @@ This step configures the StarRocks Service on Ranger so that users can perform a
 
    To grant SELECT on views and materialized views through Ranger, the `accessTypeRestrictions` of the `view` and `materialized_view` resources in the .json file must include `"select"`. If they do not, add it before you add or update the service definition in the next step.
 
+   To restrict policy items to particular StarRocks clusters with the `accessed-from-cluster` condition, add the condition to `policyConditions` in the .json file. The file registers only `ip-range`, and Ranger ignores a condition that is not registered, so without this entry a policy item restricted to one cluster matches requests from every cluster. Keep the entry when you update the service definition again, for example after you upgrade StarRocks. Requests carry a cluster name other than `starrocks` only after you enable it on the FE nodes. See [Enable Ranger on the FE nodes](#enable-ranger-on-the-fe-nodes).
+
+   ```JSON
+   "policyConditions": [
+     {
+       "itemId": 100,
+       "name": "ip-range",
+       "evaluator": "org.apache.ranger.plugin.conditionevaluator.RangerIpMatcher",
+       "evaluatorOptions": {},
+       "label": "IP Address Range",
+       "description": "IP Address Range"
+     },
+     {
+       "itemId": 101,
+       "name": "accessed-from-cluster",
+       "evaluator": "org.apache.ranger.plugin.conditionevaluator.RangerAccessedFromClusterCondition",
+       "evaluatorOptions": {},
+       "label": "Accessed From Cluster",
+       "description": "Accessed From Cluster"
+     }
+   ],
+   ```
+
 2. Add StarRocks Service by running the following command as a Ranger administrator.
 
    ```Bash
@@ -200,6 +223,8 @@ This step configures the StarRocks Service on Ranger so that users can perform a
        </property>   
    ...
    ```
+
+   To tell apart StarRocks clusters that share one StarRocks Service, set `ranger.plugin.starrocks.access.cluster.name` to a name for this cluster, and set the FE configuration item `ranger_plugin_cluster_name_enabled` to `true` on all FEs. Access requests then carry this name, and the Ranger audit shows it. If either is not set, requests carry `starrocks`. To match the name in policies with the `accessed-from-cluster` condition, register the condition in the service definition first, as described in [Configure StarRocks Service on Ranger Admin](#configure-starrocks-service-on-ranger-admin). For an External Catalog that reuses a Hive Service, set `ranger.plugin.hive.access.cluster.name` in `ranger-hive-security.xml`, and register the same condition in the Hive service definition. Before you enable the item on a cluster that already has the property set, update the policies whose conditions match `starrocks`, because they stop matching once requests carry the configured name.
 
 2. (Optional) If you want to use the Audit Log service of Ranger, you need to create the [ranger-starrocks-audit.xml](https://github.com/StarRocks/starrocks/blob/main/conf/ranger/ranger-starrocks-audit.xml) file in the `fe/conf` folder of each FE machine. Copy the content, **replace `solr_url` in `xasecure.audit.solr.solr_url` with your own `solr_url`**, and save the file.
 

@@ -118,6 +118,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: `ranger_hive_catalog_prefix_enabled`（或 Catalog 属性 `ranger.plugin.hive.catalog_prefix.enabled`）为 `true` 时，拼接在 Catalog 名与库名之间的分隔符。共用同一个 Ranger Hive Service 的所有 Catalog 必须使用相同的分隔符，因此该项只在全局配置。
 - 引入版本: v4.2
 
+### `ranger_plugin_cluster_name_enabled`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: 发送给 Apache Ranger 的访问请求是否携带插件配置文件中 `ranger.plugin.<service type>.access.cluster.name` 配置的集群名称，对 StarRocks Service 和 Hive Service 均生效。当值为 `false` 或未设置该属性时，请求携带 `starrocks`。Ranger 审计日志会显示该名称。只有在 service definition 中注册了相应条件后，`accessed-from-cluster` 等策略条件才会按该名称匹配，而 StarRocks 的 service definition 默认未注册，详见[使用 Apache Ranger 管理权限](../../user_privs/authorization/ranger_plugin.md)。如果集群此前已经设置了该属性，请在启用前先更新匹配 `starrocks` 的策略。
+- 引入版本: v4.2.2
+
 ## 查询引擎
 
 ### `brpc_send_plan_fragment_timeout_ms`
