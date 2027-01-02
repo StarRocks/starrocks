@@ -10,12 +10,39 @@
   ],
   "choices": [
     {"group": "execution", "variable": "pipeline_dop", "default": "0", "values": ["1", "2", "4"]},
-    {"group": "execution", "variable": "chunk_size", "default": "4096", "values": ["1024", "2048"]},
     {"group": "execution", "variable": "io_tasks_per_scan_operator", "default": "4", "values": ["1", "8"]},
-    {"group": "execution", "variable": "enable_spill", "default": "false", "values": ["true"],
-     "also_set": {"spill_mode": "'force'"}},
+    {"group": "execution", "variable": "jit_level", "default": "1", "values": ["0", "254"],
+     "note": "1 only compiles expressions that score high enough, 254 every kind that can be compiled."},
+    {"group": "execution", "variable": "interleaving_group_size", "default": "10", "values": ["-10", "-2", "0"],
+     "note": "A positive value only probes with coroutines above 262144 rows in the hash table, a negative one always."},
+    {"group": "execution", "variable": "full_sort_max_buffered_rows", "default": "1073741824", "values": ["4096", "10000"],
+     "note": "The default sorts the rows of a case in one run, so nothing is merged."},
+    {"group": "execution", "variable": "window_partition_mode", "default": "1", "values": ["2"]},
+    {"group": "execution", "variable": "enable_hash_join_linear_chained_opt", "default": "true", "values": ["false"]},
+
+    {"group": "spill", "variable": "enable_spill", "default": "false", "values": ["true"]},
+    {"group": "spill", "variable": "spill_mode", "default": "'auto'", "values": ["'force'", "'random'"],
+     "requires": {"enable_spill": "true"},
+     "note": "'random' starts to spill in the middle of an operator. The BE draws the moment, so a replay can spill elsewhere."},
+    {"group": "spill", "variable": "spill_rand_ratio", "default": "0.1", "values": ["0.5", "0.9"],
+     "requires": {"spill_mode": "'random'"}},
+    {"group": "spill", "variable": "spill_mem_table_size", "default": "104857600", "values": ["65536", "1048576"],
+     "requires": {"enable_spill": "true"}, "note": "With the default an operator writes one block, so nothing is merged."},
+    {"group": "spill", "variable": "spill_encode_level", "default": "7", "values": ["0", "2", "4"],
+     "requires": {"enable_spill": "true"}},
+    {"group": "spill", "variable": "spill_partitionwise_agg", "default": "false", "values": ["true"],
+     "requires": {"enable_spill": "true"}},
+
+    {"group": "exchange", "variable": "transmission_encode_level", "default": "7", "values": ["0", "2", "4"]},
+    {"group": "exchange", "variable": "exchange_hash_function_version", "default": "1", "values": ["0"]},
+
+    {"group": "schedule", "variable": "enable_single_node_schedule", "default": "false", "values": ["true"]},
+
     {"group": "execution", "variable": "enable_query_cache", "default": "false", "values": ["true"]},
     {"group": "execution", "variable": "enable_group_execution", "default": "true", "values": ["false"]},
+    {"group": "execution", "variable": "group_execution_min_scan_rows", "default": "5000000", "values": ["1"],
+     "requires": {"enable_group_execution": "true"},
+     "note": "Below this many rows a scan has as many logical as physical groups, and the switch above changes nothing."},
     {"group": "execution", "variable": "enable_per_bucket_optimize", "default": "true", "values": ["false"]},
     {"group": "execution", "variable": "enable_local_shuffle_agg", "default": "true", "values": ["false"]},
     {"group": "execution", "variable": "enable_shared_scan", "default": "false", "values": ["true"]},
@@ -34,6 +61,12 @@
      "requires": {"cbo_enable_low_cardinality_optimize": "true"},
      "keep_default_if_calls": ["wait_global_dict_ready", "try_collect_dict_N_times", "assert_has_global_dict"],
      "note": "The dictionary of an ARRAY<STRING> column is only collected with v2 on."},
+    {"group": "low_cardinality", "variable": "array_low_cardinality_optimize", "default": "true", "values": ["false"],
+     "requires": {"cbo_enable_low_cardinality_optimize": "true"},
+     "keep_default_if_calls": ["wait_global_dict_ready", "try_collect_dict_N_times", "assert_has_global_dict"]},
+    {"group": "low_cardinality", "variable": "struct_low_cardinality_optimize", "default": "true", "values": ["false"],
+     "requires": {"cbo_enable_low_cardinality_optimize": "true"},
+     "keep_default_if_calls": ["wait_global_dict_ready", "try_collect_dict_N_times", "assert_has_global_dict"]},
 
     {"group": "optimizer", "variable": "new_planner_agg_stage", "default": "0", "values": ["1", "2", "3", "4"]},
     {"group": "optimizer", "variable": "cbo_push_down_aggregate_mode", "default": "0", "values": ["-1", "1", "2", "3"]},
@@ -45,6 +78,8 @@
     {"group": "optimizer", "variable": "cbo_push_down_distinct_below_window", "default": "true", "values": ["false"]},
     {"group": "optimizer", "variable": "enable_lambda_pushdown", "default": "true", "values": ["false"]},
     {"group": "optimizer", "variable": "enable_partition_column_value_only_optimization", "default": "true", "values": ["false"]},
+    {"group": "optimizer", "variable": "enable_fine_grained_range_predicate", "default": "false", "values": ["true"]},
+    {"group": "optimizer", "variable": "semi_join_deduplicat_mode", "default": "0", "values": ["-1", "1"]},
 
     {"group": "join_reorder", "variable": "cbo_enable_greedy_join_reorder", "default": "true", "values": ["false"]},
     {"group": "join_reorder", "variable": "cbo_enable_dp_join_reorder", "default": "true", "values": ["false"]},
@@ -52,6 +87,10 @@
      "requires": {"cbo_enable_dp_join_reorder": "true"}}
   ],
   "excluded": [
-    {"variable": "cbo_cte_reuse", "reason": "With it off, count(distinct a, b) next to count(distinct b, c) is an error."}
+    {"variable": "chunk_size", "reason": "Values below the default 4096 are not supported."},
+    {"variable": "cbo_cte_reuse", "reason": "With it off, count(distinct a, b) next to count(distinct b, c) is an error."},
+    {"variable": "enable_pipeline_level_multi_partitioned_rf", "reason": "Cases fail with it on; add it when they pass."},
+    {"variable": "enable_phased_scheduler", "reason": "test_skew_join_v2 fails with it on; add it when that passes."},
+    {"variable": "enable_optimize_skew_join_v2", "reason": "test_skew_join_null_safe_key fails with it on; add it when that passes."}
   ]
 }
