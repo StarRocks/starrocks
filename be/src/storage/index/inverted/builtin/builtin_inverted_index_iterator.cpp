@@ -161,6 +161,11 @@ void BuiltinInvertedIndexIterator::_prefetch_bitmaps(const Buffer<rowid_t>& ordi
 
 Status BuiltinInvertedIndexIterator::_term_query(const std::vector<std::string>& terms, bool match_all,
                                                  roaring::Roaring* bitmap) {
+    if (terms.size() == 1) {
+        // All that a query without a parser has, and only without one a term can be several words of the dictionary.
+        const Slice term(terms[0]);
+        return _equal_query(&term, bitmap);
+    }
     // The dictionary pages of all the terms, then the bitmap pages of all the terms found, are asked for at once (if
     // the iterator prefetches at all), so that a cold lookup waits for two rounds of reads, not two per term.
     if (terms.size() > 1 && _bitmap_itr->prefetch_enabled()) {
@@ -199,11 +204,11 @@ Status BuiltinInvertedIndexIterator::_term_query(const std::vector<std::string>&
 }
 
 Status BuiltinInvertedIndexIterator::_equal_query(const Slice* search_query, roaring::Roaring* bitmap) {
-    ASSIGN_OR_RETURN(auto ordinal, _seek_term(*search_query));
-    if (ordinal.has_value()) {
-        RETURN_IF_ERROR(_bitmap_itr->read_bitmap(*ordinal, bitmap));
+    ASSIGN_OR_RETURN(auto words, _bitmap_itr->find_term(*search_query));
+    if (words.span_size() == 1) {
+        return _bitmap_itr->read_bitmap(words.begin(), bitmap);
     }
-    return Status::OK();
+    return _bitmap_itr->read_union_bitmap(words.begin(), words.end(), bitmap);
 }
 
 StatusOr<rowid_t> BuiltinInvertedIndexIterator::_seek_dict_ordinal(const Slice& bound, rowid_t end) {
@@ -324,6 +329,10 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         SCOPED_RAW_TIMER(&_stats->gin_prefix_filter_ns);
         // optimize for pure prefix query
         Slice prefix_s(search_query->data, wildcard_pos);
+        if (_bitmap_itr->dict_type() == TYPE_CHAR && prefix_s.find('\0') != -1) {
+            // A CHAR value ends before its first zero byte. The words with this prefix only have it in their padding.
+            return Status::OK();
+        }
         std::string next_prefix = get_next_prefix(prefix_s);
 
         rowid_t lower_rowid = 0;
