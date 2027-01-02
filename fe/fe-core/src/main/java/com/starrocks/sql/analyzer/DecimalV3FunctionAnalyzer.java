@@ -375,8 +375,15 @@ public class DecimalV3FunctionAnalyzer {
 
         if (FunctionSet.ARRAY_CONTAINS.equalsIgnoreCase(fnName) ||
                 FunctionSet.ARRAY_POSITION.equalsIgnoreCase(fnName)) {
-            return argumentTypes[0].isArrayType() &&
-                    (((ArrayType) argumentTypes[0]).getItemType().isDecimalV3() || argumentTypes[1].isDecimalV3());
+            if (argumentTypes.length != 2) {
+                return false;
+            }
+            // An untyped NULL is admitted as the array argument; treat it like an array so a decimal
+            // element goes through decimal rectification instead of keeping wildcard decimal arg types.
+            if (argumentTypes[0].isArrayType()) {
+                return ((ArrayType) argumentTypes[0]).getItemType().isDecimalV3() || argumentTypes[1].isDecimalV3();
+            }
+            return argumentTypes[0].isNull() && argumentTypes[1].isDecimalV3();
         }
 
         if (Arrays.stream(argumentTypes).anyMatch(Type::isDecimalV3)) {
