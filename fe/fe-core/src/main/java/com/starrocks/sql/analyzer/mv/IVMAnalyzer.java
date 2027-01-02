@@ -410,7 +410,9 @@ public class IVMAnalyzer {
             TableRelation tableRelation = (TableRelation) relation;
             Table table = tableRelation.getTable();
             if (!SUPPORTED_TABLE_TYPES.contains(table.getType())) {
-                throw new SemanticException("IVMAnalyzer does not support table type: %s", table.getType());
+                throw new SemanticException("Base table '%s' has type %s. "
+                        + "INCREMENTAL refresh requires append-only Iceberg tables. "
+                        + "Use refresh_mode = 'PCT' for this table", table.getName(), table.getType());
             }
             return false;
         }
