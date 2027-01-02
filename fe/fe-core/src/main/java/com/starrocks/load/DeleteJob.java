@@ -130,6 +130,10 @@ public abstract class DeleteJob extends AbstractTxnStateChangeCallback {
 
     @Override
     public void afterAborted(TransactionState txnState, boolean txnOperated, String txnStatusChangeReason) {
+        if (!txnOperated) {
+            // The abort was refused, e.g. because the transaction was being committed. afterVisible still has to run.
+            return;
+        }
         // just to clean the callback
         GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().removeCallback(getId());
     }

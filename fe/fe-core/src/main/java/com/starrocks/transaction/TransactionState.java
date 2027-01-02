@@ -90,7 +90,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
 
-public class TransactionState implements Writable, GsonPreProcessable, GsonPostProcessable {
+public class TransactionState implements Writable, GsonPreProcessable, GsonPostProcessable, Cloneable {
     private static final Logger LOG = LogManager.getLogger(TransactionState.class);
 
     // compare the TransactionState by txn id, desc
@@ -259,7 +259,7 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
     // no need to persist it.
     private TUniqueId requestId;
     @SerializedName("ci")
-    private final Map<Long, TableCommitInfo> idToTableCommitInfos;
+    private Map<Long, TableCommitInfo> idToTableCommitInfos;
     // coordinator is show who begin this txn (FE, or one of BE, etc...)
     @SerializedName("tc")
     private TxnCoordinator txnCoordinator;
@@ -546,6 +546,32 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
         txnSpan.setAttribute("txn_id", transactionId);
         txnSpan.setAttribute("label", label);
         this.traceParent = TraceManager.toTraceParent(txnSpan.getSpanContext());
+    }
+
+    /**
+     * Returns the copy that a commit assigns versions to and journals while this transaction stays PREPARED. Only what
+     * the commit changes is copied. The rest is shared, including the lock and the latch.
+     */
+    public TransactionState copyForCommit() {
+        try {
+            TransactionState copy = (TransactionState) super.clone();
+            copy.idToTableCommitInfos = Maps.newHashMap();
+            idToTableCommitInfos.forEach((tableId, info) -> copy.putIdToTableCommitInfo(tableId, info.copyForCommit()));
+            return copy;
+        } catch (CloneNotSupportedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * Takes over what the commit changed in {@code committedState}, which {@link #copyForCommit()} returned. The copy does
+     * not replace this object, because waiters and load jobs hold references to it.
+     */
+    void applyCommit(TransactionState committedState) {
+        this.commitTime = committedState.commitTime;
+        this.globalTransactionId = committedState.globalTransactionId;
+        this.idToTableCommitInfos = committedState.idToTableCommitInfos;
+        this.transactionStatus = committedState.transactionStatus;
     }
 
     public void addCallbackId(long callbackId) {

@@ -173,19 +173,18 @@ public class IVMWatermarkCommitGapTest extends MVIVMIcebergTestBase {
     }
 
     /**
-     * This branch journals the transaction state after afterCommitted returns --
-     * DatabaseTransactionMgr calls persistTxnStateInTxnLevelLock below afterStateTransform, the reverse of
-     * main -- so the window has to outlive the callback or the record it rides would carry none.
+     * The commit path does not persist the state object the callback mutated, it persists a copy taken
+     * right after. The window has to be on that copy or it never reaches the journal at all.
      */
     @Test
-    public void testCommitInfoSurvivesUntilItsRecordIsWritten() throws Exception {
+    public void testWindowSurvivesTheCopyTheCommitPathRecords() throws Exception {
         TransactionState txnState = insertTxnState();
-        IVMInsertLoadTxnCallback callback = commitFirstWindow(txnState);
+        commitFirstWindow(txnState);
 
-        callback.afterCommitted(txnState, true);
+        replayingNode().replayOnCommitted(txnState.copyForCommit());
 
-        Assertions.assertNotNull(attachmentOf(txnState).getIvmRefreshCommitInfo(),
-                "the window must still be on the attachment when the commit path records it");
+        Assertions.assertEquals(TvrTableSnapshot.of(1L), committedBookmark(),
+                "the copy the commit path records must carry the window beforeCommitted attached");
     }
 
     /** A txn record written before this change, or by any non-IVM insert, carries no window. */
