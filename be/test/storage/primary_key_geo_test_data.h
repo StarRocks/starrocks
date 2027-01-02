@@ -17,12 +17,15 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <map>
+#include <set>
 #include <vector>
 
 #include "base/testutil/assert.h"
 #include "column/chunk_factory.h"
 #include "column/column_helper.h"
 #include "column/geo_column.h"
+#include "gen_cpp/olap_file.pb.h"
 #include "gutil/endian.h"
 #include "runtime/descriptors.h"
 #include "storage/tablet_schema.h"
@@ -73,30 +76,31 @@ public:
         return result;
     }
 
-    ChunkUniquePtr chunk(const Schema& schema, const std::vector<Row>& rows, bool deleting) const {
+    ChunkUniquePtr chunk(const Schema& schema, const std::vector<Row>& rows, bool deleting,
+                         bool partial = false) const {
         auto chunk = ChunkFactory::new_chunk(schema, rows.size());
         auto ops = Int8Column::create();
         for (const auto& row : rows) {
             chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(row.key));
             chunk->get_column_raw_ptr_by_index(1)->append_datum(Datum(row.marker));
             chunk->get_column_raw_ptr_by_index(2)->append_datum(Datum(row.marker * 101 - row.key));
-            for (int i = kScalarColumns; i < kColumns; ++i) {
+            for (int i = kScalarColumns; i < schema.num_fields(); ++i) {
                 PointWkb point;
-                const auto bytes = wkb(row, i, point);
+                const auto bytes = wkb(row, i, point, partial);
                 chunk->get_column_raw_ptr_by_index(i)->append_datum(bytes.empty() ? Datum() : Datum(bytes));
             }
             ops->append(deleting ? TOpType::DELETE : TOpType::UPSERT);
         }
-        for (int i = 0; i < kColumns; ++i) chunk->set_slot_id_to_index(i, i);
+        for (int i = 0; i < schema.num_fields(); ++i) chunk->set_slot_id_to_index(i, i);
         chunk->append_column(std::move(ops), kColumns);
         return chunk;
     }
 
-    void check_schema(const TabletSchema& schema) const {
-        ASSERT_EQ(kColumns, schema.num_columns());
-        for (int i = kScalarColumns; i < kColumns; ++i) {
+    void check_schema(const TabletSchema& schema, int columns = kColumns, int uid_base = 0) const {
+        ASSERT_EQ(columns, schema.num_columns());
+        for (int i = kScalarColumns; i < columns; ++i) {
             const auto& column = schema.column(i);
-            ASSERT_EQ(i, column.unique_id());
+            ASSERT_EQ(uid_base + i, column.unique_id());
             ASSERT_EQ(nullable(i), column.is_nullable());
             ASSERT_EQ(type(i).type, column.type());
             ASSERT_NE(nullptr, column.geo_descriptor());
@@ -122,16 +126,96 @@ public:
                 const auto* column = chunk.get_column_raw_ptr_by_index(i);
                 PointWkb point;
                 const auto bytes = wkb(*it, i, point);
-                ASSERT_EQ(nullable(i), column->is_nullable());
-                EXPECT_EQ(bytes.empty(), column->is_null(row));
-                const auto* geo = dynamic_cast<const GeoColumn*>(ColumnHelper::get_data_column(column));
-                ASSERT_NE(nullptr, geo);
-                EXPECT_EQ(GeoColumnDescriptor{kGeo[i - kScalarColumns]}, geo->descriptor());
-                if (!bytes.empty()) {
-                    EXPECT_EQ(bytes, geo->get_wkb(row));
+                ASSERT_NO_FATAL_FAILURE(check_geo(column, row, i, bytes));
+            }
+        }
+    }
+
+    using ColumnIds = std::vector<int>;
+    using Revisions = std::array<int, kColumns>;
+    using PartialExpected = std::map<int, Revisions>;
+
+    static bool is_column_mode(PartialUpdateMode mode) {
+        return mode == PartialUpdateMode::COLUMN_UPSERT_MODE || mode == PartialUpdateMode::COLUMN_UPDATE_MODE;
+    }
+
+    static std::vector<SlotDescriptor*> select_slots(std::vector<SlotDescriptor>& slots, const ColumnIds& ids) {
+        std::vector<SlotDescriptor*> selected;
+        for (int id : ids) selected.push_back(&slots[id]);
+        selected.push_back(&slots.back());
+        return selected;
+    }
+
+    ChunkUniquePtr partial_chunk(const Schema& schema, const std::vector<Row>& rows, const ColumnIds& ids) const {
+        auto full = chunk(schema, rows, false, true);
+        auto result = std::make_unique<Chunk>();
+        for (int id : ids) result->append_column(full->get_column_by_slot_id(id), id);
+        result->append_column(full->get_column_by_slot_id(kColumns), kColumns);
+        return result;
+    }
+
+    void check_partial_rows(const Chunk& chunk, const PartialExpected& expected) const {
+        ASSERT_EQ(expected.size(), chunk.num_rows());
+        std::set<int> seen;
+        for (size_t row = 0; row < chunk.num_rows(); ++row) {
+            const int key = chunk.get_column_raw_ptr_by_index(0)->get(row).get_int32();
+            ASSERT_TRUE(seen.insert(key).second);
+            auto it = expected.find(key);
+            ASSERT_NE(expected.end(), it);
+            for (int i = 1; i < chunk.num_columns(); ++i) {
+                const int rev = it->second[i];
+                SCOPED_TRACE(fmt::format("key={} column={} write={}", key, i, rev));
+                const auto* column = chunk.get_column_raw_ptr_by_index(i);
+                if (i < kScalarColumns) {
+                    EXPECT_EQ(rev == 0 || i == 1 ? rev : rev * 101 - key, column->get(row).get_int32());
+                } else {
+                    PointWkb point;
+                    auto bytes = rev == 0 ? Slice{} : wkb({key, rev, rev}, i, point, true);
+                    ASSERT_NO_FATAL_FAILURE(check_geo(column, row, i, bytes));
                 }
             }
         }
+    }
+
+    template <class Publish, class Read, class Verify, class Compact>
+    void write_partial_history(PartialUpdateMode mode, Publish publish, Read read, Verify verify, Compact compact,
+                               int compaction_version_delta) const {
+        const ColumnIds all{0, 1, 2, 3, 4, 5, 6, 7}, required{0, 1, 5, 6, 7}, scalar{0, 2, 5, 6, 7},
+                geo{0, 1, 3, 4, 5, 6, 7};
+        const PartialExpected initial{{1, {0, 1, 1, 1, 1, 1, 1, 1}}, {2, {0, 2, 2, 2, 2, 2, 2, 2}}};
+        auto write = [&](int version, const ColumnIds& ids, int rev, PartialUpdateMode write_mode) {
+            publish(version, {{{1, rev, rev}}}, ids, write_mode);
+        };
+        ASSERT_NO_FATAL_FAILURE(publish(2, {{{1, 1, 1}, {2, 2, 2}}}, all, PartialUpdateMode::UNKNOWN_MODE));
+        ASSERT_NO_FATAL_FAILURE(read(2, initial));
+        ASSERT_NO_FATAL_FAILURE(
+                publish(3, {{{1, 3, 3}, {1, 4, 4}, {2, 5, 5}}, {{1, 6, 6}}, {{1, 7, 7}, {3, 8, 8}}}, required, mode));
+        PartialExpected expected{{1, {0, 7, 1, 1, 1, 7, 7, 7}}, {2, {0, 5, 2, 2, 2, 5, 5, 5}}};
+        if (mode != PartialUpdateMode::COLUMN_UPDATE_MODE) expected.emplace(3, Revisions{0, 8, 0, 0, 0, 8, 8, 8});
+        ASSERT_NO_FATAL_FAILURE(read(3, expected));
+        ASSERT_NO_FATAL_FAILURE(write(4, scalar, 9, mode));
+        expected.at(1) = {0, 7, 9, 1, 1, 9, 9, 9};
+        ASSERT_NO_FATAL_FAILURE(read(4, expected));
+
+        int version = 5;
+        for (int rev : {10, 12, 14, 15, 17, 16, 18}) {
+            ASSERT_NO_FATAL_FAILURE(write(version, geo, rev, mode));
+            expected.at(1) = {0, rev, 9, rev, rev, rev, rev, rev};
+            ASSERT_NO_FATAL_FAILURE(read(version++, expected));
+        }
+        const auto other = is_column_mode(mode) ? PartialUpdateMode::ROW_MODE : PartialUpdateMode::COLUMN_UPSERT_MODE;
+        const auto previous = expected;
+        ASSERT_NO_FATAL_FAILURE(write(version, required, 19, other));
+        expected.at(1) = {0, 19, 9, 18, 18, 19, 19, 19};
+        ASSERT_NO_FATAL_FAILURE(read(version, expected));
+        ASSERT_NO_FATAL_FAILURE(read(2, initial));
+        ASSERT_NO_FATAL_FAILURE(read(version - 1, previous));
+        ASSERT_NO_FATAL_FAILURE(verify(version, geo));
+        ASSERT_NO_FATAL_FAILURE(compact(version, expected));
+
+        ASSERT_NO_FATAL_FAILURE(write(version + compaction_version_delta + 1, required, 11, mode));
+        expected.at(1) = {0, 11, 9, 18, 18, 11, 11, 11};
+        ASSERT_NO_FATAL_FAILURE(read(version + compaction_version_delta + 1, expected));
     }
 
     static Expected final_rows(Row first) { return {first, kInitial2, kV3Key3, kV3Key4, kV3Key5}; }
@@ -175,7 +259,18 @@ private:
     static constexpr size_t kXOffset = 1 + sizeof(uint32_t);
     using PointWkb = std::array<char, kXOffset + 2 * sizeof(double)>;
 
-    static Slice wkb(const Row& row, int i, PointWkb& point) {
+    void check_geo(const Column* column, size_t row, int i, Slice bytes) const {
+        ASSERT_EQ(nullable(i), column->is_nullable());
+        EXPECT_EQ(bytes.empty(), column->is_null(row));
+        const auto* geo = dynamic_cast<const GeoColumn*>(ColumnHelper::get_data_column(column));
+        ASSERT_NE(nullptr, geo);
+        EXPECT_EQ(GeoColumnDescriptor{kGeo[i - kScalarColumns]}, geo->descriptor());
+        if (!bytes.empty()) {
+            EXPECT_EQ(bytes, geo->get_wkb(row));
+        }
+    }
+
+    static Slice wkb(const Row& row, int i, PointWkb& point, bool partial = false) {
         enum Value { L, B, E, N }; // Little-endian POINT, big-endian POINT, LINESTRING EMPTY, SQL NULL.
         // Rows follow write_id order. Preserve NULL/EMPTY transitions and make the
         // targeted duplicate and neighbor writes differ in every column.
@@ -195,7 +290,7 @@ private:
             return {empty, sizeof(empty) - 1};
         }
         const auto x = std::bit_cast<uint64_t>(static_cast<double>(row.write_id));
-        const auto y = std::bit_cast<uint64_t>(static_cast<double>(row.key));
+        const auto y = std::bit_cast<uint64_t>(static_cast<double>(row.key + (partial ? i * 8 : 0)));
         if (value == L) {
             point[0] = 1;
             LittleEndian::Store32(point.data() + 1, 1);
