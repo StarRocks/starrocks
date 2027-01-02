@@ -28,6 +28,7 @@ import com.starrocks.sql.ast.AdminRepairTableStmt;
 import com.starrocks.sql.ast.AdminSetConfigStmt;
 import com.starrocks.sql.ast.AdminSetPartitionVersionStmt;
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt;
+import com.starrocks.sql.ast.AdminSetReplicaStatusStmt.ReplicaTarget;
 import com.starrocks.sql.ast.AdminShowAutomatedSnapshotStmt;
 import com.starrocks.sql.ast.AdminShowReplicaDistributionStmt;
 import com.starrocks.sql.ast.AdminShowReplicaStatusStmt;
@@ -45,6 +46,7 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.parser.NodePosition;
 
+import java.util.HashSet;
 import java.util.Map;
 
 import static com.starrocks.sql.parser.ErrorMsgProxy.PARSER_ERROR_MSG;
@@ -62,6 +64,28 @@ public class AdminStmtAnalyzer {
         @Override
         public Void visitAdminSetReplicaStatusStatement(AdminSetReplicaStatusStmt adminSetReplicaStatusStmt,
                                                         ConnectContext session) {
+            if (adminSetReplicaStatusStmt.isBatch()) {
+                var targets = adminSetReplicaStatusStmt.getReplicaTargets();
+                var pos = adminSetReplicaStatusStmt.getPos();
+                if (targets.isEmpty() || targets.size() > AdminSetReplicaStatusStmt.MAX_BATCH_SIZE) {
+                    throw new SemanticException("Expected 1 to " + AdminSetReplicaStatusStmt.MAX_BATCH_SIZE
+                            + " replica targets", pos);
+                }
+                ReplicaStatus status = adminSetReplicaStatusStmt.getStatus();
+                if (status != ReplicaStatus.BAD && status != ReplicaStatus.OK) {
+                    throw new SemanticException("Replica status must be BAD or OK", pos);
+                }
+                var seen = new HashSet<ReplicaTarget>();
+                for (ReplicaTarget target : targets) {
+                    if (target.tabletId() <= 0 || target.backendId() <= 0) {
+                        throw new SemanticException("Tablet and backend IDs must be positive: " + target, pos);
+                    }
+                    if (!seen.add(target)) {
+                        throw new SemanticException("Duplicate replica target: " + target, pos);
+                    }
+                }
+                return null;
+            }
             long tabletId = -1;
             long backendId = -1;
             ReplicaStatus status = null;

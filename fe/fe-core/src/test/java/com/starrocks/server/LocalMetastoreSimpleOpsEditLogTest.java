@@ -17,6 +17,12 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Range;
 import com.staros.proto.FileStoreInfo;
 import com.staros.proto.FileStoreType;
+import com.starrocks.backup.BackupJobInfo;
+import com.starrocks.backup.BackupMeta;
+import com.starrocks.backup.Repository;
+import com.starrocks.backup.RestoreJob;
+import com.starrocks.backup.RestoreJob.RestoreJobState;
+import com.starrocks.backup.mv.MvRestoreContext;
 import com.starrocks.catalog.CatalogRecycleBin;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
@@ -37,13 +43,19 @@ import com.starrocks.catalog.RecyclePartitionInfo;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
+import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.ErrorCode;
+import com.starrocks.common.ErrorReportException;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.consistency.MetaRecoveryDaemon;
 import com.starrocks.lake.StarOSAgent;
 import com.starrocks.load.PartitionUtils;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.AddPartitionsInfoV2;
 import com.starrocks.persist.AddSubPartitionsInfoV2;
 import com.starrocks.persist.ColumnRenameInfo;
@@ -61,15 +73,20 @@ import com.starrocks.persist.PartitionVersionRecoveryInfo;
 import com.starrocks.persist.PhysicalPartitionPersistInfoV2;
 import com.starrocks.persist.RecoverInfo;
 import com.starrocks.persist.ReplacePartitionOperationLog;
+import com.starrocks.persist.ReplicaPersistInfo;
 import com.starrocks.persist.SetReplicaStatusOperationLog;
 import com.starrocks.persist.TableInfo;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.DDLStmtExecutor;
+import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.sql.analyzer.AdminStmtAnalyzer;
 import com.starrocks.sql.analyzer.AlterDatabaseAnalyzer;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.AdminSetPartitionVersionStmt;
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt;
+import com.starrocks.sql.ast.AdminSetReplicaStatusStmt.ReplicaTarget;
 import com.starrocks.sql.ast.AlterDatabaseQuotaStmt;
 import com.starrocks.sql.ast.AlterDatabaseRenameStatement;
 import com.starrocks.sql.ast.AlterDatabaseSetStmt;
@@ -91,6 +108,8 @@ import com.starrocks.sql.ast.SingleRangePartitionDesc;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TableRenameClause;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.sql.parser.ParsingException;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.system.Backend;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TStorageType;
@@ -114,13 +133,24 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import static com.starrocks.common.util.PropertyAnalyzer.PROPERTIES_STORAGE_VOLUME;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class LocalMetastoreSimpleOpsEditLogTest {
     private static final String DB_NAME = "test_local_metastore_editlog";
@@ -2109,6 +2139,658 @@ public class LocalMetastoreSimpleOpsEditLogTest {
         });
         Assertions.assertTrue(exception.getMessage().contains("EditLog write failed"));
         Assertions.assertFalse(replica.isBad());
+    }
+
+    @Test
+    public void testBatchReplicaStatusPreflightAndReplay() throws Exception {
+        LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        LocalTablet tablet = addReplicaStatusTestTablet(metastore);
+        Replica first = tablet.getReplicaByBackendId(BACKEND_ID);
+        Replica second = addReplicaStatusTestReplica(tablet, 1);
+        Replica third = addReplicaStatusTestReplica(tablet, 2);
+        ReplicaTarget firstTarget = new ReplicaTarget(TABLET_ID, first.getBackendId());
+        ReplicaTarget secondTarget = new ReplicaTarget(TABLET_ID, second.getBackendId());
+        ReplicaTarget thirdTarget = new ReplicaTarget(TABLET_ID, third.getBackendId());
+
+        SemanticException missing = Assertions.assertThrows(SemanticException.class, () -> metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.BAD, firstTarget, new ReplicaTarget(TABLET_ID + 1, BACKEND_ID))));
+        Assertions.assertTrue(missing.getMessage().contains("No targets were processed"), missing.getMessage());
+        Assertions.assertThrows(SemanticException.class, () -> metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.BAD, firstTarget, new ReplicaTarget(TABLET_ID, BACKEND_ID + 30))));
+        Replica detached = new Replica(REPLICA_ID + 10, BACKEND_ID + 10, Replica.ReplicaState.NORMAL, 2, 0);
+        GlobalStateMgr.getCurrentState().getTabletInvertedIndex().addReplica(TABLET_ID, detached);
+        Assertions.assertThrows(SemanticException.class, () -> metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.BAD, firstTarget, new ReplicaTarget(TABLET_ID, BACKEND_ID + 10))));
+
+        SemanticException unsafe = Assertions.assertThrows(SemanticException.class, () -> metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.BAD, firstTarget, secondTarget, thirdTarget)));
+        Assertions.assertTrue(unsafe.getMessage().contains("without a queryable replica"), unsafe.getMessage());
+        Assertions.assertFalse(first.isBad());
+        Assertions.assertFalse(second.isBad());
+        Assertions.assertFalse(third.isBad());
+
+        var thirdBackend = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackend(third.getBackendId());
+        thirdBackend.setAlive(false);
+        Assertions.assertThrows(SemanticException.class, () -> metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.BAD, firstTarget, secondTarget)));
+        Assertions.assertFalse(first.isBad());
+        Assertions.assertFalse(second.isBad());
+        thirdBackend.setAlive(true);
+
+        AdminSetReplicaStatusStmt markBad = batchReplicaStatus(ReplicaStatus.BAD, firstTarget, secondTarget);
+        var result = DDLStmtExecutor.execute(markBad, UtFrameUtils.createDefaultCtx());
+        Assertions.assertEquals(List.of(List.of("2", "0")), result.getResultRows());
+        Assertions.assertTrue(first.isBad());
+        Assertions.assertTrue(second.isBad());
+        Assertions.assertFalse(third.isBad());
+        Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(0, 2),
+                metastore.setReplicaStatusBatch(markBad));
+        Assertions.assertThrows(SemanticException.class, () -> metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.BAD, thirdTarget)));
+
+        SetReplicaStatusOperationLog firstLog = (SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS);
+        SetReplicaStatusOperationLog secondLog = (SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS);
+        Assertions.assertEquals(Long.valueOf(first.getId()), firstLog.getReplicaId());
+        Assertions.assertEquals(Long.valueOf(second.getId()), secondLog.getReplicaId());
+        Assertions.assertEquals(ReplicaStatus.BAD, firstLog.getReplicaStatus());
+        first.setBadForce(false);
+        second.setBadForce(false);
+        metastore.replaySetReplicaStatus(firstLog);
+        metastore.replaySetReplicaStatus(firstLog);
+        metastore.replaySetReplicaStatus(secondLog);
+        Assertions.assertTrue(first.isBad());
+        Assertions.assertTrue(second.isBad());
+
+        tablet.deleteReplica(first);
+        Replica replacement = new Replica(first.getId() + 100, first.getBackendId(), Replica.ReplicaState.NORMAL, 2, 0);
+        tablet.addReplica(replacement);
+        metastore.replaySetReplicaStatus(firstLog);
+        Assertions.assertFalse(replacement.isBad());
+
+        // A fresh SQL request resolves the pair again, so it can select the newer replica.
+        Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(1, 0),
+                metastore.setReplicaStatusBatch(batchReplicaStatus(ReplicaStatus.BAD, firstTarget)));
+        Assertions.assertTrue(replacement.isBad());
+    }
+
+    @Test
+    public void testBatchReplicaStatusRequiresAnUnblockedSurvivor() {
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        LocalMetastore metastore = stateMgr.getLocalMetastore();
+        LocalTablet tablet = addReplicaStatusTestTablet(metastore);
+        Replica first = tablet.getReplicaByBackendId(BACKEND_ID);
+        Replica second = addReplicaStatusTestReplica(tablet, 1);
+        Replica survivor = addReplicaStatusTestReplica(tablet, 2);
+        ReplicaTarget firstTarget = new ReplicaTarget(TABLET_ID, first.getBackendId());
+        ReplicaTarget secondTarget = new ReplicaTarget(TABLET_ID, second.getBackendId());
+        var bad = batchReplicaStatus(ReplicaStatus.BAD, firstTarget, secondTarget);
+        var ok = batchReplicaStatus(ReplicaStatus.OK, firstTarget, secondTarget);
+        var blacklist = SimpleScheduler.getHostBlacklist();
+        EditLog originalEditLog = stateMgr.getEditLog();
+        EditLog editLog = spy(originalEditLog);
+        stateMgr.setEditLog(editLog);
+        blacklist.addByManual(survivor.getBackendId());
+        try {
+            Backend blockedBackend = stateMgr.getNodeMgr().getClusterInfo().getBackend(survivor.getBackendId());
+            Assertions.assertTrue(blockedBackend.isAlive());
+            SemanticException failure = Assertions.assertThrows(SemanticException.class,
+                    () -> metastore.setReplicaStatusBatch(bad));
+            Assertions.assertTrue(failure.getMessage().contains("not blocklisted on the leader"));
+            Assertions.assertFalse(first.isBad());
+            Assertions.assertFalse(second.isBad());
+            Assertions.assertFalse(survivor.isBad());
+            verify(editLog, times(0)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+
+            Replica extra = addReplicaStatusTestReplica(tablet, 3);
+            try {
+                Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(2, 0),
+                        metastore.setReplicaStatusBatch(bad));
+                blacklist.addByManual(extra.getBackendId());
+                // OK is allowed even with no schedulable untargeted copy.
+                Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(2, 0),
+                        metastore.setReplicaStatusBatch(ok));
+                blacklist.remove(survivor.getBackendId());
+                Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(2, 0),
+                        metastore.setReplicaStatusBatch(bad));
+                Assertions.assertTrue(first.isBad());
+                Assertions.assertTrue(second.isBad());
+                Assertions.assertFalse(survivor.isBad());
+                Assertions.assertFalse(extra.isBad());
+                verify(editLog, times(6)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+            } finally {
+                blacklist.remove(extra.getBackendId());
+            }
+        } finally {
+            blacklist.remove(survivor.getBackendId());
+            stateMgr.setEditLog(originalEditLog);
+        }
+    }
+
+    @Test
+    public void testBatchReplicaStatusRevalidatesIdentity() {
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        LocalMetastore metastore = spy(stateMgr.getLocalMetastore());
+        LocalTablet tablet = addReplicaStatusTestTablet(metastore);
+        Replica first = tablet.getReplicaByBackendId(BACKEND_ID);
+        Replica second = addReplicaStatusTestReplica(tablet, 1);
+        TabletInvertedIndex invertedIndex = stateMgr.getTabletInvertedIndex();
+        Replica replacement = new Replica(second.getId() + 100, second.getBackendId(), Replica.ReplicaState.NORMAL, 2, 0);
+        // Replace the index entry after the initial snapshot and before resolving under the write lock.
+        doAnswer(invocation -> {
+            invertedIndex.deleteReplica(TABLET_ID, second.getBackendId());
+            tablet.addReplica(replacement, false);
+            invertedIndex.addReplica(TABLET_ID, replacement);
+            return invocation.callRealMethod();
+        }).when(metastore).getTable(DB_ID, TABLE_ID);
+        first.setBadForce(true);
+        second.setBadForce(true);
+        SemanticException failure = Assertions.assertThrows(SemanticException.class, () -> metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.OK, new ReplicaTarget(TABLET_ID, first.getBackendId()),
+                        new ReplicaTarget(TABLET_ID, second.getBackendId()))));
+        Assertions.assertTrue(failure.getMessage().contains("no longer identifies a local replica"), failure.getMessage());
+        Assertions.assertTrue(first.isBad());
+        Assertions.assertTrue(second.isBad());
+        Assertions.assertFalse(replacement.isBad());
+    }
+
+    @Test
+    public void testBatchReplicaStatusPartialWalFailure() throws Exception {
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        LocalMetastore metastore = stateMgr.getLocalMetastore();
+        LocalTablet tablet = addReplicaStatusTestTablet(metastore);
+        Replica first = tablet.getReplicaByBackendId(BACKEND_ID);
+        Replica unchanged = addReplicaStatusTestReplica(tablet, 1);
+        Replica failed = addReplicaStatusTestReplica(tablet, 2);
+        Replica unattempted = addReplicaStatusTestReplica(tablet, 3);
+        first.setBadForce(true);
+        failed.setBadForce(true);
+        unattempted.setBadForce(true);
+        AdminSetReplicaStatusStmt stmt = batchReplicaStatus(ReplicaStatus.OK,
+                new ReplicaTarget(TABLET_ID, first.getBackendId()), new ReplicaTarget(TABLET_ID, unchanged.getBackendId()),
+                new ReplicaTarget(TABLET_ID, failed.getBackendId()), new ReplicaTarget(TABLET_ID, unattempted.getBackendId()));
+        EditLog originalEditLog = stateMgr.getEditLog();
+        EditLog editLog = spy(originalEditLog);
+        doCallRealMethod().doThrow(new RuntimeException("EditLog write failed"))
+                .when(editLog).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+        stateMgr.setEditLog(editLog);
+        try {
+            SemanticException failure = Assertions.assertThrows(SemanticException.class,
+                    () -> metastore.setReplicaStatusBatch(stmt));
+            Assertions.assertTrue(failure.getMessage().contains("stopped at target 3"), failure.getMessage());
+            Assertions.assertTrue(failure.getMessage().contains("1 updated, 1 unchanged"), failure.getMessage());
+            Assertions.assertTrue(failure.getMessage().contains("1 unattempted"), failure.getMessage());
+            Assertions.assertFalse(first.isBad());
+            Assertions.assertFalse(unchanged.isBad());
+            Assertions.assertTrue(failed.isBad());
+            Assertions.assertTrue(unattempted.isBad());
+        } finally {
+            stateMgr.setEditLog(originalEditLog);
+        }
+        SetReplicaStatusOperationLog firstLog = (SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS);
+        Assertions.assertEquals(Long.valueOf(first.getId()), firstLog.getReplicaId());
+        Assertions.assertEquals(ReplicaStatus.OK, firstLog.getReplicaStatus());
+        Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(2, 2), metastore.setReplicaStatusBatch(stmt));
+        Assertions.assertFalse(failed.isBad());
+        Assertions.assertFalse(unattempted.isBad());
+    }
+
+    @Test
+    public void testBatchReplicaStatusRejectsTransientReplicaBeforeAddWal() throws Exception {
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        LocalMetastore metastore = stateMgr.getLocalMetastore();
+        LocalTablet tablet = addReplicaStatusTestTablet(metastore);
+        Replica first = tablet.getReplicaByBackendId(BACKEND_ID);
+        Replica clone = addReplicaStatusTestReplica(tablet, 1);
+        addReplicaStatusTestReplica(tablet, 2);
+        ReplicaTarget cloneTarget = new ReplicaTarget(TABLET_ID, clone.getBackendId());
+        first.setBadForce(true);
+        var mixed = batchReplicaStatus(ReplicaStatus.OK, new ReplicaTarget(TABLET_ID, BACKEND_ID), cloneTarget);
+        EditLog originalEditLog = stateMgr.getEditLog();
+        EditLog editLog = spy(originalEditLog);
+        stateMgr.setEditLog(editLog);
+        try {
+            for (Replica.ReplicaState state : List.of(Replica.ReplicaState.CLONE, Replica.ReplicaState.RECOVER,
+                    Replica.ReplicaState.ALTER, Replica.ReplicaState.DECOMMISSION)) {
+                clone.setState(state);
+                SemanticException failure = Assertions.assertThrows(SemanticException.class,
+                        () -> metastore.setReplicaStatusBatch(mixed));
+                Assertions.assertTrue(failure.getMessage().contains(state + ". Batch updates require NORMAL replicas"));
+                Assertions.assertTrue(first.isBad());
+                Assertions.assertFalse(clone.isBad());
+            }
+            verify(editLog, times(0)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+        } finally {
+            stateMgr.setEditLog(originalEditLog);
+        }
+
+        clone.setState(Replica.ReplicaState.CLONE);
+        ReplicaPersistInfo add = ReplicaPersistInfo.createForClone(DB_ID, TABLE_ID, PHYSICAL_PARTITION_ID,
+                INDEX_ID, TABLET_ID, clone.getBackendId(), clone.getId(), 2, 0, 0, 0, -1, 2, 0);
+        // Model the scheduler's ADD WAL callback under the table write lock.
+        try (AutoCloseableLock ignored = new AutoCloseableLock(DB_ID, TABLE_ID, LockType.WRITE)) {
+            originalEditLog.logAddReplica(add, wal -> clone.setState(Replica.ReplicaState.NORMAL));
+        }
+        Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(1, 0),
+                metastore.setReplicaStatusBatch(batchReplicaStatus(ReplicaStatus.BAD, cloneTarget)));
+        Assertions.assertTrue(clone.isBad());
+
+        // The replay side never saw the in-memory CLONE. It receives ADD before status.
+        tablet.deleteReplica(clone);
+        metastore.replayAddReplica((ReplicaPersistInfo) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_ADD_REPLICA_V2));
+        Replica replayed = tablet.getReplicaByBackendId(clone.getBackendId());
+        Assertions.assertEquals(clone.getId(), replayed.getId());
+        Assertions.assertFalse(replayed.isBad());
+        metastore.replaySetReplicaStatus((SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS));
+        Assertions.assertTrue(replayed.isBad());
+    }
+
+    @Test
+    public void testBatchReplicaStatusWaitsForRestorePublicationWal() throws Exception {
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        LocalMetastore metastore = stateMgr.getLocalMetastore();
+        Database db = metastore.getDb(DB_ID);
+        OlapTable existing = createRangePartitionedOlapTable(TABLE_ID + 100, "existing_restore");
+        existing.dropPartitionAndReserveTablet("p1");
+        db.registerTableUnlocked(existing);
+        OlapTable existingBackup = createRangePartitionedOlapTable(TABLE_ID + 101, existing.getName());
+        OlapTable newBackup = createRangePartitionedOlapTable(TABLE_ID + 102, "new_restore");
+        LocalTablet normal = addReplicaStatusTestTablet(metastore);
+        Replica normalReplica = normal.getReplicaByBackendId(BACKEND_ID);
+        normalReplica.setBadForce(true);
+
+        List<Table> backupTables = List.of(existingBackup, newBackup);
+        BackupJobInfo info = BackupJobInfo.fromCatalog(System.currentTimeMillis(), "restore_status", DB_NAME, DB_ID,
+                backupTables, Map.of());
+        RestoreJob restore = new RestoreJob("restore_status", "2026-01-01 00:00:00", DB_ID, DB_NAME, info,
+                true, 1, 60_000, stateMgr, 1, new BackupMeta(backupTables), new MvRestoreContext()) {
+            // Leave BE I/O out of this FE test while running the actual metadata publication and WAL transitions.
+            @Override
+            protected void sendCreateReplicaTasks() {
+            }
+
+            @Override
+            protected void prepareAndSendSnapshotTasks(Database database) {
+            }
+        };
+        restore.setRepo(mock(Repository.class));
+        MetricRepo.init();
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+        restore.run();
+        Assertions.assertTrue(restore.getStatus().ok(), restore.getStatus().toString());
+        Assertions.assertEquals(RestoreJobState.SNAPSHOTING, restore.getState());
+
+        OlapTable published = (OlapTable) db.getTable("new_restore");
+        List<OlapTable> restored = List.of(existing, published);
+        List<ReplicaTarget> targets = new ArrayList<>();
+        EditLog originalEditLog = stateMgr.getEditLog();
+        EditLog editLog = spy(originalEditLog);
+        stateMgr.setEditLog(editLog);
+        try {
+            for (OlapTable table : restored) {
+                LocalTablet tablet = restoredReplicaStatusTablet(table);
+                Replica replica = tablet.getImmutableReplicas().get(0);
+                Assertions.assertEquals(Replica.ReplicaState.NORMAL, replica.getState());
+                Assertions.assertEquals(OlapTable.OlapTableState.RESTORE, table.getState());
+                ReplicaTarget target = new ReplicaTarget(tablet.getId(), replica.getBackendId());
+                targets.add(target);
+                // Give both targets a change to apply if the restore preflight is bypassed.
+                replica.setBadForce(true);
+                var mixed = batchReplicaStatus(ReplicaStatus.OK, new ReplicaTarget(TABLET_ID, BACKEND_ID), target);
+                for (OlapTable.OlapTableState state : List.of(OlapTable.OlapTableState.RESTORE,
+                        OlapTable.OlapTableState.RESTORE_WITH_LOAD)) {
+                    try (AutoCloseableLock ignored = new AutoCloseableLock(DB_ID, table.getId(), LockType.WRITE)) {
+                        table.setState(state);
+                    }
+                    SemanticException failure = Assertions.assertThrows(SemanticException.class,
+                            () -> metastore.setReplicaStatusBatch(mixed));
+                    Assertions.assertTrue(failure.getMessage().contains("is being restored (" + state + ")"));
+                    Assertions.assertTrue(normalReplica.isBad());
+                    Assertions.assertTrue(replica.isBad());
+                }
+                replica.setBadForce(false);
+            }
+            verify(editLog, times(0)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+        } finally {
+            stateMgr.setEditLog(originalEditLog);
+        }
+        Exception beforeDownload = Assertions.assertThrows(Exception.class, () -> UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_RESTORE_JOB_V2));
+        Assertions.assertTrue(beforeDownload.getMessage().contains("queue is empty"));
+        Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(1, 0), metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.OK, new ReplicaTarget(TABLET_ID, BACKEND_ID))));
+
+        restore.run();
+        Assertions.assertEquals(RestoreJobState.DOWNLOAD, restore.getState());
+        RestoreJob download = (RestoreJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_RESTORE_JOB_V2);
+        Assertions.assertEquals(RestoreJobState.DOWNLOAD, download.getState());
+        // The guard remains conservative even after DOWNLOAD has made publication durable.
+        Assertions.assertThrows(SemanticException.class, () -> metastore.setReplicaStatusBatch(
+                batchReplicaStatus(ReplicaStatus.OK, targets.get(0))));
+        for (RestoreJobState state : List.of(RestoreJobState.DOWNLOADING, RestoreJobState.COMMIT,
+                RestoreJobState.COMMITTING, RestoreJobState.FINISHED)) {
+            restore.run();
+            Assertions.assertTrue(restore.getStatus().ok(), restore.getStatus().toString());
+            Assertions.assertEquals(state, restore.getState());
+        }
+        RestoreJob commit = (RestoreJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_RESTORE_JOB_V2);
+        Assertions.assertEquals(RestoreJobState.COMMIT, commit.getState());
+        RestoreJob finished = (RestoreJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_RESTORE_JOB_V2);
+        Assertions.assertEquals(RestoreJobState.FINISHED, finished.getState());
+
+        List<SetReplicaStatusOperationLog> statusLogs = new ArrayList<>();
+        for (int i = 0; i < targets.size(); i++) {
+            OlapTable table = restored.get(i);
+            ReplicaTarget target = targets.get(i);
+            Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+            // Use the legacy entry point to prepare a bad flag on this single-replica fixture.
+            var legacy = (AdminSetReplicaStatusStmt) SqlParser.parse("ADMIN SET REPLICA STATUS PROPERTIES "
+                    + "('tablet_id'='" + target.tabletId() + "', 'backend_id'='" + target.backendId()
+                    + "', 'status'='BAD')", 0).get(0);
+            AdminStmtAnalyzer.analyze(legacy, UtFrameUtils.createDefaultCtx());
+            metastore.setReplicaStatus(legacy);
+            Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(1, 0),
+                    metastore.setReplicaStatusBatch(batchReplicaStatus(ReplicaStatus.OK, target)));
+            Assertions.assertFalse(restoredReplicaStatusTablet(table).getReplicaByBackendId(target.backendId()).isBad());
+            for (int j = 0; j < 2; j++) {
+                statusLogs.add((SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
+                        .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS));
+            }
+        }
+
+        // Recreate the replay side's catalog before either target was published.
+        db.dropTable(published.getId());
+        existing.dropPartitionAndReserveTablet("p1");
+        TabletInvertedIndex index = stateMgr.getTabletInvertedIndex();
+        targets.forEach(target -> index.deleteTablet(target.tabletId()));
+        download.setGlobalStateMgr(stateMgr);
+        download.replayRun();
+        finished.setGlobalStateMgr(stateMgr);
+        finished.replayRun();
+        for (int i = 0; i < targets.size(); i++) {
+            ReplicaTarget target = targets.get(i);
+            Replica replica = index.getReplica(target.tabletId(), target.backendId());
+            metastore.replaySetReplicaStatus(statusLogs.get(2 * i));
+            Assertions.assertTrue(replica.isBad());
+            metastore.replaySetReplicaStatus(statusLogs.get(2 * i + 1));
+            Assertions.assertFalse(replica.isBad());
+            Assertions.assertEquals(Long.valueOf(replica.getId()), statusLogs.get(2 * i + 1).getReplicaId());
+            index.deleteTablet(target.tabletId());
+        }
+    }
+
+    private static LocalTablet restoredReplicaStatusTablet(OlapTable table) {
+        return (LocalTablet) table.getPartition("p1").getDefaultPhysicalPartition()
+                .getLatestIndex(table.getBaseIndexMetaId()).getTablets().get(0);
+    }
+
+    @Test
+    public void testBatchReplicaStatusStopsBeforeNextWal() throws Exception {
+        for (boolean timeout : List.of(false, true)) {
+            GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+            LocalMetastore metastore = stateMgr.getLocalMetastore();
+            LocalTablet tablet = addReplicaStatusTestTablet(metastore);
+            Replica first = tablet.getReplicaByBackendId(BACKEND_ID);
+            Replica second = addReplicaStatusTestReplica(tablet, 1);
+            first.setBadForce(true);
+            second.setBadForce(true);
+            var stmt = batchReplicaStatus(ReplicaStatus.OK, new ReplicaTarget(TABLET_ID, BACKEND_ID),
+                    new ReplicaTarget(TABLET_ID, second.getBackendId()));
+            ConnectContext context = mock(ConnectContext.class);
+            when(context.getExecTimeout()).thenReturn(30);
+            when(context.getStartTime()).thenReturn(timeout ? System.currentTimeMillis() - 31_000 : 0L);
+            EditLog originalEditLog = stateMgr.getEditLog();
+            EditLog editLog = spy(originalEditLog);
+            stateMgr.setEditLog(editLog);
+            try {
+                if (!timeout) {
+                    // Simulate cancellation while a submitted target is finishing its WAL operation.
+                    doAnswer(invocation -> {
+                        Object result = invocation.callRealMethod();
+                        when(context.isStatementCancelled()).thenReturn(true);
+                        return result;
+                    }).when(editLog).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+                }
+                SemanticException failure = Assertions.assertThrows(SemanticException.class,
+                        () -> metastore.setReplicaStatusBatch(stmt, context));
+                if (timeout) {
+                    Assertions.assertTrue(failure.getMessage().contains("timed out"));
+                    Assertions.assertTrue(failure.getMessage().contains("0 updated, 0 unchanged, 2 unattempted"));
+                } else {
+                    Assertions.assertTrue(failure.getMessage().contains("was cancelled"));
+                    Assertions.assertTrue(failure.getMessage().contains("1 updated, 0 unchanged, 1 unattempted"));
+                    SetReplicaStatusOperationLog record = (SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
+                            .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS);
+                    Assertions.assertEquals(Long.valueOf(first.getId()), record.getReplicaId());
+                }
+                verify(editLog, times(timeout ? 0 : 1)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+                Assertions.assertEquals(timeout, first.isBad());
+                Assertions.assertTrue(second.isBad());
+            } finally {
+                stateMgr.setEditLog(originalEditLog);
+                metastore.getDb(DB_ID).dropTable(TABLE_ID);
+            }
+        }
+    }
+
+    @Test
+    public void testReplicaStatusLockTimeoutReleasesEarlierTables() throws Exception {
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        LocalMetastore metastore = stateMgr.getLocalMetastore();
+        LocalTablet firstTablet = addReplicaStatusTestTablet(metastore);
+        Replica first = firstTablet.getReplicaByBackendId(BACKEND_ID);
+        long otherDb = DB_ID + 1000;
+        long otherTable = TABLE_ID + 1000;
+        long otherTablet = TABLET_ID + 1000;
+        metastore.unprotectCreateDb(new Database(otherDb, DB_NAME + "_other"));
+        Replica second = new Replica(REPLICA_ID + 1000, BACKEND_ID, Replica.ReplicaState.NORMAL, 2, 0);
+        LocalTablet tablet = new LocalTablet(otherTablet);
+        stateMgr.getTabletInvertedIndex().addTablet(otherTablet,
+                new TabletMeta(otherDb, otherTable, PHYSICAL_PARTITION_ID, INDEX_ID, TStorageMedium.HDD));
+        tablet.addReplica(second);
+        first.setBadForce(true);
+        second.setBadForce(true);
+        var batch = batchReplicaStatus(ReplicaStatus.OK, new ReplicaTarget(TABLET_ID, BACKEND_ID),
+                new ReplicaTarget(otherTablet, BACKEND_ID));
+        String sql = "ADMIN SET REPLICA STATUS PROPERTIES ('tablet_id' = '" + otherTablet
+                + "', 'backend_id' = '" + BACKEND_ID + "', 'status' = 'OK')";
+        var legacy = (AdminSetReplicaStatusStmt) SqlParser.parse(sql, 0).get(0);
+        AdminStmtAnalyzer.analyze(legacy, UtFrameUtils.createDefaultCtx());
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        EditLog originalEditLog = stateMgr.getEditLog();
+        EditLog editLog = spy(originalEditLog);
+        long previousTimeout = Config.catalog_try_lock_timeout_ms;
+        Config.catalog_try_lock_timeout_ms = 100;
+        stateMgr.setEditLog(editLog);
+        try {
+            var blocker = executor.submit(() -> {
+                try (AutoCloseableLock ignored = new AutoCloseableLock(otherDb, otherTable, LockType.WRITE)) {
+                    locked.countDown();
+                    Assertions.assertTrue(release.await(5, TimeUnit.SECONDS));
+                }
+                var probe = new Locker();
+                Assertions.assertTrue(probe.tryLockDatabase(DB_ID, LockType.WRITE, 100, TimeUnit.MILLISECONDS));
+                probe.unLockDatabase(DB_ID, LockType.WRITE);
+                assertReplicaStatusLock(TABLE_ID, LockType.WRITE, true);
+                return null;
+            });
+            Assertions.assertTrue(locked.await(5, TimeUnit.SECONDS));
+            for (Runnable action : List.<Runnable>of(() -> metastore.setReplicaStatusBatch(batch),
+                    () -> metastore.setReplicaStatus(legacy))) {
+                ErrorReportException error = Assertions.assertThrows(ErrorReportException.class, action::run);
+                Assertions.assertEquals(ErrorCode.ERR_LOCK_ERROR, error.getErrorCode());
+                Assertions.assertTrue(error.getMessage().contains("Timed out"));
+            }
+            Assertions.assertTrue(first.isBad());
+            Assertions.assertTrue(second.isBad());
+            verify(editLog, times(0)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+            release.countDown();
+            blocker.get(5, TimeUnit.SECONDS);
+            metastore.setReplicaStatus(legacy);
+            Assertions.assertFalse(second.isBad());
+            SetReplicaStatusOperationLog record = (SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
+                    .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS);
+            Assertions.assertNull(record.getReplicaId());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            stateMgr.setEditLog(originalEditLog);
+            Config.catalog_try_lock_timeout_ms = previousTimeout;
+            stateMgr.getTabletInvertedIndex().deleteTablet(otherTablet);
+        }
+    }
+
+    @Test
+    public void testBatchReplicaStatusLoadAndLimit() throws Exception {
+        for (int size : List.of(1, 100, 101, 1000)) {
+            exerciseReplicaStatusBatch(size, 1);
+            if (size > 1) {
+                exerciseReplicaStatusBatch(size, 10);
+            }
+        }
+    }
+
+    private void exerciseReplicaStatusBatch(int size, int tableCount) throws Exception {
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        LocalMetastore metastore = stateMgr.getLocalMetastore();
+        Database db = metastore.getDb(DB_ID);
+        TabletInvertedIndex invertedIndex = stateMgr.getTabletInvertedIndex();
+        List<Long> tableIds = new ArrayList<>();
+        List<MaterializedIndex> indexes = new ArrayList<>();
+        long fixtureId = 100000L + size * 2000L + tableCount * 10000L;
+        for (int i = 0; i < tableCount; i++) {
+            long tableId = fixtureId + i;
+            OlapTable table = createOlapTable(tableId, TABLE_NAME + tableId);
+            db.registerTableUnlocked(table);
+            tableIds.add(tableId);
+            indexes.add(table.getPhysicalPartition(PHYSICAL_PARTITION_ID).getIndex(INDEX_ID));
+        }
+
+        List<ReplicaTarget> targets = new ArrayList<>();
+        List<Replica> replicas = new ArrayList<>();
+        for (int i = 0; i < size; i++) {
+            long tabletId = fixtureId + 100 + i;
+            LocalTablet tablet = new LocalTablet(tabletId);
+            long tableId = tableIds.get(i % tableCount);
+            TabletMeta meta = new TabletMeta(DB_ID, tableId, PHYSICAL_PARTITION_ID, INDEX_ID, TStorageMedium.HDD);
+            indexes.get(i % tableCount).addTablet(tablet, meta);
+            Replica replica = new Replica(tabletId + 1000, BACKEND_ID, Replica.ReplicaState.NORMAL, 2, 0);
+            replica.setBadForce(true);
+            tablet.addReplica(replica);
+            replicas.add(replica);
+            targets.add(new ReplicaTarget(tabletId, BACKEND_ID));
+        }
+        String sql = "ADMIN SET REPLICA STATUS FOR REPLICAS ("
+                + targets.stream().map(ReplicaTarget::toString).collect(Collectors.joining(", ")) + ") TO OK";
+        EditLog originalEditLog = stateMgr.getEditLog();
+        EditLog editLog = spy(originalEditLog);
+        ExecutorService contender = Executors.newSingleThreadExecutor();
+        stateMgr.setEditLog(editLog);
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+        try {
+            if (size > AdminSetReplicaStatusStmt.MAX_BATCH_SIZE) {
+                Assertions.assertThrows(ParsingException.class, () -> SqlParser.parse(sql, 0));
+                var oversized = new AdminSetReplicaStatusStmt(targets, ReplicaStatus.OK, NodePosition.ZERO);
+                Assertions.assertThrows(SemanticException.class,
+                        () -> AdminStmtAnalyzer.analyze(oversized, UtFrameUtils.createDefaultCtx()));
+                verify(editLog, times(0)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+                Assertions.assertTrue(replicas.stream().allMatch(Replica::isBad));
+                System.out.printf("Replica status load: %d targets across %d tables rejected, 0 WAL writes%n",
+                        size, tableCount);
+                return;
+            }
+
+            AtomicInteger walCalls = new AtomicInteger();
+            doAnswer(invocation -> {
+                if (walCalls.getAndIncrement() == 0) {
+                    contender.submit(() -> {
+                        assertReplicaStatusLock(tableIds.get(0), LockType.READ, false);
+                        assertReplicaStatusLock(tableIds.get(tableIds.size() - 1), LockType.WRITE, false);
+                    }).get(5, TimeUnit.SECONDS);
+                }
+                return invocation.callRealMethod();
+            }).when(editLog).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+            var stmt = (AdminSetReplicaStatusStmt) SqlParser.parse(sql, 0).get(0);
+            AdminStmtAnalyzer.analyze(stmt, UtFrameUtils.createDefaultCtx());
+            long start = System.nanoTime();
+            Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(size, 0),
+                    metastore.setReplicaStatusBatch(stmt));
+            long elapsedMicros = TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - start);
+            contender.submit(() -> {
+                assertReplicaStatusLock(tableIds.get(0), LockType.READ, true);
+                assertReplicaStatusLock(tableIds.get(tableIds.size() - 1), LockType.WRITE, true);
+            }).get(5, TimeUnit.SECONDS);
+            Assertions.assertEquals(new LocalMetastore.ReplicaStatusBatchResult(0, size),
+                    metastore.setReplicaStatusBatch(stmt));
+            verify(editLog, times(size)).logSetReplicaStatus(any(SetReplicaStatusOperationLog.class), any());
+
+            for (int i = 0; i < size; i++) {
+                Replica replica = replicas.get(i);
+                Assertions.assertFalse(replica.isBad());
+                SetReplicaStatusOperationLog record = (SetReplicaStatusOperationLog) UtFrameUtils.PseudoJournalReplayer
+                        .replayNextJournal(OperationType.OP_SET_REPLICA_STATUS);
+                Assertions.assertEquals(targets.get(i).tabletId(), record.getTabletId());
+                Assertions.assertEquals(Long.valueOf(replica.getId()), record.getReplicaId());
+                replica.setBadForce(true);
+                metastore.replaySetReplicaStatus(record);
+                Assertions.assertFalse(replica.isBad());
+            }
+            System.out.printf("Replica status load: %d changes across %d tables, %d WAL writes, %d us including lock probes%n",
+                    size, tableCount, walCalls.get(), elapsedMicros);
+        } finally {
+            stateMgr.setEditLog(originalEditLog);
+            contender.shutdownNow();
+            targets.forEach(target -> invertedIndex.deleteTablet(target.tabletId()));
+        }
+    }
+
+    private static void assertReplicaStatusLock(long tableId, LockType lockType, boolean expected) {
+        Locker locker = new Locker();
+        boolean acquired = locker.tryLockTableWithIntensiveDbLock(DB_ID, tableId, lockType, 20, TimeUnit.MILLISECONDS);
+        if (acquired) {
+            locker.unLockTableWithIntensiveDbLock(DB_ID, tableId, lockType);
+        }
+        Assertions.assertEquals(expected, acquired, "Concurrent " + lockType + " lock for table " + tableId);
+    }
+
+    private static LocalTablet addReplicaStatusTestTablet(LocalMetastore metastore) {
+        OlapTable table = createOlapTable(TABLE_ID, TABLE_NAME);
+        metastore.getDb(DB_ID).registerTableUnlocked(table);
+        PhysicalPartition partition = table.getPhysicalPartition(PHYSICAL_PARTITION_ID);
+        LocalTablet tablet = (LocalTablet) partition.getIndex(INDEX_ID).getTablet(TABLET_ID);
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        invertedIndex.deleteTablet(TABLET_ID);
+        invertedIndex.addTablet(TABLET_ID, new TabletMeta(DB_ID, TABLE_ID, PHYSICAL_PARTITION_ID, INDEX_ID, TStorageMedium.HDD));
+        invertedIndex.addReplica(TABLET_ID, tablet.getReplicaByBackendId(BACKEND_ID));
+        return tablet;
+    }
+
+    private static Replica addReplicaStatusTestReplica(LocalTablet tablet, int offset) {
+        long backendId = BACKEND_ID + offset;
+        GlobalStateMgr stateMgr = GlobalStateMgr.getCurrentState();
+        Backend backend = new Backend(backendId, "127.0.0.1", 9050 + offset);
+        backend.setAlive(true);
+        stateMgr.getNodeMgr().getClusterInfo().addBackend(backend);
+        Replica replica = new Replica(REPLICA_ID + offset, backendId, Replica.ReplicaState.NORMAL, 2, 0);
+        tablet.addReplica(replica, false);
+        stateMgr.getTabletInvertedIndex().addReplica(TABLET_ID, replica);
+        return replica;
+    }
+
+    private static AdminSetReplicaStatusStmt batchReplicaStatus(ReplicaStatus status, ReplicaTarget... targets) {
+        AdminSetReplicaStatusStmt stmt = new AdminSetReplicaStatusStmt(List.of(targets), status, NodePosition.ZERO);
+        AdminStmtAnalyzer.analyze(stmt, UtFrameUtils.createDefaultCtx());
+        return stmt;
     }
 
     // Test setPartitionVersion

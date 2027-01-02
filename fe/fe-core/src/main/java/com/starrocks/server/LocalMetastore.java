@@ -197,6 +197,7 @@ import com.starrocks.persist.proto.TableEntryPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.ShowResultSet;
+import com.starrocks.qe.scheduler.DefaultWorkerProvider;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.ExecuteOption;
 import com.starrocks.scheduler.Task;
@@ -210,6 +211,7 @@ import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.AdminCheckTabletsStmt;
 import com.starrocks.sql.ast.AdminSetPartitionVersionStmt;
 import com.starrocks.sql.ast.AdminSetReplicaStatusStmt;
+import com.starrocks.sql.ast.AdminSetReplicaStatusStmt.ReplicaTarget;
 import com.starrocks.sql.ast.AlterDatabaseQuotaStmt;
 import com.starrocks.sql.ast.AlterDatabaseQuotaStmt.QuotaType;
 import com.starrocks.sql.ast.AlterDatabaseRenameStatement;
@@ -305,6 +307,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -5988,6 +5991,181 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         }
     }
 
+    public record ReplicaStatusBatchResult(int updated, int unchanged) {
+    }
+
+    private record ReplicaStatusTarget(ReplicaTarget target, TabletMeta meta, Replica replica) {
+    }
+
+    public ReplicaStatusBatchResult setReplicaStatusBatch(AdminSetReplicaStatusStmt stmt) {
+        return setReplicaStatusBatch(stmt, null);
+    }
+
+    public ReplicaStatusBatchResult setReplicaStatusBatch(AdminSetReplicaStatusStmt stmt, ConnectContext context) {
+        long statementDeadlineMs = replicaStatusStatementDeadlineMs(context);
+        long lockDeadlineNs = replicaStatusLockDeadlineNs(statementDeadlineMs);
+        TabletInvertedIndex invertedIndex = stateMgr.getTabletInvertedIndex();
+        List<ReplicaStatusTarget> targets = new ArrayList<>();
+        Map<Long, Set<Long>> tablesByDb = new TreeMap<>();
+        Map<Long, List<ReplicaStatusTarget>> targetsByTablet = new LinkedHashMap<>();
+        for (ReplicaTarget target : stmt.getReplicaTargets()) {
+            TabletMeta meta = invertedIndex.getTabletMeta(target.tabletId());
+            Replica replica = invertedIndex.getReplica(target.tabletId(), target.backendId());
+            if (meta == null || meta.isLakeTablet() || replica == null) {
+                throw new SemanticException("Replica target %s does not identify a local replica. No targets were processed",
+                        target);
+            }
+            ReplicaStatusTarget resolved = new ReplicaStatusTarget(target, meta, replica);
+            targets.add(resolved);
+            tablesByDb.computeIfAbsent(meta.getDbId(), ignored -> new HashSet<>()).add(meta.getTableId());
+            targetsByTablet.computeIfAbsent(target.tabletId(), ignored -> new ArrayList<>()).add(resolved);
+        }
+
+        // Lock databases and their tables in a stable order and retain the locks through the WAL callbacks.
+        List<Map.Entry<Long, List<Long>>> locks = new ArrayList<>();
+        Locker locker = new Locker();
+        boolean bad = stmt.getStatus() == ReplicaStatus.BAD;
+        try {
+            for (var entry : tablesByDb.entrySet()) {
+                checkReplicaStatusBatchCancellation(context, statementDeadlineMs, 0, 0, targets.size());
+                List<Long> tableIds = List.copyOf(entry.getValue());
+                boolean acquired = System.nanoTime() - lockDeadlineNs < 0
+                        && locker.tryLockTablesWithIntensiveDbLockUntil(entry.getKey(), tableIds, LockType.WRITE,
+                        lockDeadlineNs);
+                if (acquired) {
+                    locks.add(Map.entry(entry.getKey(), tableIds));
+                }
+                if (!acquired || System.nanoTime() - lockDeadlineNs >= 0) {
+                    checkReplicaStatusBatchCancellation(context, statementDeadlineMs, 0, 0, targets.size());
+                    throw ErrorReportException.report(ErrorCode.ERR_LOCK_ERROR,
+                            "Timed out acquiring replica status batch table locks. No targets were processed");
+                }
+            }
+            for (List<ReplicaStatusTarget> tabletTargets : targetsByTablet.values()) {
+                validateReplicaStatusTargets(invertedIndex, tabletTargets, bad);
+            }
+
+            int updated = 0;
+            int unchanged = 0;
+            for (int i = 0; i < targets.size(); i++) {
+                ReplicaStatusTarget target = targets.get(i);
+                checkReplicaStatusBatchCancellation(context, statementDeadlineMs, updated, unchanged, targets.size() - i);
+                if (target.replica().isBad() == bad) {
+                    unchanged++;
+                    continue;
+                }
+                try {
+                    logReplicaStatus(target.target().tabletId(), target.replica(), stmt.getStatus(), true);
+                } catch (RuntimeException e) {
+                    throw new SemanticException(String.format(
+                            "Replica status batch stopped at target %d %s. %d updated, %d unchanged before failure, "
+                                    + "%d unattempted. Verify the failed target before retrying",
+                            i + 1, target.target(), updated, unchanged, targets.size() - i - 1), e);
+                }
+                updated++;
+                try {
+                    scheduleReplicaStatusRepair(target.meta());
+                } catch (RuntimeException e) {
+                    throw new SemanticException(String.format(
+                            "Replica status batch stopped after target %d %s was updated but repair scheduling failed. "
+                                    + "%d updated, %d unchanged, %d unattempted",
+                            i + 1, target.target(), updated, unchanged, targets.size() - i - 1), e);
+                }
+            }
+            return new ReplicaStatusBatchResult(updated, unchanged);
+        } finally {
+            for (int i = locks.size() - 1; i >= 0; i--) {
+                var lock = locks.get(i);
+                locker.unLockTablesWithIntensiveDbLock(lock.getKey(), lock.getValue(), LockType.WRITE);
+            }
+        }
+    }
+
+    private static long replicaStatusStatementDeadlineMs(ConnectContext context) {
+        if (context == null) {
+            return Long.MAX_VALUE;
+        }
+        long startTimeMs = context.getStartTime();
+        long timeoutMs = TimeUnit.SECONDS.toMillis(context.getExecTimeout());
+        return startTimeMs > 0 && timeoutMs > 0 ? startTimeMs + timeoutMs : Long.MAX_VALUE;
+    }
+
+    private static long replicaStatusLockDeadlineNs(long statementDeadlineMs) {
+        long budgetMs = Math.min(Config.catalog_try_lock_timeout_ms, statementDeadlineMs - System.currentTimeMillis());
+        return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1, budgetMs));
+    }
+
+    private static void checkReplicaStatusBatchCancellation(ConnectContext context, long deadlineMs,
+                                                           int updated, int unchanged, int unattempted) {
+        boolean cancelled = Thread.currentThread().isInterrupted() || (context != null && context.isStatementCancelled());
+        boolean timedOut = System.currentTimeMillis() >= deadlineMs;
+        if (cancelled || timedOut) {
+            throw new SemanticException("Replica status batch %s before the next target. "
+                    + "%d updated, %d unchanged, %d unattempted",
+                    timedOut ? "timed out" : "was cancelled", updated, unchanged, unattempted);
+        }
+    }
+
+    private void validateReplicaStatusTargets(TabletInvertedIndex invertedIndex, List<ReplicaStatusTarget> targets,
+                                              boolean bad) {
+        ReplicaStatusTarget first = targets.get(0);
+        long tabletId = first.target().tabletId();
+        TabletMeta meta = first.meta();
+        Table table = getTable(meta.getDbId(), meta.getTableId());
+        if (!(table instanceof OlapTable olapTable)) {
+            throw new SemanticException("Table for local tablet %d no longer exists. No targets were processed", tabletId);
+        }
+        // Restore publishes NORMAL replicas before the DOWNLOAD journal entry can reconstruct them.
+        // The table stays in a restore state through publication and until completion or rollback under DB WRITE.
+        OlapTable.OlapTableState tableState = olapTable.getState();
+        if (tableState == OlapTable.OlapTableState.RESTORE || tableState == OlapTable.OlapTableState.RESTORE_WITH_LOAD) {
+            throw new SemanticException("Table for local tablet %d is being restored (%s). No targets were processed",
+                    tabletId, tableState);
+        }
+        PhysicalPartition partition = olapTable.getPhysicalPartition(meta.getPhysicalPartitionId());
+        MaterializedIndex index = partition == null ? null : partition.getIndex(meta.getIndexId());
+        if (index == null || !(index.getTablet(tabletId) instanceof LocalTablet tablet)) {
+            throw new SemanticException("Local tablet %d no longer exists. No targets were processed", tabletId);
+        }
+
+        Set<Long> targetBackends = new HashSet<>();
+        var clusterInfo = stateMgr.getNodeMgr().getClusterInfo();
+        for (ReplicaStatusTarget target : targets) {
+            long backendId = target.target().backendId();
+            if (target.meta() != meta || invertedIndex.getTabletMeta(tabletId) != meta
+                    || invertedIndex.getReplica(tabletId, backendId) != target.replica()
+                    || tablet.getReplicaByBackendId(backendId) != target.replica()
+                    || clusterInfo.getBackend(backendId) == null) {
+                throw new SemanticException("Replica target %s no longer identifies a local replica. No targets were processed",
+                        target.target());
+            }
+            // Full clone publishes a CLONE replica in memory before writing ADD. Under this same table
+            // lock the finish path sets it to NORMAL in the ADD WAL callback. Other transitional states
+            // are also outside the batch contract.
+            if (target.replica().getState() != Replica.ReplicaState.NORMAL) {
+                throw new SemanticException("Replica target %s is in state %s. Batch updates require NORMAL replicas. "
+                        + "No targets were processed", target.target(), target.replica().getState());
+            }
+            targetBackends.add(backendId);
+        }
+        if (bad && targets.stream().anyMatch(target -> !target.replica().isBad())) {
+            List<Replica> queryable = new ArrayList<>();
+            int schemaHash = olapTable.getSchemaHashByIndexMetaId(index.getMetaId());
+            tablet.getQueryableReplicas(queryable, null, partition.getVisibleVersion(), -1, schemaHash);
+            for (Replica replica : queryable) {
+                Backend backend = clusterInfo.getBackend(replica.getBackendId());
+                // Protect the leader's default scan scheduling, regardless of the caller's skip_black_list setting.
+                if (backend != null && !targetBackends.contains(backend.getId())
+                        && DefaultWorkerProvider.isWorkerAvailable(backend)) {
+                    return;
+                }
+            }
+            throw new SemanticException("Marking the requested replicas BAD would leave tablet %d without a queryable "
+                    + "replica on an available backend (alive and not blocklisted on the leader). No targets were processed",
+                    tabletId);
+        }
+    }
+
     // Set specified replica's status. If replica does not exist, just ignore it.
     public void setReplicaStatus(AdminSetReplicaStatusStmt stmt) {
         long tabletId = stmt.getTabletId();
@@ -6025,6 +6203,11 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             return;
         }
         Replica replica = pair.first;
+        if (log.getReplicaId() != null && replica.getId() != log.getReplicaId()) {
+            LOG.info("skip replica status replay for replaced replica {} of tablet {} on backend {}",
+                    log.getReplicaId(), tabletId, backendId);
+            return;
+        }
         ReplicaStatus status = log.getReplicaStatus();
         if (status == ReplicaStatus.BAD || status == ReplicaStatus.OK) {
             boolean isToSetBad = (status == ReplicaStatus.BAD);
@@ -6035,25 +6218,48 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
     }
 
     protected void setReplicaStatusInternal(long tabletId, long backendId, ReplicaStatus status) {
-        Pair<Replica, TabletMeta> pair = getReplicaAndMeta(tabletId, backendId);
-        if (pair == null) {
+        Pair<Replica, TabletMeta> snapshot = getReplicaAndMeta(tabletId, backendId);
+        if (snapshot == null) {
             return;
         }
-        Replica replica = pair.first;
-        TabletMeta meta = pair.second;
-        if (status == ReplicaStatus.BAD || status == ReplicaStatus.OK) {
-            boolean isToSetBad = (status == ReplicaStatus.BAD);
-            if (replica.isBad() != isToSetBad) {
-                SetReplicaStatusOperationLog log =
-                        new SetReplicaStatusOperationLog(backendId, tabletId, status);
-                GlobalStateMgr.getCurrentState().getEditLog().logSetReplicaStatus(log, wal -> {
-                    setReplicaBadStatus(replica, tabletId, isToSetBad);
-                });
-                // Put this tablet into urgent table so that it can be repaired ASAP.
-                stateMgr.getTabletChecker().setTabletForUrgentRepair(
-                        meta.getDbId(), meta.getTableId(), meta.getPhysicalPartitionId());
-            }
+        TabletMeta meta = snapshot.second;
+        Locker locker = new Locker();
+        List<Long> tableIds = List.of(meta.getTableId());
+        // Serialize legacy status changes with the batch safety check.
+        long deadlineNs = replicaStatusLockDeadlineNs(Long.MAX_VALUE);
+        if (!locker.tryLockTablesWithIntensiveDbLockUntil(meta.getDbId(), tableIds, LockType.WRITE, deadlineNs)) {
+            throw ErrorReportException.report(ErrorCode.ERR_LOCK_ERROR,
+                    "Timed out acquiring the replica status table lock. No replica was updated");
         }
+        try {
+            Pair<Replica, TabletMeta> pair = getReplicaAndMeta(tabletId, backendId);
+            if (pair == null) {
+                return;
+            }
+            if (pair.second != meta || pair.first != snapshot.first) {
+                throw new SemanticException("Replica target (%d, %d) changed while waiting for the table lock. "
+                        + "No replica was updated", tabletId, backendId);
+            }
+            if ((status == ReplicaStatus.BAD || status == ReplicaStatus.OK)
+                    && pair.first.isBad() != (status == ReplicaStatus.BAD)) {
+                logReplicaStatus(tabletId, pair.first, status, false);
+                scheduleReplicaStatusRepair(meta);
+            }
+        } finally {
+            locker.unLockTablesWithIntensiveDbLock(meta.getDbId(), tableIds, LockType.WRITE);
+        }
+    }
+
+    private void logReplicaStatus(long tabletId, Replica replica, ReplicaStatus status, boolean includeReplicaId) {
+        SetReplicaStatusOperationLog log = new SetReplicaStatusOperationLog(replica.getBackendId(), tabletId, status,
+                includeReplicaId ? replica.getId() : null);
+        GlobalStateMgr.getCurrentState().getEditLog().logSetReplicaStatus(log, wal ->
+                setReplicaBadStatus(replica, tabletId, status == ReplicaStatus.BAD));
+    }
+
+    private void scheduleReplicaStatusRepair(TabletMeta meta) {
+        stateMgr.getTabletChecker().setTabletForUrgentRepair(
+                meta.getDbId(), meta.getTableId(), meta.getPhysicalPartitionId());
     }
 
     public void setPartitionVersion(AdminSetPartitionVersionStmt stmt) {

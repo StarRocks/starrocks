@@ -17,12 +17,10 @@ package com.starrocks.sql.ast;
 
 import com.starrocks.sql.parser.NodePosition;
 
-/*
- *  admin set replicas status properties ("key" = "val", ..);
- *  Required:
- *      "tablet_id" = "10010",
- *      "backend_id" = "10001"
- *      "status" = "bad"/"ok"
+import java.util.List;
+
+/**
+ * Sets replica status through single-replica properties or an explicit batch of replica targets.
  */
 public class AdminSetReplicaStatusStmt extends DdlStmt {
 
@@ -30,14 +28,42 @@ public class AdminSetReplicaStatusStmt extends DdlStmt {
     public static final String BACKEND_ID = "backend_id";
     public static final String STATUS = "status";
 
+    public static final int MAX_BATCH_SIZE = 100;
+
+    public record ReplicaTarget(long tabletId, long backendId) {
+        @Override
+        public String toString() {
+            return "(" + tabletId + ", " + backendId + ")";
+        }
+    }
+
     private final PropertySet properties;
+    private final List<ReplicaTarget> replicaTargets;
+    private final ReplicaStatus batchStatus;
     private long tabletId = -1;
     private long backendId = -1;
-    private ReplicaStatus status;
+    private ReplicaStatus legacyStatus;
 
     public AdminSetReplicaStatusStmt(PropertySet properties, NodePosition pos) {
         super(pos);
         this.properties = properties;
+        this.replicaTargets = null;
+        this.batchStatus = null;
+    }
+
+    public AdminSetReplicaStatusStmt(List<ReplicaTarget> replicaTargets, ReplicaStatus status, NodePosition pos) {
+        super(pos);
+        this.properties = null;
+        this.replicaTargets = List.copyOf(replicaTargets);
+        this.batchStatus = status;
+    }
+
+    public boolean isBatch() {
+        return replicaTargets != null;
+    }
+
+    public List<ReplicaTarget> getReplicaTargets() {
+        return replicaTargets;
     }
 
     public PropertySet getProperties() {
@@ -53,7 +79,7 @@ public class AdminSetReplicaStatusStmt extends DdlStmt {
     }
 
     public ReplicaStatus getStatus() {
-        return status;
+        return isBatch() ? batchStatus : legacyStatus;
     }
 
     public void setTabletId(long tabletId) {
@@ -65,7 +91,7 @@ public class AdminSetReplicaStatusStmt extends DdlStmt {
     }
 
     public void setStatus(ReplicaStatus status) {
-        this.status = status;
+        this.legacyStatus = status;
     }
 
     @Override

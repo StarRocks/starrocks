@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.alter.SystemHandler;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authentication.UserAuthenticationInfo;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.FunctionName;
 import com.starrocks.catalog.FunctionSearchDesc;
@@ -182,6 +183,7 @@ import com.starrocks.statistic.NativeAnalyzeJob;
 import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatsConstants;
+import com.starrocks.type.IntegerType;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -979,6 +981,15 @@ public class DDLStmtExecutor {
         @Override
         public ShowResultSet visitAdminSetReplicaStatusStatement(AdminSetReplicaStatusStmt stmt,
                                                                  ConnectContext context) {
+            if (stmt.isBatch()) {
+                var result = context.getGlobalStateMgr().getLocalMetastore().setReplicaStatusBatch(stmt, context);
+                ShowResultSetMetaData metadata = ShowResultSetMetaData.builder()
+                        .addColumn(new Column("Updated", IntegerType.BIGINT))
+                        .addColumn(new Column("Unchanged", IntegerType.BIGINT))
+                        .build();
+                return new ShowResultSet(metadata, List.of(
+                        List.of(Integer.toString(result.updated()), Integer.toString(result.unchanged()))));
+            }
             ErrorReport.wrapWithRuntimeException(() -> {
                 context.getGlobalStateMgr().getLocalMetastore().setReplicaStatus(stmt);
             });
