@@ -684,6 +684,9 @@ class DecodeContext {
 
         @Override
         public ScalarOperator visitCollectionElement(CollectionElementOperator collectionElementOp, Void context) {
+            if (collectionElementOp.getUsedColumns().isEmpty()) {
+                return collectionElementOp;
+            }
             return collectionElementOp.getChild(0).accept(this, context);
         }
 
@@ -692,7 +695,9 @@ class DecodeContext {
             if (call.getFunction() instanceof AggregateFunction) {
                 return call.getChild(0).accept(this, context);
             }
-            if (isSupportedArrayFunction(call)) {
+            // The input array carries the dict, so the function folds to it. A function over constants only has no
+            // dict: it is a plain constant of the expression around it and must keep its own value and type.
+            if (isSupportedArrayFunction(call) && !call.getUsedColumns().isEmpty()) {
                 return call.getChild(0).accept(this, context);
             }
             return super.visitCall(call, context);
