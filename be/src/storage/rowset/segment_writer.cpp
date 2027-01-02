@@ -39,12 +39,23 @@
 
 #include "column/binary_column.h"
 #include "column/chunk.h"
+#include "column/column_helper.h"
 #include "column/datum_tuple.h"
 #include "column/nullable_column.h"
 #include "column/schema.h"
+<<<<<<< HEAD
 #include "common/config.h"
 #include "common/logging.h" // LOG
 #include "fs/fs.h"          // FileSystem
+=======
+#include "common/config_json_flat_fwd.h"
+#include "common/config_primary_key_fwd.h"
+#include "common/config_rowset_fwd.h"
+#include "common/config_scan_io_fwd.h"
+#include "common/logging.h"            // LOG
+#include "common/system/master_info.h" // get_master_run_mode
+#include "fs/fs.h"                     // FileSystem
+>>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
 #include "gen_cpp/lake_types.pb.h"
 #include "gen_cpp/segment.pb.h"
 #include "storage/index/index_descriptor.h"
@@ -438,12 +449,106 @@ Status SegmentWriter::_write_raw_data(const std::vector<Slice>& slices) {
     return Status::OK();
 }
 
+<<<<<<< HEAD
+=======
+// Sort-key positions only: materializing the whole row allocates tens of GB when a value column holds a huge ARRAY.
+Status SegmentWriter::_append_sort_key_index_entry(const Chunk& chunk, size_t row) {
+    TRY_CATCH_BAD_ALLOC({
+        std::vector<Datum> values(chunk.num_columns());
+        for (uint32_t idx : _sort_column_indexes) {
+            // SeekTuple encodes an out-of-range sort column as NULL; leave the slot unset rather than indexing OOB.
+            if (idx < values.size()) {
+                values[idx] = chunk.get_column_by_index(idx)->get(row);
+            }
+        }
+        SeekTuple tuple(*chunk.schema(), std::move(values));
+        size_t keys = _tablet_schema->num_short_key_columns();
+        RETURN_IF_ERROR(_index_builder->add_item(tuple.short_key_encode(keys, _sort_column_indexes, 0)));
+    });
+    return Status::OK();
+}
+
+// Whether a value of the CHAR column |column|, other than a NULL, takes less than |length| bytes.
+static bool has_unpadded_value(const Column& column, const BinaryColumn& values, size_t length) {
+    const size_t num_rows = column.size();
+    const bool has_null = column.has_null();
+    if (!has_null && config::enable_check_string_lengths) {
+        // The load and the compaction pad their chunks: every value takes |length| bytes, and the total shows it. A
+        // longer value could make up for a shorter one, but the column writer rejects it.
+        return values.get_offset().back() != num_rows * length;
+    }
+    // Any bytes may lie under a NULL, and nothing rejects a longer value without the length check: look at the size of
+    // each value.
+    const uint8_t* nulls =
+            has_null ? down_cast<const NullableColumn&>(column).immutable_null_column_data().data() : nullptr;
+    return values.get_offset().visit_storage([&](const auto& offsets) {
+        bool unpadded = false;
+        for (size_t row = 0; row < num_rows; ++row) {
+            const bool is_null = nulls != nullptr && nulls[row] != 0;
+            unpadded |= !is_null & (offsets[row + 1] - offsets[row] < length);
+        }
+        return unpadded;
+    });
+}
+
+// A segment stores a CHAR value zero-padded to the column's length, and a predicate looks up the padded value in the
+// dictionary, the zone map and the indexes: it never finds a shorter one. The load and the compaction pad their chunks,
+// but values that were read back from a segment or computed by an expression come without the padding. Add it here, on
+// the way every value takes to a segment.
+static Status append_char_column(ColumnWriter* writer, const Column& column, size_t length) {
+    const auto* values = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(&column));
+    if (!has_unpadded_value(column, *values, length)) {
+        return writer->append(column);
+    }
+
+    // Pad in batches: a partial update appends a whole segment as one chunk, and the values of a wide column take far
+    // more memory padded than they do in the chunk. The bytes are bounded as well: without the length check, a value
+    // that is longer than the column is stored as it is. One that takes more than the bound is a batch of its own.
+    constexpr size_t kBatchRows = 4096;
+    const size_t num_rows = column.size();
+    MutableColumnPtr batch = column.clone_empty();
+    size_t batch_bytes = 0;
+    std::string padded;
+    for (size_t row = 0; row < num_rows; ++row) {
+        const bool is_null = column.is_null(row);
+        const Slice value = is_null ? Slice() : values->get_slice(row);
+        if (value.size > length && config::enable_check_string_lengths) {
+            // An expression may return a value that is longer than the column. The column writer checks the lengths
+            // before it writes anything: let it reject the column as it is, and do not copy the value.
+            return writer->append(column);
+        }
+        const size_t bytes = is_null ? 0 : std::max(value.size, length);
+        if (batch->size() == kBatchRows || (batch_bytes > 0 && batch_bytes + bytes > kBatchRows * length)) {
+            RETURN_IF_ERROR(writer->append(*batch));
+            batch->reset_column();
+            batch_bytes = 0;
+        }
+        if (is_null) {
+            batch->append_nulls(1);
+        } else if (value.size < length) {
+            padded.assign(value.data, value.size);
+            padded.resize(length, '\0');
+            batch->append_datum(Datum(Slice(padded)));
+        } else {
+            batch->append_datum(Datum(value));
+        }
+        batch_bytes += bytes;
+    }
+    return writer->append(*batch);
+}
+
+>>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
 Status SegmentWriter::append_chunk(const Chunk& chunk) {
     size_t chunk_num_rows = chunk.num_rows();
     size_t chunk_num_columns = chunk.num_columns();
     for (size_t i = 0; i < chunk_num_columns; ++i) {
         const Column* col = chunk.get_column_raw_ptr_by_index(i);
-        RETURN_IF_ERROR(_column_writers[i]->append(*col));
+        const TabletColumn& tablet_column = _tablet_schema->column(_column_indexes[i]);
+        if (tablet_column.type() == TYPE_CHAR && tablet_column.length() > 0) {
+            RETURN_IF_ERROR(append_char_column(_column_writers[i].get(), *col, tablet_column.length()));
+        } else {
+            RETURN_IF_ERROR(_column_writers[i]->append(*col));
+        }
     }
 
     // TODO(cbl): put the fill full row column logic here is a bit hacky, this segment writer is used in many other

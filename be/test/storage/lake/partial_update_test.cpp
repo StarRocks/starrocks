@@ -22,6 +22,11 @@
 
 #include "column/array_column.h"
 #include "column/chunk.h"
+<<<<<<< HEAD
+=======
+#include "column/chunk_factory.h"
+#include "column/column_helper.h"
+>>>>>>> f6fbdc4 ([BugFix] Read a CHAR column default without its zero padding (#89369))
 #include "column/datum_convert.h"
 #include "column/datum_tuple.h"
 #include "column/fixed_length_column.h"
@@ -1810,6 +1815,57 @@ INSTANTIATE_TEST_SUITE_P(
                                           .partial_update_mode = PartialUpdateMode::COLUMN_UPDATE_MODE},
                           PrimaryKeyParam{.enable_persistent_index = false,
                                           .partial_update_mode = PartialUpdateMode::COLUMN_UPDATE_MODE}));
+
+class LakePartialUpdateCharDefaultTest : public LakePartialUpdateTestBase {
+public:
+    LakePartialUpdateCharDefaultTest() : LakePartialUpdateTestBase("test_lake_partial_update_char_default") {}
+};
+
+// When every key of a row-mode partial update is new, no old row is read and get_column_values() returns only the default
+// row, which each new key copies. Its CHAR values must keep their own size: SegmentWriter pads them when it writes them,
+// and padded here they would take the width of the column for every new key.
+TEST_F(LakePartialUpdateCharDefaultTest, get_column_values_does_not_pad_default_row) {
+    auto metadata = std::make_shared<TabletMetadata>(*_tablet_metadata);
+    auto* schema_pb = metadata->mutable_schema();
+    schema_pb->set_id(next_id());
+    // c1 CHAR(6) NULL DEFAULT 'abc', c2 CHAR(6) NOT NULL, c3 CHAR(6) NULL
+    for (int i : {1, 2}) {
+        auto* column = schema_pb->mutable_column(i);
+        column->set_type("CHAR");
+        column->set_length(6);
+        column->clear_default_value();
+    }
+    auto* c3 = schema_pb->add_column();
+    *c3 = schema_pb->column(1);
+    c3->set_unique_id(next_id());
+    c3->set_name("c3");
+    schema_pb->mutable_column(1)->set_default_value("abc");
+    schema_pb->mutable_column(2)->set_is_nullable(false);
+    const TabletSchemaPtr tablet_schema = TabletSchema::create(*schema_pb);
+
+    const std::vector<uint32_t> read_column_ids = {1, 2, 3};
+    MutableColumns read_columns;
+    for (auto column_id : read_column_ids) {
+        const auto& column = tablet_schema->column(column_id);
+        read_columns.emplace_back(ChunkFactory::column_from_field_type(column.type(), column.is_nullable()));
+    }
+    Tablet tablet(_tablet_mgr.get(), metadata->id());
+    const TabletMetadataPtr read_metadata = metadata;
+    const TxnLogPB_OpWrite op_write;
+    RssidFileInfoContainer container;
+    const RowsetUpdateStateParams params{op_write, tablet_schema, read_metadata, &tablet, container};
+    ASSERT_OK(_primary_key_mgr->get_column_values(params, read_column_ids, /*with_default=*/true, {}, &read_columns));
+
+    for (const auto& column : read_columns) {
+        ASSERT_EQ(1, column->size());
+    }
+    ASSERT_FALSE(read_columns[0]->is_null(0));
+    EXPECT_EQ("abc", read_columns[0]->get(0).get_slice().to_string());
+    ASSERT_FALSE(read_columns[1]->is_null(0));
+    EXPECT_EQ("", read_columns[1]->get(0).get_slice().to_string());
+    ASSERT_TRUE(read_columns[2]->is_null(0));
+    EXPECT_TRUE(ColumnHelper::get_binary_column(read_columns[2].get())->get_bytes().empty());
+}
 
 class LakeIncompleteSortKeyPartialUpdateTest : public TestBase {
 public:
