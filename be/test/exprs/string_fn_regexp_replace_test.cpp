@@ -18,14 +18,19 @@
 
 #include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "base/utility/defer_op.h"
 #include "bench/bench_util.h"
 #include "column/column_helper.h"
+#include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
+#include "common/config_cow_fwd.h"
 #include "common/statusor.h"
+#include "exprs/function_context.h"
 #include "exprs/string_functions.h"
+#include "runtime/runtime_state.h"
 #include "testutil/column_test_helper.h"
 
 namespace starrocks {
@@ -85,6 +90,23 @@ public:
             std::cout << error.str();
             return;
         }
+    }
+
+protected:
+    // Calls regexp_replace() the way an expression with a constant pattern and a constant replacement does.
+    static StatusOr<ColumnPtr> regexp_replace(const ColumnPtr& input, const std::string& pattern,
+                                              const std::string& rpl, bool enable_hyperscan_vec) {
+        TQueryOptions query_options;
+        query_options.__set_enable_hyperscan_vec(enable_hyperscan_vec);
+        RuntimeState state(TUniqueId(), query_options, TQueryGlobals(), nullptr);
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_context(&state, nullptr, TYPE_VARCHAR_DESC, {}));
+
+        Columns columns{input, ColumnHelper::create_const_column<TYPE_VARCHAR>(pattern, input->size()),
+                        ColumnHelper::create_const_column<TYPE_VARCHAR>(rpl, input->size())};
+        ctx->set_constant_columns(columns);
+        DeferOp close([&] { CHECK_OK(StringFunctions::regexp_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL)); });
+        RETURN_IF_ERROR(StringFunctions::regexp_replace_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        return StringFunctions::regexp_replace(ctx.get(), columns);
     }
 
 private:
@@ -176,6 +198,98 @@ TEST_F(StringFunctionRegexpReplaceTest, testMultipleRowsWithPackagePattern) {
     // Both should produce "activity_60" and "activity_50"
     ASSERT_EQ(ori_result->debug_item(0), "'activity_60'");
     ASSERT_EQ(ori_result->debug_item(1), "'activity_50'");
+}
+
+// The tests above set use_hyperscan_vec by hand. This one checks that prepare() sets it for a fixed literal only.
+TEST_F(StringFunctionRegexpReplaceTest, testPrepareUsesHyperscanVecForFixedLiteral) {
+    auto use_hyperscan_vec = [](const std::string& pattern) {
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        ctx->set_constant_columns({nullptr, ColumnHelper::create_const_column<TYPE_VARCHAR>(pattern, 1), nullptr});
+        EXPECT_OK(StringFunctions::regexp_replace_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        const auto* state =
+                reinterpret_cast<const StringFunctionsState*>(ctx->get_function_state(FunctionContext::FRAGMENT_LOCAL));
+        const bool result = state->use_hyperscan_vec;
+        EXPECT_OK(StringFunctions::regexp_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        return result;
+    };
+
+    for (const std::string pattern : {"-", " ", "abc", "_package_", "a,b/c:d", "\u4e2d\u6587"}) {
+        EXPECT_TRUE(use_hyperscan_vec(pattern)) << pattern;
+    }
+    for (const std::string pattern : {"", "_package_.*", ".*abc", "a.c", "a|b", "[0-9]", "a+", "^a", "a$", "\\d"}) {
+        EXPECT_FALSE(use_hyperscan_vec(pattern)) << pattern;
+    }
+}
+
+// All rows are scanned as one string, so the end of a row and the beginning of the next one can match together. Such a
+// match must be ignored, and it must not hide the match at the beginning of the next row.
+TEST_F(StringFunctionRegexpReplaceTest, testHyperscanVecMatchAcrossRows) {
+    const ColumnPtr input = ColumnTestHelper::build_column<Slice>({"a", "aa", "", "a", "aa", "aaa", "b", "aaaa", "a"});
+    const std::vector<std::string> expected{"'a'", "'X'", "''", "'a'", "'X'", "'Xa'", "'b'", "'XX'", "'a'"};
+    for (bool enable_hyperscan_vec : {true, false}) {
+        ASSIGN_OR_ABORT(auto result, regexp_replace(input, "aa", "X", enable_hyperscan_vec));
+        ASSERT_EQ(expected.size(), result->size());
+        for (size_t i = 0; i < expected.size(); i++) {
+            ASSERT_EQ(expected[i], result->debug_item(i)) << "row " << i << ", vec " << enable_hyperscan_vec;
+        }
+    }
+}
+
+TEST_F(StringFunctionRegexpReplaceTest, testHyperscanVecSameAsRowByRow) {
+    // Short rows of a few distinct characters give many matches that overlap, touch each other or cross rows.
+    const std::vector<std::string> characters{"a", "b", "\u00e9", "\u4e2d"};
+    constexpr size_t num_rows = 1000;
+    std::mt19937 rng(0);
+    std::vector<std::string> rows(num_rows);
+    std::vector<uint8_t> nulls(num_rows);
+    for (size_t i = 0; i < num_rows; i++) {
+        for (size_t length = rng() % 7; length > 0; length--) {
+            rows[i] += characters[rng() % characters.size()];
+        }
+        nulls[i] = rng() % 10 == 0;
+    }
+    const std::vector<Slice> slices(rows.begin(), rows.end());
+    const Columns inputs{ColumnTestHelper::build_column<Slice>(slices),
+                         ColumnTestHelper::build_nullable_column<Slice>(slices, nulls),
+                         ColumnHelper::create_const_column<TYPE_VARCHAR>("abaab", num_rows)};
+
+    for (const std::string pattern : {"a", "aa", "aba", "abab", "\u4e2d", "\u00e9\u4e2d", "zzz"}) {
+        for (const std::string rpl : {"", "x", "aa", "longer than sixteen bytes"}) {
+            for (size_t k = 0; k < inputs.size(); k++) {
+                ASSIGN_OR_ABORT(auto vec, regexp_replace(inputs[k], pattern, rpl, true));
+                ASSIGN_OR_ABORT(auto row_by_row, regexp_replace(inputs[k], pattern, rpl, false));
+                ASSERT_EQ(num_rows, vec->size());
+                ASSERT_EQ(num_rows, row_by_row->size());
+                for (size_t i = 0; i < num_rows; i++) {
+                    ASSERT_EQ(row_by_row->debug_item(i), vec->debug_item(i))
+                            << "input " << k << ", row " << i << ", pattern '" << pattern << "', rpl '" << rpl << "'";
+                }
+            }
+        }
+    }
+}
+
+// A nullable column can be shared while its data and null columns have only one owner. mutate() would return those two
+// as they are when enable_cow_optimization is on, and a later change of the result would also change the input.
+TEST_F(StringFunctionRegexpReplaceTest, testHyperscanVecResultDoesNotShareInput) {
+    const bool saved = config::enable_cow_optimization;
+    DeferOp restore([saved] { config::enable_cow_optimization = saved; });
+
+    const ColumnPtr input = ColumnTestHelper::build_nullable_column<Slice>({"abc", "", "b"}, {0, 1, 0});
+    const auto* nullable_input = down_cast<const NullableColumn*>(input.get());
+    for (bool enable_cow_optimization : {true, false}) {
+        config::enable_cow_optimization = enable_cow_optimization;
+        for (const std::string pattern : {"zzz", "b"}) {
+            ASSIGN_OR_ABORT(auto result, regexp_replace(input, pattern, "X", true));
+            ASSERT_TRUE(result->is_nullable());
+            const auto* nullable_result = down_cast<const NullableColumn*>(result.get());
+            EXPECT_NE(nullable_input->data_column().get(), nullable_result->data_column().get()) << pattern;
+            EXPECT_NE(nullable_input->null_column().get(), nullable_result->null_column().get()) << pattern;
+            EXPECT_EQ(pattern == "b" ? "'aXc'" : "'abc'", result->debug_item(0));
+            EXPECT_EQ("NULL", result->debug_item(1));
+            EXPECT_EQ(pattern == "b" ? "'X'" : "'b'", result->debug_item(2));
+        }
+    }
 }
 
 } // namespace starrocks

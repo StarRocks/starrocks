@@ -74,6 +74,7 @@ namespace starrocks {
 // A regex to match any regex pattern is equivalent to a substring search.
 static const RE2 SUBSTRING_RE(R"((?:\.\*)*([^\.\^\{\[\(\|\)\]\}\+\*\?\$\\]+)(?:\.\*)*)", re2::RE2::Quiet);
 // A strict fixed literal regex contains only normal characters without any regex special characters.
+// It has no capturing group, so don't pass an output argument to RE2::FullMatch(): the match would always fail.
 static const RE2 FIXED_LITERAL_RE(R"(^[^\.\^\{\[\(\|\)\]\}\+\*\?\$\\]+$)", re2::RE2::Quiet);
 
 #define THROW_RUNTIME_ERROR_IF_EXCEED_LIMIT(col, func_name)                        \
@@ -3633,7 +3634,7 @@ Status StringFunctions::regexp_replace_prepare(FunctionContext* context, Functio
 
     if (pattern_str.size() && RE2::FullMatch(pattern_str, SUBSTRING_RE, &search_string)) {
         state->use_hyperscan = true;
-        state->use_hyperscan_vec = RE2::FullMatch(pattern_str, FIXED_LITERAL_RE, &search_string);
+        state->use_hyperscan_vec = RE2::FullMatch(pattern_str, FIXED_LITERAL_RE);
         state->size_of_pattern = pattern.size;
         std::string re_pattern(pattern.data, pattern.size);
         RETURN_IF_ERROR(hs_compile_and_alloc_scratch(re_pattern, state, context, pattern));
@@ -4117,8 +4118,27 @@ static StatusOr<ColumnPtr> hyperscan_vec_evaluate(const BinaryColumn* src, Strin
         }
     });
 
-    MatchInfoChain match_info_chain;
-    match_info_chain.info_chain.reserve(src->size());
+    const auto num_rows = src->size();
+    const auto& src_offsets = src->get_offset();
+    size_t row_index = 0;
+
+    MatchInfoChain match_info_chain_in_one_row;
+    match_info_chain_in_one_row.info_chain.reserve(num_rows);
+
+    auto add_match = [&](size_t from, size_t to) {
+        while (row_index < num_rows && src_offsets[row_index + 1] <= from) {
+            row_index++;
+        }
+        // All rows are scanned as one string, so a match may cross rows. Drop it before checking overlaps. Otherwise it
+        // hides the match at the beginning of the next row.
+        if (row_index >= num_rows || src_offsets[row_index + 1] < to) {
+            return;
+        }
+        auto& info_chain = match_info_chain_in_one_row.info_chain;
+        if (info_chain.empty() || info_chain.back().to <= from) {
+            info_chain.emplace_back(MatchInfo{.from = from, .to = to});
+        }
+    };
 
     auto src_bytes = src->get_immutable_bytes();
     auto src_value_size = src_bytes.size();
@@ -4129,37 +4149,15 @@ static StatusOr<ColumnPtr> hyperscan_vec_evaluate(const BinaryColumn* src, Strin
             // Use &_DUMMY_STRING_FOR_EMPTY_PATTERN instead of nullptr to avoid crash.
             state->database, data, src_value_size, 0, scratch,
             [](unsigned int id, unsigned long long from, unsigned long long to, unsigned int flags, void* ctx) -> int {
-                auto* value = (MatchInfoChain*)ctx;
-                if (value->info_chain.empty()) {
-                    value->info_chain.emplace_back(MatchInfo{.from = from, .to = to});
-                } else if (value->info_chain.back().from == from) {
-                    value->info_chain.back().to = to;
-                } else if (value->info_chain.back().to <= from) {
-                    value->info_chain.emplace_back(MatchInfo{.from = from, .to = to});
-                }
+                (*static_cast<decltype(add_match)*>(ctx))(from, to);
                 return 0;
             },
-            &match_info_chain);
+            &add_match);
     DCHECK(st == HS_SUCCESS || st == HS_SCAN_TERMINATED) << " status: " << st;
-
-    // filter those match that cross rows
-    const auto num_rows = src->size();
-    const auto& src_offsets = src->get_offset();
-    size_t row_index = 0;
-
-    MatchInfoChain match_info_chain_in_one_row;
-    for (const auto& info : match_info_chain.info_chain) {
-        while (row_index < num_rows && src_offsets[row_index + 1] <= info.from) {
-            row_index++;
-        }
-        if (row_index < num_rows && src_offsets[row_index + 1] >= info.to) {
-            match_info_chain_in_one_row.info_chain.emplace_back(info);
-        }
-    }
 
     // no match in row
     if (match_info_chain_in_one_row.info_chain.empty()) {
-        return (std::move(*src)).mutate();
+        return src->clone();
     }
 
     auto data_count = [&]() {
@@ -4178,8 +4176,9 @@ static StatusOr<ColumnPtr> hyperscan_vec_evaluate(const BinaryColumn* src, Strin
     auto& dst_offsets = dst->get_offset();
     auto& dst_bytes = dst->get_bytes();
 
-    dst_offsets.make_room(num_rows + 1, data_count());
-    dst_bytes.reserve(data_count());
+    const size_t dst_size = data_count();
+    dst_offsets.make_room(num_rows + 1, dst_size);
+    dst_bytes.reserve(dst_size);
 
     // copy data row by row with replacements applied
     char* cursor = reinterpret_cast<char*>(dst_bytes.data());
@@ -4213,10 +4212,10 @@ static StatusOr<ColumnPtr> hyperscan_vec_evaluate(const BinaryColumn* src, Strin
         dst_offsets.set(i + 1, cursor - reinterpret_cast<char*>(dst_bytes.data()));
     }
     DCHECK(match_index == match_size);
-    DCHECK(dst_offsets.back() == data_count());
+    DCHECK(cursor == reinterpret_cast<char*>(dst_bytes.data()) + dst_size);
 
     // resize dst_bytes
-    dst_bytes.resize(dst_offsets.back());
+    dst_bytes.resize(dst_size);
 
     return dst;
 }
@@ -4228,13 +4227,17 @@ StatusOr<ColumnPtr> StringFunctions::regexp_replace_use_hyperscan_vec(StringFunc
         return ColumnHelper::create_const_null_column(0);
     }
     const auto binary = ColumnHelper::get_binary_column(columns[0].get());
+    // hs_scan() takes the length as a 32-bit integer, so it can't scan a larger column at once.
+    if (binary->get_immutable_bytes().size() > UINT32_MAX) {
+        return regexp_replace_use_hyperscan(state, columns);
+    }
     auto rpl_viewer = ColumnViewer<TYPE_VARCHAR>(columns[2]);
     std::string rpl_value = rpl_viewer.value(0).to_string();
     ASSIGN_OR_RETURN(auto res, hyperscan_vec_evaluate(binary, state, rpl_value));
     if (columns[0]->is_nullable()) {
         return NullableColumn::create(
                 res, NullColumn::static_pointer_cast(
-                             std::move(*down_cast<const NullableColumn*>(columns[0].get())->null_column()).mutate()));
+                             down_cast<const NullableColumn*>(columns[0].get())->null_column()->clone()));
     } else if (columns[0]->is_constant()) {
         return ConstColumn::create(std::move(res), columns[0]->size());
     }
