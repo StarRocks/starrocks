@@ -13,7 +13,9 @@ This suite verifies that Python schema definitions are correctly compiled into S
 - **`test_compiler_alter_column.py`**: Covers `ALTER TABLE` statements for column modifications.
 - **`test_compiler_view.py`**: Covers `CREATE`, `ALTER`, and `DROP VIEW` statements.
 - **`test_compiler_mv.py`**: Covers `CREATE`, `ALTER`, and `DROP MATERIALIZED VIEW` statements.
-- **`test_compiler_type.py`**: Covers data type compilation.
+- **`test_compiler_type.py`**: Covers data type compilation, and CAST targets: the integer and float types, and when a CAST to ARRAY, MAP or STRUCT is sent or left out.
+- **`test_compiler_dml.py`**: Compiles multi-table UPDATE and DELETE, `INSERT OVERWRITE` and `WITH LABEL`.
+- **`test_json.py`**: Covers the SQL that JSON path access and JSON binds compile to.
 
 ## 2. Database Reflection (`test/integration/test_reflection_*.py`)
 
@@ -24,7 +26,7 @@ These integration tests ensure that the dialect can accurately inspect a live St
 - **`test_reflection_data_types.py`**: Verifies reflection of various data types.
 - **`test_reflection_view.py`**: Verifies reflection of views.
 - **`test_reflection_mv.py`**: Verifies reflection of materialized views.
-Other integration tests (`test/integration/`) cover reading ARRAY, MAP and STRUCT values (`test_result_processor.py`), the run mode (`test_run_mode.py`), the wait for schema changes (`test_schema_change_wait.py`), column-change coalescing (`test_combine_column_alters*.py`), RANGE distribution's reflection, comparison and `CREATE TABLE` (`test_range_distribution.py`), and the testing plugin's hooks that create and drop each worker's databases (`test_provision.py`).
+Other integration tests (`test/integration/`) cover binding and reading ARRAY, MAP and STRUCT values (`test_bind_processor.py`, `test_result_processor.py`, `test_collection_round_trips.py`), what the casts the dialect sends or leaves out read on the server, and the wall time an aware DATETIME is stored as, bound and as a literal (`test_type_execution.py`), JSON path access and JSON scalar round trips (`test_json_round_trips.py`), `INSERT OVERWRITE` and `WITH LABEL` (`test_insert_overwrite_and_label.py`), executemanys sent as multi-row INSERTs (`test_executemany.py`), binary values bound through `starrocks+asyncmy` (`test_asyncmy_binary.py`), the run mode (`test_run_mode.py`), the wait for schema changes (`test_schema_change_wait.py`), column-change coalescing (`test_combine_column_alters*.py`), RANGE distribution's reflection, comparison and `CREATE TABLE` (`test_range_distribution.py`), and the testing plugin's hooks that create and drop each worker's databases (`test_provision.py`).
 
 ## 3. Alembic `autogenerate` Comparison (`test/integration/test_autogenerate_*.py`)
 
@@ -66,6 +68,9 @@ Tests the comparison logic that detects differences between database state and m
 - **`test_alter_table_operations.py`**: Tests ALTER TABLE operation objects.
 - **`test_defaults_and_regex.py`**: Tests default value handling and regex patterns.
 - **`test_parser.py`**: Tests SQL parsing utilities.
+- **`test_collection_value_reading.py`** and **`test_structured_type.py`**: Test decoding and reading ARRAY, MAP and STRUCT values.
+- **`test_scalar_value_types.py`**: Tests reading DATETIME, LARGEINT and DOUBLE values.
+- **`test_executemany_pages.py`**: Tests splitting an executemany's rows into multi-row INSERTs, and refusing an `INSERT OVERWRITE` or `WITH LABEL` executemany whose rows need more than one.
 - **`test_range_distribution.py`**: Tests recognizing RANGE and RANDOM distribution, and reflecting RANGE distribution.
 - **`test_reflection_defaults.py`**: Tests default value reflection logic.
 - **`test_sql_normalization.py`**: Tests SQL normalization utilities.

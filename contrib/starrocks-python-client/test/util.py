@@ -21,18 +21,6 @@ from sqlalchemy.engine import Connection
 from starrocks.common.utils import render_refresh_for_server
 
 
-STRUCT_FIELDS_BACKTICKED = testing.fails_on(
-    "starrocks>=4.1.1",
-    "StarRocks 4.1.1 and later report STRUCT fields with backticked names, which the type parser rejects; reflecting the "
-    "column warns, which the testing plugin raises as an error, and leaves it NullType with no result processor",
-)
-TOLERATE_UNPARSED_STRUCT_REFLECTION = testing.emits_warning(r"Did not recognize type 'struct<")
-"""For tests whose checks on other columns hold while STRUCT_FIELDS_BACKTICKED leaves a STRUCT column NullType.
-
-Their STRUCT columns pass without being compared; the tests marked STRUCT_FIELDS_BACKTICKED track that bug.
-"""
-
-
 def alembic_runs_dialect_comparators_first(config: object) -> bool:
     """Whether Alembic runs the comparators in its global registry ahead of its own.
 
@@ -87,11 +75,17 @@ STATISTIC_AUTO_COLLECT_PROPERTY_MISSING = testing.skip_if(
     "enable_statistic_auto_collect is a table property from StarRocks 4.0.17 and 4.1.7",
 )
 FLAT_JSON_PROPERTIES_NEED_4_0 = testing.skip_if("starrocks<4.0", "flat_json.* are table properties from StarRocks 4.0")
+FLAT_JSON_NULL_AMONG_OBJECTS_READS_AS_EMPTY = testing.fails_if(
+    "starrocks>=4.0",
+    "Flat JSON, on by default from StarRocks 4.0, reads a JSON null stored with JSON objects back as {}: "
+    "StarRocks issue 81490",
+)
 DECIMAL256_NEEDS_4_0 = testing.skip_if("starrocks<4.0", "DECIMAL precision above 38 needs StarRocks 4.0")
 STRUCT_FIELD_NAMES_UNQUOTED = testing.skip_if(
     "starrocks<4.1.1",
     "Before 4.1.1 StarRocks prints STRUCT field names unquoted, so a name with a space cannot be read back",
 )
+JSON_TO_MAP_CAST_NEEDS_3_4_3 = testing.skip_if("starrocks<3.4.3", "StarRocks casts JSON to MAP from 3.4.3")
 TIME_SLICE_CEIL_PARTITION_NEEDS_3_4_1 = testing.skip_if(
     "starrocks<3.4.1", "StarRocks before 3.4.1 refuses time_slice(..., ceil) in PARTITION BY"
 )
