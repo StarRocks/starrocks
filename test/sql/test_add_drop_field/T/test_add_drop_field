@@ -130,6 +130,7 @@ drop table tab1;
 drop database test_add_drop_field_not_allowed;
 
 
+<<<<<<< HEAD
 -- name: test_drop_last_field
 create database test_drop_last_field;
 use test_drop_last_field;
@@ -142,10 +143,28 @@ DUPLICATE KEY(`c0`)
 DISTRIBUTED BY HASH(`c0`) BUCKETS 1
 PROPERTIES (
 "compression" = "LZ4",
+=======
+-- name: test_add_drop_field_partial_update @cloud
+create database test_add_drop_field_partial_update;
+use test_add_drop_field_partial_update;
+
+-- Regression for RB-2891. A partial update reads old values back from the segments of the insert, which were
+-- written before the field change. In shared-data the publish opened them with the new schema: it failed forever
+-- after ADD FIELD, and gave a field the values of the dropped one after DROP FIELD.
+CREATE TABLE `tab1` (
+  `c0` int(11) NOT NULL COMMENT "",
+  `c1` int(11) NULL COMMENT "",
+  `c2` STRUCT<v1 INT, v2 INT, v3 INT>
+) ENGINE=OLAP
+PRIMARY KEY(`c0`)
+DISTRIBUTED BY HASH(`c0`) BUCKETS 1
+PROPERTIES (
+>>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332))
 "fast_schema_evolution" = "true",
 "replicated_storage" = "true",
 "replication_num" = "1"
 );
+<<<<<<< HEAD
 
 alter table tab1 modify column c1 drop field v1;
 
@@ -164,10 +183,22 @@ DUPLICATE KEY(`c1`)
 DISTRIBUTED BY HASH(`c1`) BUCKETS 1
 PROPERTIES (
 "compression" = "LZ4",
+=======
+insert into tab1 values (1, 1, row(11, 12, 13)), (2, 2, row(21, 22, 23)), (3, 3, row(31, 32, 33));
+CREATE TABLE `tab2` (
+  `c0` int(11) NOT NULL COMMENT "",
+  `c1` int(11) NULL COMMENT "",
+  `c2` STRUCT<v1 INT, v2 INT, v3 INT>
+) ENGINE=OLAP
+PRIMARY KEY(`c0`)
+DISTRIBUTED BY HASH(`c0`) BUCKETS 1
+PROPERTIES (
+>>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332))
 "fast_schema_evolution" = "true",
 "replicated_storage" = "true",
 "replication_num" = "1"
 );
+<<<<<<< HEAD
 
 insert into t values(1, row(1)),(2,row(2));
 alter table t modify column c2 add field v2_2 string;
@@ -182,3 +213,29 @@ select * from t;
 
 drop table t;
 drop database test_drop_add_same_name_field;
+=======
+insert into tab2 values (1, 1, row(11, 12, 13)), (2, 2, row(21, 22, 23)), (3, 3, row(31, 32, 33));
+
+-- An UPDATE with a WHERE clause writes only c1, and reads c2 back for the rows it updates.
+alter table tab1 modify column c2 add field v4 int;
+function: wait_alter_table_finish()
+update tab1 set c1 = 10 where c0 = 1;
+select * from tab1 order by c0;
+alter table tab1 modify column c2 drop field v2;
+function: wait_alter_table_finish()
+update tab1 set c1 = 20 where c0 = 2;
+select * from tab1 order by c0;
+
+-- Column mode opens the same segments, and reads the column it sets back for the rows it leaves alone.
+set partial_update_mode = 'column';
+alter table tab2 modify column c2 add field v4 int;
+function: wait_alter_table_finish()
+update tab2 set c1 = 10 where c0 = 1;
+select * from tab2 order by c0;
+alter table tab2 modify column c2 drop field v2;
+function: wait_alter_table_finish()
+update tab2 set c2 = row(-21, -23, -24) where c0 = 2;
+select * from tab2 order by c0;
+
+drop database test_add_drop_field_partial_update;
+>>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332))

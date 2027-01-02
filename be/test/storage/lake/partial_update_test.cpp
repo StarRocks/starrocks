@@ -1802,6 +1802,7 @@ TEST_P(LakePartialUpdateTest, test_batch_publish) {
     }
 }
 
+<<<<<<< HEAD
 INSTANTIATE_TEST_SUITE_P(
         LakePartialUpdateTest, LakePartialUpdateTest,
         ::testing::Values(PrimaryKeyParam{true}, PrimaryKeyParam{false},
@@ -1810,6 +1811,666 @@ INSTANTIATE_TEST_SUITE_P(
                                           .partial_update_mode = PartialUpdateMode::COLUMN_UPDATE_MODE},
                           PrimaryKeyParam{.enable_persistent_index = false,
                                           .partial_update_mode = PartialUpdateMode::COLUMN_UPDATE_MODE}));
+=======
+TEST_P(LakePartialUpdateTest, test_row_mode_partial_update_reads_base_segment_through_metacache) {
+    if (GetParam().partial_update_mode != PartialUpdateMode::ROW_MODE) {
+        GTEST_SKIP() << "Only row mode reads base segments through UpdateManager::get_column_values";
+    }
+
+    const bool saved_use_segment_cache = config::lake_pk_partial_update_use_segment_cache;
+    DeferOp restore_config([&]() { config::lake_pk_partial_update_use_segment_cache = saved_use_segment_cache; });
+
+    // A row-mode partial update rewrites the rows it touches into a fresh segment, so consecutive
+    // updates of the *same* keys would each read a different file. Updating three disjoint key ranges
+    // instead leaves the untouched rows in the base segment, which is therefore read by all three.
+    constexpr int kRangeSize = kChunkSize / 3;
+    static_assert(kChunkSize % 3 == 0);
+    auto chunk_full = generate_data(kChunkSize, 0, false, 3);
+    auto chunk_range0 = generate_data(kRangeSize, 0, true, 5);
+    auto chunk_range1 = generate_data(kRangeSize, 1, true, 5);
+    auto chunk_range2 = generate_data(kRangeSize, 2, true, 5);
+
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+
+    auto write_and_publish = [&](const Chunk& chunk, bool row_mode_partial_update) {
+        std::vector<uint32_t> indexes(chunk.num_rows());
+        std::iota(indexes.begin(), indexes.end(), 0);
+        const auto txn_id = next_id();
+        DeltaWriterBuilder builder;
+        builder.set_tablet_manager(_tablet_mgr.get())
+                .set_tablet_id(tablet_id)
+                .set_txn_id(txn_id)
+                .set_partition_id(_partition_id)
+                .set_mem_tracker(_mem_tracker.get())
+                .set_schema_id(_tablet_schema->id());
+        if (row_mode_partial_update) {
+            builder.set_slot_descriptors(&_slot_pointers).set_partial_update_mode(PartialUpdateMode::ROW_MODE);
+        }
+        ASSIGN_OR_ABORT(auto delta_writer, builder.build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, ++version, txn_id).status());
+    };
+
+    // Base rowset: the segment every later partial update must read the untouched c2 from.
+    write_and_publish(chunk_full, /*row_mode_partial_update=*/false);
+    ASSIGN_OR_ABORT(auto base_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    ASSERT_EQ(1, base_metadata->rowsets_size());
+    ASSERT_EQ(1, base_metadata->rowsets(0).segment_metas_size());
+    const auto base_segment_key =
+            _tablet_mgr->segment_location(tablet_id, base_metadata->rowsets(0).segment_metas(0).filename());
+
+    // Switched off, publish opens the base segment statically and leaves the metacache untouched.
+    _tablet_mgr->prune_metacache();
+    config::lake_pk_partial_update_use_segment_cache = false;
+    write_and_publish(chunk_range0, /*row_mode_partial_update=*/true);
+    EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_segment(MetacacheKey::TEST_from_string(base_segment_key)));
+
+    // Switched on, the first publish after a prune populates the cache ...
+    _tablet_mgr->prune_metacache();
+    config::lake_pk_partial_update_use_segment_cache = true;
+    write_and_publish(chunk_range1, /*row_mode_partial_update=*/true);
+    auto cached_segment = _tablet_mgr->metacache()->lookup_segment(MetacacheKey::TEST_from_string(base_segment_key));
+    ASSERT_NE(nullptr, cached_segment);
+
+    // ... and the next publish reuses that very object rather than parsing the footer again.
+    write_and_publish(chunk_range2, /*row_mode_partial_update=*/true);
+    auto cached_segment_again =
+            _tablet_mgr->metacache()->lookup_segment(MetacacheKey::TEST_from_string(base_segment_key));
+    EXPECT_EQ(cached_segment.get(), cached_segment_again.get());
+
+    // The row count catches a cached Segment carrying the wrong id: the delvec lookup key a query
+    // builds from it would miss, the superseded base rows would stay visible, and every key would come
+    // back twice. c1 was updated by every partial update; c2 was only ever written by the base rowset
+    // and has to survive the trip through the cached segment.
+    EXPECT_EQ(kChunkSize, check(version, [](int c0, int c1, int c2) { return c0 * 5 == c1 && c0 * 4 == c2; }));
+}
+
+TEST_P(LakePartialUpdateTest, test_row_mode_partial_update_preserves_pinned_schema_after_drop) {
+    if (GetParam().partial_update_mode != PartialUpdateMode::ROW_MODE) {
+        GTEST_SKIP() << "Only row mode reads base segments through UpdateManager::get_column_values";
+    }
+    check_segment_cache_after_drop(/*condition_update=*/false, /*legacy_schema_change=*/false);
+}
+
+TEST_P(LakePartialUpdateTest, test_condition_update_preserves_pinned_schema_after_drop) {
+    if (GetParam().partial_update_mode != PartialUpdateMode::ROW_MODE) {
+        GTEST_SKIP() << "Exercise condition-only row publish independently of column update mode";
+    }
+    check_segment_cache_after_drop(/*condition_update=*/true, /*legacy_schema_change=*/false);
+}
+
+TEST_P(LakePartialUpdateTest, test_row_mode_partial_update_preserves_old_schema_without_pin) {
+    if (GetParam().partial_update_mode != PartialUpdateMode::ROW_MODE) {
+        GTEST_SKIP() << "Only row mode reads base segments through UpdateManager::get_column_values";
+    }
+    check_segment_cache_after_drop(/*condition_update=*/false, /*legacy_schema_change=*/true);
+}
+
+// A publish reads every base segment holding a row it updates. Once that set exceeds the metacache,
+// inserting all of them evicts as fast as it fills -- the hit rate stays at zero while every insert
+// still pays eviction and memory accounting, and the tablet metadata and schemas sharing the cache get
+// flushed out with it. Measured on a cluster at 2.2x slower than not caching at all, so publish stops
+// inserting once its own working set no longer fits.
+//
+// The decision has to hold for the *first* segment a call reads, not just later ones. An estimate
+// sampled from an opened Segment can only be read back after that segment is already cached, so the
+// first segment of every call would bypass the gate -- and under a key-sorted load, where a source
+// segment's keys land in one base segment, that first segment is the only one there is and the gate
+// would never apply. Hence the size is derived from the column count instead, and hence this test
+// asserts that a full cache rejects every segment including the first.
+//
+// Two mechanics this test has to get right, both learned the hard way:
+//   - It observes the decision through a sync point, not the resulting cache contents. An undersized
+//     cache drops oversized inserts by itself, so "the segment is not cached" holds with or without
+//     the gate and would make the test unable to fail.
+//   - The measurements need independent base segments. A partial update rewrites every row it
+//     touches into one new segment, so repeating a measurement over the same keys would leave the
+//     later measurement with a single base segment to read.
+TEST_P(LakePartialUpdateTest, test_row_mode_partial_update_respects_segment_and_working_set_cache_limits) {
+    if (GetParam().partial_update_mode != PartialUpdateMode::ROW_MODE) {
+        GTEST_SKIP() << "Only row mode reads base segments through UpdateManager::get_column_values";
+    }
+
+    // TestBase constructs its TabletManager with this segment metadata cache capacity.
+    constexpr int64_t kDefaultMetacacheLimit = 1024 * 1024;
+    constexpr int kRanges = 6;
+    constexpr int kRangeSize = kChunkSize / kRanges;
+    static_assert(kChunkSize % kRanges == 0);
+    constexpr int kThirdKeys = kChunkSize / 3;
+    static_assert(kChunkSize % 3 == 0);
+
+    const bool saved_use_segment_cache = config::lake_pk_partial_update_use_segment_cache;
+    std::vector<bool> fill_decisions;
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp restore([&]() {
+        config::lake_pk_partial_update_use_segment_cache = saved_use_segment_cache;
+        _tablet_mgr->metacache()->update_segment_metadata_capacity(kDefaultMetacacheLimit);
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    SyncPoint::GetInstance()->SetCallBack("UpdateManager::get_column_values:fill_meta_cache",
+                                          [&](void* arg) { fill_decisions.push_back(*static_cast<bool*>(arg)); });
+    config::lake_pk_partial_update_use_segment_cache = true;
+
+    const auto tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+
+    auto write_and_publish = [&](const Chunk& chunk, bool row_mode_partial_update) {
+        std::vector<uint32_t> indexes(chunk.num_rows());
+        std::iota(indexes.begin(), indexes.end(), 0);
+        const auto txn_id = next_id();
+        DeltaWriterBuilder builder;
+        builder.set_tablet_manager(_tablet_mgr.get())
+                .set_tablet_id(tablet_id)
+                .set_txn_id(txn_id)
+                .set_partition_id(_partition_id)
+                .set_mem_tracker(_mem_tracker.get())
+                .set_schema_id(_tablet_schema->id());
+        if (row_mode_partial_update) {
+            builder.set_slot_descriptors(&_slot_pointers).set_partial_update_mode(PartialUpdateMode::ROW_MODE);
+        }
+        ASSIGN_OR_ABORT(auto delta_writer, builder.build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, ++version, txn_id).status());
+    };
+
+    for (int range = 0; range < kRanges; ++range) {
+        write_and_publish(generate_data(kRangeSize, range, false, 3), /*row_mode_partial_update=*/false);
+    }
+    ASSIGN_OR_ABORT(auto base_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    ASSERT_EQ(kRanges, base_metadata->rowsets_size());
+
+    // Room to spare: every base segment this publish reads is cached.
+    fill_decisions.clear();
+    write_and_publish(generate_data(kThirdKeys, 0, true, 5), /*row_mode_partial_update=*/true);
+    ASSERT_EQ(kRanges / 3, fill_decisions.size()) << "expected one decision per base segment read";
+    EXPECT_TRUE(std::all_of(fill_decisions.begin(), fill_decisions.end(), [](bool v) { return v; }));
+
+    // The whole working set fits in 64 KiB, but each three-column segment is estimated at 3 KiB
+    // while a shard gets only 2 KiB. An aggregate-only gate incorrectly enables caching here.
+    constexpr int64_t kSmallMetacacheLimit = 64 * 1024;
+    ASSERT_LT(base_metadata->rowsets_size() * _tablet_schema->num_columns() * 1024, kSmallMetacacheLimit);
+    _tablet_mgr->metacache()->update_segment_metadata_capacity(kSmallMetacacheLimit);
+    fill_decisions.clear();
+    write_and_publish(generate_data(kThirdKeys, 1, true, 5), /*row_mode_partial_update=*/true);
+    ASSERT_EQ(kRanges / 3, fill_decisions.size()) << "expected one decision per base segment read";
+    EXPECT_TRUE(std::none_of(fill_decisions.begin(), fill_decisions.end(), [](bool v) { return v; }))
+            << "a segment larger than its cache shard must use the static-open fallback";
+
+    // No room: every segment is skipped, the first one included -- nothing has to be cached before
+    // the gate can decide.
+    _tablet_mgr->metacache()->update_segment_metadata_capacity(0);
+    fill_decisions.clear();
+    write_and_publish(generate_data(kThirdKeys, 2, true, 5), /*row_mode_partial_update=*/true);
+    ASSERT_EQ(kRanges / 3, fill_decisions.size()) << "expected one decision per base segment read";
+    EXPECT_TRUE(std::none_of(fill_decisions.begin(), fill_decisions.end(), [](bool v) { return v; }));
+
+    _tablet_mgr->metacache()->update_segment_metadata_capacity(kDefaultMetacacheLimit);
+    EXPECT_EQ(kChunkSize, check(version, [](int c0, int c1, int c2) { return c0 * 5 == c1 && c0 * 4 == c2; }));
+}
+
+INSTANTIATE_TEST_SUITE_P(LakePartialUpdateTest, LakePartialUpdateTest,
+                         ::testing::Values(PrimaryKeyParam{true, PersistentIndexTypePB::CLOUD_NATIVE},
+                                           PrimaryKeyParam{
+                                                   .enable_persistent_index = true,
+                                                   .persistent_index_type = PersistentIndexTypePB::CLOUD_NATIVE,
+                                                   .partial_update_mode = PartialUpdateMode::COLUMN_UPDATE_MODE}));
+
+class LakeNestedSegmentCacheTest : public LakePartialUpdateTestBase, public testing::WithParamInterface<const char*> {
+public:
+    LakeNestedSegmentCacheTest() : LakePartialUpdateTestBase("test_lake_nested_segment_cache") {}
+};
+
+TEST_P(LakeNestedSegmentCacheTest, get_column_values_bypasses_complex_readers) {
+    constexpr int kFields = 64;
+    constexpr int64_t kCacheCapacity = 128 * 1024;
+    const std::string type = GetParam();
+    auto metadata = std::make_shared<TabletMetadata>(*_tablet_metadata);
+    auto* schema_pb = metadata->mutable_schema();
+    schema_pb->set_id(next_id());
+    auto* complex = schema_pb->mutable_column(2);
+    complex->set_type(type);
+    complex->clear_default_value();
+    ColumnPB nested_struct;
+    nested_struct.set_unique_id(next_id());
+    nested_struct.set_name("element");
+    nested_struct.set_type("STRUCT");
+    nested_struct.set_is_nullable(true);
+    for (int field = 0; field < kFields; ++field) {
+        auto* child = nested_struct.add_children_columns();
+        child->set_unique_id(next_id());
+        child->set_name(fmt::format("f{}", field));
+        child->set_type("INT");
+        child->set_is_nullable(true);
+    }
+    if (type == "STRUCT") {
+        complex->mutable_children_columns()->CopyFrom(nested_struct.children_columns());
+    } else if (type == "ARRAY") {
+        complex->add_children_columns()->CopyFrom(nested_struct);
+    } else if (type == "MAP") {
+        auto* key = complex->add_children_columns();
+        key->set_unique_id(next_id());
+        key->set_name("key");
+        key->set_type("INT");
+        key->set_is_nullable(true);
+        complex->add_children_columns()->CopyFrom(nested_struct);
+    }
+    const TabletSchemaPtr tablet_schema = TabletSchema::create(*schema_pb);
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), kChunkSize);
+    std::vector<JsonValue> json_values;
+    json_values.reserve(kChunkSize);
+    for (int row = 0; row < kChunkSize; ++row) {
+        chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(row));
+        chunk->get_column_raw_ptr_by_index(1)->append_datum(Datum(100 + row));
+        DatumStruct fields;
+        std::string json = "{";
+        for (int field = 0; field < kFields; ++field) {
+            fields.emplace_back(row * 100 + field);
+            if (field != 0) json += ",";
+            json += fmt::format("\"f{}\":{}", field, row * 100 + field);
+        }
+        json += "}";
+        auto* values = chunk->get_column_raw_ptr_by_index(2);
+        if (type == "JSON") {
+            ASSIGN_OR_ABORT(auto value, JsonValue::parse(json));
+            json_values.emplace_back(std::move(value));
+            values->append_datum(Datum(&json_values.back()));
+        } else if (type == "ARRAY") {
+            values->append_datum(DatumArray{Datum(fields)});
+        } else if (type == "MAP") {
+            values->append_datum(DatumMap{{int32_t{1}, Datum(fields)}});
+        } else {
+            values->append_datum(fields);
+        }
+    }
+
+    const auto tablet_id = metadata->id();
+    const auto filename = fmt::format("nested_cache_{}.dat", next_id());
+    FileInfo file_info{.path = _tablet_mgr->segment_location(tablet_id, filename)};
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(file_info.path));
+    ASSIGN_OR_ABORT(auto file, fs->new_writable_file(file_info.path));
+    SegmentWriterOptions writer_options;
+    writer_options.flat_json_config = std::make_shared<FlatJsonConfig>(true, 0.5, 0.9, kFields);
+    SegmentWriter writer(std::move(file), 0, tablet_schema, writer_options);
+    ASSERT_OK(writer.init());
+    ASSERT_OK(writer.append_chunk(*chunk));
+    uint64_t file_size = 0, index_size = 0, footer_position = 0;
+    ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_position));
+    file_info.size = file_size;
+    ASSIGN_OR_ABORT(auto probe, Segment::open(fs, file_info, 0, tablet_schema));
+    auto* complex_reader = probe->column_with_uid(complex->unique_id());
+    ASSERT_NE(nullptr, complex_reader);
+    ASSERT_NE(nullptr, complex_reader->sub_readers());
+    if (type == "JSON") {
+        ASSERT_TRUE(complex_reader->is_flat_json());
+    }
+    // The old three-top-level-column estimate admits the entry, although its real footer readers
+    // cannot fit in a shard. Opening the probe privately must not seed the segment cache.
+    ASSERT_LE(tablet_schema->num_columns() * 1024, kCacheCapacity / kNumShards);
+    ASSERT_GT(probe->mem_usage(), kCacheCapacity / kNumShards);
+    ASSERT_EQ(nullptr, _tablet_mgr->metacache()->lookup_segment(MetacacheKey::TEST_from_string(file_info.cache_key())));
+    auto* rowset = metadata->add_rowsets();
+    rowset->set_id(1);
+    rowset->set_num_rows(kChunkSize);
+    auto* segment_meta = rowset->add_segment_metas();
+    segment_meta->set_filename(filename);
+    segment_meta->set_size(file_size);
+    RssidFileInfoContainer container;
+    container.add_rssid_to_file(*metadata);
+    Tablet tablet(_tablet_mgr.get(), tablet_id);
+    const TabletMetadataPtr read_metadata = metadata;
+    const TxnLogPB_OpWrite op_write;
+    const RowsetUpdateStateParams params{op_write, tablet_schema, read_metadata, &tablet, container};
+    std::vector<uint32_t> rowids(kChunkSize);
+    std::iota(rowids.begin(), rowids.end(), 0);
+    const std::map<uint32_t, std::vector<uint32_t>> rowids_by_rssid{{1, rowids}};
+
+    const bool saved_use_segment_cache = config::lake_pk_partial_update_use_segment_cache;
+    DeferOp restore([&]() {
+        config::lake_pk_partial_update_use_segment_cache = saved_use_segment_cache;
+        _tablet_mgr->metacache()->update_segment_metadata_capacity(1024 * 1024);
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    config::lake_pk_partial_update_use_segment_cache = true;
+    _tablet_mgr->metacache()->update_segment_metadata_capacity(kCacheCapacity);
+    std::vector<bool> decisions;
+    SyncPoint::GetInstance()->SetCallBack("UpdateManager::get_column_values:fill_meta_cache",
+                                          [&](void* arg) { decisions.push_back(*static_cast<bool*>(arg)); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    // A scalar-only projection still opens all readers in the construction schema. The second
+    // request also verifies that the static path preserves the complex values themselves.
+    for (const auto& projection : {std::vector<uint32_t>{1}, std::vector<uint32_t>{1, 2}}) {
+        decisions.clear();
+        MutableColumns values;
+        for (auto column_id : projection) {
+            values.emplace_back(chunk->get_column_by_index(column_id)->clone_empty());
+        }
+        ASSERT_OK(_primary_key_mgr->get_column_values(params, projection, false, rowids_by_rssid, &values));
+        ASSERT_EQ(1, decisions.size());
+        EXPECT_FALSE(decisions.front()) << "bypass must be decided before the first cache insertion";
+        for (size_t column = 0; column < projection.size(); ++column) {
+            ASSERT_EQ(kChunkSize, values[column]->size());
+            for (int row = 0; row < kChunkSize; ++row) {
+                EXPECT_EQ(1, values[column]->equals(row, *chunk->get_column_by_index(projection[column]), row));
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(ComplexTypes, LakeNestedSegmentCacheTest, ::testing::Values("STRUCT", "JSON", "ARRAY", "MAP"),
+                         [](const testing::TestParamInfo<const char*>& info) { return std::string(info.param); });
+
+// c2 is a STRUCT column that gains or loses a field after the base rowset was written, so its sub-columns are at
+// other positions in the base segment than in the schema of the partial update that follows.
+class LakeStructFieldPartialUpdateTest : public LakePartialUpdateTestBase,
+                                         public testing::WithParamInterface<std::tuple<PartialUpdateMode, bool>> {
+public:
+    LakeStructFieldPartialUpdateTest() : LakePartialUpdateTestBase("test_lake_struct_field_partial_update") {
+        _tablet_metadata->set_enable_persistent_index(true);
+        _tablet_metadata->set_persistent_index_type(PersistentIndexTypePB::CLOUD_NATIVE);
+        auto* c2 = _tablet_metadata->mutable_schema()->mutable_column(2);
+        c2->set_type("STRUCT");
+        c2->clear_default_value();
+        // The fields that CREATE TABLE declares have no id of their own, only the ones that ADD FIELD adds do.
+        add_field(c2, "a", -1);
+        add_field(c2, "b", -1);
+        add_field(c2, "c", -1);
+        _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+    }
+
+protected:
+    static void add_field(ColumnPB* column, const std::string& name, int32_t unique_id) {
+        auto* field = column->add_children_columns();
+        field->set_unique_id(unique_id);
+        field->set_name(name);
+        field->set_type("INT");
+        field->set_is_nullable(true);
+    }
+
+    // The value of |field| of c2 in the row of |key|. c1 has the value of field "a".
+    static int32_t value_of(int32_t key, std::string_view field) { return key * 10 + (field[0] - 'a'); }
+
+    // Writes columns c0 and |value_columns| of the rows with keys [1, num_rows] and publishes them as |version|. The
+    // values are the ones of value_of() times |factor|.
+    void write_and_publish(const TabletSchemaCSPtr& tablet_schema, const std::vector<uint32_t>& value_columns,
+                           int num_rows, int factor, PartialUpdateMode mode, int64_t version) {
+        std::vector<uint32_t> column_ids{0};
+        column_ids.insert(column_ids.end(), value_columns.begin(), value_columns.end());
+        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema, column_ids), num_rows);
+        std::vector<SlotDescriptor> slots;
+        for (size_t i = 0; i < column_ids.size(); ++i) {
+            const auto& column = tablet_schema->column(column_ids[i]);
+            TypeDescriptor type = TYPE_INT_DESC;
+            if (column.type() == TYPE_STRUCT) {
+                std::vector<std::string> names;
+                for (int j = 0; j < column.subcolumn_count(); ++j) {
+                    names.emplace_back(column.subcolumn(j).name());
+                }
+                type = TypeDescriptor::create_struct_type(names,
+                                                          std::vector<TypeDescriptor>(names.size(), TYPE_INT_DESC));
+            }
+            slots.emplace_back(i, std::string(column.name()), type);
+            chunk->set_slot_id_to_index(i, i);
+            auto* values = chunk->get_column_raw_ptr_by_index(i);
+            for (int key = 1; key <= num_rows; ++key) {
+                if (column.type() == TYPE_STRUCT) {
+                    DatumStruct fields;
+                    for (const auto& name : type.field_names) {
+                        fields.emplace_back(value_of(key, name) * factor);
+                    }
+                    values->append_datum(fields);
+                } else {
+                    values->append_datum(Datum(column.is_key() ? key : value_of(key, "a") * factor));
+                }
+            }
+        }
+        std::vector<SlotDescriptor*> slot_pointers;
+        for (auto& slot : slots) {
+            slot_pointers.emplace_back(&slot);
+        }
+        std::vector<uint32_t> indexes(num_rows);
+        std::iota(indexes.begin(), indexes.end(), 0);
+        const auto tablet_id = _tablet_metadata->id();
+        const auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
+                                             .set_tablet_manager(_tablet_mgr.get())
+                                             .set_tablet_id(tablet_id)
+                                             .set_txn_id(txn_id)
+                                             .set_partition_id(_partition_id)
+                                             .set_mem_tracker(_mem_tracker.get())
+                                             .set_schema_id(tablet_schema->id())
+                                             .set_slot_descriptors(&slot_pointers)
+                                             .set_partial_update_mode(mode)
+                                             .build());
+        ASSERT_OK(writer->open());
+        ASSERT_OK(writer->write(*chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(writer->finish_with_txnlog());
+        writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version, txn_id).status());
+    }
+};
+
+TEST_P(LakeStructFieldPartialUpdateTest, publish_reads_segment_written_before_field_change) {
+    const auto mode = std::get<0>(GetParam());
+    const bool is_add_field = std::get<1>(GetParam());
+    const auto tablet_id = _tablet_metadata->id();
+    ASSERT_NO_FATAL_FAILURE(
+            write_and_publish(_tablet_schema, {1, 2}, kChunkSize, /*factor=*/1, PartialUpdateMode::ROW_MODE, 2));
+
+    TabletSchemaPB new_schema_pb = _tablet_metadata->schema();
+    new_schema_pb.set_id(next_id());
+    new_schema_pb.set_schema_version(new_schema_pb.schema_version() + 1);
+    if (is_add_field) {
+        add_field(new_schema_pb.mutable_column(2), "d", next_id());
+    } else {
+        new_schema_pb.mutable_column(2)->mutable_children_columns()->DeleteSubrange(/*start=*/1, /*num=*/1);
+    }
+    ASSERT_OK(_tablet_mgr->create_schema_file(tablet_id, new_schema_pb));
+    const TabletSchemaCSPtr new_schema = TabletSchema::create(new_schema_pb);
+
+    // The update sets the column that makes its publish read the old values of c2: row mode reads the columns that the
+    // update does not set, for the rows it updates, and column mode the columns it sets, for the rows it leaves alone.
+    const uint32_t updated_column = mode == PartialUpdateMode::ROW_MODE ? 1 : 2;
+    const int updated_rows = kChunkSize / 2;
+    ASSERT_NO_FATAL_FAILURE(write_and_publish(new_schema, {updated_column}, updated_rows, /*factor=*/-1, mode, 3));
+
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, 3));
+    ASSERT_EQ(new_schema->id(), metadata->schema().id());
+    ASSERT_EQ(_tablet_schema->id(), metadata->rowset_to_schema().at(metadata->rowsets(0).id()));
+    const auto read_schema = ChunkHelper::convert_schema(new_schema);
+    auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, read_schema);
+    ASSERT_OK(reader->prepare());
+    ASSERT_OK(reader->open(TabletReaderParams()));
+    auto chunk = ChunkFactory::new_chunk(read_schema, kChunkSize);
+    int rows = 0;
+    while (true) {
+        const auto status = reader->get_next(chunk.get());
+        if (status.is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(status);
+        for (size_t row = 0; row < chunk->num_rows(); ++row, ++rows) {
+            const auto key = chunk->get_column_by_index(0)->get(row).get_int32();
+            const auto factor_of = [&](uint32_t column) {
+                return column == updated_column && key <= updated_rows ? -1 : 1;
+            };
+            EXPECT_EQ(value_of(key, "a") * factor_of(1), chunk->get_column_by_index(1)->get(row).get_int32());
+            const auto fields = chunk->get_column_by_index(2)->get(row).get_struct();
+            ASSERT_EQ(new_schema->column(2).subcolumn_count(), fields.size());
+            for (size_t i = 0; i < fields.size(); ++i) {
+                const auto name = new_schema->column(2).subcolumn(i).name();
+                if (name == "d" && factor_of(2) == 1) {
+                    EXPECT_TRUE(fields[i].is_null()) << "key " << key;
+                } else {
+                    ASSERT_FALSE(fields[i].is_null()) << "key " << key << " field " << name;
+                    EXPECT_EQ(value_of(key, name) * factor_of(2), fields[i].get_int32())
+                            << "key " << key << " field " << name;
+                }
+            }
+        }
+        chunk->reset();
+    }
+    EXPECT_EQ(kChunkSize, rows);
+    reader->close();
+}
+
+INSTANTIATE_TEST_SUITE_P(LakeStructFieldPartialUpdateTest, LakeStructFieldPartialUpdateTest,
+                         ::testing::Combine(::testing::Values(PartialUpdateMode::ROW_MODE,
+                                                              PartialUpdateMode::COLUMN_UPDATE_MODE),
+                                            ::testing::Bool()),
+                         [](const testing::TestParamInfo<std::tuple<PartialUpdateMode, bool>>& info) {
+                             return std::string(std::get<0>(info.param) == PartialUpdateMode::ROW_MODE ? "row"
+                                                                                                       : "column") +
+                                    (std::get<1>(info.param) ? "_mode_add_field" : "_mode_drop_field");
+                         });
+
+class LakeZstdSegmentCacheTest : public LakePartialUpdateTestBase {
+public:
+    LakeZstdSegmentCacheTest() : LakePartialUpdateTestBase("test_lake_zstd_segment_cache") {}
+};
+
+TEST_F(LakeZstdSegmentCacheTest, get_column_values_bypasses_persisted_compression_dictionary) {
+    constexpr int kRows = 400;
+    constexpr int64_t kCacheCapacity = 128 * 1024;
+    const bool saved_use_segment_cache = config::lake_pk_partial_update_use_segment_cache;
+    const bool saved_write_dictionary = config::enable_zstd_compression_dict;
+    DeferOp restore([&]() {
+        config::lake_pk_partial_update_use_segment_cache = saved_use_segment_cache;
+        config::enable_zstd_compression_dict = saved_write_dictionary;
+        _tablet_mgr->metacache()->update_segment_metadata_capacity(1024 * 1024);
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    config::lake_pk_partial_update_use_segment_cache = true;
+    config::enable_zstd_compression_dict = true;
+
+    auto metadata = std::make_shared<TabletMetadata>(*_tablet_metadata);
+    auto* schema_pb = metadata->mutable_schema();
+    schema_pb->set_id(next_id());
+    auto* dictionary_column = schema_pb->mutable_column(2);
+    dictionary_column->set_type("VARCHAR");
+    dictionary_column->set_length(65535);
+    dictionary_column->clear_default_value();
+    dictionary_column->set_use_zstd_compression(true);
+    dictionary_column->set_zstd_compression_page_size(4096);
+    const TabletSchemaPtr tablet_schema = TabletSchema::create(*schema_pb);
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), kRows);
+    // Each distinct value exceeds one data page. A plain page cannot exploit the common random
+    // prefix, whereas a dictionary sampled from the first value can. This keeps a real dictionary
+    // under the normal writer's gain threshold, without forcing retention through test options.
+    uint64_t random_state = 12345678901234567ULL;
+    auto next_char = [&]() {
+        random_state ^= random_state << 13;
+        random_state ^= random_state >> 7;
+        random_state ^= random_state << 17;
+        return static_cast<char>('a' + (random_state % 26));
+    };
+    std::string prefix(5000, ' ');
+    std::generate(prefix.begin(), prefix.end(), next_char);
+    for (int row = 0; row < kRows; ++row) {
+        chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(row));
+        chunk->get_column_raw_ptr_by_index(1)->append_datum(Datum(100 + row));
+        std::string value = prefix;
+        for (int byte = 0; byte < 1200; ++byte) {
+            value.push_back(next_char());
+        }
+        chunk->get_column_raw_ptr_by_index(2)->append_datum(Datum(Slice(value)));
+    }
+
+    const auto tablet_id = metadata->id();
+    const auto filename = fmt::format("zstd_cache_{}.dat", next_id());
+    FileInfo file_info{.path = _tablet_mgr->segment_location(tablet_id, filename)};
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(file_info.path));
+    ASSIGN_OR_ABORT(auto file, fs->new_writable_file(file_info.path));
+    SegmentWriter writer(std::move(file), 0, tablet_schema, SegmentWriterOptions{});
+    ASSERT_OK(writer.init());
+    ASSERT_OK(writer.append_chunk(*chunk));
+    uint64_t file_size = 0, index_size = 0, footer_position = 0;
+    ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_position));
+    file_info.size = file_size;
+    ASSIGN_OR_ABORT(auto read_file, fs->new_random_access_file(file_info.path));
+    SegmentFooterPB footer;
+    ASSERT_OK(Segment::parse_segment_footer(read_file.get(), &footer, nullptr, nullptr).status());
+    ASSERT_EQ(3, footer.columns_size());
+    ASSERT_TRUE(footer.columns(2).has_zstd_compression_dict_page());
+    ASSERT_GT(footer.columns(2).zstd_compression_dict_page().size(), 0);
+    RecordProperty("persisted_dictionary_page_bytes", footer.columns(2).zstd_compression_dict_page().size());
+
+    std::vector<uint32_t> rowids(kRows);
+    std::iota(rowids.begin(), rowids.end(), 0);
+    {
+        ASSIGN_OR_ABORT(auto probe, Segment::open(fs, file_info, 0, tablet_schema));
+        const auto* reader = probe->column_with_uid(dictionary_column->unique_id());
+        ASSERT_NE(nullptr, reader);
+        ASSERT_TRUE(reader->has_zstd_compression_dict());
+        ASSIGN_OR_ABORT(auto iter, probe->new_column_iterator(tablet_schema->column(2), nullptr));
+        OlapReaderStatistics stats;
+        ColumnIteratorOptions options;
+        options.stats = &stats;
+        options.read_file = read_file.get();
+        ASSERT_OK(iter->init(options));
+        const auto before_dictionary_load = probe->mem_usage();
+        auto values = chunk->get_column_by_index(2)->clone_empty();
+        ASSERT_OK(iter->fetch_values_by_rowid(rowids.data(), rowids.size(), values.get()));
+        ASSERT_EQ(kRows, values->size());
+        // The old top-level-column estimate admits this segment, although loading its persisted
+        // dictionary alone adds more than a shard's entire budget and makes it evict itself.
+        ASSERT_LE(tablet_schema->num_columns() * 1024, kCacheCapacity / kNumShards);
+        const auto dictionary_bytes = probe->mem_usage() - before_dictionary_load;
+        RecordProperty("loaded_dictionary_bytes", static_cast<int>(dictionary_bytes));
+        RecordProperty("cache_shard_bytes", static_cast<int>(kCacheCapacity / kNumShards));
+        ASSERT_GT(dictionary_bytes, kCacheCapacity / kNumShards);
+    }
+    ASSERT_EQ(nullptr, _tablet_mgr->metacache()->lookup_segment(MetacacheKey::TEST_from_string(file_info.cache_key())));
+    auto* rowset = metadata->add_rowsets();
+    rowset->set_id(1);
+    rowset->set_num_rows(kRows);
+    auto* segment_meta = rowset->add_segment_metas();
+    segment_meta->set_filename(filename);
+    segment_meta->set_size(file_size);
+    RssidFileInfoContainer container;
+    container.add_rssid_to_file(*metadata);
+    Tablet tablet(_tablet_mgr.get(), tablet_id);
+    const TabletMetadataPtr read_metadata = metadata;
+    const TxnLogPB_OpWrite op_write;
+    const RowsetUpdateStateParams params{op_write, tablet_schema, read_metadata, &tablet, container};
+    const std::map<uint32_t, std::vector<uint32_t>> rowids_by_rssid{{1, rowids}};
+    _tablet_mgr->metacache()->update_segment_metadata_capacity(kCacheCapacity);
+    std::vector<bool> decisions;
+    SyncPoint::GetInstance()->SetCallBack("UpdateManager::get_column_values:fill_meta_cache",
+                                          [&](void* arg) { decisions.push_back(*static_cast<bool*>(arg)); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    // Disabling new dictionary writes cannot remove dictionaries from existing files. Check both
+    // switch values and a scalar-only projection: the bypass belongs to the construction schema.
+    for (bool write_dictionary : {true, false}) {
+        config::enable_zstd_compression_dict = write_dictionary;
+        for (const auto& projection : {std::vector<uint32_t>{1}, std::vector<uint32_t>{1, 2}}) {
+            decisions.clear();
+            MutableColumns values;
+            for (auto column_id : projection) {
+                values.emplace_back(chunk->get_column_by_index(column_id)->clone_empty());
+            }
+            ASSERT_OK(_primary_key_mgr->get_column_values(params, projection, false, rowids_by_rssid, &values));
+            ASSERT_EQ(1, decisions.size());
+            EXPECT_FALSE(decisions.front()) << "bypass must be decided before the first cache insertion";
+            for (size_t column = 0; column < projection.size(); ++column) {
+                ASSERT_EQ(kRows, values[column]->size());
+                for (int row = 0; row < kRows; ++row) {
+                    EXPECT_EQ(1, values[column]->equals(row, *chunk->get_column_by_index(projection[column]), row));
+                }
+            }
+        }
+    }
+}
+>>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332))
 
 class LakeIncompleteSortKeyPartialUpdateTest : public TestBase {
 public:
