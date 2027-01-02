@@ -1,0 +1,23 @@
+-- name: test_reduce_cast_chain
+create table t_cast_chain (id int, l largeint, d double) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_cast_chain values (1, 5, 127.5), (2, 9223372036854775807, -128.5), (3, 9223372036854775808, -129), (4, -9223372036854775809, 3.7), (5, null, null);
+-- result:
+-- !result
+select id, cast(cast(l as bigint) as double) is null, cast(cast(l as bigint) as float) is null, cast(l as double) is null from t_cast_chain order by id;
+-- result:
+1	0	0	0
+2	0	0	0
+3	1	1	0
+4	1	1	0
+5	1	1	1
+-- !result
+select id, cast(cast(d as bigint) as tinyint), cast(d as tinyint) from t_cast_chain order by id;
+-- result:
+1	127	127
+2	-128	None
+3	None	None
+4	3	3
+5	None	None
+-- !result
