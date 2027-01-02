@@ -233,28 +233,27 @@ TEST_F(LoadSpillBlockContainerTest, test_block_group_with_slot_idx) {
     auto container = block_manager->block_container();
     ASSERT_TRUE(container->empty());
 
-    auto* group0 = container->create_block_group(0);
-    auto* group1 = container->create_block_group(1);
-    auto* group2 = container->create_block_group(2);
-
-    ASSERT_NE(group0, nullptr);
-    ASSERT_NE(group1, nullptr);
-    ASSERT_NE(group2, nullptr);
+    auto group0 = std::make_shared<spill::BlockGroup>();
+    auto group1 = std::make_shared<spill::BlockGroup>();
+    auto group2 = std::make_shared<spill::BlockGroup>();
 
     ASSIGN_OR_ABORT(auto block0, block_manager->acquire_block(1024));
     ASSERT_OK(block0->append({Slice("data0")}));
     ASSERT_OK(block0->flush());
-    container->append_block(group0, block0);
+    group0->append(block0);
+    container->add_block_group(std::move(group0), 0);
 
     ASSIGN_OR_ABORT(auto block1, block_manager->acquire_block(1024));
     ASSERT_OK(block1->append({Slice("data1")}));
     ASSERT_OK(block1->flush());
-    container->append_block(group1, block1);
+    group1->append(block1);
+    container->add_block_group(std::move(group1), 1);
 
     ASSIGN_OR_ABORT(auto block2, block_manager->acquire_block(1024));
     ASSERT_OK(block2->append({Slice("data2")}));
     ASSERT_OK(block2->flush());
-    container->append_block(group2, block2);
+    group2->append(block2);
+    container->add_block_group(std::move(group2), 2);
 
     ASSERT_FALSE(container->empty());
 
@@ -280,31 +279,30 @@ TEST_F(LoadSpillBlockContainerTest, test_block_group_ordering) {
 
     auto container = block_manager->block_container();
 
-    auto* group5 = container->create_block_group(5);
-    auto* group2 = container->create_block_group(2);
-    auto* group8 = container->create_block_group(8);
-    auto* group1 = container->create_block_group(1);
-
-    ASSERT_NE(group5, nullptr);
-    ASSERT_NE(group2, nullptr);
-    ASSERT_NE(group8, nullptr);
-    ASSERT_NE(group1, nullptr);
+    auto group5 = std::make_shared<spill::BlockGroup>();
+    auto group2 = std::make_shared<spill::BlockGroup>();
+    auto group8 = std::make_shared<spill::BlockGroup>();
+    auto group1 = std::make_shared<spill::BlockGroup>();
 
     ASSIGN_OR_ABORT(auto block0, block_manager->acquire_block(1024));
     ASSERT_OK(block0->flush());
-    container->append_block(group5, block0);
+    group5->append(block0);
+    container->add_block_group(std::move(group5), 5);
 
     ASSIGN_OR_ABORT(auto block1, block_manager->acquire_block(1024));
     ASSERT_OK(block1->flush());
-    container->append_block(group2, block1);
+    group2->append(block1);
+    container->add_block_group(std::move(group2), 2);
 
     ASSIGN_OR_ABORT(auto block2, block_manager->acquire_block(1024));
     ASSERT_OK(block2->flush());
-    container->append_block(group8, block2);
+    group8->append(block2);
+    container->add_block_group(std::move(group8), 8);
 
     ASSIGN_OR_ABORT(auto block3, block_manager->acquire_block(1024));
     ASSERT_OK(block3->flush());
-    container->append_block(group1, block3);
+    group1->append(block3);
+    container->add_block_group(std::move(group1), 1);
 
     auto& groups = container->block_groups();
     ASSERT_EQ(4, groups.size());
@@ -334,8 +332,7 @@ TEST_F(LoadSpillBlockContainerTest, test_multiple_blocks_per_group) {
 
     auto container = block_manager->block_container();
 
-    auto* group = container->create_block_group(10);
-    ASSERT_NE(group, nullptr);
+    auto group = std::make_shared<spill::BlockGroup>();
 
     std::vector<spill::BlockPtr> blocks;
     for (int i = 0; i < 5; i++) {
@@ -343,14 +340,16 @@ TEST_F(LoadSpillBlockContainerTest, test_multiple_blocks_per_group) {
         std::string data = "data" + std::to_string(i);
         ASSERT_OK(block->append({Slice(data)}));
         ASSERT_OK(block->flush());
-        container->append_block(group, block);
+        group->append(block);
         blocks.push_back(block);
     }
 
+    container->add_block_group(std::move(group), 10);
     auto& groups = container->block_groups();
     ASSERT_EQ(1, groups.size());
     ASSERT_EQ(10, groups[0].slot_idx);
     ASSERT_EQ(5, groups[0].block_group->blocks().size());
+    ASSERT_EQ(25, container->total_bytes());
 
     for (auto& block : blocks) {
         ASSERT_OK(block_manager->release_block(block));

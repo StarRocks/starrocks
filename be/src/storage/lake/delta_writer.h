@@ -177,7 +177,8 @@ public:
     // use-after-free when close() concurrently resets the token.
     std::shared_ptr<FlushToken> get_flush_token() const;
 
-    bool has_spill_block() const;
+    // Whether a flush was submitted to the spill sink before finish.
+    bool has_submitted_spill_flush() const;
 
     const DictColumnsValidMap* global_dict_columns_valid_info() const;
     const GlobalDictByNameMaps* global_dict_map() const;

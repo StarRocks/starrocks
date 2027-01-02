@@ -289,10 +289,20 @@ inline int AsyncDeltaWriterImpl::execute(void* meta, bthread::TaskIterator<Async
         }
         case kFinishTask: {
             auto finish_task = std::static_pointer_cast<FinishTask>(task_ptr);
+            const bool spill_flush_submitted = delta_writer->has_submitted_spill_flush();
+            if (st.ok() && spill_flush_submitted) {
+                // Preserve finish's cancellation precedence before checking for a recorded flush error.
+                st = delta_writer->cancel_status();
+                if (auto flush_token = delta_writer->get_flush_token(); st.ok() && flush_token != nullptr) {
+                    st = flush_token->status();
+                }
+                LOG_IF(ERROR, !st.ok()) << "Fail to finish write. tablet_id: " << delta_writer->tablet_id()
+                                        << " txn_id: " << delta_writer->txn_id() << ": " << st;
+            }
             if (!st.ok()) {
                 finish_task->cb(st);
-            } else if (delta_writer->has_spill_block()) {
-                // If there are spill blocks, we merge them using another thread pool
+            } else if (spill_flush_submitted) {
+                // Keep the flush wait and final merge on the bounded merge pool.
                 auto merge_task = std::make_shared<MergeBlockTask>(finish_task, async_writer);
                 auto res = async_writer->_block_merge_token->submit(merge_task);
                 if (!res.ok()) {

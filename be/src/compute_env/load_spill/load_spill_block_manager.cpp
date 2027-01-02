@@ -26,25 +26,11 @@
 
 namespace starrocks {
 
-void LoadSpillBlockContainer::append_block(spill::BlockGroup* block_group, const spill::BlockPtr& block) {
-    // Move append outside the lock to reduce lock contention
-    block_group->append(block);
+void LoadSpillBlockContainer::add_block_group(spill::BlockGroupPtr block_group, int64_t slot_idx) {
+    const size_t bytes = block_group->data_size();
     std::lock_guard guard(_mutex);
-    _total_bytes += block->size();
-}
-
-// Create a new block group tagged with the given slot_idx
-// @param slot_idx: slot index from flush token, used to track submission order
-// @return: pointer to the newly created block group
-spill::BlockGroup* LoadSpillBlockContainer::create_block_group(int64_t slot_idx) {
-    std::lock_guard guard(_mutex);
-    _block_groups.emplace_back(BlockGroupPtrWithSlot{std::make_shared<spill::BlockGroup>(), slot_idx});
-    return _block_groups.back().block_group.get();
-}
-
-void LoadSpillBlockContainer::remove_block_group(const spill::BlockGroup* block_group) {
-    std::lock_guard guard(_mutex);
-    std::erase_if(_block_groups, [&](const auto& group) { return group.block_group.get() == block_group; });
+    _block_groups.push_back({std::move(block_group), slot_idx});
+    _total_bytes += bytes;
 }
 
 bool LoadSpillBlockContainer::empty() {

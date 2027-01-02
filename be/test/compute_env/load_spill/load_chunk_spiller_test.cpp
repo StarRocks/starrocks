@@ -23,6 +23,7 @@
 
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
+#include "base/uid_util.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/field.h"
@@ -34,6 +35,7 @@
 #include "compute_env/load_spill/load_spill_block_manager.h"
 #include "compute_env/load_spill/load_spill_slot_tracker.h"
 #include "compute_env/spill/dir_manager.h"
+#include "compute_env/spill/spill_metrics.h"
 #include "compute_env/spill/spiller.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
@@ -137,10 +139,71 @@ TEST_F(LoadChunkSpillerTest, test_spill_without_query_context_uses_local_spill_c
     ASSERT_NE(nullptr, _spiller->spiller()->metrics().total_spill_bytes);
 }
 
-// The caller of a failed spill still has the whole chunk, so no part of it may be left to merge.
+TEST_F(LoadChunkSpillerTest, failed_spills_are_not_published_for_merge) {
+    const auto previous_chunk_bytes = config::load_spill_max_chunk_bytes;
+    DeferOp restore_config([previous_chunk_bytes] { config::load_spill_max_chunk_bytes = previous_chunk_bytes; });
+    config::load_spill_max_chunk_bytes = 1; // Serialize one row at a time.
+
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(local_spill_dir()));
+    constexpr int64_t capacity = 1024 * 1024;
+    auto dir = std::make_shared<spill::Dir>(local_spill_dir(), fs, capacity);
+    spill::DirManager dir_manager({dir});
+    LoadSpillBlockManager block_manager(generate_uuid(), TUniqueId(), kTestDir, nullptr, &dir_manager);
+    ASSERT_OK(block_manager.init());
+    LoadChunkSpiller spiller(&block_manager, _profile.get(), _slot_tracker.get());
+
+    auto* sync_point = SyncPoint::GetInstance();
+    int64_t reserved = 0;
+    sync_point->EnableProcessing();
+    DeferOp clear_callback([&] {
+        sync_point->DisableProcessing();
+        sync_point->ClearCallBack("PosixFileSystem::appendv");
+        dir->dec_size(reserved);
+    });
+
+    TEST_ENABLE_ERROR_POINT("PosixFileSystem::appendv", Status::IOError("injected local spill write error"));
+    auto first = spiller.spill(*gen_data(1, 0), 0);
+    TEST_DISABLE_ERROR_POINT("PosixFileSystem::appendv");
+    ASSERT_TRUE(first.status().is_io_error()) << first.status();
+    ASSERT_TRUE(spiller.empty());
+    ASSERT_EQ(0, spiller.total_bytes());
+    ASSERT_FALSE(_slot_tracker->is_slot_ready(0, 0));
+
+    ASSIGN_OR_ABORT(auto bytes, spiller.spill(*gen_data(1, 0), 0));
+    sync_point->SetCallBack("PosixFileSystem::appendv", [&](void* arg) {
+        if (reserved == 0) {
+            // Fill the local directory so the next row freezes the local block and spills remotely.
+            reserved = capacity - dir->get_current_size();
+            EXPECT_TRUE(dir->inc_size(reserved));
+        } else {
+            *static_cast<Status*>(arg) = Status::IOError("injected remote spill write error");
+        }
+    });
+    auto* metrics = SpillMetrics::instance();
+    const auto local_blocks_before = metrics->load_spill_local_blocks_write_total.value();
+    auto partial = spiller.spill(*gen_data(2, 1), 1);
+    ASSERT_TRUE(partial.status().is_io_error()) << partial.status();
+    EXPECT_EQ("injected remote spill write error", partial.status().message());
+    EXPECT_EQ(local_blocks_before + 1, metrics->load_spill_local_blocks_write_total.value());
+    EXPECT_EQ(bytes, spiller.total_bytes());
+    EXPECT_FALSE(_slot_tracker->is_slot_ready(1, 1));
+
+    size_t rows = 0;
+    ASSERT_OK(spiller.merge_write(
+            capacity, capacity, false, false,
+            [&](Chunk* chunk) {
+                rows += chunk->num_rows();
+                return Status::OK();
+            },
+            [] { return Status::OK(); }));
+    EXPECT_EQ(1, rows);
+}
+
+// A failed spill leaves existing groups intact and never publishes a partial group.
 TEST_F(LoadChunkSpillerTest, test_failed_spill_leaves_no_block) {
     spill_chunks_with_slot_idx({{0, 0}});
     auto* container = _block_manager->block_container();
+    ASSERT_EQ(1, container->block_groups().size());
     const auto kept_group = container->block_groups()[0].block_group;
 
     // Spill one row at a time. The local disk is full from the second row on, and the remote block fails too.
@@ -203,6 +266,33 @@ TEST_F(LoadChunkSpillerTest, test_generate_merge_input_batch_non_continuous) {
 
     ASSERT_TRUE(task_or.ok());
     ASSERT_EQ(task_or.value().total_block_groups, 2);
+}
+
+TEST_F(LoadChunkSpillerTest, eager_merge_waits_for_earlier_spill) {
+    auto eager_merge = [this](size_t target_size) {
+        return _spiller->generate_merge_input_batch(target_size, std::numeric_limits<size_t>::max(), true /* do_sort */,
+                                                    false /* do_agg */, false /* final_round */);
+    };
+
+    // Slot 1 completed without a block group. Slot 2 is visible while slot 0 is still pending.
+    Chunk empty_chunk;
+    ASSERT_OK(_spiller->spill(empty_chunk, 1).status());
+    const size_t slot2_bytes = spill_chunks_with_slot_idx({{200, 2}});
+    ASSIGN_OR_ABORT(auto blocked, eager_merge(slot2_bytes));
+    ASSERT_EQ(nullptr, blocked.merge_itr);
+
+    const size_t slot0_bytes = spill_chunks_with_slot_idx({{0, 0}});
+    const size_t slot3_bytes = spill_chunks_with_slot_idx({{300, 3}});
+
+    // Force separate batches so ordering across batch boundaries is tested.
+    const std::pair<int64_t, size_t> expected_batches[] = {{0, slot0_bytes}, {2, slot2_bytes}, {3, slot3_bytes}};
+    for (const auto& [slot_idx, bytes] : expected_batches) {
+        ASSIGN_OR_ABORT(auto batch, eager_merge(bytes));
+        ASSERT_NE(nullptr, batch.merge_itr);
+        EXPECT_EQ(slot_idx, batch.slot_idx);
+        EXPECT_EQ(1, batch.block_groups.size());
+    }
+    EXPECT_TRUE(_spiller->empty());
 }
 
 // Test final round merge with non-continuous slot indices should fail

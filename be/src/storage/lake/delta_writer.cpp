@@ -244,7 +244,7 @@ public:
         return _flush_token;
     }
 
-    bool has_spill_block() const;
+    bool has_submitted_spill_flush() const { return _has_submitted_spill_flush; }
 
     const DictColumnsValidMap* global_dict_columns_valid_info() const;
 
@@ -401,6 +401,7 @@ private:
     RuntimeProfile* _profile = nullptr;
     // Used for maintain spill block for bulk load.
     std::unique_ptr<LoadSpillBlockManager> _load_spill_block_mgr;
+    bool _has_submitted_spill_flush = false;
     // End of data ingestion
     bool _eos = false;
     DeltaWriterStat _stats;
@@ -473,10 +474,6 @@ Status DeltaWriterImpl::check_immutable() {
 
 int64_t DeltaWriterImpl::last_write_ts() const {
     return _last_write_ts;
-}
-
-bool DeltaWriterImpl::has_spill_block() const {
-    return _load_spill_block_mgr != nullptr && _load_spill_block_mgr->has_spill_block();
 }
 
 const DictColumnsValidMap* DeltaWriterImpl::global_dict_columns_valid_info() const {
@@ -794,6 +791,10 @@ inline Status DeltaWriterImpl::flush_async() {
             if (_miss_auto_increment_column && _mem_table->get_result_chunk() != nullptr) {
                 RETURN_IF_ERROR(fill_auto_increment_id(*_mem_table->get_result_chunk()));
             }
+        }
+        if (!_eos && _load_spill_block_mgr != nullptr) {
+            // A pre-EOS flush can spill. Record it at submission so finish can also see queued work.
+            _has_submitted_spill_flush = true;
         }
         st = _flush_token->submit(
                 std::move(_mem_table), _eos, [this](SegmentPBPtr seg, bool eos, int64_t flush_data_size) {
@@ -1677,8 +1678,8 @@ std::shared_ptr<FlushToken> DeltaWriter::get_flush_token() const {
     return _impl->get_flush_token();
 }
 
-bool DeltaWriter::has_spill_block() const {
-    return _impl->has_spill_block();
+bool DeltaWriter::has_submitted_spill_flush() const {
+    return _impl->has_submitted_spill_flush();
 }
 
 const DictColumnsValidMap* DeltaWriter::global_dict_columns_valid_info() const {
