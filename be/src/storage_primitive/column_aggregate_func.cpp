@@ -433,6 +433,7 @@ ColumnAggregatorPtr ColumnAggregatorFactory::create_key_column_aggregator(const 
         CASE_NEW_KEY_AGGREGATOR(TYPE_BOOLEAN, BooleanColumn)
         CASE_NEW_KEY_AGGREGATOR(TYPE_CHAR, BinaryColumn)
         CASE_NEW_KEY_AGGREGATOR(TYPE_VARCHAR, BinaryColumn)
+        CASE_NEW_KEY_AGGREGATOR(TYPE_VARBINARY, BinaryColumn)
         CASE_NEW_KEY_AGGREGATOR(TYPE_DECIMALV2, DecimalColumn)
         CASE_NEW_KEY_AGGREGATOR(TYPE_DECIMAL32, Decimal32Column)
         CASE_NEW_KEY_AGGREGATOR(TYPE_DECIMAL64, Decimal64Column)

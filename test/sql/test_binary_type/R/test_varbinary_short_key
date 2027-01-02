@@ -1,0 +1,76 @@
+-- name: test_varbinary_short_key
+create table t (b varbinary not null, i int not null, v int) duplicate key (b, i) distributed by hash (v) buckets 1 properties ('replication_num' = '1');
+-- result:
+-- !result
+insert into t select to_binary(if(n % 2 = 0, '61', '6101'), 'hex'), n, 1 from table(generate_series(1, 20000)) g(n);
+-- result:
+-- !result
+select count(*), sum(i) from t where b = to_binary('61', 'hex');
+-- result:
+10000	100010000
+-- !result
+select count(*), sum(i) from t where b > to_binary('61', 'hex');
+-- result:
+10000	100000000
+-- !result
+select count(*), sum(i) from t where b = to_binary('61', 'hex') and i > 15000;
+-- result:
+2500	43752500
+-- !result
+set tablet_internal_parallel_mode = 'force_split';
+-- result:
+-- !result
+select count(*), sum(i) from t;
+-- result:
+20000	200010000
+-- !result
+select hex(b), count(*), sum(i) from t group by b order by 1;
+-- result:
+61	10000	100010000
+6101	10000	100000000
+-- !result
+create table a (b varbinary not null, i int not null, v bigint sum) aggregate key (b, i) distributed by hash (i) buckets 1 properties ('replication_num' = '1');
+-- result:
+-- !result
+insert into a select to_binary(if(n % 2 = 0, '61', '6101'), 'hex'), n, 1 from table(generate_series(1, 100000)) g(n);
+-- result:
+-- !result
+insert into a values (to_binary('61', 'hex'), 2, 10), (to_binary('6101', 'hex'), 2, 20);
+-- result:
+-- !result
+select hex(b), i, v from a where i <= 3 order by 1, 2;
+-- result:
+61	2	11
+6101	1	1
+6101	2	20
+6101	3	1
+-- !result
+select count(*), sum(v), sum(i) from (select b, i, v from a) x where v > 0;
+-- result:
+100001	100030	5000050002
+-- !result
+select hex(b), count(*), sum(v), sum(i) from (select b, i, v from a) x where v > 0 group by b order by 1;
+-- result:
+61	50000	50010	2500050000
+6101	50001	50020	2500000002
+-- !result
+create table u (b varbinary not null, i int not null, v bigint) unique key (b, i) distributed by hash (i) buckets 1 properties ('replication_num' = '1');
+-- result:
+-- !result
+insert into u select to_binary(if(n % 2 = 0, '61', '6101'), 'hex'), n, 1 from table(generate_series(1, 100000)) g(n);
+-- result:
+-- !result
+insert into u values (to_binary('61', 'hex'), 2, 10), (to_binary('6101', 'hex'), 2, 20);
+-- result:
+-- !result
+select hex(b), i, v from u where i <= 3 order by 1, 2;
+-- result:
+61	2	10
+6101	1	1
+6101	2	20
+6101	3	1
+-- !result
+select count(*), sum(v), sum(i) from u;
+-- result:
+100001	100029	5000050002
+-- !result

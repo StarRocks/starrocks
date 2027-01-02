@@ -68,10 +68,19 @@ public:
     // Encode the key to look up in the short key index. |upper_bound| tells whether the result is passed to the
     // index's upper_bound() or lower_bound().
     //
-    // The short key encoding of DECIMAL256 is empty, so index entries are ordered only by the columns before the
-    // first DECIMAL256 one. If the key reaches such a column, the result covers every entry that shares the columns
-    // before it, whatever |padding| is, and the caller has to find the exact row in that wider range.
+    // Index entries are ordered only by the columns before the first one that breaks_short_key_order(). If the key
+    // reaches such a column, the result covers every entry that shares the columns before it, whatever |padding| is,
+    // and the caller has to find the exact row in that wider range.
     std::string short_key_index_bound(size_t num_short_keys, uint8_t padding, bool upper_bound) const;
+
+    // Whether short key index entries are not ordered as the rows are from a column of |type| on. |is_last| tells
+    // whether it is the last short key column.
+    // - The short key encoding of DECIMAL256 is empty.
+    // - VARBINARY is encoded without a terminator, so a value and a longer one it is a prefix of compare by the bytes
+    //   of the next column. VARCHAR has the same encoding, but FE always ends the short key with it.
+    static bool breaks_short_key_order(LogicalType type, bool is_last) {
+        return type == TYPE_DECIMAL256 || (type == TYPE_VARBINARY && !is_last);
+    }
 
     std::string debug_string() const;
 
@@ -122,7 +131,7 @@ inline std::string SeekTuple::short_key_encode(size_t num_short_keys, uint8_t pa
 inline std::string SeekTuple::short_key_index_bound(size_t num_short_keys, uint8_t padding, bool upper_bound) const {
     const size_t n = std::min(num_short_keys, columns());
     for (size_t cid = 0; cid < n; cid++) {
-        if (schema().field(cid)->type()->type() == TYPE_DECIMAL256) {
+        if (breaks_short_key_order(schema().field(cid)->type()->type(), cid + 1 == num_short_keys)) {
             std::string output = short_key_encode(cid, padding);
             output.push_back(upper_bound ? KEY_MAXIMAL_MARKER : KEY_MINIMAL_MARKER);
             return output;

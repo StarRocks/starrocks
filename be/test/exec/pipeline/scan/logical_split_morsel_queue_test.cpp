@@ -28,10 +28,12 @@
 #include <vector>
 
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/global_dict/types.h"
 #include "exec_primitive/pipeline/scan/split_morsel_ticket_checker.h"
+#include "fs/fs_factory.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/InternalService_types.h"
 #include "storage/base_tablet.h"
@@ -46,6 +48,7 @@
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
 #include "storage/rowset/short_key_range_option.h"
+#include "storage/seek_range.h"
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage_primitive/chunk_iterator.h"
@@ -79,22 +82,47 @@ ColumnPB create_decimal256_key_pb(int32_t id) {
     return col;
 }
 
-// The same columns as make_schema(), with one DECIMAL256 key and both keys in the short key.
-std::shared_ptr<TabletSchema> make_decimal256_schema(bool decimal_first) {
+ColumnPB create_varbinary_key_pb(int32_t id) {
+    ColumnPB col = create_int_key_pb(id);
+    col.set_type("VARBINARY");
+    col.set_length(1024);
+    col.set_index_length(16);
+    return col;
+}
+
+// The same columns as make_schema(), with one key of |type| and both keys in the short key.
+std::shared_ptr<TabletSchema> make_mixed_key_schema(LogicalType type, bool type_first) {
+    auto create_key_pb = type == TYPE_DECIMAL256 ? create_decimal256_key_pb : create_varbinary_key_pb;
     std::vector<ColumnPB> cols;
-    cols.push_back(decimal_first ? create_decimal256_key_pb(1) : create_int_key_pb(1));
-    cols.push_back(decimal_first ? create_int_key_pb(2) : create_decimal256_key_pb(2));
+    cols.push_back(type_first ? create_key_pb(1) : create_int_key_pb(1));
+    cols.push_back(type_first ? create_int_key_pb(2) : create_key_pb(2));
     cols.push_back(create_int_value_pb(/*id=*/3));
     auto unique = TabletSchemaHelper::create_tablet_schema(cols, /*num_short_key_columns=*/2);
     return std::shared_ptr<TabletSchema>(std::move(unique));
 }
 
+// The VARBINARY key of |v| is |v| bytes of 0x01, so every key is a prefix of all the greater ones.
 Datum make_key(LogicalType type, int32_t v) {
-    return type == TYPE_DECIMAL256 ? Datum(int256_t(v)) : Datum(v);
+    static const std::string kBytes(1024, '\x01');
+    switch (type) {
+    case TYPE_DECIMAL256:
+        return Datum(int256_t(v));
+    case TYPE_VARBINARY:
+        return Datum(Slice(kBytes.data(), v));
+    default:
+        return Datum(v);
+    }
 }
 
 int32_t key_value(const Field& field, const Datum& datum) {
-    return field.type()->type() == TYPE_DECIMAL256 ? static_cast<int32_t>(datum.get_int256().low) : datum.get_int32();
+    switch (field.type()->type()) {
+    case TYPE_DECIMAL256:
+        return static_cast<int32_t>(datum.get_int256().low);
+    case TYPE_VARBINARY:
+        return static_cast<int32_t>(datum.get_slice().size);
+    default:
+        return datum.get_int32();
+    }
 }
 
 // A chunk of |n| rows for i in [begin, begin+n): c0 = i / 10, c1 = i, v = 0. Monotonic in (c0, c1)
@@ -176,12 +204,12 @@ class LogicalSplitMorselQueueTest : public ::testing::Test {
 public:
     void SetUp() override {
         _fs = std::make_shared<MemoryFileSystem>();
-        ASSERT_OK(_fs->create_dir(kDir));
+        ASSERT_OK(_fs->create_dir(_dir));
     }
 
     // Write one segment and return it opened and index-loaded.
     SegmentSharedPtr write_segment(const std::shared_ptr<TabletSchema>& schema, uint32_t seg_id, int begin, int n) {
-        std::string path = kDir + "/seg_" + std::to_string(_next_file_seq++) + ".dat";
+        std::string path = _dir + "/seg_" + std::to_string(_next_file_seq++) + ".dat";
         auto chunk = make_chunk(schema, begin, n);
         ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(path));
         SegmentWriterOptions opts;
@@ -233,8 +261,8 @@ public:
     }
 
 protected:
-    std::shared_ptr<MemoryFileSystem> _fs;
-    const std::string kDir = "/logical_split_test";
+    std::shared_ptr<FileSystem> _fs;
+    std::string _dir = "/logical_split_test";
     uint32_t _next_file_seq = 0;
 };
 
@@ -298,11 +326,14 @@ TEST_F(LogicalSplitMorselQueueTest, logical_split_matches_full_scan) {
     EXPECT_EQ(sorted(expected_rows(0, 150)), sorted(collected));
 }
 
-// The short key encoding of DECIMAL256 is empty. As the last short key column it leaves the entries ordered, so the tablet
-// is still split; followed by another column it does not, so the tablet is read by one morsel. No row is lost either way.
-TEST_F(LogicalSplitMorselQueueTest, decimal256_short_key) {
-    for (bool decimal_first : {false, true}) {
-        auto schema = make_decimal256_schema(decimal_first);
+// The short key encoding of DECIMAL256 is empty, and that of VARBINARY has no terminator. As the last short key column they
+// leave the entries ordered, so the tablet is still split; followed by another column they do not, so the tablet is read by
+// one morsel. No row is lost either way.
+TEST_F(LogicalSplitMorselQueueTest, short_key_that_breaks_order) {
+    for (auto [type, type_first] : std::vector<std::pair<LogicalType, bool>>{
+                 {TYPE_DECIMAL256, false}, {TYPE_DECIMAL256, true}, {TYPE_VARBINARY, false}, {TYPE_VARBINARY, true}}) {
+        SCOPED_TRACE(std::string(logical_type_to_string(type)) + (type_first ? " first" : " last"));
+        auto schema = make_mixed_key_schema(type, type_first);
         auto segment = write_segment(schema, 0, 0, 150);
         BaseRowsetSharedPtr rowset =
                 std::make_shared<FakeRowset>(std::vector<SegmentSharedPtr>{segment}, /*overlapped=*/false, /*id=*/1);
@@ -327,12 +358,43 @@ TEST_F(LogicalSplitMorselQueueTest, decimal256_short_key) {
                                                    logical->get_short_key_ranges_option()->short_key_ranges);
             collected.insert(collected.end(), rows.begin(), rows.end());
         }
-        if (decimal_first) {
+        if (type_first) {
             EXPECT_EQ(1, num_splits);
         } else {
             EXPECT_GT(num_splits, 1);
         }
         EXPECT_EQ(sorted(expected_rows(0, 150)), sorted(collected));
+    }
+}
+
+// The bounds of a split tablet are looked up as full keys: each must resolve to the row that holds it.
+TEST_F(LogicalSplitMorselQueueTest, seek_range_on_short_key_that_breaks_order) {
+    // segment_seek_range_to_rowid_range() opens the file system from the segment path, so use a real directory.
+    _dir = "/tmp/sr_logical_split_seek_range_test";
+    ASSIGN_OR_ABORT(_fs, FileSystemFactory::CreateSharedFromString(_dir));
+    (void)_fs->delete_dir_recursive(_dir);
+    ASSERT_OK(_fs->create_dir_recursive(_dir));
+    DeferOp cleanup([&] { (void)_fs->delete_dir_recursive(_dir); });
+
+    constexpr int kNumRows = 150;
+    for (auto [type, type_first] : std::vector<std::pair<LogicalType, bool>>{
+                 {TYPE_DECIMAL256, false}, {TYPE_DECIMAL256, true}, {TYPE_VARBINARY, false}, {TYPE_VARBINARY, true}}) {
+        SCOPED_TRACE(std::string(logical_type_to_string(type)) + (type_first ? " first" : " last"));
+        auto schema = make_mixed_key_schema(type, type_first);
+        auto segment = write_segment(schema, 0, 0, kNumRows);
+        Schema key_schema = ChunkHelper::get_short_key_schema(schema);
+        auto make_tuple = [&](int i) {
+            return SeekTuple(key_schema, {make_key(key_schema.field(0)->type()->type(), i / 10),
+                                          make_key(key_schema.field(1)->type()->type(), i)});
+        };
+        for (int i = 0; i + 1 < kNumRows; ++i) {
+            SeekRange range(make_tuple(i), make_tuple(kNumRows - 1));
+            range.set_inclusive_lower(true);
+            range.set_inclusive_upper(false);
+            ASSIGN_OR_ABORT(auto rowids, segment_seek_range_to_rowid_range(segment, range, LakeIOOptions{}));
+            ASSERT_TRUE(rowids.has_value()) << i;
+            EXPECT_EQ(Range<rowid_t>(i, kNumRows - 1), *rowids);
+        }
     }
 }
 
