@@ -119,42 +119,6 @@ NullColumn::MutablePtr FunctionHelper::union_nullable_column(const ColumnPtr& v1
     return NullColumn::static_pointer_cast(std::move(result));
 }
 
-void FunctionHelper::union_produce_nullable_column(const ColumnPtr& v1, const ColumnPtr& v2,
-                                                   NullColumn::MutablePtr* produce_null_column) {
-    auto* result = (*produce_null_column)->get_data().data();
-
-    if (v1->has_null()) {
-        auto* null1 = down_cast<const NullableColumn*>(v1.get())->null_column()->immutable_data().data();
-
-        int size = v1->size();
-        for (int i = 0; i < size; ++i) {
-            result[i] = result[i] | null1[i];
-        }
-    }
-
-    if (v2->has_null()) {
-        auto* null2 = down_cast<const NullableColumn*>(v2.get())->null_column()->immutable_data().data();
-
-        int size = v2->size();
-        for (int i = 0; i < size; ++i) {
-            result[i] = result[i] | null2[i];
-        }
-    }
-}
-
-void FunctionHelper::union_produce_nullable_column(const ColumnPtr& v1, NullColumn::MutablePtr* produce_null_column) {
-    auto* result = (*produce_null_column)->get_data().data();
-
-    if (v1->has_null()) {
-        const auto* null1 = down_cast<const NullableColumn*>(v1.get())->null_column()->immutable_data().data();
-
-        int size = v1->size();
-        for (int i = 0; i < size; ++i) {
-            result[i] = result[i] | null1[i];
-        }
-    }
-}
-
 MFV_AVX512F(void union_null_column_impl(uint8_t* dest, const uint8_t* v1, const uint8_t* v2, const size_t bytes) {
     constexpr auto SIMD_SIZE = sizeof(__m512i);
     const auto null1_end = v1 + bytes;
@@ -197,10 +161,37 @@ MFV_SSE42(void union_null_column_impl(uint8_t* dest, const uint8_t* v1, const ui
 })
 
 MFV_DEFAULT(void union_null_column_impl(uint8_t* dest, const uint8_t* v1, const uint8_t* v2, const size_t bytes) {
-    for (const auto null1_end = v1 + bytes; v1 < null1_end; ++v1, ++v2, ++dest) {
-        *dest = *v1 | *v2;
+    for (size_t i = 0; i < bytes; ++i) {
+        dest[i] = v1[i] | v2[i];
     }
 })
+
+void FunctionHelper::union_produce_nullable_column(const ColumnPtr& v1, const ColumnPtr& v2,
+                                                   NullColumn::MutablePtr* produce_null_column) {
+    uint8_t* result = (*produce_null_column)->get_data().data();
+
+    if (v1->has_null()) {
+        const uint8_t* null1 = down_cast<const NullableColumn*>(v1.get())->null_column()->immutable_data().data();
+        const size_t bytes_size = sizeof(NullColumn::ValueType) * v1->size();
+        union_null_column_impl(result, result, null1, bytes_size);
+    }
+
+    if (v2->has_null()) {
+        const uint8_t* null2 = down_cast<const NullableColumn*>(v2.get())->null_column()->immutable_data().data();
+        const size_t bytes_size = sizeof(NullColumn::ValueType) * v2->size();
+        union_null_column_impl(result, result, null2, bytes_size);
+    }
+}
+
+void FunctionHelper::union_produce_nullable_column(const ColumnPtr& v1, NullColumn::MutablePtr* produce_null_column) {
+    uint8_t* result = (*produce_null_column)->get_data().data();
+
+    if (v1->has_null()) {
+        const uint8_t* null1 = down_cast<const NullableColumn*>(v1.get())->null_column()->immutable_data().data();
+        const size_t bytes_size = sizeof(NullColumn::ValueType) * v1->size();
+        union_null_column_impl(result, result, null1, bytes_size);
+    }
+}
 
 NullColumn::MutablePtr FunctionHelper::union_null_column(const NullColumnPtr& v1, const NullColumnPtr& v2) {
     // union null column
