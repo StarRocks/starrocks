@@ -62,6 +62,9 @@ public:
         return _value.compare_exchange_strong(old_value, new_value);
     }
 
+    // Release a reservation made by should_expand() when worker submission fails.
+    void cancel_expand() { _value.fetch_sub(1, std::memory_order_relaxed); }
+
     // The number of threads the pool is currently supposed to run, which follows configuration
     // changes immediately, unlike the actual number that only converges as threads come and go.
     int32_t expect_num() const { return LIMIT_SETTER_EXPECT_NUM(_value.load(std::memory_order_relaxed)); }

@@ -41,7 +41,8 @@ public:
     LockFreeWorkGroupScanTaskQueue(const LockFreeWorkGroupScanTaskQueue&) = delete;
     LockFreeWorkGroupScanTaskQueue& operator=(const LockFreeWorkGroupScanTaskQueue&) = delete;
 
-    void close() override;
+    void close() override { close_for_workers(_num_workers); }
+    void close_for_workers(int max_workers) override;
 
     StatusOr<ScanTask> take() override;
     StatusOr<ScanTask> take(int worker_id) override;
