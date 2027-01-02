@@ -1,0 +1,107 @@
+-- name: test_gin_match_char
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (
+  k int not null,
+  id bigint not null auto_increment,
+  c char(8) null,
+  v varchar(8) null,
+  w char(16) null,
+  g char(8) null,
+  h varchar(8) null,
+  index ic (c) using gin ("imp_lib" = "builtin", "parser" = "none"),
+  index iv (v) using gin ("imp_lib" = "builtin", "parser" = "none"),
+  index iw (w) using gin ("imp_lib" = "builtin", "parser" = "english"),
+  index ig (g) using gin ("imp_lib" = "builtin", "parser" = "none", "dict_gram_num" = "2"),
+  index ih (h) using gin ("imp_lib" = "builtin", "parser" = "none", "dict_gram_num" = "2")
+) primary key (k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+create view src as select generate_series as k, case generate_series % 4 when 0 then 'open' when 1 then 'paid' when 2 then 'partsize' end as c from table(generate_series(1, 4096));
+-- result:
+-- !result
+insert into t (k, id, c, v, w, g, h) select k, k, c, c, concat(c, ' now'), c, c from src;
+-- result:
+-- !result
+insert into t (k, c, v, w, g, h) select k, c, c, concat(c, ' now'), c, c from src where k >= 2048;
+-- result:
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where c match 'paid';
+-- result:
+1024	512
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where c match_any 'open';
+-- result:
+1024	511
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where c match_all 'partsize';
+-- result:
+1024	512
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where c match 'pai';
+-- result:
+0	0
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where c match '%en';
+-- result:
+1024	511
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where c like '%en';
+-- result:
+1024	511
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where c like 'p%d';
+-- result:
+1024	512
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where not (c match 'paid');
+-- result:
+2048	1023
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where c not like '%en';
+-- result:
+2048	1024
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where g match 'partsize' and g match '%size';
+-- result:
+1024	512
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where g match '%size' and g match 'partsize';
+-- result:
+1024	512
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where g match 'zzz' or g like '%en';
+-- result:
+1024	511
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where h match 'zzz' or h like '%en';
+-- result:
+1024	511
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where g match 'op%' or g like '%size';
+-- result:
+2048	1023
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where h match 'op%' or h like '%size';
+-- result:
+2048	1023
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where v match 'paid';
+-- result:
+1024	512
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where v like '%en';
+-- result:
+1024	511
+-- !result
+select count(*), count(if(k < 2048, 1, null)) from t where w match_all 'paid now';
+-- result:
+1024	512
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
