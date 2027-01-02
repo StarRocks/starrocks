@@ -1,0 +1,30 @@
+-- name: test_modify_invalid_string_to_date
+create table a1 (r int, c varchar(20) null) duplicate key (r) distributed by hash (r) buckets 1 properties ('replication_num' = '1');
+-- result:
+-- !result
+insert into a1 values (1, '2024-01-05'), (2, 'abc'), (3, null), (4, ''), (5, '2024-02-30'), (6, '1400-01-01');
+-- result:
+-- !result
+alter table a1 modify column c date null;
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+select * from a1 order by r;
+-- result:
+1	2024-01-05
+2	None
+3	None
+4	None
+5	None
+6	1400-01-01
+-- !result
+select r from a1 where c is null order by r;
+-- result:
+2
+3
+4
+5
+-- !result
