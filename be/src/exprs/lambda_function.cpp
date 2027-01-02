@@ -90,7 +90,8 @@ Status LambdaFunction::extract_outer_common_exprs(RuntimeState* state, ExprConte
         // array is empty or NULL and never run the lambda. With ALLOW_THROW_EXCEPTION it could then fail the query
         // on such a row, so it stays inside the lambda. The traversal still runs: callers use the collected
         // lambda argument and common sub expression ids.
-        if (is_independent && !state->query_options().allow_throw_exception) {
+        // An expression with a random value stays too: it is evaluated for every element, not once per row.
+        if (is_independent && !state->query_options().allow_throw_exception && !child->contains_random_value()) {
             SlotId slot_id = ctx->next_slot_id++;
 #ifdef DEBUG
             expr_ctx->root()->for_each_slot_id([new_slot_id = slot_id](SlotId slot_id) {

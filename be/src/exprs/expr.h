@@ -137,7 +137,7 @@ public:
     virtual bool is_constant() const;
 
     // True for a function call that generates a new random value on every call (rand, random, uuid, ...), without
-    // side effects outside the query (not http_request). Set in prepare().
+    // side effects outside the query (not http_request).
     virtual bool returns_random_value() const { return false; }
 
     // True if this expr or any expr below it returns a random value per call: such an expr must be evaluated per

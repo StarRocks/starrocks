@@ -465,6 +465,10 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_checked(ExprContext* context, Chunk* 
 
     auto lambda_func = dynamic_cast<LambdaFunction*>(_children[0]);
     bool is_lambda_expr_independent = lambda_func->is_lambda_expr_independent();
+    if (lambda_func->contains_random_value()) {
+        // Every element of every row gets its own value, as if the lambda depended on its arguments and on the row.
+        return evaluate_lambda_expr<false, false>(context, chunk, input_elements, result_null_column);
+    }
     if (all_input_is_constant && is_lambda_expr_independent) {
         return evaluate_lambda_expr<true, true>(context, chunk, input_elements, result_null_column);
     } else if (all_input_is_constant && !is_lambda_expr_independent) {
