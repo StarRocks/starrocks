@@ -1543,6 +1543,14 @@ public class MvUtils {
         }
 
         Set<ScalarOperator> queryConjuncts = MvUtils.getPredicateForRewrite(queryExpression);
+        // A non-deterministic predicate has to be evaluated on the rows of the base table, eg:
+        //  select * from (select k, rand() as r from t) x join d on x.k = d.k where r < 0.5
+        // Compensating it on the mv would evaluate it once per mv row instead of once per row of `t`.
+        if (queryConjuncts.stream().map(queryColumnRefRewriter::rewrite).anyMatch(Utils::hasNonDeterministicFunc)) {
+            logMVRewrite(mvContext.getOptimizerContext(), rule, "Query has a non-deterministic predicate, " +
+                    "which cannot be compensated on the mv.");
+            return null;
+        }
         // only add valid predicates into query split predicate
         if (!ConstantOperator.TRUE.equals(queryPartitionPredicate)) {
             queryConjuncts.addAll(MvUtils.getAllValidPredicates(queryPartitionPredicate));
