@@ -102,10 +102,14 @@ void CollectStatsSourceInitializeEvent::process(RuntimeState* state) {
 
         for (auto& driver : all_drivers) {
             auto task_fn = [&driver, runtime_state = state, sync_ctx]() {
-                // hold mem tracker's shared ptr for thread safe
-                auto mem_tracker = runtime_state->instance_mem_tracker_ptr();
-                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker.get());
-                Status st = driver->prepare_local_state(runtime_state);
+                Status st;
+                {
+                    // Leaving this scope commits the memory cached by this thread to the instance tracker and all its
+                    // ancestors. That has to happen before `pending_tasks` is decreased: once the waiter wakes up, the
+                    // query may finish and destroy these trackers at any time.
+                    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(runtime_state->instance_mem_tracker());
+                    st = driver->prepare_local_state(runtime_state);
+                }
                 if (!st.ok()) {
                     Status* expected = nullptr;
                     Status* new_error = new Status(std::move(st));
