@@ -1958,7 +1958,7 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
     //     (segment_iterator.cpp), so caching an object built with the rssid makes every later query
     //     look the delvec up under `rowset_id + rssid`, find nothing, and stop masking the rows the
     //     partial update superseded -- duplicate primary keys.
-    //   - `tablet_schema` must match the full rowset schema. The current logical schema can omit a
+    //   - `open_schema` must match the full rowset schema. The current logical schema can omit a
     //     physically stored column after a metadata-only DROP. Segment builds `_column_readers` from
     //     its construction schema, so caching that narrower schema would make an older reader get
     //     defaults instead of the stored data. Keep such opens private to this publish.
@@ -1994,10 +1994,11 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
                 return column.use_zstd_compression() || type == TYPE_JSON || type == TYPE_ARRAY || type == TYPE_MAP ||
                        type == TYPE_STRUCT;
             });
-    auto fetch_values_from_segment =
-            [&](const FileInfo& segment_info, uint32_t segment_id, uint32_t segment_id_in_rowset,
-                const TabletSchemaCSPtr& tablet_schema, const std::vector<uint32_t>& rowids,
-                const std::vector<uint32_t>& read_column_ids, bool allow_segment_cache) -> Status {
+    auto fetch_values_from_segment = [&](const FileInfo& segment_info, uint32_t segment_id,
+                                         uint32_t segment_id_in_rowset, const TabletSchemaCSPtr& open_schema,
+                                         const TabletSchemaCSPtr& tablet_schema, const std::vector<uint32_t>& rowids,
+                                         const std::vector<uint32_t>& read_column_ids,
+                                         bool allow_segment_cache) -> Status {
         FileInfo file_info{.path = params.tablet->segment_location(segment_info.path),
                            .encryption_meta = segment_info.encryption_meta};
         if (segment_info.size.has_value()) {
@@ -2040,10 +2041,10 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
             // reader per schema column on every publish. Segment::open() is `_open_once` guarded, so
             // a cached entry turns the open into a no-op.
             segment = tablet_mgr->load_segment(file_info, segment_id_in_rowset, segment_io_opts,
-                                               /*fill_meta_cache=*/true, tablet_schema);
+                                               /*fill_meta_cache=*/true, open_schema);
         } else {
-            segment = Segment::open(fs, file_info, segment_id_in_rowset, tablet_schema, nullptr, nullptr,
-                                    segment_io_opts);
+            segment =
+                    Segment::open(fs, file_info, segment_id_in_rowset, open_schema, nullptr, nullptr, segment_io_opts);
         }
         if (!segment.ok()) {
             LOG(WARNING) << "Fail to open rssid: " << segment_id << " path: " << file_info.path << " : "
@@ -2110,6 +2111,9 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
         return Status::OK();
     };
 
+    // GlobalTabletSchemaMap holds weak references. Keep the schema of the last segment until the next one has
+    // looked up its own, so that the segments written with one schema do not each build it again.
+    TabletSchemaPtr rowset_schema;
     for (const auto& [rssid, rowids] : rowids_by_rssid) {
         if (fs == nullptr) {
             auto root_path = params.tablet->metadata_root_location();
@@ -2134,10 +2138,12 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
             allow_segment_cache = pin->second == params.tablet_schema->id() &&
                                   params.metadata->historical_schemas().contains(pin->second);
         }
-        // Keep the current schema for read ordinals, DCG lookup and casts even when the rowset's
-        // construction schema differs. Bypass both cache lookup and insertion in that case.
+        // Open the segment with the schema its rowset was written with, and keep the current schema for
+        // read ordinals, DCG lookup and casts. Bypass both cache lookup and insertion when the two differ.
+        rowset_schema = base_rowset_schema(params, rowset_id);
         RETURN_IF_ERROR(fetch_values_from_segment(params.container.rssid_to_file().at(rssid), rssid, rssid - rowset_id,
-                                                  params.tablet_schema, rowids, column_ids, allow_segment_cache));
+                                                  rowset_schema, params.tablet_schema, rowids, column_ids,
+                                                  allow_segment_cache));
     }
     if (auto_increment_state != nullptr && with_default) {
         if (fs == nullptr) {
@@ -2169,7 +2175,7 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
         // `auto_increment_state->schema` covers only the partial-update columns, and the file is this
         // transaction's own segment, read once. Keep it off the metacache: there is nothing to reuse,
         // and a cached narrow Segment would make later readers of this file miss the columns it omits.
-        RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id, segment_id,
+        RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id, segment_id, auto_increment_state->schema,
                                                   // use partial segment column offset id to get the column
                                                   auto_increment_state->schema, *rowids, auto_increment_col_partial_id,
                                                   /*allow_segment_cache=*/false));
