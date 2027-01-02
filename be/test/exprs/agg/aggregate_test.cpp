@@ -1923,6 +1923,55 @@ TEST_F(AggregateTest, test_histogram_none) {
             result_column->debug_string());
 }
 
+TEST_F(AggregateTest, test_histogram_unsupported_aggregation_stage) {
+    const AggregateFunction* histogram_function = get_aggregate_function("histogram", TYPE_BIGINT, TYPE_VARCHAR, true);
+    auto state = ManagedAggrState::create(ctx, histogram_function);
+
+    auto data_column = gen_histogram_column<int64_t>();
+    auto const1 = ColumnHelper::create_const_column<TYPE_INT>(10, data_column->size());
+    auto const2 = ColumnHelper::create_const_column<TYPE_DOUBLE>(1, data_column->size());
+    std::vector<const Column*> raw_columns{data_column.get(), const1.get(), const2.get()};
+
+    auto create_ctx = []() {
+        std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_DOUBLE_DESC};
+        return std::unique_ptr<FunctionContext>(
+                FunctionContext::create_test_context(std::move(arg_types), TYPE_VARCHAR_DESC));
+    };
+
+    // The partial stage of a multi-stage aggregation used to abort the backend in serialize_to_column().
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx();
+        auto serialized = BinaryColumn::create();
+        histogram_function->serialize_to_column(local_ctx.get(), state->state(), serialized.get());
+        ASSERT_TRUE(local_ctx->has_error());
+        ASSERT_NE(std::string::npos, std::string(local_ctx->error_msg()).find("histogram()"));
+        ASSERT_EQ(0, serialized->size());
+    }
+
+    // The final stage of a multi-stage aggregation used to abort the backend in merge().
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx();
+        histogram_function->merge(local_ctx.get(), data_column.get(), state->state(), 0);
+        ASSERT_TRUE(local_ctx->has_error());
+    }
+
+    // A window frame is not supported either.
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx();
+        histogram_function->update_batch_single_state_with_frame(local_ctx.get(), state->state(), raw_columns.data(), 0,
+                                                                 0, 0, 0);
+        ASSERT_TRUE(local_ctx->has_error());
+    }
+
+    // A GROUP BY aggregation used to abort the backend in update().
+    {
+        std::unique_ptr<FunctionContext> local_ctx = create_ctx();
+        histogram_function->update(local_ctx.get(), raw_columns.data(), state->state(), 0);
+        ASSERT_TRUE(local_ctx->has_error());
+        ASSERT_NE(std::string::npos, std::string(local_ctx->error_msg()).find("GROUP BY"));
+    }
+}
+
 TEST_F(AggregateTest, test_histogram_sample) {
     std::vector<std::string> estimators = {"DUJ1", "LINEAR", "POLYNOMIAL", "GEE"};
     for (const std::string& estimator : estimators) {
