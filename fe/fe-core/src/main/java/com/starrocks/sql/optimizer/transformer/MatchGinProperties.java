@@ -29,7 +29,10 @@ import com.starrocks.sql.optimizer.operator.scalar.MatchExprOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.Function;
 
 /**
  * The properties of the GIN index a MATCH reads, which let the BE evaluate the MATCH row by row with the
@@ -72,31 +75,56 @@ public final class MatchGinProperties {
      */
     public static ScalarOperator bindToScan(ScalarOperator predicate, Table table,
                                             Map<ColumnRefOperator, Column> scanColumns) {
-        if (predicate instanceof MatchExprOperator) {
-            MatchExprOperator match = (MatchExprOperator) predicate;
-            if (match.getGinProperties() != null || !(match.getChild(0) instanceof ColumnRefOperator)) {
-                return predicate;
-            }
+        return bind(predicate, match -> {
             Column column = scanColumns.get((ColumnRefOperator) match.getChild(0));
-            if (column == null) {
-                return predicate;
+            return column == null ? null : resolve(match.getMatchOperator(), table, column);
+        });
+    }
+
+    /**
+     * Gives every MATCH in {@code scalar} that reads a column and has no index properties yet the properties
+     * {@code resolver} returns for it; a MATCH it returns null for is left as it is. Returns {@code scalar} itself
+     * when nothing changes, otherwise a copy: the original may be shared with other plans.
+     */
+    public static ScalarOperator bind(ScalarOperator scalar,
+                                      Function<MatchExprOperator, Map<String, String>> resolver) {
+        if (scalar instanceof MatchExprOperator) {
+            MatchExprOperator match = (MatchExprOperator) scalar;
+            if (match.getGinProperties() != null || !(match.getChild(0) instanceof ColumnRefOperator)) {
+                return scalar;
             }
-            return new MatchExprOperator(match.getMatchOperator(), resolve(match.getMatchOperator(), table, column),
-                    match.getChild(0), match.getChild(1));
+            Map<String, String> properties = resolver.apply(match);
+            if (properties == null) {
+                return scalar;
+            }
+            return new MatchExprOperator(match.getMatchOperator(), properties, match.getChild(0), match.getChild(1));
         }
-        ScalarOperator result = predicate;
-        for (int i = 0; i < predicate.getChildren().size(); i++) {
-            ScalarOperator child = predicate.getChild(i);
-            ScalarOperator bound = bindToScan(child, table, scanColumns);
+        ScalarOperator result = scalar;
+        for (int i = 0; i < scalar.getChildren().size(); i++) {
+            ScalarOperator child = scalar.getChild(i);
+            ScalarOperator bound = bind(child, resolver);
             if (bound != child) {
-                if (result == predicate) {
-                    // The predicate may be shared with other plans: change a copy.
-                    result = predicate.clone();
+                if (result == scalar) {
+                    result = scalar.clone();
                 }
                 result.setChild(i, bound);
             }
         }
         return result;
+    }
+
+    /**
+     * Returns whether two GIN indexes tokenize text the same way, i.e. have the same properties (keys compared
+     * ignoring case), so a MATCH over values from both can be evaluated with either.
+     */
+    public static boolean sameIndex(Map<String, String> a, Map<String, String> b) {
+        return normalize(a).equals(normalize(b));
+    }
+
+    private static Map<String, String> normalize(Map<String, String> properties) {
+        Map<String, String> normalized = new TreeMap<>();
+        properties.forEach((key, value) -> normalized.put(key.toLowerCase(Locale.ROOT), value));
+        return normalized;
     }
 
     private static boolean isUntokenized(Map<String, String> ginProperties) {

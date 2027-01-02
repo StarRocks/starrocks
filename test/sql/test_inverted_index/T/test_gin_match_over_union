@@ -1,0 +1,40 @@
+-- name: test_gin_match_over_union
+-- A MATCH on a UNION or CTE output that stays above the scans (in a projection, or in a predicate that cannot be
+-- pushed down) is evaluated row by row with the GIN index of the columns it reads. Those columns must be
+-- tokenized alike; otherwise the query is rejected while planning.
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE docs (
+  id INT NOT NULL,
+  en VARCHAR(1000) NULL,
+  INDEX idx_en (en) USING GIN ("imp_lib" = "builtin", "parser" = "english")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE docs2 (
+  id INT NOT NULL,
+  en VARCHAR(1000) NULL,
+  INDEX idx_en (en) USING GIN ("imp_lib" = "builtin", "parser" = "english")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE docs_none (
+  id INT NOT NULL,
+  en VARCHAR(1000) NULL,
+  INDEX idx_en (en) USING GIN ("imp_lib" = "builtin", "parser" = "none")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE tags (
+  id INT NOT NULL,
+  tag VARCHAR(100) NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO docs VALUES (1, 'the Quick Brown fox'), (2, 'brown quick fox'), (3, 'lazy dog'), (4, NULL);
+INSERT INTO docs2 VALUES (1, 'quick brown dog'), (2, 'a fox'), (3, '');
+INSERT INTO docs_none VALUES (1, 'quick brown');
+INSERT INTO tags VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (101, 'a'), (102, 'b'), (103, 'c');
+SELECT id, en MATCH 'fox', en MATCH_PHRASE 'quick brown' FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs2) u ORDER BY id;
+SELECT en, en MATCH_ANY 'dog fox' FROM (SELECT en FROM docs UNION SELECT en FROM docs2) u ORDER BY en;
+SELECT u.id FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs2) u JOIN tags t ON u.id = t.id WHERE u.en MATCH_PHRASE 'quick brown' OR t.tag = 'c' ORDER BY u.id;
+SET cbo_cte_reuse_rate = 0;
+WITH c AS (SELECT id, en FROM docs) SELECT a.id, a.en MATCH_ALL 'quick fox' FROM c a JOIN c b ON a.id = b.id ORDER BY a.id;
+SET cbo_cte_reuse_rate = 1.15;
+SELECT id FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs_none) u WHERE en MATCH 'quick' ORDER BY id;
+SELECT id, en MATCH 'quick' FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs_none) u ORDER BY id;
+CLEANUP {
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP
