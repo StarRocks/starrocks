@@ -32,6 +32,8 @@ public:
 
     ~AggStateCombinator() override = default;
 
+    bool is_exception_safe() const override { return _function->is_exception_safe(); }
+
     bool support_nullable_immediate_input() const override { return _function->support_nullable_immediate_input(); }
 
     // get the agg state desc
