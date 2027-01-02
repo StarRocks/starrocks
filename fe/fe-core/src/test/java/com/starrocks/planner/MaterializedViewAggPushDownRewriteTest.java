@@ -1435,4 +1435,30 @@ public class MaterializedViewAggPushDownRewriteTest extends MaterializedViewTest
                     .contains("CAST(array_length(");
         });
     }
+
+    @Test
+    public void testAggPushDown_UnionRewriteWithGroupByExpr() {
+        String mv = "CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as " +
+                "select LO_ORDERDATE, LO_CUSTKEY, sum(LO_REVENUE) as s from lineorder where %s >= 10 " +
+                "group by LO_ORDERDATE, LO_CUSTKEY";
+        String from = " from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey ";
+        List<String> queries = List.of(
+                "select distinct d_datekey, LO_CUSTKEY % 10" + from,
+                "select d_datekey, LO_CUSTKEY % 10, sum(LO_REVENUE)" + from + "group by d_datekey, LO_CUSTKEY % 10");
+        // the first of multiple stages does not try the union rewrite
+        boolean multiStages = connectContext.getSessionVariable().isEnableMaterializedViewMultiStagesRewrite();
+        connectContext.getSessionVariable().setEnableMaterializedViewMultiStagesRewrite(false);
+        starRocksAssert.withMaterializedView(String.format(mv, "LO_CUSTKEY"), () -> {
+            for (String query : queries) {
+                // the rows which are not in the mv come from lineorder, where the group-by expression is computed
+                sql(query).contains("mv0", "UNION", "TABLE: lineorder", "% 10");
+            }
+        });
+        starRocksAssert.withMaterializedView(String.format(mv, "LO_QUANTITY"), () -> {
+            for (String query : queries) {
+                sql(query).contains("TABLE: lineorder", "% 10");
+            }
+        });
+        connectContext.getSessionVariable().setEnableMaterializedViewMultiStagesRewrite(multiStages);
+    }
 }

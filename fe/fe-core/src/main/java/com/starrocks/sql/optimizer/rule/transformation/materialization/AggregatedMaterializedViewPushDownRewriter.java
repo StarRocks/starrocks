@@ -25,6 +25,7 @@ import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.AggType;
+import com.starrocks.sql.optimizer.operator.OperatorBuilderFactory;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
@@ -509,14 +510,16 @@ public final class AggregatedMaterializedViewPushDownRewriter extends Materializ
                 newGroupByColRefs.add(groupByColRef);
                 remapping.put(groupByColRef, e.getValue());
             }
-            // no add projection here since mv rewrite will generate projection which contains aggregate and group bys itself.
+            // no add projection for the aggregate here since mv rewrite will generate projection which contains aggregate
+            // and group bys itself.
             LogicalAggregationOperator newAggOp = LogicalAggregationOperator.builder()
                     .setAggregations(newAggregations)
                     .setType(AggType.GLOBAL)
                     .setGroupingKeys(newGroupByColRefs)
                     .setPartitionByColumns(newGroupByColRefs)
                     .build();
-            OptExpression aggPushDownOptExpression = OptExpression.create(newAggOp, optExpression);
+            OptExpression aggPushDownOptExpression =
+                    OptExpression.create(newAggOp, projectGroupByExprs(optExpression, ctx.groupBys));
             // derive logical property for newly created agg node
             MvUtils.deriveLogicalProperty(aggPushDownOptExpression);
 
@@ -554,6 +557,29 @@ public final class AggregatedMaterializedViewPushDownRewriter extends Materializ
                 }
             }
             return new AggRewriteInfo(true, new AggColumnRefRemapping(remapping), rewritten, ctx);
+        }
+
+        /**
+         * The pushed down aggregate groups by the keys of `groupBys`. If a key stands for an expression, for example
+         * `month(d)`, the scan must output it: the mv union rewrite keeps this scan for the rows which are not in the mv.
+         */
+        private OptExpression projectGroupByExprs(OptExpression scan, Map<ColumnRefOperator, ScalarOperator> groupBys) {
+            if (groupBys.entrySet().stream().allMatch(e -> e.getKey().equals(e.getValue()))) {
+                return scan;
+            }
+            LogicalScanOperator scanOp = scan.getOp().cast();
+            Map<ColumnRefOperator, ScalarOperator> columnRefMap = Maps.newHashMap();
+            if (scanOp.getProjection() != null) {
+                columnRefMap.putAll(scanOp.getProjection().getColumnRefMap());
+            } else {
+                scanOp.getOutputColumns().forEach(column -> columnRefMap.put(column, column));
+            }
+            ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(Maps.newHashMap(columnRefMap));
+            groupBys.forEach((column, expr) -> columnRefMap.put(column, rewriter.rewrite(expr)));
+            LogicalScanOperator.Builder builder = OperatorBuilderFactory.build(scanOp);
+            builder.withOperator(scanOp);
+            builder.setProjection(new Projection(columnRefMap));
+            return OptExpression.create(builder.build(), scan.getInputs());
         }
 
         @Override
