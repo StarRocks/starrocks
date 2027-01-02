@@ -114,7 +114,12 @@ StatusOr<DirPtr> DirManager::acquire_writable_dir(const AcquireDirOptions& opts)
             return _dirs[idx];
         }
     }
-    return Status::CapacityLimitExceed("no writable spill storage directories");
+    std::string usage;
+    for (const auto& dir : _dirs) {
+        usage += fmt::format(", dir {} usage:{} capacity:{}", dir->dir(), dir->get_current_size(), dir->get_max_size());
+    }
+    return Status::CapacityLimitExceed(
+            fmt::format("no writable spill storage directories, try acquire:{}{}", opts.data_size, usage));
 }
 
 } // namespace starrocks::spill

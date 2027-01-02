@@ -55,6 +55,7 @@ set(EXPR_TEST_FILES
     agg/aggregate_factory_extension_test.cpp
     agg/aggregate_traits_test.cpp
     agg/maxmin_by_batch_update_test.cpp
+    agg/window_funnel_test.cpp
     in_const_predicate_test.cpp
     in_predicate_test.cpp
     is_null_predicate_test.cpp

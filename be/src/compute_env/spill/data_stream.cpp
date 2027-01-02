@@ -56,6 +56,11 @@ private:
 };
 
 Status BlockSpillOutputDataStream::_prepare_block(RuntimeState* state, size_t write_size) {
+    // The directory of the current block has no room for this write: finish the block and acquire another one, which can
+    // be in another directory or in the remote storage.
+    if (_cur_block != nullptr && !_cur_block->try_acquire_sizes(write_size)) {
+        RETURN_IF_ERROR(flush());
+    }
     if (_cur_block == nullptr) {
         // flush current block firstly
         RETURN_IF_ERROR(flush());
