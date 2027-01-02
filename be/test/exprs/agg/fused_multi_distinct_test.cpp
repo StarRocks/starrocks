@@ -86,9 +86,9 @@ void check_frames(const TypeDescriptor& arg_type, const TypeDescriptor& sum_type
 
     result->check_or_die();
     const auto* fields = down_cast<const StructColumn*>(result.get());
-    const auto count = fields->field_column("count").value();
-    const auto sum = fields->field_column("sum").value();
-    const auto avg = fields->field_column("avg").value();
+    const auto count = fields->field_column("count");
+    const auto sum = fields->field_column("sum");
+    const auto avg = fields->field_column("avg");
     EXPECT_EQ("[0, 2, 2, 0, 1]", count->debug_string());
     EXPECT_EQ(expected_sum, sum->debug_string());
     EXPECT_EQ(expected_avg, avg->debug_string());

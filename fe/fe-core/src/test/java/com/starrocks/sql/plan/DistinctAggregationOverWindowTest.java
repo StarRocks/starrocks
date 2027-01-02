@@ -428,19 +428,9 @@ public class DistinctAggregationOverWindowTest extends PlanTestBase {
                 "  |  1 <-> [1: v1, BIGINT, true]\n" +
                 "  |  2 <-> [2: v2, BIGINT, true]\n" +
                 "  |  3 <-> [3: v3, BIGINT, true]\n" +
-<<<<<<< HEAD
-                "  |  4 <-> ifnull[(8: fused_multi_distinct_count_sum_avg.count[true], 0); args: BIGINT,BIGINT; " +
-                "result: BIGINT; args nullable: true; result nullable: true]\n" +
+                "  |  4 <-> 8: fused_multi_distinct_count_sum_avg.count[false]\n" +
                 "  |  5 <-> 8: fused_multi_distinct_count_sum_avg.sum[false]\n" +
                 "  |  6 <-> 8: fused_multi_distinct_count_sum_avg.avg[false]");
-=======
-                "  |  4 <-> [8: fused_multi_distinct_count_sum_avg, struct<`count` bigint(20), `sum` decimal(38, 2), " +
-                "`avg` decimal(38, 8)>, true].count[false]\n" +
-                "  |  5 <-> [8: fused_multi_distinct_count_sum_avg, struct<`count` bigint(20), `sum` decimal(38, 2), " +
-                "`avg` decimal(38, 8)>, true].sum[false]\n" +
-                "  |  6 <-> [8: fused_multi_distinct_count_sum_avg, struct<`count` bigint(20), `sum` decimal(38, 2), " +
-                "`avg` decimal(38, 8)>, true].avg[false]");
->>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
     }
 
     private Type getAggregateFunctionReturnType(String sql, String... functionNames) throws Exception {

@@ -774,13 +774,8 @@ template <LogicalType LT, LogicalType SumLT, int compute_bits,
           template <LogicalType X, LogicalType Y, bool, typename = guard::Guard> class TDistinctAggState,
           typename T = RunTimeCppType<LT>>
 struct TFusedMultiDistinctFunction final
-<<<<<<< HEAD
         : public AggregateFunctionBatchHelper<
-                  TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>,
-=======
-        : public UnaryAggregateFunctionBatchHelper<
-                  LT, TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>,
->>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
+                  TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>,
                   TFusedMultiDistinctFunction<LT, SumLT, compute_bits, TDistinctAggState, T>> {
     using State = TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>;
     using InputColumn = RunTimeColumnType<LT>;
@@ -812,54 +807,29 @@ struct TFusedMultiDistinctFunction final
         }
 
         // compute sum
-<<<<<<< HEAD
-        if constexpr (lt_is_numeric<LT> && enable_bit_sum(compute_bits)) {
-            auto* sum_column = struct_column->field_column("sum").get();
-            auto* sum_data_column = down_cast<SumColumn*>(ColumnHelper::get_data_column(sum_column));
-            const auto sum = state_impl.sum;
-            for (auto i = start; i < end; ++i) {
-                sum_data_column->get_data()[i] = sum;
-=======
         if constexpr (is_fused_distinct_summable<LT> && enable_bit_sum(compute_bits)) {
-            auto* sum_column = struct_column->field_column_raw_ptr("sum").value();
+            auto* sum_column = struct_column->field_column("sum").get();
             if (state_impl.distinct_count() == 0) {
                 _set_nulls(sum_column, start, end);
             } else {
-                Column* sum_data_col = const_cast<Column*>(ColumnHelper::get_data_column(sum_column));
-                auto* sum_data_column = static_cast<SumColumn*>(sum_data_col);
+                auto* sum_data_column = down_cast<SumColumn*>(ColumnHelper::get_data_column(sum_column));
                 const auto sum = state_impl.sum;
                 auto& sum_data = sum_data_column->get_data();
                 for (auto i = start; i < end; ++i) {
                     sum_data[i] = sum;
                 }
->>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
             }
         }
 
         // compute avg
-<<<<<<< HEAD
-        if constexpr (lt_is_numeric<LT> && enable_bit_avg(compute_bits)) {
+        if constexpr (is_fused_distinct_summable<LT> && enable_bit_avg(compute_bits)) {
             auto* avg_column = struct_column->field_column("avg").get();
             auto* avg_data_column = down_cast<AvgColumn*>(ColumnHelper::get_data_column(avg_column));
-=======
-        if constexpr (is_fused_distinct_summable<LT> && enable_bit_avg(compute_bits)) {
-            auto* avg_column = struct_column->field_column_raw_ptr("avg").value();
-            Column* avg_data_col = const_cast<Column*>(ColumnHelper::get_data_column(avg_column));
-            auto* avg_data_column = static_cast<AvgColumn*>(avg_data_col);
->>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
             const auto sum = state_impl.sum;
             const auto count = state_impl.distinct_count();
 
             if (count == 0) {
-<<<<<<< HEAD
-                DCHECK(avg_column->is_nullable());
-                auto& null_data = down_cast<NullableColumn*>(avg_column)->null_column()->get_data();
-                for (auto i = start; i < end; ++i) {
-                    null_data[i] = DATUM_NULL;
-                }
-=======
                 _set_nulls(avg_column, start, end);
->>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
                 return;
             }
 
