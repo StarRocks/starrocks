@@ -16,8 +16,10 @@ package com.starrocks.service.arrow.flight.sql;
 
 import com.starrocks.common.Config;
 import com.starrocks.service.FrontendOptions;
+import com.starrocks.service.arrow.flight.sql.auth2.ArrowFlightSqlAuthInterceptor;
 import com.starrocks.service.arrow.flight.sql.auth2.ArrowFlightSqlAuthenticator;
 import com.starrocks.service.arrow.flight.sql.session.ArrowFlightSqlSessionManager;
+import io.grpc.netty.NettyServerBuilder;
 import org.apache.arrow.flight.FlightServer;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.memory.BufferAllocator;
@@ -28,6 +30,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 public class ArrowFlightSqlService {
 
@@ -74,8 +77,12 @@ public class ArrowFlightSqlService {
         this.producer = new ArrowFlightSqlServiceImpl(sessionManager, feEndpoint, tls);
 
         // Constructs the server object of the Arrow Flight SQL.
+        // Authentication is done by a gRPC interceptor instead of Arrow's header authenticator,
+        // because the latter does not expose the address of the client.
         FlightServer.Builder serverBuilder = FlightServer.builder(allocator, location, producer)
-                .headerAuthenticator(authenticator)
+                .transportHint("grpc.builderConsumer",
+                        (Consumer<NettyServerBuilder>) builder ->
+                                builder.intercept(new ArrowFlightSqlAuthInterceptor(authenticator)))
                 .setMaxHeaderListSize(Config.arrow_flight_max_header_size);
         if (tls != null) {
             try {
