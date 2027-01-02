@@ -39,6 +39,7 @@
 #include "runtime/mem_pool.h"
 #include "runtime/mem_tracker.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/unread_column.h"
 #include "storage/types.h"
 
 namespace starrocks {
@@ -120,6 +121,8 @@ public:
     }
 
 private:
+    void _append_part_of_value(size_t n, Column* dst);
+
     bool _has_default_value;
     std::string _default_value;
     bool _is_nullable;
@@ -141,6 +144,9 @@ private:
     // For missing columns filled by default value, we need this to project STRUCT default datums
     // to match the pruned column shape.
     const ColumnAccessPath* _path = nullptr;
+    // Whether |_path| reads only part of an ARRAY or MAP value, and which parts of a MAP it reads.
+    bool _reads_part_of_value = false;
+    MapAccess _map_access;
 };
 
 } // namespace starrocks

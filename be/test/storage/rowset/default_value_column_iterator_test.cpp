@@ -14,12 +14,17 @@
 
 #include "storage/rowset/default_value_column_iterator.h"
 
+#include "column/array_column.h"
+#include "column/column_access_path.h"
 #include "column/column_helper.h"
+#include "column/map_column.h"
+#include "column/nullable_column.h"
 #include "exprs/cast_expr.h"
 #include "gtest/gtest.h"
 #include "runtime/decimalv3.h"
 #include "storage/column_predicate.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/unread_column.h"
 #include "storage/tablet_schema.h"
 #include "storage/types.h"
 #include "util/json.h"
@@ -254,11 +259,249 @@ TEST_F(DefaultValueColumnIteratorTest, char_default_value_keeps_declared_padding
 
 namespace {
 
+TabletColumn make_column(const std::string& name, LogicalType type, int32_t length) {
+    TabletColumn col;
+    col.set_unique_id(1);
+    col.set_name(name);
+    col.set_type(type);
+    col.set_is_nullable(true);
+    col.set_length(length);
+    return col;
+}
+
+TypeInfoPtr array_varchar_type_info() {
+    TabletColumn col = make_column("c_array", TYPE_ARRAY, 24);
+    col.add_sub_column(make_column("element", TYPE_VARCHAR, 64));
+    return get_type_info(col);
+}
+
+TypeInfoPtr map_varchar_int_type_info() {
+    TabletColumn col = make_column("c_map", TYPE_MAP, 24);
+    col.add_sub_column(make_column("key", TYPE_VARCHAR, 64));
+    col.add_sub_column(make_column("value", TYPE_INT, 4));
+    return get_type_info(col);
+}
+
 const TypeDescriptor kArrayVarchar = TypeDescriptor::create_array_type(TypeDescriptor::create_varchar_type(64));
 const TypeDescriptor kMapVarcharInt =
         TypeDescriptor::create_map_type(TypeDescriptor::create_varchar_type(64), TYPE_INT_DESC);
 
+// ROOT -> |type|
+std::unique_ptr<ColumnAccessPath> make_path(TAccessPathType::type type) {
+    auto root = ColumnAccessPath::create(TAccessPathType::type::ROOT, "c", 0).value();
+    root->children().emplace_back(ColumnAccessPath::create(type, "p", 0).value());
+    return root;
+}
+
+ArrayColumn* array_of(Column* column) {
+    return down_cast<ArrayColumn*>(down_cast<NullableColumn*>(column)->data_column_raw_ptr());
+}
+
+MapColumn* map_of(Column* column) {
+    return down_cast<MapColumn*>(down_cast<NullableColumn*>(column)->data_column_raw_ptr());
+}
+
 } // namespace
+
+TEST_F(DefaultValueColumnIteratorTest, offsets_only_array_null_default) {
+    auto path = make_path(TAccessPathType::type::OFFSET);
+    DefaultValueColumnIterator iter(false, "", true, array_varchar_type_info(), 24, 10, path.get());
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+
+    MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, true);
+    size_t n = 4;
+    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+
+    ASSERT_EQ(4, column->size());
+    ASSERT_TRUE(column->has_null());
+    ASSERT_TRUE(column->is_null(3));
+    auto* array = array_of(column.get());
+    ASSERT_EQ(0, array->offsets().get_data().back());
+    ASSERT_TRUE(array->elements_column()->is_constant());
+    ASSERT_EQ(0, array->elements_column()->size());
+}
+
+TEST_F(DefaultValueColumnIteratorTest, offsets_only_array_value_default) {
+    auto path = make_path(TAccessPathType::type::OFFSET);
+    DefaultValueColumnIterator iter(true, R"(["a", "bb"])", true, array_varchar_type_info(), 24, 10, path.get());
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+
+    MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, true);
+    size_t n = 3;
+    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+    ASSERT_TRUE(iter.next_batch(SparseRange<>(3, 5), column.get()).ok());
+
+    ASSERT_EQ(5, column->size());
+    ASSERT_FALSE(column->has_null());
+    auto* array = array_of(column.get());
+    const auto& offsets = array->offsets().get_data();
+    for (size_t i = 0; i < 5; ++i) {
+        ASSERT_EQ(2, offsets[i + 1] - offsets[i]);
+    }
+    ASSERT_TRUE(array->elements_column()->is_constant());
+    ASSERT_EQ(10, array->elements_column()->size());
+}
+
+// The chunks of one scan are appended into one another (ChunkPipelineAccumulator), in either order, whether
+// they come from a segment that stores the column or from one that lacks it.
+TEST_F(DefaultValueColumnIteratorTest, offsets_only_array_appends_with_stored_column) {
+    auto path = make_path(TAccessPathType::type::OFFSET);
+    DefaultValueColumnIterator iter(true, R"(["a"])", true, array_varchar_type_info(), 24, 10, path.get());
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+    MutableColumnPtr missing = ColumnHelper::create_column(kArrayVarchar, true);
+    size_t n = 3;
+    ASSERT_TRUE(iter.next_batch(&n, missing.get()).ok());
+
+    // What ArrayColumnIterator reads for two NULL arrays through an OFFSET-only path.
+    auto stored_nulls = [] {
+        MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, true);
+        column->append_nulls(2);
+        append_unread_rows(array_of(column.get())->elements_column(), 0);
+        return column;
+    };
+
+    MutableColumnPtr stored_first = stored_nulls();
+    stored_first->append(*missing, 0, missing->size());
+    MutableColumnPtr missing_first = missing->clone();
+    missing_first->append(*stored_nulls(), 0, 2);
+
+    for (auto* column : {stored_first.get(), missing_first.get()}) {
+        ASSERT_EQ(5, column->size());
+        auto* array = array_of(column);
+        ASSERT_EQ(3, array->offsets().get_data().back());
+        ASSERT_TRUE(array->elements_column()->is_constant());
+        ASSERT_EQ(3, array->elements_column()->size());
+    }
+}
+
+// A path that reads the elements, or no path, still gets the default value itself.
+TEST_F(DefaultValueColumnIteratorTest, array_default_read_in_full) {
+    auto all_path = make_path(TAccessPathType::type::ALL);
+    for (const ColumnAccessPath* path :
+         {static_cast<const ColumnAccessPath*>(nullptr), static_cast<const ColumnAccessPath*>(all_path.get())}) {
+        DefaultValueColumnIterator iter(true, R"(["a", "bb"])", true, array_varchar_type_info(), 24, 10, path);
+        ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+        MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, true);
+        size_t n = 3;
+        ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+
+        auto* array = array_of(column.get());
+        ASSERT_FALSE(array->elements_column()->is_constant());
+        ASSERT_EQ(6, array->elements_column()->size());
+        ASSERT_EQ("bb", array->elements_column()->get(1).get_slice().to_string());
+    }
+}
+
+TEST_F(DefaultValueColumnIteratorTest, map_key_path_reads_keys_only) {
+    auto path = make_path(TAccessPathType::type::KEY);
+    DefaultValueColumnIterator iter(true, R"({"a": 1, "b": 2})", true, map_varchar_int_type_info(), 24, 10, path.get());
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+    MutableColumnPtr column = ColumnHelper::create_column(kMapVarcharInt, true);
+    size_t n = 3;
+    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+
+    auto* map = map_of(column.get());
+    ASSERT_EQ(6, map->offsets_column()->get_data().back());
+    ASSERT_FALSE(map->keys_column()->is_constant());
+    ASSERT_EQ(6, map->keys_column()->size());
+    ASSERT_EQ("b", map->keys_column()->get(5).get_slice().to_string());
+    ASSERT_TRUE(map->values_column()->is_constant());
+    ASSERT_EQ(6, map->values_column()->size());
+}
+
+TEST_F(DefaultValueColumnIteratorTest, map_offset_path_reads_neither_keys_nor_values) {
+    auto path = make_path(TAccessPathType::type::OFFSET);
+    DefaultValueColumnIterator iter(true, R"({"a": 1, "b": 2})", true, map_varchar_int_type_info(), 24, 10, path.get());
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+    MutableColumnPtr column = ColumnHelper::create_column(kMapVarcharInt, true);
+    size_t n = 3;
+    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+
+    auto* map = map_of(column.get());
+    ASSERT_EQ(6, map->offsets_column()->get_data().back());
+    ASSERT_TRUE(map->keys_column()->is_constant());
+    ASSERT_EQ(6, map->keys_column()->size());
+    ASSERT_TRUE(map->values_column()->is_constant());
+    ASSERT_EQ(6, map->values_column()->size());
+}
+
+template <typename Span>
+std::vector<typename Span::value_type> to_vector(const Span& span) {
+    return {span.begin(), span.end()};
+}
+
+// Reading a part of the value must not change what that part says: the offsets of an ARRAY, and the keys and
+// offsets of a MAP, are the same as when the whole default value is read.
+TEST_F(DefaultValueColumnIteratorTest, part_of_default_value_matches_full_read) {
+    struct Case {
+        TypeInfoPtr type_info;
+        TypeDescriptor desc;
+        std::string default_value;
+        TAccessPathType::type path_type;
+    };
+    std::vector<Case> cases = {
+            {array_varchar_type_info(), kArrayVarchar, R"(["a", "", "ccc"])", TAccessPathType::type::OFFSET},
+            {array_varchar_type_info(), kArrayVarchar, "[]", TAccessPathType::type::OFFSET},
+            {map_varchar_int_type_info(), kMapVarcharInt, R"({"a": 1, "b": 2})", TAccessPathType::type::KEY},
+            {map_varchar_int_type_info(), kMapVarcharInt, R"({"a": 1, "b": 2})", TAccessPathType::type::OFFSET},
+            {map_varchar_int_type_info(), kMapVarcharInt, "{}", TAccessPathType::type::KEY},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.default_value);
+        auto read = [&](const ColumnAccessPath* path) {
+            DefaultValueColumnIterator iter(true, c.default_value, true, c.type_info, 24, 10, path);
+            CHECK(iter.init(ColumnIteratorOptions()).ok());
+            MutableColumnPtr column = ColumnHelper::create_column(c.desc, true);
+            size_t n = 3;
+            CHECK(iter.next_batch(&n, column.get()).ok());
+            CHECK(iter.next_batch(SparseRange<>(3, 5), column.get()).ok());
+            return column;
+        };
+        auto path = make_path(c.path_type);
+        MutableColumnPtr part = read(path.get());
+        MutableColumnPtr full = read(nullptr);
+        ASSERT_EQ(full->size(), part->size());
+
+        if (c.desc.type == TYPE_ARRAY) {
+            ASSERT_EQ(to_vector(array_of(full.get())->offsets().get_data()),
+                      to_vector(array_of(part.get())->offsets().get_data()));
+            ASSERT_TRUE(array_of(part.get())->elements_column()->is_constant());
+            ASSERT_EQ(array_of(full.get())->elements_column()->size(), array_of(part.get())->elements_column()->size());
+        } else {
+            auto* full_map = map_of(full.get());
+            auto* part_map = map_of(part.get());
+            ASSERT_EQ(to_vector(full_map->offsets_column()->get_data()),
+                      to_vector(part_map->offsets_column()->get_data()));
+            if (c.path_type == TAccessPathType::type::KEY) {
+                ASSERT_FALSE(part_map->keys_column()->is_constant());
+                for (size_t i = 0; i < full_map->keys_column()->size(); ++i) {
+                    ASSERT_EQ(full_map->keys_column()->debug_item(i), part_map->keys_column()->debug_item(i));
+                }
+            } else {
+                ASSERT_TRUE(part_map->keys_column()->is_constant());
+            }
+            ASSERT_TRUE(part_map->values_column()->is_constant());
+            ASSERT_EQ(full_map->values_column()->size(), part_map->values_column()->size());
+        }
+    }
+}
+
+// A NOT NULL column with a default value: the destination is not nullable.
+TEST_F(DefaultValueColumnIteratorTest, offsets_only_array_not_null_default) {
+    auto path = make_path(TAccessPathType::type::OFFSET);
+    DefaultValueColumnIterator iter(true, R"(["x"])", false, array_varchar_type_info(), 24, 10, path.get());
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+
+    MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, false);
+    size_t n = 4;
+    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+
+    auto* array = down_cast<ArrayColumn*>(column.get());
+    ASSERT_EQ(4, array->size());
+    ASSERT_EQ(4, array->offsets().get_data().back());
+    ASSERT_TRUE(array->elements_column()->is_constant());
+    ASSERT_EQ(4, array->elements_column()->size());
+}
 
 // The default value of an ARRAY, MAP or STRUCT column reaches the iterator as the JSON form of the evaluated
 // default expression, in which a NULL element, MAP value or STRUCT field is a JSON null. A segment that does not
@@ -434,6 +677,21 @@ TEST_F(DefaultValueColumnIteratorTest, complex_default_value_round_trip) {
         SCOPED_TRACE(c.desc.debug_string());
         expect_default_round_trip(c.desc, c.value);
     }
+}
+
+// Reading only the offsets of an ARRAY default value with a NULL element counts the NULL element.
+TEST_F(DefaultValueColumnIteratorTest, offsets_only_array_default_with_null_element) {
+    auto path = make_path(TAccessPathType::type::OFFSET);
+    DefaultValueColumnIterator iter(true, R"(["a", null])", true, array_varchar_type_info(), 24, 10, path.get());
+    ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+
+    MutableColumnPtr column = ColumnHelper::create_column(kArrayVarchar, true);
+    size_t n = 3;
+    ASSERT_TRUE(iter.next_batch(&n, column.get()).ok());
+
+    ASSERT_EQ(3, column->size());
+    ASSERT_FALSE(column->has_null());
+    ASSERT_EQ(6, array_of(column.get())->offsets().get_data().back());
 }
 
 } // namespace starrocks
