@@ -303,3 +303,116 @@ drop table tab1;
 drop database test_add_drop_field_not_allowed;
 -- result:
 -- !result
+
+
+-- name: test_add_drop_field_partial_update @cloud
+create database test_add_drop_field_partial_update;
+-- result:
+-- !result
+use test_add_drop_field_partial_update;
+-- result:
+-- !result
+CREATE TABLE `tab1` (
+  `c0` int(11) NOT NULL COMMENT "",
+  `c1` int(11) NULL COMMENT "",
+  `c2` STRUCT<v1 INT, v2 INT, v3 INT>
+) ENGINE=OLAP
+PRIMARY KEY(`c0`)
+DISTRIBUTED BY HASH(`c0`) BUCKETS 1
+PROPERTIES (
+"fast_schema_evolution" = "true",
+"replicated_storage" = "true",
+"replication_num" = "1"
+);
+-- result:
+-- !result
+insert into tab1 values (1, 1, row(11, 12, 13)), (2, 2, row(21, 22, 23)), (3, 3, row(31, 32, 33));
+-- result:
+-- !result
+CREATE TABLE `tab2` (
+  `c0` int(11) NOT NULL COMMENT "",
+  `c1` int(11) NULL COMMENT "",
+  `c2` STRUCT<v1 INT, v2 INT, v3 INT>
+) ENGINE=OLAP
+PRIMARY KEY(`c0`)
+DISTRIBUTED BY HASH(`c0`) BUCKETS 1
+PROPERTIES (
+"fast_schema_evolution" = "true",
+"replicated_storage" = "true",
+"replication_num" = "1"
+);
+-- result:
+-- !result
+insert into tab2 values (1, 1, row(11, 12, 13)), (2, 2, row(21, 22, 23)), (3, 3, row(31, 32, 33));
+-- result:
+-- !result
+alter table tab1 modify column c2 add field v4 int;
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+update tab1 set c1 = 10 where c0 = 1;
+-- result:
+-- !result
+select * from tab1 order by c0;
+-- result:
+1	10	{"v1":11,"v2":12,"v3":13,"v4":null}
+2	2	{"v1":21,"v2":22,"v3":23,"v4":null}
+3	3	{"v1":31,"v2":32,"v3":33,"v4":null}
+-- !result
+alter table tab1 modify column c2 drop field v2;
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+update tab1 set c1 = 20 where c0 = 2;
+-- result:
+-- !result
+select * from tab1 order by c0;
+-- result:
+1	10	{"v1":11,"v3":13,"v4":null}
+2	20	{"v1":21,"v3":23,"v4":null}
+3	3	{"v1":31,"v3":33,"v4":null}
+-- !result
+set partial_update_mode = 'column';
+-- result:
+-- !result
+alter table tab2 modify column c2 add field v4 int;
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+update tab2 set c1 = 10 where c0 = 1;
+-- result:
+-- !result
+select * from tab2 order by c0;
+-- result:
+1	10	{"v1":11,"v2":12,"v3":13,"v4":null}
+2	2	{"v1":21,"v2":22,"v3":23,"v4":null}
+3	3	{"v1":31,"v2":32,"v3":33,"v4":null}
+-- !result
+alter table tab2 modify column c2 drop field v2;
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+update tab2 set c2 = row(-21, -23, -24) where c0 = 2;
+-- result:
+-- !result
+select * from tab2 order by c0;
+-- result:
+1	10	{"v1":11,"v3":13,"v4":null}
+2	2	{"v1":-21,"v3":-23,"v4":-24}
+3	3	{"v1":31,"v3":33,"v4":null}
+-- !result
+drop database test_add_drop_field_partial_update;
+-- result:
+-- !result
