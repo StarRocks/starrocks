@@ -61,6 +61,9 @@ constexpr const char* INT_BATCH_CALL_SIGNATURE = "([Ljava/lang/Object;Ljava/lang
 constexpr const char* CREATE_BOXED_PRIMI_SIGNATURE = "(ILjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)[Ljava/lang/Object;";
 constexpr const char* CREATE_BOXED_STRING_SIGNATURE =
         "(ILjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)[Ljava/lang/Object;";
+// (numRows, isConst, nullBuf, offsetBuf, dataBuf) -> Object[]
+constexpr const char* CREATE_BYTE_BUFFER_SIGNATURE =
+        "(IZLjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)[Ljava/lang/Object;";
 constexpr const char* CREATE_BOXED_LIST_SIGNATURE =
         "(ILjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;[Ljava/lang/Object;)[Ljava/lang/Object;";
 constexpr const char* CREATE_BOXED_MAP_SIGNATURE =
@@ -113,6 +116,7 @@ void JVMFunctionHelper::_init() {
     INIT_HELPER_METHOD(_create_boxed_array, "createBoxedArray", "(IIZ[Ljava/nio/ByteBuffer;)[Ljava/lang/Object;");
     INIT_HELPER_METHOD(_create_boxed_decimal_array, "createBoxedDecimalArray",
                        "(IIILjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)[Ljava/lang/Object;");
+    INIT_HELPER_METHOD(_create_byte_buffer_array, "createByteBufferArray", CREATE_BYTE_BUFFER_SIGNATURE);
     INIT_HELPER_METHOD(_create_boxed_struct_array, "createBoxedStructArray", CREATE_BOXED_STRUCT_SIGNATURE);
     INIT_HELPER_METHOD(_write_result, "writeResult", WRITE_RESULT_SIGNATURE);
 
@@ -219,6 +223,15 @@ jobject JVMFunctionHelper::create_boxed_array(int type, int num_rows, bool nulla
     jobject res =
             env->CallStaticObjectMethod(_udf_helper_class, _create_boxed_array, type, num_rows, nullable, input_arr);
     RETURN_IF_JNI_EXCEPTION(env, "create_boxed_array", nullptr);
+    return res;
+}
+
+StatusOr<jobject> JVMFunctionHelper::create_byte_buffer_array(int num_rows, bool is_const, jobject null_buff,
+                                                              jobject offset_buff, jobject data_buff) {
+    auto* env = JVMHelper::getInstance().getEnv();
+    jobject res = env->CallStaticObjectMethod(_udf_helper_class, _create_byte_buffer_array, num_rows,
+                                              static_cast<jboolean>(is_const), null_buff, offset_buff, data_buff);
+    RETURN_ERROR_IF_JNI_EXCEPTION_WITH_PREFIX(env, "create_byte_buffer_array");
     return res;
 }
 

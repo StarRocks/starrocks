@@ -618,4 +618,18 @@ TEST(GetUdafMethodDescTest, RecordWithPackageAndInnerClass) {
     EXPECT_TRUE(desc[1].is_box);
 }
 
+TEST(GetUdafMethodDescTest, ByteBufferIsString) {
+    JavaUdfClassAnalyzer analyzer;
+    std::vector<JavaUdfMethodTypeDescriptor> desc;
+    ASSERT_OK(analyzer.get_method_desc("(Ljava/nio/ByteBuffer;Ljava/lang/String;)Ljava/nio/ByteBuffer;", &desc));
+    ASSERT_EQ(desc.size(), 3);
+    for (const auto& type : desc) {
+        EXPECT_EQ(type.type, TYPE_VARCHAR);
+        EXPECT_TRUE(type.is_box);
+    }
+    EXPECT_TRUE(desc[0].is_byte_buffer);
+    EXPECT_TRUE(desc[1].is_byte_buffer);
+    EXPECT_FALSE(desc[2].is_byte_buffer);
+}
+
 } // namespace starrocks

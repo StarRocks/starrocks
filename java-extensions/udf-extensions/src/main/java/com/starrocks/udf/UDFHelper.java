@@ -538,20 +538,40 @@ public class UDFHelper {
 
     private static void copyDataToBinaryColumn(int numRows, byte[][] byteRes, int[] offsets, byte[] nulls,
                                                long columnAddr) {
-        byte[] bytes = new byte[offsets[numRows - 1]];
-        int dst = 0;
-        for (int i = 0; i < numRows; i++) {
-            for (int j = 0; j < byteRes[i].length; j++) {
-                bytes[dst++] = byteRes[i][j];
-            }
-        }
-        final long bytesAddr = resizeStringData(columnAddr, offsets[numRows - 1]);
+        final int totalBytes = totalLength(byteRes);
+        final long bytesAddr = resizeStringData(columnAddr, totalBytes);
         final long[] addrs = getAddrs(columnAddr);
         Platform.copyMemory(nulls, Platform.BYTE_ARRAY_OFFSET, null, addrs[0], numRows);
 
         Platform.copyMemory(offsets, Platform.INT_ARRAY_OFFSET, null, addrs[1] + 4, numRows * 4L);
 
-        Platform.copyMemory(bytes, Platform.BYTE_ARRAY_OFFSET, null, bytesAddr, offsets[numRows - 1]);
+        copyRows(byteRes, bytesAddr);
+    }
+
+    // The rows are written to native memory without bounds checks, so a total that does not fit the int size of the
+    // column buffer must fail here, before the buffer is resized.
+    static int totalLength(byte[][] rows) {
+        long total = 0;
+        for (byte[] row : rows) {
+            total += row.length;
+        }
+        return checkResultBytes(total);
+    }
+
+    private static int checkResultBytes(long total) {
+        if (total > Integer.MAX_VALUE) {
+            throw new IllegalStateException("UDF result of a batch is too large: " + total + " bytes, the limit is "
+                    + Integer.MAX_VALUE);
+        }
+        return (int) total;
+    }
+
+    // Write the rows one after another to the native memory at addr.
+    static void copyRows(byte[][] rows, long addr) {
+        for (byte[] row : rows) {
+            Platform.copyMemory(row, Platform.BYTE_ARRAY_OFFSET, null, addr, row.length);
+            addr += row.length;
+        }
     }
 
     private static void getStringBoxedResult(int numRows, String[] column, long columnAddr) {
@@ -570,6 +590,55 @@ public class UDFHelper {
             offsets[i] = offset;
         }
         copyDataToBinaryColumn(numRows, byteRes, offsets, nulls, columnAddr);
+    }
+
+    // A row is the bytes between the position and the limit of its buffer.
+    private static void getByteBufferResult(int numRows, ByteBuffer[] column, long columnAddr) {
+        byte[] nulls = new byte[numRows];
+        int[] offsets = new int[numRows];
+        final int totalBytes = fillByteBufferOffsets(column, nulls, offsets);
+        final long bytesAddr = resizeStringData(columnAddr, totalBytes);
+        final long[] addrs = getAddrs(columnAddr);
+        Platform.copyMemory(nulls, Platform.BYTE_ARRAY_OFFSET, null, addrs[0], numRows);
+
+        Platform.copyMemory(offsets, Platform.INT_ARRAY_OFFSET, null, addrs[1] + 4, numRows * 4L);
+
+        copyByteBuffers(column, offsets, bytesAddr);
+    }
+
+    static int fillByteBufferOffsets(ByteBuffer[] rows, byte[] nulls, int[] offsets) {
+        long total = 0;
+        for (int i = 0; i < rows.length; i++) {
+            if (rows[i] == null) {
+                nulls[i] = 1;
+            } else {
+                total += rows[i].remaining();
+            }
+            offsets[i] = (int) total;
+        }
+        return checkResultBytes(total);
+    }
+
+    // Write the rows one after another to the native memory at addr. offsets[i] is the end of row i. The buffers are
+    // not changed: a UDF may return one it keeps.
+    static void copyByteBuffers(ByteBuffer[] rows, int[] offsets, long addr) {
+        // Go through an array of our own: the array of a read-only buffer, such as a part of an argument, is not
+        // accessible.
+        byte[] tmp = emptyBytes;
+        int start = 0;
+        for (int i = 0; i < rows.length; i++) {
+            final int length = offsets[i] - start;
+            if (length > 0) {
+                final ByteBuffer row = rows[i];
+                // An absolute get checks the bounds, and does not move the position.
+                if (tmp.length < length) {
+                    tmp = new byte[Math.max(length, tmp.length * 2)];
+                }
+                row.get(row.position(), tmp, 0, length);
+                Platform.copyMemory(tmp, Platform.BYTE_ARRAY_OFFSET, null, addr + start, length);
+            }
+            start = offsets[i];
+        }
     }
 
     private static void getBinaryBoxedResult(int numRows, byte[][] column, long columnAddr) {
@@ -802,6 +871,8 @@ public class UDFHelper {
                     getStringLargeIntResult(numRows, (BigInteger[]) boxedResult, columnAddr);
                 } else if (boxedResult instanceof String[]) {
                     getStringBoxedResult(numRows, (String[]) boxedResult, columnAddr);
+                } else if (boxedResult instanceof ByteBuffer[]) {
+                    getByteBufferResult(numRows, (ByteBuffer[]) boxedResult, columnAddr);
                 } else {
                     throw new UnsupportedOperationException("unsupported type:" + boxedResult);
                 }
@@ -1187,6 +1258,29 @@ public class UDFHelper {
         }
 
         return strings;
+    }
+
+    // Convert a string column to read-only buffers over one copy of its bytes in the Java heap. The position of each
+    // buffer is 0 and its limit is the length of the row. If isConst, the column holds one value for all the rows; each
+    // row still gets its own buffer, because reading a buffer moves its position.
+    public static Object[] createByteBufferArray(int numRows, boolean isConst, ByteBuffer nullBuffer,
+                                                 ByteBuffer offsetBuffer, ByteBuffer dataBuffer) {
+        final int numValues = isConst ? 1 : numRows;
+        int[] offsets = new int[numValues + 1];
+        offsetBuffer.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(offsets);
+        byte[] bytes = new byte[offsets[numValues]];
+        dataBuffer.get(bytes);
+        final byte[] nulls = nullBuffer != null ? getNullData(nullBuffer, numValues) : null;
+
+        final ByteBuffer data = ByteBuffer.wrap(bytes).asReadOnlyBuffer();
+        ByteBuffer[] res = new ByteBuffer[numRows];
+        for (int i = 0; i < numRows; i++) {
+            final int value = isConst ? 0 : i;
+            if (nulls == null || nulls[value] == 0) {
+                res[i] = data.slice(offsets[value], offsets[value + 1] - offsets[value]);
+            }
+        }
+        return res;
     }
 
     public static Object[] createBoxedListArray(int numRows, ByteBuffer nullBuffer, ByteBuffer offsetBuffer, Object[] elements) {

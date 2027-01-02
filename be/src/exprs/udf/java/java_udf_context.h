@@ -143,6 +143,8 @@ struct JavaUDFContext {
     // input-boxing entry points so the recursion lives entirely on the Java side.
     std::vector<JavaGlobalRef> evaluate_arg_type_descs;
     JavaGlobalRef evaluate_return_type_desc = nullptr;
+    // Per-arg flag: the parameter of evaluate is a java.nio.ByteBuffer. Empty if there is none.
+    std::vector<bool> evaluate_byte_buffer_args;
 };
 
 // Shareable, cacheable UDAF class-level context.

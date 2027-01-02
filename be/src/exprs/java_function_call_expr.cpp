@@ -77,7 +77,7 @@ struct UDFFunctionCallHelper {
 
         std::vector<jobject> input_col_objs;
         auto st = JavaDataTypeConverter::convert_to_boxed_array(ctx, input_cols.data(), num_cols, size, &input_col_objs,
-                                                                &arg_type_descs);
+                                                                &arg_type_descs, &fn_desc->evaluate_byte_buffer_args);
         RETURN_IF_ERROR(st);
 
         // call UDF method
@@ -235,6 +235,14 @@ StatusOr<std::shared_ptr<JavaUDFContext>> JavaFunctionCallExpr::_build_udf_func_
                                                      /*state_offset=*/0));
         desc->evaluate_arg_type_descs = std::move(descs.args);
         desc->evaluate_return_type_desc = std::move(descs.ret);
+    }
+
+    // method_desc[0] is the return type. A variadic function cannot have ByteBuffer parameters.
+    if (!_fn.has_var_args) {
+        const auto& method_desc = desc->evaluate->method_desc;
+        for (size_t i = 1; i < method_desc.size(); ++i) {
+            desc->evaluate_byte_buffer_args.push_back(method_desc[i].is_byte_buffer);
+        }
     }
 
     // create UDF function instance
