@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iterator>
 #include <memory>
@@ -56,6 +58,7 @@
 #include "fs/fs_memory.h"
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/Types_types.h"
+#include "io/input_stream.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "testutil/assert.h"
@@ -449,6 +452,91 @@ TEST_F(SpillBlockManagerTest, block_capacity_test) {
         ASSERT_EQ(local_dir->get_current_size(), 25);
     }
     ASSERT_EQ(local_dir->get_current_size(), 0);
+}
+
+// Serves `available` bytes, then returns 0 from every read, like a file that is shorter than the block it holds.
+class TruncatedInputStream final : public io::InputStream {
+public:
+    explicit TruncatedInputStream(int64_t available) : _available(available) {}
+
+    StatusOr<int64_t> read(void* data, int64_t count) override {
+        int64_t len = std::min(count, _available);
+        memset(data, 'x', len);
+        _available -= len;
+        return len;
+    }
+
+    Status skip(int64_t count) override { return Status::NotSupported("skip"); }
+
+private:
+    int64_t _available;
+};
+
+class TruncatedBlock final : public spill::Block {
+public:
+    TruncatedBlock(size_t size, int64_t available) : _available(available) { _size = size; }
+
+    Status append(const std::vector<Slice>& data) override { return Status::NotSupported("append"); }
+    Status flush() override { return Status::OK(); }
+    StatusOr<std::unique_ptr<io::InputStreamWrapper>> get_readable() const override {
+        return std::make_unique<io::InputStreamWrapper>(std::make_unique<TruncatedInputStream>(_available));
+    }
+    std::shared_ptr<spill::BlockReader> get_reader(const spill::BlockReaderOptions& options) override {
+        return std::make_shared<Reader>(this, options);
+    }
+    std::string debug_string() const override { return "TruncatedBlock"; }
+    bool try_acquire_sizes(size_t size) override { return true; }
+
+private:
+    class Reader final : public spill::BlockReader {
+    public:
+        using spill::BlockReader::BlockReader;
+        std::string debug_string() override { return _block->debug_string(); }
+        const spill::Block* block() const override { return _block; }
+    };
+
+    int64_t _available;
+};
+
+// EndOfFile means that the whole block has been read. A file that ends before the block does is an error, also when it
+// ends exactly between two reads.
+TEST_F(SpillBlockManagerTest, truncated_block_is_not_end_of_file) {
+    RuntimeProfile::Counter timer(TUnit::TIME_NS);
+    RuntimeProfile::Counter count(TUnit::UNIT);
+    RuntimeProfile::Counter bytes(TUnit::BYTES);
+    for (bool buffered : {false, true}) {
+        // A buffer of 4 bytes is bypassed by the 8-byte reads, a buffer of 12 bytes is refilled for them.
+        for (size_t buffer_bytes : {4, 12}) {
+            SCOPED_TRACE(fmt::format("buffered={}, buffer_bytes={}", buffered, buffer_bytes));
+            spill::BlockReaderOptions options;
+            options.enable_buffer_read = buffered;
+            options.max_buffer_bytes = buffer_bytes;
+            options.read_io_timer = &timer;
+            options.read_io_count = &count;
+            options.read_io_bytes = &bytes;
+            char buf[8];
+
+            // Nothing can be read at all.
+            TruncatedBlock empty(16, 0);
+            auto st = empty.get_reader(options)->read_fully(buf, sizeof(buf));
+            EXPECT_TRUE(st.is_io_error()) << st;
+
+            // The file ends after the first read.
+            TruncatedBlock half(16, 8);
+            auto reader = half.get_reader(options);
+            ASSERT_OK(reader->read_fully(buf, sizeof(buf)));
+            st = reader->read_fully(buf, sizeof(buf));
+            EXPECT_TRUE(st.is_io_error()) << st;
+
+            // A complete block still ends with EndOfFile.
+            TruncatedBlock full(16, 16);
+            reader = full.get_reader(options);
+            ASSERT_OK(reader->read_fully(buf, sizeof(buf)));
+            ASSERT_OK(reader->read_fully(buf, sizeof(buf)));
+            st = reader->read_fully(buf, sizeof(buf));
+            EXPECT_TRUE(st.is_end_of_file()) << st;
+        }
+    }
 }
 
 } // namespace starrocks::vectorized
