@@ -19,6 +19,7 @@ import com.google.common.hash.Hashing;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.lake.qe.scheduler.DefaultSharedDataWorkerProvider;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.HdfsScanNode;
@@ -45,6 +46,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -73,8 +75,12 @@ public class LanceBackendSelectorTest {
     }
 
     private static LanceScanNode newScan(String uri) {
+        return newScan(new LanceTable(1, "vectors", List.of(), uri));
+    }
+
+    private static LanceScanNode newScan(LanceTable table) {
         TupleDescriptor tuple = new DescriptorTable().createTupleDescriptor();
-        tuple.setTable(new LanceTable(1, "vectors", List.of(), uri));
+        tuple.setTable(table);
         LanceScanNode scan = new LanceScanNode(new PlanNodeId(0), tuple, "LanceScanNode");
         scan.setupScanRangeLocations();
         return scan;
@@ -85,6 +91,46 @@ public class LanceBackendSelectorTest {
         context.getSessionVariable().setEnableDataCacheSharing(false);
         context.getSessionVariable().setForceScheduleLocal(forceLocal);
         return context;
+    }
+
+    @ParameterizedTest
+    @MethodSource("schedulingCases")
+    public void testFragmentsDistributedExactlyOnceWithinOneQuery(String mode, boolean forceLocal, boolean incremental)
+            throws Exception {
+        ImmutableMap<Long, ComputeNode> backends = mode.equals("compute") ? ImmutableMap.of() : workers(31);
+        ImmutableMap<Long, ComputeNode> compute = mode.equals("backend") ? ImmutableMap.of() : workers(41);
+        WorkerProvider provider = mode.equals("shared-data")
+                ? new DefaultSharedDataWorkerProvider(compute, compute, WarehouseManager.DEFAULT_RESOURCE)
+                : new DefaultWorkerProvider(backends, compute, backends, compute, false, WarehouseManager.DEFAULT_RESOURCE);
+        List<Long> ids = List.of(0L, 2L, 7L, 11L, 17L);
+        LanceScanNode scan = newScan(new LanceTable(1, "catalog", "db", "vectors", List.of(),
+                "s3://bucket/vectors.lance", 8, new CloudConfiguration(), ids));
+        FragmentScanRangeAssignment assignment = new FragmentScanRangeAssignment();
+        ExecutionFragment fragment = mock(ExecutionFragment.class);
+        when(fragment.getScanRangeAssignment()).thenReturn(assignment);
+        BackendSelectorFactory.create(scan, false, fragment, provider, context(forceLocal), new HashSet<>(), incremental)
+                .computeScanRangeAssignment();
+
+        Assertions.assertEquals(mode.equals("backend") ? backends.keySet() : compute.keySet(), assignment.keySet());
+        Set<Long> seen = new HashSet<>();
+        for (var worker : assignment.entrySet()) {
+            Assertions.assertTrue(provider.isWorkerSelected(worker.getKey()));
+            int data = 0;
+            int terminal = 0;
+            for (TScanRangeParams params : worker.getValue().get(scan.getId().asInt())) {
+                if (params.isEmpty()) {
+                    terminal++;
+                    Assertions.assertFalse(params.isHas_more());
+                } else {
+                    data++;
+                    THdfsScanRange range = params.getScan_range().getHdfs_scan_range();
+                    Assertions.assertTrue(seen.add(ByteBuffer.wrap(range.getLance_split_info()).getLong()));
+                }
+            }
+            Assertions.assertTrue(data == 2 || data == 3);
+            Assertions.assertEquals(incremental ? 1 : 0, terminal);
+        }
+        Assertions.assertEquals(new HashSet<>(ids), seen);
     }
 
     @ParameterizedTest

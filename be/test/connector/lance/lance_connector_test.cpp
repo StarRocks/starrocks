@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <optional>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
@@ -35,11 +36,17 @@ namespace starrocks::connector {
 class StubLanceScanner final : public LanceNativeReader {
 public:
     explicit StubLanceScanner(int* close_count) : _close_count(close_count) {}
-    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri,
-                const TCloudConfiguration& cloud) override {
+    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri, const TCloudConfiguration& cloud,
+                std::optional<uint64_t> fragment_id, const LanceAnnSearch* ann) override {
         this->tuple = tuple;
         this->uri = uri;
         this->cloud = cloud;
+        this->fragment_id = fragment_id;
+        if (ann != nullptr) {
+            segment = ann->segment;
+            query = ann->values;
+            k = ann->k;
+        }
         return open_status;
     }
     Status get_next(RuntimeState*, ChunkPtr* chunk) override {
@@ -54,6 +61,10 @@ public:
     const TupleDescriptor* tuple = nullptr;
     std::string uri;
     TCloudConfiguration cloud;
+    std::optional<uint64_t> fragment_id;
+    std::string segment;
+    std::vector<float> query;
+    int32_t k = 0;
     Status open_status;
     Status read_status;
 
@@ -80,13 +91,7 @@ public:
         ASSERT_OK(DescriptorTbl::create(_state.get(), _state->obj_pool(), builder.desc_tbl(), &descriptors, 4096));
         _state->set_desc_tbl(descriptors);
         _tuple = descriptors->get_tuple_descriptor(0);
-        TTableDescriptor table;
-        table.__set_id(7);
-        table.__set_tableType(TTableType::LANCE_TABLE);
-        TLanceTable lance;
-        lance.__set_lance_dataset_uri("abfss://data@account.dfs.core.windows.net/rows.lance");
-        table.__set_lanceTable(lance);
-        _tuple->set_table_desc(_state->obj_pool()->add(new LanceTableDescriptor(table)));
+        set_lance_table("abfss://data@account.dfs.core.windows.net/rows.lance");
         _plan.hdfs_scan_node.__set_tuple_id(0);
         _range.hdfs_scan_range.__set_offset(0);
         _range.hdfs_scan_range.__set_length(0);
@@ -108,6 +113,19 @@ public:
     }
 
 protected:
+    void set_lance_table(const std::string& uri, std::optional<int64_t> version = std::nullopt) {
+        TTableDescriptor table;
+        table.__set_id(7);
+        table.__set_tableType(TTableType::LANCE_TABLE);
+        TLanceTable lance;
+        lance.__set_lance_dataset_uri(uri);
+        if (version.has_value()) lance.__set_lance_dataset_version(*version);
+        table.__set_lanceTable(lance);
+        _tuple->set_table_desc(_state->obj_pool()->add(new LanceTableDescriptor(table)));
+    }
+
+    void check_native_range(const std::vector<int32_t>& expected);
+
     const TupleDescriptor* tuple_for_type(const TypeDescriptor& type, const std::string& name = "id",
                                           bool nullable = true) {
         TDescriptorTableBuilder builder;
@@ -144,6 +162,7 @@ TEST_F(LanceConnectorTest, ProviderAndFullDatasetScan) {
     ASSERT_OK(source->open(_state.get()));
     EXPECT_EQ("abfss://data@account.dfs.core.windows.net/rows.lance", _scanner->uri);
     EXPECT_EQ(TCloudType::DEFAULT, _scanner->cloud.cloud_type);
+    EXPECT_FALSE(_scanner->fragment_id.has_value());
     EXPECT_EQ(_tuple, _scanner->tuple);
     EXPECT_EQ(0, source->num_rows_read());
     EXPECT_EQ(0, source->num_bytes_read());
@@ -193,12 +212,65 @@ TEST_F(LanceConnectorTest, RejectsUnsupportedCloudBeforeOpeningReader) {
     source->close(_state.get());
 }
 
-TEST_F(LanceConnectorTest, RejectsFragmentSplitsBeforeOpeningReader) {
-    _range.hdfs_scan_range.__set_lance_split_info("fragment");
+TEST_F(LanceConnectorTest, ForwardsBigEndianFragmentIdWithoutTruncation) {
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    _range.hdfs_scan_range.__set_lance_split_info(std::string("\x01\x02\x03\x04\x05\x06\x07\x08", 8));
     LanceDataSourceProvider provider(nullptr, _plan);
     auto source = provider.create_data_source(_range);
-    EXPECT_TRUE(source->open(_state.get()).is_not_supported());
-    EXPECT_EQ(nullptr, _scanner);
+    ASSERT_OK(source->open(_state.get()));
+    ASSERT_TRUE(_scanner->fragment_id.has_value());
+    EXPECT_EQ(0x0102030405060708ULL, *_scanner->fragment_id);
+    source->close(_state.get());
+}
+
+TEST_F(LanceConnectorTest, RejectsMalformedSplitBeforeOpeningReader) {
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    LanceDataSourceProvider provider(nullptr, _plan);
+    for (const auto& split : {std::string(), std::string(7, '\0'), std::string(9, '\0'), std::string(8, '\xff')}) {
+        _range.hdfs_scan_range.__set_lance_split_info(split);
+        auto source = provider.create_data_source(_range);
+        EXPECT_TRUE(source->open(_state.get()).is_invalid_argument());
+        EXPECT_EQ(nullptr, _scanner);
+        source->close(_state.get());
+    }
+}
+
+TEST_F(LanceConnectorTest, RejectsUnpinnedSplitBeforeOpeningReader) {
+    _range.hdfs_scan_range.__set_lance_split_info(std::string(8, '\0'));
+    LanceDataSourceProvider provider(nullptr, _plan);
+    for (int64_t version : {0, -1}) {
+        set_lance_table(LANCE_TEST_DATASET, version);
+        auto source = provider.create_data_source(_range);
+        EXPECT_TRUE(source->open(_state.get()).is_invalid_argument());
+        EXPECT_EQ(nullptr, _scanner);
+        source->close(_state.get());
+    }
+}
+
+TEST_F(LanceConnectorTest, SearchesOneSegmentAtPinnedVersion) {
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    TLanceAnnQuery query;
+    query.__set_vector_column("embedding");
+    query.__set_metric("L2");
+    query.__set_query_vector({1.0, -2.0});
+    query.__set_candidate_k(7);
+    _plan.hdfs_scan_node.__set_lance_ann_query(query);
+    LanceDataSourceProvider provider(nullptr, _plan);
+    for (const auto& split : {std::string(), std::string(8, '\0')}) {
+        _range.hdfs_scan_range.__set_lance_split_info(split);
+        auto source = provider.create_data_source(_range);
+        EXPECT_TRUE(source->open(_state.get()).is_invalid_argument());
+        EXPECT_EQ(nullptr, _scanner);
+        source->close(_state.get());
+    }
+    const std::string segment = "eecaa7bf-27d7-42ca-bcb4-b15b6951cacc";
+    _range.hdfs_scan_range.__set_lance_split_info(segment);
+    auto source = provider.create_data_source(_range);
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_FALSE(_scanner->fragment_id.has_value());
+    EXPECT_EQ(segment, _scanner->segment);
+    EXPECT_EQ(7, _scanner->k);
+    EXPECT_EQ((std::vector<float>{1, -2}), _scanner->query);
     source->close(_state.get());
 }
 
@@ -739,15 +811,7 @@ TEST_F(LanceConnectorTest, CancelledQueryDoesNotRead) {
     source->close(_state.get());
 }
 
-TEST_F(LanceConnectorTest, ReadsNativeDatasetAcrossEveryFragment) {
-    SyncPoint::GetInstance()->DisableProcessing();
-    TTableDescriptor table;
-    table.__set_id(7);
-    table.__set_tableType(TTableType::LANCE_TABLE);
-    TLanceTable lance;
-    lance.__set_lance_dataset_uri(LANCE_TEST_DATASET);
-    table.__set_lanceTable(lance);
-    _tuple->set_table_desc(_state->obj_pool()->add(new LanceTableDescriptor(table)));
+void LanceConnectorTest::check_native_range(const std::vector<int32_t>& expected) {
     LanceDataSourceProvider provider(nullptr, _plan);
     auto source = provider.create_data_source(_range);
     ASSERT_OK(source->open(_state.get()));
@@ -764,23 +828,44 @@ TEST_F(LanceConnectorTest, ReadsNativeDatasetAcrossEveryFragment) {
     source->close(_state.get());
     source->close(_state.get());
     std::sort(ids.begin(), ids.end());
-    EXPECT_EQ((std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6}), ids);
-    EXPECT_EQ(7, source->raw_rows_read());
-    EXPECT_EQ(7, source->num_rows_read());
+    EXPECT_EQ(expected, ids);
+    EXPECT_EQ(expected.size(), source->raw_rows_read());
+    EXPECT_EQ(expected.size(), source->num_rows_read());
+}
+
+TEST_F(LanceConnectorTest, ReadsNativeDatasetAcrossEveryFragment) {
+    SyncPoint::GetInstance()->DisableProcessing();
+    set_lance_table(LANCE_TEST_DATASET);
+    check_native_range({0, 1, 2, 3, 4, 5, 6});
+}
+
+TEST_F(LanceConnectorTest, NativeFragmentRangesNeverFallBackToFullScan) {
+    SyncPoint::GetInstance()->DisableProcessing();
+    set_lance_table(LANCE_TEST_DATASET, 1);
+    LanceDataSourceProvider provider(nullptr, _plan);
+#ifdef SR_LANCE_HAS_FRAGMENT_SCAN
+    // The FFI fixture has two rows per fragment, with one row in the last fragment.
+    const std::vector<std::vector<int32_t>> fragments{{0, 1}, {2, 3}, {4, 5}, {6}};
+    for (size_t id = 0; id < fragments.size(); ++id) {
+        _range.hdfs_scan_range.__set_lance_split_info(std::string(7, '\0') + static_cast<char>(id));
+        check_native_range(fragments[id]);
+    }
+    _range.hdfs_scan_range.__set_lance_split_info(std::string(7, '\0') + '\x04');
+    auto source = provider.create_data_source(_range);
+    EXPECT_FALSE(source->open(_state.get()).ok());
+#else
+    _range.hdfs_scan_range.__set_lance_split_info(std::string(8, '\0'));
+    auto source = provider.create_data_source(_range);
+    EXPECT_TRUE(source->open(_state.get()).is_not_supported());
+#endif
+    source->close(_state.get());
 }
 
 TEST_F(LanceConnectorTest, NativeReaderUsesDescriptorVersionWithoutLatestFallback) {
     TCloudConfiguration cloud;
     cloud.__set_cloud_type(TCloudType::DEFAULT);
     for (int64_t version : {1, 999999}) {
-        TTableDescriptor thrift;
-        thrift.__set_id(7);
-        thrift.__set_tableType(TTableType::LANCE_TABLE);
-        TLanceTable lance;
-        lance.__set_lance_dataset_uri(LANCE_TEST_DATASET);
-        lance.__set_lance_dataset_version(version);
-        thrift.__set_lanceTable(lance);
-        _tuple->set_table_desc(_state->obj_pool()->add(new LanceTableDescriptor(thrift)));
+        set_lance_table(LANCE_TEST_DATASET, version);
         LanceNativeReader reader;
         Status status = reader.open(_state.get(), _tuple, LANCE_TEST_DATASET, cloud);
         if (version == 1) {

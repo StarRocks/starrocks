@@ -20,6 +20,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.lance.LanceApiConverter;
+import com.starrocks.connector.lance.LanceIndex;
 import com.starrocks.connector.lance.LanceMetadata;
 import com.starrocks.planner.LanceScanNode;
 import com.starrocks.server.GlobalStateMgr;
@@ -29,6 +30,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +39,8 @@ import java.util.Map;
 import static com.starrocks.type.IntegerType.INT;
 
 public class LancePlanTest extends PlanTestBase {
+    private static final List<String> SEGMENTS = List.of("14f86e9c-6f61-4fd2-8f84-bfa052a97952",
+            "b3712325-47e7-4353-8b63-a92885bb6941");
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -72,12 +77,49 @@ public class LancePlanTest extends PlanTestBase {
                 new Column("embedding", LanceApiConverter.parseType("fixed_size_list<float32, 128>"))
         );
         LanceTable table = new LanceTable(20001, catalogName, "db1", "vectors_table",
-                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration());
+                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration(), List.of(0L, 2L, 9L));
         metadata.addTable("db1", table);
+        var index = new LanceIndex("embedding_idx", "IVF_PQ", List.of("embedding"), "L2", List.of(
+                new LanceIndex.Segment(SEGMENTS.get(0), List.of(0L, 2L)),
+                new LanceIndex.Segment(SEGMENTS.get(1), List.of(9L))));
+        metadata.addTable("db1", new LanceTable(20004, catalogName, "db1", "vectors_indexed",
+                List.of(new Column("id", INT), new Column("embedding",
+                        LanceApiConverter.parseType("fixed_size_list<float32, 2>"), false)),
+                "s3://bucket/indexed", 11, metadata.getCloudConfiguration(), List.of(0L, 2L, 9L), () -> List.of(index)));
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
 
         metadataMgr.registerMockedMetadata(catalogName, metadata);
+    }
+
+    @Test
+    public void testAnnScansSegmentsAndKeepsGlobalTopN() throws Exception {
+        String sql = "SELECT id, approx_l2_distance(embedding, [1.0, 2.0]) AS score " +
+                "FROM lance_catalog.db1.vectors_indexed ORDER BY score LIMIT 2, 3";
+        String explain = getFragmentPlan(sql);
+        assertContains(explain, "Lance ANN: L2, segments=2, candidates per segment=5", "TOP-N", "approx_l2_distance");
+        LanceScanNode scan = (LanceScanNode) getExecPlan(sql).getScanNodes().get(0);
+        var query = scan.treeToThrift().getNodes().get(0).getHdfs_scan_node().getLance_ann_query();
+        Assertions.assertEquals("embedding", query.getVector_column());
+        Assertions.assertEquals(List.of(1.0, 2.0), query.getQuery_vector());
+        Assertions.assertEquals(5, query.getCandidate_k());
+        Assertions.assertEquals(SEGMENTS, scan.getScanRangeLocations(0).stream()
+                .map(r -> new String(r.scan_range.hdfs_scan_range.getLance_split_info(), StandardCharsets.US_ASCII))
+                .toList());
+    }
+
+    @Test
+    public void testUnsupportedAnnFallsBackToAllFragments() throws Exception {
+        String sql = "SELECT id FROM lance_catalog.db1.vectors_indexed " +
+                "ORDER BY approx_l2_distance(embedding, [1.0, 2.0]) LIMIT 3";
+        for (String stmt : List.of(sql.replace("ORDER BY", "WHERE id > 4 ORDER BY"),
+                sql.replace("LIMIT", "DESC LIMIT"), sql.replace("LIMIT", ", id LIMIT"),
+                sql.replace("approx_l2_distance", "approx_inner_product").replace("LIMIT", "DESC LIMIT"),
+                sql.replace("vectors_indexed", "vectors_table"))) {
+            String plan = getFragmentPlan(stmt);
+            assertContains(plan, "Lance fragments: 3");
+            Assertions.assertFalse(plan.contains("Lance ANN:"), plan);
+        }
     }
 
     @Test
@@ -114,15 +156,13 @@ public class LancePlanTest extends PlanTestBase {
         assertContains(plan, "LanceScanNode");
         assertContains(plan, "TABLE: vectors_table");
 
-        // A single whole-dataset range reads every fragment; the dataset URI is in the table descriptor.
-        com.starrocks.common.Pair<String, com.starrocks.qe.DefaultCoordinator> pair =
-                com.starrocks.utframe.UtFrameUtils.getPlanAndStartScheduling(connectContext, sql);
-        java.util.List<com.starrocks.thrift.TScanRangeParams> tScanRangeLocationsList =
-                collectAllScanRangeParams(pair.second);
-        org.junit.jupiter.api.Assertions.assertFalse(tScanRangeLocationsList.isEmpty());
-        com.starrocks.thrift.THdfsScanRange hdfsScanRange = tScanRangeLocationsList.get(0).scan_range.hdfs_scan_range;
-        org.junit.jupiter.api.Assertions.assertFalse(hdfsScanRange.isSetDeprecated_use_lance_jni_reader());
-        org.junit.jupiter.api.Assertions.assertFalse(hdfsScanRange.isSetLance_split_info());
+        assertContains(plan, "Lance fragments: 3");
+        var pair = com.starrocks.utframe.UtFrameUtils.getPlanAndStartScheduling(connectContext, sql);
+        List<Long> ids = collectAllScanRangeParams(pair.second).stream()
+                .map(params -> params.scan_range.hdfs_scan_range)
+                .map(range -> ByteBuffer.wrap(range.getLance_split_info()).getLong())
+                .sorted().toList();
+        Assertions.assertEquals(List.of(0L, 2L, 9L), ids);
     }
 
     @Test
@@ -160,6 +200,7 @@ public class LancePlanTest extends PlanTestBase {
         for (com.starrocks.planner.ScanNode scan : plan.getScanNodes()) {
             LanceTable table = (LanceTable) scan.getDesc().getTable();
             Assertions.assertEquals(7, table.getDatasetVersion());
+            Assertions.assertEquals(3, scan.getScanRangeLocations(0).size());
         }
         List<com.starrocks.thrift.TTableDescriptor> tables = plan.getDescTbl().toThrift().getTableDescriptors();
         Assertions.assertEquals(1, tables.size());

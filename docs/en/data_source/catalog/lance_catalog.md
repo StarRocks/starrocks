@@ -71,16 +71,36 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 ## Query behavior and limits
 
 - Place multiple Lance datasets in the warehouse to query them with joins, aggregations, filters, and projections. Schemas are read when resolving tables, rather than maintained in catalog properties.
-- Each table scan uses one range covering every dataset fragment. Fragment-level parallel scans and predicate pushdown into Lance are not implemented. StarRocks evaluates SQL predicates on the decoded rows.
+- The FE creates one scan range per fragment in the selected dataset version. StarRocks distributes these ranges across eligible BEs or CNs. A single fragment runs on one worker. An empty dataset produces no ranges.
+- To check parallelism, compare the `Lance fragments` count in `EXPLAIN` with the workers that read rows in the query profile. The fragment count is an upper bound on the number of workers for that scan.
+- StarRocks evaluates SQL predicates on decoded rows. Predicate pushdown into Lance is not supported.
 - Column pruning reads the projected columns and columns required by predicates. `COUNT(*)` retains a scalar column when available.
 - Arrow large strings and large binary values are supported. Their types are inferred from the dataset schema. Unsigned integers widen without overflow: `uint8` → `SMALLINT`, `uint16` → `INT`, `uint32` → `BIGINT`, and `uint64` → `DECIMAL(20,0)`.
 - With `enable_decimal_v3=false`, decimal schemas must fit DecimalV2: at most 18 integer digits and 9 fractional digits. Larger schemas, including `uint64`, are rejected before scanning; use DecimalV3 to preserve their full range.
 - Scalar values, dates, timestamps, and lists are supported by the reader. Dates and timestamps retain UTC semantics, including fractional values before the Unix epoch. Unsupported schema conversions fail the query instead of dropping rows.
-- The catalog is read-only. Local file URIs must be accessible at the same path on the FE and the BE selected for the scan.
+- The catalog is read-only. For local file URIs, the FE and every eligible BE or CN must be able to access the same files at the same path.
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
 
+## Search a vector index
+
+Use a single approximate score as the sort key and specify a limit. This example uses an existing L2 index on a non-nullable `ARRAY<FLOAT>` column with two dimensions.
+
+```sql
+SELECT id, approx_l2_distance(embedding, [1.0, 2.0]) AS score
+FROM lance_data.datasets.vectors
+ORDER BY score ASC LIMIT 10;
+```
+
+Use `approx_cosine_similarity` or `approx_inner_product` with descending order for cosine or dot-product indexes. The query vector must be constant and have the same dimension as the indexed vectors.
+
+When `EXPLAIN` shows `Lance ANN`, each scan range searches one index segment for up to `LIMIT + OFFSET` candidates. StarRocks recalculates the score on these candidates and applies the final sort, offset and limit. Results are approximate. Parallelism depends on the number of index segments.
+
+The optimization requires exactly one matching index whose segments cover every fragment in the selected version without overlap. Filters, additional sort keys, nullable vector columns and incomplete index coverage use a regular scan. Upgrade all workers to a native reader with vector search support before upgrading the FE.
+
 ## Deployment
+
+When upgrading, update the native reader on all BEs and CNs before upgrading the FE. Older readers reject fragment ranges. An older FE can still send a whole-dataset scan to a newer reader.
 
 Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN packages on supported Linux hosts:
 
