@@ -42,6 +42,7 @@ enum TRowPositionType {
     ICEBERG_V3_ROW_POSITION,
     OLAP_ROW_POSITION,
     LAKE_ROW_POSITION,
+    LANCE_ROW_POSITION,
 }
 
 // used to describe row position for different tables

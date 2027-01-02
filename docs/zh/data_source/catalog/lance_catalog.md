@@ -80,6 +80,21 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 
 同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
 
+## 在 Top-N 之后读取宽列
+
+查询已固定版本的 Directory 表时，StarRocks 可以先读取排序列和过滤列，再按行 ID 读取入选行的其他列。查询结果包含大向量时，这种方式有助于减少 I/O。
+
+请先将所有 BE 和 CN 升级到支持 StarRocksLance 0.1.5 的版本，再启用此优化。会话变量 `enable_lance_late_materialization` 默认为 `false`。查询计划还需满足全局延迟物化的条件。
+
+```sql
+SET enable_global_late_materialization = true;
+SET enable_lance_late_materialization = true;
+EXPLAIN SELECT embedding FROM lance_data.datasets.vectors
+WHERE id > 10 ORDER BY id LIMIT 5;
+```
+
+执行计划中的 `Lance row ID lookup` 和 `FETCH` 表示已启用延迟物化。原扫描节点按行 ID 从同一版本读取延迟列。该版本不可用时，查询失败。存在名为 `_rowid` 或 `_row_source_id` 的列时，查询使用常规扫描。
+
 ## 部署
 
 Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用了 Lance 的 FE 和 BE/CN 安装包：

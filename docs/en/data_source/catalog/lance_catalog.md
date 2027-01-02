@@ -80,6 +80,21 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
 
+## Defer wide columns until after Top-N
+
+For a directory table at a pinned version, StarRocks can read the sort keys and predicate columns first, then retrieve the projected values for the selected rows. This can reduce I/O when the result contains large vectors.
+
+Upgrade all workers to StarRocksLance 0.1.5 before enabling this optimization. The session variable `enable_lance_late_materialization` defaults to `false`. The global late materialization policy must also allow the plan.
+
+```sql
+SET enable_global_late_materialization = true;
+SET enable_lance_late_materialization = true;
+EXPLAIN SELECT embedding FROM lance_data.datasets.vectors
+WHERE id > 10 ORDER BY id LIMIT 5;
+```
+
+Look for `Lance row ID lookup` and `FETCH` in the plan. Each source worker retrieves the deferred columns by row ID at the original version. If that version becomes unavailable, the query fails. Tables with a column named `_rowid` or `_row_source_id` use the regular scan.
+
 ## Deployment
 
 Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN packages on supported Linux hosts:

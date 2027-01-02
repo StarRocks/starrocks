@@ -48,6 +48,7 @@ public:
 
 protected:
     ConnectorScanNode* _scan_node;
+    const int32_t _plan_node_id;
     const THdfsScanNode _hdfs_scan_node;
 };
 
