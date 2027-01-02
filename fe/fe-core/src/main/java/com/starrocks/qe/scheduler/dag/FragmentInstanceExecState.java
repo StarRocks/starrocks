@@ -100,6 +100,9 @@ public class FragmentInstanceExecState {
     private final long lastMissingHeartbeatTime;
     private final long lastStartTime;
 
+    // Whether the state is FAILED because of the deployment and not because of a report from the worker.
+    private boolean deploymentFailed = false;
+
     private FragmentInstance fragmentInstance;
 
     /**
@@ -326,7 +329,7 @@ public class FragmentInstanceExecState {
             transitionState(State.DEPLOYING, State.EXECUTING);
         } else {
             MetricRepo.COUNTER_BRPC_EXEC_PLAN_FRAGMENT_ERROR.increase(1L);
-            transitionState(State.DEPLOYING, State.FAILED);
+            failDeployment();
 
             if (errMsg == null) {
                 errMsg = "exec rpc error.";
@@ -440,6 +443,13 @@ public class FragmentInstanceExecState {
         return state.hasBeenDeployed();
     }
 
+    /**
+     * Whether the deployment failed. {@link #updateExecStatus} accepts no report of such an instance.
+     */
+    public synchronized boolean hasDeploymentFailed() {
+        return deploymentFailed;
+    }
+
     public boolean isFinished() {
         return state.isTerminal();
     }
@@ -533,6 +543,13 @@ public class FragmentInstanceExecState {
     private synchronized void transitionState(State from, State to) {
         if (state == from) {
             state = to;
+        }
+    }
+
+    private synchronized void failDeployment() {
+        if (state == State.DEPLOYING) {
+            state = State.FAILED;
+            deploymentFailed = true;
         }
     }
 
