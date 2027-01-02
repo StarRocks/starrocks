@@ -764,13 +764,9 @@ Status HorizontalRowsetWriter::flush_chunk_with_deletes(const Chunk& upserts, co
         return Status::OK();
     } else if (!upserts.is_empty() && !deletes.empty()) {
         // 3. mixed upsert/delete, do not support multi-segment, check will there be multi-segment in the following _final_merge
-        switch (_flush_chunk_state) {
-        case FlushChunkState::UNKNOWN:
-            _flush_chunk_state = FlushChunkState::MIXED;
-            break;
-        default:
-            break;
-        }
+        // This also ends the delete-only state that an earlier flush may have set: build() drops the partial update info
+        // of a delete-only rowset, and without it the columns that the load does not name read as default values.
+        _flush_chunk_state = FlushChunkState::MIXED;
         RETURN_IF_ERROR(_flush_chunk(upserts, seg_info));
         RETURN_IF_ERROR(flush_del_file(deletes, seg_info));
         return Status::OK();

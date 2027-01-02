@@ -331,7 +331,6 @@ Status RowsetUpdateState::_prepare_partial_update_value_columns(uint32_t idx,
                                                                 const TabletSchemaCSPtr& tablet_schema) {
     CHECK_MEM_LIMIT("RowsetUpdateState::_prepare_partial_update_value_columns");
     if (!_partial_update_value_column_inited) {
-        _partial_update_value_column_inited = true;
         // need to init
         for (uint32_t cid : update_column_ids) {
             if (cid >= tablet_schema->num_key_columns()) {
@@ -351,6 +350,8 @@ Status RowsetUpdateState::_prepare_partial_update_value_columns(uint32_t idx,
             return res.status();
         }
         _partial_update_value_column_iterators.swap(res.value());
+        // Only now: a load that names only key columns opens no iterator, and every segment must return above.
+        _partial_update_value_column_inited = true;
     }
     auto& itr = _partial_update_value_column_iterators[idx];
     if (!itr) {
@@ -549,12 +550,12 @@ Status RowsetUpdateState::_prepare_auto_increment_partial_update_states(uint32_t
      * The ids are allocated by system for partial update in this case. It is impossible that the ids
      * contain 0 in the normal case. But if the delete-partial update conflict happen with the previous transaction,
      * it is possible that the ids contain 0 in current transaction. So if we detect the 0, we should handle
-     * this conflict case with deleting the row directly. This mechanism will cause some potential side effects as follow:
+     * this conflict case with deleting the row directly. This mechanism has a potential side effect: if the
+     * delete-partial update conflict happen, partial update operation maybe lost.
      *
-     * 1. If the delete-partial update conflict happen, partial update operation maybe lost.
-     * 2. If it is the streamload combine with the delete and partial update ops and manipulate on a row which has existed
-     *    in the previous version, all the partial update ops after delete ops maybe lost for this row if they contained in
-     *    different segment file.
+     * A key that this load itself deletes before it writes the row does not get here with 0 when DeltaWriter gives out
+     * the ids: it gives one to every row that it flushes after a delete. An older BE, and a writer of a table without
+     * replicated storage, can still leave 0 in it.
     */
     _auto_increment_partial_update_states[idx].delete_pks = _upserts[idx]->clone_empty();
     std::vector<uint32_t> delete_idxes;
@@ -771,13 +772,9 @@ Status RowsetUpdateState::apply(Tablet* tablet, const TabletSchemaCSPtr& tablet_
             RETURN_IF_ERROR(_check_and_resolve_conflict(rowset_id, segment_id, latest_applied_version,
                                                         read_column_ids_without_full_row, index, _tablet_schema));
         }
-        if (tablet->is_column_with_row_store()) {
-            RETURN_IF_ERROR(append_full_row_column(*_tablet_schema->schema(), _partial_update_value_column_ids,
-                                                   read_column_ids_without_full_row,
-                                                   _partial_update_states[segment_id]));
-        }
     }
 
+    bool rewrite_ids = false;
     if (txn_meta.has_auto_increment_partial_update_column_id()) {
         uint32_t id = 0;
         for (int i = 0; i < _tablet_schema->num_columns(); ++i) {
@@ -789,6 +786,13 @@ Status RowsetUpdateState::apply(Tablet* tablet, const TabletSchemaCSPtr& tablet_
         std::vector<uint32_t> column_id(1, id);
         RETURN_IF_ERROR(_prepare_auto_increment_partial_update_states(segment_id, latest_applied_version, column_id,
                                                                       _tablet_schema));
+        rewrite_ids = !_auto_increment_partial_update_states[segment_id].skip_rewrite;
+    }
+
+    // rewrite_auto_increment() packs the rows itself: only there they have their final ids.
+    if (!txn_meta.partial_update_column_ids().empty() && tablet->is_column_with_row_store() && !rewrite_ids) {
+        RETURN_IF_ERROR(append_full_row_column(*_tablet_schema->schema(), _partial_update_value_column_ids,
+                                               read_column_ids_without_full_row, _partial_update_states[segment_id]));
     }
 
     // segment maybe keep redundant column data. For example
@@ -806,8 +810,7 @@ Status RowsetUpdateState::apply(Tablet* tablet, const TabletSchemaCSPtr& tablet_
     // TODO(cbl): non-cloud-native mode currently doesn't support encryption,
     // so encryption meta support in segment file rewrite is not supported here
     SegmentFileMark segment_file_mark{rowset->rowset_path(), rowset->rowset_id().to_string()};
-    if (txn_meta.has_auto_increment_partial_update_column_id() &&
-        !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
+    if (rewrite_ids) {
         MutableColumns* partial_update_columns =
                 _partial_update_states.size() != 0 ? &_partial_update_states[segment_id].write_columns : nullptr;
         RETURN_IF_ERROR(
