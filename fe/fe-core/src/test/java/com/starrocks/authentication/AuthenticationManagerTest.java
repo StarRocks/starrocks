@@ -800,4 +800,37 @@ public class AuthenticationManagerTest {
         Assertions.assertTrue(finalManager.doesUserExist(UserIdentity.ROOT));
         Assertions.assertEquals(555, finalManager.getMaxConn("root"));
     }
+
+    private static AuthenticationMgr createUsers(String... sqls) throws Exception {
+        AuthenticationMgr manager = new AuthenticationMgr();
+        for (String sql : sqls) {
+            manager.createUser((CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx));
+        }
+        return manager;
+    }
+
+    private static void checkUnderscoreIsLiteral(AuthenticationMgr manager) {
+        for (String name : List.of("testdata_user", "test__ta_user")) {
+            Assertions.assertEquals(new UserIdentity(name, "%"),
+                    manager.getBestMatchedUserIdentity(name, "10.1.1.1").getKey());
+        }
+        Assertions.assertNull(manager.getBestMatchedUserIdentity("testxxta_user", "10.1.1.1"));
+        Assertions.assertNull(manager.getBestMatchedUserIdentity("testdataxuser", "10.1.1.1"));
+        Assertions.assertNull(manager.getBestMatchedUserIdentity("TESTDATA_USER", "10.1.1.1"));
+        Assertions.assertNull(manager.getBestMatchedUserIdentity(null, "10.1.1.1"));
+    }
+
+    @Test
+    public void testUnderscoreInUserNameIsNotWildcard() throws Exception {
+        AuthenticationMgr manager = createUsers(
+                "create user 'testdata_user'@'%' identified by 'StrongPassword@123'",
+                "create user 'test__ta_user'@'%' identified by 'StrongPassword@234'");
+        checkUnderscoreIsLiteral(manager);
+
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        manager.saveV2(image.getImageWriter());
+        AuthenticationMgr loaded = new AuthenticationMgr();
+        loaded.loadV2(image.getMetaBlockReader());
+        checkUnderscoreIsLiteral(loaded);
+    }
 }
