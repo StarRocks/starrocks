@@ -55,6 +55,7 @@
 #include "runtime/process_memory_metrics.h"
 #include "runtime/runtime_env.h"
 #include "runtime/runtime_metrics.h"
+#include "runtime/wasm_udf_metrics.h"
 #include "service/service_metrics.h"
 #include "storage/flat_json_metrics.h"
 #include "storage/index/vector/vector_index_cache_metrics.h"
@@ -287,6 +288,7 @@ void BackendMetricsInitializer::initialize(ProcessMetricsRegistry* process_metri
     VectorIndexCacheMetrics::instance()->install(registry);
     StorageMetrics::instance()->install(registry);
     KeyCache::instance().install_metrics(registry);
+    WasmUdfMetrics::instance().install(registry);
 }
 
 } // namespace starrocks

@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -32,11 +33,13 @@
 #include <vector>
 
 #include "base/time/time.h"
+#include "base/utility/defer_op.h"
 #include "common/config_udf_fwd.h"
 #include "common/logging.h"
 #include "runtime/current_thread.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_env.h"
+#include "runtime/wasm_udf_metrics.h"
 
 namespace starrocks {
 
@@ -204,6 +207,7 @@ public:
         }
         if (_tracker != nullptr && _charged > 0) {
             _tracker->release(_charged);
+            WasmUdfMetrics::instance().instance_memory_bytes.increment(-_charged);
         }
     }
 
@@ -274,6 +278,7 @@ private:
             return wasmtime_error_new(message.c_str());
         }
         _charged += static_cast<int64_t>(bytes);
+        WasmUdfMetrics::instance().instance_memory_bytes.increment(static_cast<int64_t>(bytes));
         return nullptr;
     }
 
@@ -281,6 +286,7 @@ private:
         if (_tracker != nullptr && bytes > 0) {
             _tracker->release(static_cast<int64_t>(bytes));
             _charged -= static_cast<int64_t>(bytes);
+            WasmUdfMetrics::instance().instance_memory_bytes.increment(-static_cast<int64_t>(bytes));
         }
     }
 
@@ -577,20 +583,71 @@ int64_t measure_code(wasmtime_module_t* module, const std::string& path) {
 } // namespace
 
 StatusOr<std::shared_ptr<WasmModule>> WasmModule::compile(const std::string& path) {
-    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(RuntimeEnv::GetInstance()->process_mem_tracker());
     ASSIGN_OR_RETURN(auto bytes, read_file(path));
+    return compile(bytes, path);
+}
+
+StatusOr<std::shared_ptr<WasmModule>> WasmModule::compile(const std::vector<uint8_t>& bytes, const std::string& path) {
+    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(RuntimeEnv::GetInstance()->process_mem_tracker());
     wasmtime_module_t* module = nullptr;
     if (wasmtime_error_t* err =
                 wasmtime_module_new(WasmEngine::instance().get(), bytes.data(), bytes.size(), &module)) {
         return Status::InvalidArgument(
                 fmt::format("invalid WebAssembly UDF module {}: {}", path, take_message(err, nullptr)));
     }
+    return _link(module, path, measure_code(module, path));
+}
+
+StatusOr<std::shared_ptr<WasmModule>> WasmModule::load(const std::string& file) {
+    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(RuntimeEnv::GetInstance()->process_mem_tracker());
+    std::error_code ec;
+    auto size = static_cast<int64_t>(std::filesystem::file_size(file, ec));
+    if (ec) {
+        return Status::NotFound(fmt::format("cannot read compiled WebAssembly UDF module {}: {}", file, ec.message()));
+    }
+    wasmtime_module_t* module = nullptr;
+    if (wasmtime_error_t* err = wasmtime_module_deserialize_file(WasmEngine::instance().get(), file.c_str(), &module)) {
+        return Status::Corruption(
+                fmt::format("cannot load compiled WebAssembly UDF module {}: {}", file, take_message(err, nullptr)));
+    }
+    return _link(module, file, size);
+}
+
+StatusOr<std::shared_ptr<WasmModule>> WasmModule::_link(wasmtime_module_t* module, const std::string& path,
+                                                        int64_t code_bytes) {
     auto pre = link_wasi(module, path);
     if (!pre.ok()) {
         wasmtime_module_delete(module);
         return pre.status();
     }
-    return std::shared_ptr<WasmModule>(new WasmModule(module, *pre, measure_code(module, path)));
+    return std::shared_ptr<WasmModule>(new WasmModule(module, *pre, code_bytes));
+}
+
+Status WasmModule::save(const std::string& file) const {
+    wasm_byte_vec_t serialized{};
+    if (wasmtime_error_t* err = wasmtime_module_serialize(_module, &serialized)) {
+        return Status::InternalError(
+                fmt::format("cannot serialize WebAssembly UDF module: {}", take_message(err, nullptr)));
+    }
+    DeferOp free_serialized([&] { wasm_byte_vec_delete(&serialized); });
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(file).parent_path(), ec);
+    const std::string tmp = fmt::format("{}.tmp.{}", file, static_cast<uint64_t>(pthread_self()));
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(serialized.data, static_cast<std::streamsize>(serialized.size));
+        out.close();
+        if (!out) {
+            std::filesystem::remove(tmp, ec);
+            return Status::IOError(fmt::format("cannot write {}", tmp));
+        }
+    }
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return Status::IOError(fmt::format("cannot write {}: {}", file, ec.message()));
+    }
+    return Status::OK();
 }
 
 WasmModule::WasmModule(wasmtime_module_t* module, wasmtime_instance_pre_t* pre, int64_t code_bytes)

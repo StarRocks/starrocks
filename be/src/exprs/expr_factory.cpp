@@ -177,7 +177,8 @@ Status create_vectorized_expr(ObjectPool* pool, const TExprNode& texpr_node, Exp
             } else {
                 *expr = pool->add(new JavaFunctionCallExpr(texpr_node));
             }
-        } else if (texpr_node.fn.binary_type == TFunctionBinaryType::PYTHON) {
+        } else if (texpr_node.fn.binary_type == TFunctionBinaryType::PYTHON ||
+                   texpr_node.fn.binary_type == TFunctionBinaryType::WASM) {
             *expr = pool->add(new ArrowFunctionCallExpr(texpr_node));
         } else if (texpr_node.fn.binary_type == TFunctionBinaryType::AI) {
             auto ai_expr = AIFunctionCallExpr::create(pool, texpr_node);

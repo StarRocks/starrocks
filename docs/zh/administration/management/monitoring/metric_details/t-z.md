@@ -286,4 +286,58 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 描述：等待执行的累积压缩任务数量。
 
+## `wasm_udf_instance_memory_bytes`
+
+- 类型：瞬时
+- 单位：Bytes
+- 描述：所有 WebAssembly UDF 实例的线性内存。每个查询的内存 Tracker 也会计入其实例的内存。
+
+## `wasm_udf_module_compile_ms_total`
+
+- 类型：累计
+- 单位：毫秒
+- 描述：编译 WebAssembly UDF 模块的累计耗时。
+
+## `wasm_udf_module_compiled_total`
+
+- 类型：累计
+- 单位：计数
+- 描述：已编译的 WebAssembly UDF 模块数。
+
+## `wasm_udf_module_disk_cache_bytes`
+
+- 类型：瞬时
+- 单位：Bytes
+- 描述：磁盘缓存中已编译 WebAssembly UDF 模块的大小。
+
+## `wasm_udf_module_disk_hit_total`
+
+- 类型：累计
+- 单位：计数
+- 描述：从磁盘缓存加载（而非重新编译）的 WebAssembly UDF 模块数。
+
+## `wasm_udf_module_load_failed_total`
+
+- 类型：累计
+- 单位：计数
+- 描述：加载失败的 WebAssembly UDF 模块数。
+
+## `wasm_udf_module_loading`
+
+- 类型：瞬时
+- 单位：计数
+- 描述：正在加载的 WebAssembly UDF 模块数。
+
+## `wasm_udf_module_memory_cache_bytes`
+
+- 类型：瞬时
+- 单位：Bytes
+- 描述：内存中保留的已编译 WebAssembly UDF 模块的大小。
+
+## `wasm_udf_module_memory_hit_total`
+
+- 类型：累计
+- 单位：计数
+- 描述：查询需要 WebAssembly UDF 模块时，该模块已在内存中的次数。
+
 ## `writable_blocks_total (Deprecated)`

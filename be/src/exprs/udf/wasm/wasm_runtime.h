@@ -22,12 +22,13 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/statusor.h"
 
 // The WebAssembly sandbox of the BE, on wasmtime: modules compiled once, and instances that run them in the BE
 // process under the limits of their query. Built only WITH_WASM_UDF. What a UDF module exports and how it is called
-// are not its concern.
+// are not here but in wasm_udf.h.
 namespace starrocks {
 
 class MemTracker;
@@ -39,6 +40,17 @@ public:
     // Compiles the module in the file `path` on the calling thread. It is charged to the process, not to the query
     // that happens to compile it: its compiled code to the wasm_udf mem tracker, the rest to the process tracker.
     static StatusOr<std::shared_ptr<WasmModule>> compile(const std::string& path);
+    // As compile(), from `bytes`, the content of the file `path`.
+    static StatusOr<std::shared_ptr<WasmModule>> compile(const std::vector<uint8_t>& bytes, const std::string& path);
+
+    // What a file written by save() is valid for: the wasmtime version and the engine settings. Bump the suffix when
+    // those settings change.
+    static constexpr std::string_view kCompiledTag = "wasmtime-" WASMTIME_VERSION "-sr1";
+    // Loads the module that save() wrote to `file`, without compiling it; fails for a file of another engine
+    // (kCompiledTag) or a damaged one. wasmtime trusts what it loads: only for files this BE wrote, never a user's.
+    static StatusOr<std::shared_ptr<WasmModule>> load(const std::string& file);
+    // Writes its compiled code to `file`, through a temporary file, so that a reader never sees a partial module.
+    Status save(const std::string& file) const;
 
     ~WasmModule();
     WasmModule(const WasmModule&) = delete;
@@ -52,6 +64,9 @@ public:
 
 private:
     WasmModule(wasmtime_module_t* module, wasmtime_instance_pre_t* pre, int64_t code_bytes);
+    // Links `module` against WASI; takes it over, also on failure.
+    static StatusOr<std::shared_ptr<WasmModule>> _link(wasmtime_module_t* module, const std::string& path,
+                                                       int64_t code_bytes);
 
     wasmtime_module_t* const _module;
     wasmtime_instance_pre_t* const _pre;

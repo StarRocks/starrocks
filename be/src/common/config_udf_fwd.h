@@ -53,4 +53,16 @@ CONF_mInt64(wasm_udf_max_memory_mb, "1024");
 // query fails. 0 means no limit.
 CONF_mInt64(wasm_udf_call_timeout_ms, "300000");
 
+// How many WebAssembly UDF modules may compile at the same time. Each one also compiles its functions in
+// parallel on wasmtime's own threads.
+CONF_Int32(wasm_udf_compile_thread_num, "2");
+
+// How much compiled code of WebAssembly UDF modules a BE keeps in memory for later queries. A module
+// still used by a query stays loaded beyond it.
+CONF_mInt64(wasm_udf_module_cache_mb, "1024");
+
+// How much compiled code of WebAssembly UDF modules a BE keeps on disk (under user_function_dir), so that
+// it does not compile them again after a restart. 0 turns the disk cache off.
+CONF_mInt64(wasm_udf_disk_cache_mb, "4096");
+
 } // namespace starrocks::config
