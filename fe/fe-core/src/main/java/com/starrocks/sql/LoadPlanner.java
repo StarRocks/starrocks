@@ -571,10 +571,12 @@ public class LoadPlanner {
             boolean enableAutomaticPartition;
             if (fileGroups != null && fileGroups.stream().anyMatch(BrokerFileGroup::isSpecifyPartition)) {
                 enableAutomaticPartition = false;
-            } else if (kafkaScanRanges != null && streamLoadInfo.isSpecifiedPartitions()) {
-                // A routine load round in the coordinated execution mode into the partitions its job names filters
-                // the rows outside them, as StreamLoadPlanner plans the tasks of the classic mode, instead of creating
-                // partitions for them.
+            } else if (streamLoadInfo != null && streamLoadInfo.isSpecifiedPartitions()
+                    && !streamLoadInfo.getPartitions().getPartitionNames().isEmpty()) {
+                // A stream or routine load that names its partitions writes only to them, as StreamLoadPlanner plans
+                // it: the BE filters a row outside them. With automatic partitioning on, the BE asks the FE for that
+                // row's partition instead, which creates one or hands back an existing one the load did not name.
+                // A header of only commas names none, and getAllPartitionIds() returns all of the table's partitions.
                 enableAutomaticPartition = false;
             } else {
                 enableAutomaticPartition = olapTable.supportedAutomaticPartition();
