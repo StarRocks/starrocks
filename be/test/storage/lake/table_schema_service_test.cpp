@@ -28,7 +28,9 @@
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
 #include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "common/config_lake_fwd.h"
+#include "common/system/master_info.h"
 #include "fs/fs_util.h"
 #include "runtime/mem_tracker.h"
 #include "storage/lake/filenames.h"
@@ -519,6 +521,79 @@ TEST_F(TableSchemaServiceTest, rpc_request_fields_verify) {
                                                            create_fe_address(), nullptr);
         ASSERT_TRUE(invoked.load());
         ASSERT_OK(result);
+    }
+}
+
+TEST_F(TableSchemaServiceTest, scan_without_coordinator_uses_leader) {
+    // Scans opened through open_scanner (Spark/Flink connectors) carry no coordinator FE.
+    // The schema fetch must go to the FE leader instead of an empty address.
+    const TMasterInfo original_master_info = get_master_info();
+    DeferOp restore([&]() { (void)update_master_info(original_master_info); });
+
+    TNetworkAddress leader;
+    leader.hostname = "10.0.0.1";
+    leader.port = 9020;
+    TMasterInfo master_info = original_master_info;
+    master_info.__set_network_address(leader);
+    ASSERT_TRUE(update_master_info(master_info));
+
+    auto make_address = [](const std::string& hostname, int32_t port) {
+        TNetworkAddress addr;
+        addr.hostname = hostname;
+        addr.port = port;
+        return addr;
+    };
+
+    struct Case {
+        const char* name;
+        TNetworkAddress coordinator;
+        TNetworkAddress expected_target;
+    };
+    const std::vector<Case> cases{
+            {"empty_coordinator_uses_leader", TNetworkAddress(), leader},
+            {"zero_port_uses_leader", make_address("10.0.0.2", 0), leader},
+            {"empty_hostname_uses_leader", make_address("", 9020), leader},
+            {"coordinator_unchanged", create_fe_address(), create_fe_address()},
+    };
+
+    for (const auto& c : cases) {
+        ScopedSyncPoint sp;
+        SCOPED_TRACE(c.name);
+        int64_t schema_id = next_id();
+        std::atomic<int> rpc_calls{0};
+        setup_rpc_success_schema(schema_id, &rpc_calls);
+        TNetworkAddress target;
+        SyncPoint::GetInstance()->SetCallBack("TableSchemaService::_fetch_schema_via_rpc::target_fe",
+                                              [&](void* arg) { target = *static_cast<TNetworkAddress*>(arg); });
+
+        auto result = _schema_service->get_schema_for_scan(create_schema_info(schema_id, 100, 101), next_id(),
+                                                           create_query_id(), c.coordinator, nullptr);
+        ASSERT_OK(result);
+        ASSERT_EQ(result.value()->id(), schema_id);
+        ASSERT_EQ(rpc_calls.load(), 1);
+        ASSERT_EQ(target.hostname, c.expected_target.hostname);
+        ASSERT_EQ(target.port, c.expected_target.port);
+    }
+
+    // No leader known yet: the address stays empty, which is the behavior before the fallback.
+    {
+        ScopedSyncPoint sp;
+        SCOPED_TRACE("no_leader_keeps_empty_address");
+        TMasterInfo no_leader = original_master_info;
+        no_leader.__set_network_address(TNetworkAddress());
+        ASSERT_TRUE(update_master_info(no_leader));
+
+        int64_t schema_id = next_id();
+        setup_rpc_success_schema(schema_id);
+        TNetworkAddress target = create_fe_address();
+        SyncPoint::GetInstance()->SetCallBack("TableSchemaService::_fetch_schema_via_rpc::target_fe",
+                                              [&](void* arg) { target = *static_cast<TNetworkAddress*>(arg); });
+
+        auto result = _schema_service->get_schema_for_scan(create_schema_info(schema_id, 100, 101), next_id(),
+                                                           create_query_id(), TNetworkAddress(), nullptr);
+        ASSERT_OK(result);
+        ASSERT_TRUE(target.hostname.empty());
+        ASSERT_EQ(target.port, 0);
     }
 }
 

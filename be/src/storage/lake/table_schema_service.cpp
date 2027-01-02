@@ -137,9 +137,20 @@ StatusOr<TabletSchemaPtr> TableSchemaService::get_schema_for_scan(const TableSch
     request.__set_tablet_id(tablet_id);
     request.__set_query_id(query_id);
 
+    // Scans opened through the external scan API (open_scanner, used by the Spark and Flink connectors) build
+    // their fragment on the BE without a coordinator FE, so the address is empty. Fall back to the FE leader,
+    // like the LOAD path. FE resolves a SCAN request whose query it doesn't coordinate from its catalog and
+    // schema history. If the leader is unknown, the address stays empty and the RPC fails as before.
+    TNetworkAddress fe = coordinator_fe;
+    if (fe.hostname.empty() || fe.port == 0) {
+        fe = get_master_address();
+        VLOG(2) << "scan has no coordinator FE, fetch schema from FE leader. " << _print_request_info(request)
+                << ", fe: " << fe.hostname << ":" << fe.port;
+    }
+
     // SCAN path has check whether FE supports table schema service in LakeDataSource::get_tablet,
     // so Status::is_not_supported should not happen, and not check it
-    return _get_remote_schema(request, coordinator_fe);
+    return _get_remote_schema(request, fe);
 }
 
 TabletSchemaPtr TableSchemaService::_get_local_schema(int64_t schema_id, const TabletMetadataPtr& tablet_meta) {
@@ -273,6 +284,7 @@ TableSchemaService::SingleFlightResultPtr TableSchemaService::_fetch_schema_via_
     // Test hook payload: { request*, response_batch*, status*, mock_thrift_rpc* }
     std::array<void*, 4> test_ctx{(void*)&request, (void*)&response_batch, (void*)&status, (void*)&mock_thrift_rpc};
     TEST_SYNC_POINT_CALLBACK("TableSchemaService::_fetch_schema_via_rpc::test_hook", &test_ctx);
+    TEST_SYNC_POINT_CALLBACK("TableSchemaService::_fetch_schema_via_rpc::target_fe", (void*)&fe);
 #endif
 
     int64_t rpc_latency_us = 0;
