@@ -31,9 +31,17 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 public class NonDeterministicVisitor extends OptExpressionVisitor<Boolean, Void> {
+    private final Predicate<CallOperator> callPredicate;
+
     public NonDeterministicVisitor() {
+        this(call -> FunctionSet.allNonDeterministicFunctions.contains(call.getFnName()));
+    }
+
+    public NonDeterministicVisitor(Predicate<CallOperator> callPredicate) {
+        this.callPredicate = callPredicate;
     }
 
     private boolean checkColumnRefMap(Map<ColumnRefOperator, ScalarOperator> columnRefMap) {
@@ -49,11 +57,8 @@ public class NonDeterministicVisitor extends OptExpressionVisitor<Boolean, Void>
     }
 
     private boolean hasNonDeterministicFunc(ScalarOperator scalarOperator) {
-        if (scalarOperator instanceof CallOperator) {
-            String fnName = ((CallOperator) scalarOperator).getFnName();
-            if (FunctionSet.allNonDeterministicFunctions.contains(fnName)) {
-                return true;
-            }
+        if (scalarOperator instanceof CallOperator && callPredicate.test((CallOperator) scalarOperator)) {
+            return true;
         } else if (scalarOperator instanceof LambdaFunctionOperator) {
             LambdaFunctionOperator lambdaOp = (LambdaFunctionOperator) scalarOperator;
             Map<ColumnRefOperator, ScalarOperator> columnRefMap = lambdaOp.getColumnRefMap();
