@@ -80,6 +80,19 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 
 同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
 
+## 裁剪 STRUCT 字段
+
+如果 `profile` 是不可为 NULL 的 `STRUCT`，启用复杂类型裁剪后，以下查询只向 Lance 请求 `profile.city` 和 `profile.age` 两个字段。过滤条件仍由 StarRocks 执行。
+
+```sql
+EXPLAIN VERBOSE
+SELECT p.profile.city
+FROM lance_data.datasets.profiles AS p
+WHERE p.profile.age >= 18;
+```
+
+查看扫描计划中的 `Pruned type` 可确认优化器保留了哪些字段。读取器按不可为 NULL 的结构体的直接子字段进行裁剪。为保留 NULL 语义和数组边界，可为 NULL 的结构体、数组以及被选中的复杂类型子字段会完整读取。
+
 ## 部署
 
 Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用了 Lance 的 FE 和 BE/CN 安装包：

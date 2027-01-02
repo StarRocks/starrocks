@@ -629,6 +629,52 @@ TEST_F(LanceConnectorTest, RejectsNarrowingNestedIntegerSchema) {
     EXPECT_TRUE(LanceNativeReader::convert_batch(_state.get(), tuple, batch, &chunk).is_data_quality_error());
 }
 
+TEST_F(LanceConnectorTest, ReassemblesProjectedLancePathsInSlotOrder) {
+    TypeDescriptor type(TYPE_STRUCT);
+    type.field_names = {"house.id", "quote`d"};
+    type.children = {TypeDescriptor(TYPE_INT), TypeDescriptor(TYPE_INT)};
+    const auto* tuple = tuple_for_type(type, "profile", false);
+    ASSERT_NE(nullptr, tuple);
+    std::vector<std::string> expected = {"profile.`house.id`", "profile.`quote``d`"};
+    EXPECT_EQ(expected, LanceNativeReader::projection_columns(tuple));
+
+    arrow::Int32Builder builder;
+    ASSERT_TRUE(builder.Append(1).ok());
+    ASSERT_TRUE(builder.Append(42).ok());
+    std::shared_ptr<arrow::Array> ids;
+    ASSERT_TRUE(builder.Finish(&ids).ok());
+    ASSERT_TRUE(builder.Append(2).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> values;
+    ASSERT_TRUE(builder.Finish(&values).ok());
+    auto schema = arrow::schema({arrow::field(expected[1], values->type()), arrow::field(expected[0], ids->type())});
+    auto batch = arrow::RecordBatch::Make(schema, 2, {values, ids});
+    ChunkPtr chunk;
+    ASSERT_OK(LanceNativeReader::convert_batch(_state.get(), tuple, batch->Slice(1, 1), &chunk));
+    auto row = chunk->get_column_by_index(0)->get(0);
+    ASSERT_FALSE(row.is_null());
+    ASSERT_EQ(2, row.get_struct().size());
+    EXPECT_EQ(42, row.get_struct()[0].get_int32());
+    EXPECT_TRUE(row.get_struct()[1].is_null());
+
+    auto incomplete = arrow::RecordBatch::Make(arrow::schema({arrow::field(expected[0], ids->type())}), 2, {ids});
+    EXPECT_TRUE(LanceNativeReader::convert_batch(_state.get(), tuple, incomplete, &chunk).is_internal_error());
+}
+
+TEST_F(LanceConnectorTest, KeepsNullableStructsAndArraysIntact) {
+    TypeDescriptor profile(TYPE_STRUCT);
+    profile.field_names = {"city"};
+    profile.children = {TypeDescriptor(TYPE_INT)};
+    const auto* nullable = tuple_for_type(profile, "profile", true);
+    ASSERT_NE(nullptr, nullable);
+    EXPECT_EQ(std::vector<std::string>{"profile"}, LanceNativeReader::projection_columns(nullable));
+    TypeDescriptor array(TYPE_ARRAY);
+    array.children = {profile};
+    const auto* repeated = tuple_for_type(array, "profiles", false);
+    ASSERT_NE(nullptr, repeated);
+    EXPECT_EQ(std::vector<std::string>{"profiles"}, LanceNativeReader::projection_columns(repeated));
+}
+
 TEST_F(LanceConnectorTest, ProjectsStructChildrenByName) {
     arrow::StringBuilder strings;
     arrow::Int32Builder integers;
