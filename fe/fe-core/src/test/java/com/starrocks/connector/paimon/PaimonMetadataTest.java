@@ -479,6 +479,24 @@ public class PaimonMetadataTest {
     }
 
     @Test
+    public void testInvalidateDatabaseDropsEverySpellingOfTheName() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        Mockito.when(wrapped.getDatabase(Mockito.anyString()))
+                .thenReturn(Mockito.mock(org.apache.paimon.catalog.Database.class));
+        CachingPaimonCatalog catalog = newCachingCatalog(wrapped);
+        catalog.getDatabase("Db");
+        catalog.getDatabase("db2");
+        catalog.getDatabase("Db");
+        Mockito.verify(wrapped, Mockito.times(1)).getDatabase("Db");
+
+        catalog.invalidateDatabase("db");
+        catalog.getDatabase("Db");
+        catalog.getDatabase("db2");
+        Mockito.verify(wrapped, Mockito.times(2)).getDatabase("Db");
+        Mockito.verify(wrapped, Mockito.times(1)).getDatabase("db2");
+    }
+
+    @Test
     public void testAccessQueuesRefresh(@Mocked FileStoreTable paimonTable,
                                         @Mocked SnapshotManager snapshotManager) throws Exception {
         Identifier id = new Identifier("db", "tbl");

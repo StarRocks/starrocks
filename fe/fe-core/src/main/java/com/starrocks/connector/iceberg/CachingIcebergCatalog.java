@@ -231,14 +231,8 @@ public class CachingIcebergCatalog implements IcebergCatalog {
 
     @Override
     public Database getDB(ConnectContext connectContext, String dbName) {
-        Database db = databases.getIfPresent(dbName);
-        if (db != null) {
-            return db;
-        }
-
-        db = delegate.getDB(connectContext, dbName);
-        databases.put(dbName, db);
-        return db;
+        // Loaded inside the cache, so that an invalidation waits for a load in flight instead of missing its result
+        return databases.get(dbName, name -> delegate.getDB(connectContext, name));
     }
 
     @Override
@@ -727,6 +721,14 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         // will invalidate all snapshots of this table
         IcebergTableName key = new IcebergTableName(dbName, tableName);
         invalidatePartitions(key);
+    }
+
+    @Override
+    public void invalidateDatabaseCache(String dbName) {
+        // Waits for a load in flight, which the iteration below does not see
+        databases.invalidate(dbName);
+        // A metastore may ignore the case of a name, and each spelling that was used has its own entry
+        databases.asMap().keySet().removeIf(dbName::equalsIgnoreCase);
     }
 
     @Override

@@ -2081,6 +2081,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             String db = request.getDb_name();
             String table = request.getTable_name();
             if (request.isInvalidate_only()) {
+                if (!request.isSetTable_name()) {
+                    // The sender created or dropped the database
+                    GlobalStateMgr.getCurrentState().getMetadataMgr().invalidateCachedDatabase(catalog, db);
+                    LOG.info("Invalidated cached external database {}.{}", catalog, db);
+                    return new TRefreshTableResponse(new TStatus(TStatusCode.OK));
+                }
                 // The sender committed to the table and waits for this; drop the cached copy, load nothing
                 GlobalStateMgr.getCurrentState().getMetadataMgr().invalidateCachedTable(catalog, db, table);
                 LOG.info("Invalidated cached external table {}.{}.{}", catalog, db, table);

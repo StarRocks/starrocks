@@ -139,6 +139,10 @@ public class HiveCacheUpdateProcessor implements CacheUpdateProcessor {
         invalidateTableAndFiles(dbName, tblName, table == null ? null : table.getTableLocation());
     }
 
+    public void invalidateCachedDatabase(String dbName) {
+        metastore.invalidateDatabase(dbName);
+    }
+
     private void invalidateTableAndFiles(String dbName, String tblName, String tableLocation) {
         if (remoteFileIO.isPresent()) {
             Set<RemotePathKey> keys = new HashSet<>(remoteFileIO.get().getPresentPathKeysOfTable(dbName, tblName));

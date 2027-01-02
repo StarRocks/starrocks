@@ -728,6 +728,32 @@ public class HiveMetadataTest {
     }
 
     @Test
+    public void testInvalidateCachedDatabaseLoadsItAgain() {
+        HiveCacheUpdateProcessor processor = new HiveCacheUpdateProcessor("hive_catalog", cachingHiveMetastore,
+                cachingRemoteFileIO, executorForHmsRefresh, false, false);
+        HiveMetadata metadata = new HiveMetadata("hive_catalog", new HdfsEnvironment(), hmsOps, fileOps,
+                statisticsProvider, Optional.of(processor), executorForHmsRefresh, executorForHmsRefresh,
+                new ConnectorProperties(ConnectorType.HIVE));
+        AtomicBoolean dropped = new AtomicBoolean();
+        new MockUp<HiveMetastoreTest.MockedHiveMetaClient>() {
+            @Mock
+            public org.apache.hadoop.hive.metastore.api.Database getDb(Invocation inv, String dbName) {
+                if (dropped.get()) {
+                    throw new StarRocksConnectorException("database " + dbName + " not found");
+                }
+                return inv.proceed(dbName);
+            }
+        };
+        Assertions.assertNotNull(metadata.getDb(connectContext, "db1"));
+
+        // Another FE drops the database
+        dropped.set(true);
+        Assertions.assertNotNull(metadata.getDb(connectContext, "db1"));
+        metadata.invalidateCachedDatabase("db1");
+        Assertions.assertNull(metadata.getDb(connectContext, "db1"));
+    }
+
+    @Test
     public void testInvalidateCachedTableFindsFilesThroughPartitionsWhenTableIsNotCached() {
         // The table entry can expire before its partitions: the file lists of the cached partitions must still go
         String partitionPath = "hdfs://127.0.0.1:10000/hive/col1=1";
