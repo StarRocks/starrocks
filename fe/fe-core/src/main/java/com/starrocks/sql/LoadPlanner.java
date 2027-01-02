@@ -514,8 +514,6 @@ public class LoadPlanner {
             boolean enableAutomaticPartition;
             if (fileGroups != null && fileGroups.stream().anyMatch(BrokerFileGroup::isSpecifyPartition)) {
                 enableAutomaticPartition = false;
-<<<<<<< HEAD
-=======
             } else if (streamLoadInfo != null && streamLoadInfo.isSpecifiedPartitions()
                     && !streamLoadInfo.getPartitions().getPartitionNames().isEmpty()) {
                 // A stream or routine load that names its partitions writes only to them, as StreamLoadPlanner plans
@@ -523,7 +521,6 @@ public class LoadPlanner {
                 // row's partition instead, which creates one or hands back an existing one the load did not name.
                 // A header of only commas names none, and getAllPartitionIds() returns all of the table's partitions.
                 enableAutomaticPartition = false;
->>>>>>> e5ee53f ([BugFix] Keep loads that name their partitions from writing to or creating other partitions (#89331))
             } else {
                 enableAutomaticPartition = olapTable.supportedAutomaticPartition();
             }

@@ -56,8 +56,7 @@ import java.util.stream.Collectors;
  * only to them: the BE filters a row outside them as out of partition ranges. With automatic partitioning on, the BE
  * instead asks the FE for the row's partition, which creates it, or hands back an existing partition the load did not
  * name, and writes the row there. StreamLoadPlanner and InsertPlanner turn automatic partitioning off for such a load;
- * LoadPlanner, which plans the transaction stream load, merge commit and the stream and routine loads on the pipeline
- * engine, has to as well.
+ * LoadPlanner, which plans the transaction stream load and merge commit, has to as well.
  */
 public class LoadPlannerSpecifiedPartitionTest {
     private static final String DB_NAME = "test_load_specified_partition";
