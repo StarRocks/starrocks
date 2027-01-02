@@ -1,0 +1,23 @@
+-- name: test_varbinary_short_key
+-- description: a VARBINARY key column followed by another one must not trust the order of the short key index
+create table t (b varbinary not null, i int not null, v int) duplicate key (b, i) distributed by hash (v) buckets 1 properties ('replication_num' = '1');
+insert into t select to_binary(if(n % 2 = 0, '61', '6101'), 'hex'), n, 1 from table(generate_series(1, 20000)) g(n);
+select count(*), sum(i) from t where b = to_binary('61', 'hex');
+select count(*), sum(i) from t where b > to_binary('61', 'hex');
+select count(*), sum(i) from t where b = to_binary('61', 'hex') and i > 15000;
+set tablet_internal_parallel_mode = 'force_split';
+select count(*), sum(i) from t;
+select hex(b), count(*), sum(i) from t group by b order by 1;
+
+-- an aggregate key and a unique key table with a VARBINARY key, split by the short key
+create table a (b varbinary not null, i int not null, v bigint sum) aggregate key (b, i) distributed by hash (i) buckets 1 properties ('replication_num' = '1');
+insert into a select to_binary(if(n % 2 = 0, '61', '6101'), 'hex'), n, 1 from table(generate_series(1, 100000)) g(n);
+insert into a values (to_binary('61', 'hex'), 2, 10), (to_binary('6101', 'hex'), 2, 20);
+select hex(b), i, v from a where i <= 3 order by 1, 2;
+select count(*), sum(v), sum(i) from (select b, i, v from a) x where v > 0;
+select hex(b), count(*), sum(v), sum(i) from (select b, i, v from a) x where v > 0 group by b order by 1;
+create table u (b varbinary not null, i int not null, v bigint) unique key (b, i) distributed by hash (i) buckets 1 properties ('replication_num' = '1');
+insert into u select to_binary(if(n % 2 = 0, '61', '6101'), 'hex'), n, 1 from table(generate_series(1, 100000)) g(n);
+insert into u values (to_binary('61', 'hex'), 2, 10), (to_binary('6101', 'hex'), 2, 20);
+select hex(b), i, v from u where i <= 3 order by 1, 2;
+select count(*), sum(v), sum(i) from u;

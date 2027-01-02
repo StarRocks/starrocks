@@ -85,6 +85,41 @@ TEST(ChunkAggregatorTest, testNoneAggregator) {
     ASSERT_EQ(false, aggregator.is_finish());
 }
 
+TEST(ChunkAggregatorTest, testVarbinaryKey) {
+    FieldPtr key = std::make_shared<Field>(1, "key", LogicalType::TYPE_VARBINARY, false);
+    key->set_aggregate_method(StorageAggregateType::STORAGE_AGGREGATE_NONE);
+    key->set_is_key(true);
+
+    FieldPtr value = std::make_shared<Field>(2, "value", LogicalType::TYPE_INT, false);
+    value->set_aggregate_method(StorageAggregateType::STORAGE_AGGREGATE_SUM);
+    value->set_is_key(false);
+
+    SchemaPtr schema = std::make_shared<Schema>(Fields{key, value});
+    ChunkAggregator aggregator(schema.get(), 1024, 0);
+    ASSERT_OK(aggregator.prepare());
+
+    auto k_col = BinaryColumn::create();
+    auto v_col = Int32Column::create();
+    const std::vector<Slice> keys{Slice("", 0), Slice("\x01", 1), Slice("\x01", 1), Slice("\x01\x00", 2)};
+    for (const Slice& k : keys) {
+        k_col->append(k);
+        v_col->append(1);
+    }
+    ChunkPtr chunk = std::make_shared<Chunk>(Columns({std::move(k_col), std::move(v_col)}), schema);
+    aggregator.update_source(chunk);
+    ASSERT_TRUE(aggregator.is_do_aggregate());
+    aggregator.aggregate();
+
+    auto result = aggregator.aggregate_result();
+    ASSERT_EQ(3, result->num_rows());
+    EXPECT_EQ(Slice("", 0), result->get_column_by_index(0)->get(0).get_slice());
+    EXPECT_EQ(Slice("\x01", 1), result->get_column_by_index(0)->get(1).get_slice());
+    EXPECT_EQ(Slice("\x01\x00", 2), result->get_column_by_index(0)->get(2).get_slice());
+    EXPECT_EQ(1, result->get_column_by_index(1)->get(0).get_int32());
+    EXPECT_EQ(2, result->get_column_by_index(1)->get(1).get_int32());
+    EXPECT_EQ(1, result->get_column_by_index(1)->get(2).get_int32());
+}
+
 TEST(ChunkAggregatorTest, testNonKeyColumnsByMask) {
     FieldPtr value = std::make_shared<Field>(1, "value", LogicalType::TYPE_INT, false);
     value->set_aggregate_method(StorageAggregateType::STORAGE_AGGREGATE_SUM);
