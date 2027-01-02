@@ -3632,7 +3632,9 @@ Status StringFunctions::regexp_replace_prepare(FunctionContext* context, Functio
 
     std::string search_string;
 
-    if (pattern_str.size() && RE2::FullMatch(pattern_str, SUBSTRING_RE, &search_string)) {
+    // hs_compile() takes a NUL-terminated string, so it would cut the pattern at a NUL byte. RE2 takes the length.
+    if (pattern_str.size() && pattern_str.find('\0') == std::string::npos &&
+        RE2::FullMatch(pattern_str, SUBSTRING_RE, &search_string)) {
         state->use_hyperscan = true;
         state->use_hyperscan_vec = RE2::FullMatch(pattern_str, FIXED_LITERAL_RE);
         state->size_of_pattern = pattern.size;
@@ -4105,7 +4107,7 @@ static StatusOr<ColumnPtr> hyperscan_vec_evaluate(const BinaryColumn* src, Strin
                                                   const std::string& rpl_value) {
     hs_scratch_t* scratch = nullptr;
     hs_error_t status;
-    if ((status = hs_clone_scratch(state->scratch, &scratch) != HS_SUCCESS)) {
+    if ((status = hs_clone_scratch(state->scratch, &scratch)) != HS_SUCCESS) {
         return Status::InternalError(strings::Substitute("Unable to clone scratch space. status: $0", status));
     }
 
@@ -4153,7 +4155,9 @@ static StatusOr<ColumnPtr> hyperscan_vec_evaluate(const BinaryColumn* src, Strin
                 return 0;
             },
             &add_match);
-    DCHECK(st == HS_SUCCESS || st == HS_SCAN_TERMINATED) << " status: " << st;
+    if (UNLIKELY(st != HS_SUCCESS)) {
+        return Status::InternalError(strings::Substitute("Hyperscan block scan failed. status: $0", st));
+    }
 
     // no match in row
     if (match_info_chain_in_one_row.info_chain.empty()) {
@@ -4231,6 +4235,17 @@ StatusOr<ColumnPtr> StringFunctions::regexp_replace_use_hyperscan_vec(StringFunc
     if (binary->get_immutable_bytes().size() > UINT32_MAX) {
         return regexp_replace_use_hyperscan(state, columns);
     }
+    // A NULL row may still hold bytes, for example after an outer join with other conjuncts. The scan would process and
+    // replace them too, which is slower and can make the result much larger. Going row by row skips NULL rows.
+    if (columns[0]->has_null()) {
+        const auto& offsets = binary->get_offset();
+        const auto nulls = down_cast<const NullableColumn*>(columns[0].get())->immutable_null_column_data();
+        for (size_t i = 0; i < binary->size(); i++) {
+            if (nulls[i] && offsets[i] != offsets[i + 1]) {
+                return regexp_replace_use_hyperscan(state, columns);
+            }
+        }
+    }
     auto rpl_viewer = ColumnViewer<TYPE_VARCHAR>(columns[2]);
     std::string rpl_value = rpl_viewer.value(0).to_string();
     ASSIGN_OR_RETURN(auto res, hyperscan_vec_evaluate(binary, state, rpl_value));
@@ -4297,7 +4312,9 @@ StatusOr<ColumnPtr> StringFunctions::regexp_replace_use_hyperscan(StringFunction
                     return 0;
                 },
                 &match_info_chain);
-        DCHECK(st == HS_SUCCESS || st == HS_SCAN_TERMINATED) << " status: " << st;
+        if (UNLIKELY(st != HS_SUCCESS)) {
+            return Status::InternalError(strings::Substitute("Hyperscan row scan failed. status: $0", st));
+        }
 
         std::string result_str;
         result_str.reserve(value_size);

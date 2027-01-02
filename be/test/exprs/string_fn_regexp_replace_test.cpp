@@ -249,7 +249,15 @@ TEST_F(StringFunctionRegexpReplaceTest, testHyperscanVecSameAsRowByRow) {
         nulls[i] = rng() % 10 == 0;
     }
     const std::vector<Slice> slices(rows.begin(), rows.end());
+    // NULL rows are usually empty, but they may still hold bytes. Only the first kind of column uses the vectorized path.
+    std::vector<Slice> slices_with_empty_nulls = slices;
+    for (size_t i = 0; i < num_rows; i++) {
+        if (nulls[i]) {
+            slices_with_empty_nulls[i] = Slice();
+        }
+    }
     const Columns inputs{ColumnTestHelper::build_column<Slice>(slices),
+                         ColumnTestHelper::build_nullable_column<Slice>(slices_with_empty_nulls, nulls),
                          ColumnTestHelper::build_nullable_column<Slice>(slices, nulls),
                          ColumnHelper::create_const_column<TYPE_VARCHAR>("abaab", num_rows)};
 
@@ -266,6 +274,26 @@ TEST_F(StringFunctionRegexpReplaceTest, testHyperscanVecSameAsRowByRow) {
                 }
             }
         }
+    }
+}
+
+// The bytes of a NULL row must not be replaced.
+TEST_F(StringFunctionRegexpReplaceTest, testHyperscanVecSkipsNullPayload) {
+    const ColumnPtr input = ColumnTestHelper::build_nullable_column<Slice>({"b", "aaaa", "a"}, {0, 1, 0});
+    for (bool enable_hyperscan_vec : {true, false}) {
+        ASSIGN_OR_ABORT(auto result, regexp_replace(input, "a", "XX", enable_hyperscan_vec));
+        EXPECT_EQ("['b', NULL, 'XX']", result->debug_string());
+        EXPECT_EQ(3, ColumnHelper::get_binary_column(result.get())->get_immutable_bytes().size());
+    }
+}
+
+// hs_compile() takes a NUL-terminated string, so RE2 must handle a pattern with a NUL byte.
+TEST_F(StringFunctionRegexpReplaceTest, testLiteralWithEmbeddedNul) {
+    const std::string pattern("a\0b", 3);
+    const ColumnPtr input = ColumnTestHelper::build_column<Slice>({"a", pattern, "ab"});
+    for (bool enable_hyperscan_vec : {true, false}) {
+        ASSIGN_OR_ABORT(auto result, regexp_replace(input, pattern, "X", enable_hyperscan_vec));
+        EXPECT_EQ("['a', 'X', 'ab']", result->debug_string());
     }
 }
 
