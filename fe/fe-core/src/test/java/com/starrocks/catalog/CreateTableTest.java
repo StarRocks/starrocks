@@ -1376,6 +1376,33 @@ public class CreateTableTest extends StarRocksTestBase {
     }
 
     @Test
+    public void testRejectBinlogOnNonDuplicateKeyTables() throws Exception {
+        for (String key : List.of("PRIMARY", "UNIQUE", "AGGREGATE")) {
+            String name = "binlog_" + key;
+            String value = key.equals("AGGREGATE") ? "v INT SUM" : "v INT";
+            String ddl = "CREATE TABLE test." + name + " (k INT NOT NULL, " + value + ") " + key
+                    + " KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num'='1', ";
+            DdlException createError = assertThrows(DdlException.class,
+                    () -> createTable(ddl + "'binlog_enable'='true')"));
+            Assertions.assertTrue(createError.getMessage().contains(key + " KEY"), createError.getMessage());
+            Assertions.assertTrue(createError.getMessage().contains("DUPLICATE KEY"), createError.getMessage());
+
+            createTable(ddl + "'binlog_enable'='false')");
+            OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable("test", name);
+            String alter = "ALTER TABLE test." + name + " SET ";
+            alterTableWithNewParser(alter + "('binlog_ttl_second'='120')");
+            long version = table.getBinlogVersion();
+            AlterJobException alterError = assertThrows(AlterJobException.class,
+                    () -> alterTableWithNewParser(alter + "('binlog_enable'='true', 'binlog_ttl_second'='300')"));
+            Assertions.assertTrue(alterError.getMessage().contains(key + " KEY"), alterError.getMessage());
+            Assertions.assertFalse(table.isBinlogEnabled());
+            Assertions.assertEquals(version, table.getBinlogVersion());
+            Assertions.assertEquals(120, table.getCurBinlogConfig().getBinlogTtlSecond());
+        }
+    }
+
+    @Test
     public void testCreateTableWithBinlogProperties() {
         ExceptionChecker.expectThrowsNoException(() -> createTable(
                 "CREATE TABLE test.binlog_table(\n" +

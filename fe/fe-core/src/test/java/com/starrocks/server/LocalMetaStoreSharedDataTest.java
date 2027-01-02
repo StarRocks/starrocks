@@ -64,6 +64,21 @@ public class LocalMetaStoreSharedDataTest {
     }
 
     @Test
+    public void testRejectBinlogOnLakeTable() {
+        StorageVolumeMgr svMgr = GlobalStateMgr.getCurrentState().getStorageVolumeMgr();
+        int boundTables = svMgr.storageVolumeToTables.values().stream().mapToInt(Set::size).sum();
+        DdlException createError = Assertions.assertThrows(DdlException.class,
+                () -> starRocksAssert.withTable("CREATE TABLE test.lake_binlog(k INT) DUPLICATE KEY(k) "
+                        + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('binlog_enable'='true')"));
+        Assertions.assertTrue(createError.getMessage().contains("shared-nothing"), createError.getMessage());
+        Assertions.assertEquals(boundTables, svMgr.storageVolumeToTables.values().stream().mapToInt(Set::size).sum());
+
+        DdlException alterError = Assertions.assertThrows(DdlException.class,
+                () -> starRocksAssert.ddl("ALTER TABLE test.t1 SET ('binlog_enable'='true')"));
+        Assertions.assertTrue(alterError.getMessage().contains("shared-nothing"), alterError.getMessage());
+    }
+
+    @Test
     public void testBaseCompactionForbiddenTimeRangesForLakeTables() throws Exception {
         starRocksAssert.withTable("CREATE TABLE test.base_window_dup(k int) DUPLICATE KEY(k) "
                 + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("

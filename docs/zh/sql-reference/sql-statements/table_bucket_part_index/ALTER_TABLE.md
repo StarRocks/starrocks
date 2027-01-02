@@ -926,6 +926,7 @@ SET ("key" = "value")
 - `enable_persistent_index`
 - `bloom_filter_columns`
 - `colocate_with`
+- `binlog_enable` 用于控制是否开启二进制日志（Binlog）。仅存算一体集群中的明细表（Duplicate Key）支持设置 `"binlog_enable" = "true"`。关闭 Binlog（`"binlog_enable" = "false"`）或仅修改保留时间（`binlog_ttl_second`）或保留容量（`binlog_max_size`）不受此限制。
 - `bucket_size`（从3.2起支持）
 - `base_compaction_forbidden_time_ranges`（从v3.2.13起支持）
 - `enable_statistic_auto_collect`

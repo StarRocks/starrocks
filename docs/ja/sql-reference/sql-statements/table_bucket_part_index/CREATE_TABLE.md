@@ -778,6 +778,10 @@ ALTER TABLE example_db.my_table
 SET ("replicated_storage" = "false");
 ```
 
+### バイナリログ
+
+バイナリログ（Binlog）を有効にするには、`PROPERTIES` で `"binlog_enable" = "true"` を指定します。この設定は shared-nothing クラスターの Duplicate Key テーブルでのみサポートされます。その他のテーブルでは、`binlog_enable` を省略するか、`false` に設定してください。
+
 ### Delta Joinのユニークキー制約と外部キー制約
 
 View Delta Joinシナリオでクエリリライトを有効にするには、Delta Joinで結合するテーブルに対して、ユニークキー制約`unique_constraints`と外部キー制約`foreign_key_constraints`を定義する必要があります。詳細については、[非同期マテリアライズドビュー - View Delta Joinシナリオでのクエリリライト](../../../using_starrocks/async_mv/use_cases/query_rewrite_with_materialized_views.md#query-delta-join-rewrite)を参照してください。
