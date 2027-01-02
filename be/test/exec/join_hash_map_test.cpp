@@ -16,8 +16,6 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
-=======
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -26,22 +24,14 @@
 #include <thread>
 #include <vector>
 
-#include "base/testutil/assert.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
-#include "common/config_exec_fwd.h"
-#include "common/system/cpu_info.h"
-#include "exec/join/join_hash_map.hpp"
-#include "exec/join/join_hash_map_helper.h"
-#include "exec/join/join_hash_map_method.h"
-#include "exec/join/join_hash_map_method.hpp"
-#include "exec/join/join_hash_table.h"
-#include "exec/join/join_key_constructor.h"
->>>>>>> db18256 ([BugFix] Fix multi-column NOT IN dropping wrong rows on NULL tuple columns (#75322))
+#include "common/config.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/exec_env.h"
 #include "runtime/mem_tracker.h"
 #include "testutil/assert.h"
+#include "util/cpu_info.h"
 
 namespace starrocks {
 
@@ -3157,8 +3147,8 @@ TEST_F(JoinHashMapTest, NullAwareAntiJoinWithOtherConjunctTest) {
                 for (size_t k = 0; k < num_keys; k++) {
                     param.join_keys.emplace_back(JoinKeyDesc{&_int_type, false, nullptr});
                 }
-                param.probe_record_desc = probe_record_desc.get();
-                param.build_record_desc = build_record_desc.get();
+                param.probe_row_desc = probe_record_desc.get();
+                param.build_row_desc = build_record_desc.get();
 
                 auto build_chunk = create_chunk(build_rows, 3);
                 auto probe_chunk = create_chunk(probe_rows, 0);

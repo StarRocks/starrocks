@@ -3953,7 +3953,7 @@ public class PlanFragmentBuilder {
          * This is done after the join keys are fixed: in the ON predicate of the join, the condition of a key that cannot
          * be NULL is the key itself.
          */
-        private List<ScalarOperator> getNullAwareKeyConditions(List<ScalarOperator> keys) {
+        private List<ScalarOperator> getNullAwareKeyConditions(List<BinaryPredicateOperator> keys) {
             if (keys.size() < 2 || keys.stream().noneMatch(ScalarOperator::isNullable)) {
                 return List.of();
             }
@@ -4002,7 +4002,6 @@ public class PlanFragmentBuilder {
                 }
             }
 
-<<<<<<< HEAD
             List<ScalarOperator> otherJoin = Utils.extractConjuncts(onPredicate);
             otherJoin.removeAll(eqOnPredicates);
 
@@ -4023,16 +4022,12 @@ public class PlanFragmentBuilder {
                 otherJoin.remove(asofJoinPredicate);
             }
 
-=======
-            // other join predicates
-            List<ScalarOperator> otherJoin = Utils.extractConjuncts(joinOnSplitPredicates.otherOnPredicate());
             boolean onlyNullAwareKeyConjuncts = false;
             if (joinType.isNullAwareLeftAntiJoin()) {
                 List<ScalarOperator> keyConditions = getNullAwareKeyConditions(eqOnPredicates);
                 onlyNullAwareKeyConjuncts = otherJoin.isEmpty() && !keyConditions.isEmpty();
                 otherJoin.addAll(keyConditions);
             }
->>>>>>> db18256 ([BugFix] Fix multi-column NOT IN dropping wrong rows on NULL tuple columns (#75322))
             List<Expr> otherJoinConjuncts = otherJoin.stream().map(e -> ScalarOperatorToExpr.buildExecExpression(e,
                             new ScalarOperatorToExpr.FormatterContext(context.getColRefToExpr())))
                     .collect(Collectors.toList());
@@ -4047,7 +4042,8 @@ public class PlanFragmentBuilder {
                             new ScalarOperatorToExpr.FormatterContext(context.getColRefToExpr())))
                     .collect(Collectors.toList());
 
-            return new JoinExprInfo(eqJoinConjuncts, otherJoinConjuncts, conjuncts, asofJoinConjunct, commonSubExprMap);
+            return new JoinExprInfo(eqJoinConjuncts, otherJoinConjuncts, conjuncts, asofJoinConjunct, commonSubExprMap,
+                    onlyNullAwareKeyConjuncts);
         }
 
         // TODO(murphy) consider state distribution
@@ -4064,7 +4060,6 @@ public class PlanFragmentBuilder {
                 throw new NotImplementedException("Only inner join is supported");
             }
 
-<<<<<<< HEAD
             JoinOperator joinOperator = node.getJoinType();
             PlanNode leftFragmentPlanRoot = leftFragment.getPlanRoot();
             PlanNode rightFragmentPlanRoot = rightFragment.getPlanRoot();
@@ -4107,10 +4102,6 @@ public class PlanFragmentBuilder {
             joinNode.computeStatistics(optExpr.getStatistics());
 
             return buildJoinFragment(context, leftFragment, rightFragment, distributionMode, joinNode);
-=======
-            return new JoinExprInfo(eqJoinConjuncts, otherJoinConjuncts, conjuncts, asofJoinConjunct, commonSubExprMap,
-                    onlyNullAwareKeyConjuncts);
->>>>>>> db18256 ([BugFix] Fix multi-column NOT IN dropping wrong rows on NULL tuple columns (#75322))
         }
 
         @NotNull

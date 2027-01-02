@@ -1678,7 +1678,7 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
     // With several keys, the index finds the build rows to be checked because of a NULL key.
     const auto& null_aware_key_index = _table_items->null_aware_key_index;
     auto& null_aware_key_state = _probe_state->null_aware_key_state;
-    const uint8_t* probe_nulls = _probe_state->null_array.has_value() ? _probe_state->null_array->data() : nullptr;
+    const uint8_t* probe_nulls = _probe_state->null_array != nullptr ? _probe_state->null_array->data() : nullptr;
     // The other build rows with the same keys give the same result.
     const bool match_once = is_collision_free_and_unique || _table_items->only_null_aware_key_conjuncts;
 
@@ -1711,9 +1711,6 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
     size_t probe_row_count = _probe_state->probe_row_count;
     for (; i < probe_row_count; i++) {
         size_t build_index = _probe_state->next[i];
-<<<<<<< HEAD:be/src/exec/join/join_hash_map.tpp
-        if (_probe_state->null_array != nullptr && (*_probe_state->null_array)[i] == 1) {
-=======
         if (null_aware_key_index != nullptr) {
             if (null_aware_key_state.active) {
                 if (_probe_state->cur_nullaware_build_index == 1) {
@@ -1734,8 +1731,7 @@ void JoinHashMap<LT, CT, MT>::_probe_from_ht_for_null_aware_anti_join_with_other
                     }
                 }
             }
-        } else if (_probe_state->null_array.has_value() && (*_probe_state->null_array)[i] == 1) {
->>>>>>> db18256 ([BugFix] Fix multi-column NOT IN dropping wrong rows on NULL tuple columns (#75322)):be/src/exec/join/join_hash_map.hpp
+        } else if (_probe_state->null_array != nullptr && (*_probe_state->null_array)[i] == 1) {
             // when left table col value is null needs match all rows in right table
             for (size_t j = _probe_state->cur_nullaware_build_index; j < _table_items->row_count + 1; j++) {
                 MATCH_RIGHT_TABLE_ROWS()
