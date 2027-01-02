@@ -64,6 +64,10 @@ public:
     OperatorExecStatsSnapshot exec_stats_snapshot() const override { return OperatorExecStatsSnapshot::ignored(); }
 
 protected:
+    // Publishes this operator's runtime filters as filters that pass every row, for a build whose hash table does
+    // not hold every build row.
+    Status publish_pass_all_runtime_filters(RuntimeState* state);
+
     HashJoinerPtr _join_builder;
     PartialRuntimeFilterMerger* _partial_rf_merger;
     mutable size_t _avg_keys_per_bucket = 0;
