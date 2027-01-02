@@ -80,6 +80,24 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
 
+## Cache remote data ranges
+
+With StarRocksLance 0.1.4 and a local disk DataCache, the BE or CN can reuse byte ranges from immutable Lance data files. The scan must use a pinned dataset version. Older native packages and nodes without an available cache read directly from storage.
+
+```sql
+SET enable_scan_datacache = true;
+SET populate_datacache_mode = 'always';
+SELECT id FROM lance_data.datasets.vectors WHERE id > 10;
+SET populate_datacache_mode = 'never';
+SELECT id FROM lance_data.datasets.vectors WHERE id > 10;
+```
+
+The first query can populate the cache. The second can use existing entries on the same node without adding new ones. The default `auto` mode uses the optimizer's population policy. Set `enable_scan_datacache = false` to bypass both reads and writes.
+
+Only single ranges up to 8 MiB from SDK-generated files under `data/` are eligible. The dataset URI, version, storage options, object path, and exact range identify each entry. Local files, manifests, and indexes bypass this cache. A miss or a cache error falls back to object storage.
+
+Check `DataCacheReadBytes`, `DataCacheMissBytes`, `DataCacheWriteBytes`, and `DataCacheWriteFailBytes` in the query profile. With asynchronous population, write bytes count accepted requests.
+
 ## Deployment
 
 Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN packages on supported Linux hosts:

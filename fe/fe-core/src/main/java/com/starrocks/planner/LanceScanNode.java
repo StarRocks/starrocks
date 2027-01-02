@@ -123,6 +123,7 @@ public class LanceScanNode extends ScanNode {
         appendExplainStatistics(output, prefix, detailLevel);
         if (detailLevel == TExplainLevel.VERBOSE) {
             appendExplainPrunedTypes(output, prefix);
+            HdfsScanNode.appendDataCacheOptionsInExplain(output, prefix, dataCacheOptions);
         }
 
         return output.toString();
@@ -179,6 +180,7 @@ public class LanceScanNode extends ScanNode {
         }
 
         HdfsScanNode.setScanOptimizeOptionToThrift(tHdfsScanNode, this);
+        HdfsScanNode.setDataCacheOptionsToThrift(tHdfsScanNode, dataCacheOptions);
         tHdfsScanNode.setCloud_configuration(lanceTable.getCloudConfiguration());
         // PlanNode.treeToThrift is the single source of scan predicates. Lance evaluates them
         // on decoded chunks and does not use Hive partition or min/max predicate channels.

@@ -15,6 +15,7 @@
 #include "connector/lance/lance_connector.h"
 
 #include "base/testutil/sync_point.h"
+#include "cache/disk_cache/block_cache.h"
 #include "connector/lance/lance_native_reader.h"
 #include "exprs/chunk_predicate_evaluator.h"
 #include "runtime/descriptors_ext.h"
@@ -73,6 +74,14 @@ Status LanceDataSource::open(RuntimeState* state) {
     }
     _scanner = std::make_unique<LanceNativeReader>();
     TEST_SYNC_POINT_CALLBACK("LanceDataSource::open:scanner", &_scanner);
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+    const auto uri = lance_table->lance_dataset_uri();
+    if (lance_table->lance_dataset_version() > 0 && uri.find("://") != std::string_view::npos &&
+        !uri.starts_with("file:")) {
+        _scanner->set_data_cache(
+                LanceDataCache::create(state->query_options(), hdfs_scan_node, BlockCache::instance()));
+    }
+#endif
     RETURN_IF_ERROR(_scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud));
     return Status::OK();
 }
@@ -80,6 +89,9 @@ Status LanceDataSource::open(RuntimeState* state) {
 void LanceDataSource::close(RuntimeState* state) {
     if (_scanner != nullptr) {
         _scanner->close();
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+        _scanner->update_cache_profile(_runtime_profile);
+#endif
         _scanner.reset();
     }
 }
