@@ -1,0 +1,64 @@
+-- name: test_native_geo_unique_schema_change
+CREATE DATABASE geo_uk_sc_${uuid0};
+-- result:
+-- !result
+USE geo_uk_sc_${uuid0};
+-- result:
+-- !result
+CREATE TABLE geo (id INT NOT NULL, version INT, required GEOMETRY('EPSG:03857') NOT NULL)
+UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO geo VALUES (1, 1, ST_GeomFromText('POINT (1 2)', 'EPSG:03857')),
+    (2, 1, ST_GeomFromText('POINT (2 3)', 'EPSG:03857'));
+-- result:
+-- !result
+ALTER TABLE geo ADD COLUMN (g GEOGRAPHY, p GEOMETRY('EPSG:03857') DEFAULT NULL);
+-- result:
+-- !result
+SELECT id, version, HEX(ST_AsBinary(required)), g IS NULL, p IS NULL FROM geo ORDER BY id;
+-- result:
+1	1	0101000000000000000000F03F0000000000000040	1	1
+2	1	010100000000000000000000400000000000000840	1	1
+-- !result
+INSERT INTO geo VALUES (1, 2, ST_GeomFromText('POINT (3 4)', 'EPSG:03857'),
+    ST_GeogFromText('POINT (4 5)'), ST_GeomFromText('POINT (5 6)', 'EPSG:03857'));
+-- result:
+-- !result
+SELECT version, HEX(ST_AsBinary(required)), HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)) FROM geo WHERE id = 1;
+-- result:
+2	010100000000000000000008400000000000001040	010100000000000000000010400000000000001440	010100000000000000000014400000000000001840
+-- !result
+function: assert_query_error_contains("ALTER TABLE geo ADD COLUMN bad GEOGRAPHY NOT NULL", "must be nullable")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:3857')", "Can not change GEOMETRY('EPSG:03857') to GEOMETRY('EPSG:3857')")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN g GEOGRAPHY NOT NULL", "Can not change from nullable to non-nullable")
+-- result:
+None
+-- !result
+SELECT version, HEX(ST_AsBinary(required)), HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)) FROM geo WHERE id = 1;
+-- result:
+2	010100000000000000000008400000000000001040	010100000000000000000010400000000000001440	010100000000000000000014400000000000001840
+-- !result
+function: alter_and_wait("ALTER TABLE geo MODIFY COLUMN required GEOMETRY('EPSG:03857') NULL AFTER p")
+-- result:
+None
+-- !result
+INSERT INTO geo (id, version, required, g, p)
+    VALUES (1, 3, NULL, NULL, ST_GeomFromText('LINESTRING EMPTY', 'EPSG:03857'));
+-- result:
+-- !result
+SELECT id, version, HEX(ST_AsBinary(required)), HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p)
+    FROM geo ORDER BY id;
+-- result:
+1	3	None	None	010200000000000000	3857
+2	1	010100000000000000000000400000000000000840	None	None	None
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_uk_sc_${uuid0} FORCE;
+} END CLEANUP

@@ -198,11 +198,11 @@ On an isolated shared-nothing or shared-data OLAP test cluster, set [`enable_exp
 
 Scalar native GEO value columns in permanent and temporary internal OLAP `DUPLICATE KEY` and `UNIQUE KEY` tables support `NULL` and `NOT NULL`. Omit the modifier to allow NULL. Only nullable GEO columns accept `DEFAULT NULL`. Declare a `NOT NULL` GEO column without a default. `GEOGRAPHY` uses spherical edges and `OGC:CRS84`. `GEOMETRY('<CRS>')` uses planar edges and stores the explicit CRS identifier in ASCII uppercase. GEO columns cannot be keys, sort, partition or distribution columns, indexed columns (including bloom filters), or generated columns. For nullable GEO columns inferred by CTAS in Duplicate Key tables, see [CREATE TABLE AS SELECT](./CREATE_TABLE_AS_SELECT.md#experimental-native-geo-columns). `CREATE TABLE LIKE` and nested GEO columns are unsupported.
 
-In `UNIQUE KEY` tables, GEO value columns use implicit `REPLACE`, like other value columns. A new row with the same key replaces the previous GEO value, including when the new value is SQL `NULL` or an empty geometry. Define these columns with `CREATE TABLE` or `CREATE TEMPORARY TABLE`. Unique Key CTAS and adding or modifying GEO columns through `ALTER TABLE` are unsupported.
+In `UNIQUE KEY` tables, GEO value columns use implicit `REPLACE`, like other value columns. A new row with the same key replaces the previous GEO value, including when the new value is SQL `NULL` or an empty geometry. Unique Key CTAS is unsupported.
 
 When creating a permanent or temporary internal OLAP `AGGREGATE KEY` table, declare each scalar GEO value column with `REPLACE` or `REPLACE_IF_NOT_NULL`. `REPLACE` supports `NOT NULL`. `REPLACE_IF_NOT_NULL` makes the column nullable even when it is declared `NOT NULL`. You can omit the default or specify `DEFAULT NULL` when the declaration allows NULL. An explicit `NOT NULL DEFAULT NULL` is rejected for either method. The usual Aggregate table rules for keys and distribution apply, including when StarRocks infers the aggregate key from the column definitions.
 
-For schema changes on native GEO columns in Duplicate Key and Aggregate Key tables, see [ALTER TABLE](./ALTER_TABLE.md#native-geo-columns-experimental).
+For schema changes on native GEO columns in Duplicate Key, Aggregate Key, and Unique Key tables, see [ALTER TABLE](./ALTER_TABLE.md#native-geo-columns-experimental).
 
 ```SQL
 CREATE TABLE locations (

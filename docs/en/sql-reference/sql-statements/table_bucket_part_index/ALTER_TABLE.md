@@ -520,7 +520,7 @@ For detailed examples, see [Split or merge tablets](#split-or-merge-tablets).
 
 With [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table)
 enabled on the FE, `ADD COLUMN` and `ADD COLUMN (...)` accept only nullable `GEOGRAPHY` and `GEOMETRY('CRS')` value columns
-in permanent internal OLAP `DUPLICATE KEY` and `AGGREGATE KEY` tables. You can use `AFTER` and either omit the default
+in permanent internal OLAP `DUPLICATE KEY`, `AGGREGATE KEY`, and `UNIQUE KEY` tables. You can use `AFTER` and either omit the default
 or specify `DEFAULT NULL`. Existing rows read as SQL `NULL` for the added columns.
 Temporary tables do not support `ALTER TABLE`.
 
@@ -528,6 +528,8 @@ For `AGGREGATE KEY` tables, specify `REPLACE` or `REPLACE_IF_NOT_NULL` for a GEO
 `CREATE TABLE` can declare a `REPLACE` column `NOT NULL`. `ADD COLUMN` requires a nullable declaration
 because historical rows read as SQL `NULL`. When you use `MODIFY COLUMN`, keep the existing aggregate
 method. The standard `REPLACE_IF_NOT_NULL` rules normalize the column to nullable on CREATE and MODIFY.
+
+In `UNIQUE KEY` tables, GEO value columns use implicit `REPLACE`. Omit the aggregation method in ADD and MODIFY.
 
 Use `DROP COLUMN`, `RENAME COLUMN`, and column reordering with the usual rules for the table type.
 Use `MODIFY COLUMN` to change a GEO column's position or comment or to make an existing `NOT NULL`

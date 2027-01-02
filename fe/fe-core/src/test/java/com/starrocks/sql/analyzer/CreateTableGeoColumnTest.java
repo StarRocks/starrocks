@@ -156,16 +156,77 @@ class CreateTableGeoColumnTest {
             }
         }
 
-        String alter = "ALTER TABLE unique_geo ";
-        String error = "Native GEO columns require a DUPLICATE KEY table";
-        rejectAnalysis(alter + "ADD COLUMN extra GEOGRAPHY", error);
-        rejectAnalysis(alter + "ADD COLUMN (extra INT, p GEOMETRY('EPSG:03857'))", error);
-        rejectAnalysis(alter + "MODIFY COLUMN m GEOMETRY('EPSG:03857') NOT NULL COMMENT 'same type'", error);
         for (String create : List.of("CREATE TABLE", "CREATE TEMPORARY TABLE")) {
             rejectAnalysis(create + " rejected" + UNIQUE + " AS SELECT id, g FROM unique_geo",
                     "CTAS does not support UNIQUE_KEYS table");
         }
         rejectAnalysis("CREATE TABLE rejected LIKE unique_geo", "CREATE TABLE LIKE does not support native GEO columns");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"unique_geo_add|ADD COLUMN extra GEOGRAPHY",
+            "unique_geo_add_many|ADD COLUMN (extra INT, p GEOMETRY('EPSG:03857'))",
+            "unique_geo_modify|MODIFY COLUMN m GEOMETRY('EPSG:03857') NOT NULL COMMENT 'same type'"})
+    void analyzesNativeGeoUniqueAlter(String tableName, String clause) throws Exception {
+        sql.withTable("CREATE TABLE " + tableName + " (id BIGINT NOT NULL, m GEOMETRY('EPSG:03857') NOT NULL)"
+                + UNIQUE + REPLICATION);
+        assertInstanceOf(AlterTableStmt.class,
+                UtFrameUtils.parseStmtWithNewParser("ALTER TABLE " + tableName + " " + clause, context));
+    }
+
+    @Test
+    void altersNativeGeoUniqueValueColumns() throws Exception {
+        sql.withTable("CREATE TABLE unique_geo_alter (id BIGINT NOT NULL, v INT, m GEOMETRY('EPSG:03857') NOT NULL)"
+                + UNIQUE + REPLICATION);
+        OlapTable target = (OlapTable) table("unique_geo_alter");
+        String alter = "ALTER TABLE unique_geo_alter ";
+        Column original = target.getBaseColumn("m");
+        alter(alter + "MODIFY COLUMN m GEOMETRY('epsg:03857') NOT NULL COMMENT 'same type'");
+        Column modified = target.getBaseColumn("m");
+        checkColumn(modified, new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857), false);
+        assertEquals(original.getColumnId(), modified.getColumnId());
+        assertEquals(original.getUniqueId(), modified.getUniqueId());
+        assertEquals("same type", modified.getComment());
+        alter(alter + "ADD COLUMN g GEOGRAPHY NULL AFTER id");
+        alter(alter + "ADD COLUMN (p GEOMETRY('EPSG:03857') DEFAULT NULL, local_shape GEOMETRY('LOCAL:CITY'))");
+        checkColumn(target.getBaseColumn("g"), new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326), true);
+        checkColumn(target.getBaseColumn("p"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857), true);
+        checkColumn(target.getBaseColumn("local_shape"), new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null), true);
+        for (String value : List.of("v", "m", "g", "p", "local_shape")) {
+            Column column = target.getBaseColumn(value);
+            assertEquals(AggregateType.REPLACE, column.getAggregationType());
+            assertTrue(column.isAggregationTypeImplicit());
+        }
+        alter(alter + "ADD COLUMN scratch GEOGRAPHY, DROP COLUMN scratch");
+        assertNull(target.getBaseColumn("scratch"));
+        alter(alter + "ADD COLUMN scalar INT");
+        assertEquals(AggregateType.REPLACE, target.getBaseColumn("scalar").getAggregationType());
+    }
+
+    @Test
+    void rejectsUnsupportedNativeGeoUniqueAlter() throws Exception {
+        sql.withTable("CREATE TABLE unique_geo_reject (id BIGINT NOT NULL, v INT, g GEOGRAPHY,"
+                + " p GEOMETRY('EPSG:03857'))" + UNIQUE + REPLICATION);
+        String alter = "ALTER TABLE unique_geo_reject ";
+        String before = show("SHOW CREATE TABLE unique_geo_reject").get(0).get(1);
+        rejectAnalysis(alter + "ADD COLUMN (x INT, bad GEOGRAPHY NOT NULL)", "must be nullable");
+        rejectAnalysis(alter + "ADD COLUMN bad GEOGRAPHY DEFAULT 'x'", "only support DEFAULT NULL");
+        rejectAnalysis(alter + "ADD COLUMN bad GEOGRAPHY KEY", "Invalid data type of key column");
+        rejectAlter(alter + "ADD COLUMN bad GEOGRAPHY REPLACE",
+                "Can not assign aggregation method on column in Unique data model table: bad");
+        rejectAlter(alter + "MODIFY COLUMN g GEOGRAPHY REPLACE_IF_NOT_NULL",
+                "Can not assign aggregation method on column in Unique data model table: g");
+        rejectAlter(alter + "MODIFY COLUMN g GEOGRAPHY NOT NULL", "Can not change from nullable to non-nullable");
+        rejectAlter(alter + "MODIFY COLUMN g GEOMETRY('OGC:CRS84')", "Can not change GEOGRAPHY to GEOMETRY('OGC:CRS84')");
+        rejectAlter(alter + "MODIFY COLUMN p GEOMETRY('EPSG:3857')",
+                "Can not change GEOMETRY('EPSG:03857') to GEOMETRY('EPSG:3857')");
+        rejectAlter(alter + "MODIFY COLUMN g INT", "Can not change GEOGRAPHY to INT");
+        rejectAlter(alter + "MODIFY COLUMN v GEOGRAPHY", "Can not change INT to GEOGRAPHY");
+        Config.enable_experimental_geo_table = false;
+        rejectAnalysis(alter + "ADD COLUMN bad GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
+        rejectAnalysis(alter + "MODIFY COLUMN g GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
+        assertEquals(before, show("SHOW CREATE TABLE unique_geo_reject").get(0).get(1));
+        assertTrue(show("SHOW ALTER TABLE COLUMN WHERE TableName = 'unique_geo_reject'").isEmpty());
     }
 
     @ParameterizedTest
