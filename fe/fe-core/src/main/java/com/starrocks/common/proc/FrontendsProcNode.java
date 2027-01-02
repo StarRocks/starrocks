@@ -40,6 +40,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.NetUtils;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.ha.BDBHA;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.system.Frontend;
@@ -51,6 +52,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /*
  * Show current added frontends
@@ -89,17 +91,22 @@ public class FrontendsProcNode implements ProcNodeInterface {
     }
 
     public static void getFrontendsInfo(GlobalStateMgr globalStateMgr, List<List<String>> infos) {
+        // ReplicationGroupAdmin discovers the master over the network. Even on the leader it can
+        // wait for a departing FE. Use the local JE group only while this FE is also the JE master.
+        Set<String> members = globalStateMgr.isLeader() && globalStateMgr.getHaProtocol() instanceof BDBHA bdb
+                ? bdb.getLocalFrontendNamesOnMaster() : Set.of();
         InetSocketAddress leader = null;
-        try {
-            leader = globalStateMgr.getHaProtocol().getLeader();
-        } catch (Exception e) {
-            // this may happen when majority of FOLLOWERS are down and no MASTER right now.
-            LOG.warn("failed to get leader: {}", e.getMessage());
+        List<InetSocketAddress> allFe = new ArrayList<>();
+        if (members.isEmpty()) {
+            try {
+                leader = globalStateMgr.getHaProtocol().getLeader();
+            } catch (Exception e) {
+                LOG.warn("failed to get leader: {}", e.getMessage());
+            }
+            allFe.addAll(globalStateMgr.getHaProtocol().getElectableNodes(true));
+            allFe.addAll(globalStateMgr.getHaProtocol().getObserverNodes());
         }
 
-        // get all node which are joined in bdb group
-        List<InetSocketAddress> allFe = globalStateMgr.getHaProtocol().getElectableNodes(true /* include leader */);
-        allFe.addAll(globalStateMgr.getHaProtocol().getObserverNodes());
         List<Pair<String, Integer>> helperNodes = globalStateMgr.getNodeMgr().getHelperNodes();
 
         for (Frontend fe : globalStateMgr.getNodeMgr().getFrontends(null /* all */)) {
@@ -119,17 +126,18 @@ public class FrontendsProcNode implements ProcNodeInterface {
                 info.add(Integer.toString(fe.getRpcPort()));
             }
 
-            //An ipv6 address may have different format, so we compare InetSocketAddress objects instead of IP Strings.
-            //e.g.  fdbd:ff1:ce00:1c26::d8 and fdbd:ff1:ce00:1c26:0:0:d8
-            InetSocketAddress curAddress = new InetSocketAddress(fe.getHost(), fe.getEditLogPort());
-            if (curAddress.equals(leader)) {
+            // JE uses FE node names as identities. A stopped member's hostname may no longer resolve.
+            boolean isLeader = members.isEmpty()
+                    ? new InetSocketAddress(fe.getHost(), fe.getEditLogPort()).equals(leader)
+                    : globalStateMgr.isLeader() && fe.getNodeName().equals(globalStateMgr.getNodeMgr().getNodeName());
+            if (isLeader) {
                 info.add(FrontendNodeType.LEADER.toString());
             } else {
                 info.add(fe.getRole().name());
             }
 
             info.add(Integer.toString(globalStateMgr.getNodeMgr().getClusterId()));
-            info.add(String.valueOf(isJoin(allFe, fe)));
+            info.add(String.valueOf(members.isEmpty() ? isJoin(allFe, fe) : members.contains(fe.getNodeName())));
 
             if (NetUtils.isSameIP(fe.getHost(), globalStateMgr.getNodeMgr().getSelfNode().first)) {
                 info.add("true");

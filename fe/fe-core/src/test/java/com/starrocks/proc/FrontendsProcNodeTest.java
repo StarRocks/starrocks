@@ -15,16 +15,22 @@
 package com.starrocks.proc;
 
 import com.google.common.collect.Lists;
+import com.sleepycat.je.rep.ReplicatedEnvironment;
+import com.sleepycat.je.rep.ReplicationGroup;
+import com.sleepycat.je.rep.ReplicationNode;
 import com.starrocks.common.Pair;
 import com.starrocks.common.proc.FrontendsProcNode;
+import com.starrocks.ha.BDBHA;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.ha.HAProtocol;
+import com.starrocks.journal.bdbje.BDBEnvironment;
 import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
 import com.starrocks.system.Frontend;
 import com.starrocks.system.FrontendHbResponse;
 import mockit.Expectations;
+import mockit.Injectable;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -36,6 +42,7 @@ import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 public class FrontendsProcNodeTest {
 
@@ -99,6 +106,93 @@ public class FrontendsProcNodeTest {
     @Test
     public void testIPTitle() {
         Assertions.assertTrue(FrontendsProcNode.TITLE_NAMES.get(2).equals("IP"));
+    }
+
+    @Test
+    public void testLeaderUsesLocalGroup(@Mocked GlobalStateMgr state, @Mocked NodeMgr nodes,
+                                         @Injectable BDBEnvironment env, @Injectable ReplicatedEnvironment je,
+                                         @Injectable ReplicationGroup group, @Injectable ReplicationNode master,
+                                         @Injectable ReplicationNode follower, @Injectable ReplicationNode observer) {
+        BDBHA ha = new BDBHA(env, "master");
+        Frontend self = aliveFrontend("master", "192.168.1.1", 37.5);
+        Frontend stopped = new Frontend(FrontendNodeType.FOLLOWER, "peer", "stopped.invalid", 9011);
+        Frontend secondary = new Frontend(FrontendNodeType.OBSERVER, "observer", "192.168.1.3", 9010);
+        Frontend joining = new Frontend(FrontendNodeType.FOLLOWER, "joining", "192.168.1.4", 9010);
+        new Expectations() {
+            {
+                state.isLeader();
+                result = true;
+                state.getHaProtocol();
+                result = ha;
+                state.getNodeMgr();
+                result = nodes;
+                state.getMaxJournalId();
+                result = 42L;
+                nodes.getSelfNode();
+                result = Pair.create("192.168.1.1", 9010);
+                nodes.getNodeName();
+                result = "master";
+                nodes.getHelperNodes();
+                result = List.of(Pair.create("stopped.invalid", 9011));
+                nodes.getFrontends(null);
+                result = List.of(self, stopped, secondary, joining);
+                env.getReplicationGroupAdmin();
+                times = 0;
+                env.getReplicatedEnvironment();
+                result = je;
+                je.getState();
+                result = ReplicatedEnvironment.State.MASTER;
+                je.getGroup();
+                result = group;
+                times = 1;
+                group.getElectableNodes();
+                result = Set.of(master, follower);
+                group.getSecondaryNodes();
+                result = Set.of(observer);
+                master.getName();
+                result = "master";
+                follower.getName();
+                result = "peer";
+                observer.getName();
+                result = "observer";
+            }
+        };
+
+        List<List<String>> rows = new ArrayList<>();
+        FrontendsProcNode.getFrontendsInfo(state, rows);
+        List<String> columns = FrontendsProcNode.TITLE_NAMES;
+        Assertions.assertEquals("LEADER", rows.get(0).get(columns.indexOf("Role")));
+        Assertions.assertEquals("42", rows.get(0).get(columns.indexOf("ReplayedJournalId")));
+        Assertions.assertEquals("37.50 %", rows.get(0).get(columns.indexOf("HeapMemoryRatio")));
+        Assertions.assertEquals("true", rows.get(1).get(columns.indexOf("Join")));
+        Assertions.assertEquals("false", rows.get(1).get(columns.indexOf("Alive")));
+        Assertions.assertEquals("true", rows.get(1).get(columns.indexOf("IsHelper")));
+        Assertions.assertEquals("OBSERVER", rows.get(2).get(columns.indexOf("Role")));
+        Assertions.assertEquals("true", rows.get(2).get(columns.indexOf("Join")));
+        Assertions.assertEquals("false", rows.get(3).get(columns.indexOf("Join")));
+    }
+
+    @Test
+    public void testDiscardLocalGroupOnDemotion(@Injectable BDBEnvironment env, @Injectable ReplicatedEnvironment je,
+                                               @Injectable ReplicationGroup group, @Injectable ReplicationNode master) {
+        new Expectations() {
+            {
+                env.getReplicatedEnvironment();
+                result = je;
+                je.getState();
+                result = ReplicatedEnvironment.State.MASTER;
+                result = ReplicatedEnvironment.State.REPLICA;
+                times = 2;
+                je.getGroup();
+                result = group;
+                group.getElectableNodes();
+                result = Set.of(master);
+                master.getName();
+                result = "master";
+            }
+        };
+
+        Assertions.assertTrue(new BDBHA(env, "master").getLocalFrontendNamesOnMaster().isEmpty());
     }
 
     @Test

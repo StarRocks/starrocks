@@ -85,6 +85,30 @@ public class BDBHA implements HAProtocol {
         this.nodeName = nodeName;
     }
 
+    // For display only. The JE master knows the transient secondary (observer) members as well.
+    // An empty set means that the caller must use the regular HA lookups, e.g. during a handoff.
+    public Set<String> getLocalFrontendNamesOnMaster() {
+        ReplicatedEnvironment env = environment.getReplicatedEnvironment();
+        try {
+            if (env == null || !env.getState().isMaster()) {
+                return Set.of();
+            }
+            ReplicationGroup group = env.getGroup();
+            Set<String> members = new HashSet<>();
+            for (ReplicationNode node : group.getElectableNodes()) {
+                members.add(node.getName());
+            }
+            for (ReplicationNode node : group.getSecondaryNodes()) {
+                members.add(node.getName());
+            }
+            // The FE can still be serving as leader while JE is stepping down.
+            return members.contains(nodeName) && env.getState().isMaster() ? members : Set.of();
+        } catch (DatabaseException | IllegalStateException e) {
+            LOG.warn("Failed to read the local JE group, falling back to the group admin", e);
+            return Set.of();
+        }
+    }
+
     @Override
     public boolean fencing() {
         CloseSafeDatabase epochDb = environment.getEpochDB();
