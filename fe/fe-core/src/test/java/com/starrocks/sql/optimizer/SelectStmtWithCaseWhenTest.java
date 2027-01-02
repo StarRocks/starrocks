@@ -71,6 +71,8 @@ class SelectStmtWithCaseWhenTest {
         starRocksAssert.withDatabase("test").useDatabase("test");
         starRocksAssert.withTable(createTblStmtStr);
         starRocksAssert.withTable(createTbl2StmtStr);
+        starRocksAssert.withTable("CREATE TABLE nn (k int NOT NULL, v int NOT NULL) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num' = '1')");
         FeConstants.enablePruneEmptyOutputScan = false;
         FeConstants.setLengthForVarchar = false;
     }
@@ -686,5 +688,39 @@ class SelectStmtWithCaseWhenTest {
                 "  |    common sub expr:\n" +
                 "  |    <slot 16> : array_length(15: array_concat)\n" +
                 "  |    <slot 15> : array_concat(4: col_arr, 6: col_arr)");
+    }
+
+    /**
+     * test.nn.v is NOT NULL, but it is null in every row the outer join does not match. Such a row takes the ELSE branch,
+     * so the predicate has to keep it, whatever sits between the outer join and the predicate.
+     */
+    @Test
+    public void testNotSimplifyCaseWhenAboveOuterJoin() throws Exception {
+        String predicate = " where case when b.v > c.v then 'a' else 'b' end = 'b'";
+        for (String sql : new String[] {
+                "select a.k from nn a left join nn b on a.k = b.k join nn c on a.k = c.k" + predicate,
+                "select a.k from nn c join (select a.k from nn a left semi join nn d on a.k = d.k) a on a.k = c.k " +
+                        "left join nn b on a.k = b.k" + predicate,
+                // the outer join is only visible in the producer of the shared CTE
+                "with b as (select a.k, b.v from nn a left join nn b on a.k = b.k) " +
+                        "select /*+SET_VAR(cbo_cte_reuse_rate=0)*/ b.k from b join nn c on b.k = c.k join b d on b.k = d.k" +
+                        predicate}) {
+            String plan = UtFrameUtils.getVerboseFragmentPlan(starRocksAssert.getCtx(), sql);
+            Assertions.assertTrue(plan.contains("'a', 'b')"), sql + "\n" + plan);
+        }
+    }
+
+    @Test
+    public void testSimplifyCaseWhenAboveInnerJoin() throws Exception {
+        String predicate = " where case when b.v > c.v then 'a' else 'b' end = 'b'";
+        for (String sql : new String[] {
+                "select a.k from nn a join nn b on a.k = b.k join nn c on a.k = c.k" + predicate,
+                // the predicate only uses columns the outer join does not touch
+                "select b.k from (select a.k, d.v from nn a left join nn d on a.k = d.k) a " +
+                        "join nn b on a.k = b.k and a.v is null join nn c on b.k = c.k" + predicate}) {
+            String plan = UtFrameUtils.getVerboseFragmentPlan(starRocksAssert.getCtx(), sql);
+            Assertions.assertFalse(plan.contains("'a'"), sql + "\n" + plan);
+            Assertions.assertTrue(plan.contains("<="), sql + "\n" + plan);
+        }
     }
 }
