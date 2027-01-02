@@ -1,0 +1,206 @@
+-- name: test_char_default_existing_rows
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table dim (c char(10), v int) duplicate key(c) distributed by hash(c) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into dim values ('abc', 7);
+-- result:
+-- !result
+create table t1 (k int not null) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "fast_schema_evolution" = "true");
+-- result:
+-- !result
+insert into t1 values (1), (2), (3);
+-- result:
+-- !result
+alter table t1 add column c char(10) null default 'abc';
+-- result:
+-- !result
+[UC]function: wait_alter_table_finish()
+alter table t1 add column d char(10) not null default 'abc';
+-- result:
+-- !result
+[UC]function: wait_alter_table_finish()
+alter table t1 add column n char(10) null default 'NULL';
+-- result:
+-- !result
+[UC]function: wait_alter_table_finish()
+insert into t1 (k) values (4);
+-- result:
+-- !result
+[ORDER]select k, hex(c), length(c), hex(d), length(d) from t1 order by k;
+-- result:
+1	616263	3	616263	3
+2	616263	3	616263	3
+3	616263	3	616263	3
+4	616263	3	616263	3
+-- !result
+select count(*) from t1 where c = 'abc';
+-- result:
+4
+-- !result
+select count(*) from t1 where d = 'abc';
+-- result:
+4
+-- !result
+select count(*) from t1 where c in ('abc', 'zz');
+-- result:
+4
+-- !result
+select count(*) from t1 where c > 'abc';
+-- result:
+0
+-- !result
+select count(*) from t1 where trim(c) = 'abc';
+-- result:
+4
+-- !result
+select c, count(*) from t1 group by c;
+-- result:
+abc	4
+-- !result
+select count(*), max(dim.v) from t1 join dim on t1.c = dim.c;
+-- result:
+4	7
+-- !result
+select length(min(c)), length(max(c)) from t1[_META_];
+-- result:
+3	3
+-- !result
+select count(*) from t1 where n = 'NULL';
+-- result:
+4
+-- !result
+select count(*) from t1 where n is null;
+-- result:
+0
+-- !result
+select hex(n), count(*) from t1 group by n;
+-- result:
+4E554C4C	4
+-- !result
+create table t2 (k int not null) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "fast_schema_evolution" = "false");
+-- result:
+-- !result
+insert into t2 values (1), (2), (3);
+-- result:
+-- !result
+alter table t2 add column c char(10) null default 'abc';
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+insert into t2 (k) values (4);
+-- result:
+-- !result
+select count(*) from t2 where c = 'abc';
+-- result:
+4
+-- !result
+select c, count(*) from t2 group by c;
+-- result:
+abc	4
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_default_key_column
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k1 varchar(10) not null, v int) unique key(k1) distributed by hash(k1) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t values ('a', 1), ('b', 1);
+-- result:
+-- !result
+alter table t add column k2 char(10) key null default 'abc' after k1;
+-- result:
+-- !result
+[UC]function: wait_alter_table_finish()
+insert into t (k1, k2, v) values ('a', 'abc', 2);
+-- result:
+-- !result
+[ORDER]select k1, hex(k2), v from t order by k1, v;
+-- result:
+a	616263	2
+b	616263	1
+-- !result
+select k1, v from t where k1 = 'b' and k2 = 'abc';
+-- result:
+b	1
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_default_partial_update_new_keys
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int not null, v int, c char(10) null default 'abc', d char(10) not null default 'abc', e char(10) null, f char(10) not null) primary key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "bloom_filter_columns" = "c,d,f");
+-- result:
+-- !result
+insert into t values (0, 0, 'seed', 'seed', 'seed', 'seed');
+-- result:
+-- !result
+set partial_update_mode = 'row';
+-- result:
+-- !result
+insert into t (k, v) select generate_series, 1 from table(generate_series(1, 4096));
+-- result:
+-- !result
+select count(*) from t where c = 'abc';
+-- result:
+4096
+-- !result
+select count(*) from t where d = 'abc';
+-- result:
+4096
+-- !result
+select count(*) from t where e is null;
+-- result:
+4096
+-- !result
+select count(*) from t where f = '';
+-- result:
+4096
+-- !result
+set partial_update_mode = 'column';
+-- result:
+-- !result
+insert into t (k, v) select generate_series, 1 from table(generate_series(4097, 8192));
+-- result:
+-- !result
+select count(*) from t where c = 'abc';
+-- result:
+8192
+-- !result
+select count(*) from t where d = 'abc';
+-- result:
+8192
+-- !result
+select count(*) from t where e is null;
+-- result:
+8192
+-- !result
+select count(*) from t where f = '';
+-- result:
+8192
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP

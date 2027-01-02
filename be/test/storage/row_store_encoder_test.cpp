@@ -24,6 +24,7 @@
 #include "gutil/stringprintf.h"
 #include "storage/chunk_helper.h"
 #include "storage/row_store_encoder_factory.h"
+#include "testutil/assert.h"
 
 using namespace std;
 
@@ -147,5 +148,82 @@ TEST(RowStoreEncoderTest, testEncodeFullRowColumn) {
     auto simple_row_encoder = RowStoreEncoderFactory::instance()->get_or_create_encoder(SIMPLE);
     common_encode_decode(simple_row_encoder, schema, schema_with_row, pchunk, n);
     std::cout << "---------- simple encode end --------" << std::endl;
+}
+
+// A CHAR value may come to the encoder without its zero padding, and an older version wrote no zero byte after a value
+// that is as wide as the column: it must be read back without a byte of the next cell.
+TEST(RowStoreEncoderTest, testCharColumn) {
+    auto make_schema = [](LogicalType string_type) {
+        Fields fields;
+        auto add_field = [&](LogicalType type, bool is_key, bool nullable) {
+            const int id = static_cast<int>(fields.size());
+            auto field = std::make_shared<Field>(id, StringPrintf("col%d", id), type, nullable);
+            field->set_is_key(is_key);
+            field->set_aggregate_method(STORAGE_AGGREGATE_NONE);
+            fields.emplace_back(std::move(field));
+        };
+        add_field(TYPE_INT, true, false);
+        add_field(string_type, false, true);
+        add_field(TYPE_INT, false, false);
+        add_field(string_type, false, false);
+        add_field(TYPE_INT, false, false);
+        return Schema(std::move(fields), PRIMARY_KEYS, std::vector<ColumnId>{});
+    };
+    const Schema schema = make_schema(TYPE_CHAR);
+
+    // The value in the row, and the value that is read back. The last row is NULL in the nullable column.
+    const std::vector<std::pair<std::string, std::string>> values{
+            {std::string("paid\0\0\0\0", 8), "paid"}, {"paid", "paid"}, {"fullsize", "fullsize"}, {"", ""}, {"a", "a"}};
+    auto chunk = ChunkHelper::new_chunk(schema, values.size());
+    for (size_t i = 0; i < values.size(); i++) {
+        const Datum value{Slice(values[i].first)};
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(i)));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(i + 1 < values.size() ? value : Datum());
+        chunk->get_column_by_index(2)->as_mutable_ptr()->append_datum(Datum(int32_t{'A'}));
+        chunk->get_column_by_index(3)->as_mutable_ptr()->append_datum(value);
+        chunk->get_column_by_index(4)->as_mutable_ptr()->append_datum(Datum(int32_t{1000}));
+    }
+    auto encoder = RowStoreEncoderFactory::instance()->get_or_create_encoder(SIMPLE);
+
+    auto int_cell = [](int32_t value) { return std::string(reinterpret_cast<const char*>(&value), sizeof(value)); };
+    auto char_cell = [&](const std::string& value, bool nullable) {
+        return std::string(nullable ? 1 : 0, '\0') + int_cell(static_cast<int32_t>(value.size())) + value +
+               std::string(2, '\0');
+    };
+
+    // The cell of a VARCHAR value has no zero byte after it, as the one that an older version wrote for CHAR.
+    for (LogicalType written_type : {TYPE_CHAR, TYPE_VARCHAR}) {
+        SCOPED_TRACE(written_type);
+        auto full_row = BinaryColumn::create();
+        ASSERT_OK(encoder->encode_chunk_to_full_row_column(make_schema(written_type), *chunk, full_row.get()));
+
+        const std::vector<uint32_t> column_ids{1, 2, 3, 4};
+        MutableColumns columns;
+        for (uint32_t id : column_ids) {
+            columns.emplace_back(ChunkHelper::column_from_field(*schema.field(id)));
+        }
+        ASSERT_OK(encoder->decode_columns_from_full_row_column(schema, *full_row, column_ids, &columns));
+        for (size_t i = 0; i < values.size(); i++) {
+            SCOPED_TRACE(i);
+            if (i + 1 < values.size()) {
+                EXPECT_EQ(values[i].second, columns[0]->get(i).get_slice().to_string());
+            } else {
+                EXPECT_TRUE(columns[0]->is_null(i));
+            }
+            EXPECT_EQ('A', columns[1]->get(i).get_int32());
+            // The cell of a NOT NULL column has no null flag.
+            EXPECT_EQ(values[i].second, columns[2]->get(i).get_slice().to_string());
+            EXPECT_EQ(1000, columns[3]->get(i).get_int32());
+
+            if (written_type == TYPE_CHAR) {
+                // The cells are the end of the row. An older BE reads a value from the sixth byte of its cell up to the
+                // next zero byte, wherever that is: after a downgrade it needs the two that end each CHAR cell.
+                const std::string& value = values[i].first;
+                const std::string cells = (i + 1 < values.size() ? char_cell(value, true) : "") + int_cell('A') +
+                                          char_cell(value, false) + int_cell(1000);
+                EXPECT_TRUE(full_row->get_slice(i).to_string().ends_with(cells));
+            }
+        }
+    }
 }
 } // namespace starrocks

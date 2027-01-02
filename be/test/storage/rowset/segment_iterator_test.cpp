@@ -43,6 +43,7 @@
 #include "storage/tablet_schema_helper.h"
 #include "testutil/assert.h"
 #include "types/logical_type.h"
+#include "util/defer_op.h"
 
 namespace starrocks {
 
@@ -167,6 +168,26 @@ struct VecSchemaBuilder {
 private:
     Schema vec_schema;
 };
+
+// Writes |chunk| (already populated with all of |tablet_schema|'s columns, in order)
+// as a single-shot segment (has_key=true) under |path| on |fs|, then opens and returns
+// the resulting Segment.
+inline std::shared_ptr<Segment> write_and_open_segment(const std::shared_ptr<FileSystem>& fs, const std::string& path,
+                                                       const std::shared_ptr<TabletSchema>& tablet_schema,
+                                                       const Chunk& chunk, size_t num_rows_per_block) {
+    ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(path));
+    SegmentWriterOptions opts;
+    opts.num_rows_per_block = num_rows_per_block;
+    SegmentWriter writer(std::move(wfile), 0, tablet_schema, opts);
+    CHECK_OK(writer.init(true));
+    CHECK_OK(writer.append_chunk(chunk));
+    uint64_t file_size = 0;
+    uint64_t index_size = 0;
+    uint64_t footer_position = 0;
+    CHECK_OK(writer.finalize(&file_size, &index_size, &footer_position));
+    ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{path}, 0, tablet_schema));
+    return segment;
+}
 } // namespace test
 
 // This case is only triggered by dictionary inconsistencies.
@@ -1292,6 +1313,126 @@ TEST_F(SegmentIteratorTest, BitmapIndexKeepsPartiallyErasedOr) {
 
     ASSERT_EQ(3001, stats.rows_bitmap_index_filtered);
     ASSERT_EQ((std::vector<int32_t>{3000, 3001}), ids);
+}
+
+// A predicate looks a CHAR value up zero-padded to the column's length, in the dictionary and in the indexes. A partial
+// update hands the writer values that it read back from a segment, which come without the padding: they must be found
+// as well.
+TEST_F(SegmentIteratorTest, CharValuesAppendedWithoutPaddingAreFound) {
+    using namespace starrocks::test;
+
+    // Use the bitmap index whatever its selectivity: it is otherwise skipped for a dictionary of a few values.
+    const int16_t saved_ratio = config::bitmap_max_filter_ratio;
+    const bool saved_check = config::enable_check_string_lengths;
+    config::bitmap_max_filter_ratio = 1000;
+    config::enable_check_string_lengths = true;
+    DeferOp restore([&] {
+        config::bitmap_max_filter_ratio = saved_ratio;
+        config::enable_check_string_lengths = saved_check;
+    });
+
+    // Column 2 holds the same values as column 1 and has a bitmap index.
+    std::shared_ptr<TabletSchema> tablet_schema = TabletSchemaBuilder()
+                                                          .create(0, false, TYPE_INT, true)
+                                                          .create(1, true, TYPE_CHAR)
+                                                          .create(2, true, TYPE_CHAR)
+                                                          .set_bitmap_index()
+                                                          .build();
+    const size_t length = tablet_schema->column(1).length();
+    constexpr int32_t kRows = 10000;
+
+    // The rows take |values| in turn. With |last_is_null| the last one is NULL, over the bytes of the value.
+    auto make_chunk = [&](const std::vector<std::string>& values, bool last_is_null) {
+        auto chunk = ChunkHelper::new_chunk(ChunkHelper::convert_schema(tablet_schema), kRows);
+        for (int32_t i = 0; i < kRows; i++) {
+            const size_t v = i % values.size();
+            chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+            for (size_t c : {1, 2}) {
+                auto column = chunk->get_column_by_index(c)->as_mutable_ptr();
+                column->append_datum(Datum(Slice(values[v])));
+                if (last_is_null && v + 1 == values.size()) {
+                    EXPECT_TRUE(column->set_null(i));
+                }
+            }
+        }
+        return chunk;
+    };
+
+    auto vec_schema = VecSchemaBuilder()
+                              .add(0, "c0", TYPE_INT)
+                              .add(1, "c1", TYPE_CHAR, true)
+                              .add(2, "c2", TYPE_CHAR, true)
+                              .build();
+    // |values[v]| is found in every row that took it, and only there.
+    auto expect_found = [&](const std::shared_ptr<Segment>& segment, const std::vector<std::string>& values, size_t v) {
+        for (ColumnId cid : {1, 2}) {
+            SCOPED_TRACE(fmt::format("column {}, value '{}'", cid, values[v]));
+            std::unique_ptr<ColumnPredicate> pred(
+                    new_column_eq_predicate(get_type_info(TYPE_CHAR), cid, Slice(values[v])));
+            pred->padding_zeros(length);
+            PredicateAndNode root;
+            root.add_child(PredicateColumnNode{pred.get()});
+
+            SegmentReadOptions seg_opts;
+            OlapReaderStatistics stats;
+            seg_opts.fs = _fs;
+            seg_opts.stats = &stats;
+            seg_opts.tablet_schema = tablet_schema;
+            seg_opts.pred_tree = PredicateTree::create(std::move(root));
+            auto chunk_iter = new_segment_iterator(segment, vec_schema, seg_opts);
+            ASSERT_OK(chunk_iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+            ASSERT_OK(chunk_iter->init_output_schema(std::unordered_set<uint32_t>()));
+
+            size_t rows_found = 0;
+            auto res_chunk = ChunkHelper::new_chunk(chunk_iter->output_schema(), config::vector_chunk_size);
+            while (true) {
+                res_chunk->reset();
+                auto st = chunk_iter->get_next(res_chunk.get());
+                if (st.is_end_of_file()) {
+                    break;
+                }
+                ASSERT_OK(st);
+                for (size_t i = 0; i < res_chunk->num_rows(); i++) {
+                    ASSERT_EQ(v, res_chunk->get_column_by_index(0)->get(i).get_int32() % values.size());
+                    ASSERT_EQ(values[v], res_chunk->get_column_by_index(cid)->get(i).get_slice().to_string());
+                }
+                rows_found += res_chunk->num_rows();
+            }
+            EXPECT_EQ(kRows / values.size(), rows_found);
+            EXPECT_EQ(cid == 2, stats.rows_bitmap_index_filtered > 0);
+        }
+    };
+
+    // The fourth value is as wide as the column. The last row of five is NULL, over bytes that an expression may leave
+    // there: with them the column takes as many bytes as if every value were padded.
+    std::vector<std::string> values{"paid", "", "open", std::string(length, 'x')};
+    values.emplace_back(4 * length - values[0].size() - values[2].size(), 'z');
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/char_without_padding", tablet_schema,
+                                          *make_chunk(values, true), 1024);
+    for (size_t v = 0; v + 1 < values.size(); v++) {
+        ASSERT_NO_FATAL_FAILURE(expect_found(segment, values, v));
+    }
+
+    // The padding does not cut a value that is too long for the column: the write still fails. In the second chunk the
+    // long value takes the bytes that the short one lacks: together they take as many as two padded values, and the
+    // writer does not see that a value lacks its padding.
+    const std::vector<std::string> with_longer_value{"paid", std::string(2 * length - 4, 'y')};
+    const std::vector<std::vector<std::string>> too_long{{"paid", std::string(length + 1, 'y')}, with_longer_value};
+    for (size_t i = 0; i < too_long.size(); i++) {
+        SCOPED_TRACE(fmt::format("a value of {} bytes", too_long[i][1].size()));
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fmt::format("{}/char_too_long_{}", kSegmentDir, i)));
+        SegmentWriter writer(std::move(wfile), 0, tablet_schema, SegmentWriterOptions{});
+        ASSERT_OK(writer.init(true));
+        auto st = writer.append_chunk(*make_chunk(too_long[i], false));
+        EXPECT_TRUE(st.is_invalid_argument()) << st;
+    }
+
+    // Without the length check the second chunk is written, and the short value must be padded. The long values take more
+    // bytes than padded ones: the batches of the padding end by their bytes, before they have their rows.
+    config::enable_check_string_lengths = false;
+    segment = write_and_open_segment(_fs, kSegmentDir + "/char_with_longer_value", tablet_schema,
+                                     *make_chunk(with_longer_value, false), 1024);
+    ASSERT_NO_FATAL_FAILURE(expect_found(segment, with_longer_value, 0));
 }
 
 // A `.cols` segment is opened by every scan and never cached, so its footer read has to follow the
