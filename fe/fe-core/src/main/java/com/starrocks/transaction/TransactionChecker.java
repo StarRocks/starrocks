@@ -114,8 +114,9 @@ public class TransactionChecker {
                     if (partition == null) {
                         continue;
                     }
+                    // The commit info names a physical partition, while the replication number is kept per logical one.
                     PartitionChecker partitionChecker = new PartitionChecker(partitionId, partitionCommitInfo.getVersion(),
-                            table.getPartitionInfo().getQuorumNum(partitionId, table.writeQuorum()));
+                            table.getPartitionInfo().getQuorumNum(partition.getParentId(), table.writeQuorum()));
                     List<MaterializedIndex> allIndices =
                             txn.getPartitionLoadedIndexes(tableCommitInfo.getTableId(), partition);
                     for (MaterializedIndex index : allIndices) {
