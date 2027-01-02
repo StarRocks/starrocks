@@ -1,0 +1,94 @@
+-- name: test_prepare_stmt_query_scope_hint
+set @n = 4;
+-- result:
+-- !result
+prepare p_text from select /*+ SET_VAR(sql_select_limit=2) */ generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1;
+-- result:
+-- !result
+execute p_text using @n;
+-- result:
+1
+2
+-- !result
+execute p_text using @n;
+-- result:
+1
+2
+-- !result
+prepare p_quoted from 'select /*+ SET_VAR(sql_select_limit=2) */ generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1';
+-- result:
+-- !result
+execute p_quoted using @n;
+-- result:
+1
+2
+-- !result
+prepare p_no_param from select /*+ SET_VAR(sql_select_limit=2) */ generate_series from table(generate_series(1, 5)) order by 1;
+-- result:
+-- !result
+execute p_no_param;
+-- result:
+1
+2
+-- !result
+prepare p_no_hint from select generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1;
+-- result:
+-- !result
+execute p_no_hint using @n;
+-- result:
+1
+2
+3
+4
+-- !result
+prepare p_mode_text from select /*+ SET_VAR(sql_mode=0) */ generate_series, count(*) from table(generate_series(1, 1));
+-- result:
+-- !result
+execute p_mode_text;
+-- result:
+1	1
+-- !result
+create table t (k int) duplicate key (k) distributed by hash(k) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t values (1), (2);
+-- result:
+-- !result
+prepare p_variable_text from select /*+ SET_USER_VARIABLE(@p = (select count(*) from t)) */ @p, count(*) from t where k < @p;
+-- result:
+-- !result
+prepare p_variable_quoted from 'select /*+ SET_USER_VARIABLE(@p = (select count(*) from t)) */ @p, count(*) from t where k < @p';
+-- result:
+-- !result
+execute p_variable_text;
+-- result:
+2	1
+-- !result
+execute p_variable_quoted;
+-- result:
+2	1
+-- !result
+insert into t values (3);
+-- result:
+-- !result
+execute p_variable_text;
+-- result:
+3	2
+-- !result
+execute p_variable_quoted;
+-- result:
+3	2
+-- !result
+select @p;
+-- result:
+None
+-- !result
+CLEANUP {
+    deallocate prepare p_text;
+    deallocate prepare p_quoted;
+    deallocate prepare p_no_param;
+    deallocate prepare p_no_hint;
+    deallocate prepare p_mode_text;
+    deallocate prepare p_variable_text;
+    deallocate prepare p_variable_quoted;
+} END CLEANUP
