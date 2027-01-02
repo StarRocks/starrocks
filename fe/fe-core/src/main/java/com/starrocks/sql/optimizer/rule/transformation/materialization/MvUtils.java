@@ -1358,24 +1358,30 @@ public class MvUtils {
                         .entrySet()
                         .stream()
                         .collect(Collectors.toMap(e -> (ColumnRefOperator) e.getValue(), e -> e.getKey()));
-                if (inlineViewOp.getProjection() != null) {
-                    // if inline view's projection is not null, also need to rewrite inline view's projection
-                    reverseColumnRefMap = Utils.mergeWithProject(reverseColumnRefMap, inlineViewOp.getProjection());
-                }
                 ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(reverseColumnRefMap);
 
                 Operator.Builder builder = OperatorBuilderFactory.build(inlineViewOp);
                 builder.withOperator(inlineViewOp);
+                Projection inlineProjection = inlineViewOp.getProjection();
+                if (inlineProjection != null) {
+                    builder.setProjection(null);
+                }
+                OptExpression newInlineViewPlan = OptExpression.create(builder.build(), inlineViewPlan.getInputs());
+                if (inlineProjection != null) {
+                    newInlineViewPlan = OptExpression.create(
+                            new LogicalProjectOperator(inlineProjection.getColumnRefMap()), newInlineViewPlan);
+                }
                 if (viewScanOperator.getPredicate() != null) {
-                    // If viewScanOperator contains predicate, we need to rewrite them, otherwise predicate will be
-                    // lost. The root of the inlined plan may carry a predicate of its own (the view's WHERE or
-                    // HAVING), and both have to hold.
+                    // Keep the view predicate as a Filter between the view's output and the caller's projection.
+                    // Existing pushdown and pruning rules then preserve its dependencies for any inline root.
+                    // The root of the inlined plan keeps any predicate of its own (the view's WHERE or HAVING),
+                    // so both hold.
                     ScalarOperator rewrittenPredicate = rewriter.rewrite(viewScanOperator.getPredicate());
-                    builder.setPredicate(Utils.compoundAnd(inlineViewOp.getPredicate(), rewrittenPredicate));
+                    newInlineViewPlan = OptExpression.create(
+                            new LogicalFilterOperator(rewrittenPredicate), newInlineViewPlan);
                 }
                 // rewrite projection
                 if (viewScanOperator.getProjection() != null) {
-                    // merge inline view's projection with view scan's projection
                     Map<ColumnRefOperator, ScalarOperator> newColumnRefMap = Maps.newHashMap();
                     viewScanOperator
                             .getProjection().getColumnRefMap()
@@ -1383,11 +1389,15 @@ public class MvUtils {
                             .stream()
                             .map(e -> Maps.immutableEntry(e.getKey(), rewriter.rewrite(e.getValue())))
                             .forEach(e -> newColumnRefMap.put(e.getKey(), e.getValue()));
-                    builder.setProjection(new Projection(newColumnRefMap));
+                    newInlineViewPlan = OptExpression.create(
+                            new LogicalProjectOperator(newColumnRefMap), newInlineViewPlan);
                 }
-                Operator newInlineViewPlanOp = builder.build();
-                parent.setChild(index, OptExpression.create(newInlineViewPlanOp, inlineViewPlan.getInputs()));
+                // The cloned plan has no logical property, and deriving from an ancestor that already has one
+                // stops there, so derive it before attaching.
+                deriveLogicalProperty(newInlineViewPlan);
+                parent.setChild(index, newInlineViewPlan);
             } else {
+                deriveLogicalProperty(inlineViewPlan);
                 parent.setChild(index, inlineViewPlan);
             }
             return;
