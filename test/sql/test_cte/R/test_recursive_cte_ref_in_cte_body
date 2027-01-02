@@ -1,0 +1,46 @@
+-- name: test_recursive_cte_ref_in_cte_body
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+with recursive r(n) as (select 1 union all select n + 1 from r where n < 3),
+     s as (select n from r)
+select /*+ SET_VAR(enable_recursive_cte=true)*/ s.n from s join s as s2 on s.n = s2.n order by s.n;
+-- result:
+1
+2
+3
+-- !result
+with recursive r(n) as (select 1 union all select n + 1 from r where n < 3),
+     q(m) as (
+         with w as (select n from r)
+         select n from w
+         union all
+         select m + 1 from q where m < 3
+     )
+select /*+ SET_VAR(enable_recursive_cte=true)*/ * from q order by m;
+-- result:
+1
+2
+2
+3
+3
+3
+-- !result
+with recursive r(n) as (select 1 union all select n + 1 from r where n < 3),
+     s as (select n from r),
+     q(m) as (select n from s union all select m + 1 from q where m < 3)
+select /*+ SET_VAR(enable_recursive_cte=true)*/ * from q order by m;
+-- result:
+1
+2
+2
+3
+3
+3
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result
