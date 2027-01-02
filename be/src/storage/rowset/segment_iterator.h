@@ -50,7 +50,13 @@ StatusOr<ChunkIteratorPtr> new_reusable_segment_iterator(const std::shared_ptr<S
 // other iterator.
 void flush_segment_iterator_io_stats(ChunkIterator* iter);
 StatusOr<SparseRange<>> get_prepared_pruned_row_ranges(const std::shared_ptr<Segment>& segment, const Schema& schema,
+<<<<<<< HEAD
                                                        const SegmentReadOptions& options);
+=======
+                                                       const SegmentReadOptions& options,
+                                                       std::shared_ptr<const PredicateCacheIndexProof>* proof = nullptr,
+                                                       bool* bm25_match_filtered = nullptr);
+>>>>>>> approved-change
 
 // Build a block-aligned rowid range from key-space SeekRanges. The segment's
 // short-key index must be loaded before calling this when |ranges| is non-empty.

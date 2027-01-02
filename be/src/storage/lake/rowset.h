@@ -56,6 +56,11 @@ struct PreparedSegmentReadState {
     // The seed folds every page filter (zonemap, bloom filter) into pruned_scan_range, so reusing
     // children apply it directly without re-running any page filter.
     SparseRangePtr pruned_scan_range;
+<<<<<<< HEAD
+=======
+    std::shared_ptr<const PredicateCacheIndexProof> predicate_cache_index_proof;
+    bool bm25_match_filtered = false;
+>>>>>>> approved-change
     std::atomic<bool> pruned_scan_range_cache_disabled{false};
     std::atomic<bool> pruned_scan_range_ready{false};
 
@@ -64,14 +69,28 @@ struct PreparedSegmentReadState {
                pruned_scan_range_ready.load(std::memory_order_acquire) && pruned_scan_range != nullptr;
     }
 
+<<<<<<< HEAD
     void publish_pruned_scan_range(SparseRangePtr range) {
         pruned_scan_range = std::move(range);
+=======
+    void publish_pruned_scan_range(SparseRangePtr range,
+                                   std::shared_ptr<const PredicateCacheIndexProof> proof = nullptr,
+                                   bool match_filtered = false) {
+        pruned_scan_range = std::move(range);
+        predicate_cache_index_proof = std::move(proof);
+        bm25_match_filtered = match_filtered;
+>>>>>>> approved-change
         pruned_scan_range_ready.store(true, std::memory_order_release);
     }
 
     void clear_pruned_scan_range() {
         pruned_scan_range_ready.store(false, std::memory_order_release);
         pruned_scan_range.reset();
+<<<<<<< HEAD
+=======
+        bm25_match_filtered = false;
+        predicate_cache_index_proof.reset();
+>>>>>>> approved-change
     }
 
     void disable_pruned_scan_range_cache() {

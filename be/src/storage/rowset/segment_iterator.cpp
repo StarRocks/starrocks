@@ -161,7 +161,18 @@ public:
         return _seek_range_to_rowid_range(range);
     }
 
+<<<<<<< HEAD
     StatusOr<SparseRange<>> prepared_pruned_row_ranges() { return _get_prepared_pruned_row_ranges(); }
+=======
+    StatusOr<SparseRange<>> prepared_pruned_row_ranges(std::shared_ptr<const PredicateCacheIndexProof>* proof,
+                                                       bool* bm25_match_filtered) {
+        auto ranges = _get_prepared_pruned_row_ranges(proof);
+        if (bm25_match_filtered != nullptr) {
+            *bm25_match_filtered = ranges.ok() && _bm25_ctx && _bm25_ctx->match_filtered;
+        }
+        return ranges;
+    }
+>>>>>>> approved-change
 
 protected:
     Status do_get_next(Chunk* chunk) override;
@@ -317,8 +328,26 @@ private:
         PredicateLateMaterializationScanStrategy _predicate_late_materialization_scan_strategy;
     };
 
+<<<<<<< HEAD
     Status _init();
     Status _init_internal();
+=======
+    // BM25 relevance-scoring context, only created when a BM25 search option is present. Phase-2:
+    // after the MATCH filter fixes the survivor rowids, ScoreAllScorer fills id2score_map, then the
+    // __bm25_score column is emitted per output chunk.
+    struct BM25Context {
+        std::unordered_map<rowid_t, double> id2score_map;
+        BM25Stats stats;           // tablet-local Phase-1 result (N/avgdl/idf/terms), injected via read opts
+        SlotId score_slot_id = -1; // output slot the synthesized score column fills
+        bool match_filtered = false;
+        int index_column_id = -1;      // column uid whose builtin GIN index carries the freqs
+        std::string score_column_name; // "__bm25_score"
+        int64_t topk = 0;              // LIMIT+OFFSET pushed from the FE; 0 = keep/emit all scored rows
+    };
+
+    Status _init(bool allow_empty_key_range_eof = true);
+    Status _init_internal(bool allow_empty_key_range_eof);
+>>>>>>> approved-change
     Status _init_reused_scan();
     Status _init_scan_range_and_context();
     Status _init_key_scan_range();
@@ -345,6 +374,7 @@ private:
     Status _apply_tablet_range();
     Status _apply_task_range();
     Status _apply_precomputed_scan_range();
+    void _apply_prepared_bm25_match();
     StatusOr<std::optional<Range<>>> _seek_range_to_rowid_range(const SeekRange& range,
                                                                 const SparseRange<>* candidates = nullptr);
 
@@ -1320,6 +1350,16 @@ Status SegmentIterator::_init_reused_scan() {
     if (_vector_index_evaluator) {
         _vector_index_evaluator->reset_for_reuse();
     }
+<<<<<<< HEAD
+=======
+    if (_bm25_ctx) {
+        // Must clear before the reused scan re-scores: ScoreAllScorer/WandScorer accumulate into
+        // id2score_map (and topk-trim over the whole map), so stale entries from the previous split
+        // child would pollute this child's top-k selection.
+        _bm25_ctx->id2score_map.clear();
+        _bm25_ctx->match_filtered = false;
+    }
+>>>>>>> approved-change
     _inverted_index_evaluator.close();
     // Rebuilt from the reuse-time delete predicates by _get_row_ranges_by_zone_map; that population uses
     // map::insert (no overwrite), so a stale entry would make _apply_del_predicate's prune use the old
@@ -2443,6 +2483,9 @@ Status SegmentIterator::_apply_precomputed_scan_range() {
 
     const size_t prev_size = _scan_range.span_size();
     _scan_range &= *_opts.read_state_cache.scan_range;
+    if (_bm25_ctx && _opts.read_state_cache.bm25_match_filtered) {
+        _apply_prepared_bm25_match();
+    }
     _opts.stats->rows_stats_filtered += prev_size - _scan_range.span_size();
     return Status::OK();
 }
@@ -3414,6 +3457,104 @@ StatusOr<size_t> SegmentIterator::_predicate_evaluate_without_late_materialize(v
     return chunk_size;
 }
 
+<<<<<<< HEAD
+=======
+Status SegmentIterator::_apply_bm25_scoring() {
+    if (_bm25_ctx == nullptr || _scan_range.empty()) {
+        return Status::OK();
+    }
+    // The ctor leaves index_column_id at -1 when the BM25 column_id is absent from this segment's schema.
+    // Guard before get_inverted_reader(uint32_t) silently turns -1 into UINT32_MAX and reports a lookup
+    // for the wrong key. (MATCH resolves the same column_id, so a non-empty scan range here means the
+    // column exists; a negative id is an inconsistent state worth surfacing.)
+    if (_bm25_ctx->index_column_id < 0) {
+        return Status::InternalError(fmt::format("BM25 scoring: column_id {} not present in segment {} schema",
+                                                 _opts.bm25_search_option->column_id, _segment->file_name()));
+    }
+    // Open (once, cached) this segment's builtin GIN reader for the index column via its own file
+    // handle. The reader load is shared with the MATCH path through the ColumnReader OnceFlag.
+    auto source = _segment;
+    const auto& path = _opts.bm25_search_option->json_path;
+    if (_opts.is_primary_keys || !path.empty()) {
+        ASSIGN_OR_RETURN(auto updated, _get_dcg_segment(_bm25_ctx->index_column_id));
+        if (updated) {
+            source = std::move(updated);
+        }
+    }
+    ASSIGN_OR_RETURN(auto rfile, source->new_segment_read_file(_opts.lake_io_opts));
+    IndexReadOptions index_opts;
+    index_opts.use_page_cache = !_opts.temporary_data && _opts.use_page_cache && !config::disable_storage_page_cache;
+    index_opts.lake_io_opts = _opts.lake_io_opts;
+    index_opts.read_file = rfile.get();
+    index_opts.stats = _opts.stats;
+    index_opts.segment_rows = _segment->num_rows();
+
+    InvertedReader* raw = nullptr;
+    RETURN_IF_ERROR(source->get_inverted_reader(_bm25_ctx->index_column_id, _opts, index_opts, &raw, path));
+    if (raw == nullptr) {
+        return Status::InternalError(fmt::format("BM25 scoring: column uid {} has no builtin GIN index in segment {}",
+                                                 _bm25_ctx->index_column_id, source->file_name()));
+    }
+    auto* reader = down_cast<BuiltinInvertedReader*>(raw);
+    if (!reader->has_freqs()) {
+        return Status::InternalError(
+                "BM25 scoring requires index_options=DOCS_AND_FREQS but the segment was built with DOCS only");
+    }
+    ASSIGN_OR_RETURN(auto freqs, reader->new_freqs_iterator(index_opts));
+
+    // Expand only this segment's copy. Both physical keys share the IDF of the logical CHAR term.
+    auto& stats = _bm25_ctx->stats;
+    if (stats.terms.size() == 1) {
+        std::string padded;
+        if (auto alternate = reader->alternate_char_term(stats.terms.front(), &padded)) {
+            stats.terms.push_back(alternate->to_string());
+            stats.idf.push_back(stats.idf.front());
+        }
+    }
+    std::vector<Slice> term_slices(stats.terms.begin(), stats.terms.end());
+    std::vector<int64_t> ordinals;
+    RETURN_IF_ERROR(reader->lookup_term_ordinals(index_opts, term_slices, &ordinals));
+
+    // _scan_range already excludes deleted rows: for a top-k pushdown _apply_del_predicate folded the delete
+    // survivors in before _rewrite_predicates (so WAND ranks live rows only and the LIMIT holds real
+    // survivors), and PK delete vectors were applied earlier. A score-all query (topk == 0) does not narrow,
+    // so it needs no pre-apply -- the read loop's per-chunk filter still removes deleted rows.
+    roaring::Roaring candidates = range2roaring(_scan_range);
+    // A residual predicate could discard a top-k row after scoring and leave the result short.
+    const bool topk_pushdown = _bm25_ctx->topk > 0 && _opts.enable_gin_filter && !_opts.has_predicate_above_iterator &&
+                               _expr_pred_tree.empty() && _non_expr_pred_tree.empty() &&
+                               (path.empty() || _bm25_ctx->match_filtered);
+
+    // Pushdown on: block-max WAND skips rows that cannot enter this segment's top-k. Otherwise (score-all --
+    // no pushed limit or residual filtering): plain TAAT scorer over every matched row.
+    // Both are BM25Scorer::run() and return identical scores.
+    std::unique_ptr<BM25Scorer> scorer;
+    if (topk_pushdown) {
+        // shared_threshold lets each segment seed its WAND pruning bound from earlier segments' k-th best
+        // (one atomic per tablet, created in Phase-1); null falls back to per-segment pruning.
+        scorer = std::make_unique<WandScorer>(_bm25_ctx->stats, freqs.get(), index_opts, std::move(ordinals),
+                                              &candidates, _bm25_ctx->topk, _bm25_ctx->stats.shared_threshold.get());
+    } else {
+        // Leave the limit to the coordinator after any residual filtering.
+        scorer = std::make_unique<ScoreAllScorer>(_bm25_ctx->stats, freqs.get(), index_opts, std::move(ordinals),
+                                                  &candidates, /*topk=*/0);
+    }
+    RETURN_IF_ERROR(scorer->run(&_bm25_ctx->id2score_map));
+
+    // Top-k pushdown: the scorer kept only this segment's top-k rows by score, so narrow _scan_range to
+    // those rows -- the scan reads/emits only the top-k, not every matched row (the coordinator TopN still
+    // merges across segments). candidates came from the delete-narrowed _scan_range, so all are live.
+    if (topk_pushdown) {
+        roaring::Roaring topk_ids;
+        for (const auto& kv : _bm25_ctx->id2score_map) {
+            topk_ids.add(kv.first);
+        }
+        _scan_range = _scan_range.intersection(roaring2range(topk_ids));
+    }
+    return Status::OK();
+}
+
+>>>>>>> approved-change
 Status SegmentIterator::_switch_context(ScanContext* to) {
     const bool rebuild_prefetch_window = _context != nullptr && _prefetch_window != nullptr;
     if (_context != nullptr) {
@@ -4224,6 +4365,24 @@ Status SegmentIterator::_encode_to_global_id(ScanContext* ctx) {
     return Status::OK();
 }
 
+static bool is_bm25_match_predicate(const ColumnPredicate* pred) {
+    return !pred->is_index_filter_only() && pred->type() == PredicateType::kExpr &&
+           down_cast<const ColumnExprPredicate*>(pred)->is_match_expr();
+}
+
+void SegmentIterator::_apply_prepared_bm25_match() {
+    // BM25 Top-K has a single MATCH. The seed consumed it on its own tree, but the child got the original tree.
+    for (const auto& [cid, preds] : _opts.pred_tree.get_immediate_column_predicate_map()) {
+        for (const auto* pred : preds) {
+            if (is_bm25_match_predicate(pred)) {
+                InvertedIndexEvaluator::erase_column_predicates(_opts.pred_tree, {pred});
+                _bm25_ctx->match_filtered = true;
+                return;
+            }
+        }
+    }
+}
+
 // Prefer the new double field (which can carry sub-1% values such as 0.5); fall back to the legacy
 // integer field for backward compatibility with an old FE that does not set probability_percent_v2.
 static double sample_probability_percent(const TTableSampleOptions& opts) {
@@ -4495,7 +4654,28 @@ Status SegmentIterator::_apply_inverted_index() {
 
     SCOPED_RAW_TIMER(&_opts.stats->gin_index_filter_ns);
     const size_t input_rows = _scan_range.span_size();
+<<<<<<< HEAD
     RETURN_IF_ERROR(_inverted_index_evaluator.evaluate(_scan_range, _opts.pred_tree));
+=======
+    RETURN_IF_ERROR(_inverted_index_evaluator.evaluate(
+            _scan_range, _opts.pred_tree,
+            [this, &tablet_schema](const ColumnPredicate& pred, const Status& result, bool exact) -> Status {
+                if (result.ok()) {
+                    if (exact && _bm25_ctx && _bm25_ctx->topk > 0 && is_bm25_match_predicate(&pred)) {
+                        _bm25_ctx->match_filtered = true;
+                    }
+                } else if (!result.is_not_supported()) {
+                    const auto& column = tablet_schema->column(pred.column_id());
+                    if (column.is_extended()) {
+                        const auto root_cid = tablet_schema->field_index(storage_column_uid(column));
+                        if (root_cid >= 0 && tablet_schema->column(root_cid).type() == TYPE_JSON) {
+                            return result;
+                        }
+                    }
+                }
+                return Status::OK();
+            }));
+>>>>>>> approved-change
     _opts.stats->rows_gin_filtered += input_rows - _scan_range.span_size();
     return Status::OK();
 }
@@ -4876,13 +5056,23 @@ StatusOr<ChunkIteratorPtr> new_reusable_segment_iterator(const std::shared_ptr<S
 }
 
 StatusOr<SparseRange<>> get_prepared_pruned_row_ranges(const std::shared_ptr<Segment>& segment, const Schema& schema,
+<<<<<<< HEAD
                                                        const SegmentReadOptions& options) {
+=======
+                                                       const SegmentReadOptions& options,
+                                                       std::shared_ptr<const PredicateCacheIndexProof>* proof,
+                                                       bool* bm25_match_filtered) {
+>>>>>>> approved-change
     Schema iterator_schema = schema;
     if (!options.pred_tree.empty() && options.pred_tree.num_columns() < schema.num_fields()) {
         iterator_schema = reorder_schema(schema, options.pred_tree);
     }
     SegmentIterator iter(segment, std::move(iterator_schema), options);
+<<<<<<< HEAD
     auto ranges = iter.prepared_pruned_row_ranges();
+=======
+    auto ranges = iter.prepared_pruned_row_ranges(proof, bm25_match_filtered);
+>>>>>>> approved-change
     // Closing adds what the index reads fetched through the column files to options.stats.
     iter.close();
     return ranges;

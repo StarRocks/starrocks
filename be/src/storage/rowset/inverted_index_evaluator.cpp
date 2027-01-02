@@ -33,9 +33,8 @@
 
 namespace starrocks {
 
-namespace {
-
-void erase_column_predicates(PredicateTree& pred_tree, const std::unordered_set<const ColumnPredicate*>& erased_preds) {
+void InvertedIndexEvaluator::erase_column_predicates(PredicateTree& pred_tree,
+                                                     const std::unordered_set<const ColumnPredicate*>& erased_preds) {
     PredicateAndNode new_root;
     PredicateAndNode useless_root;
     pred_tree.release_root().partition_move(
@@ -48,8 +47,6 @@ void erase_column_predicates(PredicateTree& pred_tree, const std::unordered_set<
             &new_root, &useless_root);
     pred_tree = PredicateTree::create(std::move(new_root));
 }
-
-} // namespace
 
 void InvertedIndexEvaluator::close() {
     for (auto* iter : _iterators) {
