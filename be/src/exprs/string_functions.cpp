@@ -47,6 +47,7 @@
 #include "base/crypto/sm3.h"
 #include "base/string/string_search.hpp"
 #include "base/string/utf8.h"
+#include "base/string/utf8_check.h"
 #include "base/string/utf8_encoding.h"
 #include "base/types/int128.h"
 #include "column/array_column.h"
@@ -3559,16 +3560,92 @@ Status StringFunctions::hs_compile_and_alloc_scratch(const std::string& pattern,
     return Status::OK();
 }
 
+// If `pattern` is `^R.*$`, return `^R`, otherwise nullopt.
+//
+// On valid UTF-8, `^R.*$` matches the whole string if `^R` matches, and nothing otherwise: dot_nl is on, so `.*` accepts
+// whatever follows `R`. So there is no need to run the regex automaton over the tail. This function only reads the text
+// of a pattern that RE2 has already accepted, and gives up on everything that could change the meaning of the leading
+// `^` or of the trailing `.*$`.
+static std::optional<std::string> strip_match_all_tail(const std::string& pattern) {
+    std::string_view prefix = pattern;
+    if (!prefix.starts_with('^') || !prefix.ends_with(".*$")) {
+        return std::nullopt;
+    }
+    prefix.remove_suffix(3);
+    // A quantifier on the anchor, such as `^*`, makes it optional.
+    if (prefix.size() > 1 && std::string_view("*+?{").find(prefix[1]) != std::string_view::npos) {
+        return std::nullopt;
+    }
+
+    int depth = 0;
+    for (size_t i = 1; i < prefix.size(); ++i) {
+        const std::string_view rest = prefix.substr(i);
+        switch (prefix[i]) {
+        case '\\':
+            // `\.*$` ends with a literal dot, `\Q` quotes what follows it, and `\C` can stop inside a character.
+            if (++i == prefix.size() || prefix[i] == 'Q' || prefix[i] == 'C') {
+                return std::nullopt;
+            }
+            break;
+        case '[':
+            // Skip the character class. A `]` in the first position is an ordinary member.
+            i += rest.starts_with("[^") ? 2 : 1;
+            for (bool first = true; i < prefix.size() && (first || prefix[i] != ']'); first = false, ++i) {
+                if (prefix[i] == '\\') {
+                    ++i;
+                } else if (prefix[i] == '[') {
+                    return std::nullopt; // maybe a nested class such as `[:alpha:]`
+                }
+            }
+            break;
+        case '(':
+            // The other `(?` groups change flags, for example `(?m)` makes `$` match before a newline.
+            if (rest.starts_with("(?") && !rest.starts_with("(?:") && !rest.starts_with("(?P<")) {
+                return std::nullopt;
+            }
+            ++depth;
+            break;
+        case ')':
+            --depth;
+            break;
+        case '|':
+            // `^a|b.*$` means `(^a)|(b.*$)`.
+            if (depth == 0) {
+                return std::nullopt;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return std::string(prefix);
+}
+
+// The prefix must be matched leftmost-first even though regexp_replace uses leftmost-longest. All matches of `^R.*$`
+// have the same length, so RE2 takes the captures of the first alternative that leads to a match. Leftmost-longest on
+// `^R` alone would prefer the alternative with the longest `R` instead.
+static re2::RE2::Options prefix_regex_options(const re2::RE2::Options& options) {
+    re2::RE2::Options prefix_options = options;
+    prefix_options.set_longest_match(false);
+    return prefix_options;
+}
+
 // Return the current worker thread's compiled RE2 for the (constant) pattern in `state`,
 // compiling it on first use per (FunctionContext, worker). Each worker matches on its own RE2
 // instance to avoid contention on RE2's internal DFA cache_mutex. Called once per chunk.
-static re2::RE2* get_thread_local_regex(FunctionContext* context, StringFunctionsState* state) {
-    auto* ts = context->get_or_create_thread_state<StringRe2ThreadState>([&]() {
+static StringRe2ThreadState* get_regex_thread_state(FunctionContext* context, StringFunctionsState* state) {
+    return context->get_or_create_thread_state<StringRe2ThreadState>([&]() {
         auto s = std::make_unique<StringRe2ThreadState>();
         s->re2 = std::make_unique<re2::RE2>(state->pattern, *state->options);
+        if (state->prefix_pattern.has_value()) {
+            s->prefix_re2 = std::make_unique<re2::RE2>(*state->prefix_pattern, prefix_regex_options(*state->options));
+        }
         return s;
     });
-    return ts->re2.get();
+}
+
+static re2::RE2* get_thread_local_regex(FunctionContext* context, StringFunctionsState* state) {
+    return get_regex_thread_state(context, state)->re2.get();
 }
 
 Status StringFunctions::regexp_extract_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
@@ -3654,6 +3731,16 @@ Status StringFunctions::regexp_replace_prepare(FunctionContext* context, Functio
         const auto rpl_column = context->get_constant_column(2);
         const auto rpl_slice = ColumnHelper::get_const_value<TYPE_VARCHAR>(rpl_column);
         state->opt_const_rpl = rpl_slice.to_string();
+
+        // RE2 leaves the string unchanged if the replacement is invalid, keep that case on the ordinary path.
+        std::string error;
+        if (!state->use_hyperscan && state->regex->CheckRewriteString(*state->opt_const_rpl, &error)) {
+            state->prefix_pattern = strip_match_all_tail(pattern_str);
+            if (state->prefix_pattern.has_value() &&
+                !re2::RE2(*state->prefix_pattern, prefix_regex_options(*state->options)).ok()) {
+                state->prefix_pattern.reset();
+            }
+        }
     }
     return Status::OK();
 }
@@ -4058,6 +4145,42 @@ static ColumnPtr regexp_replace_const_pattern_and_rpl(re2::RE2* const_re, const 
     return result.build(ColumnHelper::is_all_const(columns));
 }
 
+// Same result as regexp_replace_const_pattern_and_rpl<false>(full_re, ...), where `prefix_re` is `full_re` without its
+// trailing `.*$`, see strip_match_all_tail().
+static ColumnPtr regexp_replace_by_prefix(const re2::RE2& full_re, const re2::RE2& prefix_re, const Columns& columns,
+                                          const std::string& rpl) {
+    auto str_viewer = ColumnViewer<TYPE_VARCHAR>(columns[0]);
+    const int num_groups = 1 + re2::RE2::MaxSubmatch(rpl);
+    std::vector<re2::StringPiece> groups(num_groups);
+    auto size = columns[0]->size();
+    ColumnBuilder<TYPE_VARCHAR> result(size);
+    std::string result_str;
+    for (size_t row = 0; row < size; ++row) {
+        if (str_viewer.is_null(row)) {
+            result.append_null();
+            continue;
+        }
+
+        const Slice value = str_viewer.value(row);
+        const re2::StringPiece str(value.get_data(), value.get_size());
+        result_str.clear();
+        if (UNLIKELY(!validate_utf8(str.data(), str.size()))) {
+            // `.` does not match invalid UTF-8, so the tail matters.
+            result_str.assign(str.data(), str.size());
+            re2::RE2::Replace(&result_str, full_re, rpl);
+        } else if (prefix_re.Match(str, 0, str.size(), re2::RE2::ANCHOR_START, groups.data(), num_groups)) {
+            groups[0] = str; // the full pattern matches the whole string
+            prefix_re.Rewrite(&result_str, rpl, groups.data(), num_groups);
+        } else {
+            result.append(value);
+            continue;
+        }
+        result.append(Slice(result_str));
+    }
+
+    return result.build(ColumnHelper::is_all_const(columns));
+}
+
 template <bool global_mode>
 static ColumnPtr regexp_replace_const(re2::RE2* const_re, const Columns& columns) {
     auto str_viewer = ColumnViewer<TYPE_VARCHAR>(columns[0]);
@@ -4325,9 +4448,13 @@ StatusOr<ColumnPtr> StringFunctions::regexp_replace(FunctionContext* context, co
                 return regexp_replace_use_hyperscan(state, columns);
             }
         } else {
-            re2::RE2* const_re = get_thread_local_regex(context, state);
+            auto* thread_state = get_regex_thread_state(context, state);
+            re2::RE2* const_re = thread_state->re2.get();
             if (state->opt_const_rpl.has_value()) {
-                if (state->global_mode) {
+                if (thread_state->prefix_re2 != nullptr) {
+                    return regexp_replace_by_prefix(*const_re, *thread_state->prefix_re2, columns,
+                                                    state->opt_const_rpl.value());
+                } else if (state->global_mode) {
                     return regexp_replace_const_pattern_and_rpl<true>(const_re, columns, state->opt_const_rpl.value());
                 } else {
                     return regexp_replace_const_pattern_and_rpl<false>(const_re, columns, state->opt_const_rpl.value());
