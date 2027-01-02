@@ -76,11 +76,7 @@ import com.starrocks.sql.optimizer.rule.transformation.PushDownJoinOnExpressionT
 import com.starrocks.sql.optimizer.rule.transformation.PushDownLimitRankingWindowRule;
 import com.starrocks.sql.optimizer.rule.transformation.PushDownPredicateRankingWindowRule;
 import com.starrocks.sql.optimizer.rule.transformation.PushDownProjectLimitRule;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.optimizer.rule.transformation.PushDownProjectToCTEAnchorRule;
-import com.starrocks.sql.optimizer.rule.transformation.PushDownTopNBelowAIProjectRule;
->>>>>>> 118a08c ([BugFix] Push a project below a CTE anchor before merging it into its child (#88912))
 import com.starrocks.sql.optimizer.rule.transformation.PushDownTopNBelowOuterJoinRule;
 import com.starrocks.sql.optimizer.rule.transformation.PushDownTopNBelowUnionRule;
 import com.starrocks.sql.optimizer.rule.transformation.PushLimitAndFilterToCTEProduceRule;
