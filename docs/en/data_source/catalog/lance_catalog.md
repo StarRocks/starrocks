@@ -71,7 +71,7 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 ## Query behavior and limits
 
 - Place multiple Lance datasets in the warehouse to query them with joins, aggregations, filters, and projections. Schemas are read when resolving tables, rather than maintained in catalog properties.
-- Each table scan uses one range covering every dataset fragment. Fragment-level parallel scans and predicate pushdown into Lance are not implemented. StarRocks evaluates SQL predicates on the decoded rows.
+- Each table scan uses one range covering every dataset fragment.
 - Column pruning reads the projected columns and columns required by predicates. `COUNT(*)` retains a scalar column when available.
 - Arrow large strings and large binary values are supported. Their types are inferred from the dataset schema. Unsigned integers widen without overflow: `uint8` → `SMALLINT`, `uint16` → `INT`, `uint32` → `BIGINT`, and `uint64` → `DECIMAL(20,0)`.
 - With `enable_decimal_v3=false`, decimal schemas must fit DecimalV2: at most 18 integer digits and 9 fractional digits. Larger schemas, including `uint64`, are rejected before scanning; use DecimalV3 to preserve their full range.
@@ -79,6 +79,14 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 - The catalog is read-only. Local file URIs must be accessible at the same path on the FE and the BE selected for the scan.
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
+
+### Predicate pushdown
+
+For a pinned dataset version, StarRocks can ask Lance to filter rows before decoding them. For example, in `WHERE id > 10 AND label LIKE 'a%'`, Lance can apply `id > 10` when `id` is an `INT`. StarRocks checks both conditions on the returned rows before applying `LIMIT`.
+
+Eligible predicates include `IS NULL` and `IS NOT NULL` on top-level scalar columns, comparisons with Boolean or integer constants of the same type, and `IN` or `NOT IN` lists of up to 256 such constants. To accommodate widened unsigned fields, literals for `SMALLINT`, `INT`, and `BIGINT` must fall within 0–255, 0–65535, and 0–4294967295, respectively. Other expressions, including string comparisons, stay in StarRocks.
+
+`EXPLAIN VERBOSE` shows `LANCE FILTER: requested` when the FE sends a filter. Native filtering requires StarRocksLance 0.1.4. With 0.1.2, the BE evaluates the full predicate after decoding.
 
 ## Deployment
 

@@ -21,10 +21,13 @@
 
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
+#include "column/column_helper.h"
 #include "column/fixed_length_column.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/query/fragment_runtime_state.h"
 #include "connector/lance/lance_native_reader.h"
+#include "exprs/expr_context.h"
+#include "exprs/literal.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors_ext.h"
 #include "runtime/runtime_state.h"
@@ -35,11 +38,12 @@ namespace starrocks::connector {
 class StubLanceScanner final : public LanceNativeReader {
 public:
     explicit StubLanceScanner(int* close_count) : _close_count(close_count) {}
-    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri,
-                const TCloudConfiguration& cloud) override {
+    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri, const TCloudConfiguration& cloud,
+                std::string_view filter) override {
         this->tuple = tuple;
         this->uri = uri;
         this->cloud = cloud;
+        this->filter = filter;
         return open_status;
     }
     Status get_next(RuntimeState*, ChunkPtr* chunk) override {
@@ -53,6 +57,7 @@ public:
     void close() override { ++*_close_count; }
     const TupleDescriptor* tuple = nullptr;
     std::string uri;
+    std::string filter;
     TCloudConfiguration cloud;
     Status open_status;
     Status read_status;
@@ -143,6 +148,7 @@ TEST_F(LanceConnectorTest, ProviderAndFullDatasetScan) {
     source->close(_state.get());
     ASSERT_OK(source->open(_state.get()));
     EXPECT_EQ("abfss://data@account.dfs.core.windows.net/rows.lance", _scanner->uri);
+    EXPECT_TRUE(_scanner->filter.empty());
     EXPECT_EQ(TCloudType::DEFAULT, _scanner->cloud.cloud_type);
     EXPECT_EQ(_tuple, _scanner->tuple);
     EXPECT_EQ(0, source->num_rows_read());
@@ -165,6 +171,26 @@ TEST_F(LanceConnectorTest, ProviderAndFullDatasetScan) {
     source->close(_state.get());
     source->close(_state.get());
     EXPECT_EQ(1, _close_count);
+}
+
+TEST_F(LanceConnectorTest, ReaderFilterDoesNotReplaceResidualEvaluation) {
+    _plan.hdfs_scan_node.__set_lance_filter("`id` > 10");
+    LanceDataSourceProvider provider(nullptr, _plan);
+    auto source = provider.create_data_source(_range);
+    VectorizedLiteral reject(ColumnHelper::create_const_column<TYPE_BOOLEAN>(false, 1), TypeDescriptor(TYPE_BOOLEAN));
+    ExprContext residual(&reject);
+    ASSERT_OK(residual.prepare(_state.get()));
+    ASSERT_OK(residual.open(_state.get()));
+    source->set_predicates({&residual});
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_EQ("`id` > 10", _scanner->filter);
+    ChunkPtr chunk;
+    ASSERT_OK(source->get_next(_state.get(), &chunk));
+    EXPECT_EQ(0, chunk->num_rows());
+    EXPECT_EQ(1, source->raw_rows_read());
+    EXPECT_EQ(0, source->num_rows_read());
+    source->close(_state.get());
+    residual.close(_state.get());
 }
 
 TEST_F(LanceConnectorTest, ForwardsCatalogCloudProperties) {
@@ -767,6 +793,38 @@ TEST_F(LanceConnectorTest, ReadsNativeDatasetAcrossEveryFragment) {
     EXPECT_EQ((std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6}), ids);
     EXPECT_EQ(7, source->raw_rows_read());
     EXPECT_EQ(7, source->num_rows_read());
+}
+
+TEST_F(LanceConnectorTest, NativeReaderAppliesFilterWhenSupported) {
+    TTableDescriptor table;
+    table.__set_id(7);
+    table.__set_tableType(TTableType::LANCE_TABLE);
+    TLanceTable lance;
+    lance.__set_lance_dataset_uri(LANCE_TEST_DATASET);
+    lance.__set_lance_dataset_version(1);
+    table.__set_lanceTable(lance);
+    _tuple->set_table_desc(_state->obj_pool()->add(new LanceTableDescriptor(table)));
+    TCloudConfiguration cloud;
+    cloud.__set_cloud_type(TCloudType::DEFAULT);
+    LanceNativeReader reader;
+    ASSERT_OK(reader.open(_state.get(), _tuple, LANCE_TEST_DATASET, cloud, "`id` IN (1, 5)"));
+    std::vector<int32_t> ids;
+    while (true) {
+        ChunkPtr chunk;
+        auto status = reader.get_next(_state.get(), &chunk);
+        if (status.is_end_of_file()) break;
+        ASSERT_OK(status);
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            ids.push_back(chunk->get_column_by_index(0)->get(i).get_int32());
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+    EXPECT_EQ((std::vector<int32_t>{1, 5}), ids);
+#else
+    // The older ABI returns the entire dataset for StarRocks to filter.
+    EXPECT_EQ((std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6}), ids);
+#endif
 }
 
 TEST_F(LanceConnectorTest, NativeReaderUsesDescriptorVersionWithoutLatestFallback) {
