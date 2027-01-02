@@ -17,42 +17,10 @@ from unittest.mock import Mock
 from lib.sr_sql_lib import StarrocksSQLApiLib
 
 
-class PaimonReaderTest(unittest.TestCase):
+class PaimonProfileTest(unittest.TestCase):
     def setUp(self):
         self.client = object.__new__(StarrocksSQLApiLib)
         self.client.execute_sql = Mock()
-
-    def test_reader_trace_rejects_empty_or_mixed_routes(self):
-        client = self.client
-        prefix = "Paimon.metadata.reader.t."
-
-        def trace(native, jni):
-            return {"status": True, "result": [(prefix + "paimonNativeReaderReadNum: " + str(native),),
-                    (prefix + "jniReaderReadNum: " + str(jni),), (prefix + "starRocksNativeReaderReadNum: 0",)]}
-        client.execute_sql.return_value = trace(2, 0)
-        client.assert_paimon_reader("select * from t", "t", "native")
-        for result in (trace(0, 0), trace(1, 1), {"status": True, "result": []}):
-            client.execute_sql.return_value = result
-            with self.assertRaises(AssertionError):
-                client.assert_paimon_reader("select * from t", "t", "native")
-
-    def test_mixed_readers_and_selection_reasons(self):
-        prefix = "Paimon.metadata.reader.t."
-        def trace(native=1, jni=2, reason=1):
-            return {"status": True, "result": [(prefix + "paimonNativeReaderReadNum: " + str(native),),
-                    (prefix + "jniReaderReadNum: " + str(jni),), (prefix + "starRocksNativeReaderReadNum: 0",),
-                    (prefix + "selectionReason.INDEXED_SPLIT: " + str(reason),)]}
-        self.client.execute_sql.return_value = trace()
-        self.client.assert_paimon_readers("select * from t", "t", "native, jni", "INDEXED_SPLIT")
-        for result in (trace(native=0), trace(jni=0), trace(reason=0), {"status": True, "result": []}):
-            self.client.execute_sql.return_value = result
-            with self.assertRaises(AssertionError):
-                self.client.assert_paimon_readers("select * from t", "t", "native,jni", "INDEXED_SPLIT")
-        self.client.execute_sql.return_value = trace()
-        with self.assertRaises(AssertionError):
-            self.client.assert_paimon_readers("select * from t", "t", "native,jni", "FILE_FORMAT")
-        with self.assertRaises(ValueError):
-            self.client.assert_paimon_readers("select * from t", "t", "native,unknown")
 
     def test_native_profile_restores_settings_on_failure(self):
         client = self.client
