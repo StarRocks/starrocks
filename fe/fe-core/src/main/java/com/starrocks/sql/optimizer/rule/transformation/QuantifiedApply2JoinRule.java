@@ -89,7 +89,12 @@ public class QuantifiedApply2JoinRule extends TransformationRule {
         // IN to SEMI-JOIN
         // NOT IN to ANTI-JOIN or NULL_AWARE_LEFT_ANTI_JOIN
         OptExpression joinExpression;
-        if (isNotIn) {
+        if (isNotIn && context.getSessionVariable().isEnableNotInSubqueryIgnoreNull()) {
+            // NULL is not equal to anything, like in NOT EXISTS
+            joinExpression = new OptExpression(new LogicalJoinOperator(JoinOperator.LEFT_ANTI_JOIN,
+                    Utils.compoundAnd(simplifiedPredicate,
+                            Utils.compoundAnd(apply.getCorrelationConjuncts(), apply.getPredicate()))));
+        } else if (isNotIn) {
             //@TODO: if will can filter null, use left-anti-join
             List<ScalarOperator> correlatedConjuncts = Utils.extractConjuncts(apply.getCorrelationConjuncts());
             correlatedConjuncts.forEach(conjunct -> conjunct.setCorrelated(true));

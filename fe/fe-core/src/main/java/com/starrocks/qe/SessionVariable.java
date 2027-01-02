@@ -1321,6 +1321,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String SEMI_JOIN_DEDUPLICATE_MODE = "semi_join_deduplicat_mode";
     public static final String ENABLE_INNER_JOIN_TO_SEMI = "enable_inner_join_to_semi";
+    public static final String ENABLE_NOT_IN_SUBQUERY_IGNORE_NULL = "enable_not_in_subquery_ignore_null";
     public static final String ENABLE_JOIN_REORDER_BEFORE_DEDUPLICATE = "enable_join_reorder_before_deduplicate";
     public static final String JOIN_REORDER_DRIVING_TABLE_MAX_ELEMENT = "join_reorder_driving_table_max_element";
 
@@ -2653,6 +2654,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = ENABLE_INNER_JOIN_TO_SEMI)
     private boolean enableInnerJoinToSemi = true;
+
+    // Not the SQL standard: NULL is not equal to anything in `WHERE x NOT IN (subquery)`, on both sides. So it is an
+    // ordinary left anti join, which can be shuffled.
+    @VarAttr(name = ENABLE_NOT_IN_SUBQUERY_IGNORE_NULL)
+    private boolean enableNotInSubqueryIgnoreNull = false;
 
     @VarAttr(name = JOIN_REORDER_DRIVING_TABLE_MAX_ELEMENT)
     private int joinReorderDrivingTableMaxElement = 5;
@@ -7275,6 +7281,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableInnerJoinToSemi(boolean enableInnerJoinToSemi) {
         this.enableInnerJoinToSemi = enableInnerJoinToSemi;
+    }
+
+    public boolean isEnableNotInSubqueryIgnoreNull() {
+        return enableNotInSubqueryIgnoreNull;
+    }
+
+    public void setEnableNotInSubqueryIgnoreNull(boolean enableNotInSubqueryIgnoreNull) {
+        this.enableNotInSubqueryIgnoreNull = enableNotInSubqueryIgnoreNull;
     }
 
     public String getCboPushDownDistinct() {

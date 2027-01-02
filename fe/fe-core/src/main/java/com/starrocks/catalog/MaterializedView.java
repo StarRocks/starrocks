@@ -76,6 +76,7 @@ import com.starrocks.persist.proto.PartitionVisibleVersionPB;
 import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskBuilder;
@@ -3082,6 +3083,22 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
             }
         }
         return properties;
+    }
+
+    /**
+     * Whether the materialized view is refreshed with enable_not_in_subquery_ignore_null. It changes the rows of the
+     * materialized view, so only its own session property counts, not the variable of the current session, and the
+     * property of an existing materialized view cannot be changed.
+     */
+    public boolean isNotInSubqueryIgnoreNull() {
+        // the property keeps the case of the name as written
+        return getSessionProperties().entrySet().stream().anyMatch(entry ->
+                entry.getKey().equalsIgnoreCase(SessionVariable.ENABLE_NOT_IN_SUBQUERY_IGNORE_NULL) &&
+                        isSessionPropertyTrue(entry.getValue()));
+    }
+
+    public static boolean isSessionPropertyTrue(String value) {
+        return value.equalsIgnoreCase("true") || value.equalsIgnoreCase("on") || value.equals("1");
     }
 
     @Override

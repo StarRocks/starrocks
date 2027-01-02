@@ -1,0 +1,47 @@
+-- name: test_not_in_subquery_ignore_null
+DROP DATABASE IF EXISTS test_not_in_subquery_ignore_null_${uuid0};
+CREATE DATABASE test_not_in_subquery_ignore_null_${uuid0};
+USE test_not_in_subquery_ignore_null_${uuid0};
+CREATE TABLE o (id INT, a INT, b INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+CREATE TABLE s (id INT, x INT, y INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO o VALUES (1, 1, 1), (2, 2, 2), (3, 3, NULL), (4, NULL, 4), (5, NULL, NULL), (6, 6, 6);
+INSERT INTO s VALUES (1, 1, 1), (2, 2, NULL), (3, NULL, 4), (4, 3, 7);
+
+-- the SQL standard by default
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s WHERE x IS NOT NULL) ORDER BY id;
+
+SET enable_not_in_subquery_ignore_null = true;
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s WHERE x IS NOT NULL) ORDER BY id;
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s WHERE id > 100) ORDER BY id;
+SELECT id FROM o WHERE (a, b) NOT IN (SELECT x, y FROM s) ORDER BY id;
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s WHERE s.y = o.b) ORDER BY id;
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) AND b NOT IN (SELECT y FROM s) ORDER BY id;
+SET broadcast_row_limit = -1;
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+-- not affected
+SELECT id, a NOT IN (SELECT x FROM s) FROM o ORDER BY id;
+SELECT id FROM o WHERE a NOT IN (1, NULL) ORDER BY id;
+
+
+-- a materialized view has the semantics of its own property, and is only used by queries with the same semantics
+CREATE MATERIALIZED VIEW mv_std DISTRIBUTED BY HASH(id) BUCKETS 3 REFRESH MANUAL PROPERTIES ("replication_num" = "1") AS SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s);
+[UC]REFRESH MATERIALIZED VIEW mv_std WITH SYNC MODE;
+SELECT count(*) FROM mv_std;
+SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
+DROP MATERIALIZED VIEW mv_std;
+CREATE MATERIALIZED VIEW mv_ignore DISTRIBUTED BY HASH(id) BUCKETS 3 REFRESH MANUAL PROPERTIES ("replication_num" = "1", "session.enable_not_in_subquery_ignore_null" = "true") AS SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s);
+[UC]REFRESH MATERIALIZED VIEW mv_ignore WITH SYNC MODE;
+SELECT count(*) FROM mv_ignore;
+SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
+-- the refreshed rows have the semantics of the property, so it cannot be changed
+ALTER MATERIALIZED VIEW mv_ignore SET ("session.enable_not_in_subquery_ignore_null" = "false");
+SET enable_not_in_subquery_ignore_null = false;
+SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+
+CLEANUP {
+    DROP DATABASE IF EXISTS test_not_in_subquery_ignore_null_${uuid0} FORCE;
+} END CLEANUP

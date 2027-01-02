@@ -56,6 +56,7 @@ import com.starrocks.persist.ChangeMaterializedViewRefreshSchemeLog;
 import com.starrocks.persist.ModifyTablePropertyOperationLog;
 import com.starrocks.persist.RenameMaterializedViewLog;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.ExecuteOption;
 import com.starrocks.scheduler.Task;
@@ -567,6 +568,7 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
     }
 
     private void alterSessionVariables(Map<String, String> properties,
+                                       MaterializedView materializedView,
                                        TableProperty tableProperty,
                                        List<Runnable> appliers) {
         // analyze properties
@@ -584,6 +586,13 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                 PropertyAnalyzer.checkMVSessionVariableApplies(variable);
             } catch (DdlException | AnalysisException e) {
                 throw new SemanticException(e.getMessage());
+            }
+            // The refreshed rows and the cached plan have the semantics of the old value.
+            if (varKey.equalsIgnoreCase(SessionVariable.ENABLE_NOT_IN_SUBQUERY_IGNORE_NULL) &&
+                    MaterializedView.isSessionPropertyTrue(entry.getValue()) !=
+                            materializedView.isNotInSubqueryIgnoreNull()) {
+                throw new SemanticException("Modify failed because property " + entry.getKey() + " changes the rows of " +
+                        "the materialized view, please create a new materialized view with the property instead");
             }
             setListItems.add(variable);
         }
@@ -886,7 +895,7 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
             alterColocateWith(properties, materializedView);
         }
         if (!properties.isEmpty()) {
-            alterSessionVariables(properties, tableProperty, appliers);
+            alterSessionVariables(properties, materializedView, tableProperty, appliers);
         }
 
         if (!appliers.isEmpty()) {

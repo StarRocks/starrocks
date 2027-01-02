@@ -274,6 +274,35 @@ public class AlterMaterializedViewTest extends MVTestBase  {
     }
 
     @Test
+    public void testAlterRejectsNotInSubqueryIgnoreNull() throws Exception {
+        for (boolean ignoreNull : List.of(true, false)) {
+            starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW mv_not_in DISTRIBUTED BY HASH(v1) "
+                    + "BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1'"
+                    + (ignoreNull ? ", 'session.enable_not_in_subquery_ignore_null' = 'true'" : "")
+                    + ") AS SELECT v1, v2 FROM t0 WHERE v1 NOT IN (SELECT v2 FROM t0)");
+            try {
+                MaterializedView mv = starRocksAssert.getMv("test", "mv_not_in");
+                Assertions.assertEquals(ignoreNull, mv.isNotInSubqueryIgnoreNull());
+                Map<String, String> storedProperties = Maps.newHashMap(mv.getTableProperty().getProperties());
+                for (String name : List.of("enable_not_in_subquery_ignore_null", "ENABLE_not_in_subquery_ignore_null")) {
+                    String alter = "ALTER MATERIALIZED VIEW mv_not_in SET ('session." + name + "' = '%s')";
+                    Exception e = assertThrows(SemanticException.class,
+                            () -> starRocksAssert.alterMvProperties(String.format(alter, !ignoreNull)));
+                    Assertions.assertTrue(e.getMessage().contains("changes the rows of the materialized view"),
+                            e.getMessage());
+                    Assertions.assertEquals(storedProperties, mv.getTableProperty().getProperties());
+                }
+                // the same value
+                starRocksAssert.alterMvProperties("ALTER MATERIALIZED VIEW mv_not_in SET "
+                        + "('session.enable_not_in_subquery_ignore_null' = '" + (ignoreNull ? "on" : "off") + "')");
+                Assertions.assertEquals(ignoreNull, mv.isNotInSubqueryIgnoreNull());
+            } finally {
+                starRocksAssert.dropMaterializedView("mv_not_in");
+            }
+        }
+    }
+
+    @Test
     public void testCreateRejectsSessionPropertyValuesARefreshCannotApply() throws Exception {
         String create = "CREATE MATERIALIZED VIEW mv_session_value DISTRIBUTED BY HASH(v1) BUCKETS 1 "
                 + "REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1', %s) AS SELECT v1, v2 FROM t0";

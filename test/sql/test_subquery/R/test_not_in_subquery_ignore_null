@@ -1,0 +1,145 @@
+-- name: test_not_in_subquery_ignore_null
+DROP DATABASE IF EXISTS test_not_in_subquery_ignore_null_${uuid0};
+-- result:
+-- !result
+CREATE DATABASE test_not_in_subquery_ignore_null_${uuid0};
+-- result:
+-- !result
+USE test_not_in_subquery_ignore_null_${uuid0};
+-- result:
+-- !result
+CREATE TABLE o (id INT, a INT, b INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE s (id INT, x INT, y INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO o VALUES (1, 1, 1), (2, 2, 2), (3, 3, NULL), (4, NULL, 4), (5, NULL, NULL), (6, 6, 6);
+-- result:
+-- !result
+INSERT INTO s VALUES (1, 1, 1), (2, 2, NULL), (3, NULL, 4), (4, 3, 7);
+-- result:
+-- !result
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+-- result:
+-- !result
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s WHERE x IS NOT NULL) ORDER BY id;
+-- result:
+6
+-- !result
+SET enable_not_in_subquery_ignore_null = true;
+-- result:
+-- !result
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+-- result:
+4
+5
+6
+-- !result
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s WHERE x IS NOT NULL) ORDER BY id;
+-- result:
+4
+5
+6
+-- !result
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s WHERE id > 100) ORDER BY id;
+-- result:
+1
+2
+3
+4
+5
+6
+-- !result
+SELECT id FROM o WHERE (a, b) NOT IN (SELECT x, y FROM s) ORDER BY id;
+-- result:
+2
+3
+4
+5
+6
+-- !result
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s WHERE s.y = o.b) ORDER BY id;
+-- result:
+2
+3
+4
+5
+6
+-- !result
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) AND b NOT IN (SELECT y FROM s) ORDER BY id;
+-- result:
+5
+6
+-- !result
+SET broadcast_row_limit = -1;
+-- result:
+-- !result
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+-- result:
+4
+5
+6
+-- !result
+SELECT id, a NOT IN (SELECT x FROM s) FROM o ORDER BY id;
+-- result:
+1	0
+2	0
+3	0
+4	None
+5	None
+6	None
+-- !result
+SELECT id FROM o WHERE a NOT IN (1, NULL) ORDER BY id;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_std DISTRIBUTED BY HASH(id) BUCKETS 3 REFRESH MANUAL PROPERTIES ("replication_num" = "1") AS SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s);
+-- result:
+-- !result
+[UC]REFRESH MATERIALIZED VIEW mv_std WITH SYNC MODE;
+SELECT count(*) FROM mv_std;
+-- result:
+0
+-- !result
+SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+-- result:
+4	None
+5	None
+6	6
+-- !result
+SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
+-- result:
+3
+-- !result
+DROP MATERIALIZED VIEW mv_std;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_ignore DISTRIBUTED BY HASH(id) BUCKETS 3 REFRESH MANUAL PROPERTIES ("replication_num" = "1", "session.enable_not_in_subquery_ignore_null" = "true") AS SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s);
+-- result:
+-- !result
+[UC]REFRESH MATERIALIZED VIEW mv_ignore WITH SYNC MODE;
+SELECT count(*) FROM mv_ignore;
+-- result:
+3
+-- !result
+SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
+-- result:
+3
+-- !result
+ALTER MATERIALIZED VIEW mv_ignore SET ("session.enable_not_in_subquery_ignore_null" = "false");
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: Modify failed because property session.enable_not_in_subquery_ignore_null changes the rows of the materialized view, please create a new materialized view with the property instead.')
+-- !result
+SET enable_not_in_subquery_ignore_null = false;
+-- result:
+-- !result
+SELECT count(*) FROM (SELECT id, a FROM o WHERE a NOT IN (SELECT x FROM s)) t;
+-- result:
+0
+-- !result
+SELECT id FROM o WHERE a NOT IN (SELECT x FROM s) ORDER BY id;
+-- result:
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS test_not_in_subquery_ignore_null_${uuid0} FORCE;
+} END CLEANUP

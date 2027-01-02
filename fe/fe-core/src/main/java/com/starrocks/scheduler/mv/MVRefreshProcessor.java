@@ -467,6 +467,8 @@ public abstract class MVRefreshProcessor {
             logger.info("Disable materialized view rewrite for the refresh reading pinned base table snapshots");
             mvSessionVariable.setEnableMaterializedViewRewriteForInsert(false);
         }
+        // It changes the result, so the global value is not used. See MaterializedView#isNotInSubqueryIgnoreNull.
+        mvSessionVariable.setEnableNotInSubqueryIgnoreNull(mv.isNotInSubqueryIgnoreNull());
         // set nested_mv_rewrite_max_level by default, only rewrite one level
         if (!isMVPropertyContains(SessionVariable.NESTED_MV_REWRITE_MAX_LEVEL)) {
             mvSessionVariable.setNestedMvRewriteMaxLevel(1);

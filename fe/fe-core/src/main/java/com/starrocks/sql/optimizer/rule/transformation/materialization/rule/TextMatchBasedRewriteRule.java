@@ -35,6 +35,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.mv.IvmSchemaCompat;
+import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRelation;
@@ -264,6 +265,15 @@ public class TextMatchBasedRewriteRule extends Rule {
                 final OptExpression mvPlan = mvPlanContext.getLogicalPlan();
                 if (mvPlan == null) {
                     logMVRewrite(context, this, "MV {} plan context is null", mv.getName());
+                    continue;
+                }
+
+                // The text is the same, but NOT IN has another meaning.
+                if (mv.isNotInSubqueryIgnoreNull() !=
+                        connectContext.getSessionVariable().isEnableNotInSubqueryIgnoreNull() &&
+                        MvUtils.getAllJoinOperators(mvPlan).stream().anyMatch(JoinOperator::isLeftAntiJoin)) {
+                    logMVRewrite(context, this, "MV {} cannot be used for rewrite: different {}", mv.getName(),
+                            SessionVariable.ENABLE_NOT_IN_SUBQUERY_IGNORE_NULL);
                     continue;
                 }
 
