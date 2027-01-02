@@ -1,0 +1,119 @@
+-- name: test_char_padding_auto_increment
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int not null, id bigint not null auto_increment, c char(10) null, b char(10) null, m char(10) null, v int null, index im (m) using bitmap) primary key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "bloom_filter_columns" = "b");
+-- result:
+-- !result
+insert into t (k, c, b, m, v) select generate_series, 'open', 'open', 'open', 1 from table(generate_series(1, 4096));
+-- result:
+-- !result
+set partial_update_mode = 'row';
+-- result:
+-- !result
+insert into t (k, c, b, m) select generate_series, 'paid', 'paid', 'paid' from table(generate_series(1, 4096));
+-- result:
+-- !result
+select count(*) from t where c = 'paid';
+-- result:
+4096
+-- !result
+select count(*) from t where b = 'paid';
+-- result:
+4096
+-- !result
+select count(*) from t where m = 'paid';
+-- result:
+4096
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_padding_generated_column
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int not null, s varchar(10) null) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t select generate_series, if(generate_series % 4 = 0, null, 'paid') from table(generate_series(1, 4096));
+-- result:
+-- !result
+alter table t add column g char(10) as (cast(s as char(10)));
+-- result:
+-- !result
+[UC]function: wait_alter_table_finish()
+select count(*) from t where g = 'paid';
+-- result:
+3072
+-- !result
+select count(*) from t where g is null;
+-- result:
+1024
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_padding_row_store @native @sequential
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+[UC]function: original_rowstore=execute_sql("ADMIN SHOW FRONTEND CONFIG LIKE 'enable_experimental_rowstore'", True)["result"][0][2]
+ADMIN SET FRONTEND CONFIG ("enable_experimental_rowstore" = "true");
+-- result:
+-- !result
+create table t (k int not null, v int null, c char(10) null default 'dflt', n char(4) null default 'dflt', w int not null default '65', nn char(4) not null default 'dflt', y int not null default '1000', x int null) primary key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "storage_type" = "column_with_row", "bloom_filter_columns" = "c");
+-- result:
+-- !result
+insert into t select generate_series, 1, 'paid', 'paid', 65, 'paid', 1000, 1 from table(generate_series(1, 4096));
+-- result:
+-- !result
+set partial_update_mode = 'row';
+-- result:
+-- !result
+insert into t (k, v) select generate_series, 2 from table(generate_series(1, 8192));
+-- result:
+-- !result
+insert into t (k, v) select generate_series, 3 from table(generate_series(1, 8192));
+-- result:
+-- !result
+select c, n, w, nn, y, count(*), sum(v) from t group by c, n, w, nn, y order by c;
+-- result:
+dflt	dflt	65	dflt	1000	4096	12288
+paid	paid	65	paid	1000	4096	12288
+-- !result
+select count(*) from t where c = 'paid';
+-- result:
+4096
+-- !result
+select count(*) from t where n = 'paid';
+-- result:
+4096
+-- !result
+select count(*) from t where nn = 'paid';
+-- result:
+4096
+-- !result
+select count(*) from t where c = 'dflt';
+-- result:
+4096
+-- !result
+select count(*) from t where n = 'dflt';
+-- result:
+4096
+-- !result
+CLEANUP {
+ADMIN SET FRONTEND CONFIG ("enable_experimental_rowstore" = "${original_rowstore}");
+drop database if exists db_${uuid0} force;
+} END CLEANUP

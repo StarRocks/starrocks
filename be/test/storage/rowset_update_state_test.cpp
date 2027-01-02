@@ -20,6 +20,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -104,10 +105,12 @@ public:
         auto col0 = chunk->get_column_raw_ptr_by_index(0);
         auto col1 = chunk->get_column_raw_ptr_by_index(1);
         auto col2 = chunk->get_column_raw_ptr_by_index(2);
+        const bool is_char = schema.field(2)->type()->type() == TYPE_CHAR;
         for (int64_t key : keys) {
             col0->append_datum(Datum(key));
             col1->append_datum(Datum((int16_t)(key % 100 + 1)));
-            col2->append_datum(Datum((int32_t)(key % 1000 + 2)));
+            const std::string char_value = std::to_string(key);
+            col2->append_datum(is_char ? Datum(Slice(char_value)) : Datum((int32_t)(key % 1000 + 2)));
         }
         if (one_delete == nullptr && !keys.empty()) {
             CHECK_OK(writer->flush_chunk(*chunk));
@@ -119,7 +122,9 @@ public:
         return *writer->build();
     }
 
-    TabletSharedPtr create_tablet(int64_t tablet_id, int32_t schema_hash) {
+    TabletSharedPtr create_tablet(int64_t tablet_id, int32_t schema_hash,
+                                  const TTypeDesc& v2_type = ExprsTestHelper::IntTTypeDesc, bool v2_is_nullable = false,
+                                  const std::optional<std::string>& v2_default_value = std::nullopt) {
         TCreateTabletReq request;
         request.tablet_id = tablet_id;
         request.__set_version(1);
@@ -144,7 +149,11 @@ public:
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
+        k3.__set_type_desc(v2_type);
+        k3.__set_is_allow_null(v2_is_nullable);
+        if (v2_default_value.has_value()) {
+            k3.__set_default_value(*v2_default_value);
+        }
         request.tablet_schema.columns.emplace_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -365,6 +374,58 @@ TEST_F(RowsetUpdateStateTest, prepare_partial_update_states) {
     ASSERT_EQ(parital_update_states[0].write_columns.size(), 1);
     for (size_t i = 0; i < keys.size(); i++) {
         ASSERT_EQ((int32_t)(keys[i] % 1000 + 2), parital_update_states[0].write_columns[0]->get(i).get_int32());
+    }
+}
+
+// The values that a partial update takes for a column it omits keep their own size: SegmentWriter pads CHAR when it writes
+// them. Padded here, they would take the full width of the column in the memory of the update, and in the average row size
+// of the tablet, which limits the rows of the next memtable. An existing row keeps its value, a new one gets the default.
+TEST_F(RowsetUpdateStateTest, backfilled_char_values_are_not_padded) {
+    const int N = 100;
+    std::vector<int64_t> keys(N);
+    std::vector<int64_t> updated_keys(N);
+    for (int i = 0; i < N; i++) {
+        keys[i] = i;
+        updated_keys[i] = N / 2 + i;
+    }
+
+    struct OmittedColumn {
+        bool is_nullable;
+        std::optional<std::string> default_value;
+    };
+    const std::vector<OmittedColumn> omitted_columns{{true, std::nullopt}, {false, std::nullopt}, {false, "abc"}};
+    for (const auto& omitted : omitted_columns) {
+        SCOPED_TRACE(std::string(omitted.is_nullable ? "NULL" : "NOT NULL") + ", default " +
+                     omitted.default_value.value_or("none"));
+        _tablet = create_tablet(rand(), rand(), ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::CHAR, 255),
+                                omitted.is_nullable, omitted.default_value);
+        ASSERT_OK(_tablet->rowset_commit(2, create_rowset(_tablet, keys), 0));
+        ASSERT_EQ(N, read_tablet(_tablet, 2));
+
+        std::vector<int32_t> column_indexes = {0, 1};
+        std::shared_ptr<TabletSchema> partial_schema = TabletSchema::create(_tablet->tablet_schema(), column_indexes);
+        RowsetSharedPtr partial_rowset = create_partial_rowset(_tablet, updated_keys, column_indexes, partial_schema);
+        RowsetUpdateState state;
+        ASSERT_OK(state.load(_tablet.get(), partial_rowset.get()));
+        const std::vector<PartialUpdateState>& states = state.parital_update_states();
+        ASSERT_EQ(1, states.size());
+        ASSERT_EQ(1, states[0].write_columns.size());
+        const Column& values = *states[0].write_columns[0];
+        ASSERT_EQ(N, values.size());
+        for (int i = 0; i < N; i++) {
+            const bool is_new = updated_keys[i] >= N;
+            const bool is_null = is_new && omitted.is_nullable && !omitted.default_value.has_value();
+            ASSERT_EQ(is_null, values.is_null(i)) << "row " << i;
+            if (!is_null) {
+                const std::string expected =
+                        is_new ? omitted.default_value.value_or("") : std::to_string(updated_keys[i]);
+                EXPECT_EQ(expected, values.get(i).get_slice().to_string()) << "row " << i;
+            }
+        }
+        EXPECT_LT(states[0].byte_size, N * 16);
+
+        StorageEngine::instance()->tablet_manager()->drop_tablet(_tablet->tablet_id());
+        _tablet.reset();
     }
 }
 
