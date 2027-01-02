@@ -1228,6 +1228,13 @@ public class StmtExecutor {
                             context.getState().reset();
                             context.getState().setIsQuery(isQuery);
                             retryContext.prepareRetry();
+                            // Leave nothing of the failed attempt, which may already have produced rows. Its packets
+                            // in the MySQL channel are dropped by handleQueryStmt.
+                            context.resetReturnRows();
+                            context.resetErrorCode();
+                            if (isProxy) {
+                                proxyResultBuffer.clear();
+                            }
                         }
 
                         handleQueryStmt(attemptPlan);

@@ -25,10 +25,15 @@ import org.xnio.StreamConnection;
 import org.xnio.channels.Channels;
 import org.xnio.conduits.ConduitStreamSinkChannel;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 public class MysqlChannelTest {
 
@@ -179,5 +184,95 @@ public class MysqlChannelTest {
                 "Exception message should indicate flush failure; got: " + ex.getMessage());
         Assertions.assertTrue(ex.getMessage().contains("timeoutMs=5000"),
                 "Exception message should include the configured timeout; got: " + ex.getMessage());
+    }
+
+    // MysqlChannel without a socket: writes are captured
+    private static class CapturingChannel extends MysqlChannel {
+        private final ByteArrayOutputStream sent = new ByteArrayOutputStream();
+
+        CapturingChannel() {
+            super(null);
+        }
+
+        @Override
+        public void realNetSend(ByteBuffer buffer) {
+            sent.write(buffer.array(), buffer.arrayOffset() + buffer.position(), buffer.remaining());
+            buffer.position(buffer.limit());
+        }
+
+        void sendPackets(int count, int length) throws IOException {
+            for (int i = 0; i < count; i++) {
+                sendOnePacket(ByteBuffer.allocate(length));
+            }
+        }
+
+        // the sequence ids of the packets the client has received
+        List<Integer> sentIds() {
+            List<Integer> ids = new ArrayList<>();
+            byte[] bytes = sent.toByteArray();
+            for (int pos = 0; pos < bytes.length; ) {
+                int length = (bytes[pos] & 0xFF) | ((bytes[pos + 1] & 0xFF) << 8) | ((bytes[pos + 2] & 0xFF) << 16);
+                ids.add(bytes[pos + 3] & 0xFF);
+                pos += 4 + length;
+            }
+            return ids;
+        }
+    }
+
+    // The client refuses an answer whose sequence ids have a gap ("Packets out of order").
+    private static void assertNoGap(int first, int count, List<Integer> ids) {
+        Assertions.assertEquals(IntStream.range(first, first + count).mapToObj(i -> i % 256).collect(Collectors.toList()), ids);
+    }
+
+    @Test
+    public void testResetGivesBackSequenceIdsOfDroppedPackets() throws IOException {
+        for (int first : new int[] {1, 250}) {
+            CapturingChannel channel = new CapturingChannel();
+            channel.setSequenceId(first);
+            channel.reset();
+            // dropped twice: a query can be retried more than once
+            channel.sendPackets(10, 20);
+            channel.reset();
+            channel.sendPackets(3, 20);
+            channel.reset();
+            Assertions.assertFalse(channel.isSend());
+
+            channel.sendPackets(4, 20);
+            channel.flush();
+            assertNoGap(first, 4, channel.sentIds());
+        }
+    }
+
+    @Test
+    public void testResetKeepsSequenceIdsOfSentPackets() throws IOException {
+        CapturingChannel channel = new CapturingChannel();
+        channel.setSequenceId(1);
+        channel.reset();
+        channel.sendPackets(5, 20);
+        channel.flush();
+        // the next statement of a multi-statement query, first without and then with dropped packets
+        channel.reset();
+        channel.sendPackets(3, 20);
+        channel.flush();
+        channel.reset();
+        channel.sendPackets(2, 20);
+        channel.reset();
+        channel.sendPackets(3, 20);
+        channel.flush();
+        assertNoGap(1, 11, channel.sentIds());
+    }
+
+    @Test
+    public void testResetAfterPartOfThePacketsWasSent() throws IOException {
+        CapturingChannel channel = new CapturingChannel();
+        channel.setSequenceId(1);
+        channel.reset();
+        // 4 + 65532 bytes: the 256 KB buffer holds exactly four of them, so the fifth sends the first four
+        channel.sendPackets(6, 65532);
+        assertNoGap(1, 4, channel.sentIds());
+        channel.reset();
+        channel.sendPackets(2, 20);
+        channel.flush();
+        assertNoGap(1, 6, channel.sentIds());
     }
 }

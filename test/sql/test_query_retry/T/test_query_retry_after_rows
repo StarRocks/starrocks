@@ -1,0 +1,17 @@
+-- FE runs a query again after some failures, e.g. when a BE died or a schema has changed, unless rows have reached
+-- the client. The failed attempt may already have returned rows to FE. The client must get the rows of the last
+-- attempt only, in a valid MySQL answer: it got "packets out of order" (ERROR 1156), or a malformed packet when
+-- another FE had forwarded the query to the leader.
+--
+-- The query below returns rows 1 and 2, sleeps and fails at row 3 with the error of a changed schema. It fails only
+-- in the first 3 seconds of the statement, so the second attempt succeeds: now() is the start of the statement in
+-- both attempts, uuid_v7() holds the current time.
+
+-- name: test_query_retry_after_rows
+select /*+ SET_VAR(chunk_size = 2) */ x, assert_true(sleep(if(x = 3 and conv(left(replace(uuid_v7(), '-', ''), 12), 16, 10) - unix_timestamp(now()) * 1000 < 3000, 5, null)) is null, 'invalid field name') ok from TABLE(generate_series(1, 4)) t(x);
+
+-- name: test_query_retry_after_rows_on_other_fe @multi_fe
+-- a query of an explicit transaction is forwarded to the leader
+observer: begin;
+observer: select /*+ SET_VAR(chunk_size = 2) */ x, assert_true(sleep(if(x = 3 and conv(left(replace(uuid_v7(), '-', ''), 12), 16, 10) - unix_timestamp(now()) * 1000 < 3000, 5, null)) is null, 'invalid field name') ok from TABLE(generate_series(1, 4)) t(x);
+observer: commit;
