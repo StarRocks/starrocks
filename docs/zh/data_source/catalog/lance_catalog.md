@@ -78,7 +78,16 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 - 读取器支持标量值、日期、时间戳和列表。日期和时间戳保留 UTC 语义，包括 Unix Epoch 之前的小数时间值。不支持的 Schema 转换会导致查询失败，不会丢弃行。
 - Catalog 为只读。本地文件 URI 必须在 FE 和执行扫描的 BE 上以相同路径可访问。
 
-同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
+## 按版本或标签查询
+
+使用 `FOR VERSION AS OF` 指定正整数版本号或区分大小写的标签。StarRocks 从所选快照读取 Schema 和数据。以下示例分别读取版本 3 和标签 `stable` 指向的版本。
+
+```sql
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 3;
+SELECT * FROM lance_data.datasets.vectors FOR VERSION AS OF 'stable';
+```
+
+同一条查询中，未指定版本的同一张表使用相同的最新快照，每个标签也只解析一次。您可以在同一条查询中关联同一张表的不同版本。标签或版本不存在时，查询会失败。暂不支持按时间戳或版本范围查询。
 
 ## 部署
 

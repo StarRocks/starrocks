@@ -25,6 +25,8 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.lance.Dataset;
+import org.lance.ReadOptions;
+import org.lance.Ref;
 import org.lance.WriteParams;
 
 import java.nio.file.Files;
@@ -39,6 +41,51 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class LanceDirectoryNamespaceTest {
     @TempDir
     Path warehouse;
+
+    @Test
+    void readNumericAndTaggedSchemasAfterDroppingAColumn() throws Exception {
+        Field id = new Field("id", FieldType.notNullable(new ArrowType.Int(64, true)), null);
+        Field old = new Field("old_name", FieldType.nullable(ArrowType.Utf8.INSTANCE), null);
+        String root = warehouse.toString();
+        try (RootAllocator allocator = new RootAllocator();
+                Dataset dataset = Dataset.create(allocator, warehouse.resolve("events.lance").toString(),
+                        new Schema(List.of(id, old)), new WriteParams.Builder().build())) {
+            dataset.tags().create("Release", dataset.version());
+            dataset.dropColumns(List.of("old_name"));
+        }
+        ObjectMapper json = new ObjectMapper();
+        JsonNode latest = json.readTree(LanceDirectoryNamespace.describeTable(root, "{}", "events"));
+        JsonNode first = json.readTree(LanceDirectoryNamespace.describeTable(root, "{}", "events", "1", null));
+        JsonNode tagged = json.readTree(LanceDirectoryNamespace.describeTable(root, "{}", "events", null, "Release"));
+        assertEquals(2, latest.get("version").asLong());
+        assertEquals(1, latest.at("/schema/fields").size());
+        assertEquals(1, first.get("version").asLong());
+        assertEquals("old_name", first.at("/schema/fields/1/name").asText());
+        assertEquals(first, tagged);
+        assertThrows(Exception.class, () -> LanceDirectoryNamespace.describeTable(root, "{}", "events", null, "unknown-tag"));
+        assertThrows(Exception.class, () -> LanceDirectoryNamespace.describeTable(root, "{}", "events", "99", null));
+    }
+
+    @Test
+    void tagResolvesToTheTargetDatasetLocation() throws Exception {
+        Schema schema = new Schema(List.of(Field.notNullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("old_name", ArrowType.Utf8.INSTANCE)));
+        String uri = warehouse.resolve("events.lance").toString();
+        try (RootAllocator allocator = new RootAllocator();
+                Dataset main = Dataset.create(allocator, uri, schema, new WriteParams.Builder().build());
+                Dataset branch = main.createBranch("dev", Ref.ofMain(1))) {
+            branch.dropColumns(List.of("old_name"));
+            main.tags().create("stable", Ref.ofBranch("dev", branch.version()));
+            JsonNode result = new ObjectMapper().readTree(
+                    LanceDirectoryNamespace.describeTable(warehouse.toString(), "{}", "events", null, "stable"));
+            assertEquals(branch.uri(), result.get("location").asText());
+            assertEquals(branch.version(), result.get("version").asLong());
+            try (Dataset reopened = Dataset.open(result.get("location").asText(),
+                    new ReadOptions.Builder().setVersion(result.get("version").asLong()).build())) {
+                assertEquals(branch.getLanceSchema().asArrowSchema(), reopened.getLanceSchema().asArrowSchema());
+            }
+        }
+    }
 
     @Test
     void discoverDatasetsAndReadSchemaWithoutRegistration() throws Exception {
