@@ -641,7 +641,12 @@ Status ColumnReader::new_inverted_index_iterator(const std::shared_ptr<TabletInd
                                                  InvertedIndexIterator** iterator, const SegmentReadOptions& opts,
                                                  const IndexReadOptions& index_opt) {
     RETURN_IF_ERROR(_load_inverted_index(index_meta, opts, index_opt));
-    RETURN_IF_ERROR(_inverted_index->new_iterator(index_meta, iterator, index_opt));
+    IndexReadOptions iterator_opt = index_opt;
+    if (_column_type == TYPE_CHAR && get_inverted_index_parser_type_from_string(get_parser_string_from_properties(
+                                             index_meta->index_properties())) == InvertedIndexParserType::PARSER_NONE) {
+        iterator_opt.padded_length = _column_length;
+    }
+    RETURN_IF_ERROR(_inverted_index->new_iterator(index_meta, iterator, iterator_opt));
     return Status::OK();
 }
 

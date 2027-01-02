@@ -114,15 +114,11 @@ std::string get_next_prefix(const Slice& prefix_s) {
 }
 
 Status BuiltinInvertedIndexIterator::_equal_query(const Slice* search_query, roaring::Roaring* bitmap) {
-    bool exact_match = false;
-    Status st = _bitmap_itr->seek_dictionary(search_query, &exact_match);
-    if (st.ok() && exact_match) {
-        rowid_t ordinal = _bitmap_itr->current_ordinal();
-        RETURN_IF_ERROR(_bitmap_itr->read_bitmap(ordinal, bitmap));
-    } else if (!st.ok() && !st.is_not_found()) {
-        return st;
+    ASSIGN_OR_RETURN(auto words, _bitmap_itr->find_term(*search_query));
+    if (words.span_size() == 1) {
+        return _bitmap_itr->read_bitmap(words.begin(), bitmap);
     }
-    return Status::OK();
+    return _bitmap_itr->read_union_bitmap(words.begin(), words.end(), bitmap);
 }
 
 Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, roaring::Roaring* bitmap) {
@@ -148,6 +144,10 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         SCOPED_RAW_TIMER(&_stats->gin_prefix_filter_ns);
         // optimize for pure prefix query
         Slice prefix_s(search_query->data, wildcard_pos);
+        if (_bitmap_itr->dict_type() == TYPE_CHAR && prefix_s.find('\0') != -1) {
+            // A CHAR value ends before its first zero byte. The words with this prefix only have it in their padding.
+            return Status::OK();
+        }
         std::string next_prefix = get_next_prefix(prefix_s);
 
         rowid_t lower_rowid = 0;

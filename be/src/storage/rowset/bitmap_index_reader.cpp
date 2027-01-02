@@ -124,8 +124,9 @@ Status BitmapIndexReader::new_iterator(const IndexReadOptions& opts, BitmapIndex
         RETURN_IF_ERROR(_ngram_dict_column_reader->new_iterator(opts, &ngram_dict_iter));
         RETURN_IF_ERROR(_ngram_bitmap_column_reader->new_iterator(opts, &ngram_bitmap_iter));
     }
-    *iterator = new BitmapIndexIterator(this, std::move(dict_iter), std::move(bitmap_iter), std::move(ngram_dict_iter),
-                                        std::move(ngram_bitmap_iter), _has_null, bitmap_nums());
+    *iterator =
+            new BitmapIndexIterator(this, opts, std::move(dict_iter), std::move(bitmap_iter),
+                                    std::move(ngram_dict_iter), std::move(ngram_bitmap_iter), _has_null, bitmap_nums());
     return Status::OK();
 }
 
@@ -316,6 +317,34 @@ Status BitmapIndexIterator::seek_dictionary(const void* value, bool* exact_match
     RETURN_IF_ERROR(_dict_column_iter->seek_at_or_after(value, exact_match));
     _current_rowid = _dict_column_iter->get_current_ordinal();
     return Status::OK();
+}
+
+StatusOr<Range<>> BitmapIndexIterator::find_term(const Slice& term) {
+    bool exact_match = false;
+    Status st = seek_dictionary(&term, &exact_match);
+    if (st.is_not_found()) {
+        return Range<>();
+    }
+    RETURN_IF_ERROR(st);
+    const rowid_t begin = _current_rowid;
+    if (term.size >= _opts.padded_length || term.find('\0') != -1) {
+        return exact_match ? Range<>(begin, begin + 1) : Range<>();
+    }
+    // The words from |term| up to |term| followed by \x01 are |term| and those that go on with a zero byte after it. The
+    // end is looked up with an iterator of its own: it often lies past the last word or on the next page, and the next
+    // lookup has to find this one where the word is.
+    std::string end_word = term.to_string();
+    end_word.push_back('\x01');
+    const Slice end_slice(end_word);
+    if (_term_end_iter == nullptr) {
+        RETURN_IF_ERROR(_reader->_dict_column_reader->new_iterator(_opts, &_term_end_iter));
+    }
+    st = _term_end_iter->seek_at_or_after(&end_slice, &exact_match);
+    if (st.is_not_found()) {
+        return Range<>(begin, num_dictionaries());
+    }
+    RETURN_IF_ERROR(st);
+    return Range<>(begin, _term_end_iter->get_current_ordinal());
 }
 
 Status BitmapIndexIterator::next_batch_dictionary(size_t* n, Column* column) {
