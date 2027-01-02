@@ -1991,18 +1991,28 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
         writeLock();
         try {
+            final RoutineLoadDataSourceProperties completedProperties =
+                    dataSourceProperties == null ? null : completeDataSourceProperties(dataSourceProperties);
             AlterRoutineLoadJobOperationLog log = new AlterRoutineLoadJobOperationLog(id,
-                    jobProperties, dataSourceProperties, originStatement);
+                    jobProperties, completedProperties, originStatement);
             GlobalStateMgr.getCurrentState().getEditLog().logAlterRoutineLoadJob(log,
-                    wal -> applyModifyJob(routineLoadDesc, jobProperties, dataSourceProperties));
+                    wal -> applyModifyJob(routineLoadDesc, jobProperties, completedProperties));
         } finally {
             writeUnlock();
         }
     }
 
-    private void applyModifyJob(RoutineLoadDesc routineLoadDesc,
-                                Map<String, String> jobProperties,
-                                RoutineLoadDataSourceProperties dataSourceProperties) {
+    // The data source properties for the journal record of an ALTER: what the statement gives, and what the record has to
+    // carry besides. The given ones belong to the statement and stay as they are. Called under the write lock, before the
+    // record is written.
+    protected RoutineLoadDataSourceProperties completeDataSourceProperties(
+            RoutineLoadDataSourceProperties dataSourceProperties) {
+        return dataSourceProperties;
+    }
+
+    protected void applyModifyJob(RoutineLoadDesc routineLoadDesc,
+                                  Map<String, String> jobProperties,
+                                  RoutineLoadDataSourceProperties dataSourceProperties) {
         if (routineLoadDesc != null) {
             setRoutineLoadDesc(routineLoadDesc);
             mergeLoadDescToOriginStatement(routineLoadDesc);
