@@ -1,0 +1,9 @@
+-- name: test_distinct_expression_over_window
+create table t (k int, v int, s varchar(20)) duplicate key(k) distributed by hash(v) buckets 3 properties("replication_num" = "1");
+insert into t values (1, 1, 'a'), (1, 2, 'b'), (1, 3, ''), (2, 4, 'ab'), (2, 6, 'cd'), (2, 7, null), (null, 8, 'x');
+set new_planner_agg_stage = 3;
+select k, v, count(distinct length(s)) over (partition by k) c from t order by 1, 2;
+select k, v, count(distinct length(s)) over (partition by k) a, count(distinct s) over (partition by k) b, sum(distinct v % 2) over (partition by k) c, sum(v) over (partition by k) d from t order by 1, 2;
+select v, count(distinct length(s)) over () c, count(distinct 1) over () d from t order by 1;
+set new_planner_agg_stage = 2;
+select k, v, count(distinct length(s)) over (partition by k) c from t order by 1, 2;

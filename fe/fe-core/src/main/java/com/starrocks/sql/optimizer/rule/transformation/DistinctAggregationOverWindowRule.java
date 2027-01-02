@@ -295,6 +295,34 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
             return commutativeWindows.subList(0, i);
         }
 
+        // The multi-phase split of a DISTINCT aggregation deduplicates by the columns that the arguments read, so
+        // the arguments must be columns: deduplicating by s instead of length(s) makes count(distinct length(s))
+        // count the values of s.
+        private static void projectDistinctArgs(LogicalCTEConsumeOperator consumeOp,
+                                                Map<ColumnRefOperator, CallOperator> aggCalls,
+                                                ColumnRefFactory columnRefFactory) {
+            Map<ScalarOperator, ColumnRefOperator> argToColRef = Maps.newHashMap();
+            for (CallOperator call : aggCalls.values()) {
+                if (!call.isDistinct()) {
+                    continue;
+                }
+                for (int i = 0; i < call.getChildren().size(); i++) {
+                    ScalarOperator arg = call.getChild(i);
+                    if (!arg.isColumnRef() && !arg.isConstant()) {
+                        call.setChild(i, argToColRef.computeIfAbsent(arg,
+                                k -> columnRefFactory.create(k, k.getType(), k.isNullable())));
+                    }
+                }
+            }
+            if (argToColRef.isEmpty()) {
+                return;
+            }
+            Map<ColumnRefOperator, ScalarOperator> columnRefMap = Maps.newHashMap();
+            consumeOp.getCteOutputColumnRefMap().keySet().forEach(colRef -> columnRefMap.put(colRef, colRef));
+            argToColRef.forEach((arg, colRef) -> columnRefMap.put(colRef, arg));
+            consumeOp.setProjection(new Projection(columnRefMap));
+        }
+
         private OptExpression createNullSafeEqualJoin(OptExpression optExpression,
                                                       OptExpression childOpt,
                                                       OptExpression baseOpt,
@@ -344,6 +372,7 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                     .collect(Collectors.toList());
             aggCalls = aggCalls.entrySet().stream().collect(
                     Collectors.toMap(Map.Entry::getKey, e -> (CallOperator) replaceRewriter.rewrite(e.getValue())));
+            projectDistinctArgs(cteConsumeOp, aggCalls, optimizerContext.getColumnRefFactory());
             LogicalAggregationOperator aggOp = new LogicalAggregationOperator(AggType.GLOBAL, groupBy, aggCalls);
             Map<ColumnRefOperator, ScalarOperator> aggColRefMap =
                     Stream.concat(groupBy.stream(), aggCalls.keySet().stream())
