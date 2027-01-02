@@ -1903,61 +1903,10 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
         }
     }
 
-<<<<<<< HEAD:be/src/storage/lake/update_manager.cpp
     auto fetch_values_from_segment = [&](const FileInfo& segment_info, uint32_t segment_id,
-                                         const TabletSchemaCSPtr& tablet_schema, const std::vector<uint32_t>& rowids,
+                                         const TabletSchemaCSPtr& open_schema, const TabletSchemaCSPtr& tablet_schema,
+                                         const std::vector<uint32_t>& rowids,
                                          const std::vector<uint32_t>& read_column_ids) -> Status {
-=======
-    // Two invariants govern `allow_segment_cache`; both are about what a *later* reader of the shared
-    // object sees, not about what this function reads back.
-    //
-    //   - `segment_id_in_rowset` must be the segment's index inside its rowset, not its rssid.
-    //     SegmentIterator derives the delvec and DCG keys as `rowset_id + segment->id()`
-    //     (segment_iterator.cpp), so caching an object built with the rssid makes every later query
-    //     look the delvec up under `rowset_id + rssid`, find nothing, and stop masking the rows the
-    //     partial update superseded -- duplicate primary keys.
-    //   - `open_schema` must match the full rowset schema. The current logical schema can omit a
-    //     physically stored column after a metadata-only DROP. Segment builds `_column_readers` from
-    //     its construction schema, so caching that narrower schema would make an older reader get
-    //     defaults instead of the stored data. Keep such opens private to this publish.
-    //
-    // Callers that cannot honour both must pass `allow_segment_cache=false`.
-    // Sized from every base segment of the tablet, not just the ones this call reads. A publish runs
-    // one get_column_values() per source segment, and when a load is key-sorted those source segments
-    // touch largely disjoint base segments, so each call's own subset can fit while their union is
-    // several times the cache. Successive publishes also walk different subsets of the same tablet, so
-    // the set that has to stay resident for the cache to pay off is the tablet's, not one call's.
-    const size_t publish_segment_count = params.container.rssid_to_file().size();
-    // A Segment's metacache footprint is dominated by one ColumnReader per schema column, so it scales
-    // with the column count rather than the row count. Estimating that structurally, instead of
-    // sampling an opened Segment, is what lets the decision exist before the first insert: a sampled
-    // value can only be read back after the segment it was meant to gate has already been cached, so
-    // the first segment of every call would bypass the gate entirely -- and with a key-sorted load,
-    // where a source segment's keys land in a single base segment, that first segment is the only one
-    // there is and the gate never applies at all.
-    //
-    // Calibrated on a cluster: 200 segments of a 1000-column table occupied ~200MB of metacache, i.e.
-    // ~1KiB per column. Columns of wider types carry more metadata than the INT columns measured
-    // there, so this can under-estimate; this constant is the knob to raise if that ever shows up.
-    constexpr size_t kEstimatedSegmentBytesPerColumn = 1024;
-    const size_t estimated_segment_bytes = params.tablet_schema->num_columns() * kEstimatedSegmentBytesPerColumn;
-    // Child readers and ZSTD compression dictionaries are not covered by the top-level column
-    // estimate. Existing files can retain dictionaries even when new dictionary writes are disabled.
-    // Check the full construction schema, even for a scalar-only projection, before any cache insert.
-    const auto& schema_columns = params.tablet_schema->columns();
-    const bool use_segment_cache_for_schema =
-            config::lake_pk_partial_update_use_segment_cache &&
-            std::none_of(schema_columns.begin(), schema_columns.end(), [](const TabletColumn& column) {
-                const auto type = column.type();
-                return column.use_zstd_compression() || type == TYPE_JSON || type == TYPE_ARRAY || type == TYPE_MAP ||
-                       type == TYPE_STRUCT;
-            });
-    auto fetch_values_from_segment = [&](const FileInfo& segment_info, uint32_t segment_id,
-                                         uint32_t segment_id_in_rowset, const TabletSchemaCSPtr& open_schema,
-                                         const TabletSchemaCSPtr& tablet_schema, const std::vector<uint32_t>& rowids,
-                                         const std::vector<uint32_t>& read_column_ids,
-                                         bool allow_segment_cache) -> Status {
->>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332)):be/src/storage/lake/primary_key_manager.cpp
         FileInfo file_info{.path = params.tablet->segment_location(segment_info.path),
                            .encryption_meta = segment_info.encryption_meta};
         if (segment_info.size.has_value()) {
@@ -1966,51 +1915,9 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
         if (segment_info.bundle_file_offset.has_value()) {
             file_info.bundle_file_offset = segment_info.bundle_file_offset;
         }
-<<<<<<< HEAD:be/src/storage/lake/update_manager.cpp
         // Column reads may be served from the page cache, so the footer must fill the data cache itself.
         const LakeIOOptions segment_io_opts{.fill_data_cache = true};
-        auto segment = Segment::open(fs, file_info, segment_id, tablet_schema, nullptr, nullptr, segment_io_opts);
-=======
-        file_info.fs = fs;
-        StatusOr<SegmentPtr> segment;
-        auto* tablet_mgr = params.tablet->tablet_mgr();
-        bool use_segment_cache = allow_segment_cache && tablet_mgr != nullptr && use_segment_cache_for_schema;
-        if (use_segment_cache) {
-            // Take the cache path only while this publish's own base segments can fit in it. A publish
-            // reads every base segment holding a row it updates, so once that set exceeds the cache
-            // there is nothing to gain: entries are evicted as fast as they are filled, the hit rate
-            // stays at zero, and the delete vectors and schemas sharing the cache get flushed out
-            // with it. Going through TabletManager::load_segment anyway would also be strictly more
-            // expensive than the static open, because it hands the Segment a TabletManager and every
-            // column index load then calls update_cache_size(), which takes a cache lock. The static
-            // open leaves that pointer null and skips the whole accounting path.
-            //
-            // Comparing the cache's own usage against its capacity does NOT work as a signal -- an LRU
-            // evicts to stay under capacity, so it reports room even while it thrashes.
-            const size_t cache_capacity = tablet_mgr->metacache()->segment_metadata_capacity();
-            const size_t shard_capacity = cache_capacity / kNumShards + (cache_capacity % kNumShards != 0);
-            // Even a single segment can fit the aggregate capacity yet exceed its shard's budget.
-            // Such an entry evicts itself as its charge grows and cannot be reused by later publishes.
-            use_segment_cache = estimated_segment_bytes > 0 && estimated_segment_bytes <= shard_capacity &&
-                                publish_segment_count <= cache_capacity / estimated_segment_bytes;
-        }
-        TEST_SYNC_POINT_CALLBACK("UpdateManager::get_column_values:fill_meta_cache", &use_segment_cache);
-        // The column reads below go through the page cache, so a later publish can be served from memory
-        // without touching the file. Nothing would then bring the footer block back into the local data
-        // cache once it is evicted, so the footer read has to fill the data cache itself.
-        const LakeIOOptions segment_io_opts{.fill_data_cache = true,
-                                            .remote_read = ScopedRemoteReadContext::current_or_load()};
-        if (use_segment_cache) {
-            // Reuse the metacache entry instead of re-parsing the footer and rebuilding a column
-            // reader per schema column on every publish. Segment::open() is `_open_once` guarded, so
-            // a cached entry turns the open into a no-op.
-            segment = tablet_mgr->load_segment(file_info, segment_id_in_rowset, segment_io_opts,
-                                               /*fill_meta_cache=*/true, open_schema);
-        } else {
-            segment =
-                    Segment::open(fs, file_info, segment_id_in_rowset, open_schema, nullptr, nullptr, segment_io_opts);
-        }
->>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332)):be/src/storage/lake/primary_key_manager.cpp
+        auto segment = Segment::open(fs, file_info, segment_id, open_schema, nullptr, nullptr, segment_io_opts);
         if (!segment.ok()) {
             LOG(WARNING) << "Fail to open rssid: " << segment_id << " path: " << file_info.path << " : "
                          << segment.status();
@@ -2089,31 +1996,12 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
             return Status::Cancelled(fmt::format("tablet id {} version {} rowset_segment_id {} no exist",
                                                  params.metadata->id(), params.metadata->version(), rssid));
         }
-<<<<<<< HEAD:be/src/storage/lake/update_manager.cpp
-        // pass the actual segment_id to properly handle DCG reading
-        RETURN_IF_ERROR(fetch_values_from_segment(params.container.rssid_to_file().at(rssid), rssid,
-                                                  params.tablet_schema, rowids, column_ids));
-=======
-        // `rssid` addresses the segment across the whole tablet and is what the DCG bookkeeping above is
-        // keyed by; `rssid - rowset_id` is its index inside its own rowset, which is what a Segment
-        // object must carry as its id. Both maps are filled together by
-        // RssidFileInfoContainer::add_rssid_to_file and keyed by `rowset_id + segment_idx`, so the
-        // membership check above covers this lookup too.
-        const auto rowset_id = params.container.rssid_to_rowid().at(rssid);
-        const auto& schema_pins = params.metadata->rowset_to_schema();
-        const auto pin = schema_pins.find(rowset_id);
-        bool allow_segment_cache = params.metadata->schema().id() == params.tablet_schema->id();
-        if (pin != schema_pins.end()) {
-            allow_segment_cache = pin->second == params.tablet_schema->id() &&
-                                  params.metadata->historical_schemas().contains(pin->second);
-        }
         // Open the segment with the schema its rowset was written with, and keep the current schema for
-        // read ordinals, DCG lookup and casts. Bypass both cache lookup and insertion when the two differ.
-        rowset_schema = base_rowset_schema(params, rowset_id);
-        RETURN_IF_ERROR(fetch_values_from_segment(params.container.rssid_to_file().at(rssid), rssid, rssid - rowset_id,
-                                                  rowset_schema, params.tablet_schema, rowids, column_ids,
-                                                  allow_segment_cache));
->>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332)):be/src/storage/lake/primary_key_manager.cpp
+        // read ordinals, DCG lookup and casts.
+        rowset_schema = base_rowset_schema(params, params.container.rssid_to_rowid().at(rssid));
+        // pass the actual segment_id to properly handle DCG reading
+        RETURN_IF_ERROR(fetch_values_from_segment(params.container.rssid_to_file().at(rssid), rssid, rowset_schema,
+                                                  params.tablet_schema, rowids, column_ids));
     }
     if (auto_increment_state != nullptr && with_default) {
         if (fs == nullptr) {
@@ -2142,14 +2030,7 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
         if (segment_meta.has_encryption_meta()) {
             info.encryption_meta = segment_meta.encryption_meta();
         }
-<<<<<<< HEAD:be/src/storage/lake/update_manager.cpp
-        RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id,
-=======
-        // `auto_increment_state->schema` covers only the partial-update columns, and the file is this
-        // transaction's own segment, read once. Keep it off the metacache: there is nothing to reuse,
-        // and a cached narrow Segment would make later readers of this file miss the columns it omits.
-        RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id, segment_id, auto_increment_state->schema,
->>>>>>> 4a0ffd9 ([BugFix] Fix partial update publish after ADD FIELD or DROP FIELD on a STRUCT column in shared-data (#89332)):be/src/storage/lake/primary_key_manager.cpp
+        RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id, auto_increment_state->schema,
                                                   // use partial segment column offset id to get the column
                                                   auto_increment_state->schema, *rowids,
                                                   auto_increment_col_partial_id));
