@@ -20,6 +20,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -70,13 +71,11 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -108,8 +107,10 @@ public class TaskManager implements MemoryTrackable {
     private final Map<Long, Task> idToTaskMap;
     // taskName -> Task, include Manual Task, Periodical Task
     private final Map<String, Task> nameToTaskMap;
-    // Secondary index: lower(taskName) -> Tasks sharing that lowercase key for O(k) case-insensitive lookup.
+    // Secondary index: normalizeIgnoreCaseKey(taskName) -> Tasks sharing that key for O(k) case-insensitive lookup.
     private final Map<String, Set<Task>> lowerNameToTasksMap = Maps.newConcurrentMap();
+    // Tracks task IDs dropped while active runs survived (e.g. killTask lock contention) so fast-path lookups still see them.
+    private final Map<String, Set<Long>> orphanedTaskIdsByLowerName = Maps.newConcurrentMap();
     // Package-private so same-package tests can assert the cleared-on-stop contract without
     // reflection.
     final Map<Long, ScheduledFuture<?>> periodFutureMap;
@@ -444,24 +445,53 @@ public class TaskManager implements MemoryTrackable {
         if (oldTask == null || oldTask == currentTask || oldTask.getName() == null) {
             return;
         }
-        lowerNameToTasksMap.computeIfPresent(oldTask.getName().toLowerCase(Locale.ROOT), (k, bucket) -> {
-            bucket.remove(oldTask);
-            return bucket.isEmpty() ? null : bucket;
+        lowerNameToTasksMap.computeIfPresent(TaskRunHistory.normalizeIgnoreCaseKey(oldTask.getName()), (k, bucket) -> {
+            if (!bucket.contains(oldTask)) {
+                return bucket;
+            }
+            if (bucket.size() == 1) {
+                return null;
+            }
+            Set<Task> next = Sets.newLinkedHashSet(bucket);
+            next.remove(oldTask);
+            return next.isEmpty() ? null : ImmutableSet.copyOf(next);
         });
+    }
+
+    private boolean isEvictedFromNameMap(Task oldTask, Task currentTask) {
+        return oldTask != null && oldTask != currentTask && oldTask.getName() != null
+                && nameToTaskMap.get(oldTask.getName()) != oldTask;
     }
 
     private void addTask(Task task) {
         Task oldByName = nameToTaskMap.put(task.getName(), task);
         Task oldById = idToTaskMap.put(task.getId(), task);
-        removeFromLowerNameIndex(oldByName, task);
-        if (oldById != oldByName) {
+        String newKey = TaskRunHistory.normalizeIgnoreCaseKey(task.getName());
+        String oldByNameKey = oldByName != null ? TaskRunHistory.normalizeIgnoreCaseKey(oldByName.getName()) : null;
+        String oldByIdKey = oldById != null ? TaskRunHistory.normalizeIgnoreCaseKey(oldById.getName()) : null;
+
+        // Publish an immutable bucket snapshot atomically so concurrent readers never observe an empty or partially mutated set.
+        lowerNameToTasksMap.compute(newKey, (k, v) -> {
+            if (v == null) {
+                return ImmutableSet.of(task);
+            }
+            Set<Task> next = Sets.newLinkedHashSet(v);
+            next.add(task);
+            if (isEvictedFromNameMap(oldByName, task) && Objects.equals(oldByNameKey, newKey)) {
+                next.remove(oldByName);
+            }
+            if (oldById != oldByName && isEvictedFromNameMap(oldById, task) && Objects.equals(oldByIdKey, newKey)) {
+                next.remove(oldById);
+            }
+            return ImmutableSet.copyOf(next);
+        });
+
+        if (isEvictedFromNameMap(oldByName, task) && !Objects.equals(oldByNameKey, newKey)) {
+            removeFromLowerNameIndex(oldByName, task);
+        }
+        if (oldById != oldByName && isEvictedFromNameMap(oldById, task) && !Objects.equals(oldByIdKey, newKey)) {
             removeFromLowerNameIndex(oldById, task);
         }
-        lowerNameToTasksMap.compute(task.getName().toLowerCase(Locale.ROOT), (k, v) -> {
-            Set<Task> bucket = v != null ? v : ConcurrentHashMap.newKeySet();
-            bucket.add(task);
-            return bucket;
-        });
     }
 
     public void replayCreateTask(Task task) {
@@ -1057,6 +1087,29 @@ public class TaskManager implements MemoryTrackable {
         LOG.info("drop tasks:{}", taskIdList);
     }
 
+    private boolean hasActiveTaskRuns(long taskId) {
+        Set<TaskRun> pending = taskRunScheduler.getPendingTaskRunsByTaskId(taskId);
+        return (pending != null && !pending.isEmpty()) || taskRunScheduler.getRunningTaskRun(taskId) != null;
+    }
+
+    private void recordOrphanedTaskId(String taskName, long taskId) {
+        if (taskName == null) {
+            return;
+        }
+        String lowerKey = TaskRunHistory.normalizeIgnoreCaseKey(taskName);
+        orphanedTaskIdsByLowerName.compute(lowerKey, (k, v) -> {
+            if (v == null) {
+                return ImmutableSet.of(taskId);
+            }
+            if (v.contains(taskId)) {
+                return v;
+            }
+            Set<Long> next = Sets.newLinkedHashSet(v);
+            next.add(taskId);
+            return ImmutableSet.copyOf(next);
+        });
+    }
+
     private void killAndDeleteTasks(List<Long> taskIdList) {
         for (long taskId : taskIdList) {
             Task task = idToTaskMap.get(taskId);
@@ -1065,12 +1118,19 @@ public class TaskManager implements MemoryTrackable {
                 continue;
             }
 
-            if (!killTask(task.getName(), true)) {
+            boolean killed = killTask(task.getName(), true);
+            if (!killed) {
                 LOG.warn("kill task failed: {}", task.getName());
             }
+            if (!killed || hasActiveTaskRuns(task.getId())) {
+                recordOrphanedTaskId(task.getName(), task.getId());
+            }
             idToTaskMap.remove(task.getId());
-            nameToTaskMap.remove(task.getName());
+            Task removedByName = nameToTaskMap.remove(task.getName());
             removeFromLowerNameIndex(task, null);
+            if (removedByName != null && removedByName != task) {
+                removeFromLowerNameIndex(removedByName, null);
+            }
         }
     }
 
@@ -1100,7 +1160,7 @@ public class TaskManager implements MemoryTrackable {
 
     public List<Task> filterTasks(TGetTasksParams params) {
         if (params != null && params.isSetTask_name() && params.getTask_name() != null) {
-            Set<Task> bucket = lowerNameToTasksMap.get(params.getTask_name().toLowerCase(Locale.ROOT));
+            Set<Task> bucket = lowerNameToTasksMap.get(TaskRunHistory.normalizeIgnoreCaseKey(params.getTask_name()));
             if (bucket == null || bucket.isEmpty()) {
                 return Lists.newArrayList();
             }
@@ -1419,33 +1479,85 @@ public class TaskManager implements MemoryTrackable {
             matchedByQueryId.put(queryId, status);
         };
 
-        Set<Task> matchedTasks = (params != null && params.isSetTask_name() && params.getTask_name() != null)
-                ? lowerNameToTasksMap.get(params.getTask_name().toLowerCase(Locale.ROOT))
-                : null;
-        if (matchedTasks != null && !matchedTasks.isEmpty()) {
-            Set<Long> matchedTaskIds = Sets.newLinkedHashSet();
-            for (Task task : matchedTasks) {
-                if (task.getName().equalsIgnoreCase(params.getTask_name())) {
-                    matchedTaskIds.add(task.getId());
+        String lowerKey = null;
+        Set<Long> matchedTaskIds = null;
+        Set<Long> orphanedToCheck = null;
+        if (params != null && params.isSetTask_name() && params.getTask_name() != null) {
+            lowerKey = TaskRunHistory.normalizeIgnoreCaseKey(params.getTask_name());
+            Set<Task> matchedTasks = lowerNameToTasksMap.get(lowerKey);
+            Set<Long> orphanedIds = orphanedTaskIdsByLowerName.isEmpty()
+                    ? null : orphanedTaskIdsByLowerName.get(lowerKey);
+            Set<Long> activeTaskIds = Sets.newLinkedHashSet();
+            if (matchedTasks != null) {
+                for (Task task : matchedTasks) {
+                    if (task.getName().equalsIgnoreCase(params.getTask_name())) {
+                        activeTaskIds.add(task.getId());
+                    }
                 }
             }
+            matchedTaskIds = Sets.newLinkedHashSet(activeTaskIds);
+            if (orphanedIds != null && !orphanedIds.isEmpty()) {
+                for (Long orphanId : orphanedIds) {
+                    if (!activeTaskIds.contains(orphanId)) {
+                        matchedTaskIds.add(orphanId);
+                        if (orphanedToCheck == null) {
+                            orphanedToCheck = Sets.newHashSet();
+                        }
+                        orphanedToCheck.add(orphanId);
+                    }
+                }
+            }
+        }
+        if (matchedTaskIds != null && !matchedTaskIds.isEmpty()) {
             // Include taskId 0 for unregistered TaskRuns (e.g. TaskBuilder.buildMvTask in tests).
             matchedTaskIds.add(0L);
+            Set<Long> activeOrphans = null;
             for (long taskId : matchedTaskIds) {
                 Set<TaskRun> pendingTaskRuns = taskRunScheduler.getPendingTaskRunsByTaskId(taskId);
-                if (pendingTaskRuns != null) {
+                boolean hasPending = pendingTaskRuns != null && !pendingTaskRuns.isEmpty();
+                if (hasPending) {
                     pendingTaskRuns.stream()
                             .map(TaskRun::getStatus)
                             .filter(t -> t.match(params))
                             .forEach(collector);
                 }
+                if (hasPending && orphanedToCheck != null && orphanedToCheck.contains(taskId)) {
+                    if (activeOrphans == null) {
+                        activeOrphans = Sets.newHashSet();
+                    }
+                    activeOrphans.add(taskId);
+                }
             }
             for (long taskId : matchedTaskIds) {
                 TaskRun runningTaskRun = taskRunScheduler.getRunningTaskRun(taskId);
                 if (runningTaskRun != null) {
+                    if (orphanedToCheck != null && orphanedToCheck.contains(taskId)) {
+                        if (activeOrphans == null) {
+                            activeOrphans = Sets.newHashSet();
+                        }
+                        activeOrphans.add(taskId);
+                    }
                     TaskRunStatus status = runningTaskRun.getStatus();
                     if (status != null && status.match(params)) {
                         collector.accept(status);
+                    }
+                }
+            }
+            if (orphanedToCheck != null) {
+                final String pruneKey = lowerKey;
+                for (Long orphanId : orphanedToCheck) {
+                    if (activeOrphans == null || !activeOrphans.contains(orphanId)) {
+                        orphanedTaskIdsByLowerName.computeIfPresent(pruneKey, (k, ids) -> {
+                            if (!ids.contains(orphanId)) {
+                                return ids;
+                            }
+                            if (ids.size() == 1) {
+                                return null;
+                            }
+                            Set<Long> next = Sets.newLinkedHashSet(ids);
+                            next.remove(orphanId);
+                            return next.isEmpty() ? null : ImmutableSet.copyOf(next);
+                        });
                     }
                 }
             }

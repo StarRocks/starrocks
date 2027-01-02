@@ -1161,4 +1161,114 @@ public class TaskRunHistoryTest {
             Config.enable_task_history_archive = oldArchive;
         }
     }
+
+    @Test
+    public void testCaseOnlyCollidingQueryIds() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            TaskRunHistory history = new TaskRunHistory();
+            history.addHistory(makeStatus("qid_Alpha", "task_1", "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("QID_ALPHA", "task_2", "db2", Constants.TaskRunState.FAILED));
+
+            TGetTasksParams byQid = new TGetTasksParams();
+            byQid.setQuery_id("qid_alpha");
+            List<TaskRunStatus> both = history.lookupHistory(byQid);
+            assertEquals(2, both.size());
+            assertEquals("QID_ALPHA", both.get(0).getQueryId());
+            assertEquals("qid_Alpha", both.get(1).getQueryId());
+
+            TGetTasksParams combinedDb = new TGetTasksParams();
+            combinedDb.setQuery_id("qid_alpha");
+            combinedDb.setDb("db1");
+            List<TaskRunStatus> db1Only = history.lookupHistory(combinedDb);
+            assertEquals(1, db1Only.size());
+            assertEquals("qid_Alpha", db1Only.get(0).getQueryId());
+
+            TGetTasksParams combinedState = new TGetTasksParams();
+            combinedState.setQuery_id("qid_alpha");
+            combinedState.setState("FAILED");
+            List<TaskRunStatus> failedOnly = history.lookupHistory(combinedState);
+            assertEquals(1, failedOnly.size());
+            assertEquals("QID_ALPHA", failedOnly.get(0).getQueryId());
+
+            history.removeTaskByQueryId("QID_ALPHA");
+            assertNull(history.getTask("QID_ALPHA"));
+            assertEquals("qid_Alpha", history.getTask("qid_Alpha").getQueryId());
+
+            List<TaskRunStatus> remaining = history.lookupHistory(byQid);
+            assertEquals(1, remaining.size());
+            assertEquals("qid_Alpha", remaining.get(0).getQueryId());
+
+            history.removeTaskByQueryId("qid_Alpha");
+            assertTrue(history.lookupHistory(byQid).isEmpty());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
+
+    @Test
+    public void testNonAsciiUnicodeIgnoreCaseLookup() {
+        boolean oldArchive = Config.enable_task_history_archive;
+        Config.enable_task_history_archive = false;
+        try {
+            assertNull(TaskRunHistory.normalizeIgnoreCaseKey(null));
+
+            String sigmaUpper = "task_" + (char) 0x03A3;
+            String sigmaLower = "task_" + (char) 0x03C3;
+            String sigmaFinal = "task_" + (char) 0x03C2;
+            String dottedI = "task_" + (char) 0x0130;
+            String longSQueryId = "qid_" + (char) 0x017F;
+
+            assertTrue(sigmaUpper.equalsIgnoreCase(sigmaLower));
+            assertTrue(sigmaUpper.equalsIgnoreCase(sigmaFinal));
+            assertTrue(dottedI.equalsIgnoreCase("task_i"));
+            assertTrue(longSQueryId.equalsIgnoreCase("qid_s"));
+
+            assertEquals(TaskRunHistory.normalizeIgnoreCaseKey(sigmaUpper),
+                    TaskRunHistory.normalizeIgnoreCaseKey(sigmaLower));
+            assertEquals(TaskRunHistory.normalizeIgnoreCaseKey(sigmaUpper),
+                    TaskRunHistory.normalizeIgnoreCaseKey(sigmaFinal));
+            assertEquals(TaskRunHistory.normalizeIgnoreCaseKey(dottedI),
+                    TaskRunHistory.normalizeIgnoreCaseKey("task_i"));
+            assertEquals(TaskRunHistory.normalizeIgnoreCaseKey(longSQueryId),
+                    TaskRunHistory.normalizeIgnoreCaseKey("qid_s"));
+
+            TaskRunHistory history = new TaskRunHistory();
+            history.addHistory(makeStatus("q_sigma", sigmaUpper, "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus("q_dotted", dottedI, "db1", Constants.TaskRunState.SUCCESS));
+            history.addHistory(makeStatus(longSQueryId, "task_long_s", "db1", Constants.TaskRunState.SUCCESS));
+
+            TGetTasksParams bySigmaLower = new TGetTasksParams();
+            bySigmaLower.setTask_name(sigmaLower);
+            List<TaskRunStatus> sigmaRes = history.lookupHistory(bySigmaLower);
+            assertEquals(1, sigmaRes.size());
+            assertEquals("q_sigma", sigmaRes.get(0).getQueryId());
+
+            TGetTasksParams bySigmaFinal = new TGetTasksParams();
+            bySigmaFinal.setTask_name(sigmaFinal);
+            assertEquals(1, history.lookupHistory(bySigmaFinal).size());
+
+            TGetTasksParams byAsciiI = new TGetTasksParams();
+            byAsciiI.setTask_name("task_i");
+            List<TaskRunStatus> dottedRes = history.lookupHistory(byAsciiI);
+            assertEquals(1, dottedRes.size());
+            assertEquals("q_dotted", dottedRes.get(0).getQueryId());
+
+            TGetTasksParams byAsciiS = new TGetTasksParams();
+            byAsciiS.setQuery_id("qid_s");
+            List<TaskRunStatus> longSRes = history.lookupHistory(byAsciiS);
+            assertEquals(1, longSRes.size());
+            assertEquals(longSQueryId, longSRes.get(0).getQueryId());
+
+            history.removeTaskByQueryId("q_sigma");
+            history.removeTaskByQueryId("q_dotted");
+            history.removeTaskByQueryId(longSQueryId);
+            assertTrue(history.lookupHistory(bySigmaLower).isEmpty());
+            assertTrue(history.lookupHistory(byAsciiI).isEmpty());
+            assertTrue(history.lookupHistory(byAsciiS).isEmpty());
+        } finally {
+            Config.enable_task_history_archive = oldArchive;
+        }
+    }
 }

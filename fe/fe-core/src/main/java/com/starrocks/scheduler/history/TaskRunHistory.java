@@ -50,18 +50,30 @@ public class TaskRunHistory {
     // QueryId -> TaskRunStatus
     // The same task-id may contain multi history task run status, so use query_id instead.
     private final Map<String, TaskRunStatus> historyTaskRunMap = Maps.newLinkedHashMap();
-    // Secondary index: lower(QueryId) -> TaskRunStatus for case-insensitive O(1) lookup.
-    // UUIDs are expected not to have case-only collisions.
-    private final Map<String, TaskRunStatus> lowerQueryIdMap = Maps.newHashMap();
+    // Secondary index: normalizeIgnoreCaseKey(QueryId) -> (QueryId -> TaskRunStatus) in insertion order.
+    private final Map<String, Map<String, TaskRunStatus>> lowerQueryIdMap = Maps.newHashMap();
     // TaskName -> TaskRunStatus
     private final Map<String, TaskRunStatus> taskName2Status = Maps.newLinkedHashMap();
-    // Secondary index: lower(TaskName) -> (QueryId -> TaskRunStatus) in insertion order
+    // Secondary index: normalizeIgnoreCaseKey(TaskName) -> (QueryId -> TaskRunStatus) in insertion order
     private final Map<String, Map<String, TaskRunStatus>> taskNameToHistoryMap = Maps.newHashMap();
 
     private final TaskRunHistoryTable historyTable = new TaskRunHistoryTable();
 
-    private static String normalizeTaskName(String taskName) {
-        return taskName == null ? null : taskName.toLowerCase(Locale.ROOT);
+    public static String normalizeIgnoreCaseKey(String value) {
+        if (value == null) {
+            return null;
+        }
+        int len = value.length();
+        for (int i = 0; i < len; i++) {
+            if (value.charAt(i) >= 128) {
+                char[] chars = new char[len];
+                for (int j = 0; j < len; j++) {
+                    chars[j] = Character.toLowerCase(Character.toUpperCase(value.charAt(j)));
+                }
+                return new String(chars);
+            }
+        }
+        return value.toLowerCase(Locale.ROOT);
     }
 
     public void addHistory(TaskRunStatus status) {
@@ -76,11 +88,13 @@ public class TaskRunHistory {
             }
             historyTaskRunMap.put(queryId, status);
             if (queryId != null) {
-                lowerQueryIdMap.put(queryId.toLowerCase(Locale.ROOT), status);
+                lowerQueryIdMap
+                        .computeIfAbsent(normalizeIgnoreCaseKey(queryId), k -> Maps.newLinkedHashMap())
+                        .put(queryId, status);
             }
             taskName2Status.put(status.getTaskName(), status);
             taskNameToHistoryMap
-                    .computeIfAbsent(normalizeTaskName(status.getTaskName()), k -> Maps.newLinkedHashMap())
+                    .computeIfAbsent(normalizeIgnoreCaseKey(status.getTaskName()), k -> Maps.newLinkedHashMap())
                     .put(queryId, status);
         } finally {
             rwLock.writeLock().unlock();
@@ -134,10 +148,17 @@ public class TaskRunHistory {
         TaskRunStatus task = historyTaskRunMap.remove(queryId);
         if (task != null) {
             if (queryId != null) {
-                lowerQueryIdMap.remove(queryId.toLowerCase(Locale.ROOT), task);
+                String lowerQid = normalizeIgnoreCaseKey(queryId);
+                Map<String, TaskRunStatus> queryRuns = lowerQueryIdMap.get(lowerQid);
+                if (queryRuns != null) {
+                    queryRuns.remove(queryId);
+                    if (queryRuns.isEmpty()) {
+                        lowerQueryIdMap.remove(lowerQid);
+                    }
+                }
             }
             String taskName = task.getTaskName();
-            String lowerTaskName = normalizeTaskName(taskName);
+            String lowerTaskName = normalizeIgnoreCaseKey(taskName);
             Map<String, TaskRunStatus> taskRuns = taskNameToHistoryMap.get(lowerTaskName);
             if (taskRuns != null) {
                 taskRuns.remove(queryId);
@@ -157,7 +178,7 @@ public class TaskRunHistory {
     }
 
     private void refreshLatestTaskStatusLocked(String taskName) {
-        Map<String, TaskRunStatus> taskRuns = taskNameToHistoryMap.get(normalizeTaskName(taskName));
+        Map<String, TaskRunStatus> taskRuns = taskNameToHistoryMap.get(normalizeIgnoreCaseKey(taskName));
         if (taskRuns == null || taskRuns.isEmpty()) {
             taskName2Status.remove(taskName);
             return;
@@ -207,7 +228,7 @@ public class TaskRunHistory {
         rwLock.readLock().lock();
         try {
             for (String taskName : taskNames) {
-                String lowerTaskName = normalizeTaskName(taskName);
+                String lowerTaskName = normalizeIgnoreCaseKey(taskName);
                 if (!seenKeys.add(lowerTaskName)) {
                     continue;
                 }
@@ -255,18 +276,22 @@ public class TaskRunHistory {
         rwLock.readLock().lock();
         try {
             if (params != null && params.isSetQuery_id() && params.getQuery_id() != null) {
-                String queryId = params.getQuery_id();
-                TaskRunStatus status = historyTaskRunMap.get(queryId);
-                if (status == null) {
-                    status = lowerQueryIdMap.get(queryId.toLowerCase(Locale.ROOT));
-                }
-                if (status != null && status.match(params)) {
-                    result = Lists.newArrayList(status);
+                Map<String, TaskRunStatus> queryRuns =
+                        lowerQueryIdMap.get(normalizeIgnoreCaseKey(params.getQuery_id()));
+                if (queryRuns != null && !queryRuns.isEmpty()) {
+                    result = Lists.newArrayListWithCapacity(queryRuns.size());
+                    for (TaskRunStatus status : queryRuns.values()) {
+                        if (status.match(params)) {
+                            result.add(status);
+                        }
+                    }
+                    Collections.reverse(result);
                 } else {
                     result = Lists.newArrayList();
                 }
             } else if (params != null && params.isSetTask_name() && params.getTask_name() != null) {
-                Map<String, TaskRunStatus> taskRuns = taskNameToHistoryMap.get(normalizeTaskName(params.getTask_name()));
+                Map<String, TaskRunStatus> taskRuns =
+                        taskNameToHistoryMap.get(normalizeIgnoreCaseKey(params.getTask_name()));
                 if (taskRuns != null && !taskRuns.isEmpty()) {
                     result = Lists.newArrayListWithCapacity(taskRuns.size());
                     for (TaskRunStatus status : taskRuns.values()) {
