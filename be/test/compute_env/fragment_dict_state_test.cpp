@@ -47,19 +47,34 @@ TEST(FragmentDictStateTest, InitQueryAndLoadGlobalDicts) {
 
     FragmentDictState fragment_dict_state;
 
+    // Leave only 16 bytes free in the first 4096-byte MemPool chunk so inserting an 11-byte key with
+    // SLICE_MEMEQUAL_OVERFLOW_PADDING (15 bytes) reserve must allocate a new chunk instead of fitting
+    // with only 5 trailing bytes.
+    ASSERT_NE(nullptr, state.instance_mem_pool()->allocate(4096 - 16));
+    const int64_t reserved_before = state.instance_mem_pool()->total_reserved_bytes();
+
     ASSERT_OK(
             fragment_dict_state.init_query_global_dict(&state, {make_global_dict(3, 11, {0, 1}, {"", "query-value"})}));
+    EXPECT_GT(state.instance_mem_pool()->total_reserved_bytes(), reserved_before);
     ASSERT_OK(fragment_dict_state.init_load_global_dict(&state, {make_global_dict(5, 17, {0, 2}, {"", "load-value"})}));
+    EXPECT_GE(state.instance_mem_pool()->total_reserved_bytes() - state.instance_mem_pool()->total_allocated_bytes(),
+              SLICE_MEMEQUAL_OVERFLOW_PADDING);
 
     const auto& query_dicts = fragment_dict_state.query_global_dicts();
     ASSERT_EQ(1, query_dicts.size());
     ASSERT_NE(query_dicts.find(3), query_dicts.end());
-    EXPECT_EQ("query-value", query_dicts.find(3)->second.second.find(1)->second.to_string());
+    Slice query_slice = query_dicts.find(3)->second.second.find(1)->second;
+    EXPECT_EQ("query-value", query_slice.to_string());
+    std::string query_probe = "query-value" + std::string(SLICE_MEMEQUAL_OVERFLOW_PADDING, '\x5A');
+    EXPECT_EQ(1, query_dicts.find(3)->second.first.find(Slice(query_probe.data(), query_slice.size))->second);
 
     const auto& load_dicts = fragment_dict_state.load_global_dicts();
     ASSERT_EQ(1, load_dicts.size());
     ASSERT_NE(load_dicts.find(5), load_dicts.end());
-    EXPECT_EQ("load-value", load_dicts.find(5)->second.second.find(2)->second.to_string());
+    Slice load_slice = load_dicts.find(5)->second.second.find(2)->second;
+    EXPECT_EQ("load-value", load_slice.to_string());
+    std::string load_probe = "load-value" + std::string(SLICE_MEMEQUAL_OVERFLOW_PADDING, '\x5A');
+    EXPECT_EQ(2, load_dicts.find(5)->second.first.find(Slice(load_probe.data(), load_slice.size))->second);
 
     const auto& versions = fragment_dict_state.load_dict_versions();
     ASSERT_NE(versions.find(5), versions.end());
