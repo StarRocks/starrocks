@@ -382,6 +382,8 @@ public class StmtExecutor {
     private ShowResultSet proxyResultSet = null;
     // Authoritative result-batch or forwarded statistics; coordinator snapshots are read on demand.
     private PQueryStatistics statisticsForAuditLog;
+    // Only set for a recursive CTE, see RecursiveCTEExecutor.
+    private String digestBeforeSplit;
     private volatile List<StmtExecutor> subStmtExecutors;
     // Set as soon as a cancellation reaches this statement, by whatever route: KILL QUERY, a cancelled
     // TaskRun, a closed client. cancel() itself only reaches the coordinator, so once a statement has
@@ -657,6 +659,10 @@ public class StmtExecutor {
         } else {
             return leaderOpExecutor.sendResultToChannel(channel);
         }
+    }
+
+    public String getDigestBeforeSplit() {
+        return digestBeforeSplit;
     }
 
     public StatementBase getParsedStmt() {
@@ -1097,6 +1103,7 @@ public class StmtExecutor {
                 }
                 cteExecutor = new RecursiveCTEExecutor(context);
                 parsedStmt = cteExecutor.splitOuterStmt(parsedStmt);
+                digestBeforeSplit = cteExecutor.getDigestBeforeSplit();
                 if (parsedStmt.isExplain()) {
                     // Every time set no send flag and clean all data in buffer
                     context.getMysqlChannel().reset();

@@ -20,6 +20,7 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ConnectProcessor;
 import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.sql.analyzer.Analyzer;
@@ -83,15 +84,23 @@ public class RecursiveCTEExecutor {
 
     private final ConnectContext connectContext;
 
+    // The split statement reads temporary tables whose names are new in every execution, and so would be its digest.
+    private String digestBeforeSplit;
+
     public RecursiveCTEExecutor(ConnectContext connectContext) {
         this.connectContext = connectContext;
     }
 
     public StatementBase splitOuterStmt(StatementBase stmt) {
         analyze(stmt, connectContext);
+        digestBeforeSplit = ConnectProcessor.computeStatementDigest(stmt);
         RecursiveCTESplitter splitter = new RecursiveCTESplitter();
         splitter.visit(stmt, null);
         return stmt;
+    }
+
+    public String getDigestBeforeSplit() {
+        return digestBeforeSplit;
     }
 
     public String explainCTE(StatementBase stmt) {
@@ -120,6 +129,8 @@ public class RecursiveCTEExecutor {
 
     public void prepareRecursiveCTE() throws Exception {
         UUID origUUID = connectContext.getQueryId();
+        // Each INSERT below sets it to false for itself.
+        boolean origIsQuery = connectContext.getState().isQuery();
         try (var ignore = Tracers.watchScope("prepareRecursiveCTE");
                 var ignoredSource = connectContext.keepQuerySource()) {
             prepareRecursiveCTEImpl();
@@ -129,6 +140,7 @@ public class RecursiveCTEExecutor {
         } finally {
             connectContext.setQueryId(origUUID);
             connectContext.setExecutionId(UUIDUtil.toTUniqueId(origUUID));
+            connectContext.getState().setIsQuery(origIsQuery);
         }
     }
 
