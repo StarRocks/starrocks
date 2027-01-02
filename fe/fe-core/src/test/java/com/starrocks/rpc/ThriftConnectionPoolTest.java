@@ -16,6 +16,7 @@ package com.starrocks.rpc;
 
 import com.starrocks.thrift.FrontendService;
 import com.starrocks.thrift.TNetworkAddress;
+import org.apache.thrift.transport.TSocket;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,6 +44,23 @@ public class ThriftConnectionPoolTest {
 
     private static boolean isOpen(FrontendService.Client client) {
         return client.getOutputProtocol().getTransport().isOpen();
+    }
+
+    @Test
+    public void testBackendStatusReadTimeoutOnBorrowAndReopen() throws Exception {
+        ThriftConnectionPool<FrontendService.Client> pool = ThriftConnectionPool.BACKEND_STATUS_POOL;
+        FrontendService.Client client = pool.borrowObject(address, 310000);
+        try {
+            TSocket socket = (TSocket) client.getOutputProtocol().getTransport();
+            Assertions.assertEquals(500, pool.getDefaultTimeoutMs());
+            Assertions.assertEquals(1500, socket.getSocket().getSoTimeout());
+            Assertions.assertTrue(pool.reopen(client, 310000));
+            Assertions.assertEquals(1500, socket.getSocket().getSoTimeout());
+            Assertions.assertTrue(pool.reopen(client, 250));
+            Assertions.assertEquals(250, socket.getSocket().getSoTimeout());
+        } finally {
+            pool.invalidateObject(address, client);
+        }
     }
 
     @Test

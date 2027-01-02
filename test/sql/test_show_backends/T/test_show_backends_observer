@@ -1,0 +1,8 @@
+-- name: test_show_backends_observer @multi_fe @native
+-- Only the leader receives tablet reports. An observer serving its local snapshot would always show N/A.
+-- Wait for any backend to report without comparing timestamps or assuming a particular backend count.
+LOOP {
+  PROPERTY: {"timeout": 120, "interval": 2, "desc": "read a leader tablet report through the observer"}
+  observer: result=SHOW BACKENDS;
+  CHECK: re.search('"lastSuccessReportTabletsTime":"[0-9]', str(${result})) is not None
+} END LOOP
