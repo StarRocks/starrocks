@@ -114,6 +114,9 @@ public:
 
     ChunkPtr get_result_chunk() { return _result_chunk; }
 
+    // Whether finalize() has split deleted keys off the result chunk. It does not when the sink keeps the __op column.
+    bool has_deletes() const { return _deletes != nullptr; }
+
     bool check_supported_column_partial_update(const Chunk& chunk);
 
     const MemtableStats& get_stat() const { return _stats; }

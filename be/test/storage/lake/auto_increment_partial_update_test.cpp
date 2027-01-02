@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <map>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <string>
@@ -26,6 +27,7 @@
 #include "column/schema.h"
 #include "column/vectorized_fwd.h"
 #include "common/logging.h"
+#include "gen_cpp/Types_types.h"
 #include "storage/chunk_helper.h"
 #include "storage/datum_variant.h"
 #include "storage/lake/delta_writer.h"
@@ -37,6 +39,7 @@
 #include "storage/lake/test_util.h"
 #include "storage/lake/transactions.h"
 #include "storage/rowset/segment_options.h"
+#include "storage/storage_engine.h"
 #include "storage/tablet_schema.h"
 #include "storage/variant_tuple.h"
 #include "testutil/assert.h"
@@ -192,6 +195,7 @@ protected:
     std::shared_ptr<TabletSchema> _tablet_schema;
     std::shared_ptr<Schema> _schema;
     int64_t _partition_id = 7561;
+    int64_t _table_id = next_id();
     std::vector<SlotDescriptor> _slots;
     std::vector<SlotDescriptor*> _slot_pointers;
     Chunk::SlotHashMap _slot_cid_map;
@@ -424,6 +428,162 @@ TEST_F(LakeAutoIncrementPartialUpdateTest, test_resolve_conflict) {
     SyncPoint::GetInstance()->ClearAllCallBacks();
     SyncPoint::GetInstance()->DisableProcessing();
 }
+
+// Loads with an __op column that leave out the AUTO_INCREMENT column. The parameter is whether the load has c2: only then
+// it goes through the load spill.
+class LakeAutoIncrementWithDeletesTest : public LakeAutoIncrementPartialUpdateTest,
+                                         public testing::WithParamInterface<bool> {
+public:
+    void SetUp() override {
+        LakeAutoIncrementPartialUpdateTest::SetUp();
+        recreate_schema(1);
+
+        // There is no FE to ask for ids.
+        SyncPoint::GetInstance()->EnableProcessing();
+        SyncPoint::GetInstance()->SetCallBack("StorageEngine::get_next_increment_id_interval.1", [this](void* arg) {
+            if (_ids == nullptr) {
+                _ids = *static_cast<std::shared_ptr<AutoIncrementMeta>*>(arg);
+                _ids->min = kFirstNewId;
+                _ids->max = kFirstNewId + 1000;
+            }
+        });
+    }
+
+    void TearDown() override {
+        SyncPoint::GetInstance()->ClearCallBack("StorageEngine::get_next_increment_id_interval.1");
+        SyncPoint::GetInstance()->DisableProcessing();
+        LakeAutoIncrementPartialUpdateTest::TearDown();
+    }
+
+protected:
+    struct RowOp {
+        int key;
+        int64_t c2;
+        TOpType::type op;
+    };
+
+    static bool has_c2() { return GetParam(); }
+
+    static RowOp upsert(int key, int64_t c2) { return {key, c2, TOpType::UPSERT}; }
+
+    // The id that load_every_column() gives to a key.
+    static int64_t old_id(int key) { return 100 + key; }
+
+    void load_every_column(const std::vector<RowOp>& rows) { load(true, true, {rows}); }
+
+    std::unique_ptr<DeltaWriter> open_writer(bool with_c1, bool with_c2) {
+        _slot_descs.clear();
+        _slot_descs.emplace_back(0, "c0", TYPE_INT_DESC);
+        _slot_descs.emplace_back(1, "c1", TYPE_BIGINT_DESC);
+        if (with_c2) {
+            _slot_descs.emplace_back(2, "c2", TYPE_BIGINT_DESC);
+        }
+        _slot_descs.emplace_back(_slot_descs.size(), "__op", TYPE_TINYINT_DESC);
+        _slots.clear();
+        for (auto& slot : _slot_descs) {
+            _slots.emplace_back(&slot);
+        }
+
+        auto delta_writer = DeltaWriterBuilder()
+                                    .set_tablet_manager(_tablet_mgr.get())
+                                    .set_tablet_id(_tablet_metadata->id())
+                                    .set_txn_id(next_id())
+                                    .set_partition_id(_partition_id)
+                                    .set_mem_tracker(_mem_tracker.get())
+                                    .set_schema_id(_tablet_schema->id())
+                                    .set_slot_descriptors(&_slots)
+                                    .set_miss_auto_increment_column(!with_c1)
+                                    .set_table_id(_table_id)
+                                    .build();
+        CHECK_OK(delta_writer.status());
+        CHECK_OK(delta_writer.value()->open());
+        return std::move(delta_writer).value();
+    }
+
+    Status write(DeltaWriter* delta_writer, bool with_c1, bool with_c2, const std::vector<RowOp>& rows) {
+        auto c0 = Int32Column::create();
+        auto c1 = Int64Column::create();
+        auto c2 = Int64Column::create();
+        auto op = Int8Column::create();
+        for (const auto& row : rows) {
+            c0->append(row.key);
+            c1->append(with_c1 ? old_id(row.key) : int64_t{0});
+            c2->append(row.c2);
+            op->append(static_cast<int8_t>(row.op));
+        }
+        Columns columns;
+        columns.emplace_back(std::move(c0));
+        columns.emplace_back(std::move(c1));
+        if (with_c2) {
+            columns.emplace_back(std::move(c2));
+        }
+        columns.emplace_back(std::move(op));
+        Chunk::SlotHashMap slot_id_to_index;
+        for (size_t i = 0; i < _slots.size(); i++) {
+            slot_id_to_index.emplace(_slots[i]->id(), i);
+        }
+        Chunk chunk(std::move(columns), slot_id_to_index);
+        std::vector<uint32_t> indexes(rows.size());
+        std::iota(indexes.begin(), indexes.end(), 0);
+        return delta_writer->write(chunk, indexes.data(), indexes.size());
+    }
+
+    // Write `memtables`, each flushed on its own, in a transaction that is not published yet. Returns its id.
+    StatusOr<int64_t> write_txn(bool with_c1, bool with_c2, const std::vector<std::vector<RowOp>>& memtables) {
+        auto delta_writer = open_writer(with_c1, with_c2);
+        for (const auto& rows : memtables) {
+            RETURN_IF_ERROR(write(delta_writer.get(), with_c1, with_c2, rows));
+            RETURN_IF_ERROR(delta_writer->manual_flush());
+        }
+        RETURN_IF_ERROR(delta_writer->finish_with_txnlog());
+        const int64_t txn_id = delta_writer->txn_id();
+        delta_writer->close();
+        return txn_id;
+    }
+
+    // Load `memtables`, each flushed on its own, as the next version of the tablet.
+    void load(bool with_c1, bool with_c2, const std::vector<std::vector<RowOp>>& memtables) {
+        ASSIGN_OR_ABORT(const int64_t txn_id, write_txn(with_c1, with_c2, memtables));
+        ASSERT_OK(publish_single_version(_tablet_metadata->id(), ++_version, txn_id).status());
+
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_metadata->id(), _version));
+        ASSERT_EQ(memtables.size(), metadata->rowsets(metadata->rowsets_size() - 1).segment_metas_size());
+    }
+
+    static constexpr int64_t kFirstNewId = 1000;
+
+    int64_t _version = 1;
+    std::shared_ptr<AutoIncrementMeta> _ids;
+    std::vector<SlotDescriptor> _slot_descs;
+    std::vector<SlotDescriptor*> _slots;
+};
+
+// Nobody waits for a manual flush. When one fails, the rows of its memtable are gone, and the load has to fail later.
+TEST_P(LakeAutoIncrementWithDeletesTest, test_failed_manual_flush) {
+    ASSERT_NO_FATAL_FAILURE(load_every_column({upsert(0, 0), upsert(1, 1)}));
+    auto delta_writer = open_writer(false, has_c2());
+    ASSERT_OK(write(delta_writer.get(), false, has_c2(), {upsert(2, 12)}));
+    ASSERT_OK(delta_writer->manual_flush());
+    ASSERT_NE(nullptr, _ids);
+
+    // Key 4 is new, so its row needs an id. No id is left, and there is no FE to ask for more.
+    const int64_t max_id = _ids->max;
+    _ids->max = _ids->min;
+    ASSERT_OK(write(delta_writer.get(), false, has_c2(), {upsert(1, 11), upsert(4, 14)}));
+    const auto flush_st = delta_writer->manual_flush();
+    ASSERT_FALSE(flush_st.ok());
+
+    // There are ids again, but the rows of keys 1 and 4 are gone.
+    _ids->max = max_id;
+    EXPECT_EQ(flush_st.to_string(false), write(delta_writer.get(), false, has_c2(), {upsert(3, 13)}).to_string(false));
+    EXPECT_EQ(flush_st.to_string(false), delta_writer->finish_with_txnlog().status().to_string(false));
+    delta_writer->close();
+}
+
+INSTANTIATE_TEST_SUITE_P(LakeAutoIncrementWithDeletesTest, LakeAutoIncrementWithDeletesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return std::string(info.param ? "with_c2" : "without_c2");
+                         });
 
 // A load that leaves out the AUTO_INCREMENT column writes a candidate id for each of its rows, and publish picks: a new
 // row takes its candidate, a row whose key exists keeps the id it has. When the load was written before a tablet split
