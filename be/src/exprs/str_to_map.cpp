@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
-#include <stack>
+#include <vector>
 
 #include "base/string/utf8.h"
 #include "column/array_column.h"
@@ -87,14 +87,21 @@ StatusOr<ColumnPtr> StringFunctions::str_to_map_v1(FunctionContext* context, con
     res_offsets->append(0);
     res_null->resize(column_size);
 
-    auto is_unique = [=](std::vector<Slice>& exist_slice, Slice&& s) {
-        for (auto& tmp : exist_slice) {
-            if (s == tmp) {
-                return false;
+    // The entries of the current row, kept across rows so that a row allocates nothing. They are collected from
+    // the last string to the first so that the last duplicate key wins, and emitted in reverse.
+    struct Entry {
+        Slice key;
+        Slice value;
+        bool value_is_null;
+    };
+    std::vector<Entry> entries;
+    auto add_if_unique = [&entries](Slice key, Slice value, bool value_is_null) {
+        for (const auto& e : entries) {
+            if (key == e.key) {
+                return;
             }
         }
-        exist_slice.emplace_back(s);
-        return true;
+        entries.push_back({key, value, value_is_null});
     };
     ColumnViewer string_viewer = ColumnViewer<TYPE_VARCHAR>(nullable_str);
     ColumnViewer delimiter_viewer = ColumnViewer<TYPE_VARCHAR>(
@@ -116,19 +123,13 @@ StatusOr<ColumnPtr> StringFunctions::str_to_map_v1(FunctionContext* context, con
             continue;
         }
         Slice delimiter = delimiter_viewer.value(i);
-        std::vector<Slice> tmp_slice;
-        std::stack<bool> val_is_null;
-        std::stack<Slice> tmp_keys, tmp_values;
+        entries.clear();
 
         // reverse order to get the last win.
         for (ssize_t off = offsets->get_data()[i + 1] - 1; off >= offsets->get_data()[i]; --off) {
             Slice haystack = string_viewer.value(off);
             if (haystack.empty()) { // return {"":NULL}
-                if (is_unique(tmp_slice, Slice(""))) {
-                    tmp_keys.emplace();
-                    tmp_values.emplace();
-                    val_is_null.push(true);
-                }
+                add_if_unique(Slice(""), Slice(), true);
                 continue;
             }
             if (delimiter.size == 0) { // return {`1-th`:`rest`}
@@ -137,11 +138,8 @@ StatusOr<ColumnPtr> StringFunctions::str_to_map_v1(FunctionContext* context, con
                 // (the value length) does not underflow into a huge size_t.
                 auto char_size = std::min<size_t>(UTF8_BYTE_LENGTH_TABLE[static_cast<unsigned char>(haystack.data[0])],
                                                   haystack.size);
-                if (is_unique(tmp_slice, Slice(haystack.data, char_size))) {
-                    tmp_keys.emplace(haystack.data, char_size);
-                    tmp_values.emplace(haystack.data + char_size, haystack.size - char_size);
-                    val_is_null.push(false);
-                }
+                add_if_unique(Slice(haystack.data, char_size),
+                              Slice(haystack.data + char_size, haystack.size - char_size), false);
             } else {
                 char* pos = nullptr;
                 if (delimiter.size == 1) {
@@ -150,36 +148,23 @@ StatusOr<ColumnPtr> StringFunctions::str_to_map_v1(FunctionContext* context, con
                     pos = reinterpret_cast<char*>(memmem(haystack.data, haystack.size, delimiter.data, delimiter.size));
                 }
                 if (pos != nullptr) { // return {`0-pos`:`rest`}
-                    if (is_unique(tmp_slice, Slice(haystack.data, pos - haystack.data))) {
-                        auto offset = pos - haystack.data + delimiter.size;
-                        tmp_keys.emplace(haystack.data, pos - haystack.data);
-                        tmp_values.emplace(haystack.data + offset, haystack.size - offset);
-                        val_is_null.push(false);
-                    }
+                    auto offset = pos - haystack.data + delimiter.size;
+                    add_if_unique(Slice(haystack.data, pos - haystack.data),
+                                  Slice(haystack.data + offset, haystack.size - offset), false);
                 } else { // return {`all`:null}
-                    if (is_unique(tmp_slice, Slice(haystack.data, haystack.size))) {
-                        tmp_keys.emplace(haystack.data, haystack.size);
-                        tmp_values.emplace();
-                        val_is_null.push(true);
-                    }
+                    add_if_unique(Slice(haystack.data, haystack.size), Slice(), true);
                 }
             }
         }
         // append in order
-        res_offsets->append(res_offsets->get_data().back() + tmp_keys.size());
-        while (!tmp_keys.empty()) {
-            auto key = tmp_keys.top();
-            auto val = tmp_values.top();
-            auto is_null = val_is_null.top();
-            keys_builder.append(key);
-            if (is_null) {
+        res_offsets->append(res_offsets->get_data().back() + entries.size());
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+            keys_builder.append(it->key);
+            if (it->value_is_null) {
                 values_builder.append_null();
             } else {
-                values_builder.append(val);
+                values_builder.append(it->value);
             }
-            tmp_keys.pop();
-            tmp_values.pop();
-            val_is_null.pop();
         }
     }
 
