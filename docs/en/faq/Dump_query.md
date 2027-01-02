@@ -23,9 +23,11 @@ The query_dump interface returns the information that FE relies on when executin
 * Table creation statement
 * Session variables
 * Number of BEs
-* Statistics information (Min, Max values in a column)
+* Column statistics, such as minimum and maximum values
 * Exception information (abnormal stack)
 * Explain costs info
+
+Starting with StarRocks 4.2.0, a query dump can include column histograms for replay. For native table scans, the dump captures histograms already available to the optimizer for the columns it reads. To retain histograms in the HTTP response, set `mock=false`. Desensitized dumps omit histograms because they can contain original column values. When present, the histogram includes buckets and most common values. Replay restores captured histograms with their column statistics and uses the available statistics for columns without a histogram.
 
 To ensure data privacy, we desensitize the meta information such as database names, table names, and column names. We also use the desensitized metadata to rewrite the query statements.
 
