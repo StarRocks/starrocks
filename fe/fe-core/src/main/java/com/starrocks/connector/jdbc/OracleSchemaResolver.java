@@ -32,6 +32,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static java.lang.Math.max;
@@ -216,8 +217,8 @@ public class OracleSchemaResolver extends JDBCSchemaResolver {
                 "WHERE TABLE_OWNER = ? AND TABLE_NAME = ? AND PARTITION_NAME IS NOT NULL " +
                 "ORDER BY PARTITION_POSITION";
         try (PreparedStatement ps = connection.prepareStatement(partitionNamesQuery)) {
-            ps.setString(1, databaseName.toUpperCase());
-            ps.setString(2, tableName.toUpperCase());
+            ps.setString(1, databaseName.toUpperCase(Locale.ROOT));
+            ps.setString(2, tableName.toUpperCase(Locale.ROOT));
             ps.setQueryTimeout(getQueryTimeoutSeconds());
             final ResultSet rs = ps.executeQuery();
             final ImmutableList.Builder<String> list = ImmutableList.builder();
@@ -247,8 +248,8 @@ public class OracleSchemaResolver extends JDBCSchemaResolver {
         final String partitionColumnsQuery = "SELECT DISTINCT COLUMN_NAME FROM ALL_PART_KEY_COLUMNS " +
                 "WHERE OWNER = ? AND NAME = ? ORDER BY COLUMN_POSITION";
         try (PreparedStatement ps = connection.prepareStatement(partitionColumnsQuery)) {
-            ps.setString(1, databaseName.toUpperCase());
-            ps.setString(2, tableName.toUpperCase());
+            ps.setString(1, databaseName.toUpperCase(Locale.ROOT));
+            ps.setString(2, tableName.toUpperCase(Locale.ROOT));
             ps.setQueryTimeout(getQueryTimeoutSeconds());
             final ResultSet rs = ps.executeQuery();
             final ImmutableList.Builder<String> list = ImmutableList.builder();
