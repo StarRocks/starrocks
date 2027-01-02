@@ -73,6 +73,7 @@ import com.starrocks.sql.optimizer.base.RangeDistributionSpec;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.OperatorBuilderFactory;
 import com.starrocks.sql.optimizer.operator.Projection;
+import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
@@ -650,6 +651,17 @@ public class MvRewritePreprocessor {
     }
 
     /**
+     * An aggregate without group-by keys returns one row even if its input is empty. But the refresh of an mv is skipped
+     * while its base tables have no data, so the mv is up to date and has no row.
+     * The context's mv was copied under the lock if the planner doesn't hold it, so its partitions are consistent.
+     */
+    public static boolean isScalarAggregateWithoutData(MaterializationContext mvContext) {
+        return mvContext.getMvExpression().getOp() instanceof LogicalAggregationOperator aggregation
+                && aggregation.getGroupingKeys().isEmpty()
+                && mvContext.getMv().getPartitions().stream().noneMatch(Partition::hasData);
+    }
+
+    /**
      * Return an invalid result if the given plan contexts are non-empty and none of them is a valid mv plan,
      * otherwise null (meaning the plan contexts do not rule the mv out).
      */
@@ -941,6 +953,11 @@ public class MvRewritePreprocessor {
                 MvCopyFailurePolicy.SKIP_ON_COPY_FAILURE);
         if (materializationContext == null) {
             logMVPrepare(connectContext, "Prepare MV {} failed to build materialization context", mv.getName());
+            return;
+        }
+        if (isScalarAggregateWithoutData(materializationContext)) {
+            logMVPrepare(tracers, connectContext, mv, "MV {} cannot be used for rewrite: it has no group-by keys and no data",
+                    mv.getName());
             return;
         }
         // add valid candidate mv to query materialization context, needs to synchronize queryMaterializationContext

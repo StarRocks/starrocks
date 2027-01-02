@@ -956,6 +956,31 @@ public class MvRewriteTest extends MVTestBase {
     }
 
     @Test
+    public void testScalarAggregateMvWithoutData() throws Exception {
+        starRocksAssert.withTable("create table empty_base (k int, v int) duplicate key(k) " +
+                "distributed by hash(k) properties('replication_num' = '1')");
+        createAndRefreshMv("create materialized view empty_scalar_mv distributed by random refresh deferred manual " +
+                "as select count(*) as c, sum(v) as s from empty_base");
+        String query = "select count(*) as c, sum(v) as s from empty_base";
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            PlanTestBase.assertContains(getFragmentPlan(query), "empty_scalar_mv");
+            // the real check of whether a partition has data
+            FeConstants.runningUnitTest = false;
+            for (boolean textMatch : List.of(true, false)) {
+                connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(textMatch);
+                // an aggregate is needed to get one row
+                PlanTestBase.assertContains(getFragmentPlan(query), "count(");
+            }
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(false);
+            dropMv("test", "empty_scalar_mv");
+            starRocksAssert.dropTable("empty_base");
+        }
+    }
+
+    @Test
     public void testAggExprRewrite() throws Exception {
         // Group by Cast Expr
         starRocksAssert.withMTable("json_tbl",

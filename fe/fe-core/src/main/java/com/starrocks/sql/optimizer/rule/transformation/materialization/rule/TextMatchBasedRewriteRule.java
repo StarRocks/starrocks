@@ -280,6 +280,11 @@ public class TextMatchBasedRewriteRule extends Rule {
                             "Skip text-based rewrite for {} because its metadata copy is unavailable", mv.getName());
                     continue;
                 }
+                if (MvRewritePreprocessor.isScalarAggregateWithoutData(mvContext)) {
+                    logMVRewrite(context, this, "MV {} cannot be used for rewrite: it has no group-by keys and no data",
+                            mv.getName());
+                    continue;
+                }
                 final LogicalOlapScanOperator mvScanOperator = mvContext.getScanMvOperator();
                 final List<ColumnRefOperator>  mvScanOutputColumns = MvUtils.getMvScanOutputColumnRefs(mv, mvScanOperator);
 
