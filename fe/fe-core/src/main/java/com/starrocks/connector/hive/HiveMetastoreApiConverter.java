@@ -152,7 +152,7 @@ public class HiveMetastoreApiConverter {
         if (database == null || database.getName() == null) {
             throw new StarRocksConnectorException("Hive database [%s] doesn't exist");
         }
-        return new Database(ConnectorTableId.CONNECTOR_ID_GENERATOR.getNextId().asLong(), dbName.toLowerCase(),
+        return new Database(ConnectorTableId.CONNECTOR_ID_GENERATOR.getNextId().asLong(), dbName.toLowerCase(Locale.ROOT),
                 database.getLocationUri());
     }
 
@@ -796,7 +796,7 @@ public class HiveMetastoreApiConverter {
     public static ColumnStatisticsObj convertSparkColumnStatistics(FieldSchema fieldSchema, Map<String, String> parameters) {
 
         String columnName = fieldSchema.getName();
-        String columnType = fieldSchema.getType().toLowerCase();
+        String columnType = fieldSchema.getType().toLowerCase(Locale.ROOT);
         String colStatsPrefix = "spark.sql.statistics.colStats." + columnName + ".";
         if (parameters.keySet().stream().noneMatch(k -> k.startsWith(colStatsPrefix))) {
             // return early if no stats for this column
