@@ -924,19 +924,21 @@ Status ChunkPredicateBuilder<E, Type>::normalize_join_runtime_filter(const SlotD
 
                 if (pred->null_in_set()) {
                     std::vector<BoxedExpr> containers;
-                    auto* new_in_pred =
-                            down_cast<VectorizedInConstPredicate<MappingType>*>(root_expr->clone(_opts.obj_pool));
                     const auto& childs = root_expr->children();
-                    for (const auto& child : childs) {
-                        new_in_pred->add_child(child);
+                    // If NULL is the only build key, only `IS NULL` is left. An IN over no value cannot become a
+                    // column range, so it would be pushed down as an expression. On a dictionary encoded column that
+                    // expression reads codes, but the storage layer evaluates it over the strings.
+                    if (!pred->hash_set().empty()) {
+                        auto* new_in_pred =
+                                down_cast<VectorizedInConstPredicate<MappingType>*>(root_expr->clone(_opts.obj_pool));
+                        for (const auto& child : childs) {
+                            new_in_pred->add_child(child);
+                        }
+                        new_in_pred->set_null_in_set(false);
+                        new_in_pred->set_is_join_runtime_filter(false);
+                        containers.emplace_back(new_in_pred);
                     }
-                    new_in_pred->set_null_in_set(false);
-                    new_in_pred->set_is_join_runtime_filter(false);
-
-                    auto* is_null_pred = _gen_is_null_pred(childs[0]);
-
-                    containers.emplace_back(new_in_pred);
-                    containers.emplace_back(is_null_pred);
+                    containers.emplace_back(_gen_is_null_pred(childs[0]));
 
                     ChunkPredicateBuilder<BoxedExpr, CompoundNodeType::OR> child_builder(_opts, containers, false);
                     auto normalized = child_builder.parse_conjuncts();

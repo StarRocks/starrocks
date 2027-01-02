@@ -777,6 +777,65 @@ TEST_F(ChunkPredicateBuilderTest, in_runtime_filter_has_null) {
               "{\"and\":[{\"or\":[{\"pred\":\"((columnId=1)IN(9,5,1,7,3))\"},{\"pred\":\"(ColumnId(1) IS NULL)\"}]}]}");
 }
 
+// A null-safe join whose build keys are all NULL: the IN filter holds no value and only matches NULL.
+TEST_F(ChunkPredicateBuilderTest, in_runtime_filter_has_only_null) {
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC, 1}, {"c2", TYPE_INT_DESC, 2}, {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+    _opts.enable_column_expr_predicate = true;
+
+    RuntimeFilterProbeCollector collector;
+    _opts.runtime_filters = &collector;
+
+    ColumnRef* col_ref = _pool.add(new ColumnRef(TYPE_INT_DESC, 1));
+    VectorizedInConstPredicateBuilder builder(&_runtime_state, &_pool, col_ref);
+    builder.set_eq_null(true);
+    builder.set_null_in_set(true);
+    builder.use_as_join_runtime_filter();
+    ASSERT_OK(builder.create());
+    _expr_containers.emplace_back(BoxedExprContext(builder.get_in_const_predicate()));
+
+    ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> pred_builder(_opts, _expr_containers, true);
+    ASSIGN_OR_ASSERT_FAIL(auto normalized, pred_builder.parse_conjuncts());
+    ASSERT_TRUE(normalized);
+
+    ASSIGN_OR_ASSERT_FAIL(auto pred, pred_builder.get_predicate_tree_root(_int_pred_parser, _predicate_free_pool));
+    ASSERT_EQ(pred.debug_string(), "{\"and\":[{\"or\":[{\"pred\":\"(ColumnId(1) IS NULL)\"}]}]}");
+}
+
+// The same filter over the codes of a dictionary encoded column. The storage layer holds the strings, so no predicate
+// over the codes may reach it.
+TEST_F(ChunkPredicateBuilderTest, in_runtime_filter_has_only_null_on_dict_column) {
+    SlotId slot_id = 1;
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_VARCHAR_DESC, 1}, {"c2", TYPE_VARCHAR_DESC, 2}, {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+    _opts.enable_column_expr_predicate = true;
+
+    GlobalDictMap forward;
+    RGlobalDictMap reverse;
+    forward.emplace(Slice("a"), 1);
+    reverse.emplace(1, Slice("a"));
+    _fragment_dict_state->mutable_query_global_dicts()->emplace(slot_id,
+                                                                std::make_pair(std::move(forward), std::move(reverse)));
+
+    RuntimeFilterProbeCollector collector;
+    _opts.runtime_filters = &collector;
+
+    ColumnRef* col_ref = _pool.add(new ColumnRef(TypeDescriptor(LowCardDictType), slot_id));
+    VectorizedInConstPredicateBuilder builder(&_runtime_state, &_pool, col_ref);
+    builder.set_eq_null(true);
+    builder.set_null_in_set(true);
+    builder.use_as_join_runtime_filter();
+    ASSERT_OK(builder.create());
+    _expr_containers.emplace_back(BoxedExprContext(builder.get_in_const_predicate()));
+
+    ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> pred_builder(_opts, _expr_containers, true);
+    ASSIGN_OR_ASSERT_FAIL(auto normalized, pred_builder.parse_conjuncts());
+    ASSERT_TRUE(normalized);
+
+    ASSIGN_OR_ASSERT_FAIL(auto pred, pred_builder.get_predicate_tree_root(_int_pred_parser, _predicate_free_pool));
+    ASSERT_EQ(pred.debug_string(), "{\"and\":[{\"or\":[{\"pred\":\"(ColumnId(1) IS NULL)\"}]}]}");
+}
+
 TEST_F(ChunkPredicateBuilderTest, in_runtime_filter_has_no_null) {
     parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC, 1}, {"c2", TYPE_INT_DESC, 2}, {""}};
     _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);

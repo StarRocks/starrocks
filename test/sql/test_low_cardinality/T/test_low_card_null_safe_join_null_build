@@ -1,0 +1,11 @@
+-- name: test_low_card_null_safe_join_null_build
+-- description: a null-safe join on dictionary encoded keys whose build side holds only NULL
+create table t (k varchar(30) null, v int null) duplicate key (k) distributed by hash (k) buckets 2 properties ('replication_num' = '1');
+insert into t select if(n % 10 = 0, null, concat('k', n % 7)), n from table(generate_series(1, 60)) g(n);
+analyze full table t with sync mode;
+function: wait_global_dict_ready('k', 't')
+set cbo_enable_low_cardinality_optimize_for_join = true;
+select count(*), sum(p.v) from t p join [broadcast] (select k from t order by 1 limit 2 offset 3) b on p.k <=> b.k;
+select count(*), sum(p.v) from t p join [shuffle] (select k from t order by 1 limit 2 offset 3) b on p.k <=> b.k;
+select count(*), sum(p.v) from t p join [broadcast] (select k from t order by 1 limit 2 offset 5) b on p.k <=> b.k;
+select count(*), sum(p.v) from t p join [broadcast] (select k from t order by 1 limit 2 offset 3) b on p.k = b.k;
