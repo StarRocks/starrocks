@@ -15,6 +15,8 @@
 #include "exprs/json_functions.h"
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -43,6 +45,7 @@
 #include "glog/logging.h"
 #include "gutil/casts.h"
 #include "gutil/strings/substitute.h"
+#include "simdjson.h"
 #include "types/json_value.h"
 #include "types/logical_type.h"
 #include "types/type_descriptor.h"
@@ -197,7 +200,16 @@ StatusOr<ColumnPtr> _string_json(FunctionContext* context, const Columns& column
 }
 
 template <LogicalType ResultType>
+static StatusOr<ColumnPtr> get_json_value_by_keys(FunctionContext* context, const Columns& columns);
+
+template <LogicalType ResultType>
 StatusOr<ColumnPtr> JsonFunctions::_get_json_value(FunctionContext* context, const Columns& columns) {
+    if constexpr (ResultType == TYPE_VARCHAR || ResultType == TYPE_INT || ResultType == TYPE_BIGINT) {
+        ASSIGN_OR_RETURN(auto by_keys, get_json_value_by_keys<ResultType>(context, columns));
+        if (by_keys != nullptr) {
+            return by_keys;
+        }
+    }
     ASSIGN_OR_RETURN(auto jsons, _string_json(context, columns));
     const auto& paths = columns[1];
     return _full_json_query_impl<ResultType>(context, Columns{jsons, paths});
@@ -232,6 +244,170 @@ public:
 
 static NativeJsonState* get_native_json_state(FunctionContext* context) {
     return reinterpret_cast<NativeJsonState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
+}
+
+// A constant path of object keys only, such as $.a.b, or nullptr.
+static const JsonPath* prepared_key_path(FunctionContext* context) {
+    const auto* state = get_native_json_state(context);
+    if (state == nullptr || state->json_path.paths.size() < 2) {
+        return nullptr;
+    }
+    const auto& pieces = state->json_path.paths;
+    for (size_t i = 1; i < pieces.size(); ++i) {
+        if (pieces[i].key.empty() || pieces[i].key == "$" ||
+            pieces[i].array_selector->type != ArraySelectorType::NONE) {
+            return nullptr;
+        }
+    }
+    return &state->json_path;
+}
+
+// get_json_string/int on JSON text with a constant path of object keys: simdjson parses and validates each row and
+// the keys are looked up in its DOM, without building the velocypack value that the general path queries. simdjson
+// accepts no more than velocypack does (it also rejects invalid UTF-8 and integers beyond 64 bits, and its depth
+// limit is velocypack's), so a row takes the general path whenever the two might give different results: simdjson
+// rejects the text, a key on the path is not unique in its object (velocypack's lookup does not take the first of
+// duplicates), or the value is a double (velocypack parses some differently), an array or an object.
+// Returns nullptr when the path is not such a path.
+template <LogicalType ResultType>
+static StatusOr<ColumnPtr> get_json_value_by_keys(FunctionContext* context, const Columns& columns) {
+    const JsonPath* path = prepared_key_path(context);
+    if (path == nullptr) {
+        return nullptr;
+    }
+    using CppType = RunTimeCppType<ResultType>;
+    ColumnViewer<TYPE_VARCHAR> viewer(columns[0]);
+    const size_t num_rows = columns[0]->size();
+    ColumnBuilder<ResultType> result(num_rows);
+
+    simdjson::dom::parser parser;
+    if (parser.allocate(4096, JsonValue::max_nesting_depth()) != simdjson::SUCCESS) {
+        return Status::MemoryAllocFailed("allocate json parser");
+    }
+    std::string padded;
+    vpack::Builder builder;
+    // The general path for one row, as _string_json and _full_json_query_impl run it.
+    auto query_general = [&](const Slice& text) -> Status {
+        auto json = JsonValue::parse_json_or_string(text);
+        if (!json.ok()) {
+            if (context->allow_throw_exception()) {
+                return json.status();
+            }
+            result.append_null();
+            return Status::OK();
+        }
+        builder.clear();
+        vpack::Slice slice = JsonPath::extract(&json.value(), *path, &builder);
+        if (!cast_vpjson_to<ResultType, false>(slice, result).ok()) {
+            result.append_null();
+        }
+        return Status::OK();
+    };
+
+    // Looks the path up in |text| and appends the result, or returns false, having appended nothing, when the row
+    // must take the general path.
+    auto lookup = [&](const Slice& text) -> bool {
+        if (padded.size() < text.size + simdjson::SIMDJSON_PADDING) {
+            padded.resize(text.size + simdjson::SIMDJSON_PADDING);
+        }
+        memcpy(padded.data(), text.data, text.size);
+        simdjson::dom::element value;
+        if (parser.parse(padded.data(), text.size, false).get(value) != simdjson::SUCCESS) {
+            return false;
+        }
+        for (size_t i = 1; i < path->paths.size(); ++i) {
+            simdjson::dom::object object;
+            if (value.get_object().get(object) != simdjson::SUCCESS) {
+                result.append_null();
+                return true;
+            }
+            const std::string& key = path->paths[i].key;
+            size_t matches = 0;
+            for (auto field : object) {
+                if (field.key == key && matches++ == 0) {
+                    value = field.value;
+                }
+            }
+            if (matches == 0) {
+                result.append_null();
+                return true;
+            }
+            if (matches > 1) {
+                return false;
+            }
+        }
+        switch (value.type()) {
+        case simdjson::dom::element_type::NULL_VALUE:
+            result.append_null();
+            return true;
+        case simdjson::dom::element_type::BOOL:
+            if constexpr (ResultType == TYPE_VARCHAR) {
+                result.append(value.get_bool().value_unsafe() ? Slice("true") : Slice("false"));
+            } else {
+                result.append(value.get_bool().value_unsafe());
+            }
+            return true;
+        case simdjson::dom::element_type::STRING:
+            if constexpr (ResultType == TYPE_VARCHAR) {
+                std::string_view str = value.get_string().value_unsafe();
+                result.append(Slice(str.data(), str.size()));
+                return true;
+            }
+            return false;
+        case simdjson::dom::element_type::INT64: {
+            const int64_t v = value.get_int64().value_unsafe();
+            if constexpr (ResultType == TYPE_VARCHAR) {
+                auto f = fmt::format_int(v);
+                result.append(Slice(f.data(), f.size()));
+                return true;
+            } else {
+                if (v < std::numeric_limits<CppType>::min() || v > std::numeric_limits<CppType>::max()) {
+                    return false;
+                }
+                result.append(static_cast<CppType>(v));
+                return true;
+            }
+        }
+        case simdjson::dom::element_type::UINT64:
+            if constexpr (ResultType == TYPE_VARCHAR) {
+                auto f = fmt::format_int(value.get_uint64().value_unsafe());
+                result.append(Slice(f.data(), f.size()));
+                return true;
+            }
+            return false;
+        default:
+            return false;
+        }
+    };
+
+    // When most rows reach values left to the general path (doubles, arrays, objects), parsing each row twice costs
+    // more than the lookup saves: when most of the first rows of a block take the general path, the rest of the
+    // block takes it directly.
+    constexpr size_t kBlockRows = 256;
+    constexpr size_t kSampleRows = 32;
+    size_t sampled_general = 0;
+    bool general_block = false;
+    for (size_t row = 0; row < num_rows; ++row) {
+        if (row % kBlockRows == 0) {
+            sampled_general = 0;
+            general_block = false;
+        }
+        if (viewer.is_null(row)) {
+            result.append_null();
+            continue;
+        }
+        const Slice text = viewer.value(row);
+        if (!general_block && text.size <= kJSONLengthLimit) {
+            if (lookup(text)) {
+                continue;
+            }
+            if (row % kBlockRows < kSampleRows && ++sampled_general > kSampleRows / 2) {
+                general_block = true;
+            }
+        }
+        RETURN_IF_ERROR(query_general(text));
+    }
+    return result.build(ColumnHelper::is_all_const(columns));
 }
 
 static StatusOr<JsonPath*> get_prepared_or_parse(FunctionContext* context, Slice slice, JsonPath* out) {
