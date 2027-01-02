@@ -655,4 +655,39 @@ public class TimeDriftConstraintTest {
             Assertions.assertTrue(plan3.contains(expect3), plan3);
         }
     }
+
+    private String hitsPredicates(String where) throws Exception {
+        String plan = UtFrameUtils.getFragmentPlan(getStarRocksAssert().getCtx(), "select * from hits where " + where);
+        plan = plan.replaceAll("\\d+:\\s+(\\b\\w+\\b)", "$1");
+        return plan.substring(plan.indexOf("PREDICATES:"));
+    }
+
+    @Test
+    public void testNotInDoesNotBoundReferenceColumn() throws Exception {
+        String plan = hitsPredicates("EventTime not in ('2013-07-15', '2013-07-18')");
+        Assertions.assertFalse(plan.contains("LoadTime"), plan);
+        Assertions.assertTrue(plan.contains("partitions=31/31"), plan);
+
+        plan = hitsPredicates("EventTime in ('2013-07-15', '2013-07-18')");
+        Assertions.assertTrue(plan.contains("LoadTime"), plan);
+    }
+
+    @Test
+    public void testBoundShiftedOutOfDatetimeRangeIsDropped() throws Exception {
+        for (String where : new String[] {
+                "EventTime <= '9999-12-31 23:59:59'",
+                "EventTime < '9999-12-31 23:59:59'",
+                "EventTime >= '0000-01-01 00:00:00'",
+                "EventTime > '0000-01-01 00:00:00'",
+                "date_trunc('year', EventTime) <= '9999-01-01 00:00:00'"}) {
+            String plan = hitsPredicates(where);
+            Assertions.assertFalse(plan.contains("LoadTime"), where + "\n" + plan);
+            Assertions.assertTrue(plan.contains("partitions=31/31"), where + "\n" + plan);
+        }
+
+        // The bound that is still representable is kept.
+        String plan = hitsPredicates("EventTime between '2013-07-15' and '9999-12-31 23:59:59'");
+        Assertions.assertTrue(plan.contains("LoadTime >= '2013-07-14 23:50:00'"), plan);
+        Assertions.assertFalse(plan.contains("LoadTime <= "), plan);
+    }
 }

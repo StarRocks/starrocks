@@ -165,18 +165,18 @@ public class TimeDriftConstraint {
         }
 
         List<ScalarOperator> newConjuncts = Lists.newArrayList();
-        Optional<ConstantOperator> optMax = minMax.getMax();
+        Optional<ConstantOperator> optMax = minMax.getMax()
+                .flatMap(v -> RangePredicateInference.shift(v, ConstantOperator.createInt((int) -lowerGapSecs)));
         if (optMax.isPresent()) {
-            ConstantOperator maxValue =
-                    ScalarOperatorFunctions.secondsSub(optMax.get(), ConstantOperator.createInt((int) lowerGapSecs));
+            ConstantOperator maxValue = optMax.get();
             ScalarOperator pred = minMax.isMaxInclusive() ? BinaryPredicateOperator.le(referenceColumnRef, maxValue) :
                     BinaryPredicateOperator.lt(referenceColumnRef, maxValue);
             newConjuncts.add(pred);
         }
-        Optional<ConstantOperator> optMin = minMax.getMin();
+        Optional<ConstantOperator> optMin = minMax.getMin()
+                .flatMap(v -> RangePredicateInference.shift(v, ConstantOperator.createInt((int) -upperGapSecs)));
         if (optMin.isPresent()) {
-            ConstantOperator minValue =
-                    ScalarOperatorFunctions.secondsSub(optMin.get(), ConstantOperator.createInt((int) upperGapSecs));
+            ConstantOperator minValue = optMin.get();
             ScalarOperator pred = minMax.isMinInclusive() ? BinaryPredicateOperator.ge(referenceColumnRef, minValue) :
                     BinaryPredicateOperator.gt(referenceColumnRef, minValue);
             newConjuncts.add(pred);
