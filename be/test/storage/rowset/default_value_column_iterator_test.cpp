@@ -235,25 +235,37 @@ TEST_F(DefaultValueColumnIteratorTest, char_default_value_without_declared_lengt
     ASSERT_EQ(3, dst->size());
     for (size_t i = 0; i < dst->size(); i++) {
         ASSERT_FALSE(dst->is_null(i));
-        // No declared width means nothing to pad out to, so the value comes back as it is -- which is
+        // No declared width means nothing to cut the value to, so it comes back as it is -- which is
         // also what the same subfield reads back out of a segment that does store it.
         ASSERT_EQ("hello", dst->get(i).get_slice().to_string());
     }
 }
 
-// The other side of the guard above: a CHAR column that does declare a width still pads the default
-// value out to it, because that is how a materialized CHAR column is stored.
-TEST_F(DefaultValueColumnIteratorTest, char_default_value_keeps_declared_padding) {
-    DefaultValueColumnIterator iter(true, "hello", true, get_type_info(TYPE_CHAR), 20, 2);
-    ColumnIteratorOptions opts;
-    ASSERT_TRUE(iter.init(opts).ok());
+// The other side of the guard above: a CHAR column that does declare a width. Its default reads like a
+// stored value: cut to the width when written and at the first zero byte when read. The zero bytes a
+// writer pads the value with must not come back: with them the value does not equal 'abc'.
+TEST_F(DefaultValueColumnIteratorTest, char_default_value_reads_like_a_stored_value) {
+    struct Case {
+        std::string default_value;
+        std::string expected;
+    };
+    const std::vector<Case> cases = {
+            {"abc", "abc"}, {"", ""}, {"abcdef", "abcdef"}, {"abcdefgh", "abcdef"}, {std::string("a\0b", 3), "a"}};
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.default_value);
+        DefaultValueColumnIterator iter(true, c.default_value, true, get_type_info(TYPE_CHAR), 6, 3);
+        ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
 
-    MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::create_char_type(20), true);
-    size_t num_rows = 2;
-    ASSERT_TRUE(iter.next_batch(&num_rows, dst.get()).ok());
-    ASSERT_EQ(2, dst->size());
-    for (size_t i = 0; i < dst->size(); i++) {
-        ASSERT_EQ(std::string("hello") + std::string(15, '\0'), dst->get(i).get_slice().to_string());
+        MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::create_char_type(6), true);
+        size_t num_rows = 1;
+        ASSERT_TRUE(iter.next_batch(&num_rows, dst.get()).ok());
+        ASSERT_TRUE(iter.next_batch(SparseRange<>(1, 2), dst.get()).ok());
+        ASSERT_TRUE(iter.fetch_values_by_rowid(nullptr, 1, dst.get()).ok());
+        ASSERT_EQ(3, dst->size());
+        for (size_t i = 0; i < dst->size(); i++) {
+            ASSERT_FALSE(dst->is_null(i));
+            ASSERT_EQ(c.expected, dst->get(i).get_slice().to_string());
+        }
     }
 }
 
@@ -300,18 +312,21 @@ TEST_F(DefaultValueColumnIteratorTest, string_null_default_is_a_string) {
     ASSERT_TRUE(nulls->is_null(1));
 }
 
-// CHAR pads the string default 'NULL' out to the declared width like any other string default.
-TEST_F(DefaultValueColumnIteratorTest, char_null_default_is_a_padded_string) {
+// The default 'NULL' of a CHAR column is a string too, and it comes without the zero bytes that pad it to the declared
+// width in a segment, like any other CHAR default.
+TEST_F(DefaultValueColumnIteratorTest, char_null_default_is_an_unpadded_string) {
     DefaultValueColumnIterator iter(true, "NULL", true, get_type_info(TYPE_CHAR), 8, 2);
     ASSERT_TRUE(iter.init(ColumnIteratorOptions()).ok());
+    ASSERT_FALSE(iter.only_nulls());
 
     MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::create_char_type(8), true);
     size_t num_rows = 2;
     ASSERT_TRUE(iter.next_batch(&num_rows, dst.get()).ok());
-    ASSERT_EQ(2, dst->size());
+    ASSERT_TRUE(iter.fetch_values_by_rowid(nullptr, 1, dst.get()).ok());
+    ASSERT_EQ(3, dst->size());
     for (size_t i = 0; i < dst->size(); i++) {
         ASSERT_FALSE(dst->is_null(i));
-        ASSERT_EQ(std::string("NULL") + std::string(4, '\0'), dst->get(i).get_slice().to_string());
+        ASSERT_EQ("NULL", dst->get(i).get_slice().to_string());
     }
 }
 

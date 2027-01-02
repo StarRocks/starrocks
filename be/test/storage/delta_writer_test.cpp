@@ -20,12 +20,8 @@
 #include <numeric>
 #include <set>
 
-#include "base/testutil/assert.h"
-#include "base/testutil/id_generator.h"
-#include "base/testutil/sync_point.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
-#include "column/chunk_factory.h"
 #include "column/datum_tuple.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
@@ -43,6 +39,9 @@
 #include "storage/tablet_reader_params.h"
 #include "storage/tablet_updates.h"
 #include "storage/txn_manager.h"
+#include "testutil/assert.h"
+#include "testutil/id_generator.h"
+#include "testutil/sync_point.h"
 
 namespace starrocks {
 
@@ -284,9 +283,10 @@ public:
                 column.__set_default_value(std::to_string(kDefaultV2));
             }
             column.__set_is_allow_null(is_char(name));
-            column.__set_type_desc(is_char(name)
-                                           ? ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::CHAR, kCharLen)
-                                           : ExprsTestHelper::BigIntTTypeDesc);
+            column.column_type.type = is_char(name) ? TPrimitiveType::CHAR : TPrimitiveType::BIGINT;
+            if (is_char(name)) {
+                column.column_type.len = kCharLen;
+            }
             request.tablet_schema.columns.emplace_back(column);
         }
         ASSERT_OK(StorageEngine::instance()->create_tablet(request));
@@ -468,7 +468,7 @@ protected:
         TabletReader reader(_tablet, Version(0, _version), schema);
         CHECK_OK(reader.prepare());
         CHECK_OK(reader.open(TabletReaderParams()));
-        auto chunk = ChunkFactory::new_chunk(schema, 1024);
+        auto chunk = ChunkHelper::new_chunk(schema, 1024);
         while (true) {
             chunk->reset();
             auto st = reader.get_next(chunk.get());
@@ -636,9 +636,9 @@ protected:
         }
 
         // A point lookup of all values returns what the scan returns.
-        auto keys = ChunkFactory::new_chunk(
+        auto keys = ChunkHelper::new_chunk(
                 ChunkHelper::convert_schema(_tablet->tablet_schema(), std::vector<ColumnId>{0}), rows.size());
-        auto values = ChunkFactory::new_chunk(
+        auto values = ChunkHelper::new_chunk(
                 ChunkHelper::convert_schema(_tablet->tablet_schema(), std::vector<ColumnId>{1, 2, 3, 4, 5}),
                 rows.size());
         for (const auto& [key, row] : rows) {

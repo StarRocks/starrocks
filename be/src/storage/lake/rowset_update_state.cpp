@@ -34,6 +34,7 @@
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/segment_rewriter.h"
 #include "storage/tablet_schema.h"
+#include "storage/tablet_schema_map.h"
 #include "util/defer_op.h"
 #include "util/phmap/phmap.h"
 #include "util/stack_util.h"
@@ -577,6 +578,19 @@ std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateState
     auto flat_json_config = std::make_shared<FlatJsonConfig>();
     flat_json_config->update(params.metadata->flat_json_config());
     return flat_json_config;
+}
+
+TabletSchemaPtr base_rowset_schema(const RowsetUpdateStateParams& params, uint32_t rowset_id) {
+    const auto& rowset_to_schema = params.metadata->rowset_to_schema();
+    const auto it = rowset_to_schema.find(rowset_id);
+    if (it == rowset_to_schema.end() || it->second == params.tablet_schema->id()) {
+        return params.tablet_schema;
+    }
+    const auto schema_it = params.metadata->historical_schemas().find(it->second);
+    if (schema_it == params.metadata->historical_schemas().end()) {
+        return params.tablet_schema;
+    }
+    return GlobalTabletSchemaMap::Instance()->emplace(schema_it->second).first;
 }
 
 Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, const RowsetUpdateStateParams& params,

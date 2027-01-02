@@ -1,0 +1,57 @@
+-- name: test_char_padding_auto_increment
+-- A segment stores a CHAR value padded with zero bytes to the declared length, and a predicate looks up the padded value
+-- in the dictionary, the bloom filter and the bitmap index. A load that omits the AUTO_INCREMENT column has its segment
+-- read back and written again with that column: the CHAR values of the load must be padded again.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k int not null, id bigint not null auto_increment, c char(10) null, b char(10) null, m char(10) null, v int null, index im (m) using bitmap) primary key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "bloom_filter_columns" = "b");
+insert into t (k, c, b, m, v) select generate_series, 'open', 'open', 'open', 1 from table(generate_series(1, 4096));
+set partial_update_mode = 'row';
+insert into t (k, c, b, m) select generate_series, 'paid', 'paid', 'paid' from table(generate_series(1, 4096));
+select count(*) from t where c = 'paid';
+select count(*) from t where b = 'paid';
+select count(*) from t where m = 'paid';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_padding_generated_column
+-- ADD COLUMN of a generated CHAR column writes the values that the expression returns, without the padding.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k int not null, s varchar(10) null) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+insert into t select generate_series, if(generate_series % 4 = 0, null, 'paid') from table(generate_series(1, 4096));
+alter table t add column g char(10) as (cast(s as char(10)));
+[UC]function: wait_alter_table_finish()
+select count(*) from t where g = 'paid';
+select count(*) from t where g is null;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_padding_row_store @native @sequential
+-- A partial update that omits more than two columns reads them from the row store and writes them back. The row store may
+-- hold a CHAR value without the padding: n is as wide as its values and w follows it directly, no byte of w may be read as
+-- a part of n. nn is the same for a NOT NULL column, whose cell has no null flag.
+create database db_${uuid0};
+use db_${uuid0};
+[UC]function: original_rowstore=execute_sql("ADMIN SHOW FRONTEND CONFIG LIKE 'enable_experimental_rowstore'", True)["result"][0][2]
+ADMIN SET FRONTEND CONFIG ("enable_experimental_rowstore" = "true");
+create table t (k int not null, v int null, c char(10) null default 'dflt', n char(4) null default 'dflt', w int not null default '65', nn char(4) not null default 'dflt', y int not null default '1000', x int null) primary key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1", "storage_type" = "column_with_row", "bloom_filter_columns" = "c");
+insert into t select generate_series, 1, 'paid', 'paid', 65, 'paid', 1000, 1 from table(generate_series(1, 4096));
+set partial_update_mode = 'row';
+insert into t (k, v) select generate_series, 2 from table(generate_series(1, 8192));
+insert into t (k, v) select generate_series, 3 from table(generate_series(1, 8192));
+select c, n, w, nn, y, count(*), sum(v) from t group by c, n, w, nn, y order by c;
+select count(*) from t where c = 'paid';
+select count(*) from t where n = 'paid';
+select count(*) from t where nn = 'paid';
+select count(*) from t where c = 'dflt';
+select count(*) from t where n = 'dflt';
+
+CLEANUP {
+ADMIN SET FRONTEND CONFIG ("enable_experimental_rowstore" = "${original_rowstore}");
+drop database if exists db_${uuid0} force;
+} END CLEANUP

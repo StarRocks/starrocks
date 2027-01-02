@@ -767,12 +767,8 @@ Status RowsetUpdateState::apply(Tablet* tablet, const TabletSchemaCSPtr& tablet_
             }
         }
         std::vector<uint32_t> column_id(1, id);
-<<<<<<< HEAD
         RETURN_IF_ERROR(_prepare_auto_increment_partial_update_states(
                 tablet, rowset, segment_id, latest_applied_version, column_id, _tablet_schema));
-=======
-        RETURN_IF_ERROR(_prepare_auto_increment_partial_update_states(segment_id, latest_applied_version, column_id,
-                                                                      _tablet_schema));
         rewrite_ids = !_auto_increment_partial_update_states[segment_id].skip_rewrite;
     }
 
@@ -780,7 +776,6 @@ Status RowsetUpdateState::apply(Tablet* tablet, const TabletSchemaCSPtr& tablet_
     if (!txn_meta.partial_update_column_ids().empty() && tablet->is_column_with_row_store() && !rewrite_ids) {
         RETURN_IF_ERROR(append_full_row_column(*_tablet_schema->schema(), _partial_update_value_column_ids,
                                                read_column_ids_without_full_row, _partial_update_states[segment_id]));
->>>>>>> 661a6f9 ([BugFix] Fix BE crashes and lost data when a partial update with deletes flushes several memtables into one tablet (#89333))
     }
 
     // segment maybe keep redundant column data. For example

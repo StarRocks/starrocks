@@ -16,6 +16,7 @@ package com.starrocks.load.routineload;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import java.util.HashMap;
 import java.util.List;
@@ -148,6 +150,88 @@ public class RoutineLoadJobEditLogTest {
         RoutineLoadDesc reparsed = CreateRoutineLoadStmt.getLoadDesc(job.getOrigStmt(), null);
         Assertions.assertNotNull(reparsed.getMetadata());
         Assertions.assertEquals(2, reparsed.getMetadata().getItems().size());
+    }
+
+    // A paused job on which another ALTER applies just before modifyJob gets the write lock. Only what modifyJob checks
+    // under that lock sees the other ALTER.
+    private static class JobAlteredMeanwhile extends KafkaRoutineLoadJob {
+        private Executable otherAlter;
+        private int dataSourceChecks;
+
+        JobAlteredMeanwhile(String name) {
+            super(20121L, name, 20122L, 20123L, "localhost:9092", "test_topic");
+            setOrigStmt(new OriginStatementInfo("CREATE ROUTINE LOAD " + name + " ON test_table FROM KAFKA", 0));
+            state = JobState.PAUSED;
+        }
+
+        @Override
+        protected void writeLock() {
+            Executable alter = otherAlter;
+            if (alter != null) {
+                otherAlter = null; // it applies only once, and may take this lock itself
+                Assertions.assertDoesNotThrow(alter);
+            }
+            super.writeLock();
+        }
+
+        // the step that may ask the broker
+        @Override
+        protected void checkDataSourceProperties(RoutineLoadDataSourceProperties dataSourceProperties) {
+            dataSourceChecks++;
+        }
+    }
+
+    // ALTER checks the COLUMNS / INCLUDE METADATA pair it leaves the job with, taking the clause it omits from the job.
+    // Another ALTER can replace that clause after the check, for example while this one asks the broker for the topic's
+    // partitions. The pair is checked again under the job's write lock, so the two cannot both apply and leave the job
+    // with a pair that either order rejects.
+    @Test
+    public void testModifyJobChecksIncludeMetadataAgainstColumnsAlteredMeanwhile() throws Exception {
+        RoutineLoadJob job = alterWithAnotherAlterInBetween("INCLUDE METADATA(PARTITION AS p)", "COLUMNS(p, v = p)");
+        Assertions.assertNull(job.getMetadata());
+        Assertions.assertEquals(2, job.getColumnDescs().size());
+    }
+
+    @Test
+    public void testModifyJobChecksColumnsAgainstIncludeMetadataAlteredMeanwhile() throws Exception {
+        RoutineLoadJob job = alterWithAnotherAlterInBetween("COLUMNS(p, v = p)", "INCLUDE METADATA(PARTITION AS p)");
+        Assertions.assertNull(job.getColumnDescs());
+        Assertions.assertEquals("p", job.getMetadata().getItems().get(0).getAlias());
+    }
+
+    // Runs the ALTER of `clause` on a paused job. The ALTER of `otherClause` applies just before the first one gets the
+    // write lock. Checks that the first one fails on the pair without writing an edit log.
+    private RoutineLoadJob alterWithAnotherAlterInBetween(String clause, String otherClause) throws Exception {
+        String jobName = "test_modify_meta_race_job";
+        OriginStatementInfo statement = new OriginStatementInfo("ALTER ROUTINE LOAD FOR " + jobName + " " + clause, 0);
+        OriginStatementInfo otherStatement =
+                new OriginStatementInfo("ALTER ROUTINE LOAD FOR " + jobName + " " + otherClause, 0);
+        RoutineLoadDesc desc = CreateRoutineLoadStmt.getLoadDesc(statement, null);
+        RoutineLoadDesc otherDesc = CreateRoutineLoadStmt.getLoadDesc(otherStatement, null);
+        Assertions.assertNotNull(desc);
+        Assertions.assertNotNull(otherDesc);
+        JobAlteredMeanwhile job = new JobAlteredMeanwhile(jobName);
+        job.jobProperties.put(CreateRoutineLoadStmt.FORMAT, "json");
+        job.otherAlter = () -> job.modifyJob(otherDesc, null, null, otherStatement);
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+
+        DdlException e = Assertions.assertThrows(DdlException.class,
+                () -> job.modifyJob(desc, null, new RoutineLoadDataSourceProperties(), statement));
+        Assertions.assertTrue(e.getMessage().contains("INCLUDE METADATA alias 'p' collides with a COLUMNS field"),
+                e.getMessage());
+        Assertions.assertEquals(1, job.dataSourceChecks);
+        // now the job has the other clause: the first check rejects this ALTER before the step that may ask the broker
+        Assertions.assertThrows(DdlException.class,
+                () -> job.modifyJob(desc, null, new RoutineLoadDataSourceProperties(), statement));
+        Assertions.assertEquals(1, job.dataSourceChecks);
+        // only the other ALTER reaches the journal, once, so followers and a restart see the same job
+        List<AlterRoutineLoadJobOperationLog> alterLogs = UtFrameUtils.PseudoJournalReplayer.drainFollowerJournal().stream()
+                .filter(entity -> entity.opCode() == OperationType.OP_ALTER_ROUTINE_LOAD_JOB)
+                .map(entity -> (AlterRoutineLoadJobOperationLog) entity.data())
+                .toList();
+        Assertions.assertEquals(1, alterLogs.size());
+        Assertions.assertEquals(otherStatement.originStmt, alterLogs.get(0).getOriginStatement().originStmt);
+        return job;
     }
 
     @Test

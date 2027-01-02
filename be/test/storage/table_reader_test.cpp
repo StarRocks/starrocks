@@ -326,9 +326,8 @@ TEST_F(TableReaderTest, test_basic_read) {
     verify_chunk_eq(scan_value_schema, expect_scan_result.get(), scan_result.get());
 }
 
-// multi_get reads through TabletUpdates::get_column_values, which pads CHAR to its declared width for a partial
-// update. A lookup hands the values to a query (a short-circuit point lookup, dict_mapping) and must return them
-// as a scan does: 'ab' in a CHAR(10) came back as 'ab' and eight '\0', length 10.
+// multi_get hands the values to a query (a short-circuit point lookup, dict_mapping) and must return CHAR as a scan
+// does, without the zero padding of the segment: 'ab' in a CHAR(10) once came back as 'ab' and eight '\0', length 10.
 TEST_F(TableReaderTest, test_multi_get_char_is_not_padded) {
     TCreateTabletReq request;
     request.tablet_id = rand();

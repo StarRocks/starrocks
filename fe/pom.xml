@@ -1648,12 +1648,28 @@ under the License.
                 <groupId>com.starrocks</groupId>
                 <artifactId>starclient</artifactId>
                 <version>${staros.version}</version>
+                <exclusions>
+                    <!-- grpc-netty-shaded 1.76.0 bundles Netty 4.1.124.Final (CVE-2026-75595);
+                         FE uses unshaded io.grpc:grpc-netty backed by patched io.netty.version -->
+                    <exclusion>
+                        <groupId>io.grpc</groupId>
+                        <artifactId>grpc-netty-shaded</artifactId>
+                    </exclusion>
+                </exclusions>
             </dependency>
 
             <dependency>
                 <groupId>com.starrocks</groupId>
                 <artifactId>starmanager</artifactId>
                 <version>${staros.version}</version>
+                <exclusions>
+                    <!-- grpc-netty-shaded 1.76.0 bundles Netty 4.1.124.Final (CVE-2026-75595);
+                         FE uses unshaded io.grpc:grpc-netty backed by patched io.netty.version -->
+                    <exclusion>
+                        <groupId>io.grpc</groupId>
+                        <artifactId>grpc-netty-shaded</artifactId>
+                    </exclusion>
+                </exclusions>
             </dependency>
 
             <dependency>
@@ -1898,6 +1914,9 @@ under the License.
                                         <!-- mssql-jdbc 12.4.0..12.4.2 is affected by CVE-2025-59250 (TLS hostname validation bypass;
                                              omitted from GHSA-m494-w24q-6f7w Maven ranges so automated scanners miss versions below 12.4.3.jre11) -->
                                         <exclude>com.microsoft.sqlserver:mssql-jdbc:[,12.4.3.jre11)</exclude>
+                                        <!-- grpc-netty-shaded 1.76.0 bundles Netty 4.1.124.Final (CVE-2026-75595);
+                                             FE uses unshaded io.grpc:grpc-netty backed by patched io.netty.version -->
+                                        <exclude>io.grpc:grpc-netty-shaded</exclude>
                                     </excludes>
                                 </bannedDependencies>
                             </rules>

@@ -19,9 +19,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
-#include <set>
 #include <string>
-#include <tuple>
 
 #include "column/chunk.h"
 #include "column/datum_tuple.h"
@@ -29,9 +27,7 @@
 #include "column/schema.h"
 #include "column/vectorized_fwd.h"
 #include "common/logging.h"
-#include "common/thread/threadpool.h"
 #include "gen_cpp/Types_types.h"
-#include "runtime/runtime_env.h"
 #include "storage/chunk_helper.h"
 #include "storage/datum_variant.h"
 #include "storage/lake/delta_writer.h"
@@ -164,11 +160,7 @@ public:
     }
 
     int64_t check(int64_t version, std::function<bool(int c0, int c1, int c2)> check_fn) {
-        return check(_tablet_metadata->id(), version, std::move(check_fn));
-    }
-
-    int64_t check(int64_t tablet_id, int64_t version, std::function<bool(int c0, int c1, int c2)> check_fn) {
-        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_metadata->id(), version));
         auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, *_schema);
         CHECK_OK(reader->prepare());
         CHECK_OK(reader->open(TabletReaderParams()));
@@ -203,6 +195,7 @@ protected:
     std::shared_ptr<TabletSchema> _tablet_schema;
     std::shared_ptr<Schema> _schema;
     int64_t _partition_id = 7561;
+    int64_t _table_id = next_id();
     std::vector<SlotDescriptor> _slots;
     std::vector<SlotDescriptor*> _slot_pointers;
     Chunk::SlotHashMap _slot_cid_map;
@@ -436,235 +429,14 @@ TEST_F(LakeAutoIncrementPartialUpdateTest, test_resolve_conflict) {
     SyncPoint::GetInstance()->DisableProcessing();
 }
 
-<<<<<<< HEAD
-=======
-// The keys are deleted by a publish on another CN, which this CN does not see: its latest cached metadata and its
-// loaded index stay at the version before the delete. A load that starts after the delete is visible and writes the
-// same keys through this CN used to look them up there, take them for existing rows and write the id 0 for them;
-// publish then found neither an old row nor an id, and dropped the rows of a load that had succeeded.
-TEST_F(LakeAutoIncrementPartialUpdateTest, test_reinsert_after_delete_published_on_other_cn) {
-    recreate_schema(1);
-    start_auto_increment_ids();
-    const auto tablet_id = _tablet_metadata->id();
-    ASSERT_OK(publish_single_version(tablet_id, 2, write_without_auto_increment_column(100)).status());
-    ASSERT_EQ(kChunkSize, check(2, [](int c0, int c1, int c2) { return c1 == c0 + 1 && c2 == c0 + 100; }));
-
-    {
-        PrimaryKeyManager other_primary_key_mgr(_lp, _mem_tracker.get());
-        TabletManager other_tablet_mgr(_lp, &other_primary_key_mgr, 1024 * 1024, 1024 * 1024,
-                                       PlatformEnv::GetInstance()->store_path_registry());
-        auto txn_id = write_delete(&other_tablet_mgr);
-        ASSERT_OK(TEST_publish_single_version(&other_tablet_mgr, tablet_id, 3, txn_id).status());
-    }
-    ASSERT_EQ(0, check(3, [](int c0, int c1, int c2) { return false; }));
-    ASSERT_EQ(2, _tablet_mgr->get_latest_cached_tablet_metadata(tablet_id)->version());
-
-    ASSERT_OK(publish_single_version(tablet_id, 4, write_without_auto_increment_column(200)).status());
-    // New rows, so with new ids.
-    ASSERT_EQ(kChunkSize, check(4, [](int c0, int c1, int c2) { return c1 > kChunkSize && c2 == c0 + 200; }));
-}
-
-// The same keys are deleted between the write of a load and its publish. Published after the delete, the load inserts
-// them as new rows.
-TEST_F(LakeAutoIncrementPartialUpdateTest, test_delete_published_between_write_and_publish) {
-    recreate_schema(1);
-    start_auto_increment_ids();
-    const auto tablet_id = _tablet_metadata->id();
-    ASSERT_OK(publish_single_version(tablet_id, 2, write_without_auto_increment_column(100)).status());
-
-    auto upsert_txn_id = write_without_auto_increment_column(200);
-    ASSERT_OK(publish_single_version(tablet_id, 3, write_delete(_tablet_mgr.get())).status());
-    ASSERT_EQ(0, check(3, [](int c0, int c1, int c2) { return false; }));
-    ASSERT_OK(publish_single_version(tablet_id, 4, upsert_txn_id).status());
-    ASSERT_EQ(kChunkSize, check(4, [](int c0, int c1, int c2) { return c1 > kChunkSize && c2 == c0 + 200; }));
-
-    // An upsert of rows that exist keeps their ids.
-    std::map<int, int> ids;
-    check(4, [&](int c0, int c1, int c2) { return ids.emplace(c0, c1).second; });
-    ASSERT_OK(publish_single_version(tablet_id, 5, write_without_auto_increment_column(300)).status());
-    ASSERT_EQ(kChunkSize, check(5, [&](int c0, int c1, int c2) { return c1 == ids[c0] && c2 == c0 + 300; }));
-}
-
-// Publish reads base segments through the segment metacache, but the auto-increment branch reads this
-// transaction's own partial segment through a schema restricted to the partial-update columns. Such a
-// Segment must never reach the cache: it has no column reader for the columns the schema leaves out,
-// and a later reader that hit it would silently get their default values instead of the stored data.
-TEST_F(LakeAutoIncrementPartialUpdateTest, test_partial_segment_stays_out_of_metacache) {
-    recreate_schema(1);
-    auto chunk0 = generate_data(kChunkSize, false);
-    // Shifting the keys leaves half of them absent from the base rowset. Those new rows are what makes
-    // publish read the auto-increment column out of the transaction's own segment.
-    auto chunk1 = generate_data(kChunkSize, true, kChunkSize / 2);
-    std::vector<uint32_t> indexes(kChunkSize);
-    std::iota(indexes.begin(), indexes.end(), 0);
-
-    int64_t version = 1;
-    const auto tablet_id = _tablet_metadata->id();
-    {
-        const auto txn_id = next_id();
-        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
-                                                   .set_tablet_manager(_tablet_mgr.get())
-                                                   .set_tablet_id(tablet_id)
-                                                   .set_txn_id(txn_id)
-                                                   .set_partition_id(_partition_id)
-                                                   .set_mem_tracker(_mem_tracker.get())
-                                                   .set_schema_id(_tablet_schema->id())
-                                                   .build());
-        ASSERT_OK(delta_writer->open());
-        ASSERT_OK(delta_writer->write(chunk0, indexes.data(), indexes.size()));
-        ASSERT_OK(delta_writer->finish_with_txnlog());
-        delta_writer->close();
-        ASSERT_OK(publish_single_version(tablet_id, ++version, txn_id).status());
-    }
-
-    ASSIGN_OR_ABORT(auto base_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
-    ASSERT_EQ(1, base_metadata->rowsets_size());
-    ASSERT_EQ(1, base_metadata->rowsets(0).segment_metas_size());
-    const auto base_segment_key =
-            _tablet_mgr->segment_location(tablet_id, base_metadata->rowsets(0).segment_metas(0).filename());
-
-    SyncPoint::GetInstance()->EnableProcessing();
-    DeferOp clear_sync_point([]() {
-        SyncPoint::GetInstance()->ClearAllCallBacks();
-        SyncPoint::GetInstance()->DisableProcessing();
-    });
-    SyncPoint::GetInstance()->SetCallBack("StorageEngine::get_next_increment_id_interval.1", [](void* arg) {
-        auto& meta = *(std::shared_ptr<AutoIncrementMeta>*)(arg);
-        meta->min = 1;
-        meta->max = kChunkSize * 2;
-    });
-
-    const auto txn_id = next_id();
-    ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
-                                               .set_tablet_manager(_tablet_mgr.get())
-                                               .set_tablet_id(tablet_id)
-                                               .set_txn_id(txn_id)
-                                               .set_partition_id(_partition_id)
-                                               .set_mem_tracker(_mem_tracker.get())
-                                               .set_schema_id(_tablet_schema->id())
-                                               .set_slot_descriptors(&_slot_pointers)
-                                               .set_miss_auto_increment_column(true)
-                                               .set_table_id(next_id())
-                                               .build());
-    ASSERT_OK(delta_writer->open());
-    ASSERT_OK(delta_writer->write(chunk1, indexes.data(), indexes.size()));
-    ASSERT_OK(delta_writer->finish_with_txnlog());
-    delta_writer->close();
-
-    ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
-    ASSERT_GT(txn_log->op_write().rowset().segment_metas_size(), 0);
-    std::vector<std::string> partial_segment_keys;
-    for (const auto& segment_meta : txn_log->op_write().rowset().segment_metas()) {
-        partial_segment_keys.emplace_back(_tablet_mgr->segment_location(tablet_id, segment_meta.filename()));
-    }
-
-    _tablet_mgr->prune_metacache();
-    ASSERT_OK(publish_single_version(tablet_id, ++version, txn_id).status());
-
-    // The base segment read is the one that benefits from the cache, and it is in there.
-    EXPECT_NE(nullptr, _tablet_mgr->metacache()->lookup_segment(MetacacheKey::TEST_from_string(base_segment_key)));
-    // The transaction's own partial segment is not.
-    for (const auto& key : partial_segment_keys) {
-        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_segment(MetacacheKey::TEST_from_string(key))) << key;
-    }
-
-    // Half the keys are new, so the tablet ends up with 1.5 chunks worth of rows.
-    EXPECT_EQ(kChunkSize + kChunkSize / 2, check(version, [](int c0, int c1, int c2) { return c1 > 0; }));
-}
-
-// A SPLIT child is handed its siblings' rows too, and its index can still resolve their keys to a rowset the split
-// pruned away. Publish must not look those locations up, and it did when all of the following held: the table is
-// ordered by a separate sort key (so the segment is read whole and the siblings' rows are masked, not skipped), the
-// load omits the AUTO_INCREMENT column, and it is published in a batch.
-TEST_F(LakeAutoIncrementPartialUpdateTest, test_batch_cross_publish_ignores_pruned_sibling_rows) {
-    constexpr int kOwnedLower = 3;
-    constexpr int kOwnedUpper = 9;
-    constexpr int kOwnedRows = kOwnedUpper - kOwnedLower;
-
-    recreate_schema(1);
-    // This tablet owns the keys [kOwnedLower, kOwnedUpper), and its segments are ordered by c2.
-    auto* schema_pb = _tablet_metadata->mutable_schema();
-    schema_pb->set_id(next_id());
-    schema_pb->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
-    schema_pb->add_sort_key_idxes(2);
-    schema_pb->add_sort_key_unique_ids(schema_pb->column(2).unique_id());
-    auto set_bound = [](auto* bound, int value) {
-        VariantTuple tuple;
-        tuple.append(DatumVariant(get_type_info(LogicalType::TYPE_INT), Datum(value)));
-        tuple.to_proto(bound);
-    };
-    auto* range_pb = _tablet_metadata->mutable_range();
-    set_bound(range_pb->mutable_lower_bound(), kOwnedLower);
-    range_pb->set_lower_bound_included(true);
-    set_bound(range_pb->mutable_upper_bound(), kOwnedUpper);
-    range_pb->set_upper_bound_included(false);
-    _tablet_schema = TabletSchema::create(*schema_pb);
-    ASSERT_TRUE(_tablet_schema->has_separate_primary_sort_key());
-    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
-    ASSERT_OK(_tablet_mgr->create_schema_file(_tablet_metadata->id(), _tablet_metadata->schema()));
-
-    start_auto_increment_ids();
-    DeferOp clear_sync_point([]() {
-        SyncPoint::GetInstance()->ClearAllCallBacks();
-        SyncPoint::GetInstance()->DisableProcessing();
-    });
-    const auto tablet_id = _tablet_metadata->id();
-
-    // What convert_txn_log_for_splitting leaves behind.
-    auto write_shared = [&](int64_t value_offset) {
-        auto txn_id = write_without_auto_increment_column(value_offset);
-        ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
-        auto shared_log = std::make_shared<TxnLog>(*txn_log);
-        auto* rowset = shared_log->mutable_op_write()->mutable_rowset();
-        rowset->mutable_range()->CopyFrom(_tablet_metadata->range());
-        for (auto& segment_meta : *rowset->mutable_segment_metas()) {
-            segment_meta.set_shared(true);
-        }
-        CHECK_OK(_tablet_mgr->put_txn_log(shared_log));
-        return txn_id;
-    };
-
-    // v2 indexes every key, the siblings' included. v3 moves the owned keys to a rowset of their own.
-    ASSERT_OK(publish_single_version(tablet_id, 2, write_without_auto_increment_column(100)).status());
-    std::map<int, int> ids;
-    ASSERT_EQ(kChunkSize, check(2, [&](int c0, int c1, int c2) { return ids.emplace(c0, c1).second; }));
-    ASSERT_OK(publish_single_version(tablet_id, 3, write_shared(200)).status());
-
-    // The first rowset now holds live rows of the siblings only. Prune it as a split does; the index still has their
-    // keys.
-    {
-        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, 3));
-        ASSERT_EQ(2, metadata->rowsets_size());
-        ASSERT_EQ(kOwnedRows, metadata->rowsets(0).num_dels());
-        auto pruned = std::make_shared<TabletMetadata>(*metadata);
-        pruned->mutable_rowsets()->DeleteSubrange(0, 1);
-        ASSERT_OK(_tablet_mgr->put_tablet_metadata(pruned));
-    }
-    ASSERT_EQ(kOwnedRows, check(3, [&](int c0, int c1, int c2) { return c1 == ids[c0] && c2 == c0 + 200; }));
-
-    std::vector<int64_t> txn_ids{write_shared(300), write_shared(400)};
-    ASSERT_OK(batch_publish(tablet_id, 3, 5, txn_ids).status());
-    ASSERT_EQ(kOwnedRows, check(5, [&](int c0, int c1, int c2) {
-                  return c0 >= kOwnedLower && c0 < kOwnedUpper && c1 == ids[c0] && c2 == c0 + 400;
-              }));
-}
-
-// Loads with an __op column that leave out the AUTO_INCREMENT column. The parameters are whether the load has c2 (only
-// then it goes through the load spill), and how many segments publish prepares at a time.
+// Loads with an __op column that leave out the AUTO_INCREMENT column. The parameter is whether the load has c2: only then
+// it goes through the load spill.
 class LakeAutoIncrementWithDeletesTest : public LakeAutoIncrementPartialUpdateTest,
-                                         public testing::WithParamInterface<std::tuple<bool, int>> {
+                                         public testing::WithParamInterface<bool> {
 public:
     void SetUp() override {
         LakeAutoIncrementPartialUpdateTest::SetUp();
         recreate_schema(1);
-
-        // Merge every spilled memtable into a segment of its own.
-        _old_merge_bytes = config::load_spill_max_merge_bytes;
-        config::load_spill_max_merge_bytes = 1;
-        auto* pool = RuntimeEnv::GetInstance()->lake_partial_update_thread_pool();
-        _old_batch_size = pool->max_threads();
-        ASSERT_OK(pool->update_max_threads(batch_size()));
 
         // There is no FE to ask for ids.
         SyncPoint::GetInstance()->EnableProcessing();
@@ -680,8 +452,6 @@ public:
     void TearDown() override {
         SyncPoint::GetInstance()->ClearCallBack("StorageEngine::get_next_increment_id_interval.1");
         SyncPoint::GetInstance()->DisableProcessing();
-        EXPECT_OK(RuntimeEnv::GetInstance()->lake_partial_update_thread_pool()->update_max_threads(_old_batch_size));
-        config::load_spill_max_merge_bytes = _old_merge_bytes;
         LakeAutoIncrementPartialUpdateTest::TearDown();
     }
 
@@ -692,24 +462,14 @@ protected:
         TOpType::type op;
     };
 
-    struct Row {
-        int64_t c1;
-        int64_t c2;
-        bool operator==(const Row&) const = default;
-    };
-
-    static bool has_c2() { return std::get<0>(GetParam()); }
-    static int batch_size() { return std::get<1>(GetParam()); }
+    static bool has_c2() { return GetParam(); }
 
     static RowOp upsert(int key, int64_t c2) { return {key, c2, TOpType::UPSERT}; }
-    static RowOp erase(int key) { return {key, 0, TOpType::DELETE}; }
 
     // The id that load_every_column() gives to a key.
     static int64_t old_id(int key) { return 100 + key; }
 
     void load_every_column(const std::vector<RowOp>& rows) { load(true, true, {rows}); }
-
-    void load_without_id(const std::vector<std::vector<RowOp>>& memtables) { load(false, has_c2(), memtables); }
 
     std::unique_ptr<DeltaWriter> open_writer(bool with_c1, bool with_c2) {
         _slot_descs.clear();
@@ -790,69 +550,13 @@ protected:
         ASSERT_EQ(memtables.size(), metadata->rowsets(metadata->rowsets_size() - 1).segment_metas_size());
     }
 
-    std::map<int, Row> read_rows() { return read_rows(_tablet_metadata->id(), _version); }
-
-    std::map<int, Row> read_rows(int64_t tablet_id, int64_t version) {
-        std::map<int, Row> rows;
-        // check() reports a key that is visible twice.
-        check(tablet_id, version, [&rows](int c0, int c1, int c2) { return rows.emplace(c0, Row{c1, c2}).second; });
-        return rows;
-    }
-
     static constexpr int64_t kFirstNewId = 1000;
 
     int64_t _version = 1;
     std::shared_ptr<AutoIncrementMeta> _ids;
     std::vector<SlotDescriptor> _slot_descs;
     std::vector<SlotDescriptor*> _slots;
-    int64_t _old_merge_bytes = 0;
-    int _old_batch_size = 0;
 };
-
-// A load deletes keys and writes them again in later memtables.
-TEST_P(LakeAutoIncrementWithDeletesTest, test_write_deleted_keys_again) {
-    ASSERT_NO_FATAL_FAILURE(load_every_column({upsert(0, 0), upsert(1, 1), upsert(2, 2), upsert(3, 3), upsert(4, 4),
-                                               upsert(5, 5), upsert(6, 6), upsert(7, 7)}));
-    ASSERT_NO_FATAL_FAILURE(load_without_id({
-            {erase(0), erase(1), erase(2), erase(3), upsert(6, 16)},
-            // Key 8 is new.
-            {upsert(0, 10), upsert(2, 12), upsert(3, 13), upsert(4, 14), upsert(8, 18)},
-            {erase(2), erase(3), upsert(5, 15)},
-            {upsert(1, 21), upsert(2, 22)},
-    }));
-    auto rows = read_rows();
-
-    // The last operation on a key wins, wherever it is in the load.
-    const std::map<int, int64_t> expected_c2 = {{0, 10}, {1, 21}, {2, 22}, {4, 14}, {5, 15}, {6, 16}, {7, 7}, {8, 18}};
-    std::set<int64_t> ids;
-    ASSERT_EQ(expected_c2.size(), rows.size());
-    for (const auto& [key, c2] : expected_c2) {
-        ASSERT_EQ(1, rows.count(key)) << "key " << key << " is lost";
-        ids.emplace(rows[key].c1);
-        if (has_c2()) {
-            EXPECT_EQ(c2, rows[key].c2) << "key " << key;
-        }
-    }
-    EXPECT_EQ(rows.size(), ids.size()) << "two rows have the same id";
-    EXPECT_EQ(0, ids.count(0));
-
-    // A key that the load deleted before it wrote the row is a new row. But publish looks up the rows of a batch before
-    // it applies the deletes of that batch. With two segments in a batch, that concerns keys 0 and 2, and what they get
-    // is not what this test is about.
-    for (int key : batch_size() == 1 ? std::vector<int>{0, 1, 2, 8} : std::vector<int>{1, 8}) {
-        EXPECT_GE(rows[key].c1, kFirstNewId) << "key " << key;
-        if (!has_c2()) {
-            EXPECT_EQ(0, rows[key].c2) << "key " << key;
-        }
-    }
-    // The rows of the other keys keep what the load leaves out.
-    for (int key : {4, 5, 6, 7}) {
-        EXPECT_EQ(old_id(key), rows[key].c1);
-        if (!has_c2()) {
-            EXPECT_EQ(key, rows[key].c2);
-        }
-    }
-}
 
 // Nobody waits for a manual flush. When one fails, the rows of its memtable are gone, and the load has to fail later.
 TEST_P(LakeAutoIncrementWithDeletesTest, test_failed_manual_flush) {
@@ -862,95 +566,25 @@ TEST_P(LakeAutoIncrementWithDeletesTest, test_failed_manual_flush) {
     ASSERT_OK(delta_writer->manual_flush());
     ASSERT_NE(nullptr, _ids);
 
-    // Every row needs an id, that of a key that exists too. No id is left, and there is no FE to ask for more.
+    // Key 4 is new, so its row needs an id. No id is left, and there is no FE to ask for more.
     const int64_t max_id = _ids->max;
     _ids->max = _ids->min;
-    ASSERT_OK(write(delta_writer.get(), false, has_c2(), {upsert(1, 11)}));
+    ASSERT_OK(write(delta_writer.get(), false, has_c2(), {upsert(1, 11), upsert(4, 14)}));
     const auto flush_st = delta_writer->manual_flush();
     ASSERT_FALSE(flush_st.ok());
 
-    // There are ids again, but the row of key 1 is gone.
+    // There are ids again, but the rows of keys 1 and 4 are gone.
     _ids->max = max_id;
     EXPECT_EQ(flush_st.to_string(false), write(delta_writer.get(), false, has_c2(), {upsert(3, 13)}).to_string(false));
     EXPECT_EQ(flush_st.to_string(false), delta_writer->finish_with_txnlog().status().to_string(false));
     delta_writer->close();
 }
 
-// The tablet is split after a load was written and before it is published. Each child gets the whole load and publishes
-// its own rows. In the right child they are not the first rows of a segment, and publish has to find their ids there.
-TEST_P(LakeAutoIncrementWithDeletesTest, test_publish_after_tablet_split) {
-    // Range distribution needs a key encoding that keeps the order of the keys.
-    auto* schema = _tablet_metadata->mutable_schema();
-    schema->set_id(next_id());
-    schema->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
-    ASSERT_OK(_tablet_mgr->create_schema_file(_tablet_metadata->id(), *schema));
-    _tablet_schema = TabletSchema::create(*schema);
-    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
-
-    // The left child has the keys below 10, the right one the others.
-    auto set_bound = [](TuplePB* bound, int key) {
-        VariantTuple tuple;
-        tuple.append(DatumVariant(get_type_info(LogicalType::TYPE_INT), Datum(key)));
-        tuple.to_proto(bound);
-    };
-    std::vector<int64_t> children;
-    for (const auto& [lower, upper] : std::vector<std::pair<int, int>>{{0, 10}, {10, 100}}) {
-        auto child = std::make_shared<TabletMetadata>(*_tablet_metadata);
-        child->set_id(next_id());
-        set_bound(child->mutable_range()->mutable_lower_bound(), lower);
-        child->mutable_range()->set_lower_bound_included(true);
-        set_bound(child->mutable_range()->mutable_upper_bound(), upper);
-        child->mutable_range()->set_upper_bound_included(false);
-        ASSERT_OK(_tablet_mgr->put_tablet_metadata(*child));
-        children.emplace_back(child->id());
-    }
-    auto publish_on_children = [&](int64_t version, int64_t txn_id) {
-        const std::vector<TxnInfoPB> txns = {TEST_txn_info(txn_id, time(nullptr))};
-        for (int i = 0; i < 2; i++) {
-            PublishTabletInfo info(PublishTabletInfo::SPLITTING_TABLET, _tablet_metadata->id(), children[i],
-                                   /*split_count=*/2, /*split_index=*/i);
-            auto res = publish_version(_tablet_mgr.get(), info, version - 1, version, txns, false);
-            ASSERT_OK(res.status());
-        }
-    };
-
-    const std::vector<RowOp> base_rows = {upsert(1, 1), upsert(2, 2), upsert(11, 11), upsert(12, 12), upsert(14, 14)};
-    ASSIGN_OR_ABORT(const int64_t base_txn_id, write_txn(true, true, {base_rows}));
-    ASSERT_NO_FATAL_FAILURE(publish_on_children(2, base_txn_id));
-    ASSERT_OK(publish_single_version(_tablet_metadata->id(), 2, base_txn_id).status());
-
-    // Key 15 is new.
-    ASSIGN_OR_ABORT(const int64_t txn_id,
-                    write_txn(false, has_c2(),
-                              {{erase(1), erase(11), upsert(2, 22), upsert(14, 24), upsert(15, 25)},
-                               {upsert(1, 31), upsert(11, 41), upsert(12, 42)}}));
-    ASSERT_NO_FATAL_FAILURE(publish_on_children(3, txn_id));
-    ASSERT_OK(publish_single_version(_tablet_metadata->id(), 3, txn_id).status());
-
-    // Every key has its own id, and key 12 its old one.
-    auto rows = read_rows(_tablet_metadata->id(), 3);
-    ASSERT_EQ(6, rows.size());
-    EXPECT_EQ(old_id(12), rows[12].c1);
-    std::set<int64_t> ids;
-    for (const auto& [key, row] : rows) {
-        EXPECT_TRUE(ids.emplace(row.c1).second) << "key " << key << " has the id of another key";
-    }
-    // Each child has the rows that the tablet has in its range when it is not split.
-    using Rows = std::map<int, Row>;
-    const auto first_of_right = rows.lower_bound(10);
-    EXPECT_EQ(Rows(rows.begin(), first_of_right), read_rows(children[0], 3));
-    EXPECT_EQ(Rows(first_of_right, rows.end()), read_rows(children[1], 3));
-}
-
-INSTANTIATE_TEST_SUITE_P(LakeAutoIncrementWithDeletesTest, LakeAutoIncrementWithDeletesTest,
-                         testing::Combine(testing::Bool(), testing::Values(1, 2)),
-                         [](const testing::TestParamInfo<std::tuple<bool, int>>& info) {
-                             return std::string(std::get<0>(info.param) ? "with_c2" : "without_c2") + "_batch_" +
-                                    std::to_string(std::get<1>(info.param));
+INSTANTIATE_TEST_SUITE_P(LakeAutoIncrementWithDeletesTest, LakeAutoIncrementWithDeletesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return std::string(info.param ? "with_c2" : "without_c2");
                          });
 
->>>>>>> 661a6f9 ([BugFix] Fix BE crashes and lost data when a partial update with deletes flushes several memtables into one tablet (#89333))
 // A load that leaves out the AUTO_INCREMENT column writes a candidate id for each of its rows, and publish picks: a new
 // row takes its candidate, a row whose key exists keeps the id it has. When the load was written before a tablet split
 // and is published after it, every child reads its own slice of the segment, so a row's position in the slice is not its

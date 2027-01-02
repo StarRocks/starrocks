@@ -3789,7 +3789,7 @@ static StatusOr<RowsetSharedPtr> create_partial_rowset_with_deletes(const Tablet
     std::unique_ptr<RowsetWriter> writer;
     RETURN_IF_ERROR(RowsetFactory::create_rowset_writer(writer_context, &writer));
     for (const auto& flush : flushes) {
-        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(partial_schema), flush.end - flush.begin);
+        auto chunk = ChunkHelper::new_chunk(ChunkHelper::convert_schema(partial_schema), flush.end - flush.begin);
         auto cols = chunk->columns();
         for (int64_t key = flush.begin; key < flush.end; key++) {
             cols[0]->as_mutable_ptr()->append_datum(Datum(key));
@@ -3815,7 +3815,7 @@ static StatusOr<std::multimap<int64_t, std::string>> read_rows(const TabletShare
         return Status::InternalError("fail to read the tablet");
     }
     std::multimap<int64_t, std::string> rows;
-    auto chunk = ChunkFactory::new_chunk(iter->schema(), 100);
+    auto chunk = ChunkHelper::new_chunk(iter->schema(), 100);
     while (true) {
         auto st = iter->get_next(chunk.get());
         if (st.is_end_of_file()) {

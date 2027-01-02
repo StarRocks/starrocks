@@ -123,8 +123,12 @@ dependencies {
         exclude(group = "junit", module = "junit")
     }
     implementation("com.starrocks:spark-dpp")
-    implementation("com.starrocks:starclient")
-    implementation("com.starrocks:starmanager")
+    implementation("com.starrocks:starclient") {
+        exclude(group = "io.grpc", module = "grpc-netty-shaded")
+    }
+    implementation("com.starrocks:starmanager") {
+        exclude(group = "io.grpc", module = "grpc-netty-shaded")
+    }
     implementation("com.starrocks:starrocks-bdb-je") {
         exclude(group = "org.checkerframework", module = "checker-qual")
     }
@@ -147,7 +151,7 @@ dependencies {
     }
     implementation("io.grpc:grpc-api")
     implementation("io.grpc:grpc-core")
-    implementation("io.grpc:grpc-netty-shaded")
+    implementation("io.grpc:grpc-netty")
     implementation("io.grpc:grpc-protobuf")
     implementation("io.grpc:grpc-stub")
     implementation("io.netty:netty-all")

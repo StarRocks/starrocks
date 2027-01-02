@@ -18,6 +18,8 @@
 
 #include <functional>
 #include <iostream>
+#include <map>
+#include <string>
 
 #include "column/datum_tuple.h"
 #include "column/json_column.h"
@@ -61,6 +63,69 @@ protected:
 
     std::shared_ptr<FileSystem> _fs;
 };
+
+// A CHAR value is stored zero-padded to the column's length, since a predicate looks up the padded value. The rewrite gets
+// its values without the padding: the caller reads them back from other segments.
+TEST_F(SegmentRewriterTest, rewrite_partial_update_pads_char_values) {
+    auto char_column = [](int32_t id) {
+        ColumnPB col;
+        col.set_unique_id(id);
+        col.set_name(std::to_string(id));
+        col.set_type("CHAR");
+        col.set_is_key(false);
+        col.set_aggregation("REPLACE");
+        col.set_is_nullable(true);
+        col.set_length(8);
+        col.set_index_length(8);
+        return col;
+    };
+    std::shared_ptr<TabletSchema> partial_tablet_schema =
+            TabletSchemaHelper::create_tablet_schema({create_int_key_pb(1), char_column(4)});
+    std::shared_ptr<TabletSchema> tablet_schema =
+            TabletSchemaHelper::create_tablet_schema({create_int_key_pb(1), char_column(3), char_column(4)});
+
+    constexpr int kRows = 4;
+    const std::string written("written\0", 8);
+    const std::string src_name = kSegmentDir + "/pads_char_src";
+    ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(src_name));
+    SegmentWriter writer(std::move(wfile), 0, partial_tablet_schema, SegmentWriterOptions{});
+    ASSERT_OK(writer.init());
+    auto partial_chunk = ChunkHelper::new_chunk(ChunkHelper::convert_schema(partial_tablet_schema), kRows);
+    for (int i = 0; i < kRows; ++i) {
+        partial_chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(i)));
+        partial_chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(Slice(written)));
+    }
+    ASSERT_OK(writer.append_chunk(*partial_chunk));
+    uint64_t file_size = 0;
+    uint64_t index_size = 0;
+    uint64_t footer_position = 0;
+    ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_position));
+    FooterPointerPB partial_rowset_footer;
+    partial_rowset_footer.set_position(footer_position);
+    partial_rowset_footer.set_size(file_size - footer_position);
+
+    MutableColumns resolved_columns;
+    resolved_columns.emplace_back(ChunkHelper::column_from_field_type(TYPE_CHAR, true));
+    for (int i = 0; i < kRows; ++i) {
+        resolved_columns[0]->append_datum(Datum(Slice("old")));
+    }
+    std::vector<uint32_t> resolved_column_ids{1};
+    FileInfo dst_file_info{.path = kSegmentDir + "/pads_char_dst"};
+    ASSERT_OK(SegmentRewriter::rewrite_partial_update(FileInfo{.path = src_name}, &dst_file_info, tablet_schema,
+                                                      /*flat_json_config=*/nullptr, resolved_column_ids,
+                                                      resolved_columns, 0, partial_rowset_footer));
+
+    // The zone map holds the bytes that were stored.
+    ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{.path = dst_file_info.path}, 0, tablet_schema));
+    ASSERT_EQ(kRows, segment->num_rows());
+    const std::map<int32_t, std::string> stored{{3, std::string("old\0\0\0\0\0", 8)}, {4, written}};
+    for (const auto& [unique_id, value] : stored) {
+        const auto* zone_map = segment->column_with_uid(unique_id)->segment_zone_map();
+        ASSERT_NE(nullptr, zone_map) << unique_id;
+        EXPECT_EQ(value, zone_map->min()) << unique_id;
+        EXPECT_EQ(value, zone_map->max()) << unique_id;
+    }
+}
 
 TEST_F(SegmentRewriterTest, rewrite_test) {
     std::shared_ptr<TabletSchema> partial_tablet_schema = TabletSchemaHelper::create_tablet_schema(

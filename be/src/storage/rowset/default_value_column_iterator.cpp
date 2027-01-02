@@ -304,28 +304,26 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
         }
         Status status = Status::OK();
         if (_type_info->type() == TYPE_CHAR) {
-            // _schema_length is the fixed width a materialized CHAR column is zero-padded out to,
-            // and it is the size of the buffer allocated below. A synthetic scan column can reach
-            // here without one: an extended JSON subfield column takes its width from the query's
-            // cast target type, and `CAST(j->'$.x' AS char)` declares none, so the frontend sends
-            // -1. The width is carried as size_t, so that -1 arrives as ~SIZE_MAX and casts back to
-            // a negative int32_t here -- allocate() then hands back a non-null pointer for a
-            // nonsensical size and the memset runs off the end of the pool.
+            // Return the value a reader of a stored CHAR column returns. A segment holds the value padded with
+            // zero bytes to the declared width and every reader cuts it at the first zero byte, so the default
+            // must come back without the padding: with it, the rows of a segment that lacks the column do not
+            // match `c = 'abc'` and form a group of their own. SegmentWriter pads the value when it is written to
+            // a segment, as it does any other CHAR value.
             //
-            // With no declared width there is nothing to pad out to, so fall back to the value's own
-            // length, exactly as the VARCHAR branch below does. That also makes the value returned
-            // for a missing column agree with the value the same subfield yields from a segment that
-            // does store it, which is un-padded too.
-            auto length = static_cast<int32_t>(_schema_length);
-            if (length <= 0) {
-                length = static_cast<int32_t>(_default_value.length());
+            // _schema_length limits the value as writing it would. A synthetic scan column can reach here
+            // without a width: an extended JSON subfield column takes it from the query's cast target type, and
+            // `CAST(j->'$.x' AS char)` declares none, so the frontend sends -1. The width is carried as size_t,
+            // so cast it back before testing it.
+            size_t length = _default_value.length();
+            if (auto width = static_cast<int32_t>(_schema_length); width > 0) {
+                length = std::min(length, static_cast<size_t>(width));
             }
+            length = strnlen(_default_value.data(), length);
             char* string_buffer = reinterpret_cast<char*>(_pool.allocate(length));
             if (UNLIKELY(string_buffer == nullptr)) {
                 return Status::InternalError("Mem usage has exceed the limit of BE");
             }
-            memset(string_buffer, 0, length);
-            memory_copy(string_buffer, _default_value.c_str(), _default_value.length());
+            memory_copy(string_buffer, _default_value.data(), length);
             (static_cast<Slice*>(_mem_value))->size = length;
             (static_cast<Slice*>(_mem_value))->data = string_buffer;
         } else if (_type_info->type() == TYPE_VARCHAR || _type_info->type() == TYPE_HLL ||

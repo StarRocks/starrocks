@@ -128,6 +128,7 @@ public:
     Status init(const std::vector<uint32_t>& column_indexes, bool has_key, SegmentFooterPB* footer = nullptr);
 
     // |chunk| contains partial or all columns data corresponding to _column_writers.
+    // A CHAR value may come without its zero padding: it is stored padded to the column's length.
     Status append_chunk(const Chunk& chunk);
 
     uint64_t estimate_segment_size();

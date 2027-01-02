@@ -195,14 +195,9 @@ Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, cons
 
     std::vector<uint32_t> full_column_ids(tschema->num_columns());
     std::iota(full_column_ids.begin(), full_column_ids.end(), 0);
-<<<<<<< HEAD
-    auto schema = ChunkHelper::convert_schema(tschema, full_column_ids);
-    auto chunk = ChunkHelper::new_chunk(schema, full_column_ids.size());
-=======
     auto schema = ChunkHelper::convert_schema(
             tschema, std::vector<uint32_t>(full_column_ids.begin(), full_column_ids.begin() + num_columns));
-    auto chunk = ChunkFactory::new_chunk(schema, num_columns);
->>>>>>> 661a6f9 ([BugFix] Fix BE crashes and lost data when a partial update with deletes flushes several memtables into one tablet (#89333))
+    auto chunk = ChunkHelper::new_chunk(schema, num_columns);
 
     size_t update_columns_index = 0;
     size_t read_columns_index = 0;
