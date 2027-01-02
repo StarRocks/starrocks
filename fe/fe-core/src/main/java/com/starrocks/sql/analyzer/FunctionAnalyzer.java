@@ -1033,8 +1033,12 @@ public class FunctionAnalyzer {
             TypeManager.getCommonSuperType(arrayTypes);
             for (int i = 0; i < argumentTypes.length; ++i) {
                 if (!argumentTypes[i].isArrayType()) {
-                    node.setChild(i, new ArrayExpr(new ArrayType(argumentTypes[i]),
-                            Lists.newArrayList(node.getChild(i))));
+                    Expr child = node.getChild(i);
+                    ArrayExpr arrayExpr = new ArrayExpr(new ArrayType(argumentTypes[i]), Lists.newArrayList(child));
+                    // ArrayExpr clones its items, and the clone of a subquery is re-parsed and not analyzed: keep the
+                    // child that has already been analyzed
+                    arrayExpr.setChild(0, child);
+                    node.setChild(i, arrayExpr);
                 }
             }
 
