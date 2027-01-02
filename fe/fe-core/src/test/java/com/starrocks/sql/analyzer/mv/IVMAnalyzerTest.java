@@ -82,6 +82,25 @@ public class IVMAnalyzerTest extends MVIVMIcebergTestBase {
         // not needed for IVMAnalyzer unit tests
     }
 
+    @Test
+    public void testUnsupportedBaseTableDiagnostic() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE ivm_native (k INT, v INT) DUPLICATE KEY(k) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            String ddl = "CREATE MATERIALIZED VIEW mv_native REFRESH DEFERRED MANUAL "
+                    + "PROPERTIES ('refresh_mode'='INCREMENTAL') AS SELECT k, v FROM ivm_native";
+            SemanticException error = assertThrows(SemanticException.class, () -> analyzeMvDdl(ddl));
+            String message = error.getMessage();
+            assertTrue(message.contains("ivm_native"), message);
+            assertTrue(message.contains("OLAP"), message);
+            assertTrue(message.contains("append-only Iceberg"), message);
+            assertTrue(message.contains("PCT"), message);
+            analyzeMvDdl(ddl.replace("INCREMENTAL", "PCT"));
+        } finally {
+            starRocksAssert.dropTable("ivm_native");
+        }
+    }
+
     /**
      * An aggregate MV query must yield {@link RowIdStrategy#QUERY_COMPUTED}.
      *
