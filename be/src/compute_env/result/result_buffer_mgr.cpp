@@ -40,8 +40,23 @@ ResultBufferMgr::~ResultBufferMgr() {
 }
 
 void ResultBufferMgr::stop() {
-    if (_is_stop.exchange(true)) {
-        return;
+    std::vector<std::shared_ptr<BufferControlBlock>> senders;
+    {
+        std::lock_guard<std::mutex> l(_lock);
+        if (_is_stop.exchange(true)) {
+            return;
+        }
+        senders.reserve(_buffer_map.size());
+        for (const auto& [_, sender] : _buffer_map) {
+            senders.push_back(sender);
+        }
+    }
+
+    // close() runs fetch callbacks, so release the map lock first. The first close wins:
+    // buffered results from completed queries and previously reported errors remain available.
+    const auto status = Status::Shutdown("Query interrupted by node shutdown");
+    for (const auto& sender : senders) {
+        WARN_IF_ERROR(sender->close(status), "Failed to close result buffer on shutdown");
     }
     if (_cancel_thread != nullptr && _cancel_thread->joinable()) {
         _cancel_thread->join();
@@ -62,18 +77,18 @@ Status ResultBufferMgr::init() {
 
 Status ResultBufferMgr::create_sender(const TUniqueId& query_id, int buffer_size,
                                       std::shared_ptr<BufferControlBlock>* sender) {
-    *sender = find_control_block(query_id);
-    if (*sender != nullptr) {
+    std::lock_guard<std::mutex> l(_lock);
+    if (_is_stop) {
+        return Status::Shutdown("Cannot create a result buffer while the node is shutting down");
+    }
+    if (auto it = _buffer_map.find(query_id); it != _buffer_map.end()) {
+        *sender = it->second;
         LOG(WARNING) << "already have buffer control block for this instance " << query_id;
         return Status::OK();
     }
 
-    std::shared_ptr<BufferControlBlock> control_block(new BufferControlBlock(query_id, buffer_size));
-    {
-        std::lock_guard<std::mutex> l(_lock);
-        _buffer_map.insert(std::make_pair(query_id, control_block));
-    }
-    *sender = control_block;
+    *sender = std::make_shared<BufferControlBlock>(query_id, buffer_size);
+    _buffer_map.emplace(query_id, *sender);
     return Status::OK();
 }
 
@@ -153,7 +168,7 @@ Status ResultBufferMgr::cancel_at_time(time_t cancel_time, const TUniqueId& quer
     auto iter = _timeout_map.find(cancel_time);
 
     if (_timeout_map.end() == iter) {
-        _timeout_map.insert(std::pair<time_t, std::vector<TUniqueId> >(cancel_time, std::vector<TUniqueId>()));
+        _timeout_map.insert(std::pair<time_t, std::vector<TUniqueId>>(cancel_time, std::vector<TUniqueId>()));
         iter = _timeout_map.find(cancel_time);
     }
 

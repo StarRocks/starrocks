@@ -452,6 +452,9 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     int exit_step = 1;
 
     orchestration_env->wait_for_finish();
+    // Fail unfinished fetches while RPCs can still reply. During teardown a result sink
+    // factory can otherwise close its sender with the default OK status of an unfinished fragment.
+    compute_env->stop_result_mgr();
     LOG(INFO) << process_name << " exit step " << exit_step++ << ": wait exec engine tasks finish successfully";
 
     heartbeat_server->stop();
