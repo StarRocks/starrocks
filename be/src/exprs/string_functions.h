@@ -66,6 +66,8 @@ struct FieldFuncState {
 // (avoiding contention on RE2's internal DFA cache_mutex) without a per-thread ExprContext clone.
 struct StringRe2ThreadState : FunctionThreadState {
     std::unique_ptr<re2::RE2> re2;
+    // Compiled StringFunctionsState::prefix_pattern, null when the state has none.
+    std::unique_ptr<re2::RE2> prefix_re2;
 };
 
 struct StringFunctionsState {
@@ -78,6 +80,8 @@ struct StringFunctionsState {
     bool use_hyperscan_vec = false;
     std::optional<std::string> opt_const_rpl{};
     bool global_mode = true;
+    // Set by regexp_replace when it is enough to match this prefix of `pattern`, see strip_match_all_tail().
+    std::optional<std::string> prefix_pattern{};
     int size_of_pattern = -1;
 
     // a pointer to the generated database that responsible for parsed expression.

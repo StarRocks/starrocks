@@ -2175,6 +2175,114 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceWithEmptyPattern) {
                     .ok());
 }
 
+// `^R.*$` with a constant replacement only matches `^R`. The result must be what RE2 returns for the whole pattern.
+PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceAnchoredMatchAllTail) {
+    const auto scope = FunctionContext::FunctionStateScope::FRAGMENT_LOCAL;
+    const std::vector<std::string> strs = {
+            "",
+            "/",
+            "a",
+            "ab",
+            "abcd",
+            "abcd/abcd",
+            "a\nb/c\nd",
+            "a.*$",
+            "a|b",
+            "xxb",
+            "a(b)c]",
+            "http://www.example.com/a/b?c=d",
+            "https://example.com/",
+            "https://example.com",
+            "http://www./x",
+            "http:///x",
+            "ftp://example.com/x",
+            "xhttp://example.com/x",
+            "http://例子.com/中文",
+            "http://example.com/\n/tail\n",
+            // Invalid UTF-8: in the tail, in the capture, before a later split point, truncated, surrogate, overlong.
+            "http://example.com/a\xff",
+            "http://exa\xffmple.com/a",
+            "a/b\xff/c",
+            "a\xff",
+            "abcd\xe4\xb8",
+            "ab\xed\xa0\x80",
+            "ab\xe0\x80\x80",
+            std::string("a/b\0c", 5),
+    };
+    const std::vector<std::string> rpls = {"\\1", "\\0", "<\\1>", "\\1\\0\\1", "x", "", "\\\\1", "\\2", "\\", "\\q"};
+    // pattern, and whether only the prefix is matched if the replacement is valid
+    const std::vector<std::pair<std::string, bool>> patterns = {
+            {"^https?://(?:www[.])?([^/]+)/.*$", true},
+            {"^(?P<scheme>[a-z]+)://.*$", true},
+            {"^(.*)/.*$", true},
+            {"^(.*?)/.*$", true},
+            {"^(.*).*$", true},
+            // leftmost-longest on the prefix would capture another alternative
+            {"^(a|ab)(c|bcd)?.*$", true},
+            {"^(a|ab|abc).*$", true},
+            {"^(a*?).*$", true},
+            {"^(a)?.*$", true},
+            {"^(a\\b).*$", true},
+            {"^(a$).*$", true},
+            {"^([]|(]?).*$", true},
+            {"^([^]|(]?).*$", true},
+            {"^(a\\|b).*$", true},
+            {"^.*$", true},
+            {"^()\\\\*.*$", true},
+            {"^(a).*", false},
+            {"^(\\C).*$", false},
+            {"(a).*$", false},
+            {"^(a)\\.*$", false},
+            {"^()\\Qa.*$", false},
+            {"^()a|b.*$", false},
+            {"^(a)[(]?|b.*$", false},
+            {"^*(b).*$", false},
+            {"^?(b).*$", false},
+            {"^(?m)(a).*$", false},
+            {"^(?-s)(a).*$", false},
+            {"^([[:alpha:]]).*$", false},
+    };
+
+    auto str = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    for (const auto& s : strs) {
+        str->append_datum(Slice(s));
+    }
+    str->append_nulls(1);
+    const size_t num_rows = str->size();
+    const ColumnPtr str_column = std::move(str);
+
+    re2::RE2::Options options;
+    options.set_log_errors(false);
+    options.set_longest_match(true);
+    options.set_dot_nl(true);
+
+    for (const auto& [pattern, by_prefix] : patterns) {
+        const re2::RE2 re(pattern, options);
+        ASSERT_TRUE(re.ok()) << pattern;
+        for (const auto& rpl : rpls) {
+            SCOPED_TRACE("pattern=" + pattern + " replacement=" + rpl);
+            std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+            Columns columns{str_column, ColumnHelper::create_const_column<TYPE_VARCHAR>(pattern, num_rows),
+                            ColumnHelper::create_const_column<TYPE_VARCHAR>(rpl, num_rows)};
+            ctx->set_constant_columns(columns);
+            ASSERT_OK(StringFunctions::regexp_replace_prepare(ctx.get(), scope));
+            auto* state = reinterpret_cast<StringFunctionsState*>(ctx->get_function_state(scope));
+            std::string error;
+            ASSERT_EQ(by_prefix && re.CheckRewriteString(rpl, &error), state->prefix_pattern.has_value());
+
+            ASSIGN_OR_ABORT(auto result, StringFunctions::regexp_replace(ctx.get(), columns));
+            ASSERT_EQ(num_rows, result->size());
+            for (size_t i = 0; i < strs.size(); ++i) {
+                std::string expected = strs[i];
+                re2::RE2::Replace(&expected, re, rpl);
+                ASSERT_EQ(expected, result->get(i).get_slice().to_string()) << "row " << i;
+            }
+            ASSERT_TRUE(result->is_null(num_rows - 1));
+            ASSERT_OK(StringFunctions::regexp_close(ctx.get(), scope));
+        }
+    }
+}
+
 PARALLEL_TEST(VecStringFunctionsTest, replaceNullablePattern) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     auto context = ctx.get();
