@@ -79,7 +79,7 @@ StarRocks 提供了几类预置角色（system-defined roles）：
 
   除此之外，如果您需要将某些权限赋予给所有用户，StarRocks 还提供一个预置角色 `public`。
 
-- `public`：任何用户都拥有、并在任何会话下都默认激活此角色，包含新增用户。`public` 角色默认不拥有任何权限，您可以对此角色的权限范围进行修改。
+- `public`：任何用户都拥有、并在任何会话下都默认激活此角色，包含新增用户。默认情况下，[`public` 角色](./built_in_roles.md#public)拥有 `default_catalog` 中 `information_schema` 数据库下所有表的 `SELECT` 权限。您可以修改此角色的权限范围。
 
 ### 用户自定义角色
 

@@ -80,7 +80,7 @@ StarRocks provides several types of system-defined roles.
 
   In addition, if you need to grant specific privileges to all users, StarRocks also provides a system-defined role `public`.
 
-- `public`: This role is owned by any user and activated by default in any session, including adding new users. The `public` role does not have any privileges by default. You can modify the privileges scope of this role.
+- `public`: This role is owned by any user and activated by default in any session, including adding new users. By default, the [`public` role](./built_in_roles.md#public) has `SELECT` on all tables in the `information_schema` database of `default_catalog`. You can modify the privileges scope of this role.
 
 ### Custom roles
 

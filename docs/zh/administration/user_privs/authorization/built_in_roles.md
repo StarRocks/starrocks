@@ -17,7 +17,7 @@ products: [oss, enterprise, cloud, anywhere]
 - `security_admin`
 - `public`
 
-每个 `admin` 角色都被授予不同的权限，以允许他们在其特定领域执行管理操作。默认情况下，`public` 角色没有任何权限，并被授予可以访问集群的每个用户。
+每个 `admin` 角色都被授予不同的权限，以允许他们在其特定领域执行管理操作。[`public`](#public) 角色会授予每个可以访问集群的用户。
 
 有关下述权限的详细信息，请参见[权限项](./privilege_item.md)。
 
@@ -93,7 +93,11 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## `public`
 
-`public` 是授予每个可以访问集群的用户的内置角色。默认情况下，它没有任何权限。
+`public` 是授予每个可以访问集群的用户的内置角色。默认情况下，该角色拥有 `default_catalog` 中 `information_schema` 数据库下所有表的 `SELECT` 权限。
+
+对于默认 Catalog 中的 `information_schema.schemata`、`information_schema.tables` 和 `information_schema.columns`，StarRocks 根据用户对底层对象的权限过滤返回的行。
+
+查询 `fe_*` 和 `be_*` 系统表（如 `fe_threads` 和 `be_threads`）还需要系统级 `OPERATE` 权限。查询 `be_tablets` 和 `fe_tablet_schedules` 无需此系统级权限。
 
 - 自动授予并激活给所有集群用户
 - 可变角色。如果您希望将权限或角色授予所有集群用户，可以将其授予此角色。
