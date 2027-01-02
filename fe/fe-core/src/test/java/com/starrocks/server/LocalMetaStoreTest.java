@@ -78,6 +78,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 public class LocalMetaStoreTest {
     private static ConnectContext connectContext;
@@ -881,7 +882,7 @@ public class LocalMetaStoreTest {
         new MockUp<OlapTable>() {
             @Mock
             public void onReload() {
-                lockHeldDuringReload.set(isDatabaseLocked(db.getId()));
+                lockHeldDuringReload.set(isDatabaseLockedByThisThread(db.getId()));
             }
         };
 
@@ -922,16 +923,16 @@ public class LocalMetaStoreTest {
     @Test
     public void testReplayCreateTableRethrowsReloadFailureWithoutLeakingDbLock() {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
-        // Positive control for isDatabaseLocked: without it the "lock is not held" assertions here and in
+        // Positive control for isDatabaseLockedByThisThread: without it the "lock is not held" assertions here and in
         // testReplayCreateTableRunsOnReloadOutsideDbLock would also pass if the helper never detected a lock.
         Locker probe = new Locker();
         probe.lockDatabase(db.getId(), LockType.WRITE);
         try {
-            Assertions.assertTrue(isDatabaseLocked(db.getId()));
+            Assertions.assertTrue(isDatabaseLockedByThisThread(db.getId()));
         } finally {
             probe.unLockDatabase(db.getId(), LockType.WRITE);
         }
-        Assertions.assertFalse(isDatabaseLocked(db.getId()));
+        Assertions.assertFalse(isDatabaseLockedByThisThread(db.getId()), () -> "owners: " + databaseLockOwners(db.getId()));
 
         new MockUp<OlapTable>() {
             @Mock
@@ -946,8 +947,9 @@ public class LocalMetaStoreTest {
                 () -> followerMetastore.replayCreateTable(
                         new CreateTableInfo(db.getFullName(), newReplayTable(tableName), null)));
         Assertions.assertEquals("mocked reload failure", e.getMessage());
-        Assertions.assertFalse(isDatabaseLocked(db.getId()),
-                "the database write lock must be released even when onReload fails");
+        Assertions.assertFalse(isDatabaseLockedByThisThread(db.getId()),
+                () -> "the database write lock must be released even when onReload fails; owners: "
+                        + databaseLockOwners(db.getId()));
     }
 
     private static LocalMetastore newFollowerMetastore(Database db) {
@@ -966,8 +968,23 @@ public class LocalMetaStoreTest {
         return table;
     }
 
-    private static boolean isDatabaseLocked(long dbId) {
+    // Whether this thread holds a lock of the database. The replay under test runs on this thread, so a lock it leaked is held by
+    // it; the lock manager also lists the locks of the background daemons of the cluster (createMinStarRocksCluster), which take
+    // the database lock on their own schedule, so "any owner" made these assertions fail whenever one of them held it.
+    private static boolean isDatabaseLockedByThisThread(long dbId) {
+        long thisThread = Thread.currentThread().getId();
         return GlobalStateMgr.getCurrentState().getLockManager().dumpLockManager().stream()
-                .anyMatch(lockInfo -> lockInfo.getRid() == dbId && !lockInfo.getOwners().isEmpty());
+                .filter(lockInfo -> lockInfo.getRid() == dbId)
+                .flatMap(lockInfo -> lockInfo.getOwners().stream())
+                .anyMatch(holder -> holder.getLocker().getThreadId() == thisThread);
+    }
+
+    // The holders of the locks of the database, for the message of a failed assertion
+    private static String databaseLockOwners(long dbId) {
+        return GlobalStateMgr.getCurrentState().getLockManager().dumpLockManager().stream()
+                .filter(lockInfo -> lockInfo.getRid() == dbId)
+                .flatMap(lockInfo -> lockInfo.getOwners().stream())
+                .map(holder -> holder.getLocker().getThreadName() + "(" + holder.getLockType() + ")")
+                .collect(Collectors.joining(", ", "[", "]"));
     }
 }
