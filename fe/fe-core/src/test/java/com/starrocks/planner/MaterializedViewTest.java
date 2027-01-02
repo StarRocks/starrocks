@@ -5899,10 +5899,41 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
     }
 
     @Test
+    public void testUnionRewriteWithDifferentJoinType() {
+        String join = " from emps %s join depts on emps.deptno = depts.deptno";
+        String innerJoin = String.format(join, "inner");
+        String leftJoin = String.format(join, "left");
+        // the emps without a match in the MV can't be found
+        testRewriteFail("select empid" + leftJoin + " where empid < 10", "select empid" + innerJoin);
+        testRewriteFail("select emps.name, sum(empid) as s" + leftJoin + " where empid < 10 group by emps.name",
+                "select emps.name, sum(empid) as s" + innerJoin + " group by emps.name");
+        testRewriteOK("select empid, depts.deptno as d" + leftJoin + " where empid < 10", "select empid" + innerJoin)
+                .contains("UNION", "TABLE: mv0", "d IS NOT NULL");
+        testRewriteOK("select empid" + leftJoin + " where empid < 10", "select empid" + leftJoin)
+                .contains("UNION", "TABLE: mv0");
+    }
+
+    @Test
     public void testAggregateToProjection() {
         // If agg push down is open, cannot rewrite.
         String mv = "select lo_orderkey from lineorder group by lo_orderkey";
         String sql = "select count(distinct lo_orderkey) from lineorder where lo_orderkey = 1";
         testRewriteOK(mv, sql);
+    }
+
+    @Test
+    public void testDifferentJoinTypeBelowOuterJoin() {
+        String from = " from emps %s join depts on emps.deptno = depts.deptno " +
+                "%s join dependents on emps.empid = dependents.empid";
+        String columns = "select dependents.empid as x, emps.empid as y, depts.deptno as d";
+        for (String filter : new String[] {"", " where dependents.empid < 10"}) {
+            // a row of dependents without a match has to be returned with NULLs
+            testRewriteFail(columns + String.format(from, "left", "right") + filter,
+                    columns + String.format(from, "inner", "right"));
+            testRewriteFail(columns + String.format(from, "left", "full") + filter,
+                    columns + String.format(from, "inner", "full"));
+        }
+        testRewriteOK(columns + String.format(from, "left", "left"), columns + String.format(from, "inner", "left"));
+        testRewriteOK(columns + String.format(from, "left", "inner"), columns + String.format(from, "inner", "inner"));
     }
 }
