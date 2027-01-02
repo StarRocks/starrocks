@@ -341,10 +341,17 @@ Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, cons
 
     uint32_t num_rows = rowset->segments()[segment_id]->num_rows();
 
+    // The last column of a row store table packs the values of each row, the id too. Do not copy it: append_chunk()
+    // packs the rows again, with the ids that they get here.
+    size_t num_columns = tschema->num_columns();
+    if (tschema->columns().back().name() == Schema::FULL_ROW_COLUMN) {
+        --num_columns;
+    }
+
     std::vector<uint32_t> src_column_ids;
     std::set<uint32_t> update_columns_set(column_ids.begin(), column_ids.end());
 
-    for (auto i = 0; i < tschema->num_columns(); ++i) {
+    for (auto i = 0; i < num_columns; ++i) {
         if (i != auto_increment_column_id && update_columns_set.find(i) == update_columns_set.end()) {
             src_column_ids.emplace_back(i);
         }
@@ -386,12 +393,13 @@ Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, cons
 
     std::vector<uint32_t> full_column_ids(tschema->num_columns());
     std::iota(full_column_ids.begin(), full_column_ids.end(), 0);
-    auto schema = ChunkHelper::convert_schema(tschema, full_column_ids);
-    auto chunk = ChunkFactory::new_chunk(schema, full_column_ids.size());
+    auto schema = ChunkHelper::convert_schema(
+            tschema, std::vector<uint32_t>(full_column_ids.begin(), full_column_ids.begin() + num_columns));
+    auto chunk = ChunkFactory::new_chunk(schema, num_columns);
 
     size_t update_columns_index = 0;
     size_t read_columns_index = 0;
-    for (int i = 0; i < tschema->num_columns(); ++i) {
+    for (int i = 0; i < num_columns; ++i) {
         if (i == auto_increment_column_id) {
             chunk->get_column_by_index(i).reset(std::move(auto_increment_partial_update_state.write_column));
         } else if (update_columns_set.find(i) != update_columns_set.end()) {
