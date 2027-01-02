@@ -29,6 +29,15 @@ import java.util.Map;
 public class LogicalLanceScanOperator extends LogicalScanOperator {
     // Lance scans whole datasets; empty partition selections do not imply empty output.
     private ScanOperatorPredicates predicates = new ScanOperatorPredicates();
+    private boolean hasUnknownColumn = true;
+
+    public boolean hasUnknownColumn() {
+        return hasUnknownColumn;
+    }
+
+    public void setHasUnknownColumn(boolean hasUnknownColumn) {
+        this.hasUnknownColumn = hasUnknownColumn;
+    }
 
     public LogicalLanceScanOperator(Table table,
                                    Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
@@ -70,6 +79,7 @@ public class LogicalLanceScanOperator extends LogicalScanOperator {
         public LogicalLanceScanOperator.Builder withOperator(LogicalLanceScanOperator scanOperator) {
             super.withOperator(scanOperator);
             builder.predicates = scanOperator.predicates.clone();
+            builder.hasUnknownColumn = scanOperator.hasUnknownColumn;
             return this;
         }
     }
