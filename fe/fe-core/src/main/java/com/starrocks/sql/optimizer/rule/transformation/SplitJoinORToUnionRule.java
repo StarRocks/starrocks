@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -26,11 +27,15 @@ import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.AggType;
 import com.starrocks.sql.optimizer.operator.ColumnOutputInfo;
+import com.starrocks.sql.optimizer.operator.Operator;
+import com.starrocks.sql.optimizer.operator.OperatorBuilderFactory;
 import com.starrocks.sql.optimizer.operator.OperatorType;
+import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAIProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalUnionOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
@@ -39,6 +44,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.OptExpressionDuplicator;
 import com.starrocks.sql.optimizer.transformer.QueryTransformer;
@@ -261,7 +267,7 @@ public class SplitJoinORToUnionRule extends TransformationRule {
         List<List<ColumnRefOperator>> childOutputColumns = new ArrayList<>();
         for (LogicalJoinOperator branchJoin : joinBranchList) {
             if (isFirst) {
-                OptExpression branchOpt = OptExpression.create(branchJoin, input.getInputs());
+                OptExpression branchOpt = createBranch(branchJoin, input, context);
                 unionChildren.add(branchOpt);
                 // The union pairs its branches by position, so every branch must be listed in the same
                 // order. The branches below are built from RowOutputInfo, so this one has to be too:
@@ -276,7 +282,7 @@ public class SplitJoinORToUnionRule extends TransformationRule {
                 continue;
             }
 
-            OptExpression branchOpt = OptExpression.create(branchJoin, input.getInputs());
+            OptExpression branchOpt = createBranch(branchJoin, input, context);
             OptExpressionDuplicator duplicator =
                     new OptExpressionDuplicator(context.getColumnRefFactory(), context);
             branchOpt = duplicator.duplicate(branchOpt);
@@ -303,6 +309,53 @@ public class SplitJoinORToUnionRule extends TransformationRule {
         OptExpression result = OptExpression.create(unionOp, unionChildren);
 
         return Lists.newArrayList(result);
+    }
+
+    // A shuffle join distributes both sides by the columns of its equality predicates, so an expression in the
+    // predicate, like cast(l.k1 as bigint) = r.v1, has to be computed by the child. The predicate was an OR when
+    // PushDownJoinOnExpressionToChildProject ran, so that rule could not do it for the branches created here.
+    private OptExpression createBranch(LogicalJoinOperator branchJoin, OptExpression input, OptimizerContext context) {
+        OptExpression branch = OptExpression.create(branchJoin, input.getInputs());
+        PushDownJoinOnExpressionToChildProject pushDownRule = new PushDownJoinOnExpressionToChildProject();
+        if (!pushDownRule.check(branch, context)) {
+            return branch;
+        }
+        List<OptExpression> result = pushDownRule.transform(branch, context);
+        if (result.isEmpty()) {
+            return branch;
+        }
+        branch = result.get(0);
+        for (int i = 0; i < branch.getInputs().size(); i++) {
+            if (branch.inputAt(i) != input.inputAt(i)) {
+                branch.setChild(i, mergeProjectIntoChild(branch.inputAt(i)));
+            }
+        }
+        return branch;
+    }
+
+    // No new LogicalProjectOperator may be left at this stage. Unlike MergeProjectWithChildRule, keep what the
+    // projection of the child already computes.
+    private OptExpression mergeProjectIntoChild(OptExpression project) {
+        OptExpression child = project.inputAt(0);
+        LogicalOperator childOp = child.getOp().cast();
+        Map<ColumnRefOperator, ScalarOperator> columnRefMap =
+                Maps.newHashMap(((LogicalProjectOperator) project.getOp()).getColumnRefMap());
+        // A project that MergeProjectWithChildRule does not merge, like the one above a meta scan
+        if (childOp instanceof LogicalProjectOperator childProject) {
+            ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(childProject.getColumnRefMap());
+            columnRefMap.replaceAll((k, v) -> rewriter.rewrite(v));
+            return OptExpression.create(new LogicalProjectOperator(columnRefMap, childProject.getLimit()),
+                    child.getInputs());
+        }
+        if (childOp.getProjection() != null) {
+            ReplaceColumnRefRewriter rewriter =
+                    new ReplaceColumnRefRewriter(childOp.getProjection().getColumnRefMap());
+            columnRefMap.replaceAll((k, v) -> rewriter.rewrite(v));
+        }
+        Operator.Builder builder = OperatorBuilderFactory.build(childOp);
+        builder.withOperator(childOp);
+        builder.setProjection(new Projection(columnRefMap));
+        return OptExpression.create(builder.build(), child.getInputs());
     }
 
     private boolean containsUnsupportedOperators(OptExpression expr) {

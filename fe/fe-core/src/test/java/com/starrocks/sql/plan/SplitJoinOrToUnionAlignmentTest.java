@@ -147,4 +147,52 @@ public class SplitJoinOrToUnionAlignmentTest extends PlanTestBase {
             connectContext.getSessionVariable().setEnabledRewriteOrToUnionAllJoin(old);
         }
     }
+
+    /**
+     * An equality between columns of different types carries a cast. The branches must shuffle by the
+     * cast value: the hash of an INT differs from the hash of the same value as a BIGINT.
+     */
+    @Test
+    public void branchesShuffleByTheCastKey() throws Exception {
+        boolean old = connectContext.getSessionVariable().isEnabledRewriteOrToUnionAllJoin();
+        connectContext.getSessionVariable().setEnabledRewriteOrToUnionAllJoin(true);
+        try {
+            String plan = getVerboseExplain("select t1a, v3 from test_all_type join [shuffle] t0 "
+                    + "on t1c = v1 or t1b = v1");
+            assertContains(plan, "UNION");
+            Matcher partition = Pattern.compile("partition exprs: \\[\\d+: \\w+, (\\w+),").matcher(plan);
+            int count = 0;
+            while (partition.find()) {
+                count++;
+                Assertions.assertEquals("BIGINT", partition.group(1), plan);
+            }
+            Assertions.assertEquals(4, count, plan);
+            Assertions.assertFalse(Pattern.compile("equal join conjunct: .*cast\\(").matcher(plan).find(), plan);
+
+            // the child already has a projection, which must be kept
+            plan = getVerboseExplain("select x, v3 from (select t1c + 1 x, t1b + 2 y from test_all_type) t "
+                    + "join [shuffle] t0 on x = v1 or y = v1");
+            assertContains(plan, "UNION");
+            assertContains(plan, "+ 1");
+            assertContains(plan, "+ 2");
+            Assertions.assertFalse(Pattern.compile("partition exprs: \\[\\d+: \\w+, (INT|SMALLINT),")
+                    .matcher(plan).find(), plan);
+        } finally {
+            connectContext.getSessionVariable().setEnabledRewriteOrToUnionAllJoin(old);
+        }
+    }
+
+    @Test
+    public void branchesMergeIntoTheProjectAboveAMetaScan() throws Exception {
+        // MergeProjectWithChildRule keeps the project above a meta scan, so it is a child of the join
+        boolean old = connectContext.getSessionVariable().isEnabledRewriteOrToUnionAllJoin();
+        connectContext.getSessionVariable().setEnabledRewriteOrToUnionAllJoin(true);
+        try {
+            String plan = getFragmentPlan("select count(*) from (select t1a, t1b, t1c from test_all_type[_META_]) x "
+                    + "join [shuffle] t0 on x.t1b = t0.v1 or x.t1c = t0.v2");
+            assertContains(plan, "UNION");
+        } finally {
+            connectContext.getSessionVariable().setEnabledRewriteOrToUnionAllJoin(old);
+        }
+    }
 }

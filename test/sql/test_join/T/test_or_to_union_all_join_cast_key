@@ -1,0 +1,11 @@
+-- name: test_or_to_union_all_join_cast_key
+create table l (a int, b int) duplicate key(a) distributed by hash(a) buckets 3 properties("replication_num" = "1");
+create table r (c bigint) duplicate key(c) distributed by hash(c) buckets 3 properties("replication_num" = "1");
+insert into l values (1, 2), (3, 3), (4, null), (null, 5), (6, 7);
+insert into r values (1), (2), (3), (5), (8), (null);
+set enable_rewrite_or_to_union_all_join = true;
+select a, b, c from l join [shuffle] r on a = c or b = c order by 1, 2, 3;
+select a1, b, c from (select a + 1 a1, b from l) x join [shuffle] r on a1 = c or b = c order by 1, 2, 3;
+select count(*) from l join r on a = c or b = c;
+set enable_rewrite_or_to_union_all_join = false;
+select a, b, c from l join [shuffle] r on a = c or b = c order by 1, 2, 3;
