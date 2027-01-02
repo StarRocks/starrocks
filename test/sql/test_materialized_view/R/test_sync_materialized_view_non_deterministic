@@ -1,0 +1,47 @@
+-- name: test_sync_materialized_view_non_deterministic
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (id INT NOT NULL, k INT NOT NULL, v INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t SELECT x, x % 20, 1 FROM TABLE(generate_series(0, 19999)) AS g(x);
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_agg AS SELECT k, sum(v) FROM t GROUP BY k;
+-- result:
+-- !result
+function: wait_materialized_view_finish()
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT k, sum(v) FROM t GROUP BY k", "rollup: mv_agg")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT k, sum(v), rand() FROM t GROUP BY k", "rollup: mv_agg")
+-- result:
+None
+-- !result
+function: assert_explain_not_contains("SELECT k, sum(v) FROM t WHERE rand() < 0.5 GROUP BY k", "rollup: mv_agg")
+-- result:
+None
+-- !result
+SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, sum(v) AS s FROM t WHERE random() < 0.5 GROUP BY k) x;
+-- result:
+20	1	1
+-- !result
+SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, sum(v) AS s FROM (SELECT k, v, random() AS r FROM t) y WHERE r < 0.5 GROUP BY k) x;
+-- result:
+20	1	1
+-- !result
+SELECT sum(v) > 0, sum(v) < 20000 FROM t WHERE random() < 0.5;
+-- result:
+1	1
+-- !result
+CLEANUP {
+DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
+} END CLEANUP

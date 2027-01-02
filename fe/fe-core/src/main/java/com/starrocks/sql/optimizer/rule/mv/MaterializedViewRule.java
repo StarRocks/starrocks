@@ -63,6 +63,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static com.starrocks.sql.optimizer.OptimizerTraceUtil.logMVRewrite;
 import static com.starrocks.sql.optimizer.rule.mv.MaterializedViewRewriter.isCaseWhenScalarOperator;
 
 /**
@@ -109,9 +110,10 @@ public class MaterializedViewRule extends Rule {
     // current optimize context factory
     private ColumnRefFactory factory;
 
-    private void init(OptExpression root) {
+    private void init(OptExpression root, OptimizerContext context) {
         collectAllPredicates(root);
         collectGroupByAndAggFunctions(root);
+        disableSPJGMaterializedViewForNonDeterministic(root, false, context);
         collectScanOutputColumns(root);
         for (Integer scanId : visitedQueryRelIds) {
             if (!queryRelIdToIsSPJQuery.containsKey(scanId) && !queryRelIdToAggFunctions.containsKey(scanId) &&
@@ -204,7 +206,7 @@ public class MaterializedViewRule extends Rule {
             return optExpression;
         }
 
-        init(optExpression);
+        init(optExpression, context);
 
         if (queryScanOperators.stream().anyMatch(LogicalOlapScanOperator::hasTableHints)) {
             return optExpression;
@@ -479,6 +481,48 @@ public class MaterializedViewRule extends Rule {
                 queryRelIdToEnableMVRewrite.put(scanId, true);
             }
         }
+    }
+
+    // A non-deterministic function below the aggregation, eg: select k, sum(v) from t where rand() < 0.5 group by k,
+    // has to be evaluated once per row of the table. A SPJG materialized view has only the aggregated rows.
+    // `hasNonDeterministic` is whether there is one between `root` and the closest aggregation above it.
+    private void disableSPJGMaterializedViewForNonDeterministic(OptExpression root, boolean hasNonDeterministic,
+                                                                OptimizerContext context) {
+        Operator operator = root.getOp();
+        if (operator instanceof LogicalAggregationOperator) {
+            // what is above the aggregation is evaluated on its result
+            hasNonDeterministic = ((LogicalAggregationOperator) operator).getAggregations().values().stream()
+                    .anyMatch(Utils::hasNonDeterministicFunc);
+        } else {
+            hasNonDeterministic |= hasNonDeterministicFunc(operator);
+        }
+
+        if (hasNonDeterministic && operator instanceof LogicalOlapScanOperator) {
+            LogicalOlapScanOperator scanOperator = (LogicalOlapScanOperator) operator;
+            queryRelIdToEnableMVRewrite.put(factory.getRelationId(scanOperator.getOutputColumns().get(0).getId()), true);
+            logMVRewrite(context, this, "Query on table {} has a non-deterministic function below the aggregation, " +
+                    "ignore its aggregated synchronous materialized views.", scanOperator.getTable().getName());
+        }
+        for (OptExpression child : root.getInputs()) {
+            disableSPJGMaterializedViewForNonDeterministic(child, hasNonDeterministic, context);
+        }
+    }
+
+    private static boolean hasNonDeterministicFunc(Operator operator) {
+        List<ScalarOperator> exprs = Lists.newArrayList();
+        if (operator.getPredicate() != null) {
+            exprs.add(operator.getPredicate());
+        }
+        if (operator.getProjection() != null) {
+            exprs.addAll(operator.getProjection().getColumnRefMap().values());
+        }
+        if (operator instanceof LogicalProjectOperator) {
+            exprs.addAll(((LogicalProjectOperator) operator).getColumnRefMap().values());
+        } else if (operator instanceof LogicalJoinOperator &&
+                ((LogicalJoinOperator) operator).getOnPredicate() != null) {
+            exprs.add(((LogicalJoinOperator) operator).getOnPredicate());
+        }
+        return exprs.stream().anyMatch(Utils::hasNonDeterministicFunc);
     }
 
     // set table is not SPJ query

@@ -267,6 +267,46 @@ public class MVRewriteTest extends StarRocksTestBase {
         starRocksAssert.query(query).explainContains(QUERY_USE_EMPS_MV);
     }
 
+    // A non-deterministic function below the aggregation must be evaluated on the rows of the base table.
+    @Test
+    public void testNonDeterministicFunctionOnAggMV() throws Exception {
+        String createMVSQL = "create materialized view " + EMPS_MV_NAME + " as select deptno, sum(salary) from "
+                + EMPS_TABLE_NAME + " group by deptno;";
+        starRocksAssert.withMaterializedView(createMVSQL);
+
+        String derived = "(select deptno, salary, rand() as r from " + EMPS_TABLE_NAME + ") t";
+        for (String query : new String[] {
+                "select deptno, sum(salary) from " + EMPS_TABLE_NAME + " where rand() < 0.5 group by deptno",
+                "select deptno, sum(salary) from " + EMPS_TABLE_NAME + " where uuid() < '8' group by deptno",
+                "select sum(salary) from " + EMPS_TABLE_NAME + " where rand() < 0.5",
+                "select deptno, sum(salary) from " + derived + " where r < 0.5 group by deptno",
+                "select deptno, r < 0.5, sum(salary) from " + derived + " group by deptno, r < 0.5"}) {
+            starRocksAssert.query(query).explainWithout(QUERY_USE_EMPS_MV);
+        }
+
+        for (String query : new String[] {
+                // evaluated on the result of the aggregation
+                "select deptno, sum(salary), rand() from " + EMPS_TABLE_NAME + " group by deptno",
+                "select * from (select deptno, sum(salary) s from " + EMPS_TABLE_NAME + " group by deptno) t " +
+                        "where rand() < 0.5",
+                // not used
+                "select deptno, sum(salary) from " + derived + " group by deptno",
+                // one value in the whole query
+                "select deptno, sum(salary) from " + EMPS_TABLE_NAME + " where deptno < year(now()) group by deptno"}) {
+            starRocksAssert.query(query).explainContains(QUERY_USE_EMPS_MV);
+        }
+    }
+
+    // A materialized view without aggregation has one row for each row of the base table.
+    @Test
+    public void testNonDeterministicFunctionOnProjectionMV() throws Exception {
+        String createMVSQL = "create materialized view " + EMPS_MV_NAME + " as select deptno, salary from "
+                + EMPS_TABLE_NAME + ";";
+        starRocksAssert.withMaterializedView(createMVSQL);
+        starRocksAssert.query("select deptno, sum(salary) from " + EMPS_TABLE_NAME + " where deptno = 1 and " +
+                "rand() < 0.5 group by deptno").explainContains(QUERY_USE_EMPS_MV);
+    }
+
     @Test
     public void testAggQueryOnAggMV2() throws Exception {
         String agg = "select deptno, sum(salary) from " + EMPS_TABLE_NAME + " group by deptno";
