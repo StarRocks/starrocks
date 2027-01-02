@@ -42,6 +42,7 @@ public class RoleEdges {
                         .column("FROM_ROLE", TypeFactory.createVarcharType(NAME_CHAR_LEN))
                         .column("TO_ROLE", TypeFactory.createVarcharType(NAME_CHAR_LEN))
                         .column("TO_USER", TypeFactory.createVarcharType(NAME_CHAR_LEN))
+                        .column("IS_DEFAULT", TypeFactory.createVarcharType(3))
                         .build(),
                 TSchemaTableType.STARROCKS_ROLE_EDGES);
     }
@@ -67,6 +68,7 @@ public class RoleEdges {
                 TGetRoleEdgesItem tGetRoleEdgesItem = new TGetRoleEdgesItem();
                 tGetRoleEdgesItem.setFrom_role(parentRoleCollection.getName());
                 tGetRoleEdgesItem.setTo_role(roleName);
+                tGetRoleEdgesItem.setIs_default("NO");
                 tGetRoleEdgesResponse.addToRole_edges(tGetRoleEdgesItem);
             }
         }
@@ -79,6 +81,7 @@ public class RoleEdges {
                 continue;
             }
             Set<Long> parentRoleIds = userPrivilegeCollection.getAllRoles();
+            Set<Long> defaultRoleIds = userPrivilegeCollection.getDefaultRoleIds();
             for (Long parentRoleId : parentRoleIds) {
                 RolePrivilegeCollectionV2 parentRoleCollection =
                         authorizationManager.getRolePrivilegeCollection(parentRoleId);
@@ -88,6 +91,8 @@ public class RoleEdges {
                 TGetRoleEdgesItem tGetRoleEdgesItem = new TGetRoleEdgesItem();
                 tGetRoleEdgesItem.setFrom_role(parentRoleCollection.getName());
                 tGetRoleEdgesItem.setTo_user(userIdentity.toString());
+                String isDefault = (defaultRoleIds.contains(parentRoleId)) ? "YES" : "NO";
+                tGetRoleEdgesItem.setIs_default(isDefault);
                 tGetRoleEdgesResponse.addToRole_edges(tGetRoleEdgesItem);
             }
         }

@@ -17,12 +17,35 @@ SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME LIKE 'r%' ORDE
 SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'NON_EXISTENT_ROLE';
 
 DROP USER IF EXISTS test_user;
-CREATE USER test_user;
+CREATE USER test_user IDENTIFIED BY 'password';
 
 GRANT SELECT ON information_schema.applicable_roles TO test_user;
 
-SELECT * FROM information_schema.applicable_roles;
+CONCURRENCY {
+  -- before grant:
+    EXECUTE AS test_user WITH NO REVERT;
+    SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'NO';
+} END CONCURRENCY
 
-DROP USER test_user;
+GRANT root TO test_user;
 
-DROP DATABASE db_${uuid0};
+CONCURRENCY {
+  -- after grant:
+    EXECUTE AS test_user WITH NO REVERT;
+    SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'root' AND IS_DEFAULT = 'NO';
+} END CONCURRENCY
+
+SET DEFAULT ROLE root TO test_user;
+
+CONCURRENCY {
+  -- after default:
+    EXECUTE AS test_user WITH NO REVERT;
+    SELECT * FROM information_schema.applicable_roles WHERE ROLE_NAME = 'root' AND IS_DEFAULT = 'YES';
+    SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'YES';
+    SELECT * FROM information_schema.applicable_roles WHERE IS_DEFAULT = 'NO';
+} END CONCURRENCY
+
+CLEANUP {
+    DROP USER IF EXISTS test_user;
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP

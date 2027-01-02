@@ -24,6 +24,7 @@ SchemaScanner::ColumnDesc StarrocksRoleEdgesScanner::_s_role_edges_columns[] = {
         {"FROM_ROLE", TypeDescriptor::create_varchar_type(sizeof(Slice)), sizeof(Slice), false},
         {"TO_ROLE", TypeDescriptor::create_varchar_type(sizeof(Slice)), sizeof(Slice), true},
         {"TO_USER", TypeDescriptor::create_varchar_type(sizeof(Slice)), sizeof(Slice), true},
+        {"IS_DEFAULT", TypeDescriptor::create_varchar_type(sizeof(Slice)), sizeof(Slice), true},
 };
 
 StarrocksRoleEdgesScanner::StarrocksRoleEdgesScanner()
@@ -77,6 +78,20 @@ Status StarrocksRoleEdgesScanner::fill_chunk(ChunkPtr* chunk) {
                 auto* column = (*chunk)->get_column_raw_ptr_by_slot_id(3);
                 if (role_edges_item.__isset.to_user) {
                     const std::string* str = &role_edges_item.to_user;
+                    Slice value(str->c_str(), str->length());
+                    fill_column_with_slot<TYPE_VARCHAR>(column, (void*)&value);
+                } else {
+                    fill_data_column_with_null(column);
+                }
+            }
+            break;
+        }
+        case 4: {
+            // IS_DEFAULT
+            {
+                auto* column = (*chunk)->get_column_raw_ptr_by_slot_id(4);
+                if (role_edges_item.__isset.is_default) {
+                    const std::string* str = &role_edges_item.is_default;
                     Slice value(str->c_str(), str->length());
                     fill_column_with_slot<TYPE_VARCHAR>(column, (void*)&value);
                 } else {
