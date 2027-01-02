@@ -21,7 +21,9 @@
 
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "column/fixed_length_column.h"
+#include "common/config_cache_fwd.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/query/fragment_runtime_state.h"
 #include "connector/lance/lance_native_reader.h"
@@ -768,6 +770,61 @@ TEST_F(LanceConnectorTest, ReadsNativeDatasetAcrossEveryFragment) {
     EXPECT_EQ(7, source->raw_rows_read());
     EXPECT_EQ(7, source->num_rows_read());
 }
+
+#ifdef SR_LANCE_HAS_READER_OPTIONS
+TEST_F(LanceConnectorTest, DatasetCacheRequiresOptInAndAnExplicitVersion) {
+    const auto enabled = config::lance_dataset_cache_enable;
+    const auto capacity = config::lance_dataset_cache_max_entries;
+    const auto ttl = config::lance_dataset_cache_ttl_seconds;
+    DeferOp restore([&] {
+        config::lance_dataset_cache_enable = enabled;
+        config::lance_dataset_cache_max_entries = capacity;
+        config::lance_dataset_cache_ttl_seconds = ttl;
+    });
+    config::lance_dataset_cache_enable = true;
+    config::lance_dataset_cache_max_entries = 4;
+    config::lance_dataset_cache_ttl_seconds = 60;
+
+    TCloudConfiguration cloud;
+    cloud.__set_cloud_type(TCloudType::DEFAULT);
+    LanceNativeReader reader;
+    ASSERT_OK(reader.open(_state.get(), _tuple, LANCE_TEST_DATASET, cloud));
+    EXPECT_EQ(SR_LANCE_DATASET_BYPASS, reader.dataset_cache_status());
+
+    TTableDescriptor table;
+    table.__set_id(7);
+    table.__set_tableType(TTableType::LANCE_TABLE);
+    TLanceTable lance;
+    lance.__set_lance_dataset_uri(LANCE_TEST_DATASET);
+    lance.__set_lance_dataset_version(1);
+    table.__set_lanceTable(lance);
+    _tuple->set_table_desc(_state->obj_pool()->add(new LanceTableDescriptor(table)));
+    ASSERT_OK(reader.open(_state.get(), _tuple, LANCE_TEST_DATASET, cloud));
+    EXPECT_NE(SR_LANCE_DATASET_BYPASS, reader.dataset_cache_status());
+
+    // Dataset reuse must not share an exhausted stream or its projection.
+    for (int scan = 0; scan < 2; ++scan) {
+        ASSERT_OK(reader.open(_state.get(), _tuple, LANCE_TEST_DATASET, cloud));
+        EXPECT_EQ(SR_LANCE_DATASET_HIT, reader.dataset_cache_status());
+        size_t count = 0;
+        while (true) {
+            ChunkPtr chunk;
+            auto status = reader.get_next(_state.get(), &chunk);
+            if (status.is_end_of_file()) break;
+            ASSERT_OK(status);
+            count += chunk->num_rows();
+        }
+        EXPECT_EQ(7, count);
+    }
+    config::lance_dataset_cache_max_entries = 0;
+    ASSERT_OK(reader.open(_state.get(), _tuple, LANCE_TEST_DATASET, cloud));
+    EXPECT_EQ(SR_LANCE_DATASET_BYPASS, reader.dataset_cache_status());
+    config::lance_dataset_cache_max_entries = 4;
+    config::lance_dataset_cache_enable = false;
+    ASSERT_OK(reader.open(_state.get(), _tuple, LANCE_TEST_DATASET, cloud));
+    EXPECT_EQ(SR_LANCE_DATASET_BYPASS, reader.dataset_cache_status());
+}
+#endif
 
 TEST_F(LanceConnectorTest, NativeReaderUsesDescriptorVersionWithoutLatestFallback) {
     TCloudConfiguration cloud;

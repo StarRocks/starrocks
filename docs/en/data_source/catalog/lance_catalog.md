@@ -80,6 +80,22 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
 
+### Reuse a pinned dataset on the worker
+
+With StarRocksLance 0.1.5, you can enable the following settings in the BE or CN configuration file and restart the worker.
+
+```properties
+lance_dataset_cache_enable = true
+lance_dataset_cache_max_entries = 64
+lance_dataset_cache_ttl_seconds = 600
+```
+
+The cache is disabled by default. The example uses the default capacity and lifetime. A nonpositive capacity or lifetime disables reuse. Older reader packages and unpinned scans bypass the cache.
+
+Each worker can reuse an opened dataset for the same URI, version and storage settings. A new scan still gets an independent scanner. File contents and results are outside this cache. Entries expire on access and the least recently used entries are evicted at capacity. Choose a lifetime shorter than the version retention period. Do not recreate a dataset at the same URI with the same version while an entry can still be reused.
+
+On a supported worker, inspect the query profile counters `LanceDatasetCacheHits`, `LanceDatasetCacheMisses`, `LanceDatasetCacheWaiters` and `LanceDatasetCacheBypasses`. A waiter shares a load already in progress on that worker.
+
 ## Deployment
 
 Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN packages on supported Linux hosts:

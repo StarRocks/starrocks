@@ -43,6 +43,13 @@ CONF_mInt64(disk_low_level, "60");
 // clear corrupted datacache for external tables, as lake_clear_corrupted_cache_data does for lake tables
 CONF_mBool(external_table_clear_corrupted_cache_data, "true");
 
+// Reuse a bounded number of version-pinned Lance datasets per worker. Disabled by default.
+CONF_Bool(lance_dataset_cache_enable, "false");
+
+CONF_Int32(lance_dataset_cache_max_entries, "64");
+
+CONF_Int32(lance_dataset_cache_ttl_seconds, "600");
+
 // Configuration items for datacache
 CONF_Bool(datacache_enable, "true");
 

@@ -25,6 +25,7 @@
 #include "column/arrow/arrow_to_starrocks_converter.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
+#include "common/config_cache_fwd.h"
 #include "exprs/expr.h"
 #include "formats/arrow/arrow_column_converter.h"
 #include "gen_cpp/CloudConfiguration_types.h"
@@ -363,9 +364,28 @@ Status LanceNativeReader::_open_reader(const std::string& dataset_uri, const TCl
     const auto* table = dynamic_cast<const LanceTableDescriptor*>(_tuple->table_desc());
     const int64_t version = table == nullptr ? 0 : table->lance_dataset_version();
     if (version < 0) return Status::InvalidArgument("Invalid Lance dataset version");
-    int result = sr_lance_reader_open(to_lance_string(dataset_uri), version, fields.data(), fields.size(),
+    int result;
+#ifdef SR_LANCE_HAS_READER_OPTIONS
+    _dataset_cache_status = SR_LANCE_DATASET_BYPASS;
+    if (version > 0 && config::lance_dataset_cache_enable && config::lance_dataset_cache_max_entries > 0 &&
+        config::lance_dataset_cache_ttl_seconds > 0) {
+        // Only the immutable dataset is reusable. Each open still owns its scanner and cancellation callback.
+        SrLanceReaderOptions options{};
+        options.struct_size = sizeof(options);
+        options.scan.struct_size = sizeof(options.scan);
+        options.dataset_cache_max_entries = config::lance_dataset_cache_max_entries;
+        options.dataset_cache_ttl_seconds = config::lance_dataset_cache_ttl_seconds;
+        options.dataset_cache_status = &_dataset_cache_status;
+        result = sr_lance_reader_open_with_reader_options(
+                to_lance_string(dataset_uri), version, &options, fields.data(), fields.size(), _max_chunk_size,
+                cloud.cloud_type, properties.data(), properties.size(), {is_cancelled, _state}, &_reader, &error);
+    } else
+#endif
+    {
+        result = sr_lance_reader_open(to_lance_string(dataset_uri), version, fields.data(), fields.size(),
                                       _max_chunk_size, cloud.cloud_type, properties.data(), properties.size(),
                                       {is_cancelled, _state}, &_reader, &error);
+    }
     if (_state->is_cancelled()) {
         sr_lance_free_error(error);
         return Status::Cancelled("Lance scan cancelled");
