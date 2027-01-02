@@ -70,6 +70,9 @@ public class HashJoinNode extends JoinNode {
     // only set when isSkewJoin = true
     private HashJoinNode skewJoinFriend;
 
+    // Null aware left anti join: otherJoinConjuncts only compare the join keys again.
+    private boolean onlyNullAwareKeyConjuncts = false;
+
     // only set when isSkewJoin = true && shuffle join
     private Map<Integer, Integer> eqJoinConjunctsIndexToRfId;
 
@@ -84,6 +87,10 @@ public class HashJoinNode extends JoinNode {
 
     public void setSkewJoin(boolean skewJoin) {
         this.isSkewJoin = skewJoin;
+    }
+
+    public void setOnlyNullAwareKeyConjuncts(boolean onlyNullAwareKeyConjuncts) {
+        this.onlyNullAwareKeyConjuncts = onlyNullAwareKeyConjuncts;
     }
 
     public boolean isSkewShuffleJoin() {
@@ -202,6 +209,9 @@ public class HashJoinNode extends JoinNode {
         }
         if (isSkewJoin) {
             msg.hash_join_node.setIs_skew_join(isSkewJoin);
+        }
+        if (onlyNullAwareKeyConjuncts) {
+            msg.hash_join_node.setOnly_null_aware_key_conjuncts(true);
         }
         if (commonSlotMap != null) {
             commonSlotMap.forEach((key, value) ->

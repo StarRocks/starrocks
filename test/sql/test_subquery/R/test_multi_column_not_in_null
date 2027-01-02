@@ -1,0 +1,201 @@
+-- name: test_multi_column_not_in_null
+CREATE TABLE o2_${uuid0} (a INT, b INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE o3_${uuid0} (a INT, b INT, c INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE i_null_${uuid0} (x INT, y INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE i_null3_${uuid0} (x INT, y INT, z INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE i_nonull_${uuid0} (x INT, y INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE i_allnull_${uuid0} (x INT, y INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE i_empty_${uuid0} (x INT, y INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE nn0_${uuid0} (a INT NOT NULL, b INT NOT NULL) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE nn1_${uuid0} (x INT NOT NULL, y INT NOT NULL) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO o2_${uuid0} VALUES (1,1),(2,2);
+-- result:
+-- !result
+INSERT INTO o3_${uuid0} VALUES (1,1,1),(2,2,2);
+-- result:
+-- !result
+INSERT INTO i_null_${uuid0} VALUES (1,NULL);
+-- result:
+-- !result
+INSERT INTO i_null3_${uuid0} VALUES (1,NULL,1);
+-- result:
+-- !result
+INSERT INTO i_nonull_${uuid0} VALUES (1,1);
+-- result:
+-- !result
+INSERT INTO i_allnull_${uuid0} VALUES (NULL,NULL);
+-- result:
+-- !result
+select a,b from o2_${uuid0} where (a,b) not in (select x,y from i_null_${uuid0}) order by a,b;
+-- result:
+2	2
+-- !result
+select a,b,c from o3_${uuid0} where (a,b,c) not in (select x,y,z from i_null3_${uuid0}) order by a,b,c;
+-- result:
+2	2	2
+-- !result
+select a,b from o2_${uuid0} where (a,b) not in (select x,y from i_nonull_${uuid0}) order by a,b;
+-- result:
+2	2
+-- !result
+select a,b from o2_${uuid0} where (a,b) not in (select x,y from i_allnull_${uuid0}) order by a,b;
+-- result:
+-- !result
+select a,b from o2_${uuid0} where (a,b) not in (select x,y from i_empty_${uuid0}) order by a,b;
+-- result:
+1	1
+2	2
+-- !result
+select a,b from o2_${uuid0} where (a,b) in (select x,y from i_null_${uuid0}) order by a,b;
+-- result:
+-- !result
+select a,b from o2_${uuid0} where (a,b) in (select x,y from i_nonull_${uuid0}) order by a,b;
+-- result:
+1	1
+-- !result
+INSERT INTO nn0_${uuid0} VALUES (1,1),(2,2),(3,3);
+-- result:
+-- !result
+INSERT INTO nn1_${uuid0} VALUES (1,1),(2,2);
+-- result:
+-- !result
+select a,b from nn0_${uuid0} where (a,b) not in (select x,y from nn1_${uuid0}) order by a,b;
+-- result:
+3	3
+-- !result
+CREATE TABLE mix_o_${uuid0} (k INT NOT NULL, b INT, c INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE mix_i_${uuid0} (k INT NOT NULL, y INT, z INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO mix_o_${uuid0} VALUES (1,1,1),(1,NULL,1),(2,2,1),(3,NULL,1),(4,4,NULL),(5,5,5);
+-- result:
+-- !result
+INSERT INTO mix_i_${uuid0} VALUES (1,NULL,1),(4,4,4),(5,6,5);
+-- result:
+-- !result
+select k,b from mix_o_${uuid0} where (k,b) not in (select k,y from mix_i_${uuid0}) order by k,b;
+-- result:
+2	2
+3	None
+5	5
+-- !result
+select k,b from mix_o_${uuid0} where (b,k) not in (select y,k from mix_i_${uuid0}) order by k,b;
+-- result:
+2	2
+3	None
+5	5
+-- !result
+select k,b,c from mix_o_${uuid0} where (k,b,c) not in (select k,y,z from mix_i_${uuid0}) order by k,b,c;
+-- result:
+2	2	1
+3	None	1
+5	5	5
+-- !result
+select k,b from mix_o_${uuid0} where (k,b) not in (select x,y from nn1_${uuid0}) order by k,b;
+-- result:
+3	None
+4	4
+5	5
+-- !result
+select k,b,c from mix_o_${uuid0} where (k,b) not in (select k,y from mix_i_${uuid0} where mix_i_${uuid0}.z = mix_o_${uuid0}.c) order by k,b,c;
+-- result:
+2	2	1
+3	None	1
+4	4	None
+5	5	5
+-- !result
+select k,b from mix_o_${uuid0} where (k,b) not in (select 1,y from mix_i_${uuid0}) order by k,b;
+-- result:
+2	2
+3	None
+4	4
+5	5
+-- !result
+CREATE TABLE big_o_${uuid0} (k INT NOT NULL, a INT, b INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE big_i_${uuid0} (k INT NOT NULL, a INT, b INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO big_o_${uuid0} SELECT x, if(x % 100 = 0, NULL, x), if(x % 101 = 0, NULL, x % 7) FROM TABLE(generate_series(1, 20000)) t(x);
+-- result:
+-- !result
+INSERT INTO big_i_${uuid0} SELECT x, x, x % 7 FROM TABLE(generate_series(1, 10000)) t(x);
+-- result:
+-- !result
+select count(*), sum(k) from big_o_${uuid0} where (a,b) not in (select a,b from big_i_${uuid0});
+-- result:
+9900	148500000
+-- !result
+select count(*), sum(k) from big_o_${uuid0} o where (a,b) not in (select a,b from big_i_${uuid0} i where i.k <> o.k);
+-- result:
+19800	198000000
+-- !result
+select count(*), sum(k) from big_o_${uuid0} o where a not in (select a from big_i_${uuid0} i where i.k <> o.k + 1);
+-- result:
+9900	148500000
+-- !result
+INSERT INTO big_i_${uuid0} SELECT 0, if(x % 2 = 0, NULL, 15000), if(x % 2 = 0, 3, NULL) FROM TABLE(generate_series(1, 10000)) t(x);
+-- result:
+-- !result
+INSERT INTO big_i_${uuid0} SELECT 0, 15001, 0 FROM TABLE(generate_series(1, 10000)) t(x);
+-- result:
+-- !result
+select count(*), sum(k) from big_o_${uuid0} where (a,b) not in (select a,b from big_i_${uuid0});
+-- result:
+8401	126006655
+-- !result
+select count(*), sum(k) from big_o_${uuid0} o where (a,b) not in (select a,b from big_i_${uuid0} i where i.k <> o.k);
+-- result:
+16802	168006726
+-- !result
+CREATE TABLE dict_o_${uuid0} (k INT NOT NULL, b VARCHAR(10)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+CREATE TABLE dict_i_${uuid0} (k INT NOT NULL, b VARCHAR(10)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO dict_o_${uuid0} VALUES (1,'1'),(2,'2'),(3,NULL),(4,'1');
+-- result:
+-- !result
+INSERT INTO dict_i_${uuid0} VALUES (1,'1'),(2,NULL),(3,'3'),(4,'2');
+-- result:
+-- !result
+function: wait_global_dict_ready('b', 'dict_o_${uuid0}')
+-- result:
+
+-- !result
+function: wait_global_dict_ready('b', 'dict_i_${uuid0}')
+-- result:
+
+-- !result
+select k,b from dict_o_${uuid0} where k not in (select k from dict_i_${uuid0} i where i.b = dict_o_${uuid0}.b) order by k;
+-- result:
+2	2
+3	None
+4	1
+-- !result
+select k,b from dict_o_${uuid0} where (k,b) not in (select k,b from dict_i_${uuid0}) order by k;
+-- result:
+4	1
+-- !result

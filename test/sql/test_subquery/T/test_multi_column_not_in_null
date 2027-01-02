@@ -1,0 +1,94 @@
+-- name: test_multi_column_not_in_null
+
+-- Regression for row-value (multi-column) NOT IN with NULLs in a tuple column.
+-- (a,b) NOT IN (subquery) must apply SQL three-valued logic per column: a NULL on either
+-- side of a column comparison makes that row's tuple comparison UNKNOWN (not a definite
+-- mismatch), so the outer row must be DROPPED, not returned.
+
+CREATE TABLE o2_${uuid0} (a INT, b INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE o3_${uuid0} (a INT, b INT, c INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE i_null_${uuid0} (x INT, y INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE i_null3_${uuid0} (x INT, y INT, z INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE i_nonull_${uuid0} (x INT, y INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE i_allnull_${uuid0} (x INT, y INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE i_empty_${uuid0} (x INT, y INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE nn0_${uuid0} (a INT NOT NULL, b INT NOT NULL) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE nn1_${uuid0} (x INT NOT NULL, y INT NOT NULL) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES("replication_num"="1");
+
+INSERT INTO o2_${uuid0} VALUES (1,1),(2,2);
+INSERT INTO o3_${uuid0} VALUES (1,1,1),(2,2,2);
+INSERT INTO i_null_${uuid0} VALUES (1,NULL);
+INSERT INTO i_null3_${uuid0} VALUES (1,NULL,1);
+INSERT INTO i_nonull_${uuid0} VALUES (1,1);
+INSERT INTO i_allnull_${uuid0} VALUES (NULL,NULL);
+
+-- BUG CASE: (1,1) vs (1,NULL) = 1=1 AND 1=NULL = TRUE AND UNKNOWN = UNKNOWN -> drop (1,1);
+-- (2,2) vs (1,NULL): a=x is 2=1 = definite mismatch -> keep. Expected: only (2,2).
+select a,b from o2_${uuid0} where (a,b) not in (select x,y from i_null_${uuid0}) order by a,b;
+
+-- 3-column variant: (1,1,1) vs (1,NULL,1) -> UNKNOWN -> drop; (2,2,2) -> keep.
+select a,b,c from o3_${uuid0} where (a,b,c) not in (select x,y,z from i_null3_${uuid0}) order by a,b,c;
+
+-- no NULLs in subquery: plain anti-join semantics. (1,1) matches -> drop; (2,2) -> keep.
+select a,b from o2_${uuid0} where (a,b) not in (select x,y from i_nonull_${uuid0}) order by a,b;
+
+-- subquery has a (NULL,NULL) row: every outer row's comparison is UNKNOWN -> all dropped (empty).
+select a,b from o2_${uuid0} where (a,b) not in (select x,y from i_allnull_${uuid0}) order by a,b;
+
+-- empty subquery: NOT IN (empty) is TRUE for all outer rows -> keep everything.
+select a,b from o2_${uuid0} where (a,b) not in (select x,y from i_empty_${uuid0}) order by a,b;
+
+-- positive multi-column IN is unaffected (unchanged path): (1,1) IN (1,NULL) is UNKNOWN -> not selected;
+-- so against i_null both rows are excluded -> empty.
+select a,b from o2_${uuid0} where (a,b) in (select x,y from i_null_${uuid0}) order by a,b;
+-- positive IN against a real match: (1,1) IN (1,1) -> selected.
+select a,b from o2_${uuid0} where (a,b) in (select x,y from i_nonull_${uuid0}) order by a,b;
+
+-- NOT NULL columns: no NULLs possible, must keep exact anti-join semantics and stay correct.
+INSERT INTO nn0_${uuid0} VALUES (1,1),(2,2),(3,3);
+INSERT INTO nn1_${uuid0} VALUES (1,1),(2,2);
+select a,b from nn0_${uuid0} where (a,b) not in (select x,y from nn1_${uuid0}) order by a,b;
+
+-- a NOT NULL key next to a nullable one: (2,2) vs (1,NULL) is a definite mismatch on the first column -> keep;
+-- (1,1) vs (1,NULL) and (1,NULL) vs (1,NULL) are UNKNOWN -> drop; (3,NULL) differs in the first column -> keep.
+CREATE TABLE mix_o_${uuid0} (k INT NOT NULL, b INT, c INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE mix_i_${uuid0} (k INT NOT NULL, y INT, z INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+INSERT INTO mix_o_${uuid0} VALUES (1,1,1),(1,NULL,1),(2,2,1),(3,NULL,1),(4,4,NULL),(5,5,5);
+INSERT INTO mix_i_${uuid0} VALUES (1,NULL,1),(4,4,4),(5,6,5);
+select k,b from mix_o_${uuid0} where (k,b) not in (select k,y from mix_i_${uuid0}) order by k,b;
+select k,b from mix_o_${uuid0} where (b,k) not in (select y,k from mix_i_${uuid0}) order by k,b;
+select k,b,c from mix_o_${uuid0} where (k,b,c) not in (select k,y,z from mix_i_${uuid0}) order by k,b,c;
+
+-- NULL on the outer side only
+select k,b from mix_o_${uuid0} where (k,b) not in (select x,y from nn1_${uuid0}) order by k,b;
+
+-- correlated: only the rows of the subquery with the same c are compared
+select k,b,c from mix_o_${uuid0} where (k,b) not in (select k,y from mix_i_${uuid0} where mix_i_${uuid0}.z = mix_o_${uuid0}.c) order by k,b,c;
+
+-- a constant of the subquery is a key as well
+select k,b from mix_o_${uuid0} where (k,b) not in (select 1,y from mix_i_${uuid0}) order by k,b;
+
+-- many rows, so that the pairs of one outer row do not fit into one chunk
+CREATE TABLE big_o_${uuid0} (k INT NOT NULL, a INT, b INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE big_i_${uuid0} (k INT NOT NULL, a INT, b INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+INSERT INTO big_o_${uuid0} SELECT x, if(x % 100 = 0, NULL, x), if(x % 101 = 0, NULL, x % 7) FROM TABLE(generate_series(1, 20000)) t(x);
+-- no NULL in the subquery
+INSERT INTO big_i_${uuid0} SELECT x, x, x % 7 FROM TABLE(generate_series(1, 10000)) t(x);
+select count(*), sum(k) from big_o_${uuid0} where (a,b) not in (select a,b from big_i_${uuid0});
+select count(*), sum(k) from big_o_${uuid0} o where (a,b) not in (select a,b from big_i_${uuid0} i where i.k <> o.k);
+select count(*), sum(k) from big_o_${uuid0} o where a not in (select a from big_i_${uuid0} i where i.k <> o.k + 1);
+-- rows with a NULL and many rows with the same key in the subquery
+INSERT INTO big_i_${uuid0} SELECT 0, if(x % 2 = 0, NULL, 15000), if(x % 2 = 0, 3, NULL) FROM TABLE(generate_series(1, 10000)) t(x);
+INSERT INTO big_i_${uuid0} SELECT 0, 15001, 0 FROM TABLE(generate_series(1, 10000)) t(x);
+select count(*), sum(k) from big_o_${uuid0} where (a,b) not in (select a,b from big_i_${uuid0});
+select count(*), sum(k) from big_o_${uuid0} o where (a,b) not in (select a,b from big_i_${uuid0} i where i.k <> o.k);
+
+-- the correlated predicate on dictionary encoded columns: a NULL in it is not a match
+CREATE TABLE dict_o_${uuid0} (k INT NOT NULL, b VARCHAR(10)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+CREATE TABLE dict_i_${uuid0} (k INT NOT NULL, b VARCHAR(10)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES("replication_num"="1");
+INSERT INTO dict_o_${uuid0} VALUES (1,'1'),(2,'2'),(3,NULL),(4,'1');
+INSERT INTO dict_i_${uuid0} VALUES (1,'1'),(2,NULL),(3,'3'),(4,'2');
+function: wait_global_dict_ready('b', 'dict_o_${uuid0}')
+function: wait_global_dict_ready('b', 'dict_i_${uuid0}')
+select k,b from dict_o_${uuid0} where k not in (select k from dict_i_${uuid0} i where i.b = dict_o_${uuid0}.b) order by k;
+select k,b from dict_o_${uuid0} where (k,b) not in (select k,b from dict_i_${uuid0}) order by k;
