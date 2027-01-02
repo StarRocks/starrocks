@@ -593,4 +593,43 @@ public class MvRewriteJoinTest extends MVTestBase {
             PlanTestBase.assertNotContains(plan, "mv_filter");
         });
     }
+
+    // A non-deterministic predicate must be evaluated once per base table row, not once per mv row.
+    @Test
+    public void testMVRewriteJoinWithNonDeterministicPredicate() throws Exception {
+        withFilterTables(filterMv("select t.id, t.k, d.n from t_filter t join d_filter d on t.id = d.id"), () -> {
+            String derived = "select t.k, d.n from (select id, k, rand() as r from t_filter) t " +
+                    "join d_filter d on t.id = d.id where ";
+            // the predicate stays in a filter node above the projection
+            String plan = getFragmentPlan(derived + "t.r < 0.5");
+            PlanTestBase.assertNotContains(plan, "mv_filter");
+            PlanTestBase.assertContains(plan, "< 0.5");
+
+            // the predicate is on the scan node
+            plan = getFragmentPlan("select t.k, d.n from (select id, k from t_filter where rand() < 0.5) t " +
+                    "join d_filter d on t.id = d.id");
+            PlanTestBase.assertNotContains(plan, "mv_filter");
+            PlanTestBase.assertContains(plan, "rand() < 0.5");
+
+            // the non-deterministic column is not used by any predicate
+            plan = getFragmentPlan(derived + "t.k < 20");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+            PlanTestBase.assertContains(plan, "k < 20");
+
+            // now() has the same value in the whole query
+            plan = getFragmentPlan("select t.k, d.n from t_filter t join d_filter d on t.id = d.id " +
+                    "where t.k < year(now())");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+        });
+    }
+
+    @Test
+    public void testMVRewriteAggJoinWithNonDeterministicPredicate() throws Exception {
+        String mv = "select t.k, d.n, count(*) as c from t_filter t join d_filter d on t.id = d.id group by t.k, d.n";
+        withFilterTables(filterMv(mv), () -> {
+            String plan = getFragmentPlan("select t.k, d.n, count(*) from (select id, k from t_filter " +
+                    "where rand() < 0.5) t join d_filter d on t.id = d.id group by t.k, d.n");
+            PlanTestBase.assertNotContains(plan, "mv_filter");
+        });
+    }
 }
