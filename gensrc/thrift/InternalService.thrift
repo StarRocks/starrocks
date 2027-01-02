@@ -394,14 +394,12 @@ struct TQueryOptions {
   // (BE config exchange_sink_buffer_flush_threshold_bytes is the threshold).
   227: optional bool enable_exchange_sink_buffer_flush = false;
 
-<<<<<<< HEAD
   // Maximum number of elements in an array produced by an array function. The query fails once an
   // array exceeds it. Only array_agg enforces it so far. <=0 disables the limit. Default 0.
   226: optional i64 max_array_length = 0;
-=======
+
   // When false, sleep() returns at once without sleeping (session variable enable_sleep_function).
   228: optional bool enable_sleep_function = true;
->>>>>>> 7c03b66 ([BugFix] Keep sleep() out of scan predicates and add enable_sleep_function (backport #87379) (#87435))
 }
 
 // A scan range plus the parameters needed to execute that scan.
