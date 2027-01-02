@@ -16,6 +16,7 @@ package com.starrocks.connector.lance;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
@@ -104,6 +105,7 @@ public class LanceMetadataTest {
         Assertions.assertNull(metadata.getTable(null, "datasets", "missing"));
         LanceTable users = (LanceTable) metadata.getTable(null, "datasets", "USERS");
         Assertions.assertEquals("lance_catalog", users.getCatalogName());
+        Assertions.assertFalse(users.hasFragmentMetadata());
         var expectedCloud = new com.starrocks.thrift.TCloudConfiguration();
         metadata.getCloudConfiguration().toThrift(expectedCloud);
         Assertions.assertEquals(expectedCloud, users.getCloudConfiguration());
@@ -127,7 +129,7 @@ public class LanceMetadataTest {
         org.mockito.Mockito.when(directory.listTables("/tmp/warehouse", "{}"))
                 .thenReturn("[\"Users\",\"events\"]");
         org.mockito.Mockito.when(directory.describeTable("/tmp/warehouse", "{}", "Users"))
-                .thenReturn(description(7), description(8));
+                .thenReturn(description(7, "[0,4294967295]"), description(8, "[0,4294967295,9]"));
         java.util.Map<String, String> properties = java.util.Map.of("lance.catalog.warehouse", "/tmp/warehouse");
         LanceMetadata firstQuery = new LanceMetadata("lance", properties, directory);
         LanceTable left = (LanceTable) firstQuery.getTable(null, "default", "users");
@@ -135,6 +137,9 @@ public class LanceMetadataTest {
         LanceTable right = (LanceTable) firstQuery.getTable(null, "default", "USERS");
         Assertions.assertSame(left, right);
         Assertions.assertEquals(7, left.getDatasetVersion());
+        Assertions.assertTrue(left.hasFragmentMetadata());
+        Assertions.assertEquals(List.of(0L, 4294967295L), right.getFragmentIds());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> left.getFragmentIds().add(9L));
         Assertions.assertEquals(7, right.toThrift(List.of()).getLanceTable().getLance_dataset_version());
         Assertions.assertNull(firstQuery.getTable(null, "default", "missing"));
         Assertions.assertEquals(List.of("Users", "events"), firstQuery.listTableNames(null, "default"));
@@ -144,7 +149,27 @@ public class LanceMetadataTest {
         LanceMetadata nextQuery = new LanceMetadata("lance", properties, directory);
         LanceTable latest = (LanceTable) nextQuery.getTable(null, "default", "users");
         Assertions.assertEquals(8, latest.getDatasetVersion());
+        Assertions.assertEquals(List.of(0L, 4294967295L, 9L), latest.getFragmentIds());
         org.mockito.Mockito.verify(directory, org.mockito.Mockito.times(2)).listTables("/tmp/warehouse", "{}");
+    }
+
+    @Test
+    public void testRejectMalformedFragmentsAndRetryWithAnEmptyManifest() {
+        for (String invalid : List.of("null", "{}", "[null]", "[-1]", "[1,2,1]", "[\"3\"]", "[1.5]",
+                "[9223372036854775808]")) {
+            LanceDirectoryCatalog directory = org.mockito.Mockito.mock(LanceDirectoryCatalog.class);
+            org.mockito.Mockito.when(directory.listTables("/tmp/warehouse", "{}")).thenReturn("[\"Users\"]");
+            org.mockito.Mockito.when(directory.describeTable("/tmp/warehouse", "{}", "Users"))
+                    .thenReturn(description(7, invalid), description(8, "[]"));
+            LanceMetadata metadata = new LanceMetadata("lance", java.util.Map.of(
+                    "lance.catalog.warehouse", "/tmp/warehouse"), directory);
+            Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> metadata.getTable(null, "default", "Users"), invalid);
+            LanceTable empty = (LanceTable) metadata.getTable(null, "default", "Users");
+            Assertions.assertTrue(empty.hasFragmentMetadata());
+            Assertions.assertTrue(empty.getFragmentIds().isEmpty());
+            Assertions.assertEquals(8, empty.getDatasetVersion());
+        }
     }
 
     @Test
@@ -251,7 +276,12 @@ public class LanceMetadataTest {
     }
 
     private static String description(long version) {
-        return "{\"location\":\"/tmp/warehouse/Users.lance\",\"version\":" + version + ",\"schema\":" + SCHEMA + "}";
+        return description(version, null);
+    }
+
+    private static String description(long version, String fragmentIds) {
+        String fragments = fragmentIds == null ? "" : ",\"fragmentIds\":" + fragmentIds;
+        return "{\"location\":\"/tmp/warehouse/Users.lance\",\"version\":" + version + fragments + ",\"schema\":" + SCHEMA + "}";
     }
 
     private static final String SCHEMA = """
