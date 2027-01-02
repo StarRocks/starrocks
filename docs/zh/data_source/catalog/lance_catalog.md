@@ -78,7 +78,15 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 - 读取器支持标量值、日期、时间戳和列表。日期和时间戳保留 UTC 语义，包括 Unix Epoch 之前的小数时间值。不支持的 Schema 转换会导致查询失败，不会丢弃行。
 - Catalog 为只读。本地文件 URI 必须在 FE 和执行扫描的 BE 上以相同路径可访问。
 
-同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
+同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。默认情况下，后续查询会发现新的版本。
+
+### 在 FE 上复用 Directory 快照
+
+将 Catalog 属性 `lance.fe.snapshot_cache.enabled` 设为 `true`，可跨查询复用同一数据集的 Schema、位置和版本。该功能默认关闭。每次查询仍会获取表清单。各 FE 按 Catalog 隔离缓存。
+
+距上次成功加载超过 `lance.fe.snapshot_cache.refresh_interval_sec`（默认 60 秒）后，查询可以使用缓存版本并触发异步刷新。超过 `lance.fe.snapshot_cache.ttl_sec`（默认 600 秒）后，查询必须重新加载快照。TTL 必须大于刷新间隔，建议小于数据集版本保留期。每个缓存的估算容量上限由 `lance.fe.snapshot_cache.max_bytes` 设置，默认 268435456 字节。
+
+执行 `REFRESH EXTERNAL TABLE lance_data.datasets.vectors` 可为后续查询刷新整张表。正在运行的查询继续使用原版本。缓存生效期间，请避免在同一路径删除后重建数据集。
 
 ## 部署
 
