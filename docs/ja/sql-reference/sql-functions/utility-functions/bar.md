@@ -21,6 +21,10 @@ bar(size, min, max, width)
 - `max`: 棒の最大値
 - `width`: 棒の幅
 
+## Return value
+
+いずれかの引数が NULL の場合、NULL を返します。
+
 ## Example
 
 ```sql

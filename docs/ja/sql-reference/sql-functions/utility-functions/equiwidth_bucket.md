@@ -21,6 +21,10 @@ equiwidth_bucket(value, min, max, buckets)
 - `max`: ヒストグラムの最大値
 - `buckets`: ヒストグラムのバケット数
 
+## Return value
+
+いずれかの引数が NULL の場合、NULL を返します。
+
 ## Example
 
 ```sql

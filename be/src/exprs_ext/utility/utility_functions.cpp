@@ -400,6 +400,7 @@ StatusOr<ColumnPtr> UtilityFunctions::bar(FunctionContext* context, const Column
     RETURN_IF(!columns[1]->is_constant(), Status::InvalidArgument("argument[min] must be constant"));
     RETURN_IF(!columns[2]->is_constant(), Status::InvalidArgument("argument[max] must be constant"));
     RETURN_IF(!columns[3]->is_constant(), Status::InvalidArgument("argument[width] must be constant"));
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
 
     ColumnViewer<TYPE_BIGINT> viewer_size(columns[0]);
     ColumnViewer<TYPE_BIGINT> viewer_min(columns[1]);
@@ -419,6 +420,11 @@ StatusOr<ColumnPtr> UtilityFunctions::bar(FunctionContext* context, const Column
     RETURN_IF(width > kMaxBarWidth, Status::InvalidArgument("requirement: width <= 1000000"));
 
     for (size_t i = 0; i < rows; i++) {
+        // the value behind a NULL is arbitrary, so it must not reach the range checks below
+        if (viewer_size.is_null(i)) {
+            builder.append_null();
+            continue;
+        }
         int64_t size = viewer_size.value(i);
         RETURN_IF(size < min, Status::InvalidArgument("requirement: size >= min"));
         RETURN_IF(size > max, Status::InvalidArgument("requirement: size <= max"));
@@ -439,6 +445,7 @@ StatusOr<ColumnPtr> UtilityFunctions::equiwidth_bucket(FunctionContext* context,
     RETURN_IF(!columns[1]->is_constant(), Status::InvalidArgument("argument[min] must be constant"));
     RETURN_IF(!columns[2]->is_constant(), Status::InvalidArgument("argument[max] must be constant"));
     RETURN_IF(!columns[3]->is_constant(), Status::InvalidArgument("argument[bucket] must be constant"));
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
 
     ColumnViewer<TYPE_BIGINT> viewer_size(columns[0]);
     ColumnViewer<TYPE_BIGINT> viewer_min(columns[1]);
@@ -454,6 +461,11 @@ StatusOr<ColumnPtr> UtilityFunctions::equiwidth_bucket(FunctionContext* context,
     RETURN_IF(buckets <= 0, Status::InvalidArgument("requirement: buckets > 0"));
 
     for (size_t i = 0; i < rows; i++) {
+        // the value behind a NULL is arbitrary, so it must not reach the range checks below
+        if (viewer_size.is_null(i)) {
+            builder.append_null();
+            continue;
+        }
         size_t size = viewer_size.value(i);
         RETURN_IF(size < min, Status::InvalidArgument("requirement: size >= min"));
         RETURN_IF(size > max, Status::InvalidArgument("requirement: size <= max"));

@@ -21,6 +21,10 @@ bar(size, min, max, width)
 - `max`: max value of the bar
 - `width`: width of the bar
 
+## Return value
+
+Returns NULL if any of the arguments is NULL.
+
 
 ## Example
 
