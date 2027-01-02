@@ -238,18 +238,8 @@ public:
     Status next_batch_with_nulls(size_t count, const NullInfos& null_infos, ColumnContentType content_type, Column* dst,
                                  const FilterData* filter) override {
         const uint8_t* __restrict is_nulls = null_infos.nulls_data();
-        // fill null data
         DCHECK(dst->is_nullable());
         size_t null_cnt = null_infos.num_nulls;
-        if (dst->is_nullable()) {
-            NullColumn* null_column = down_cast<NullableColumn*>(dst)->null_column_raw_ptr();
-            auto& null_data = null_column->get_data();
-            size_t prev_num_rows = null_data.size();
-            raw::stl_vector_resize_uninitialized(&null_data, count + prev_num_rows);
-            uint8_t* __restrict__ dst_nulls = null_data.data() + prev_num_rows;
-            memcpy(dst_nulls, is_nulls, count);
-            down_cast<NullableColumn*>(dst)->set_has_null(null_cnt > 0);
-        }
 
         size_t max_size = 0;
         size_t read_count = count - null_cnt;
@@ -261,10 +251,16 @@ public:
         size_t i = 0;
         size_t cursor = _offset;
         size_t total_length = 0;
-        //
-        for (i = 0; (i < read_count) & (_offset < _data.size); ++i) {
+        // Validate the whole batch before advancing the decoder or appending null flags.
+        for (i = 0; i < read_count; ++i) {
+            if (UNLIKELY(cursor > _data.size || _data.size - cursor < sizeof(uint32_t))) {
+                break;
+            }
             uint32_t length = decode_fixed32_le(reinterpret_cast<const uint8_t*>(_data.data) + cursor);
-            cursor += sizeof(int32_t);
+            cursor += sizeof(uint32_t);
+            if (UNLIKELY(length > _data.size - cursor)) {
+                break;
+            }
             datas[i] = _data.data + cursor;
             cursor += length;
             lengths[i] = length;
@@ -272,9 +268,20 @@ public:
             total_length += length;
         }
 
-        _offset = cursor;
         if (i < read_count) {
             return Status::InternalError(fmt::format("error: null_cnt {} i:{} read_cnt:{}", null_cnt, i, read_count));
+        }
+        _offset = cursor;
+
+        // fill null data
+        if (dst->is_nullable()) {
+            NullColumn* null_column = down_cast<NullableColumn*>(dst)->null_column_raw_ptr();
+            auto& null_data = null_column->get_data();
+            size_t prev_num_rows = null_data.size();
+            raw::stl_vector_resize_uninitialized(&null_data, count + prev_num_rows);
+            uint8_t* __restrict__ dst_nulls = null_data.data() + prev_num_rows;
+            memcpy(dst_nulls, is_nulls, count);
+            down_cast<NullableColumn*>(dst)->set_has_null(null_cnt > 0);
         }
         // fill offset data
         auto* binary_column = ColumnHelper::get_binary_column(dst);
