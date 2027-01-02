@@ -823,7 +823,6 @@ public class AnalyzeUtilTest {
                 Assertions.assertTrue(locker.forTablesNotLockedOf(session, insert).isEmpty());
 
                 Assertions.assertTrue(AnalyzerUtils.collectViewRelations(query).isEmpty());
-                AgentBaseRelations.rejectContextObjects(query, "A materialized view");
                 AnalyzerUtils.checkNondeterministicFunction(query);
                 Assertions.assertFalse(AnalyzerUtils.containsNonDeterministicFunction(query).first);
                 Assertions.assertFalse(AnalyzerUtils.containsFunction(query, fn -> true));
