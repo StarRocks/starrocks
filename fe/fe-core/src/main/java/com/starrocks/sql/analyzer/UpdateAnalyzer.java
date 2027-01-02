@@ -261,8 +261,10 @@ public class UpdateAnalyzer {
 
         Relation relation = new TableRelation(tableName);
         if (updateStmt.getFromRelations() != null) {
-            for (Relation r : updateStmt.getFromRelations()) {
-                relation = new JoinRelation(null, relation, r, null, false);
+            List<Relation> fromRelations = updateStmt.getFromRelations();
+            for (int i = 0; i < fromRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, fromRelations.get(i), null,
+                        updateStmt.isLateralFromRelation(i));
             }
         }
         SelectRelation selectRelation =
