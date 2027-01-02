@@ -108,6 +108,12 @@ select event_day, city, pv from agg_del order by event_day, city;
 2026-07-13 01:00:00	sh	1
 -- !result
 -- name: test_agg_gpc_insert_overwrite
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
 create table agg_ow (
   event_day datetime not null,
   city varchar(64) not null,
@@ -142,14 +148,24 @@ select event_day, city, pv from agg_ow order by event_day;
 2026-08-03 01:00:00	bj	7
 -- !result
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_ow' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_ow' order by partition_name;
 -- result:
 $shadow_automatic_partition
 p20260713000000
 p20260720000000
 p20260803000000
 -- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
 -- name: test_agg_gpc_column_list_and_ctas_like
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
 create table agg_src (
   event_day datetime not null,
   city varchar(64) not null,
@@ -182,11 +198,15 @@ select event_day, city, pv, uv from agg_like order by event_day;
 2026-07-13 01:00:00	sh	1	9
 -- !result
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_like' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_like' order by partition_name;
 -- result:
 $shadow_automatic_partition
 p20260713000000
 -- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
 -- name: test_agg_gpc_other_agg_types
 create table agg_types (
   event_day datetime not null,
@@ -214,6 +234,12 @@ from agg_types order by event_day, city;
 2026-07-20 01:00:00	bj	4	y	1	1
 -- !result
 -- name: test_agg_gpc_other_partition_exprs
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
 create table agg_substr (
   city varchar(64) not null,
   event_day datetime not null,
@@ -234,7 +260,7 @@ shanghai	1
 shenzhen	2
 -- !result
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_substr' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_substr' order by partition_name;
 -- result:
 $shadow_automatic_partition
 pbe
@@ -278,13 +304,23 @@ select event_day, city, pv from agg_quarter order by event_day;
 2026-05-01	sh	2
 -- !result
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_quarter' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_quarter' order by partition_name;
 -- result:
 $shadow_automatic_partition
 p20260101
 p20260401
 -- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
 -- name: test_agg_gpc_partition_lifecycle
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
 create table agg_life (
   event_day datetime not null,
   city varchar(64) not null,
@@ -302,7 +338,7 @@ alter table agg_life add partition p20260601000000 values in ("2026-06-01 00:00:
 -- result:
 -- !result
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_life' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_life' order by partition_name;
 -- result:
 $shadow_automatic_partition
 p20260601000000
@@ -333,6 +369,10 @@ select count(*) from agg_life;
 -- result:
 0
 -- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
 -- name: test_agg_gpc_preaggregation_and_query_cache
 create table agg_cache (
   event_day datetime not null,
@@ -421,6 +461,6 @@ $shadow_automatic_partition
 p20260713000000
 p20260720000000
 -- !result
-drop database db_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP

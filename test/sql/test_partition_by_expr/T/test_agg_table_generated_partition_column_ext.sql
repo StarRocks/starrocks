@@ -59,6 +59,8 @@ delete from agg_del where event_day = '2026-07-20 01:00:00';
 select event_day, city, pv from agg_del order by event_day, city;
 
 -- name: test_agg_gpc_insert_overwrite
+create database db_${uuid0};
+use db_${uuid0};
 create table agg_ow (
   event_day datetime not null,
   city varchar(64) not null,
@@ -76,9 +78,15 @@ select event_day, city, pv from agg_ow order by event_day;
 insert overwrite agg_ow values ('2026-08-03 01:00:00', 'bj', 7);
 select event_day, city, pv from agg_ow order by event_day;
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_ow' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_ow' order by partition_name;
+
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
 
 -- name: test_agg_gpc_column_list_and_ctas_like
+create database db_${uuid0};
+use db_${uuid0};
 create table agg_src (
   event_day datetime not null,
   city varchar(64) not null,
@@ -97,7 +105,11 @@ create table agg_like like agg_src;
 insert into agg_like select event_day, city, pv, uv from agg_src;
 select event_day, city, pv, uv from agg_like order by event_day;
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_like' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_like' order by partition_name;
+
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
 
 -- name: test_agg_gpc_other_agg_types
 create table agg_types (
@@ -119,6 +131,8 @@ select event_day, city, pv, last_tag, bitmap_count(uv_bitmap), hll_cardinality(u
 from agg_types order by event_day, city;
 
 -- name: test_agg_gpc_other_partition_exprs
+create database db_${uuid0};
+use db_${uuid0};
 create table agg_substr (
   city varchar(64) not null,
   event_day datetime not null,
@@ -130,7 +144,7 @@ properties("replication_num" = "1");
 insert into agg_substr values ('shanghai', '2026-07-13 01:00:00', 1), ('shenzhen', '2026-07-13 01:00:00', 2), ('beijing', '2026-07-13 01:00:00', 4);
 select city, pv from agg_substr order by city;
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_substr' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_substr' order by partition_name;
 create table agg_unixtime (
   ts bigint not null,
   city varchar(64) not null,
@@ -152,9 +166,15 @@ properties("replication_num" = "1");
 insert into agg_quarter values ('2026-02-01', 'sh', 1), ('2026-05-01', 'sh', 2), ('2026-02-15', 'sh', 4);
 select event_day, city, pv from agg_quarter order by event_day;
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_quarter' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_quarter' order by partition_name;
+
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
 
 -- name: test_agg_gpc_partition_lifecycle
+create database db_${uuid0};
+use db_${uuid0};
 create table agg_life (
   event_day datetime not null,
   city varchar(64) not null,
@@ -167,13 +187,17 @@ insert into agg_life values ('2026-07-13 01:00:00', 'sh', 1), ('2026-07-20 01:00
 -- adding a partition by hand must use the generated column value
 alter table agg_life add partition p20260601000000 values in ("2026-06-01 00:00:00");
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_life' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_life' order by partition_name;
 insert into agg_life values ('2026-06-03 01:00:00', 'sh', 16);
 select event_day, city, pv from agg_life order by event_day;
 alter table agg_life drop partition p20260601000000;
 select event_day, city, pv from agg_life order by event_day;
 truncate table agg_life;
 select count(*) from agg_life;
+
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
 
 -- name: test_agg_gpc_preaggregation_and_query_cache
 create table agg_cache (
@@ -215,4 +239,7 @@ sync;
 select event_day, city, pv, uv from agg_sl order by event_day, city;
 select partition_name from information_schema.partitions_meta
 where table_name = 'agg_sl' and db_name = 'db_${uuid0}' order by partition_name;
-drop database db_${uuid0};
+
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP

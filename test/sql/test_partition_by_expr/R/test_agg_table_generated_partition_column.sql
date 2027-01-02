@@ -1,4 +1,10 @@
 -- name: test_agg_table_generated_partition_column
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
 create table agg_week (
   event_day datetime not null,
   city varchar(64) not null,
@@ -27,7 +33,7 @@ insert into agg_week values
 -- result:
 -- !result
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_week' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_week' order by partition_name;
 -- result:
 $shadow_automatic_partition
 p20260713000000
@@ -62,6 +68,10 @@ select count(*), sum(pv), max(uv) from agg_week;
 -- result:
 6	99	320
 -- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
 -- name: test_agg_table_generated_partition_column_ddl @native
 create table agg_week_ddl (
   event_day datetime not null,
@@ -186,6 +196,12 @@ select event_day, city, pv, clicks from agg_week_alter order by event_day, city;
 2026-07-20 01:00:00	sh	2	0
 -- !result
 -- name: test_agg_table_multi_expression_partition
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
 create table agg_multi_expr (
   event_day datetime not null,
   city varchar(64) not null,
@@ -204,7 +220,7 @@ insert into agg_multi_expr values
 -- result:
 -- !result
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_multi_expr' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_multi_expr' order by partition_name;
 -- result:
 $shadow_automatic_partition
 pbj_20260713000000
@@ -218,6 +234,10 @@ select event_day, city, pv from agg_multi_expr order by event_day, city;
 2026-07-13 03:00:00	bj	4
 2026-07-14 03:00:00	bj	8
 -- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
 -- name: test_unique_table_generated_partition_column
 create table uniq_week (
   event_day datetime not null,

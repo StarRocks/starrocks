@@ -1,4 +1,6 @@
 -- name: test_agg_table_generated_partition_column
+create database db_${uuid0};
+use db_${uuid0};
 create table agg_week (
   event_day datetime not null,
   city varchar(64) not null,
@@ -19,7 +21,7 @@ insert into agg_week values
 ('2026-08-03 00:00:00', 'sh', 32, 320);
 -- one partition per ISO week, named after the Monday of that week
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_week' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_week' order by partition_name;
 select * from agg_week order by event_day, city;
 -- load the same keys again, rows must aggregate instead of duplicating and must stay in their partition
 insert into agg_week values
@@ -28,6 +30,10 @@ insert into agg_week values
 ('2026-08-03 00:00:00', 'sh', 32, 160);
 select event_day, city, pv, uv from agg_week order by event_day, city;
 select count(*), sum(pv), max(uv) from agg_week;
+
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
 
 -- name: test_agg_table_generated_partition_column_ddl @native
 create table agg_week_ddl (
@@ -87,6 +93,8 @@ function: wait_alter_table_finish()
 select event_day, city, pv, clicks from agg_week_alter order by event_day, city;
 
 -- name: test_agg_table_multi_expression_partition
+create database db_${uuid0};
+use db_${uuid0};
 create table agg_multi_expr (
   event_day datetime not null,
   city varchar(64) not null,
@@ -101,8 +109,12 @@ insert into agg_multi_expr values
 ('2026-07-13 03:00:00', 'bj', 4),
 ('2026-07-14 03:00:00', 'bj', 8);
 select partition_name from information_schema.partitions_meta
-where table_name = 'agg_multi_expr' order by partition_name;
+where db_name = 'db_${uuid0}' and table_name = 'agg_multi_expr' order by partition_name;
 select event_day, city, pv from agg_multi_expr order by event_day, city;
+
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
 
 -- name: test_unique_table_generated_partition_column
 create table uniq_week (

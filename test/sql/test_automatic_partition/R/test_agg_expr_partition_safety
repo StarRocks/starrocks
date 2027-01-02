@@ -64,9 +64,10 @@ select ts, pv from unique_fixed where ts=1704069000;
 -- result:
 1704069000	20
 -- !result
-drop database db_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
 -- name: test_partition_generated_column_origin
 create database db_${uuid0};
 -- result:
@@ -110,9 +111,10 @@ select k, v from agg_internal_copy;
 -- result:
 1	30
 -- !result
-drop database db_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
 -- name: test_partition_negative_stream_load @native
 create database db_${uuid0};
 -- result:
@@ -154,6 +156,6 @@ select dt, city, pv from agg_replace;
 -- result:
 2026-07-13 01:00:00	sh	10
 -- !result
-drop database db_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
