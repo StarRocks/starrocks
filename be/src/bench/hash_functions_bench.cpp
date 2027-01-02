@@ -24,6 +24,7 @@
 
 #include "base/hash/hash.h"
 #include "base/phmap/phmap.h"
+#include "base/string/memcmp.h"
 #include "bench/bench_util.h"
 #include "exprs/function_context.h"
 #include "exprs/hash_functions.h"
@@ -295,6 +296,58 @@ static void BM_FromUnixtime_HourExtract(benchmark::State& state) {
 // BM_FromUnixtime_HourExtract     656650 ns       651969 ns         1445
 BENCHMARK(BM_HourFromUnixtime);
 BENCHMARK(BM_FromUnixtime_HourExtract);
+
+static void BM_CrcHash64_StringLengths(benchmark::State& state) {
+    const int len = static_cast<int>(state.range(0));
+    std::vector<std::string> strs(1024);
+    for (int i = 0; i < 1024; ++i) {
+        strs[i] = std::string(len + (i & 3), static_cast<char>(i));
+    }
+    for (auto _ : state) {
+        uint64_t acc = 0;
+        for (const auto& s : strs) {
+            acc ^= crc_hash_64(s.data(), static_cast<int32_t>(s.size()), kCRC32HashSeed);
+        }
+        benchmark::DoNotOptimize(acc);
+    }
+}
+BENCHMARK(BM_CrcHash64_StringLengths)->Arg(3)->Arg(8)->Arg(16)->Arg(24)->Arg(32)->Arg(64);
+
+static void BM_Memequal_StringLengths(benchmark::State& state) {
+    const int len = static_cast<int>(state.range(0));
+    std::vector<std::string> a(1024), b(1024);
+    for (int i = 0; i < 1024; ++i) {
+        a[i] = std::string(len + (i & 3), static_cast<char>(i + 1));
+        b[i] = a[i];
+    }
+    for (auto _ : state) {
+        int eq = 0;
+        for (int i = 0; i < 1024; ++i) {
+            eq += memequal(a[i].data(), a[i].size(), b[i].data(), b[i].size());
+        }
+        benchmark::DoNotOptimize(eq);
+    }
+}
+BENCHMARK(BM_Memequal_StringLengths)->Arg(3)->Arg(7)->Arg(12)->Arg(20)->Arg(32)->Arg(64);
+
+static void BM_Memcompare_StringLengths(benchmark::State& state) {
+    const int len = static_cast<int>(state.range(0));
+    std::vector<std::string> a(1024), b(1024);
+    for (int i = 0; i < 1024; ++i) {
+        const int l = len + (i & 1);
+        a[i] = std::string(l, 'a');
+        b[i] = a[i];
+        b[i][l - 1] = 'b';
+    }
+    for (auto _ : state) {
+        int acc = 0;
+        for (int i = 0; i < 1024; ++i) {
+            acc += memcompare(a[i].data(), a[i].size(), b[i].data(), b[i].size());
+        }
+        benchmark::DoNotOptimize(acc);
+    }
+}
+BENCHMARK(BM_Memcompare_StringLengths)->Arg(4)->Arg(12)->Arg(24)->Arg(64);
 
 } // namespace starrocks
 
