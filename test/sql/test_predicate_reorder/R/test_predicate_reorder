@@ -1,0 +1,87 @@
+-- name: test_predicate_reorder_computed_columns
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int, v bigint, s varchar(10), a array<int>) duplicate key(k)
+distributed by hash(k) buckets 3 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t values (1, 5, 'a', [1, 2]), (2, 6, 'b', [3]), (3, 150, 'c', [4, 5]), (3, 7, 'a', [6]);
+-- result:
+-- !result
+set enable_predicate_reorder = true;
+-- result:
+-- !result
+select * from (select k, v from t order by k, v limit 3) q where k + v > 7 and k + v < 1000 order by k, v;
+-- result:
+2	6
+3	7
+-- !result
+select * from (select k, v from t union all select k + 1, v + 1 from t) q where v + k > 8 and v + k < 100 order by k, v;
+-- result:
+3	7
+3	7
+4	8
+-- !result
+select k, u from t, unnest(a) x(u) where u + k > 3 and u + k < 9 order by k, u;
+-- result:
+2	3
+3	4
+3	5
+-- !result
+select k, v, rn from (select k, v, row_number() over (partition by k order by v) rn from t) q
+where rn + k > 1 and rn + k < 5 order by k, v;
+-- result:
+1	5	1
+2	6	1
+3	7	1
+-- !result
+select a.k, a.v, b.v from t a join t b on a.k = b.k where a.v + b.v > 10 and a.v + b.v < 200 order by a.k, a.v, b.v;
+-- result:
+2	6	6
+3	7	7
+3	7	150
+3	150	7
+-- !result
+select a.k, b.k from t a join t b on a.v + b.v > 11 and a.v + b.v < 100 and a.k < b.k order by a.k, b.k;
+-- result:
+1	3
+2	3
+-- !result
+select a.k, b.v from t a left join t b on a.k = b.k and b.v < 100
+where coalesce(b.v, 0) + a.v > 10 and coalesce(b.v, 0) + a.v < 100 order by a.k, b.v;
+-- result:
+2	6
+3	7
+-- !result
+select /*+ SET_VAR(new_planner_agg_stage = 1) */ k, count(*) from t group by k having count(*) > 0 and sum(v) > 5 order by k;
+-- result:
+2	1
+3	2
+-- !result
+select k, count(*) from t group by k having count(*) between 1 and 1 order by k;
+-- result:
+1	1
+2	1
+-- !result
+select k, avg(v) from t group by k having avg(v) + 1 > 6 and avg(v) + 1 < 1000 order by k;
+-- result:
+2	6.0
+3	78.5
+-- !result
+select count(distinct v), k from t group by k having count(distinct v) > 0 and count(distinct s) > 1 order by k;
+-- result:
+2	3
+-- !result
+select s, k, g from (select s, k, grouping(s) g from t group by rollup(s, k)) q where g >= 0 and g < 1 and k > 1 order by s, k;
+-- result:
+a	3	0
+b	2	0
+c	3	0
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP

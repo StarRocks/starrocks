@@ -90,6 +90,25 @@ public class LowCardinalityArrayTest extends PlanTestBase {
                 });
     }
 
+    @Test
+    public void testReorderPredicatesOnDictionaryArray() throws Exception {
+        String[] predicates = {
+                "array_length(S_ADDRESS) > 1 and array_length(S_ADDRESS) < 5",
+                "array_length(S_ADDRESS) > 1 and array_contains(S_ADDRESS, 'a')"
+        };
+        for (String predicate : predicates) {
+            String sql = "select array_min(S_ADDRESS), S_ADDRESS from supplier_nullable where " + predicate;
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "Decode");
+            connectContext.getSessionVariable().enablePredicateReorder();
+            try {
+                Assertions.assertEquals(plan, getFragmentPlan(sql));
+            } finally {
+                connectContext.getSessionVariable().disablePredicateReorder();
+            }
+        }
+    }
+
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestBase.beforeClass();

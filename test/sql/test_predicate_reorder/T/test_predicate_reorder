@@ -1,0 +1,26 @@
+-- name: test_predicate_reorder_computed_columns
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k int, v bigint, s varchar(10), a array<int>) duplicate key(k)
+distributed by hash(k) buckets 3 properties("replication_num" = "1");
+insert into t values (1, 5, 'a', [1, 2]), (2, 6, 'b', [3]), (3, 150, 'c', [4, 5]), (3, 7, 'a', [6]);
+set enable_predicate_reorder = true;
+-- predicates over a common sub-expression
+select * from (select k, v from t order by k, v limit 3) q where k + v > 7 and k + v < 1000 order by k, v;
+select * from (select k, v from t union all select k + 1, v + 1 from t) q where v + k > 8 and v + k < 100 order by k, v;
+select k, u from t, unnest(a) x(u) where u + k > 3 and u + k < 9 order by k, u;
+select k, v, rn from (select k, v, row_number() over (partition by k order by v) rn from t) q
+where rn + k > 1 and rn + k < 5 order by k, v;
+select a.k, a.v, b.v from t a join t b on a.k = b.k where a.v + b.v > 10 and a.v + b.v < 200 order by a.k, a.v, b.v;
+select a.k, b.k from t a join t b on a.v + b.v > 11 and a.v + b.v < 100 and a.k < b.k order by a.k, b.k;
+select a.k, b.v from t a left join t b on a.k = b.k and b.v < 100
+where coalesce(b.v, 0) + a.v > 10 and coalesce(b.v, 0) + a.v < 100 order by a.k, b.v;
+-- predicates over columns the aggregate or the repeat node computes
+select /*+ SET_VAR(new_planner_agg_stage = 1) */ k, count(*) from t group by k having count(*) > 0 and sum(v) > 5 order by k;
+select k, count(*) from t group by k having count(*) between 1 and 1 order by k;
+select k, avg(v) from t group by k having avg(v) + 1 > 6 and avg(v) + 1 < 1000 order by k;
+select count(distinct v), k from t group by k having count(distinct v) > 0 and count(distinct s) > 1 order by k;
+select s, k, g from (select s, k, grouping(s) g from t group by rollup(s, k)) q where g >= 0 and g < 1 and k > 1 order by s, k;
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
