@@ -21,6 +21,7 @@
 #include <fstream>
 #include <string>
 
+#include "common/config_path_fwd.h"
 #include "common/configbase.h"
 #include "common/system/cpu_info.h"
 #ifdef STARROCKS_JIT_ENABLE
@@ -28,6 +29,7 @@
 #include "exprs/jit/jit_engine.h"
 #include "runtime/runtime_env.h"
 #endif
+#include "platform/user_function_cache.h"
 #include "types/time_types.h"
 
 namespace {
@@ -102,6 +104,12 @@ int main(int argc, char** argv) {
     }
 #endif
     starrocks::date::init_date_cache();
+    // UDF expressions download their files into it, as in the BE.
+    auto udf_cache_status = starrocks::UserFunctionCache::instance()->init(starrocks::config::user_function_dir);
+    if (!udf_cache_status.ok()) {
+        fprintf(stderr, "failed to initialize UserFunctionCache: %s\n", udf_cache_status.to_string().c_str());
+        return 1;
+    }
     const int result = RUN_ALL_TESTS();
 #ifdef STARROCKS_JIT_ENABLE
     starrocks::RuntimeEnv::GetInstance()->stop();

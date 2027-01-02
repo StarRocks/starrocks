@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "base/crypto/md5.h"
+#include "base/testutil/assert.h"
 #include "common/config_object_storage_fwd.h"
 #include "common/config_udf_fwd.h"
 #include "fmt/core.h"
@@ -182,6 +183,32 @@ TEST_F(UserFunctionCacheTest, download_wasm) {
         ASSERT_TRUE(st.ok()) << st;
         ASSERT_TRUE(fs::path_exist(libpath));
     }
+}
+
+TEST_F(UserFunctionCacheTest, download_wasm_keeps_its_suffix) {
+    UserFunctionCache cache;
+    std::string lib_dir = "./be/test/platform/test_data/user_function_cache/download";
+    fs::remove_all(lib_dir);
+    ASSERT_OK(cache.init(lib_dir));
+
+    std::string libpath;
+    ASSERT_OK(cache.get_libpath(1, test_data_url("lib/my_udf.wasm"), wasm_md5sum, TFunctionBinaryType::WASM, &libpath,
+                                TCloudConfiguration{}));
+    ASSERT_TRUE(fs::path_exist(libpath));
+    // _load_cached_lib() recognizes the file by its suffix after a restart.
+    ASSERT_TRUE(libpath.ends_with(UserFunctionCache::WASM_UDF_SUFFIX)) << libpath;
+}
+
+TEST_F(UserFunctionCacheTest, unsupported_type) {
+    UserFunctionCache cache;
+    std::string lib_dir = "./be/test/platform/test_data/user_function_cache/download";
+    fs::remove_all(lib_dir);
+    ASSERT_OK(cache.init(lib_dir));
+
+    std::string libpath;
+    auto st = cache.get_libpath(2, test_data_url("lib/my_udf.jar"), jar_md5sum, TFunctionBinaryType::BUILTIN, &libpath,
+                                TCloudConfiguration{});
+    ASSERT_TRUE(st.is_not_supported()) << st;
 }
 
 TEST_F(UserFunctionCacheTest, load_wasm) {

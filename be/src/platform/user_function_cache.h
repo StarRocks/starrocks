@@ -113,6 +113,7 @@ public:
 
 private:
     FuncType _get_function_type(const std::string& url);
+    static Status _unsupported_type(FuncType type, const std::string& url);
     Status _load_cached_lib();
     Status _load_entry_from_lib(const std::string& dir, const std::string& file,
                                 TCloudConfiguration& cloud_configuration);

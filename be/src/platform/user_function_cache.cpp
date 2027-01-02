@@ -223,6 +223,11 @@ Status UserFunctionCache::_load_cached_lib() {
     return Status::OK();
 }
 
+Status UserFunctionCache::_unsupported_type(FuncType type, const std::string& url) {
+    return Status::NotSupported(fmt::format("unsupport udf type: {}, url: {}. url suffix must be '{}', '{}' or '{}'",
+                                            type, url, JAVA_UDF_SUFFIX, PY_UDF_SUFFIX, WASM_UDF_SUFFIX));
+}
+
 template <class Loader>
 Status UserFunctionCache::_get_cache_entry(int64_t fid, const std::string& url, const std::string& checksum,
                                            FuncType type, UserFunctionCacheEntryPtr* output_entry, Loader&& loader,
@@ -235,9 +240,7 @@ Status UserFunctionCache::_get_cache_entry(int64_t fid, const std::string& url, 
         suffix = WASM_UDF_SUFFIX;
     }
     if (type != UDF_TYPE_JAVA && type != UDF_TYPE_PYTHON && type != UDF_TYPE_WASM) {
-        return Status::NotSupported(
-                fmt::format("unsupport udf type: {}, url: {}. url suffix must be '{}', '{}' or '{}'", type, url,
-                            JAVA_UDF_SUFFIX, PY_UDF_SUFFIX, WASM_UDF_SUFFIX));
+        return _unsupported_type(type, url);
     }
 
     UserFunctionCacheEntryPtr entry;
@@ -320,9 +323,7 @@ Status UserFunctionCache::_load_cache_entry_internal(const std::string& url, Use
         // nothing to do
         ASSIGN_OR_RETURN(entry->cache_handle, loader(entry->lib_file));
     } else {
-        return Status::NotSupported(
-                fmt::format("unsupport udf type: {}, url: {}. url suffix must be '{}', '{}' or '{}'",
-                            entry->function_type, url, JAVA_UDF_SUFFIX, PY_UDF_SUFFIX, WASM_UDF_SUFFIX));
+        return _unsupported_type(entry->function_type, url);
     }
     // Only mark loaded when the loader populated a real cache handle.
     // get_libpath uses a trivial loader that returns empty std::any{}; if we mark

@@ -24,15 +24,22 @@
 #include <thread>
 #include <vector>
 
+#include "base/crypto/md5.h"
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
+#include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
 #include "common/config_path_fwd.h"
 #include "common/config_udf_fwd.h"
+#include "exprs/arrow_function_call.h"
+#include "exprs/column_ref.h"
+#include "exprs/expr_context.h"
 #include "exprs/function_context.h"
 #include "exprs/udf/udf_strict.h"
 #include "exprs/udf/wasm/wasm_module_service.h"
+#include "runtime/runtime_state.h"
 #include "types/type_descriptor.h"
 
 #ifdef STARROCKS_WITH_WASM_UDF
@@ -494,8 +501,76 @@ TEST(WasmUdfTest, not_built) {
     auto module = compile_wasm_udf_module("/nonexistent.wasm");
     ASSERT_TRUE(module.status().is_not_supported()) << module.status();
     ASSERT_TRUE(acquire_wasm_udf_module("/nonexistent.wasm").status().is_not_supported());
+    ASSERT_TRUE(WasmUdfFunction::open(nullptr, "/nonexistent.wasm", "f").status().is_not_supported());
+    std::unique_ptr<FunctionContext> ctx(
+            FunctionContext::create_test_context({TypeDescriptor(TYPE_BIGINT)}, TypeDescriptor(TYPE_BIGINT)));
+    auto stub = create_wasm_call_stub(ctx.get(), nullptr, "f");
+    ASSERT_TRUE(stub->evaluate({Int64Column::create()}, 0).status().is_not_supported());
 }
 
 #endif // STARROCKS_WITH_WASM_UDF
+
+// A WebAssembly UDF in a query: the UDF cache downloads its .wasm file, and its expression calls it.
+TEST(WasmUdfExprTest, function_call_runs_the_udf) {
+    const auto dir = std::filesystem::temp_directory_path() / ("wasm_udf_expr_test_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    DeferOp remove_dir([&] { std::filesystem::remove_all(dir); });
+#ifdef STARROCKS_WITH_WASM_UDF
+    const std::string bytes = wat_to_wasm(std::string("(module") + kPrelude + kFunctions + ")");
+#else
+    const std::string bytes = "a BE without WebAssembly UDF support does not read it";
+#endif
+    const std::string path = (dir / "udf.wasm").string();
+    std::ofstream(path, std::ios::binary) << bytes;
+    Md5Digest md5;
+    md5.update(bytes.data(), bytes.size());
+    md5.digest();
+
+    TFunctionName name;
+    name.__set_function_name("echo");
+    TScalarFunction scalar_fn;
+    scalar_fn.__set_symbol("echo");
+    TFunction fn;
+    fn.__set_name(name);
+    fn.__set_binary_type(TFunctionBinaryType::WASM);
+    fn.__set_fid(0x5741534d);
+    // Downloaded like a UDF file on a web server.
+    fn.__set_hdfs_location("file://" + path);
+    fn.__set_checksum(md5.hex());
+    fn.__set_scalar_fn(scalar_fn);
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    node.__set_num_children(1);
+    node.__set_type(TypeDescriptor(TYPE_BIGINT).to_thrift());
+    node.__set_is_nullable(true);
+    node.__set_fn(fn);
+
+    ObjectPool pool;
+    // A fragment's state, which has a profile.
+    RuntimeState state{TQueryGlobals()};
+    auto* expr = pool.add(new ArrowFunctionCallExpr(node));
+    expr->add_child(pool.add(new ColumnRef(TypeDescriptor(TYPE_BIGINT), 1)));
+    ExprContext context(expr);
+    DeferOp close([&] { context.close(&state); });
+    ASSERT_OK(context.prepare(&state));
+    auto opened = context.open(&state);
+#ifdef STARROCKS_WITH_WASM_UDF
+    ASSERT_OK(opened);
+    Chunk chunk;
+    auto input = Int64Column::create();
+    for (int64_t i = 0; i < 10; ++i) {
+        input->append(i * 3);
+    }
+    chunk.append_column(std::move(input), 1);
+    ASSIGN_OR_ABORT(auto result, context.evaluate(&chunk));
+    ASSERT_EQ(10, result->size());
+    for (int64_t i = 0; i < 10; ++i) {
+        ASSERT_EQ(i * 3, result->get(i).get_int64()) << i;
+    }
+    ASSERT_TRUE(state.runtime_profile()->get_info_string("WasmUdfModule(echo)").has_value());
+#else
+    ASSERT_TRUE(opened.is_not_supported()) << opened;
+#endif
+}
 
 } // namespace starrocks
