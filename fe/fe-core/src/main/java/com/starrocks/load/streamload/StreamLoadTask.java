@@ -1590,6 +1590,15 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
         return state == State.CANCELLED || state == State.FINISHED;
     }
 
+    public boolean isFinalStateLocked() {
+        readLock();
+        try {
+            return isFinalState();
+        } finally {
+            readUnlock();
+        }
+    }
+
     public boolean isUnreversibleState() {
         return state == State.CANCELLED || state == State.COMMITED || state == State.FINISHED;
     }

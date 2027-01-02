@@ -66,7 +66,10 @@ import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.planner.StreamLoadPlanner;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
+import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.GlobalVariable;
+import com.starrocks.qe.QeProcessorImpl;
+import com.starrocks.qe.QueryQueueManager;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
@@ -185,6 +188,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -3582,6 +3586,242 @@ public class FrontendServiceImplTest {
                     String.valueOf(response.getStatus()));
         } finally {
             Config.enable_starrocks_external_table_auth_check = savedCheck;
+        }
+    }
+
+    private FrontendServiceImpl newPipelineStreamLoadFrontendService() {
+        FrontendServiceImpl impl = spy(new FrontendServiceImpl(exeEnv));
+        doReturn(new TNetworkAddress("127.0.0.99", 8060)).when(impl).getClientAddr();
+        return impl;
+    }
+
+    private long beginSyncStreamLoadTxn(FrontendServiceImpl impl, String label) throws Exception {
+        TLoadTxnBeginRequest beginRequest = new TLoadTxnBeginRequest();
+        beginRequest.setLabel(label);
+        beginRequest.setDb("test");
+        beginRequest.setTbl("site_access_empty");
+        beginRequest.setUser("root");
+        beginRequest.setPasswd("");
+        beginRequest.setBackend_id(10001);
+        TLoadTxnBeginResult beginResult = impl.loadTxnBegin(beginRequest);
+        Assertions.assertEquals(TStatusCode.OK, beginResult.getStatus().getStatus_code(),
+                String.valueOf(beginResult.getStatus()));
+        return beginResult.getTxnId();
+    }
+
+    private TStreamLoadPutRequest buildPipelineStreamLoadPutRequest(long txnId, TUniqueId loadId) {
+        TStreamLoadPutRequest loadRequest = new TStreamLoadPutRequest();
+        loadRequest.setDb("test");
+        loadRequest.setTbl("site_access_empty");
+        loadRequest.setTxnId(txnId);
+        loadRequest.setLoadId(loadId);
+        loadRequest.setFileType(TFileType.FILE_STREAM);
+        loadRequest.setUser("root");
+        loadRequest.setColumnSeparator(",");
+        loadRequest.setBackend_id(10001);
+        return loadRequest;
+    }
+
+    private class PipelinePutFixture implements AutoCloseable {
+        final boolean savedFlag = Config.enable_pipeline_stream_load;
+        final FrontendServiceImpl impl = newPipelineStreamLoadFrontendService();
+        final Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        final long txnId;
+        final TUniqueId loadId = UUIDUtil.genTUniqueId();
+        final StreamLoadTask task;
+        boolean abortOnClose = true;
+
+        PipelinePutFixture(String labelPrefix, boolean enablePipeline) throws Exception {
+            Config.enable_pipeline_stream_load = enablePipeline;
+            this.txnId = beginSyncStreamLoadTxn(impl, labelPrefix + "_" + UUID.randomUUID());
+            this.task = GlobalStateMgr.getCurrentState().getStreamLoadMgr().getSyncSteamLoadTaskByTxnId(txnId);
+        }
+
+        TStreamLoadPutRequest request() {
+            return buildPipelineStreamLoadPutRequest(txnId, loadId);
+        }
+
+        @Override
+        public void close() throws Exception {
+            QeProcessorImpl.INSTANCE.unregisterQuery(loadId);
+            if (abortOnClose) {
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                        .abortTransaction(db.getId(), txnId, "test cleanup");
+            }
+            Config.enable_pipeline_stream_load = savedFlag;
+        }
+    }
+
+    @Test
+    public void testStreamLoadPutPipelineCallsMaybeWaitOutsideTableLock() throws Exception {
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", "site_access_empty");
+        AtomicInteger maybeWaitCalls = new AtomicInteger();
+        AtomicBoolean writeLockAcquiredInsideMaybeWait = new AtomicBoolean(false);
+        AtomicInteger observedTimeoutS = new AtomicInteger(-1);
+        AtomicReference<Long> observedMaxPendingTimeoutMs = new AtomicReference<>(-1L);
+        AtomicBoolean loadingStartedBeforeMaybeWait = new AtomicBoolean(true);
+
+        try (PipelinePutFixture f = new PipelinePutFixture("test_pipeline_queue", true)) {
+            new MockUp<QueryQueueManager>() {
+                @Mock
+                public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs) {
+                    maybeWaitCalls.incrementAndGet();
+                    observedTimeoutS.set(ctx.getSessionVariable().getQueryTimeoutS());
+                    observedMaxPendingTimeoutMs.set(maxPendingTimeoutMs);
+                    loadingStartedBeforeMaybeWait.set(f.task.getLoadStartTimeMs() > 0);
+                    // If table READ lock were still held across maybeWait(), acquiring WRITE lock here would fail.
+                    Locker writeLocker = new Locker();
+                    boolean locked = writeLocker.tryLockTablesWithIntensiveDbLock(
+                            f.db.getId(), Lists.newArrayList(table.getId()), LockType.WRITE, 100, TimeUnit.MILLISECONDS);
+                    writeLockAcquiredInsideMaybeWait.set(locked);
+                    if (locked) {
+                        writeLocker.unLockTablesWithIntensiveDbLock(
+                                f.db.getId(), Lists.newArrayList(table.getId()), LockType.WRITE);
+                    }
+                }
+            };
+            TStreamLoadPutRequest req = f.request();
+            req.setTimeout(123);
+            req.setThrift_rpc_timeout_ms(8000);
+            TExecPlanFragmentParams plan = f.impl.streamLoadPutImpl(new ConnectContext(), req);
+            Assertions.assertNotNull(plan);
+            Assertions.assertTrue(plan.is_pipeline);
+            Assertions.assertEquals(1, maybeWaitCalls.get());
+            Assertions.assertTrue(writeLockAcquiredInsideMaybeWait.get(),
+                    "Table READ lock must be released before calling QueryQueueManager.maybeWait()");
+            Assertions.assertEquals(123, observedTimeoutS.get());
+            Assertions.assertTrue(observedMaxPendingTimeoutMs.get() > 0 && observedMaxPendingTimeoutMs.get() <= 6000L,
+                    "maybeWait() must be bounded by remaining 3/4 thrift_rpc_timeout_ms budget");
+            Assertions.assertFalse(loadingStartedBeforeMaybeWait.get(),
+                    "markLoadingStarted() must be called after maybeWait() succeeds");
+            Assertions.assertTrue(f.task.getLoadStartTimeMs() > 0);
+            Assertions.assertNotNull(QeProcessorImpl.INSTANCE.getCoordinator(f.loadId));
+        }
+    }
+
+    @Test
+    public void testStreamLoadPutPipelineUnmockedWithQueryQueueLoadDisabled() throws Exception {
+        boolean savedQueueLoad = GlobalVariable.isEnableQueryQueueLoad();
+        GlobalVariable.setEnableQueryQueueLoad(false);
+        try (PipelinePutFixture f = new PipelinePutFixture("test_pipeline_unmocked", true)) {
+            TExecPlanFragmentParams plan = f.impl.streamLoadPutImpl(new ConnectContext(), f.request());
+            Assertions.assertNotNull(plan);
+            Assertions.assertTrue(plan.is_pipeline);
+            Assertions.assertTrue(f.task.getLoadStartTimeMs() > 0);
+            Assertions.assertInstanceOf(DefaultCoordinator.class, QeProcessorImpl.INSTANCE.getCoordinator(f.loadId));
+            DefaultCoordinator coord = (DefaultCoordinator) QeProcessorImpl.INSTANCE.getCoordinator(f.loadId);
+            Assertions.assertNotNull(coord.getSlot(),
+                    "Real QueryQueueManager.maybeWait() should attach a slot via LocalSlotProvider");
+        } finally {
+            GlobalVariable.setEnableQueryQueueLoad(savedQueueLoad);
+        }
+    }
+
+    @Test
+    public void testStreamLoadPutPipelineMaybeWaitFailureUnregistersQuery() throws Exception {
+        // Pending timeout failure unregisters query and leaves loading unstarted.
+        try (PipelinePutFixture f = new PipelinePutFixture("test_pipeline_timeout", true)) {
+            new MockUp<QueryQueueManager>() {
+                @Mock
+                public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs)
+                        throws StarRocksException {
+                    throw new StarRocksException("pending timeout");
+                }
+            };
+            StarRocksException ex = assertThrows(StarRocksException.class,
+                    () -> f.impl.streamLoadPutImpl(new ConnectContext(), f.request()));
+            Assertions.assertTrue(ex.getMessage().contains("pending timeout"));
+            Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(f.loadId));
+            Assertions.assertTrue(f.task.getLoadStartTimeMs() <= 0);
+        }
+
+        // Interrupt failure restores thread interrupt flag and unregisters query.
+        try (PipelinePutFixture f = new PipelinePutFixture("test_pipeline_interrupt", true)) {
+            new MockUp<QueryQueueManager>() {
+                @Mock
+                public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs)
+                        throws InterruptedException {
+                    throw new InterruptedException("interrupted while waiting");
+                }
+            };
+            assertThrows(StarRocksException.class, () -> f.impl.streamLoadPutImpl(new ConnectContext(), f.request()));
+            Assertions.assertTrue(Thread.interrupted(), "Interrupt flag must be restored on InterruptedException");
+            Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(f.loadId));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void testStreamLoadPutPipelineAbortedTaskRejectsAndUnregisters() throws Exception {
+        // Aborted before maybeWait(): skips maybeWait() and unregisters query.
+        try (PipelinePutFixture f = new PipelinePutFixture("test_pipeline_aborted_before", true)) {
+            f.abortOnClose = false;
+            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                    .abortTransaction(f.db.getId(), f.txnId, "aborted before maybeWait");
+            AtomicInteger beforeCalls = new AtomicInteger();
+            new MockUp<QueryQueueManager>() {
+                @Mock
+                public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs) {
+                    beforeCalls.incrementAndGet();
+                }
+            };
+            assertThrows(StarRocksException.class, () -> f.impl.streamLoadPutImpl(new ConnectContext(), f.request()));
+            Assertions.assertEquals(0, beforeCalls.get());
+            Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(f.loadId));
+        }
+
+        // Aborted during maybeWait(): rejects plan, unregisters query, and does not mark loading started.
+        try (PipelinePutFixture f = new PipelinePutFixture("test_pipeline_aborted_during", true)) {
+            f.abortOnClose = false;
+            new MockUp<QueryQueueManager>() {
+                @Mock
+                public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs)
+                        throws StarRocksException {
+                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                            .abortTransaction(f.db.getId(), f.txnId, "aborted during maybeWait");
+                }
+            };
+            assertThrows(StarRocksException.class, () -> f.impl.streamLoadPutImpl(new ConnectContext(), f.request()));
+            Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(f.loadId));
+            Assertions.assertTrue(f.task.getLoadStartTimeMs() <= 0);
+        }
+    }
+
+    @Test
+    public void testStreamLoadPutPipelineDuplicateFailsFastAndLegacySkipsMaybeWait() throws Exception {
+        AtomicInteger maybeWaitCalls = new AtomicInteger();
+        new MockUp<QueryQueueManager>() {
+            @Mock
+            public void maybeWait(ConnectContext ctx, DefaultCoordinator coord, long maxPendingTimeoutMs) {
+                maybeWaitCalls.incrementAndGet();
+            }
+        };
+
+        // Duplicate pipeline streamLoadPut with same loadId must fail fast without overwriting streamLoadTask.coord.
+        try (PipelinePutFixture f = new PipelinePutFixture("test_pipeline_dup", true)) {
+            TStreamLoadPutRequest req = f.request();
+            f.impl.streamLoadPutImpl(new ConnectContext(), req);
+            Assertions.assertEquals(1, maybeWaitCalls.get());
+
+            java.lang.reflect.Field coordField = StreamLoadTask.class.getDeclaredField("coord");
+            coordField.setAccessible(true);
+            Object originalCoord = coordField.get(f.task);
+            Assertions.assertSame(QeProcessorImpl.INSTANCE.getCoordinator(f.loadId), originalCoord);
+
+            StarRocksException dupEx = assertThrows(StarRocksException.class,
+                    () -> f.impl.streamLoadPutImpl(new ConnectContext(), req));
+            Assertions.assertTrue(dupEx.getMessage().contains("duplicate stream load put request"));
+            Assertions.assertEquals(1, maybeWaitCalls.get());
+            Assertions.assertSame(originalCoord, coordField.get(f.task),
+                    "Duplicate pipeline streamLoadPut must not overwrite streamLoadTask.coord");
+        }
+
+        // Legacy path (Config.enable_pipeline_stream_load = false) must NOT call maybeWait.
+        try (PipelinePutFixture f = new PipelinePutFixture("test_legacy_no_queue", false)) {
+            TExecPlanFragmentParams legacyPlan = f.impl.streamLoadPutImpl(new ConnectContext(), f.request());
+            Assertions.assertNotNull(legacyPlan);
+            Assertions.assertEquals(1, maybeWaitCalls.get());
         }
     }
 }
