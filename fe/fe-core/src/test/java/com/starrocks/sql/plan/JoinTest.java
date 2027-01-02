@@ -3758,4 +3758,20 @@ public class JoinTest extends PlanTestBase {
                 "  0:OlapScanNode\n" +
                 "     TABLE: t0");
     }
+
+    @Test
+    public void testGroupingKeyBelowOuterJoinIsNullable() throws Exception {
+        // v1 is NOT NULL in the table, but not above the outer join
+        String agg = "(select v1, count(*) c from t0_not_null group by v1) b";
+        for (String join : new String[] {"left join", "full join"}) {
+            String plan = getVerboseExplain("select a.v1 - b.v1 from t0_not_null a " + join + " " + agg
+                    + " on a.v1 = b.v1");
+            assertContains(plan, " - [4: v1, BIGINT, true]");
+        }
+        String plan = getVerboseExplain("select a.v1 - b.v1 from " + agg + " right join t0_not_null a on a.v1 = b.v1");
+        assertContains(plan, "- [1: v1, BIGINT, true]");
+        // still NOT NULL without an outer join
+        plan = getVerboseExplain("select a.v1 - b.v1 from t0_not_null a join [shuffle] " + agg + " on a.v2 = b.v1");
+        assertContains(plan, " - [4: v1, BIGINT, false]");
+    }
 }
