@@ -1,0 +1,22 @@
+-- name: test_mv_rewrite_filter_node_predicate
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE t (id INT NOT NULL, k INT NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+CREATE TABLE d (id INT NOT NULL, n INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t SELECT x, x % 30 FROM TABLE(generate_series(0, 2999)) AS g(x);
+INSERT INTO d SELECT id, id FROM t;
+CREATE MATERIALIZED VIEW mv_join DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES ("replication_num" = "1") AS SELECT t.id, t.k, d.n FROM t JOIN d ON t.id = d.id;
+REFRESH MATERIALIZED VIEW mv_join WITH SYNC MODE;
+function: print_hit_materialized_view("SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE t.k < (SELECT 20)", "mv_join")
+SET enable_materialized_view_multi_stages_rewrite = true;
+SELECT count(*), max(k) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE t.k < (SELECT 20)) x;
+SELECT count(*), max(k) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE t.k = (SELECT 5)) x;
+SELECT count(*), max(n) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE d.n < (SELECT 20)) x;
+SET enable_materialized_view_multi_stages_rewrite = false;
+SELECT count(*), max(k) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE t.k < (SELECT 20)) x;
+SELECT count(*), max(k) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE t.k = (SELECT 5)) x;
+SELECT count(*), max(n) FROM (SELECT t.k, d.n FROM t JOIN d ON t.id = d.id WHERE d.n < (SELECT 20)) x;
+
+CLEANUP {
+DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
+} END CLEANUP
