@@ -184,6 +184,8 @@ public abstract class JoinOrder {
     // so in the initialization process, these expressions will be stored in expressionMap first
     Map<ColumnRefOperator, ScalarOperator> expressionMap;
 
+    private final Map<ScalarOperator, ColumnRefOperator> equalityOperandColumns = Maps.newHashMap();
+
     // Atom: A child of the Multi join. This could be a table or some
     // other operator like a group by or a full outer join.
     void init(List<OptExpression> atoms, List<ScalarOperator> predicates,
@@ -358,6 +360,8 @@ public abstract class JoinOrder {
             }
         }
 
+        replaceEqualityOperandsWithColumns(onPredicates, leftExprInfo, rightExprInfo, leftExpression, rightExpression);
+
         LogicalJoinOperator newJoin;
         if (!onPredicates.isEmpty()) {
             newJoin = new LogicalJoinOperator(JoinOperator.INNER_JOIN, Utils.compoundAnd(onPredicates));
@@ -460,6 +464,32 @@ public abstract class JoinOrder {
                 && fkNormalizedRows < variable.getMaxUKFKJoinReorderFKRows();
     }
 
+    // see JoinHelper.replaceEqualityOperandsWithColumns
+    private void replaceEqualityOperandsWithColumns(List<ScalarOperator> onPredicates,
+                                                    ExpressionInfo left, ExpressionInfo right,
+                                                    Map<ColumnRefOperator, ScalarOperator> leftExpression,
+                                                    Map<ColumnRefOperator, ScalarOperator> rightExpression) {
+        ColumnRefSet leftColumns = left.expr.getOutputColumns().clone();
+        leftColumns.union(leftExpression.keySet());
+        ColumnRefSet rightColumns = right.expr.getOutputColumns().clone();
+        rightColumns.union(rightExpression.keySet());
+
+        Map<ColumnRefOperator, ScalarOperator> leftOperands = new HashMap<>();
+        Map<ColumnRefOperator, ScalarOperator> rightOperands = new HashMap<>();
+        // The same operand always gets the same column: the enumeration builds many joins for one predicate, and
+        // the projections are added to the expressions they share.
+        onPredicates.replaceAll(predicate -> JoinHelper.replaceEqualityOperandsWithColumns(predicate, leftColumns,
+                rightColumns, operand -> equalityOperandColumns.computeIfAbsent(operand, op ->
+                        context.getColumnRefFactory().create(op, op.getType(), op.isNullable())),
+                leftOperands, rightOperands));
+
+        // the columns of leftExpression are added by the same projection, so use their definitions
+        ReplaceColumnRefRewriter leftInliner = new ReplaceColumnRefRewriter(new HashMap<>(leftExpression));
+        leftOperands.forEach((column, operand) -> leftExpression.put(column, leftInliner.rewrite(operand)));
+        ReplaceColumnRefRewriter rightInliner = new ReplaceColumnRefRewriter(new HashMap<>(rightExpression));
+        rightOperands.forEach((column, operand) -> rightExpression.put(column, rightInliner.rewrite(operand)));
+    }
+
     private void pushRequiredColumns(ExpressionInfo exprInfo, Map<ColumnRefOperator, ScalarOperator> expression) {
         if (expression.isEmpty()) {
             return;
@@ -483,8 +513,8 @@ public abstract class JoinOrder {
 
         Operator.Builder builder = OperatorBuilderFactory.build(exprInfo.expr.getOp());
         exprInfo.expr = OptExpression.create(
-                builder.withOperator(exprInfo.expr.getOp()).setLimit(Operator.DEFAULT_LIMIT)
-                        .setProjection(new Projection(resultMap)).build(),
+                // keep the limit: an atom can be a subquery with LIMIT
+                builder.withOperator(exprInfo.expr.getOp()).setProjection(new Projection(resultMap)).build(),
                 exprInfo.expr.getInputs());
         exprInfo.expr.deriveLogicalPropertyItself();
     }
