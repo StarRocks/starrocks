@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "base/testutil/parallel_test.h"
@@ -155,6 +156,62 @@ PARALLEL_TEST(StringLengthFilterTest, length_in_range_extreme_bounds) {
                                      std::numeric_limits<uint32_t>::max()) &
           SIMD::kStringLenSimdMask;
     EXPECT_EQ(got, 0u);
+}
+
+PARALLEL_TEST(StringLengthFilterTest, nonzero_byte_mask_exhaustive) {
+    const int W = SIMD::kStringLenSimdWidth;
+    const uint32_t num_masks = 1u << W;
+    const uint8_t nonzero_vals[] = {0x01, 0x02, 0x7F, 0x80, 0xFF};
+    std::vector<uint8_t> buf(W);
+
+    for (uint8_t nz : nonzero_vals) {
+        for (uint32_t m = 0; m < num_masks; ++m) {
+            for (int i = 0; i < W; ++i) {
+                buf[i] = ((m >> i) & 1u) != 0 ? nz : 0x00;
+            }
+            ASSERT_EQ(SIMD::nonzero_byte_mask_len_width(buf.data()), m)
+                    << "nz=0x" << std::hex << static_cast<int>(nz) << " m=0x" << m;
+        }
+    }
+
+    // Mixed nonzero values across lanes in the same exact-size W-byte buffer.
+    for (uint32_t m = 0; m < num_masks; ++m) {
+        for (int i = 0; i < W; ++i) {
+            buf[i] = ((m >> i) & 1u) != 0 ? nonzero_vals[i % 5] : 0x00;
+        }
+        ASSERT_EQ(SIMD::nonzero_byte_mask_len_width(buf.data()), m) << "mixed m=0x" << std::hex << m;
+    }
+}
+
+PARALLEL_TEST(StringLengthFilterTest, memequal_interior_gt32_boundaries) {
+    const size_t lengths[] = {33, 34, 40, 47, 48, 49, 63, 64, 65, 100, 128};
+    for (size_t pat_len : lengths) {
+        std::string pat(pat_len, '\0');
+        for (size_t i = 0; i < pat_len; ++i) {
+            pat[i] = static_cast<char>((i * 37 + 13) & 0xFF);
+        }
+        std::string cand = pat;
+
+        ASSERT_TRUE(SIMD::memequal_interior_gt32(cand.data(), pat.data(), pat_len)) << "pat_len=" << pat_len;
+
+        // Every interior byte in [8, pat_len - 8) must be checked.
+        for (size_t pos = 8; pos < pat_len - 8; ++pos) {
+            cand[pos] = static_cast<char>(cand[pos] ^ 0x01);
+            ASSERT_FALSE(SIMD::memequal_interior_gt32(cand.data(), pat.data(), pat_len))
+                    << "pat_len=" << pat_len << " pos=" << pos;
+            cand[pos] = pat[pos];
+        }
+
+        // Bytes in [0, 8) and [pat_len - 8, pat_len) must be ignored.
+        for (size_t pos = 0; pos < 8; ++pos) {
+            cand[pos] = static_cast<char>(cand[pos] ^ 0xFF);
+        }
+        for (size_t pos = pat_len - 8; pos < pat_len; ++pos) {
+            cand[pos] = static_cast<char>(cand[pos] ^ 0xFF);
+        }
+        ASSERT_TRUE(SIMD::memequal_interior_gt32(cand.data(), pat.data(), pat_len))
+                << "head/tail ignored check failed for pat_len=" << pat_len;
+    }
 }
 
 } // namespace starrocks
