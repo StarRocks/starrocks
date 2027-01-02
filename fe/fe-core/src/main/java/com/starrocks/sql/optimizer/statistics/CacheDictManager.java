@@ -672,6 +672,8 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             return;
         }
         long tableId = table.getId();
+        // A hash set, so that the lookup per column below stays constant on a wide table.
+        Set<ColumnId> valid = Set.copyOf(validColumns);
         // Looked up by the table's own columns, so a publish costs O(columns) whatever else the cache holds. JSON
         // subfield dicts are not looked up. No load reports them valid, so updateGlobalDict never advances them and
         // the planner's version check refuses them after any later load. That leaves out-of-order visibility, and
@@ -691,7 +693,7 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                             "visible while it ran", tableId, column.getColumnId());
                 }
             } else if (!future.isCompletedExceptionally() && future.join().isPresent()
-                    && !validColumns.contains(column.getColumnId())) {
+                    && !valid.contains(column.getColumnId())) {
                 // An empty entry is not used for planning, and hasGlobalDict drops it at the next lookup.
                 if (dictStatistics.asMap().remove(columnIdentifier, future)) {
                     LOG.info("remove dict for table:{} column:{} because a load that was not checked against it " +
