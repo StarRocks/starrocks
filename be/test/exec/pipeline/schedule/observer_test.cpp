@@ -274,6 +274,71 @@ TEST_F(PipelineObserverTest, test_add_blocked_driver) {
     _dummy_fragment_ctx->event_scheduler()->add_blocked_driver(driver.get());
 }
 
+TEST_F(PipelineObserverTest, test_schedule_token) {
+    OpFactories factories;
+    factories.emplace_back(std::make_shared<EmptySetOperatorFactory>(0, 1));
+    factories.emplace_back(std::make_shared<NoopSinkOperatorFactory>(2, 3));
+
+    SimpleTestContext tx(factories, _exec_group.get(), _dummy_fragment_ctx.get(), _dummy_query_ctx.get());
+    ASSERT_OK(tx.driver->prepare(_runtime_state.get()));
+    const auto& driver = tx.driver;
+
+    {
+        auto token = driver->acquire_schedule_token();
+        ASSERT_TRUE(token.acquired());
+        // The token is held, so a second acquire must fail.
+        auto other = driver->acquire_schedule_token();
+        ASSERT_FALSE(other.acquired());
+    }
+    // The token is released when its holder goes out of scope.
+    auto token = driver->acquire_schedule_token();
+    ASSERT_TRUE(token.acquired());
+}
+
+TEST_F(PipelineObserverTest, test_add_blocked_driver_with_token) {
+    OpFactories factories;
+    factories.emplace_back(std::make_shared<EmptySetOperatorFactory>(0, 1));
+    factories.emplace_back(std::make_shared<NoopSinkOperatorFactory>(2, 3));
+
+    SimpleTestContext tx(factories, _exec_group.get(), _dummy_fragment_ctx.get(), _dummy_query_ctx.get());
+    ASSERT_OK(tx.driver->prepare(_runtime_state.get()));
+    const auto& driver = tx.driver;
+    const auto& driver_queue = tx.driver_queue;
+
+    driver->set_driver_state(DriverState::INPUT_EMPTY);
+
+    // No observer is concurrently in the critical zone, so add_blocked_driver wins the
+    // schedule token. With need_check_reschedule() == false it trusts the observer to wake
+    // the parked driver, so it does NOT re-trigger: the driver stays blocked and is not
+    // pushed to the ready queue.
+    _dummy_fragment_ctx->event_scheduler()->add_blocked_driver(driver.get());
+    ASSERT_TRUE(driver->is_in_blocked());
+    ASSERT_EQ(0, driver_queue->size());
+}
+
+TEST_F(PipelineObserverTest, test_add_blocked_driver_reschedules_when_check_requested) {
+    OpFactories factories;
+    factories.emplace_back(std::make_shared<EmptySetOperatorFactory>(0, 1));
+    factories.emplace_back(std::make_shared<NoopSinkOperatorFactory>(2, 3));
+
+    SimpleTestContext tx(factories, _exec_group.get(), _dummy_fragment_ctx.get(), _dummy_query_ctx.get());
+    ASSERT_OK(tx.driver->prepare(_runtime_state.get()));
+    const auto& driver = tx.driver;
+    const auto& driver_queue = tx.driver_queue;
+
+    driver->set_driver_state(DriverState::INPUT_EMPTY);
+
+    // need_check_reschedule() forces add_blocked_driver to re-trigger the observer even
+    // though it acquired the schedule token, so the ready driver is rescheduled.
+    driver->set_need_check_reschedule(true);
+    _dummy_fragment_ctx->event_scheduler()->add_blocked_driver(driver.get());
+    ASSERT_FALSE(driver->is_in_blocked());
+    ASSERT_EQ(1, driver_queue->size());
+    auto maybe_driver = driver_queue->take(false);
+    ASSERT_OK(maybe_driver.status());
+    ASSERT_EQ(driver.get(), maybe_driver.value());
+}
+
 TEST_F(PipelineObserverTest, race_scheduler_observer) {
     OpFactories factories;
     factories.emplace_back(std::make_shared<EmptySetOperatorFactory>(0, 1));
