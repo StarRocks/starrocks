@@ -527,6 +527,39 @@ public class MvRewriteJoinTest extends MVTestBase {
         });
     }
 
+    // The value of a non-deterministic column is shared by all joined rows of one base table row.
+    @Test
+    public void testMVRewriteJoinWithNonDeterministicColumn() throws Exception {
+        withFilterTables(filterMv("select t.id, t.k, d.n from t_filter t join d_filter d on t.id = d.id"), () -> {
+            String derived = " from (select id, k, rand() as r from t_filter) t join d_filter d on t.id = d.id";
+            String plan = getFragmentPlan("select t.id, t.r, d.n" + derived);
+            PlanTestBase.assertNotContains(plan, "mv_filter");
+
+            plan = getFragmentPlan("select t.id, t.r < 0.5, count(d.n)" + derived + " group by t.id, t.r < 0.5");
+            PlanTestBase.assertNotContains(plan, "mv_filter");
+
+            // evaluated on the joined rows
+            plan = getFragmentPlan("select t.id, d.n, rand() from t_filter t join d_filter d on t.id = d.id");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+        });
+    }
+
+    @Test
+    public void testMVRewriteAggWithNonDeterministicGroupBy() throws Exception {
+        withFilterTables(filterMv("select k, sum(v + 1) as s from t_filter group by k"), () -> {
+            String plan = getFragmentPlan("select k, r < 0.5, sum(v + 1) from " +
+                    "(select k, v, rand() as r from t_filter) t group by k, r < 0.5");
+            PlanTestBase.assertNotContains(plan, "mv_filter");
+
+            plan = getFragmentPlan("select k, sum(v + 1) from t_filter group by k");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+
+            // evaluated on the result of the aggregation
+            plan = getFragmentPlan("select k % 2, sum(v + 1), rand() from t_filter group by k % 2");
+            PlanTestBase.assertContains(plan, "TABLE: mv_filter");
+        });
+    }
+
     @Test
     public void testMVRewriteAggJoinWithNonDeterministicPredicate() throws Exception {
         String mv = "select t.k, d.n, count(*) as c from t_filter t join d_filter d on t.id = d.id group by t.k, d.n";

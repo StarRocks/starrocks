@@ -2142,4 +2142,109 @@ public class MVRewriteTest extends StarRocksTestBase {
         starRocksAssert.dropMaterializedView("test_mv1");
         starRocksAssert.dropTable("t1");
     }
+<<<<<<< HEAD
+=======
+
+    @Test
+    public void testSyncMvRewritePlanIgnoresSessionVariables() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE sync_plan_session (k INT, d DECIMAL(18,4)) DUPLICATE KEY(k) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW sync_plan_session_mv AS "
+                + "SELECT k, d * d * d * d AS x FROM sync_plan_session");
+        SessionVariable variables = connectContext.getSessionVariable();
+        boolean decimalOverflowToDouble = variables.isDecimalOverflowToDouble();
+        try {
+            for (boolean overflowToDouble : List.of(true, false)) {
+                variables.setDecimalOverflowToDouble(overflowToDouble);
+                CachingMvPlanContextBuilder.getInstance().rebuildCache();
+                MvPlanContext plan = syncMvPlanContext("sync_plan_session", "sync_plan_session_mv");
+                Assertions.assertEquals(TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128, 38, 16),
+                        plan.getOutputColumns().get(1).getType(), "decimal_overflow_to_double=" + overflowToDouble);
+            }
+        } finally {
+            variables.setDecimalOverflowToDouble(decimalOverflowToDouble);
+            starRocksAssert.dropTable("sync_plan_session");
+        }
+    }
+
+    @Test
+    public void testSyncMvRewritePlanUsesRecordedMode() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE sync_plan_mode (k INT, d DECIMAL(18,4)) DUPLICATE KEY(k) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        SessionVariable variables = connectContext.getSessionVariable();
+        long sqlMode = variables.getSqlMode();
+        try {
+            variables.setSqlMode(sqlMode | SqlModeHelper.MODE_DOUBLE_LITERAL);
+            starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW sync_plan_double AS "
+                    + "SELECT k, d * 2 AS x FROM sync_plan_mode WHERE d > 0.29");
+            variables.setSqlMode(sqlMode);
+            starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW sync_plan_decimal AS "
+                    + "SELECT k, d * 3 AS y FROM sync_plan_mode WHERE d > 0.29");
+
+            List<ConstantOperator> doubleMode =
+                    predicateConstants(syncMvPlanContext("sync_plan_mode", "sync_plan_double").getLogicalPlan());
+            Assertions.assertTrue(doubleMode.stream().anyMatch(constant -> constant.getType().isDouble()),
+                    doubleMode.toString());
+            List<ConstantOperator> defaultMode =
+                    predicateConstants(syncMvPlanContext("sync_plan_mode", "sync_plan_decimal").getLogicalPlan());
+            Assertions.assertFalse(defaultMode.isEmpty());
+            Assertions.assertTrue(defaultMode.stream().allMatch(constant -> constant.getType().isDecimalV3()),
+                    defaultMode.toString());
+        } finally {
+            variables.setSqlMode(sqlMode);
+            starRocksAssert.dropTable("sync_plan_mode");
+        }
+    }
+
+    // The rewrite plan of a synchronous MV, built in the session's thread from the MV that query rewrite builds.
+    private static MvPlanContext syncMvPlanContext(String tableName, String mvName) {
+        OlapTable table = (OlapTable) starRocksAssert.getTable(HR_DB_NAME, tableName);
+        ColumnRefFactory columnRefFactory = new ColumnRefFactory();
+        MvRewritePreprocessor preprocessor = new MvRewritePreprocessor(connectContext, columnRefFactory,
+                OptimizerFactory.mockContext(connectContext, columnRefFactory), new ColumnRefSet());
+        Set<MaterializedView> mvs = Deencapsulation.invoke(preprocessor, "getTableRelatedSyncMVs", table);
+        MaterializedView mv = mvs.stream().filter(candidate -> candidate.getName().equals(mvName)).findFirst()
+                .orElseThrow();
+        try (var guard = connectContext.bindScope()) {
+            List<MvPlanContext> plans = MvPlanContextBuilder.getPlanContext(mv, true);
+            Assertions.assertTrue(plans.get(0).isValidMvPlan(), plans.get(0).getInvalidReason());
+            return plans.get(0);
+        }
+    }
+
+    private static List<ConstantOperator> predicateConstants(OptExpression expression) {
+        List<ConstantOperator> constants = new ArrayList<>();
+        if (expression.getOp().getPredicate() != null) {
+            collectConstants(expression.getOp().getPredicate(), constants);
+        }
+        for (OptExpression input : expression.getInputs()) {
+            constants.addAll(predicateConstants(input));
+        }
+        return constants;
+    }
+
+    private static void collectConstants(ScalarOperator operator, List<ConstantOperator> constants) {
+        if (operator instanceof ConstantOperator constant) {
+            constants.add(constant);
+        }
+        for (ScalarOperator child : operator.getChildren()) {
+            collectConstants(child, constants);
+        }
+    }
+
+    // A materialized view with complex expressions is not handled by MaterializedViewRule.
+    @Test
+    public void testNonDeterministicFunctionOnComplexExpressionMV() throws Exception {
+        String createMVSQL = "create materialized view " + EMPS_MV_NAME + " as select deptno, sum(salary + 1) as s from "
+                + EMPS_TABLE_NAME + " group by deptno;";
+        starRocksAssert.withMaterializedView(createMVSQL);
+
+        starRocksAssert.query("select deptno, r < 0.5, sum(salary + 1) from (select deptno, salary, rand() as r from "
+                + EMPS_TABLE_NAME + ") t group by deptno, r < 0.5").explainWithout(EMPS_MV_NAME);
+        starRocksAssert.query("select deptno, sum(salary + 1) from " + EMPS_TABLE_NAME + " where rand() < 0.5 " +
+                "group by deptno").explainWithout(EMPS_MV_NAME);
+        starRocksAssert.query("select deptno, sum(salary + 1), rand() from " + EMPS_TABLE_NAME + " group by deptno")
+                .explainContains(EMPS_MV_NAME);
+    }
+>>>>>>> bef573f ([BugFix] Skip materialized view rewrite for non-deterministic columns below a join or an aggregation (#89442))
 }
