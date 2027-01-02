@@ -665,7 +665,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         return gson.toJson(summary);
     }
 
-    private List<Integer> getAllKafkaPartitions() throws StarRocksException {
+    private List<Integer> getAllKafkaPartitions(ComputeResource computeResource) throws StarRocksException {
         return KafkaUtil.getAllKafkaPartitions(brokerList, topic,
                 snapshotConvertedCustomProperties(), computeResource);
     }
@@ -719,7 +719,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         if (customKafkaPartitions.isEmpty()) {
             return;
         }
-        List<Integer> allKafkaPartitions = getAllKafkaPartitions();
+        List<Integer> allKafkaPartitions = getAllKafkaPartitions(acquireComputeResource());
         for (Integer customPartition : customKafkaPartitions) {
             if (!allKafkaPartitions.contains(customPartition)) {
                 throw new LoadException("there is an invalid custom partition: " + customPartition + " for topic: " + topic);
