@@ -17,7 +17,9 @@
 #include <brpc/controller.h>
 #include <bthread/bthread.h>
 #include <fmt/format.h>
+#include <thrift/TApplicationException.h>
 
+#include <algorithm>
 #include <atomic>
 #include <utility>
 
@@ -361,6 +363,7 @@ Status IsomorphicBatchWrite::_execute_write(AsyncAppendDataContext* async_ctx) {
     int64_t rpc_cost_ns = 0;
     int64_t wait_pipe_cost_ns = 0;
     int num_retries = 0;
+    std::string previous_label;
     Status st;
     while (true) {
         if (_stopped.load(std::memory_order_acquire)) {
@@ -371,13 +374,24 @@ Status IsomorphicBatchWrite::_execute_write(AsyncAppendDataContext* async_ctx) {
             SCOPED_RAW_TIMER(&write_data_cost_ns);
             st = _write_data_to_pipe(async_ctx);
         }
-        if (st.ok() || num_retries >= config::merge_commit_rpc_request_retry_num) {
+        if (st.ok()) {
+            break;
+        }
+        if (num_retries >= config::merge_commit_rpc_request_retry_num) {
+            // The task can fail during the last wait. Query it without scheduling another one.
+            if (!previous_label.empty()) {
+                SCOPED_RAW_TIMER(&rpc_cost_ns);
+                Status failure = _send_rpc_request(async_ctx->data_ctx(), previous_label, true);
+                if (!failure.ok()) {
+                    st = std::move(failure);
+                }
+            }
             break;
         }
         num_retries += 1;
         {
             SCOPED_RAW_TIMER(&rpc_cost_ns);
-            st = _send_rpc_request(async_ctx->data_ctx());
+            st = _send_rpc_request(async_ctx->data_ctx(), previous_label, false);
             g_mc_send_rpc_total << 1;
             if (!st.ok()) {
                 break;
@@ -446,7 +460,24 @@ Status IsomorphicBatchWrite::_write_data_to_pipe(AsyncAppendDataContext* async_c
     }
 }
 
-Status IsomorphicBatchWrite::_send_rpc_request(StreamLoadContext* data_ctx) {
+void IsomorphicBatchWrite::_call_merge_commit(FrontendServiceIf& client, const TMergeCommitRequest& request,
+                                              TMergeCommitResult& response, bool status_only) {
+    if (!status_only) {
+        client.requestMergeCommit(response, request);
+        return;
+    }
+    try {
+        client.getMergeCommitFailure(response, request);
+    } catch (const apache::thrift::TApplicationException& e) {
+        if (e.getType() != apache::thrift::TApplicationException::UNKNOWN_METHOD) {
+            throw;
+        }
+        response.status.__set_status_code(TStatusCode::OK);
+    }
+}
+
+Status IsomorphicBatchWrite::_send_rpc_request(StreamLoadContext* data_ctx, std::string& previous_label,
+                                               bool status_only) {
     TNetworkAddress master_addr = get_master_address();
     TMergeCommitRequest request;
     request.__set_db(_batch_write_id.db);
@@ -468,27 +499,45 @@ Status IsomorphicBatchWrite::_send_rpc_request(StreamLoadContext* data_ctx) {
     }
     request.__set_backend_host(BackendOptions::get_localhost());
     request.__set_params(_batch_write_id.load_params);
+    if (!previous_label.empty()) {
+        request.__set_previous_label(previous_label);
+    }
 
     TMergeCommitResult response;
     Status st;
 
 #ifndef BE_TEST
     int64_t start_ts = MonotonicNanos();
+    int timeout_ms = config::merge_commit_rpc_reqeust_timeout_ms;
+    if (status_only) {
+        timeout_ms = std::max(1, std::min(timeout_ms, config::merge_commit_rpc_request_retry_interval_ms));
+    }
     st = ThriftRpcHelper::rpc<FrontendServiceClient>(
             master_addr.hostname, master_addr.port,
-            [&request, &response](FrontendServiceConnection& client) { client->requestMergeCommit(response, request); },
-            config::merge_commit_rpc_reqeust_timeout_ms);
-    TRACE_BATCH_WRITE << "receive requestBatchWrite response, " << _batch_write_id
+            [&request, &response, status_only](FrontendServiceConnection& client) {
+                _call_merge_commit(*client.get(), request, response, status_only);
+            },
+            timeout_ms, status_only ? 0 : 2);
+    TRACE_BATCH_WRITE << "receive requestBatchWrite response, status_only: " << status_only << ", " << _batch_write_id
                       << ", user label: " << data_ctx->label << ", master: " << master_addr
                       << ", cost: " << NS_TO_US(MonotonicNanos() - start_ts) << "us, status: " << st
                       << ", response: " << response;
 #else
+    TEST_SYNC_POINT_CALLBACK("IsomorphicBatchWrite::send_rpc_request::status_only", &status_only);
     TEST_SYNC_POINT_CALLBACK("IsomorphicBatchWrite::send_rpc_request::request", &request);
     TEST_SYNC_POINT_CALLBACK("IsomorphicBatchWrite::send_rpc_request::status", &st);
     TEST_SYNC_POINT_CALLBACK("IsomorphicBatchWrite::send_rpc_request::response", &response);
 #endif
 
-    return st.ok() ? Status(response.status) : st;
+    if (!st.ok()) {
+        // A failed diagnostic lookup leaves the existing pipe error in the response.
+        return status_only ? Status::OK() : st;
+    }
+    st = Status(response.status);
+    if (st.ok() && !status_only) {
+        previous_label = response.__isset.label ? std::move(response.label) : std::string{};
+    }
+    return st;
 }
 
 Status IsomorphicBatchWrite::_wait_for_load_finish(StreamLoadContext* data_ctx) {

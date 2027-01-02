@@ -139,6 +139,21 @@ public class BatchWriteMgrTest extends BatchWriteTestBase {
     }
 
     @Test
+    public void testLoadFailureLookupWithUnknownLabel() {
+        StreamLoadKvParams params = new StreamLoadKvParams(Map.of(
+                HTTP_BATCH_WRITE_INTERVAL_MS, "100000", HTTP_BATCH_WRITE_PARALLEL, "4"));
+        long backendId = allNodes.get(0).getId();
+        String unknownLabel = "unknown_merge_commit_label";
+
+        assertEquals(TStatusCode.OK, batchWriteMgr.getLoadFailure(tableId4, params, backendId, unknownLabel).getStatus_code());
+        assertEquals(0, batchWriteMgr.numJobs());
+
+        assertTrue(batchWriteMgr.requestCoordinatorBackends(tableId4, params, UserIdentity.ROOT).isOk());
+        assertEquals(TStatusCode.OK, batchWriteMgr.getLoadFailure(tableId4, params, backendId, unknownLabel).getStatus_code());
+        assertEquals(1, batchWriteMgr.numJobs());
+    }
+
+    @Test
     public void testRequestLoadRejectsDebeziumOnNonPrimaryKeyTable() {
         StreamLoadKvParams params = new StreamLoadKvParams(new HashMap<>() {{
                 put(HTTP_FORMAT, "json");
