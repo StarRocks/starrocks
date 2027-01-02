@@ -57,6 +57,12 @@ public:
     StatusOr<jobject> create_boxed_decimal_array(int type, int scale, int num_rows, jobject null_buff,
                                                  jobject data_buff);
 
+    // Convert a string column to a ByteBuffer[] Java array, one read-only buffer per row. The bytes are copied to the
+    // Java heap, so the buffers do not depend on the column. If `is_const`, the buffers hold one value and every row
+    // gets a buffer of its own over it. `null_buff` may be null for a non-nullable column.
+    StatusOr<jobject> create_byte_buffer_array(int num_rows, bool is_const, jobject null_buff, jobject offset_buff,
+                                               jobject data_buff);
+
     // Materialize a STRUCT column on the Java side as `record_class[num_rows]`.
     // `record_class` is the formal java.lang.Class declared in the UDF method
     // signature; the FE analyzer guarantees its components match the SQL fields.
@@ -204,6 +210,7 @@ private:
     jfieldID _udf_type_desc_children;
     jmethodID _create_boxed_array;
     jmethodID _create_boxed_decimal_array;
+    jmethodID _create_byte_buffer_array;
     jmethodID _create_boxed_struct_array;
     jmethodID _write_result;
     jmethodID _get_decimal_boxed_result;

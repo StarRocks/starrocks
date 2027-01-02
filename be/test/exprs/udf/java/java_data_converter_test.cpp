@@ -238,6 +238,72 @@ TEST_F(DataConverterTest, convert_to_boxed_array) {
     }
 }
 
+// Pass a string column as ByteBuffers, then write the buffers back as the result of a UDF.
+TEST_F(DataConverterTest, convert_to_byte_buffer_array) {
+    auto& helper = JVMFunctionHelper::getInstance();
+    auto* env = JVMHelper::getInstance().getEnv();
+    jclass buffer_clazz = env->FindClass("java/nio/ByteBuffer");
+    LOCAL_REF_GUARD(buffer_clazz);
+    jmethodID is_read_only = env->GetMethodID(buffer_clazz, "isReadOnly", "()Z");
+
+    TypeDescriptor tdesc = TypeDescriptor::create_varchar_type(100);
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context({tdesc}, tdesc));
+    const std::vector<bool> byte_buffer_args = {true};
+
+    auto check = [&](const ColumnPtr& col) {
+        const int rows = col->size();
+        std::vector<jobject> res;
+        std::vector<const Column*> cols = {col.get()};
+        ASSERT_OK(JavaDataTypeConverter::convert_to_boxed_array(ctx.get(), cols.data(), 1, rows, &res, nullptr,
+                                                                &byte_buffer_args));
+        ASSERT_EQ(1, res.size());
+        jobject array = res[0];
+        LOCAL_REF_GUARD(array);
+        ASSERT_EQ(rows, env->GetArrayLength((jobjectArray)array));
+        for (int i = 0; i < rows; ++i) {
+            jobject row = env->GetObjectArrayElement((jobjectArray)array, i);
+            LOCAL_REF_GUARD(row);
+            ASSERT_EQ(col->is_null(i), row == nullptr);
+            if (row != nullptr) {
+                ASSERT_TRUE(env->IsInstanceOf(row, buffer_clazz));
+                ASSERT_TRUE(env->CallBooleanMethod(row, is_read_only));
+            }
+        }
+
+        auto out = ColumnHelper::create_column(tdesc, true);
+        out->resize(rows);
+        ASSERT_OK(helper.get_result_from_boxed_array(TYPE_VARCHAR, out.get(), array, rows, 0, 0, false));
+        down_cast<NullableColumn*>(out.get())->update_has_null();
+        for (int i = 0; i < rows; ++i) {
+            ASSERT_EQ(col->is_null(i), out->is_null(i)) << i;
+            if (!col->is_null(i)) {
+                ASSERT_EQ(col->get(i).get_slice(), out->get(i).get_slice()) << i;
+            }
+        }
+    };
+
+    auto nullable = ColumnHelper::create_column(tdesc, true);
+    nullable->append_datum(Datum(Slice("abc")));
+    nullable->append_nulls(1);
+    nullable->append_datum(Datum(Slice("")));
+    nullable->append_datum(Datum(Slice("\xe4\xb8\xad")));
+    check(std::move(nullable));
+
+    auto not_null = ColumnHelper::create_column(tdesc, false);
+    not_null->append_datum(Datum(Slice("x")));
+    not_null->append_datum(Datum(Slice("yz")));
+    check(std::move(not_null));
+
+    auto empty = ColumnHelper::create_column(tdesc, false);
+    empty->append_datum(Datum(Slice("")));
+    empty->append_datum(Datum(Slice("")));
+    check(std::move(empty));
+
+    auto value = ColumnHelper::create_column(tdesc, false);
+    value->append_datum(Datum(Slice("const")));
+    check(ConstColumn::create(std::move(value), 3));
+}
+
 TEST_F(DataConverterTest, append_jvalue) {
     {
         auto c1 = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);

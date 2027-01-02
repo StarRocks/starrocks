@@ -63,6 +63,7 @@ import java.lang.reflect.Parameter;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.RecordComponent;
 import java.net.URLClassLoader;
+import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.Permission;
 import java.util.Arrays;
@@ -429,7 +430,7 @@ public class CreateFunctionAnalyzer {
         if (!argsDef.isVariadic() && method.getReturnType().isPrimitive()) {
             mainClass.checkPrimitiveScalarUdfType(method, returnType.getType(), method.getReturnType(),
                     CreateFunctionStmt.RETURN_FIELD_NAME);
-        } else {
+        } else if (argsDef.isVariadic() || !isStringAsByteBuffer(returnType.getType(), method.getReturnType())) {
             mainClass.checkScalarReturnUdfType(method, returnType.getType());
         }
 
@@ -438,9 +439,17 @@ public class CreateFunctionAnalyzer {
             mainClass.checkVarargsScalarParameters(method, argsDef.getArgTypes());
         } else {
             for (int i = 0; i < method.getParameters().length; i++) {
-                mainClass.checkParamUdfType(method, argsDef.getArgTypes()[i], method.getParameters()[i]);
+                if (!isStringAsByteBuffer(argsDef.getArgTypes()[i], method.getParameters()[i].getType())) {
+                    mainClass.checkParamUdfType(method, argsDef.getArgTypes()[i], method.getParameters()[i]);
+                }
             }
         }
+    }
+
+    // A string argument or result of a scalar UDF that is not variadic can be a java.nio.ByteBuffer with its UTF-8
+    // bytes, instead of a String.
+    private static boolean isStringAsByteBuffer(Type type, Class<?> clazz) {
+        return ByteBuffer.class.equals(clazz) && (type.isVarchar() || type.isChar());
     }
 
     /**

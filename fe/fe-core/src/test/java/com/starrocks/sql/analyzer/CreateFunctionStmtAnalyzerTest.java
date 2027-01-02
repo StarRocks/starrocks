@@ -2325,6 +2325,87 @@ public class CreateFunctionStmtAnalyzerTest {
         }
     }
 
+    public static class ByteBufferEval {
+        public java.nio.ByteBuffer evaluate(java.nio.ByteBuffer a, String b) {
+            return a;
+        }
+    }
+
+    public static class ByteBufferVarargsEval {
+        public String evaluate(java.nio.ByteBuffer... values) {
+            return null;
+        }
+    }
+
+    @Test
+    public void testJavaByteBufferForString() {
+        try {
+            analyzeJavaUdf(ByteBufferEval.class, "string", "string, string", null);
+            analyzeJavaUdf(ByteBufferEval.class, "varchar(10)", "char(10), varchar(20)", null);
+
+            SemanticException e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(ByteBufferEval.class, "string", "int, string", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.Integer"), e.getMessage());
+            e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(ByteBufferEval.class, "int", "string, string", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.Integer"), e.getMessage());
+            // Varargs take String only.
+            e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(ByteBufferVarargsEval.class, "string", "string, ...", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.String"), e.getMessage());
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    public static class ByteBufferAgg {
+        public static class State {
+            public int serializeLength() {
+                return 0;
+            }
+        }
+
+        public State create() {
+            return new State();
+        }
+
+        public void destroy(State state) {
+        }
+
+        public void update(State state, java.nio.ByteBuffer a) {
+        }
+
+        public void serialize(State state, java.nio.ByteBuffer buff) {
+        }
+
+        public void merge(State state, java.nio.ByteBuffer buff) {
+        }
+
+        public String finalize(State state) {
+            return null;
+        }
+    }
+
+    public static class ByteBufferUdtf {
+        public String[] process(java.nio.ByteBuffer a) {
+            return null;
+        }
+    }
+
+    @Test
+    public void testJavaByteBufferInScalarFunctionOnly() {
+        try {
+            SemanticException e = assertThrows(SemanticException.class, () -> analyzeJavaUdafOrUdtf("AGGREGATE",
+                    ByteBufferAgg.class, ByteBufferAgg.State.class, "string", "string", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.String"), e.getMessage());
+            e = assertThrows(SemanticException.class, () -> analyzeJavaUdafOrUdtf("TABLE",
+                    ByteBufferUdtf.class, ByteBufferAgg.State.class, "string", "string", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.String"), e.getMessage());
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
     private CreateFunctionStmt createWasmStmt(String kind, String properties) {
         Config.enable_udf = true;
         String sql = "CREATE " + kind + " FUNCTION ABC.WASM_ADD_ONE(bigint) RETURNS bigint PROPERTIES (" + properties + ")";

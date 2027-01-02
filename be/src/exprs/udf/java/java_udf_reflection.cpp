@@ -397,6 +397,9 @@ Status JavaUdfClassAnalyzer::get_udaf_method_desc(const std::string& sign,
                 // clang-format on
             } else if (type == "java/lang/String") {
                 desc->emplace_back(JavaUdfMethodTypeDescriptor{TYPE_VARCHAR, true});
+            } else if (type == "java/nio/ByteBuffer") {
+                desc->emplace_back(
+                        JavaUdfMethodTypeDescriptor{TYPE_VARCHAR, true, /*is_array=*/false, /*is_byte_buffer=*/true});
             } else if (type == "java/util/List") {
                 desc->emplace_back(JavaUdfMethodTypeDescriptor{TYPE_ARRAY, true});
             } else if (type == "java/util/Map") {

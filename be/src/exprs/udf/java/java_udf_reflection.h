@@ -57,6 +57,8 @@ struct JavaUdfMethodTypeDescriptor {
     LogicalType type;
     bool is_box;
     bool is_array = false;
+    // A string passed as a java.nio.ByteBuffer instead of a java.lang.String.
+    bool is_byte_buffer = false;
 };
 
 struct JavaUdfMethodDescriptor {

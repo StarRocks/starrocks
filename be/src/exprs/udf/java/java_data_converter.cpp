@@ -146,8 +146,8 @@ private:
     JVMFunctionHelper& _helper;
 };
 
-Status JavaArrayConverter::do_visit(const BinaryColumn& column) {
-    size_t num_rows = column.size();
+// The sizes of a Java ByteBuffer are int.
+static Status check_binary_fits_java_buffer(const BinaryColumn& column) {
     const auto& column_offsets = column.get_offset();
     const size_t java_max_buffer_size = std::numeric_limits<int>::max();
     if (column_offsets.is_large() || column_offsets.back() > java_max_buffer_size ||
@@ -155,7 +155,14 @@ Status JavaArrayConverter::do_visit(const BinaryColumn& column) {
         column_offsets.size() > java_max_buffer_size / sizeof(uint32_t)) {
         return Status::NotSupported("Java UDF does not support BinaryColumn with large offsets or bytes");
     }
+    return Status::OK();
+}
 
+Status JavaArrayConverter::do_visit(const BinaryColumn& column) {
+    size_t num_rows = column.size();
+    RETURN_IF_ERROR(check_binary_fits_java_buffer(column));
+
+    const auto& column_offsets = column.get_offset();
     auto bytes = byte_buffer(column.get_immutable_bytes());
     auto offsets = column_offsets.visit_storage([&](const auto& offsets_buf) { return byte_buffer(offsets_buf); });
     const auto& method_map = _helper.method_map();
@@ -1606,9 +1613,34 @@ StatusOr<JavaUdfMethodTypeDescs> build_method_udf_type_descs(JNIEnv* env, jobjec
     return out;
 }
 
+static StatusOr<jobject> box_byte_buffer_column(JVMFunctionHelper& helper, const Column* column, int num_rows) {
+    const bool is_const = column->is_constant();
+    if (is_const) {
+        column = down_cast<const ConstColumn*>(column)->data_column_raw_ptr();
+    }
+    std::unique_ptr<DirectByteBuffer> nulls;
+    if (column->is_nullable()) {
+        const auto* nullable = down_cast<const NullableColumn*>(column);
+        const auto& null_data = nullable->immutable_null_column_data();
+        nulls = std::make_unique<DirectByteBuffer>((void*)null_data.data(), null_data.size());
+        column = nullable->data_column_raw_ptr();
+    }
+    const auto* binary = down_cast<const BinaryColumn*>(column);
+    RETURN_IF_ERROR(check_binary_fits_java_buffer(*binary));
+
+    const auto bytes = binary->get_immutable_bytes();
+    DirectByteBuffer bytes_buf((void*)bytes.data(), bytes.size());
+    auto offsets_buf = binary->get_offset().visit_storage([](const auto& offsets) {
+        return std::make_unique<DirectByteBuffer>((void*)offsets.data(), offsets.size() * sizeof(offsets[0]));
+    });
+    return helper.create_byte_buffer_array(num_rows, is_const, nulls != nullptr ? nulls->handle() : nullptr,
+                                           offsets_buf->handle(), bytes_buf.handle());
+}
+
 Status JavaDataTypeConverter::convert_to_boxed_array(FunctionContext* ctx, const Column** columns, int num_cols,
                                                      int num_rows, std::vector<jobject>* res,
-                                                     const std::vector<jobject>* arg_type_descs) {
+                                                     const std::vector<jobject>* arg_type_descs,
+                                                     const std::vector<bool>* byte_buffer_args) {
     auto& helper = JVMFunctionHelper::getInstance();
     JNIEnv* env = JVMHelper::getInstance().getEnv();
     for (int i = 0; i < num_cols; ++i) {
@@ -1620,6 +1652,9 @@ Status JavaDataTypeConverter::convert_to_boxed_array(FunctionContext* ctx, const
         if (columns[i]->only_null() ||
             (columns[i]->is_nullable() && down_cast<const NullableColumn*>(columns[i])->null_count() == num_rows)) {
             arg = JVMHelper::getInstance().create_array(num_rows);
+        } else if (byte_buffer_args != nullptr && i < byte_buffer_args->size() && (*byte_buffer_args)[i]) {
+            // Before the constant case: a ByteBuffer has a position, so the rows cannot share one object.
+            ASSIGN_OR_RETURN(arg, box_byte_buffer_column(helper, columns[i], num_rows));
         } else if (columns[i]->is_constant()) {
             auto* data_column = down_cast<const ConstColumn*>(columns[i])->data_column_raw_ptr();
             data_column->as_mutable_raw_ptr()->resize(1);

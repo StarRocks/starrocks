@@ -41,9 +41,13 @@ public:
     // for any signature that contains a STRUCT in any position. When the caller has
     // no STRUCT in any arg subtree, the slot may be null jobject and the boxer
     // falls back to JavaArrayConverter.
+    //
+    // `byte_buffer_args` optionally marks the string arguments to pass as java.nio.ByteBuffer
+    // instead of java.lang.String.
     static Status convert_to_boxed_array(FunctionContext* ctx, const Column** columns, int num_cols, int num_rows,
                                          std::vector<jobject>* res,
-                                         const std::vector<jobject>* arg_type_descs = nullptr);
+                                         const std::vector<jobject>* arg_type_descs = nullptr,
+                                         const std::vector<bool>* byte_buffer_args = nullptr);
 };
 
 // Build a com.starrocks.udf.UdfTypeDesc jobject mirroring the SQL TypeDescriptor,
