@@ -75,7 +75,7 @@ jobs:
     concurrency:
       group: BVI-${{ github.repository }}-origin-${{ github.event.number }}
       cancel-in-progress: false
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     continue-on-error: true
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -120,7 +120,7 @@ jobs:
       startsWith(github.base_ref, 'branch-') &&
       contains(github.event.pull_request.title, 'backport') &&
       !contains(github.head_ref, '-sync-pr-')
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     outputs:
       origins: ${{ steps.parse.outputs.origins }}
     steps:
@@ -152,7 +152,7 @@ jobs:
     concurrency:
       group: BVI-${{ github.repository }}-origin-${{ matrix.origin }}
       cancel-in-progress: false
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     continue-on-error: true
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -180,7 +180,7 @@ jobs:
     concurrency:
       group: BVI-${{ github.repository }}-tagcut-${{ github.ref_name }}
       cancel-in-progress: false
-    runs-on: [self-hosted, normal]
+    runs-on: [self-hosted, aws-normal]
     continue-on-error: true
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
