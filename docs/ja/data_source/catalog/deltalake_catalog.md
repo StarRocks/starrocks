@@ -16,10 +16,10 @@ Delta Lake クラスターでの SQL ワークロードを成功させるため�
 
 - 分散ファイルシステム (HDFS) または AWS S3、Microsoft Azure Storage、Google GCS、その他の S3 互換ストレージシステム（例: MinIO）などのオブジェクトストレージ
 
-- Hive メタストアや AWS Glue などのメタストア
+- Hive メタストア、AWS Glue、[Unity Catalog](#unity-catalog) などのメタストア
 
 :::note
-ストレージとして AWS S3 を選択した場合、メタストアとして HMS または AWS Glue を使用できます。他のストレージシステムを選択した場合、メタストアとして使用できるのは HMS のみです。
+ストレージとして AWS S3 を選択した場合、メタストアとして HMS、AWS Glue、または Unity Catalog を使用できます。他のストレージシステムを選択した場合、メタストアとして HMS または Unity Catalog を使用できます。
 :::
 
 ## 使用上の注意
@@ -165,6 +165,30 @@ Delta Lake データをクエリする前に、Hive メタストアノードの�
 | aws.glue.secret_key           | No       | AWS IAM ユーザーのシークレットキーです。IAM ユーザーベースの認証方法を使用して AWS Glue にアクセスする場合、このパラメータを指定する必要があります。 |
 
 AWS Glue にアクセスするための認証方法の選択方法と AWS IAM コンソールでのアクセス制御ポリシーの構成方法については、 [Authentication parameters for accessing AWS Glue](../../integrations/csp_auth/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-glue) を参照してください。
+
+##### Unity Catalog
+
+データソースのメタストアとして Unity Catalog を選択した場合、`MetastoreParams` を次のように構成します:
+
+```SQL
+"hive.metastore.type" = "unitycatalog",
+"uc.host" = "<unity_catalog_url>",
+"uc.token" = "<unity_catalog_access_token>",
+"uc.catalog.name" = "<unity_catalog_name>"
+```
+
+次の表は、`MetastoreParams` で構成する必要があるパラメータを説明しています。
+
+| パラメータ           | 必須 | 説明                                                  |
+| ------------------- | ---- | ----------------------------------------------------- |
+| hive.metastore.type | はい | Delta Lake クラスターで使用するメタストアのタイプ。値を `unitycatalog` に設定します。 |
+| uc.host             | はい | Databricks ワークスペースまたは Unity Catalog サーバーの URL。スキームを含めて指定します。例: `https://<unity_catalog_host>`。 |
+| uc.token            | はい | Unity Catalog の認証に使用するアクセストークン。StarRocks は `SHOW CREATE CATALOG` の出力でこの値をマスクします。 |
+| uc.catalog.name     | はい | クエリ対象のスキーマとテーブルを含む、Unity Catalog 内の catalog の名前。 |
+
+:::note
+`uc.token` は Unity Catalog からメタデータを読み取るためにのみ使用されます。StarRocks は Unity Catalog からストレージ認証情報を取得しないため、テーブルが保存されているストレージシステムに対して [StorageCredentialParams](#storagecredentialparams) も構成する必要があります。
+:::
 
 <DatabricksParams />
 
@@ -792,6 +816,26 @@ PROPERTIES
         "gcp.gcs.impersonation_service_account" = "<data_google_service_account_email>"    
     );
     ```
+
+#### メタストア: Unity Catalog
+
+メタストアとして Unity Catalog を使用する場合、Unity Catalog のパラメータとストレージシステムの認証情報の両方を構成する必要があります。次の例では、ストレージとして AWS S3 を使用し、IAM ユーザーベースのクレデンシャルを使用します:
+
+```SQL
+CREATE EXTERNAL CATALOG deltalake_catalog_unitycatalog
+PROPERTIES
+(
+    "type" = "deltalake",
+    "hive.metastore.type" = "unitycatalog",
+    "uc.host" = "https://<unity_catalog_host>",
+    "uc.token" = "<unity_catalog_access_token>",
+    "uc.catalog.name" = "<unity_catalog_name>",
+    "aws.s3.use_instance_profile" = "false",
+    "aws.s3.access_key" = "<iam_user_access_key>",
+    "aws.s3.secret_key" = "<iam_user_secret_key>",
+    "aws.s3.region" = "<aws_s3_region>"
+);
+```
 
 ## Delta Lake catalogs の表示
 

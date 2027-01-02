@@ -22,6 +22,7 @@ import com.starrocks.connector.iceberg.IcebergCatalogProperties;
 import com.starrocks.connector.iceberg.rest.OAuth2SecurityConfig;
 import com.starrocks.connector.odps.OdpsProperties;
 import com.starrocks.connector.share.credential.CloudConfigurationConstants;
+import com.starrocks.connector.uc.UnityCatalogMetastore;
 import com.starrocks.credential.azure.AzureStoragePath;
 import org.apache.iceberg.aws.AwsProperties;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
@@ -109,6 +110,9 @@ public class CredentialUtil {
 
             // iceberg jdbc catalog
             ICEBERG_PREFIX + IcebergCatalogProperties.ICEBERG_JDBC_PASSWORD,
+
+            // unity catalog
+            UnityCatalogMetastore.UC_TOKEN,
 
             // odps catalog
             OdpsProperties.ACCESS_ID,

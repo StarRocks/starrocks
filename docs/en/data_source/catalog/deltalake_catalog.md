@@ -16,10 +16,10 @@ To ensure successful SQL workloads on your Delta Lake cluster, your StarRocks cl
 
 - Distributed file system (HDFS) or object storage like AWS S3, Microsoft Azure Storage, Google GCS, or other S3-compatible storage system (for example, MinIO)
 
-- Metastore like Hive metastore or AWS Glue. From v4.2 onwards, you can also use a [filesystem metastore](#filesystem), which reads tables directly from a warehouse directory without a metastore service.
+- Metastore like Hive metastore, AWS Glue, or [Unity Catalog](#unity-catalog). From v4.2 onwards, you can also use a [filesystem metastore](#filesystem), which reads tables directly from a warehouse directory without a metastore service.
 
 :::note
-If you choose AWS S3 as storage, you can use HMS or AWS Glue as metastore. If you choose any other storage system, you can only use HMS as metastore. The filesystem metastore works with all supported storage systems.
+If you choose AWS S3 as storage, you can use HMS, AWS Glue, or Unity Catalog as metastore. If you choose any other storage system, you can use HMS or Unity Catalog as metastore. The filesystem metastore works with all supported storage systems.
 :::
 
 ## Usage notes
@@ -208,6 +208,30 @@ The following table describes the parameters you need to configure in `Metastore
 | aws.glue.secret_key           | No       | The secret key of your AWS IAM user. If you use the IAM user-based authentication method to access AWS Glue, you must specify this parameter. |
 
 For information about how to choose an authentication method for accessing AWS Glue and how to configure an access control policy in the AWS IAM Console, see [Authentication parameters for accessing AWS Glue](../../integrations/csp_auth/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-glue).
+
+##### Unity Catalog
+
+If you choose Unity Catalog as the metastore of your data source, configure `MetastoreParams` as follows:
+
+```SQL
+"hive.metastore.type" = "unitycatalog",
+"uc.host" = "<unity_catalog_url>",
+"uc.token" = "<unity_catalog_access_token>",
+"uc.catalog.name" = "<unity_catalog_name>"
+```
+
+The following table describes the parameters you need to configure in `MetastoreParams`.
+
+| Parameter           | Required | Description                                                  |
+| ------------------- | -------- | ------------------------------------------------------------ |
+| hive.metastore.type | Yes      | The type of metastore that you use for your Delta Lake cluster. Set the value to `unitycatalog`. |
+| uc.host             | Yes      | The URL of your Databricks workspace or Unity Catalog server, including the scheme. Example: `https://<unity_catalog_host>`. |
+| uc.token            | Yes      | The access token that is used to authenticate with Unity Catalog. StarRocks masks this value in the output of `SHOW CREATE CATALOG`. |
+| uc.catalog.name     | Yes      | The name of the catalog in Unity Catalog that contains the schemas and tables you want to query. |
+
+:::note
+`uc.token` is used only to read metadata from Unity Catalog. StarRocks does not obtain storage credentials from Unity Catalog, so you must also configure [StorageCredentialParams](#storagecredentialparams) for the storage system in which your tables are stored.
+:::
 
 #### StorageCredentialParams
 
@@ -833,6 +857,26 @@ PROPERTIES
         "gcp.gcs.impersonation_service_account" = "<data_google_service_account_email>"    
     );
     ```
+
+#### Metastore: Unity Catalog
+
+If you use Unity Catalog as metastore, you must configure both the Unity Catalog parameters and the credentials of your storage system. The following example uses AWS S3 as storage with IAM user-based credential:
+
+```SQL
+CREATE EXTERNAL CATALOG deltalake_catalog_unitycatalog
+PROPERTIES
+(
+    "type" = "deltalake",
+    "hive.metastore.type" = "unitycatalog",
+    "uc.host" = "https://<unity_catalog_host>",
+    "uc.token" = "<unity_catalog_access_token>",
+    "uc.catalog.name" = "<unity_catalog_name>",
+    "aws.s3.use_instance_profile" = "false",
+    "aws.s3.access_key" = "<iam_user_access_key>",
+    "aws.s3.secret_key" = "<iam_user_secret_key>",
+    "aws.s3.region" = "<aws_s3_region>"
+);
+```
 
 ## View Delta Lake catalogs
 
