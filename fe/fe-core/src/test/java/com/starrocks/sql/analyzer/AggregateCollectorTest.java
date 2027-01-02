@@ -15,7 +15,9 @@
 package com.starrocks.sql.analyzer;
 
 import com.starrocks.catalog.AggregateFunction;
+import com.starrocks.catalog.FunctionName;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.ScalarFunction;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.SlotId;
 import com.starrocks.sql.ast.FunctionRef;
@@ -36,7 +38,9 @@ import com.starrocks.sql.ast.expression.LargeStringLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -46,6 +50,7 @@ import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class AggregateCollectorTest {
     private static final AggregateFunction SUM = AggregateFunction.createBuiltin(FunctionSet.SUM,
@@ -54,6 +59,9 @@ public class AggregateCollectorTest {
             List.of(IntegerType.BIGINT), IntegerType.BIGINT, IntegerType.BIGINT, true, true, false);
     private static final AggregateFunction COUNT = AggregateFunction.createBuiltin(FunctionSet.COUNT,
             List.of(IntegerType.BIGINT), IntegerType.BIGINT, IntegerType.BIGINT, false, true, true);
+    // An analyzed call has its function: the collector asks every call it visits whether it is an aggregate.
+    private static final ScalarFunction GET_JSON_DOUBLE = new ScalarFunction(new FunctionName("get_json_double"),
+            List.of(VarcharType.VARCHAR, VarcharType.VARCHAR), FloatType.DOUBLE, false);
 
     // equalsIgnoreCase matches dotless i and final sigma unlike toLowerCase, and the Kelvin sign unlike toUpperCase.
     private static final String DOTLESS_I = String.valueOf((char) 0x0131);
@@ -127,11 +135,19 @@ public class AggregateCollectorTest {
         List<FunctionCallExpr> expected = new ArrayList<>();
         TreeNode.collect(expressions, ExprUtils.isAggregatePredicate(), expected);
         List<FunctionCallExpr> actual = AggregateCollector.collect(expressions);
+        assertSameCalls(expected, actual);
+        // Index every bucket by hash from its first, second or third call on too, so each case checks that lookup.
+        for (int indexFrom = 0; indexFrom <= 2; indexFrom++) {
+            assertSameCalls(expected, AggregateCollector.collect(expressions, indexFrom));
+        }
+        return actual;
+    }
+
+    private static void assertSameCalls(List<FunctionCallExpr> expected, List<FunctionCallExpr> actual) {
         assertEquals(expected.size(), actual.size(), () -> "expected " + expected + " but got " + actual);
         for (int i = 0; i < expected.size(); i++) {
             assertSame(expected.get(i), actual.get(i), "aggregate #" + i);
         }
-        return actual;
     }
 
     @Test
@@ -237,6 +253,37 @@ public class AggregateCollectorTest {
                 aggregate(FunctionSet.COUNT, true, column("a"), new LargeIntLiteral("1")),
                 aggregate(FunctionSet.COUNT, true, column("A"), new IntLiteral(1))));
         assertEquals(4, collected.size());
+    }
+
+    @Test
+    public void testWideCallsOverExpressionsAreCollectedInLinearTime() {
+        // The aggregates of a wide INSERT take get_json_double(c.COUNTERS, '$.<key>'), so all the calls of
+        // one function share a bucket, and its hash index keeps them from being compared pairwise. 20,000 calls, then
+        // each of them again: comparing pairwise within the buckets makes about 130 million equals calls here.
+        int count = 20_000;
+        String[] functions = {FunctionSet.SUM, FunctionSet.MAX, FunctionSet.COUNT};
+        List<Expr> expressions = new ArrayList<>();
+        for (int round = 0; round < 2; round++) {
+            for (int i = 0; i < count; i++) {
+                FunctionCallExpr counter = new FunctionCallExpr("get_json_double",
+                        List.of(column("COUNTERS"), new StringLiteral("$.k" + i)));
+                counter.setFn(GET_JSON_DOUBLE);
+                expressions.add(aggregate(functions[i % functions.length], false, counter));
+            }
+        }
+        long start = System.nanoTime();
+        List<FunctionCallExpr> collected = AggregateCollector.collect(expressions);
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        assertEquals(count, collected.size());
+        for (int i = 0; i < count; i++) {
+            assertSame(expressions.get(i), collected.get(i), "aggregate #" + i);
+        }
+        assertTrue(elapsedMs < 10_000, "collecting took " + elapsedMs + " ms");
+
+        // The same as TreeNode.collect on a size it can still do quickly.
+        List<Expr> fewer = new ArrayList<>(expressions.subList(0, 1_000));
+        fewer.addAll(expressions.subList(count, count + 1_000));
+        assertSameAsTreeNodeCollect(fewer);
     }
 
     @Test

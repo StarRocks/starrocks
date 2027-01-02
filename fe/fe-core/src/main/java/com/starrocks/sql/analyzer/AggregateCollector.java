@@ -31,18 +31,27 @@ import java.util.Map;
  * name, the same number of arguments and, for each argument that is a plain {@link SlotRef} without a descriptor, the
  * same column name up to case. Other arguments do not narrow the bucket, because some of them equal an argument of
  * another class (literals) or of another name (a SlotRef subclass). Two slots with descriptors are equal by slot id
- * whatever their names, so once one shows up every call is bucketed by function name alone.
+ * whatever their names, so once one shows up every call is bucketed by function name alone. A bucket that grows, such
+ * as the one of SUM(get_json_double(c.COUNTERS, '$.k1')) ... SUM(get_json_double(c.COUNTERS, '$.k6000')), is
+ * indexed by a hash consistent with equals, see {@link ExprEqualsIndex}.
  */
 final class AggregateCollector {
     private final List<FunctionCallExpr> aggregates = new ArrayList<>();
-    private final Map<String, List<FunctionCallExpr>> buckets = new HashMap<>();
+    private final Map<String, ExprEqualsIndex> buckets = new HashMap<>();
+    private final int indexFrom;
     private boolean bucketByNameOnly = false;
 
-    private AggregateCollector() {
+    private AggregateCollector(int indexFrom) {
+        this.indexFrom = indexFrom;
     }
 
     static List<FunctionCallExpr> collect(List<Expr> expressions) {
-        AggregateCollector collector = new AggregateCollector();
+        return collect(expressions, ExprEqualsIndex.INDEX_FROM);
+    }
+
+    // indexFrom: how many calls a bucket holds before it is indexed by hash; tests use small values.
+    static List<FunctionCallExpr> collect(List<Expr> expressions, int indexFrom) {
+        AggregateCollector collector = new AggregateCollector(indexFrom);
         expressions.forEach(collector::visit);
         return collector.aggregates;
     }
@@ -53,9 +62,7 @@ final class AggregateCollector {
             if (!bucketByNameOnly && hasSlotWithDescriptor(call)) {
                 rebucketByNameOnly();
             }
-            List<FunctionCallExpr> bucket = buckets.computeIfAbsent(bucketKey(call), k -> new ArrayList<>());
-            if (!bucket.contains(call)) {
-                bucket.add(call);
+            if (bucket(call).addIfAbsent(call)) {
                 aggregates.add(call);
                 return;
             }
@@ -65,11 +72,15 @@ final class AggregateCollector {
         }
     }
 
+    private ExprEqualsIndex bucket(FunctionCallExpr call) {
+        return buckets.computeIfAbsent(bucketKey(call), k -> new ExprEqualsIndex(indexFrom));
+    }
+
     private void rebucketByNameOnly() {
         bucketByNameOnly = true;
         buckets.clear();
         for (FunctionCallExpr collected : aggregates) {
-            buckets.computeIfAbsent(bucketKey(collected), k -> new ArrayList<>()).add(collected);
+            bucket(collected).add(collected);
         }
     }
 

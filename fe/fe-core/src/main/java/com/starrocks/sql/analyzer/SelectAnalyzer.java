@@ -204,10 +204,10 @@ public class SelectAnalyzer {
              * Prohibit the use of aggregate sorting for non-aggregated query,
              * To prevent the generation of incorrect data during non-scalar aggregation (at least 1 row in no-scalar agg)
              * eg. select 1 from t0 order by sum(v)
+             * Only whether the output has an aggregate matters, so it is not collected.
              */
-            List<FunctionCallExpr> aggregationsInOutput = AggregateCollector.collect(sourceExpressions);
-            if (!AnalyzerUtils.isAggregate(aggregationsInOutput, groupByExpressions) &&
-                    !aggregationsInOrderBy.isEmpty()) {
+            boolean outputHasAggregate = TreeNode.contains(sourceExpressions, ExprUtils.isAggregatePredicate());
+            if (!outputHasAggregate && groupByExpressions.isEmpty() && !aggregationsInOrderBy.isEmpty()) {
                 throw new SemanticException(
                         "ORDER BY contains aggregate function and applies to the result of a non-aggregated query");
             }
