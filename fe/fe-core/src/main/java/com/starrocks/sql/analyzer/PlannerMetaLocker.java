@@ -272,7 +272,7 @@ public class PlannerMetaLocker implements AutoCloseable {
         // The analyzer looks a dict_mapping dictionary up by name again, under the lock: a table dropped and
         // recreated, or first created, under that name between the walk and this lock would be read without it.
         for (WalkedDict walked : walkedDicts) {
-            Pair<Database, Table> current = resolveTable(session, walked.name());
+            Pair<Database, Table> current = resolvePermanentTable(session, walked.name());
             if ((current == null ? null : current.second) != walked.table()) {
                 unlock();
                 throw new StarRocksPlannerException(String.format("Dictionary table %s was changed while the "
@@ -549,7 +549,8 @@ public class PlannerMetaLocker implements AutoCloseable {
         return new TableName(catalogName, dbName, tbName);
     }
 
-    private static Pair<Database, Table> resolveTable(ConnectContext session, TableName tableName) {
+    private static Pair<Database, Table> resolveTable(ConnectContext session, TableName tableName,
+                                                       boolean checkTempTable) {
         MetadataMgr metadataMgr = GlobalStateMgr.getCurrentState().getMetadataMgr();
 
         TableName qualified = qualify(session, tableName);
@@ -578,7 +579,11 @@ public class PlannerMetaLocker implements AutoCloseable {
             return null;
         }
 
-        Table table = metadataMgr.getTable(session, catalogName, dbName, tbName);
+        Table table = checkTempTable
+                ? metadataMgr.getTemporaryTable(session.getSessionId(), catalogName, db.getId(), tbName) : null;
+        if (table == null) {
+            table = metadataMgr.getTable(session, catalogName, dbName, tbName);
+        }
         if (table == null) {
             return null;
         }
@@ -593,6 +598,15 @@ public class PlannerMetaLocker implements AutoCloseable {
         }
 
         return new Pair<>(db, table);
+    }
+
+    private static Pair<Database, Table> resolveTable(ConnectContext session, TableName tableName) {
+        return resolveTable(session, tableName, true);
+    }
+
+    // Dictionary expressions and ALTER VIEW/MV targets use permanent-table lookup in the analyzer.
+    private static Pair<Database, Table> resolvePermanentTable(ConnectContext session, TableName tableName) {
+        return resolveTable(session, tableName, false);
     }
 
     /**
@@ -793,7 +807,7 @@ public class PlannerMetaLocker implements AutoCloseable {
 
         @Override
         public Void visitAlterViewStatement(AlterViewStmt statement, Void context) {
-            Pair<Database, Table> dbAndTable = resolveTable(session, 
+            Pair<Database, Table> dbAndTable = resolvePermanentTable(session,
                     com.starrocks.catalog.TableName.fromTableRef(statement.getTableRef()));
             put(dbAndTable);
             return super.visitAlterViewStatement(statement, context);
@@ -801,7 +815,7 @@ public class PlannerMetaLocker implements AutoCloseable {
 
         @Override
         public Void visitAlterMaterializedViewStatement(AlterMaterializedViewStmt statement, Void context) {
-            Pair<Database, Table> dbAndTable = resolveTable(session, 
+            Pair<Database, Table> dbAndTable = resolvePermanentTable(session,
                     com.starrocks.catalog.TableName.fromTableRef(statement.getMvTableRef()));
             put(dbAndTable);
             return super.visitAlterMaterializedViewStatement(statement, context);
@@ -1113,7 +1127,7 @@ public class PlannerMetaLocker implements AutoCloseable {
                     name = new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, parts[0], parts[1]);
                 }
                 if (name != null) {
-                    Pair<Database, Table> dict = resolveTable(session, name);
+                    Pair<Database, Table> dict = resolvePermanentTable(session, name);
                     put(dict, false);
                     walkedDicts.add(new WalkedDict(name, dict == null ? null : dict.second));
                 }
