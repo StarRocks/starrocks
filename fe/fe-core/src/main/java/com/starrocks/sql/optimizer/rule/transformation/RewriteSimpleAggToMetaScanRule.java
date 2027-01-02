@@ -129,20 +129,13 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
                 aggFuncName = aggCall.getFnName();
                 metaColumnName = aggFuncName + "_" + usedColumn.getName();
             } else {
+                // The number of rows answers count(*), and also count(column), which check() only allows on a
+                // NOT NULL column. "rows" does not depend on the column it is collected with, so any column will do;
+                // "count" would skip the NULLs of that column. After a tablet split of a range distribution table,
+                // "rows" is also the only one limited to the rows each tablet owns.
                 usedColumn = scanOperator.getOutputColumns().get(0);
-                // for count, distinguish between count(*) and count(column)
-                // After a tablet split of a range distribution table, only "rows" is limited to the rows each tablet
-                // owns. It also answers count(column), which check() only allows on a NOT NULL column.
-                if (aggCall.getUsedColumns().isEmpty()
-                        || ((OlapTable) scanOperator.getTable()).isRangeDistribution()) {
-                    // count(*) - should count all rows including NULLs, use "rows" as field name
-                    aggFuncName = "rows";
-                    metaColumnName = "rows_" + usedColumn.getName();
-                } else {
-                    // count(column) - should count non-NULL values, use "count" as field name
-                    aggFuncName = "count";
-                    metaColumnName = "count_" + usedColumn.getName();
-                }
+                aggFuncName = "rows";
+                metaColumnName = "rows_" + usedColumn.getName();
             }
             Type columnType = aggCall.getType();
 
