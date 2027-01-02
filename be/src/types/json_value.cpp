@@ -23,6 +23,7 @@
 #include "base/statusor.h"
 #include "base/types/int128.h"
 #include "common/config_json_flat_fwd.h"
+#include "types/json_parser.h"
 #include "types/json_value_converter.h"
 #include "velocypack/ValueType.h"
 #include "velocypack/vpack.h"
@@ -135,6 +136,40 @@ StatusOr<JsonValue> JsonValue::parse_json_or_string(const Slice& src) {
         return fromVPackException(e);
     }
     return Status::OK();
+}
+
+JsonParser::JsonParser()
+        : _options(JsonValue::parse_options_from_config()), _builder(&_options), _parser(_builder, &_options) {}
+
+StatusOr<JsonValue> JsonParser::parse_json_or_string(const Slice& src) {
+    if (src.size > kJSONLengthLimit) {
+        return Status::NotSupported("JSON string exceed maximum length 16MB");
+    }
+    try {
+        if (src.empty()) {
+            return JsonValue(emptyStringJsonSlice());
+        }
+        // Check the first character for its type
+        auto end = src.get_data() + src.get_size();
+        auto iter = std::find_if_not(src.get_data(), end, std::iswspace);
+        JsonValue res;
+        if (iter != end && is_json_start_char(*iter)) {
+            // Parse it as an object or array. Invalid JSON is common in dirty data, so use the parser's
+            // error-code API: reporting it by throwing costs a full C++ unwind per row and serializes all
+            // threads on the unwinder lock. tryParse clears the builder first, also after a failed parse.
+            if (!_parser.tryParse(src.get_data(), src.get_size())) {
+                return fromVPackException(_parser.error());
+            }
+        } else {
+            // Consider it as a sub-type string
+            _builder.clear();
+            _builder.add(vpack::ValuePair(src.get_data(), src.get_size(), vpack::ValueType::String));
+        }
+        res.assign(_builder);
+        return res;
+    } catch (const vpack::Exception& e) {
+        return fromVPackException(e);
+    }
 }
 
 StatusOr<JsonValue> JsonValue::parse_json_text(const Slice& src) {
