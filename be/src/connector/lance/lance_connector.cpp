@@ -14,9 +14,14 @@
 
 #include "connector/lance/lance_connector.h"
 
+#include <cmath>
+#include <limits>
+#include <optional>
+
 #include "base/testutil/sync_point.h"
 #include "connector/lance/lance_native_reader.h"
 #include "exprs/chunk_predicate_evaluator.h"
+#include "gutil/endian.h"
 #include "runtime/descriptors_ext.h"
 #include "runtime/runtime_state.h"
 
@@ -55,14 +60,54 @@ Status LanceDataSource::open(RuntimeState* state) {
     }
 
     // The dataset URI lives on TLanceTable in the table descriptor (the per-split
-    // payload only carries fragment metadata); read it from LanceTableDescriptor.
+    // payload only carries a fragment ID or segment UUID); read it from LanceTableDescriptor.
     const auto* lance_table = dynamic_cast<const LanceTableDescriptor*>(_tuple_desc->table_desc());
     if (lance_table == nullptr) {
         return Status::InternalError("Failed to resolve LanceTableDescriptor for Lance scan");
     }
 
-    if (_scan_range.__isset.lance_split_info && !_scan_range.lance_split_info.empty()) {
-        return Status::NotSupported("Lance fragment splits are not supported yet");
+    // Only an absent split denotes a whole-dataset scan. Never widen a malformed range.
+    std::optional<uint64_t> fragment_id;
+    std::optional<LanceAnnSearch> ann;
+    if (hdfs_scan_node.__isset.lance_ann_query) {
+        const auto& request = hdfs_scan_node.lance_ann_query;
+        if (lance_table->lance_dataset_version() <= 0 || !_scan_range.__isset.lance_split_info ||
+            _scan_range.lance_split_info.size() != 36 || request.vector_column.empty() || request.candidate_k <= 0 ||
+            request.query_vector.empty() || request.query_vector.size() > 4096) {
+            return Status::InvalidArgument("Invalid Lance ANN query or segment range");
+        }
+        ann.emplace();
+        ann->column = request.vector_column;
+        ann->metric = request.metric;
+        ann->segment = _scan_range.lance_split_info;
+        ann->k = request.candidate_k;
+        if ((request.__isset.nprobes && request.nprobes <= 0) ||
+            (request.__isset.refine_factor &&
+             (request.refine_factor <= 0 || request.refine_factor > std::numeric_limits<int32_t>::max() / ann->k))) {
+            return Status::InvalidArgument("Invalid Lance ANN search options");
+        }
+        if (request.__isset.nprobes) ann->nprobes = request.nprobes;
+        if (request.__isset.refine_factor) ann->refine_factor = request.refine_factor;
+        ann->values.reserve(request.query_vector.size());
+        for (double value : request.query_vector) {
+            if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
+                return Status::InvalidArgument("Invalid Lance ANN vector element");
+            }
+            ann->values.push_back(static_cast<float>(value));
+        }
+    } else if (_scan_range.__isset.lance_split_info) {
+        const auto& split = _scan_range.lance_split_info;
+        // LanceScanNode writes one nonnegative Java long in network byte order.
+        if (split.size() != sizeof(uint64_t)) {
+            return Status::InvalidArgument("Invalid Lance fragment split length");
+        }
+        fragment_id = BigEndian::Load64(split.data());
+        if (*fragment_id > std::numeric_limits<int64_t>::max()) {
+            return Status::InvalidArgument("Invalid Lance fragment ID");
+        }
+        if (lance_table->lance_dataset_version() <= 0) {
+            return Status::InvalidArgument("Lance fragment scan requires a pinned dataset version");
+        }
     }
     TCloudConfiguration cloud;
     cloud.__set_cloud_type(TCloudType::DEFAULT);
@@ -73,8 +118,8 @@ Status LanceDataSource::open(RuntimeState* state) {
     }
     _scanner = std::make_unique<LanceNativeReader>();
     TEST_SYNC_POINT_CALLBACK("LanceDataSource::open:scanner", &_scanner);
-    RETURN_IF_ERROR(_scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud));
-    return Status::OK();
+    return _scanner->open(state, _tuple_desc, std::string(lance_table->lance_dataset_uri()), cloud, fragment_id,
+                          ann ? &*ann : nullptr);
 }
 
 void LanceDataSource::close(RuntimeState* state) {

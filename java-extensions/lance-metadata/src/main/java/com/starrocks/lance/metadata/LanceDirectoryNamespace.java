@@ -18,15 +18,21 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.lance.Dataset;
 import org.lance.ReadOptions;
+import org.lance.index.Index;
 import org.lance.namespace.DirectoryNamespace;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
+import org.lance.schema.LanceField;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -69,9 +75,57 @@ public final class LanceDirectoryNamespace {
                     .readOptions(new ReadOptions.Builder().setStorageOptions(storage).build()).build()) {
                 // Namespace JSON types omit details such as decimal precision. Read the persisted schema instead.
                 // getLanceSchema does not allocate Arrow C Data buffers in the FE.
-                return JSON.writeValueAsString(Map.of("location", response.getLocation(), "version", dataset.version(), "schema",
-                        JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson())));
+                // Read IDs from the same manifest as the schema, without opening fragment files.
+                // The SDK exposes unsigned fragment IDs in a Java int array.
+                long[] fragmentIds = Arrays.stream(dataset.getFragmentStatistics().getIds())
+                        .mapToLong(Integer::toUnsignedLong).toArray();
+                return JSON.writeValueAsString(Map.of("location", response.getLocation(), "version", dataset.version(),
+                        "schema", JSON.readTree(dataset.getLanceSchema().asArrowSchema().toJson()),
+                        "fragmentIds", fragmentIds));
             }
+        }
+    }
+
+    // Keep index IO off the normal schema lookup path. Do not export the SDK details blob or file URIs.
+    public static String listIndexes(String uri, String options, String version) throws Exception {
+        long snapshot = Long.parseLong(version);
+        if (snapshot <= 0) {
+            throw new IllegalArgumentException("Index discovery requires a positive Lance version");
+        }
+        Map<String, String> storage = JSON.readValue(options, new TypeReference<Map<String, String>>() {});
+        ReadOptions read = new ReadOptions.Builder().setStorageOptions(storage).setVersion(snapshot).build();
+        try (Dataset dataset = Dataset.open().uri(uri).readOptions(read).build()) {
+            Map<Integer, String> names = new HashMap<>();
+            collectFields(dataset.getLanceSchema().fields(), "", names);
+            List<Map<String, Object>> indexes = new ArrayList<>();
+            for (var index : dataset.describeIndices()) {
+                if ("__lance_frag_reuse".equals(index.getName()) || "__lance_mem_wal".equals(index.getName())) {
+                    continue;
+                }
+                List<String> columns = index.getFieldIds().stream()
+                        .map(id -> names.getOrDefault(id, "<field_id:" + id + ">")).toList();
+                List<Map<String, Object>> segments = new ArrayList<>();
+                for (Index segment : index.getSegments()) {
+                    List<Long> ids = segment.fragments().orElse(List.of()).stream().map(Integer::toUnsignedLong).toList();
+                    segments.add(Map.of("uuid", segment.uuid().toString(), "fragmentIds", ids));
+                }
+                String details = index.getDetailsJson();
+                String metric = details == null || details.isBlank() ? "" :
+                        JSON.readTree(details).path("metric_type").asText("").toUpperCase(Locale.ROOT);
+                String type = index.getIndexType() == null ? "UNKNOWN" : index.getIndexType().toUpperCase(Locale.ROOT);
+                indexes.add(Map.of("name", index.getName(), "columns", columns, "type", type,
+                        "metric", metric, "segments", segments));
+            }
+            indexes.sort(Comparator.comparing(index -> (String) index.get("name")));
+            return JSON.writeValueAsString(indexes);
+        }
+    }
+
+    private static void collectFields(List<LanceField> fields, String prefix, Map<Integer, String> names) {
+        for (LanceField field : fields) {
+            String path = prefix + field.getName();
+            names.put(field.getId(), path);
+            collectFields(field.getChildren(), path + ".", names);
         }
     }
 

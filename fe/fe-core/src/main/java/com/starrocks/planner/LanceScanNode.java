@@ -15,7 +15,9 @@
 package com.starrocks.planner;
 
 import com.google.common.base.MoreObjects;
+import com.google.common.primitives.Longs;
 import com.starrocks.catalog.LanceTable;
+import com.starrocks.connector.lance.LanceAnnQuery;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.plan.HDFSScanNodePredicates;
 import com.starrocks.thrift.TConnectorScanNode;
@@ -33,6 +35,7 @@ import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -42,6 +45,7 @@ public class LanceScanNode extends ScanNode {
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
     private final List<TScanRangeLocations> scanRangeLocationsList = new ArrayList<>();
     private boolean incrementalRangeConsumed;
+    private LanceAnnQuery annQuery;
 
     public LanceScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName) {
         super(id, desc, planNodeName);
@@ -82,17 +86,39 @@ public class LanceScanNode extends ScanNode {
     }
 
     public void setupScanRangeLocations() {
+        setupScanRangeLocations(null);
+    }
+
+    public void setupScanRangeLocations(LanceAnnQuery query) {
         incrementalRangeConsumed = false;
         scanRangeLocationsList.clear();
-        // Worker discovery belongs to scheduling, after query queue admission.
+        annQuery = query;
+        if (annQuery != null) {
+            // Keep the query vector on the scan node. Each range carries only its own segment UUID.
+            for (String segment : annQuery.segments()) {
+                addScanRange(segment.getBytes(StandardCharsets.US_ASCII));
+            }
+            return;
+        }
+        // Only a legacy metadata extension can omit the fragment list. A known empty snapshot
+        // has no ranges. All ranges share the version and URI in the table descriptor.
+        if (!lanceTable.hasFragmentMetadata()) {
+            addScanRange(null);
+            return;
+        }
+        for (long fragmentId : lanceTable.getFragmentIds()) {
+            addScanRange(Longs.toByteArray(fragmentId));
+        }
+    }
 
+    private void addScanRange(byte[] split) {
         TScanRangeLocations scanRangeLocations = new TScanRangeLocations();
-
         THdfsScanRange hdfsScanRange = new THdfsScanRange();
         hdfsScanRange.setFull_path(lanceTable.getUri());
-        // The reader takes its dataset URI from TLanceTable; full_path identifies the range to the scheduler.
-        // A single range scans the entire dataset, including every fragment.
-        // Leave split_info unset until fragment enumeration and reader splitting are implemented.
+        if (split != null) {
+            // Older Lance readers reject nonempty split metadata instead of reading the whole table.
+            hdfsScanRange.setLance_split_info(split);
+        }
         // A nonzero sentinel makes pre-Lance BEs reach Hive's table-type validation
         // and fail explicitly instead of treating this dataset as an empty file.
         // The Lance reader does not use these byte lengths.
@@ -115,6 +141,13 @@ public class LanceScanNode extends ScanNode {
         StringBuilder output = new StringBuilder();
 
         output.append(prefix).append("TABLE: ").append(lanceTable.getName()).append("\n");
+        if (annQuery != null) {
+            output.append(prefix).append("Lance ANN: ").append(annQuery.metric())
+                    .append(", segments=").append(annQuery.segments().size())
+                    .append(", candidates per segment=").append(annQuery.k()).append("\n");
+        } else if (lanceTable.hasFragmentMetadata()) {
+            output.append(prefix).append("Lance fragments: ").append(lanceTable.getFragmentIds().size()).append("\n");
+        }
 
         if (null != sortColumn) {
             output.append(prefix).append("SORT COLUMN: ").append(sortColumn).append("\n");
@@ -164,6 +197,9 @@ public class LanceScanNode extends ScanNode {
     protected void toThrift(TPlanNode msg) {
         msg.node_type = TPlanNodeType.HDFS_SCAN_NODE;
         THdfsScanNode tHdfsScanNode = new THdfsScanNode();
+        if (annQuery != null) {
+            tHdfsScanNode.setLance_ann_query(annQuery.toThrift());
+        }
         tHdfsScanNode.setTuple_id(desc.getId().asInt());
         msg.hdfs_scan_node = tHdfsScanNode;
 
