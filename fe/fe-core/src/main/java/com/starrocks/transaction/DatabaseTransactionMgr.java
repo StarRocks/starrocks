@@ -2461,13 +2461,17 @@ public class DatabaseTransactionMgr {
         }
     }
 
-    public List<Pair<Long, Long>> getTransactionIdByCoordinateBe(String coordinateHost, int limit) {
+    // A transaction records the ip of its coordinator backend, but the backend may be registered by FQDN, so match by
+    // backend id. A transaction without the id (replayed from the edit log) can only be matched by host.
+    public List<Pair<Long, Long>> getTransactionIdByCoordinateBe(long backendId, String coordinateHost, int limit) {
         ArrayList<Pair<Long, Long>> txnInfos = new ArrayList<>();
         readLock();
         try {
             idToRunningTransactionState.values().stream()
-                    .filter(t -> (t.getCoordinator().sourceType == TransactionState.TxnSourceType.BE
-                            && t.getCoordinator().ip.equals(coordinateHost)))
+                    .filter(t -> t.getCoordinator().sourceType == TransactionState.TxnSourceType.BE
+                            && (t.getCoordinator().getBackendId() > 0
+                            ? t.getCoordinator().getBackendId() == backendId
+                            : t.getCoordinator().ip.equals(coordinateHost)))
                     .limit(limit)
                     .forEach(t -> txnInfos.add(new Pair<>(t.getDbId(), t.getTransactionId())));
         } finally {

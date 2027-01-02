@@ -276,7 +276,7 @@ public class HeartbeatMgr extends LeaderDaemon {
                                 new TNetworkAddress(computeNode.getHost(), computeNode.getBePort()));
                         if (!isReplay && !computeNode.isAlive()) {
                             GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                                    .abortTxnWhenCoordinateBeDown(computeNode.getHost(), 100);
+                                    .abortTxnWhenCoordinateBeDown(computeNode.getId(), computeNode.getHost(), 100);
                         }
                     } else {
                         if (!isReplay) {

@@ -1480,10 +1480,10 @@ public class GlobalTransactionMgr implements MemoryTrackable {
         }
     }
 
-    public List<Pair<Long, Long>> getTransactionIdByCoordinateBe(String coordinateHost, int limit) {
+    public List<Pair<Long, Long>> getTransactionIdByCoordinateBe(long backendId, String coordinateHost, int limit) {
         ArrayList<Pair<Long, Long>> txnInfos = new ArrayList<>();
         for (DatabaseTransactionMgr databaseTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
-            txnInfos.addAll(databaseTransactionMgr.getTransactionIdByCoordinateBe(coordinateHost, limit));
+            txnInfos.addAll(databaseTransactionMgr.getTransactionIdByCoordinateBe(backendId, coordinateHost, limit));
             if (txnInfos.size() > limit) {
                 break;
             }
@@ -1503,8 +1503,9 @@ public class GlobalTransactionMgr implements MemoryTrackable {
      * If a Coordinate BE is down when running txn, the txn will remain in FE until killed by timeout
      * So when FE identify the Coordiante BE is down, FE should cancel it initiative
      */
-    public void abortTxnWhenCoordinateBeDown(String coordinateHost, int limit) {
-        List<Pair<Long, Long>> transactionIdByCoordinateBe = getTransactionIdByCoordinateBe(coordinateHost, limit);
+    public void abortTxnWhenCoordinateBeDown(long backendId, String coordinateHost, int limit) {
+        List<Pair<Long, Long>> transactionIdByCoordinateBe =
+                getTransactionIdByCoordinateBe(backendId, coordinateHost, limit);
         for (Pair<Long, Long> txnInfo : transactionIdByCoordinateBe) {
             try {
                 DatabaseTransactionMgr dbTransactionMgr = getDatabaseTransactionMgr(txnInfo.first);

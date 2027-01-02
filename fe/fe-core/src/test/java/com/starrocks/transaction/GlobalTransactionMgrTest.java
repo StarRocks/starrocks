@@ -2163,6 +2163,38 @@ public class GlobalTransactionMgrTest {
                 masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, prepared).getTransactionStatus());
     }
 
+    // A transaction records the ip of its coordinator, while the node may be registered by FQDN.
+    @Test
+    public void testAbortTxnWhenCoordinateBeDown() throws StarRocksException {
+        FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
+        long backendId = 10001L;
+        String ip = "192.168.0.1";
+        for (String registeredHost : List.of("be-1.be-svc.local", ip)) {
+            String suffix = "_" + registeredHost.replace('.', '_');
+            long ofDeadNode = beginTxn("dead_node" + suffix, TransactionState.TxnCoordinator.fromBackend(ip, backendId));
+            // Another backend on the same machine is alive
+            long ofOtherBackend = beginTxn("other_backend" + suffix,
+                    TransactionState.TxnCoordinator.fromBackend(ip, backendId + 1));
+            // No backend id: replayed from the edit log. Only the host can tell its coordinator.
+            long withoutId = beginTxn("without_id" + suffix, TransactionState.TxnCoordinator.fromBackend(ip, -1));
+            long feCoordinated = beginTxn("fe" + suffix,
+                    new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, ip));
+
+            masterTransMgr.abortTxnWhenCoordinateBeDown(backendId, registeredHost, 100);
+
+            long dbId = GlobalStateMgrTestUtil.testDbId1;
+            TransactionState aborted = masterTransMgr.getTransactionState(dbId, ofDeadNode);
+            assertEquals(TransactionStatus.ABORTED, aborted.getTransactionStatus(), registeredHost);
+            assertEquals("coordinate BE is down", aborted.getReason());
+            assertEquals(registeredHost.equals(ip) ? TransactionStatus.ABORTED : TransactionStatus.PREPARE,
+                    masterTransMgr.getTransactionState(dbId, withoutId).getTransactionStatus());
+            for (long txnId : List.of(ofOtherBackend, feCoordinated)) {
+                assertEquals(TransactionStatus.PREPARE,
+                        masterTransMgr.getTransactionState(dbId, txnId).getTransactionStatus());
+            }
+        }
+    }
+
     private long beginTxn(String label, TransactionState.TxnCoordinator coordinator) throws StarRocksException {
         return masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
                 Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), label, coordinator,
