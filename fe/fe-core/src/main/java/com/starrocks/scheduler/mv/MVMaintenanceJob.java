@@ -17,10 +17,13 @@ package com.starrocks.scheduler.mv;
 import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.MaterializedView;
+import com.starrocks.catalog.MvId;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.io.Writable;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonPreProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.MVMaintenanceJobPB;
 import com.starrocks.server.GlobalStateMgr;
 
 import java.io.IOException;
@@ -172,4 +175,30 @@ public class MVMaintenanceJob implements Writable, GsonPreProcessable, GsonPostP
         FAILED
     }
 
+    public MVMaintenanceJobPB toProto() {
+        MVMaintenanceJobPB.Builder builder = MVMaintenanceJobPB.newBuilder()
+                .setJobId(jobId).setDbId(dbId).setViewId(viewId);
+        JobState current = getState();
+        if (current != null) {
+            builder.setState(ProtoEnums.toProto(current, MVMaintenanceJobPB.State.class));
+        }
+        if (epoch != null) {
+            builder.setEpoch(epoch.toProto());
+        }
+        return builder.build();
+    }
+
+    public static MVMaintenanceJob fromProto(MVMaintenanceJobPB pb) {
+        return new MVMaintenanceJob(pb);
+    }
+
+    private MVMaintenanceJob(MVMaintenanceJobPB pb) {
+        jobId = pb.getJobId();
+        dbId = pb.getDbId();
+        viewId = pb.getViewId();
+        serializedState = pb.hasState()
+                ? ProtoEnums.fromProto(pb.getState(), pb.getStateValue(), JobState.class, JobState.FAILED) : JobState.INIT;
+        setState(serializedState);
+        epoch = pb.hasEpoch() ? MVEpoch.fromProto(pb.getEpoch()) : new MVEpoch(new MvId(dbId, viewId));
+    }
 }

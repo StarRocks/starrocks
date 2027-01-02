@@ -15,7 +15,10 @@
 
 package com.starrocks.scheduler.persist;
 
+import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.TaskSchedulePB;
 import com.starrocks.sql.optimizer.Utils;
 
 import java.util.concurrent.TimeUnit;
@@ -31,6 +34,9 @@ public class TaskSchedule {
 
     @SerializedName("timeUnit")
     private TimeUnit timeUnit;
+
+    // Keep a paused schedule readable if this FE checkpoints a unit introduced by a newer writer.
+    private transient Integer unknownTimeUnit;
 
     public TaskSchedule() {
     }
@@ -63,6 +69,7 @@ public class TaskSchedule {
 
     public void setTimeUnit(TimeUnit timeUnit) {
         this.timeUnit = timeUnit;
+        unknownTimeUnit = null;
     }
 
     public String toString() {
@@ -71,5 +78,33 @@ public class TaskSchedule {
                     + ") EVERY(" + period + " " + timeUnit + ")";
         }
         return "EVERY(" + period + " " + timeUnit + ")";
+    }
+
+    /** Image v3 form. */
+    public TaskSchedulePB toProto() {
+        TaskSchedulePB.Builder builder = TaskSchedulePB.newBuilder().setStartTime(startTime).setPeriod(period);
+        if (timeUnit != null) {
+            builder.setTimeUnit(ProtoEnums.toProto(timeUnit, TaskSchedulePB.TimeUnit.class));
+        } else if (unknownTimeUnit != null) {
+            builder.setTimeUnitValue(unknownTimeUnit);
+        }
+        return builder.build();
+    }
+
+    public static TaskSchedule fromProto(TaskSchedulePB pb) {
+        TaskSchedule schedule = new TaskSchedule();
+        if (pb.hasStartTime()) {
+            schedule.startTime = pb.getStartTime();
+        }
+        if (pb.hasPeriod()) {
+            schedule.period = pb.getPeriod();
+        }
+        Preconditions.checkArgument(pb.hasTimeUnit() && pb.getTimeUnit() != TaskSchedulePB.TimeUnit.UNSPECIFIED,
+                "missing schedule time unit");
+        schedule.timeUnit = ProtoEnums.fromProto(pb.getTimeUnit(), pb.getTimeUnitValue(), TimeUnit.class, null);
+        if (pb.getTimeUnit() == TaskSchedulePB.TimeUnit.UNRECOGNIZED) {
+            schedule.unknownTimeUnit = pb.getTimeUnitValue();
+        }
+        return schedule;
     }
 }

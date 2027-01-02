@@ -43,14 +43,21 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.Pair;
 import com.starrocks.common.PatternMatcher;
 import com.starrocks.persist.GlobalVarPersistInfo;
 import com.starrocks.persist.ImageWriter;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.VariableMgrPB;
 import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
@@ -432,58 +439,8 @@ public class VariableMgr {
     }
 
     public void save(ImageWriter imageWriter) throws IOException, SRMetaBlockException {
-        Map<String, String> m = new HashMap<>();
-        Map<String, String> g = new HashMap<>();
-        try {
-            for (Field field : SessionVariable.class.getDeclaredFields()) {
-                field.setAccessible(true);
-                VarAttr attr = field.getAnnotation(VarAttr.class);
-                if (attr == null || (attr.flag() & SESSION_ONLY) == SESSION_ONLY) {
-                    continue;
-                }
-                switch (field.getType().getSimpleName()) {
-                    case "boolean":
-                    case "int":
-                    case "long":
-                    case "float":
-                    case "double":
-                    case "String":
-                        m.put(attr.name(), field.get(defaultSessionVariable).toString());
-                        break;
-                    default:
-                        // Unsupported type variable.
-                        throw new IOException("invalid type: " + field.getType().getSimpleName());
-                }
-            }
-
-            for (Field field : GlobalVariable.class.getDeclaredFields()) {
-                field.setAccessible(true);
-                VarAttr attr = field.getAnnotation(VarAttr.class);
-                if (attr == null ||
-                        ((attr.flag() & GLOBAL) != GLOBAL &&
-                                !attr.name().equalsIgnoreCase(GlobalVariable.ENABLE_TABLE_NAME_CASE_INSENSITIVE))) {
-                    continue;
-                }
-
-                switch (field.getType().getSimpleName()) {
-                    case "boolean":
-                    case "int":
-                    case "long":
-                    case "float":
-                    case "double":
-                    case "String":
-                        g.put(attr.name(), field.get(null).toString());
-                        break;
-                    default:
-                        // Unsupported type variable.
-                        throw new IOException("invalid type: " + field.getType().getSimpleName());
-                }
-            }
-
-        } catch (Exception e) {
-            throw new IOException("failed to write session variable: " + e.getMessage());
-        }
-
+        Map<String, String> m = collectSessionVariableDefaults();
+        Map<String, String> g = collectGlobalVariables();
         SRMetaBlockWriter writer = imageWriter.getBlockWriter(SRMetaBlockID.VARIABLE_MGR, 1 + m.size() + 1 + g.size());
 
         writer.writeInt(m.size());
@@ -1005,6 +962,95 @@ public class VariableMgr {
         public VariableInfo(String name, String variable) {
             this.name = name;
             this.variable = variable;
+        }
+    }
+
+    /**
+     * Image v3: one section with only the manager message, which carries the two maps of the v2 block: the global
+     * defaults of the session variables, then the global-only variables, both as the strings v2 wrote.
+     */
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.VARIABLE_MGR)) {
+            writer.writeManager(VariableMgrPB.newBuilder()
+                    .putAllSessionVariableDefaults(collectSessionVariableDefaults())
+                    .putAllGlobalVariables(collectGlobalVariables())
+                    .build());
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(Pair.<SectionId, SectionLoader>create(SectionId.VARIABLE_MGR, this::loadSection));
+    }
+
+    private void loadSection(SectionReader reader) throws IOException {
+        VariableMgrPB pb = reader.readManager(VariableMgrPB.parser());
+        for (Map.Entry<String, String> e : pb.getSessionVariableDefaultsMap().entrySet()) {
+            loadVariable(e.getKey(), e.getValue());
+        }
+        for (Map.Entry<String, String> e : pb.getGlobalVariablesMap().entrySet()) {
+            loadVariable(e.getKey(), e.getValue());
+        }
+    }
+
+    /** The global defaults of the session variables: every @VarAttr field of SessionVariable that is not SESSION_ONLY. */
+    private Map<String, String> collectSessionVariableDefaults() throws IOException {
+        Map<String, String> m = new HashMap<>();
+        try {
+            for (Field field : SessionVariable.class.getDeclaredFields()) {
+                field.setAccessible(true);
+                VarAttr attr = field.getAnnotation(VarAttr.class);
+                if (attr == null || (attr.flag() & SESSION_ONLY) == SESSION_ONLY) {
+                    continue;
+                }
+                m.put(attr.name(), persistedValue(field, defaultSessionVariable));
+            }
+        } catch (Exception e) {
+            throw new IOException("failed to write session variable: " + e.getMessage());
+        }
+        return m;
+    }
+
+    /** The variables that exist only globally: the GLOBAL fields of GlobalVariable, plus enable_table_name_case_insensitive. */
+    private Map<String, String> collectGlobalVariables() throws IOException {
+        Map<String, String> g = new HashMap<>();
+        try {
+            for (Field field : GlobalVariable.class.getDeclaredFields()) {
+                field.setAccessible(true);
+                VarAttr attr = field.getAnnotation(VarAttr.class);
+                if (attr == null ||
+                        ((attr.flag() & GLOBAL) != GLOBAL &&
+                                !attr.name().equalsIgnoreCase(GlobalVariable.ENABLE_TABLE_NAME_CASE_INSENSITIVE))) {
+                    continue;
+                }
+                g.put(attr.name(), persistedValue(field, null));
+            }
+        } catch (Exception e) {
+            throw new IOException("failed to write global variable: " + e.getMessage());
+        }
+        return g;
+    }
+
+    /** The persisted form of a variable field: the string form of its scalar or String value. */
+    private static String persistedValue(Field field, Object obj) throws IOException, IllegalAccessException {
+        switch (field.getType().getSimpleName()) {
+            case "boolean":
+            case "int":
+            case "long":
+            case "float":
+            case "double":
+            case "String":
+                return field.get(obj).toString();
+            default:
+                // Unsupported type variable.
+                throw new IOException("invalid type: " + field.getType().getSimpleName());
+        }
+    }
+
+    /** Installs one persisted variable; unknown names and rejected values follow the v2 image load contract. */
+    private void loadVariable(String name, String value) {
+        VarContext varContext = getVarContext(name);
+        if (varContext != null) {
+            setPersistedValue(varContext, name, value, "image");
         }
     }
 }

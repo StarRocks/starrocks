@@ -18,6 +18,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.gson.annotations.SerializedName;
 import com.staros.util.LockCloseable;
 import com.starrocks.common.io.Writable;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.proto.HistoricalNodeSetPB;
 
 import java.util.List;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -75,4 +77,30 @@ public class HistoricalNodeSet implements Writable {
         }
     }
 
+    public HistoricalNodeSetPB toProto() {
+        try (LockCloseable ignored = new LockCloseable(rwLock.readLock())) {
+            HistoricalNodeSetPB.Builder builder = HistoricalNodeSetPB.newBuilder().setLastUpdateTime(lastUpdateTime);
+            if (backendIds != null) {
+                builder.setBackendIds(ProtoLists.int64List(backendIds));
+            }
+            if (computeNodeIds != null) {
+                builder.setComputeNodeIds(ProtoLists.int64List(computeNodeIds));
+            }
+            return builder.build();
+        }
+    }
+
+    public static HistoricalNodeSet fromProto(HistoricalNodeSetPB pb) {
+        HistoricalNodeSet nodeSet = new HistoricalNodeSet();
+        if (pb.hasBackendIds()) {
+            nodeSet.backendIds = ImmutableList.copyOf(pb.getBackendIds().getValuesList());
+        }
+        if (pb.hasComputeNodeIds()) {
+            nodeSet.computeNodeIds = ImmutableList.copyOf(pb.getComputeNodeIds().getValuesList());
+        }
+        if (pb.hasLastUpdateTime()) {
+            nodeSet.lastUpdateTime = pb.getLastUpdateTime();
+        }
+        return nodeSet;
+    }
 }

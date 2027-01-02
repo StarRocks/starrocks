@@ -18,6 +18,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.authentication.UserIdentityUtils;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.cluster.ClusterNamespace;
 import com.starrocks.common.Config;
@@ -25,6 +26,11 @@ import com.starrocks.common.io.Writable;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.TaskCorePB;
+import com.starrocks.persist.proto.TaskRunStatePB;
+import com.starrocks.persist.proto.TaskRunStatusPB;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.TaskRun;
 import com.starrocks.server.WarehouseManager;
@@ -43,6 +49,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -552,5 +559,154 @@ public class TaskRunStatus implements Writable, GsonPostProcessable {
             }
         }
         return res;
+    }
+
+    public TaskRunStatusPB toProto() {
+        TaskRunStatusPB.Builder builder = TaskRunStatusPB.newBuilder();
+        if (startTaskRunId != null) {
+            builder.setStartTaskRunId(startTaskRunId);
+        }
+        if (taskRunId != null) {
+            builder.setTaskRunId(taskRunId);
+        }
+        if (queryId != null) {
+            builder.setQueryId(queryId);
+        }
+        builder.setTaskId(taskId);
+        if (taskName != null) {
+            builder.setTaskName(taskName);
+        }
+        builder.setCreateTime(createTime);
+        if (catalogName != null) {
+            builder.setCatalogName(catalogName);
+        }
+        if (dbName != null) {
+            builder.setDbName(dbName);
+        }
+        if (definition != null) {
+            builder.setDefinition(definition);
+        }
+        if (postRun != null) {
+            builder.setPostRun(postRun);
+        }
+        if (user != null) {
+            builder.setUser(user);
+        }
+        if (userIdentity != null) {
+            builder.setUserIdentity(UserIdentityUtils.toProto(userIdentity));
+        }
+        if (submitUser != null) {
+            builder.setSubmitUser(submitUser);
+        }
+        builder.setExpireTime(expireTime);
+        builder.setPriority(priority);
+        builder.setMergeRedundant(mergeRedundant);
+        if (source != null) {
+            builder.setSource(ProtoEnums.toProto(source, TaskCorePB.Source.class, "SOURCE_"));
+        }
+        builder.setErrorCode(errorCode);
+        if (errorMessage != null) {
+            builder.setErrorMessage(errorMessage);
+        }
+        builder.setFinishTime(finishTime);
+        builder.setProcessStartTime(processStartTime);
+        if (state != null) {
+            builder.setState(ProtoEnums.toProto(state, TaskRunStatePB.class, "TASK_RUN_STATE_"));
+        }
+        builder.setProgress(progress);
+        if (mvTaskRunExtraMessage != null) {
+            builder.setMvTaskRunExtraMessage(mvTaskRunExtraMessage.toProto());
+        }
+        if (dataCacheSelectExtraMessage != null) {
+            builder.setDataCacheSelectExtraMessage(dataCacheSelectExtraMessage);
+        }
+        if (properties != null) {
+            builder.setProperties(ProtoMaps.toStringMapProto(properties));
+        }
+        return builder.build();
+    }
+
+    public static TaskRunStatus fromProto(TaskRunStatusPB pb) {
+        TaskRunStatus result = new TaskRunStatus();
+        if (pb.hasStartTaskRunId()) {
+            result.startTaskRunId = pb.getStartTaskRunId();
+        }
+        if (pb.hasTaskRunId()) {
+            result.taskRunId = pb.getTaskRunId();
+        }
+        if (pb.hasQueryId()) {
+            result.queryId = pb.getQueryId();
+        }
+        result.taskId = pb.getTaskId();
+        if (pb.hasTaskName()) {
+            result.taskName = pb.getTaskName();
+        }
+        if (pb.hasCreateTime()) {
+            result.createTime = pb.getCreateTime();
+        }
+        if (pb.hasCatalogName()) {
+            result.catalogName = pb.getCatalogName();
+        }
+        if (pb.hasDbName()) {
+            result.dbName = pb.getDbName();
+        }
+        if (pb.hasDefinition()) {
+            result.definition = pb.getDefinition();
+        }
+        if (pb.hasPostRun()) {
+            result.postRun = pb.getPostRun();
+        }
+        if (pb.hasUser()) {
+            result.user = pb.getUser();
+        }
+        if (pb.hasUserIdentity()) {
+            result.userIdentity = UserIdentityUtils.fromProto(pb.getUserIdentity());
+        }
+        if (pb.hasSubmitUser()) {
+            result.submitUser = pb.getSubmitUser();
+        }
+        if (pb.hasExpireTime()) {
+            result.expireTime = pb.getExpireTime();
+        }
+        if (pb.hasPriority()) {
+            result.priority = pb.getPriority();
+        }
+        if (pb.hasMergeRedundant()) {
+            result.mergeRedundant = pb.getMergeRedundant();
+        }
+        if (pb.hasSource()) {
+            result.source = ProtoEnums.fromProto(pb.getSource(), pb.getSourceValue(),
+                    Constants.TaskSource.class, "SOURCE_", Constants.TaskSource.UNKNOWN);
+        }
+        if (pb.hasErrorCode()) {
+            result.errorCode = pb.getErrorCode();
+        }
+        if (pb.hasErrorMessage()) {
+            result.errorMessage = pb.getErrorMessage();
+        }
+        if (pb.hasFinishTime()) {
+            result.finishTime = pb.getFinishTime();
+        }
+        if (pb.hasProcessStartTime()) {
+            result.processStartTime = pb.getProcessStartTime();
+        }
+        if (pb.hasState()) {
+            result.state = ProtoEnums.fromProto(pb.getState(), pb.getStateValue(),
+                    Constants.TaskRunState.class, "TASK_RUN_STATE_", Constants.TaskRunState.FAILED);
+        }
+        if (pb.hasProgress()) {
+            result.progress = pb.getProgress();
+        }
+        if (pb.hasMvTaskRunExtraMessage()) {
+            result.mvTaskRunExtraMessage = MVTaskRunExtraMessage.fromProto(pb.getMvTaskRunExtraMessage());
+        }
+        if (pb.hasDataCacheSelectExtraMessage()) {
+            result.dataCacheSelectExtraMessage = pb.getDataCacheSelectExtraMessage();
+        }
+        if (pb.hasProperties()) {
+            result.properties = new HashMap<>(pb.getProperties().getValuesMap());
+        }
+        result.dbName = ClusterNamespace.getNameFromFullName(result.dbName);
+        return result;
     }
 }

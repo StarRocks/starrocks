@@ -72,3 +72,10 @@ message TableNamePB {
   optional string tbl = 1;
   optional string db = 2;
 }
+
+message UserIdentityPB {
+  string user = 1;
+  string host = 2;
+  optional bool is_domain = 3;
+  optional bool ephemeral = 4;
+}

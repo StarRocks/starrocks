@@ -40,6 +40,10 @@ public final class ProtoLists {
         return Int32ListPB.newBuilder().addAllValues(nonNullValues(values)).build();
     }
 
+    public static List<Integer> toIntegers(Int32ListPB pb) {
+        return new ArrayList<>(pb.getValuesList());
+    }
+
     public static Int64ListPB int64List(Collection<Long> values) {
         return Int64ListPB.newBuilder().addAllValues(nonNullValues(values)).build();
     }
@@ -72,5 +76,9 @@ public final class ProtoLists {
 
     public static StringListPB stringList(Collection<String> values) {
         return StringListPB.newBuilder().addAllValues(nonNullValues(values)).build();
+    }
+
+    public static List<String> toStrings(StringListPB pb) {
+        return new ArrayList<>(pb.getValuesList());
     }
 }

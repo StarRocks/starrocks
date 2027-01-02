@@ -14,13 +14,22 @@
 
 package com.starrocks.statistic;
 
+import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.image.ProtoDateTimes;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.proto.AnalyzeTypePB;
+import com.starrocks.persist.proto.ColumnStatsMetaMapPB;
+import com.starrocks.persist.proto.ColumnStatsMetaPB;
 
 import java.time.LocalDateTime;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Meta of column-level statistics
@@ -270,5 +279,81 @@ public class ColumnStatsMeta {
     @Override
     public int hashCode() {
         return Objects.hash(columnName, type);
+    }
+
+    public ColumnStatsMetaPB toProto() {
+        ColumnStatsMetaPB.Builder builder = ColumnStatsMetaPB.newBuilder();
+        if (columnName != null) {
+            builder.setColumnName(columnName);
+        }
+        if (type != null) {
+            builder.setType(ProtoEnums.toProto(type, AnalyzeTypePB.class, "ANALYZE_"));
+        }
+        if (updateTime != null) {
+            builder.setUpdateTime(ProtoDateTimes.toEpochSecond(updateTime));
+        }
+        if (sampledPartitionsHashValue != null) {
+            builder.setSampledPartitionsHashValue(ProtoLists.int64List(sampledPartitionsHashValue));
+        }
+        builder.setAllPartitionSize(allPartitionSize);
+        builder.setRequestedPartitionCount(requestedPartitionCount);
+        builder.setSampleNdvEstimate(sampleNdvEstimate);
+        builder.setSampleRowCountEstimate(sampleRowCountEstimate);
+        builder.setSampleNullCountEstimate(sampleNullCountEstimate);
+        if (remainingPartitionCount != null) {
+            builder.setRemainingPartitionCount(remainingPartitionCount);
+        }
+        return builder.build();
+    }
+
+    // A protobuf constructor leaves the existing GSON construction path unchanged.
+    private ColumnStatsMeta(ColumnStatsMetaPB pb) {
+        if (pb.hasRequestedPartitionCount()) {
+            requestedPartitionCount = pb.getRequestedPartitionCount();
+        }
+        if (pb.hasSampleNdvEstimate()) {
+            sampleNdvEstimate = pb.getSampleNdvEstimate();
+        }
+        if (pb.hasSampleRowCountEstimate()) {
+            sampleRowCountEstimate = pb.getSampleRowCountEstimate();
+        }
+        if (pb.hasSampleNullCountEstimate()) {
+            sampleNullCountEstimate = pb.getSampleNullCountEstimate();
+        }
+        if (pb.hasRemainingPartitionCount()) {
+            remainingPartitionCount = pb.getRemainingPartitionCount();
+        }
+        if (pb.hasColumnName()) {
+            columnName = pb.getColumnName();
+        }
+        if (pb.hasType()) {
+            type = ProtoEnums.fromProto(pb.getType(), pb.getTypeValue(),
+                    StatsConstants.AnalyzeType.class, "ANALYZE_", type);
+        }
+        if (pb.hasUpdateTime()) {
+            updateTime = ProtoDateTimes.fromEpochSecond(pb.getUpdateTime());
+        }
+        if (pb.hasSampledPartitionsHashValue()) {
+            sampledPartitionsHashValue = new HashSet<>(ProtoLists.toLongs(pb.getSampledPartitionsHashValue()));
+        }
+        if (pb.hasAllPartitionSize()) {
+            allPartitionSize = pb.getAllPartitionSize();
+        }
+    }
+
+    static Map<String, ColumnStatsMeta> fromMapProto(ColumnStatsMetaMapPB pb) {
+        Map<String, ColumnStatsMeta> columns = new ConcurrentHashMap<>();
+        pb.getValuesMap().forEach((name, value) -> {
+            Preconditions.checkArgument(value.hasType(), "missing statistics type for column %s", name);
+            ColumnStatsMeta column = fromProto(value);
+            if (column.type != null) {
+                columns.put(name, column);
+            }
+        });
+        return columns;
+    }
+
+    public static ColumnStatsMeta fromProto(ColumnStatsMetaPB pb) {
+        return new ColumnStatsMeta(pb);
     }
 }

@@ -16,6 +16,7 @@ package com.starrocks.statistic;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
@@ -35,11 +36,25 @@ import com.starrocks.load.loadv2.ManualLoadTxnCommitAttachment;
 import com.starrocks.load.routineload.RLTaskTxnCommitAttachment;
 import com.starrocks.metric.TableMetricsEntity;
 import com.starrocks.persist.ImageWriter;
+import com.starrocks.persist.image.ImageFormatException;
+import com.starrocks.persist.image.ImageWriterV3;
+import com.starrocks.persist.image.SectionId;
+import com.starrocks.persist.image.SectionLoader;
+import com.starrocks.persist.image.SectionReader;
+import com.starrocks.persist.image.SectionWriter;
 import com.starrocks.persist.metablock.SRMetaBlockEOFException;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.persist.proto.AnalyzeJobPB;
+import com.starrocks.persist.proto.AnalyzeMgrPB;
+import com.starrocks.persist.proto.AnalyzeStatusPB;
+import com.starrocks.persist.proto.BasicStatsMetaPB;
+import com.starrocks.persist.proto.ExternalBasicStatsMetaPB;
+import com.starrocks.persist.proto.ExternalHistogramStatsMetaPB;
+import com.starrocks.persist.proto.HistogramStatsMetaPB;
+import com.starrocks.persist.proto.MultiColumnStatsMetaPB;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -1530,6 +1545,165 @@ public class AnalyzeMgr implements Writable {
         @Override
         public int hashCode() {
             return java.util.Objects.hash(tableId, columnIds, statisticsTypes);
+        }
+    }
+
+    public void save(ImageWriterV3 imageWriter) throws IOException {
+        List<AnalyzeStatus> analyzeStatuses = getAnalyzeStatusMap().values().stream().distinct().collect(Collectors.toList());
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.ANALYZE_JOB)) {
+            writer.writeManager(AnalyzeMgrPB.getDefaultInstance());
+            for (AnalyzeJob entry : analyzeJobMap.values()) {
+                writer.writeEntry(entry.toProto());
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.ANALYZE_STATUS)) {
+            for (AnalyzeStatus entry : analyzeStatuses) {
+                writer.writeEntry(entry.toProto());
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.ANALYZE_BASIC_STATS)) {
+            for (BasicStatsMeta entry : basicStatsMetaMap.values()) {
+                writer.writeEntry(entry.toProto());
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.ANALYZE_HISTOGRAM_STATS)) {
+            for (HistogramStatsMeta entry : histogramStatsMetaMap.values()) {
+                writer.writeEntry(entry.toProto());
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.ANALYZE_EXTERNAL_BASIC_STATS)) {
+            for (ExternalBasicStatsMeta entry : externalBasicStatsMetaMap.values()) {
+                writer.writeEntry(entry.toProto());
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.ANALYZE_EXTERNAL_HISTOGRAM_STATS)) {
+            for (ExternalHistogramStatsMeta entry : externalHistogramStatsMetaMap.values()) {
+                writer.writeEntry(entry.toProto());
+            }
+        }
+        try (SectionWriter writer = imageWriter.beginSection(SectionId.ANALYZE_MULTI_COLUMN_STATS)) {
+            for (MultiColumnStatsMeta entry : multiColumnStatsMetaMap.values()) {
+                writer.writeEntry(entry.toProto());
+            }
+        }
+    }
+
+    public List<Pair<SectionId, SectionLoader>> getImageV3Loaders() {
+        return List.of(
+                Pair.create(SectionId.ANALYZE_JOB, this::loadAnalyzeJobSection),
+                Pair.create(SectionId.ANALYZE_STATUS, this::loadAnalyzeStatusSection),
+                Pair.create(SectionId.ANALYZE_BASIC_STATS, this::loadBasicStatsMetaSection),
+                Pair.create(SectionId.ANALYZE_HISTOGRAM_STATS, this::loadHistogramStatsMetaSection),
+                Pair.create(SectionId.ANALYZE_EXTERNAL_BASIC_STATS, this::loadExternalBasicStatsMetaSection),
+                Pair.create(SectionId.ANALYZE_EXTERNAL_HISTOGRAM_STATS, this::loadExternalHistogramStatsMetaSection),
+                Pair.create(SectionId.ANALYZE_MULTI_COLUMN_STATS, this::loadMultiColumnStatsMetaSection));
+    }
+
+    private void loadAnalyzeJobSection(SectionReader reader) throws IOException {
+        reader.readManager(AnalyzeMgrPB.parser());
+        try {
+            reader.readEntries(AnalyzeJobPB.parser(), pb -> {
+                AnalyzeJob job = AnalyzeJob.fromProto(pb);
+                var core = pb.getCore();
+                Preconditions.checkArgument(core.hasType() && core.hasScheduleType(),
+                        "incomplete analyze job %s", core.getId());
+                if (job.getAnalyzeType() != null && job.getScheduleType() != null) {
+                    replayAddAnalyzeJob(job);
+                }
+            });
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid " + reader.id().getName() + " entry", e);
+        }
+    }
+
+    private void loadAnalyzeStatusSection(SectionReader reader) throws IOException {
+        try {
+            reader.readEntries(AnalyzeStatusPB.parser(), pb -> {
+                AnalyzeStatus status = AnalyzeStatus.fromProto(pb);
+                var core = pb.getCore();
+                Preconditions.checkArgument(core.hasType() && core.hasScheduleType() && core.hasStatus(),
+                        "incomplete analyze status %s", core.getId());
+                if (status.getStatus() != null && status.getType() != null && status.getScheduleType() != null) {
+                    replayAddAnalyzeStatus(status);
+                }
+            });
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid " + reader.id().getName() + " entry", e);
+        }
+    }
+
+    private void loadBasicStatsMetaSection(SectionReader reader) throws IOException {
+        try {
+            reader.readEntries(BasicStatsMetaPB.parser(), pb -> {
+                Preconditions.checkArgument(pb.hasType() && pb.hasUpdateTime(),
+                        "missing statistics type or update time in %s", reader.id().getName());
+                BasicStatsMeta meta = BasicStatsMeta.fromProto(pb);
+                if (meta.getType() != null) {
+                    replayAddBasicStatsMeta(meta);
+                }
+            });
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid " + reader.id().getName() + " entry", e);
+        }
+    }
+
+    private void loadHistogramStatsMetaSection(SectionReader reader) throws IOException {
+        try {
+            reader.readEntries(HistogramStatsMetaPB.parser(), pb -> {
+                Preconditions.checkArgument(pb.hasType() && pb.hasUpdateTime(),
+                        "missing statistics type or update time in %s", reader.id().getName());
+                HistogramStatsMeta meta = HistogramStatsMeta.fromProto(pb);
+                if (meta.getType() != null) {
+                    replayAddHistogramStatsMeta(meta);
+                }
+            });
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid " + reader.id().getName() + " entry", e);
+        }
+    }
+
+    private void loadExternalBasicStatsMetaSection(SectionReader reader) throws IOException {
+        try {
+            reader.readEntries(ExternalBasicStatsMetaPB.parser(), pb -> {
+                Preconditions.checkArgument(pb.hasType() && pb.hasUpdateTime(),
+                        "missing statistics type or update time in %s", reader.id().getName());
+                ExternalBasicStatsMeta meta = ExternalBasicStatsMeta.fromProto(pb);
+                if (meta.getType() != null) {
+                    replayAddExternalBasicStatsMeta(meta);
+                }
+            });
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid " + reader.id().getName() + " entry", e);
+        }
+    }
+
+    private void loadExternalHistogramStatsMetaSection(SectionReader reader) throws IOException {
+        try {
+            reader.readEntries(ExternalHistogramStatsMetaPB.parser(), pb -> {
+                Preconditions.checkArgument(pb.hasType() && pb.hasUpdateTime(),
+                        "missing statistics type or update time in %s", reader.id().getName());
+                ExternalHistogramStatsMeta meta = ExternalHistogramStatsMeta.fromProto(pb);
+                if (meta.getType() != null) {
+                    replayAddExternalHistogramStatsMeta(meta);
+                }
+            });
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid " + reader.id().getName() + " entry", e);
+        }
+    }
+
+    private void loadMultiColumnStatsMetaSection(SectionReader reader) throws IOException {
+        try {
+            reader.readEntries(MultiColumnStatsMetaPB.parser(), pb -> {
+                Preconditions.checkArgument(pb.hasAnalyzeType() && pb.hasUpdateTime(),
+                        "missing statistics type or update time in %s", reader.id().getName());
+                MultiColumnStatsMeta meta = MultiColumnStatsMeta.fromProto(pb);
+                if (meta.getAnalyzeType() != null) {
+                    replayAddMultiColumnStatsMeta(meta);
+                }
+            });
+        } catch (IllegalArgumentException | IllegalStateException | NullPointerException e) {
+            throw new ImageFormatException("invalid " + reader.id().getName() + " entry", e);
         }
     }
 }

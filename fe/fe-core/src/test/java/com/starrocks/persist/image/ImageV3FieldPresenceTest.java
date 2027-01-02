@@ -14,6 +14,7 @@
 
 package com.starrocks.persist.image;
 
+import com.starrocks.authentication.UserIdentityUtils;
 import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Catalog;
 import com.starrocks.catalog.Column;
@@ -61,6 +62,7 @@ import com.starrocks.persist.proto.StructFieldPB;
 import com.starrocks.persist.proto.StructTypePB;
 import com.starrocks.persist.proto.TableFunctionPB;
 import com.starrocks.persist.proto.TypePB;
+import com.starrocks.persist.proto.UserIdentityPB;
 import com.starrocks.server.NodeMgr;
 import com.starrocks.system.Backend;
 import com.starrocks.system.ComputeNode;
@@ -78,7 +80,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -405,5 +409,31 @@ class ImageV3FieldPresenceTest {
         AggStateDesc restored = TypeProtoConverter.fromProto(pb);
         assertTrue(restored.getResultNullable());
         assertEquals(PrimitiveType.INVALID_TYPE, restored.getReturnType().getPrimitiveType());
+    }
+
+    @Test
+    void collectionWrappersRetainEmptyValuesAndDropUnencodableElements() {
+        Map<String, String> source = new LinkedHashMap<>();
+        source.put("empty", "");
+        source.put("last", "v");
+        source.put(null, "unaddressable");
+        source.put("missing", null);
+        assertEquals(Map.of("empty", "", "last", "v"), ProtoMaps.toStringMapProto(source).getValuesMap());
+        assertTrue(ProtoMaps.withoutNullValues(null).isEmpty());
+        assertEquals(List.of("", "v"), ProtoLists.toStrings(ProtoLists.stringList(Arrays.asList("", null, "v"))));
+        assertEquals(List.of(0, 3), ProtoLists.toIntegers(ProtoLists.int32List(Arrays.asList(0, null, 3))));
+        assertEquals(List.of(0L, 3L), ProtoLists.toLongs(ProtoLists.int64List(Arrays.asList(0L, null, 3L))));
+    }
+
+    @Test
+    void identityFlagsArePresentEvenWhenFalse() {
+        UserIdentityPB sparse = UserIdentityPB.newBuilder().setUser("analytics").setHost("%").build();
+        UserIdentityPB restored = UserIdentityUtils.toProto(UserIdentityUtils.fromProto(sparse));
+        assertTrue(restored.hasIsDomain());
+        assertFalse(restored.getIsDomain());
+        assertTrue(restored.hasEphemeral());
+        assertFalse(restored.getEphemeral());
+        UserIdentityPB domain = sparse.toBuilder().setIsDomain(true).setEphemeral(true).build();
+        assertEquals(domain, UserIdentityUtils.toProto(UserIdentityUtils.fromProto(domain)));
     }
 }
