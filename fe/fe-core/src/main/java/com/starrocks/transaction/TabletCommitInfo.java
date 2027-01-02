@@ -37,10 +37,16 @@ package com.starrocks.transaction;
 import com.google.common.collect.Lists;
 import com.google.gson.Gson;
 import com.starrocks.catalog.ColumnId;
+import com.starrocks.catalog.TabletInvertedIndex;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.io.Writable;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TTabletCommitInfo;
 
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -101,6 +107,43 @@ public class TabletCommitInfo implements Writable {
         validDictCacheColumns = Lists.newArrayList();
         validDictCollectedVersions = Lists.newArrayList();
         dictContentIdentities = Collections.emptyList();
+    }
+
+    // A column counts as checked against a dict only if every plan that wrote to the table reported it valid. Some
+    // commits merge the tablet reports of several plans: the statements of an explicit transaction (shared-data
+    // tables allow several on one table) and the loading tasks of a broker load. The txn state listener takes the
+    // valid columns from the first tablet that reports any, so one plan checked against the dict would vouch for
+    // another that reported nothing for the column, such as a primary key partial update that leaves it out and
+    // gives its new rows the column's default. So a table written by more than one plan reports no valid columns,
+    // and its dicts are collected again after the commit. Its invalid reports are kept. A column left unreported
+    // does not count toward the dict thrash guard.
+    public static void ignoreValidDictReportsOfTablesWrittenMoreThanOnce(
+            Collection<? extends Collection<TabletCommitInfo>> reportsPerPlan) {
+        if (reportsPerPlan.size() < 2) {
+            return;
+        }
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        Map<Long, Long> tableIdOfTablet = new HashMap<>();
+        Map<Long, Integer> plansPerTable = new HashMap<>();
+        for (Collection<TabletCommitInfo> reports : reportsPerPlan) {
+            Set<Long> tableIds = new HashSet<>();
+            for (TabletCommitInfo info : reports) {
+                TabletMeta tabletMeta = invertedIndex.getTabletMeta(info.getTabletId());
+                if (tabletMeta != null) {
+                    tableIdOfTablet.put(info.getTabletId(), tabletMeta.getTableId());
+                    tableIds.add(tabletMeta.getTableId());
+                }
+            }
+            tableIds.forEach(tableId -> plansPerTable.merge(tableId, 1, Integer::sum));
+        }
+        for (Collection<TabletCommitInfo> reports : reportsPerPlan) {
+            for (TabletCommitInfo info : reports) {
+                Long tableId = tableIdOfTablet.get(info.getTabletId());
+                if (tableId != null && plansPerTable.get(tableId) > 1) {
+                    info.clearValidDictCacheColumns();
+                }
+            }
+        }
     }
 
     public void mergeDictContentIdentities(Map<ColumnId, Long> identities, Set<ColumnId> invalidColumns) {
