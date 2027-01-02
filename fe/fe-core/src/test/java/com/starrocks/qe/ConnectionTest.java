@@ -832,5 +832,142 @@ public class ConnectionTest {
         scheduler.unregisterConnection(ctx2);
     }
 
+    // Expected behavior from issue 83622 / PR 85420 review: onUserChanged must verify that the exact
+    // ConnectContext instance is still registered in connectionMap before incrementing the new user's
+    // counter, including when the connection ID has since been reused by another session.
+    @Test
+    public void testOnUserChangedSkipsUnregisteredConnectionAndReusedId() throws Exception {
+        ExecuteEnv.setup();
+        String userA = nextUserName("unreg_a");
+        String userB = nextUserName("unreg_b");
+        String userC = nextUserName("unreg_c");
+        ensureUserExists(userA);
+        ensureUserExists(userB);
+        ensureUserExists(userC);
 
+        ConnectScheduler scheduler = new ConnectScheduler(100);
+        ConnectContext staleCtx = createConnectContextForUser(userA);
+        int reusedConnId = staleCtx.getConnectionId();
+        Assertions.assertTrue(scheduler.registerConnection(staleCtx).first);
+        scheduler.unregisterConnection(staleCtx);
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty());
+
+        Pair<Boolean, String> changeAfterUnregister = scheduler.onUserChanged(staleCtx, userA, userB);
+        Assertions.assertFalse(changeAfterUnregister.first);
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty(),
+                "unregistered connection leaked count: " + scheduler.getUserConnectionMap());
+        Assertions.assertEquals(0, totalTrackedConnections(scheduler));
+
+        Pair<Boolean, String> sameUserAfterUnregister = scheduler.onUserChanged(staleCtx, userA, userA);
+        Assertions.assertFalse(sameUserAfterUnregister.first);
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty());
+
+        // Reuse the same connection ID for a new live session and verify staleCtx cannot touch it.
+        ConnectContext replacementCtx = createConnectContextForUser(userC);
+        replacementCtx.setConnectionId(reusedConnId);
+        Assertions.assertTrue(scheduler.registerConnection(replacementCtx).first);
+        try {
+            Pair<Boolean, String> staleChange = scheduler.onUserChanged(staleCtx, userA, userB);
+            Assertions.assertFalse(staleChange.first);
+            Assertions.assertSame(replacementCtx, scheduler.getContext(reusedConnId));
+            Assertions.assertEquals(1, getUserConnCount(scheduler, userC));
+            Assertions.assertEquals(0, getUserConnCount(scheduler, userB));
+            Assertions.assertEquals(1, totalTrackedConnections(scheduler));
+        } finally {
+            scheduler.unregisterConnection(replacementCtx);
+        }
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty());
+    }
+
+    // Expected behavior from issue 83622 / PR 85420 review: if ctx.setQualifiedUser(userB) runs before
+    // onUserChanged() and the connection unregisters in that window, unregisterConnection must decrement
+    // userA (the key it originally counted) rather than stealing a count from an active userB session.
+    @Test
+    public void testUnregisterAfterQualifiedUserRewrittenBeforeOnUserChanged() throws Exception {
+        ExecuteEnv.setup();
+        String userA = nextUserName("rewrite_a");
+        String userB = nextUserName("rewrite_b");
+        ensureUserExists(userA);
+        ensureUserExists(userB);
+
+        ConnectScheduler scheduler = new ConnectScheduler(100);
+        ConnectContext existingB = createConnectContextForUser(userB);
+        ConnectContext ctx = createConnectContextForUser(userA);
+        Assertions.assertTrue(scheduler.registerConnection(existingB).first);
+        Assertions.assertTrue(scheduler.registerConnection(ctx).first);
+
+        try {
+            ctx.setQualifiedUser(userB);
+            ctx.setCurrentUserIdentity(new UserIdentity(userB, "%"));
+            scheduler.unregisterConnection(ctx);
+
+            Assertions.assertEquals(0, getUserConnCount(scheduler, userA));
+            Assertions.assertNull(scheduler.getUserConnectionMap().get(userA));
+            Assertions.assertEquals(1, getUserConnCount(scheduler, userB));
+            Assertions.assertEquals(1, totalTrackedConnections(scheduler));
+
+            Pair<Boolean, String> lateChange = scheduler.onUserChanged(ctx, userA, userB);
+            Assertions.assertFalse(lateChange.first);
+            Assertions.assertEquals(0, getUserConnCount(scheduler, userA));
+            Assertions.assertEquals(1, getUserConnCount(scheduler, userB));
+            Assertions.assertEquals(1, totalTrackedConnections(scheduler));
+        } finally {
+            scheduler.unregisterConnection(existingB);
+        }
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty());
+    }
+
+    // Expected behavior from issue 83622 / PR 85420 review: racing onUserChanged() against
+    // unregisterConnection() after ctx.setQualifiedUser(userB) must always preserve exact per-user counts
+    // with neither leaked increments nor over-decrements on a live sibling session.
+    @Test
+    public void testConcurrentOnUserChangedAndUnregisterNeverLeaks() throws Exception {
+        ExecuteEnv.setup();
+        String userA = nextUserName("race_a");
+        String userB = nextUserName("race_b");
+        ensureUserExists(userA);
+        ensureUserExists(userB);
+
+        ConnectScheduler scheduler = new ConnectScheduler(100);
+        ConnectContext existingB = createConnectContextForUser(userB);
+        Assertions.assertTrue(scheduler.registerConnection(existingB).first);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            for (int i = 0; i < 100; i++) {
+                ConnectContext ctx = createConnectContextForUser(userA);
+                Assertions.assertTrue(scheduler.registerConnection(ctx).first);
+                ctx.setQualifiedUser(userB);
+                ctx.setCurrentUserIdentity(new UserIdentity(userB, "%"));
+
+                CyclicBarrier barrier = new CyclicBarrier(2);
+                Future<Pair<Boolean, String>> changeFuture = executor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    return scheduler.onUserChanged(ctx, userA, userB);
+                });
+                Future<?> unregisterFuture = executor.submit(() -> {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    scheduler.unregisterConnection(ctx);
+                    return null;
+                });
+
+                changeFuture.get(10, TimeUnit.SECONDS);
+                unregisterFuture.get(10, TimeUnit.SECONDS);
+
+                Assertions.assertEquals(1, scheduler.getCurrentConnectionMap().size());
+                Assertions.assertNull(scheduler.getUserConnectionMap().get(userA),
+                        "iteration " + i + " leaked old user count: " + scheduler.getUserConnectionMap());
+                Assertions.assertEquals(1, getUserConnCount(scheduler, userB),
+                        "iteration " + i + " corrupted new user count: " + scheduler.getUserConnectionMap());
+                Assertions.assertEquals(1, totalTrackedConnections(scheduler));
+            }
+        } finally {
+            scheduler.unregisterConnection(existingB);
+            executor.shutdownNow();
+            Assertions.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+
+        Assertions.assertEquals(0, scheduler.getCurrentConnectionMap().size());
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty());
+    }
 }
