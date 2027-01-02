@@ -21,6 +21,7 @@ import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TNormalPlanNode;
@@ -187,6 +188,18 @@ public class ProjectNode extends PlanNode {
         return true;
     }
 
+    private boolean requiresProjection(Expr expr) {
+        return expr.contains(node -> {
+            if (!(node instanceof SlotRef slot)) {
+                return false;
+            }
+            Expr definition = slotMap.get(slot.getSlotId());
+            return definition != null && definition.contains(child ->
+                    (child instanceof FunctionCallExpr call && call.isNondeterministicBuiltinFnName()) ||
+                    (child instanceof SlotRef ref && commonSlotMap.containsKey(ref.getSlotId())));
+        });
+    }
+
     @Override
     public boolean pushDownRuntimeFilters(RuntimeFilterPushDownContext context,
                                           Expr probeExpr,
@@ -198,6 +211,12 @@ public class ProjectNode extends PlanNode {
         }
 
         if (!couldBound(probeExpr, description, descTbl)) {
+            return false;
+        }
+
+        // Re-evaluating a non-deterministic expression can change the probe value or select the
+        // wrong filter partition. Common slots are available only within this projection.
+        if (requiresProjection(probeExpr) || partitionByExprs.stream().anyMatch(this::requiresProjection)) {
             return false;
         }
 

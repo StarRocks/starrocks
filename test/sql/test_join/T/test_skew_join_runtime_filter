@@ -1,0 +1,35 @@
+-- name: test_skew_join_runtime_filter
+CREATE DATABASE db_skew_join_rf_${uuid0};
+USE db_skew_join_rf_${uuid0};
+CREATE TABLE sj_probe (id INT NOT NULL, k INT) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num"="1");
+CREATE TABLE sj_build (id INT NOT NULL, k INT) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num"="1");
+INSERT INTO sj_probe VALUES (1, 7), (2, 7), (3, 9), (4, 11), (5, NULL);
+INSERT INTO sj_build VALUES (1, 7), (2, 7), (3, 9);
+SET enable_optimize_skew_join_v1 = true;
+SET enable_optimize_skew_join_v2 = false;
+SET enable_global_runtime_filter = true;
+SET enable_multicolumn_global_runtime_filter = true;
+SET global_runtime_filter_probe_min_size = 0;
+SET broadcast_row_limit = 0;
+-- Both filters must use the same salt as the shuffle.
+function: assert_explain_verbose_contains('SELECT p.id, b.id, e.id FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN sj_build e ON p.id = e.id ORDER BY 1, 2, 3', 'INNER JOIN (PARTITIONED)', ': rand_col), remote = false', ': k), remote = false')
+SELECT p.id, b.id, e.id FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN sj_build e ON p.id = e.id ORDER BY 1, 2, 3;
+-- Together with the existing match on 9, these rows give 8192 non-skewed matches and four matches on 7.
+INSERT INTO sj_probe SELECT generate_series, generate_series FROM TABLE(generate_series(100, 8290));
+INSERT INTO sj_build SELECT generate_series, generate_series FROM TABLE(generate_series(100, 8290));
+SET pipeline_dop = 8;
+SET enable_runtime_adaptive_dop = false;
+SET skew_join_rand_range = 8;
+SET global_runtime_filter_build_max_size = 0;
+SET enable_pipeline_level_multi_partitioned_rf = false;
+SELECT COUNT(e.id) FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN [broadcast] sj_build e ON p.id = e.id;
+SET enable_pipeline_level_multi_partitioned_rf = true;
+function: assert_explain_matches('verbose SELECT COUNT(e.id) FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN [broadcast] sj_build e ON p.id = e.id', 'probe_expr = [(][0-9]+: rand_col[)], partition_exprs = [(][0-9]+: rand_col,[0-9]+: k[)]', 'probe_expr = [(][0-9]+: k[)], partition_exprs = [(][0-9]+: rand_col,[0-9]+: k[)]')
+SELECT COUNT(e.id) FROM sj_probe p JOIN [skew|p.k(7)] sj_build b ON p.k = b.k LEFT JOIN [broadcast] sj_build e ON p.id = e.id;
+CLEANUP {
+    DROP TABLE IF EXISTS default_catalog.db_skew_join_rf_${uuid0}.sj_probe FORCE;
+    DROP TABLE IF EXISTS default_catalog.db_skew_join_rf_${uuid0}.sj_build FORCE;
+    DROP DATABASE IF EXISTS default_catalog.db_skew_join_rf_${uuid0} FORCE;
+} END CLEANUP

@@ -181,6 +181,27 @@ public class RuntimeFilterTest extends PlanTestBase {
     }
 
     @Test
+    public void testRuntimeFilterOnNonDeterministicProjection() throws Exception {
+        String plan = getVerboseExplain("select * from (select v1, cast(rand() * 10 as bigint) as k from t0) x"
+                + " join [broadcast] t1 on x.k = t1.v4");
+        assertContains(plan, "<-> cast(rand[(");
+        assertNotMatches(plan, "probe_expr = .*rand\\(");
+        assertMatches(plan, "probe_expr = \\(\\d+: cast\\)");
+        assertNoUselessRuntimeFilterPlacement(plan);
+
+        plan = getVerboseExplain("select * from (select rand() as r, v1 + 1 as k from t0) x"
+                + " join [broadcast] t1 on x.k = t1.v4");
+        assertContains(plan, "probe_expr = (1: v1 + 1)");
+    }
+
+    @Test
+    public void testTopNRuntimeFilterOnRandomOrder() throws Exception {
+        String plan = getVerboseExplain("select v1 from t0 order by rand() limit 5");
+        assertContains(plan, "rand[(");
+        assertNotMatches(plan, "probe_expr = .*rand\\(");
+    }
+
+    @Test
     public void testNoRuntimeFilterParkedOnNonEvaluatingNode() throws Exception {
         String[] queries = new String[] {
                 "select * from t0 vt1 join [bucket] t0 vt2 on vt1.v1 = vt2.v1"

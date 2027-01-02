@@ -1,0 +1,21 @@
+-- name: test_runtime_filter_nondeterministic_probe
+CREATE DATABASE db_rf_nondeterministic_${uuid0};
+USE db_rf_nondeterministic_${uuid0};
+CREATE TABLE rf_probe (id INT NOT NULL, k INT) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num"="1");
+CREATE TABLE rf_build (id INT NOT NULL, k INT) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 3 PROPERTIES ("replication_num"="1");
+INSERT INTO rf_probe SELECT generate_series, generate_series FROM TABLE(generate_series(1, 100000));
+INSERT INTO rf_build VALUES (1, 7);
+SET enable_stats_to_optimize_skew_join = false;
+SET enable_global_runtime_filter = true;
+SET global_runtime_filter_probe_min_size = 0;
+-- A broadcast join must probe the projected key without drawing a second random value.
+function: assert_explain_matches('verbose SELECT COUNT(*) FROM (SELECT CAST(rand() * 10 AS INT) AS k FROM rf_probe) p JOIN [broadcast] rf_build b ON p.k = b.k', 'INNER JOIN [(]BROADCAST[)]', 'probe_expr = [(][0-9]+: cast[)]')
+-- One in ten rows matches (about 10000). Drawing the key again in the filter leaves about 1000.
+SELECT COUNT(*) BETWEEN 8000 AND 12000 FROM (SELECT CAST(rand() * 10 AS INT) AS k FROM rf_probe) p JOIN [broadcast] rf_build b ON p.k = b.k;
+CLEANUP {
+    DROP TABLE IF EXISTS default_catalog.db_rf_nondeterministic_${uuid0}.rf_probe FORCE;
+    DROP TABLE IF EXISTS default_catalog.db_rf_nondeterministic_${uuid0}.rf_build FORCE;
+    DROP DATABASE IF EXISTS default_catalog.db_rf_nondeterministic_${uuid0} FORCE;
+} END CLEANUP
