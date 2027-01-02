@@ -81,7 +81,7 @@ under the License.
         <aws-v2-sdk.version>2.42.1</aws-v2-sdk.version>
         <avro.version>1.12.0</avro.version>
         <dnsjava.version>3.6.3</dnsjava.version>
-        <nimbusds.version>9.37.2</nimbusds.version>
+        <nimbusds.version>9.37.4</nimbusds.version>
         <protobuf-java.version>3.25.9</protobuf-java.version>
         <paimon.version>2.0.0</paimon.version>
         <fluss.version>1.0.0</fluss.version>
@@ -1938,6 +1938,8 @@ under the License.
                                         <exclude>com.github.luben:zstd-jni:[,1.6.0-1)</exclude>
                                         <!-- gcs-connector below 3.0.25 embeds vulnerable Guava (CVE-2026-102554) and gRPC (CVE-2025-55163) -->
                                         <exclude>com.google.cloud.bigdataoss:gcs-connector:[,3.0.25)</exclude>
+                                        <!-- nimbus-jose-jwt below 9.37.4 is affected by CVE-2025-53864 -->
+                                        <exclude>com.nimbusds:nimbus-jose-jwt:[,9.37.4)</exclude>
                                         <!-- JSP engine, unused by FE; 9.0.93 carries CVE-2025-55754/CVE-2025-52434 -->
                                         <exclude>org.apache.tomcat:*</exclude>
                                         <exclude>org.apache.tomcat.embed:*</exclude>
