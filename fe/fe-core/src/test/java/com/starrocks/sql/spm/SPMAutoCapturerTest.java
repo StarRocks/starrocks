@@ -141,4 +141,38 @@ public class SPMAutoCapturerTest extends PlanTestBase {
         Assertions.assertEquals(failedBefore + 1,
                 getMetricValue("spm_capture_candidate_total", SPMMetrics.CAPTURE_CANDIDATE_FAILED));
     }
+
+    @Test
+    public void testSPMCaptureQualifiesUnqualifiedTableNames() throws Exception {
+        originalPattern = GlobalVariable.spmCaptureIncludeTablePattern;
+        GlobalVariable.spmCaptureIncludeTablePattern = "test\\..*";
+
+        SPMAutoCapturer capturer = new SPMAutoCapturer();
+        Deencapsulation.setField(capturer, "connect", connectContext);
+
+        String db = connectContext.getCurrentCatalog() + "." + connectContext.getDatabase();
+        long capturedBefore = getMetricValue("spm_capture_candidate_total", SPMMetrics.CAPTURE_CANDIDATE_CAPTURED);
+        long tableCountBefore = getMetricValue("spm_capture_candidate_total",
+                SPMMetrics.CAPTURE_CANDIDATE_SKIPPED_TABLE_COUNT);
+        long tableMissingBefore = getMetricValue("spm_capture_candidate_total",
+                SPMMetrics.CAPTURE_CANDIDATE_SKIPPED_TABLE_MISSING);
+        long patternBefore = getMetricValue("spm_capture_candidate_total",
+                SPMMetrics.CAPTURE_CANDIDATE_SKIPPED_PATTERN_MISMATCH);
+
+        Deencapsulation.invoke(capturer, "generateBaseline", List.of(
+                // Names without a database are the tables of the database the query ran in: they exist, and
+                // match a pattern on that database.
+                createQueryHistory(db, "select t0.v1 from t0 join t1 on t0.v1 = t1.v4", "unqualified"),
+                // A table named both with and without its database is one table.
+                createQueryHistory(db, "select t0.v1 from t0 join test.t0 x on t0.v1 = x.v1", "same-table")));
+
+        Assertions.assertEquals(capturedBefore + 1,
+                getMetricValue("spm_capture_candidate_total", SPMMetrics.CAPTURE_CANDIDATE_CAPTURED));
+        Assertions.assertEquals(tableCountBefore + 1,
+                getMetricValue("spm_capture_candidate_total", SPMMetrics.CAPTURE_CANDIDATE_SKIPPED_TABLE_COUNT));
+        Assertions.assertEquals(tableMissingBefore,
+                getMetricValue("spm_capture_candidate_total", SPMMetrics.CAPTURE_CANDIDATE_SKIPPED_TABLE_MISSING));
+        Assertions.assertEquals(patternBefore,
+                getMetricValue("spm_capture_candidate_total", SPMMetrics.CAPTURE_CANDIDATE_SKIPPED_PATTERN_MISMATCH));
+    }
 }
