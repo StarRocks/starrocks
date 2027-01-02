@@ -19,6 +19,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.Status;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.thrift.TGlobalDict;
@@ -82,7 +83,8 @@ public class CacheDictManagerTabletLimitTest extends PlanTestBase {
         table.maySetDatabaseId(connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test").getId());
         new MockUp<StatisticExecutor>() {
             @Mock
-            public Pair<List<TStatisticData>, Status> queryDictSync(Long dbId, Long tableId, ColumnId columnId) {
+            public Pair<List<TStatisticData>, Status> queryDictSync(ConnectContext context, Long dbId, Long tableId,
+                                                                    ColumnId columnId) {
                 scans.incrementAndGet();
                 TGlobalDict dict = new TGlobalDict();
                 dict.setIds(List.of(1));

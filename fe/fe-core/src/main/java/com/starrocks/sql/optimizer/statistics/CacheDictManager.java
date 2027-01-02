@@ -38,10 +38,12 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldAccessPathNormalizer;
+import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.TGlobalDict;
 import com.starrocks.thrift.TStatisticData;
 import org.apache.logging.log4j.LogManager;
@@ -57,6 +59,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 
 import static com.starrocks.statistic.StatisticExecutor.queryDictSync;
@@ -75,6 +79,8 @@ import static com.starrocks.statistic.StatisticExecutor.queryDictSync;
  * - Uses Caffeine AsyncLoadingCache bounded by total dictionary bytes (Config.low_cardinality_dict_cache_max_bytes)
  * - Cache entries are keyed by ColumnIdentifier (tableId + columnName)
  * - Cache automatically loads dictionaries asynchronously when accessed
+ * - A column has at most one running collection. Invalidating the entry cancels it, and the next one starts
+ *   only after it has stopped
  * <p>
  * 3. Version Control:
  * - Each dictionary has a version timestamp for consistency checking
@@ -145,6 +151,15 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         return INSTANCE;
     }
 
+    // How often getGlobalDictSync collects again when its collection was skipped or cancelled.
+    private static final int MAX_SYNC_ATTEMPTS = 5;
+
+    // The running collection of each column. The cache alone does not keep a column to one collection at a time: an
+    // invalidation drops the entry of a running collection, which takes a while to stop, and the next lookup would
+    // start another one next to it. A collection is added when it starts, not when it is submitted, because one the
+    // full pool drops never ends.
+    private final ConcurrentMap<ColumnIdentifier, DictCollection> runningCollections = new ConcurrentHashMap<>();
+
     private final AsyncCacheLoader<ColumnIdentifier, Optional<ColumnDict>> dictLoader =
             new AsyncCacheLoader<ColumnIdentifier, Optional<ColumnDict>>() {
                 @Override
@@ -152,36 +167,15 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                 CompletableFuture<Optional<ColumnDict>> asyncLoad(
                         @NonNull ColumnIdentifier columnIdentifier,
                         @NonNull Executor executor) {
-                    CompletableFuture<Optional<ColumnDict>> future = CompletableFuture.supplyAsync(() -> {
-                        try {
-                            long tableId = columnIdentifier.getTableId();
-                            ColumnId columnName = columnIdentifier.getColumnName();
-                            if (exceedsTabletLimit(columnIdentifier)) {
-                                // Not added to NO_DICT_STRING_COLUMNS: a later lookup drops this empty and
-                                // checks again, so a raised limit or a smaller table takes effect.
-                                return Optional.empty();
-                            }
-                            Pair<List<TStatisticData>, Status> result = queryDictSync(columnIdentifier.getDbId(),
-                                    tableId, columnName);
-                            if (result.second.isGlobalDictError()) {
-                                LOG.debug("{}-{} isn't low cardinality string column", tableId, columnName);
-                                NO_DICT_STRING_COLUMNS.add(columnIdentifier);
-                                return Optional.empty();
-                            } else {
-                                // check TStatisticData is not empty, There may be no such column Statistics in BE
-                                if (!result.first.isEmpty()) {
-                                    return deserializeColumnDict(tableId, columnName, result.first.get(0));
-                                } else {
-                                    return Optional.empty();
-                                }
-                            }
-
-                        } catch (RuntimeException e) {
-                            throw e;
-                        } catch (Exception e) {
-                            throw new CompletionException(e);
-                        }
-                    }, executor);
+                    DictCollection future = new DictCollection(columnIdentifier);
+                    if (runningCollections.containsKey(columnIdentifier)) {
+                        // An invalidated collection of this column has not stopped yet. hasGlobalDict drops this
+                        // empty, so the column is collected again once it has.
+                        LOG.debug("{} is still being collected, do not collect it again", columnIdentifier);
+                        future.skip();
+                        return future;
+                    }
+                    executor.execute(future);
                     // Rejected columns are also in NO_DICT_STRING_COLUMNS (which short-circuits lookups),
                     // so their cached empty is redundant and never invalidated -- drop it so empties can't
                     // pile up under the byte cap. Async so it runs after Caffeine stores the entry.
@@ -209,6 +203,116 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                     ENTRY_OVERHEAD_BYTES + value.map(ColumnDict::getByteSize).orElse(0))
             .executor(ThreadPoolManager.getStatsCacheThread())
             .buildAsync(dictLoader);
+
+    /**
+     * One collection of a column's dict, and the future of its result. It completes empty when it is not used:
+     * because another collection of the column was running, or because the dict was invalidated meanwhile.
+     */
+    private final class DictCollection extends CompletableFuture<Optional<ColumnDict>> implements Runnable {
+        private final ColumnIdentifier column;
+        // Skipped or cancelled, so an empty result says nothing about the column.
+        private volatile boolean abandoned = false;
+        // The context of the collection's query, once it has one.
+        private volatile ConnectContext context;
+
+        private DictCollection(ColumnIdentifier column) {
+            this.column = column;
+        }
+
+        private void skip() {
+            abandoned = true;
+            complete(Optional.empty());
+        }
+
+        @Override
+        public void run() {
+            if (abandoned || runningCollections.putIfAbsent(column, this) != null) {
+                skip();
+                return;
+            }
+            Optional<ColumnDict> dict = Optional.empty();
+            Throwable error = null;
+            try {
+                dict = collectDict(this);
+            } catch (Throwable t) {
+                error = t;
+            }
+            // Before completing, so that whoever waits for this collection can start the next one.
+            runningCollections.remove(column, this);
+            if (abandoned) {
+                LOG.info("the cancelled dict collection for table:{} column:{} stopped",
+                        column.getTableId(), column.getColumnName());
+                complete(Optional.empty());
+            } else if (error != null) {
+                completeExceptionally(error);
+            } else {
+                complete(dict);
+            }
+        }
+
+        // Called with the locks of a transaction being applied, so it must not wait. Planning looks at the context's
+        // flag. Once the query is deployed its coordinator has to be told, which waits for the coordinator's lock.
+        private void cancelCollection() {
+            abandoned = true;
+            ConnectContext queryContext = context;
+            if (queryContext == null) {
+                return;
+            }
+            LOG.info("cancel the running dict collection for table:{} column:{} because its dict was invalidated",
+                    column.getTableId(), column.getColumnName());
+            queryContext.setKilled();
+            CompletableFuture.runAsync(() -> {
+                // Without an executor the query is not deployed yet, and will see the flag before it is.
+                StmtExecutor executor = queryContext.getExecutor();
+                if (executor != null) {
+                    executor.cancel("the global dict was invalidated while it was collected");
+                }
+            });
+        }
+
+        // Returns whether the collection may go on with the context.
+        private boolean attach(ConnectContext queryContext) {
+            context = queryContext;
+            // cancelCollection sets the flag before it reads the context, so one of the two sees the other.
+            return !abandoned;
+        }
+    }
+
+    private Optional<ColumnDict> collectDict(DictCollection collection) {
+        ColumnIdentifier columnIdentifier = collection.column;
+        try {
+            long tableId = columnIdentifier.getTableId();
+            ColumnId columnName = columnIdentifier.getColumnName();
+            if (exceedsTabletLimit(columnIdentifier)) {
+                // Not added to NO_DICT_STRING_COLUMNS: a later lookup drops this empty and
+                // checks again, so a raised limit or a smaller table takes effect.
+                return Optional.empty();
+            }
+            ConnectContext context = StatisticUtils.buildConnectContext();
+            if (!collection.attach(context)) {
+                return Optional.empty();
+            }
+            Pair<List<TStatisticData>, Status> result = queryDictSync(context, columnIdentifier.getDbId(),
+                    tableId, columnName);
+            if (result.second.isGlobalDictError()) {
+                LOG.debug("{}-{} isn't low cardinality string column", tableId, columnName);
+                NO_DICT_STRING_COLUMNS.add(columnIdentifier);
+                return Optional.empty();
+            } else {
+                // check TStatisticData is not empty, There may be no such column Statistics in BE
+                if (!result.first.isEmpty()) {
+                    return deserializeColumnDict(tableId, columnName, result.first.get(0));
+                } else {
+                    return Optional.empty();
+                }
+            }
+
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new CompletionException(e);
+        }
+    }
 
     // Whether the table has more tablets than dict_collect_max_tablets (<= 0 disables the limit).
     private static boolean exceedsTabletLimit(ColumnIdentifier columnIdentifier) {
@@ -385,14 +489,15 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             return;
         }
 
-        if (!dictStatistics.asMap().containsKey(columnIdentifier)) {
+        CompletableFuture<Optional<ColumnDict>> removed = dictStatistics.asMap().remove(columnIdentifier);
+        if (removed == null) {
             return;
         }
 
         LOG.info("remove dict for table:{} column:{}", tableId, columnName);
-        dictStatistics.synchronous().invalidate(columnIdentifier);
+        cancelIfUnfinished(removed);
 
-        // A real present->invalidated transition just happened (the containsKey guard above skips the
+        // A real present->invalidated transition just happened (the null check above skips the
         // no-op case where the dictionary is already absent). Record it and, if this column keeps
         // thrashing, forbid it so it stops being collected.
         recordInvalidationAndMaybeForbid(table, columnName, columnIdentifier);
@@ -417,6 +522,13 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                 }
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    // Stops the collection behind an entry that was removed from the cache: its dict would not be used.
+    private static void cancelIfUnfinished(CompletableFuture<Optional<ColumnDict>> removed) {
+        if (removed instanceof DictCollection collection && !collection.isDone()) {
+            collection.cancelCollection();
         }
     }
 
@@ -608,12 +720,25 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         }
         columnIdentifier.setDbId(dbId);
 
-        CompletableFuture<Optional<ColumnDict>> columnFuture = dictStatistics.get(columnIdentifier);
-        try {
-            return columnFuture.get();
-        } catch (Exception e) {
-            LOG.warn(String.format("get dict cache for %d: %s failed", tableId, columnName), e);
+        for (int attempt = 0; attempt < MAX_SYNC_ATTEMPTS; attempt++) {
+            // An invalidated collection keeps the column from being collected until it has stopped.
+            DictCollection running = runningCollections.get(columnIdentifier);
+            if (running != null) {
+                running.handle((dict, error) -> null).join();
+            }
+            CompletableFuture<Optional<ColumnDict>> columnFuture = dictStatistics.get(columnIdentifier);
+            try {
+                Optional<ColumnDict> dict = columnFuture.get();
+                if (dict.isPresent() || !(columnFuture instanceof DictCollection collection) || !collection.abandoned) {
+                    return dict;
+                }
+            } catch (Exception e) {
+                LOG.warn(String.format("get dict cache for %d: %s failed", tableId, columnName), e);
+                return Optional.empty();
+            }
+            dictStatistics.asMap().remove(columnIdentifier, columnFuture);
         }
+        LOG.info("no dict for table:{} column:{}, it was invalidated each time it was collected", tableId, columnName);
         return Optional.empty();
     }
 
@@ -663,9 +788,8 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
     // whose version updateGlobalDict would then give the dict. Not counted toward the thrash guard: a load that was
     // not checked against a dict says nothing about the column.
     //
-    // A collection still running may or may not have read the load. It is left to finish, so that a column has one
-    // collection at a time as before, but its result is not used: the entry completes empty, hasGlobalDict drops it
-    // at its next lookup, and the lookup after that collects again, as it would after refusing an out-of-date dict.
+    // A collection still running may or may not have read the load, so it is cancelled. The column is collected again
+    // at a lookup after it has stopped.
     @Override
     public void removeGlobalDictsNotValidatedBy(OlapTable table, Collection<ColumnId> validColumns) {
         if (GlobalStateMgr.isCheckpointThread()) {
@@ -684,11 +808,10 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             }
             // Conditional on the entry seen here, so that an entry a planner replaced meanwhile is left alone.
             if (!future.isDone()) {
-                CompletableFuture<Optional<ColumnDict>> discarded =
-                        future.handle((dict, error) -> Optional.<ColumnDict>empty());
-                if (dictStatistics.asMap().replace(columnIdentifier, future, discarded)) {
+                if (dictStatistics.asMap().remove(columnIdentifier, future)) {
                     LOG.info("discard the running dict collection for table:{} column:{} because a load became " +
                             "visible while it ran", tableId, column.getColumnId());
+                    cancelIfUnfinished(future);
                 }
             } else if (!future.isCompletedExceptionally() && future.join().isPresent()
                     && !validColumns.contains(column.getColumnId())) {
@@ -721,7 +844,10 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             }
         }
         for (ColumnIdentifier column : toRemove) {
-            dictStatistics.synchronous().invalidate(column);
+            CompletableFuture<Optional<ColumnDict>> removed = dictStatistics.asMap().remove(column);
+            if (removed != null) {
+                cancelIfUnfinished(removed);
+            }
         }
     }
 

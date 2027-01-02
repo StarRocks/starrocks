@@ -154,7 +154,8 @@ public class StatisticExecutorTest extends PlanTestBase {
         ColumnId columnId = table.getColumn("#os").getColumnId();
 
         Pair<List<TStatisticData>, Status> result =
-                StatisticExecutor.queryDictSync(db.getId(), table.getId(), columnId);
+                StatisticExecutor.queryDictSync(StatisticUtils.buildConnectContext(), db.getId(), table.getId(),
+                        columnId);
 
         // Before the fix, the generated "as _dict_merge_#os" alias fails to parse and
         // queryDictSync would throw a ParsingException instead of returning here.

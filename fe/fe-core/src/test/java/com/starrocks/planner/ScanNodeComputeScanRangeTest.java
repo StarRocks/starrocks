@@ -23,12 +23,14 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
+import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TOlapTablePartition;
@@ -222,6 +224,51 @@ public class ScanNodeComputeScanRangeTest {
                 GlobalStateMgr.getCurrentState().getWarehouseMgr().getBackgroundComputeResource();
         Assertions.assertDoesNotThrow(() -> metaScanNode.computeRangeLocations(computeResource));
         Assertions.assertEquals(1, invokeCounter.get());
+    }
+
+    @Test
+    public void testMetaScanNodeStopsBetweenBatchesWhenCancelled() {
+        OlapTable olapTable =
+                (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable("test", "t1");
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        desc.setTable(olapTable);
+        ComputeResource computeResource =
+                GlobalStateMgr.getCurrentState().getWarehouseMgr().getBackgroundComputeResource();
+        ConnectContext scanContext = new ConnectContext();
+        AtomicInteger batches = new AtomicInteger(0);
+        AtomicInteger cancelAtBatch = new AtomicInteger(-1);
+        new MockUp<StarClient>() {
+            @Mock
+            public List<ShardInfo> getShardInfo(Invocation invocation, String serviceId, List<Long> shardIds,
+                                                long workerGroupId) throws StarClientException {
+                if (batches.incrementAndGet() == cancelAtBatch.get()) {
+                    scanContext.setKilled();
+                }
+                return invocation.proceed(serviceId, shardIds, workerGroupId);
+            }
+        };
+
+        int savedBatchSize = Config.star_client_get_shard_info_batch_size;
+        Config.star_client_get_shard_info_batch_size = 3;
+        try (var ignored = scanContext.bindScope()) {
+            MetaScanNode scanNode = new MetaScanNode(new PlanNodeId(1), desc, olapTable, Maps.newHashMap(), List.of(),
+                    null, olapTable.getBaseIndexMetaId(), null);
+            scanNode.computeRangeLocations(computeResource);
+            // 10 tablets in batches of 3, each tablet resolved by its batch.
+            Assertions.assertEquals(4, batches.get());
+            Assertions.assertEquals(10, scanNode.getScanRangeLocations(0).size());
+
+            batches.set(0);
+            cancelAtBatch.set(2);
+            MetaScanNode cancelled = new MetaScanNode(new PlanNodeId(2), desc, olapTable, Maps.newHashMap(), List.of(),
+                    null, olapTable.getBaseIndexMetaId(), null);
+            Assertions.assertThrows(StarRocksPlannerException.class,
+                    () -> cancelled.computeRangeLocations(computeResource));
+            Assertions.assertEquals(2, batches.get());
+            Assertions.assertTrue(cancelled.getScanRangeLocations(0).isEmpty());
+        } finally {
+            Config.star_client_get_shard_info_batch_size = savedBatchSize;
+        }
     }
 
     @Test

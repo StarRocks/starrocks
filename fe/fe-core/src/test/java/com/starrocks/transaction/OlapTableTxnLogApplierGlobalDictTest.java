@@ -193,7 +193,7 @@ public class OlapTableTxnLogApplierGlobalDictTest {
     }
 
     @Test
-    public void testACollectionRunningWhenALoadBecomesVisibleFinishesButIsNotUsed() {
+    public void testACollectionRunningWhenALoadBecomesVisibleIsNotUsed() {
         publish(P2, 2000L);
         // It may or may not have read the load, whichever order the loads became visible in.
         assertARunningCollectionIsNotUsed(() -> publish(P1, 3000L));
@@ -205,19 +205,14 @@ public class OlapTableTxnLogApplierGlobalDictTest {
         cache().put(column(), running);
         publishALoad.run();
 
-        // The entry stays while the collection runs, so a planner lookup does not start a second one.
-        CompletableFuture<Optional<ColumnDict>> entry = cache().getIfPresent(column());
-        Assertions.assertNotNull(entry);
-        Assertions.assertFalse(entry.isDone());
-        Assertions.assertFalse(plannerAcceptsTheDict());
-        Assertions.assertSame(entry, cache().getIfPresent(column()));
+        // CacheDictManagerRunningCollectionTest covers that the collection is cancelled and no second one starts.
+        Assertions.assertFalse(cache().asMap().containsKey(column()));
 
         // Its result is not used, even with a version the planner would accept.
         running.complete(Optional.of(new ColumnDict(
                 ImmutableMap.of(ByteBuffer.wrap("a".getBytes(StandardCharsets.UTF_8)), 1),
                 table.getGlobalDictVersionTime())));
         Assertions.assertFalse(plannerAcceptsTheDict());
-        cache().synchronous().invalidate(column());
     }
 
     @Test

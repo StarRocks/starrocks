@@ -562,8 +562,12 @@ public class StatisticExecutor {
     }
 
     // If you call this function, you must ensure that the db lock is added
-    public static Pair<List<TStatisticData>, Status> queryDictSync(Long dbId, Long tableId, ColumnId columnId)
-            throws Exception {
+    /**
+     * Runs the collection in {@code context}, which must be new. Killing the context stops it: while it is planned,
+     * and through the context's executor once it runs.
+     */
+    public static Pair<List<TStatisticData>, Status> queryDictSync(ConnectContext context, Long dbId, Long tableId,
+                                                                   ColumnId columnId) throws Exception {
         if (dbId == -1) {
             return Pair.create(Collections.emptyList(), Status.OK);
         }
@@ -594,13 +598,14 @@ public class StatisticExecutor {
                     CacheDictManager.LOW_CARDINALITY_THRESHOLD + ") as " +
                     StatisticUtils.quoting("_dict_merge_" + columnName) +
                     " from " + StatisticUtils.quoting(catalogName, db.getOriginName(), table.getName()) + " [_META_]";
-            return executeStatisticDQLWithoutContext(sql);
+            return executeDictDQL(context, sql);
         } else {
-            return queryDictSyncForJson(dbId, tableId, columnId, version, db, table);
+            return queryDictSyncForJson(context, dbId, tableId, columnId, version, db, table);
         }
     }
 
-    private static Pair<List<TStatisticData>, Status> queryDictSyncForJson(Long dbId, Long tableId,
+    private static Pair<List<TStatisticData>, Status> queryDictSyncForJson(ConnectContext context, Long dbId,
+                                                                           Long tableId,
                                                                            ColumnId columnId,
                                                                            long version,
                                                                            Database db, Table table) throws TException {
@@ -626,35 +631,33 @@ public class StatisticExecutor {
                 StatisticUtils.quoting("_dict_merge_" + columnAlias) +
                 " from " + StatisticUtils.quoting(catalogName, db.getOriginName(), table.getName()) + " [_META_]";
 
-        return executeStatisticDQLWithoutContext(sql);
+        return executeDictDQL(context, sql);
     }
 
-    private static Pair<List<TStatisticData>, Status> executeStatisticDQLWithoutContext(String sql) throws TException {
+    private static Pair<List<TStatisticData>, Status> executeDictDQL(ConnectContext context, String sql)
+            throws TException {
         RemoteFilesSampleStrategy strategy = new RemoteFilesSampleStrategy();
-        return executeStatisticDQLWithSample(sql, strategy);
-    }
-
-    private static Pair<List<TStatisticData>, Status> executeStatisticDQLWithSample(
-            String sql, RemoteFilesSampleStrategy strategy) throws TException {
-        ConnectContext context = StatisticUtils.buildConnectContext();
         // The parallelism degree of low-cardinality dict collect task is uniformly set to 1 to
         // prevent collection tasks from occupying a large number of be execution threads and scan threads.
         context.getSessionVariable().setPipelineDop(1);
-        context.setThreadLocalInfo();
-        StatementBase parsedStmt = SqlParser.parseOneWithStarRocksDialect(sql, context.getSessionVariable());
+        // Unbound at the end, so that a killed context does not stay on the pool's thread.
+        try (var ignored = context.bindScope()) {
+            StatementBase parsedStmt = SqlParser.parseOneWithStarRocksDialect(sql, context.getSessionVariable());
 
-        ExecPlan execPlan = StatementPlanner.plan(parsedStmt, context, TResultSinkType.STATISTIC);
+            ExecPlan execPlan = StatementPlanner.plan(parsedStmt, context, TResultSinkType.STATISTIC);
 
-        assert execPlan != null;
-        List<ScanNode> scanNodes = execPlan.getScanNodes();
-        scanNodes.forEach(scanNode -> scanNode.setScanSampleStrategy(strategy));
+            assert execPlan != null;
+            List<ScanNode> scanNodes = execPlan.getScanNodes();
+            scanNodes.forEach(scanNode -> scanNode.setScanSampleStrategy(strategy));
 
-        StmtExecutor executor = StmtExecutor.newInternalExecutor(context, parsedStmt);
-        Pair<List<TResultBatch>, Status> sqlResult = executor.executeStmtWithExecPlan(context, execPlan);
-        if (!sqlResult.second.ok()) {
-            return Pair.create(Collections.emptyList(), sqlResult.second);
-        } else {
-            return Pair.create(deserializerStatisticData(sqlResult.first), sqlResult.second);
+            StmtExecutor executor = StmtExecutor.newInternalExecutor(context, parsedStmt);
+            context.setExecutor(executor);
+            Pair<List<TResultBatch>, Status> sqlResult = executor.executeStmtWithExecPlan(context, execPlan);
+            if (!sqlResult.second.ok()) {
+                return Pair.create(Collections.emptyList(), sqlResult.second);
+            } else {
+                return Pair.create(deserializerStatisticData(sqlResult.first), sqlResult.second);
+            }
         }
     }
 
