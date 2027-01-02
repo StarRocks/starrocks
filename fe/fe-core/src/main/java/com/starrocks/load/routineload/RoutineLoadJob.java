@@ -1991,18 +1991,40 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
         writeLock();
         try {
+<<<<<<< HEAD
+=======
+            // A RESUME since the caller checked the state may have created tasks already, which would keep what this
+            // ALTER changes, such as the execution mode, while SHOW reports the new values.
+            if (state != JobState.PAUSED) {
+                throw new DdlException("Only supports modification of PAUSED jobs");
+            }
+            if (jobProperties != null) {
+                // under the lock, so that another ALTER cannot change the execution mode after the check
+                checkAgainstExecutionMode(jobProperties);
+            }
+            final RoutineLoadDataSourceProperties completedProperties =
+                    dataSourceProperties == null ? null : completeDataSourceProperties(dataSourceProperties);
+>>>>>>> 64d9887 ([BugFix] Persist the start offsets of Kafka routine load partitions (#89330))
             AlterRoutineLoadJobOperationLog log = new AlterRoutineLoadJobOperationLog(id,
-                    jobProperties, dataSourceProperties, originStatement);
+                    jobProperties, completedProperties, originStatement);
             GlobalStateMgr.getCurrentState().getEditLog().logAlterRoutineLoadJob(log,
-                    wal -> applyModifyJob(routineLoadDesc, jobProperties, dataSourceProperties));
+                    wal -> applyModifyJob(routineLoadDesc, jobProperties, completedProperties));
         } finally {
             writeUnlock();
         }
     }
 
-    private void applyModifyJob(RoutineLoadDesc routineLoadDesc,
-                                Map<String, String> jobProperties,
-                                RoutineLoadDataSourceProperties dataSourceProperties) {
+    // The data source properties for the journal record of an ALTER: what the statement gives, and what the record has to
+    // carry besides. The given ones belong to the statement and stay as they are. Called under the write lock, before the
+    // record is written.
+    protected RoutineLoadDataSourceProperties completeDataSourceProperties(
+            RoutineLoadDataSourceProperties dataSourceProperties) {
+        return dataSourceProperties;
+    }
+
+    protected void applyModifyJob(RoutineLoadDesc routineLoadDesc,
+                                  Map<String, String> jobProperties,
+                                  RoutineLoadDataSourceProperties dataSourceProperties) {
         if (routineLoadDesc != null) {
             setRoutineLoadDesc(routineLoadDesc);
             mergeLoadDescToOriginStatement(routineLoadDesc);
