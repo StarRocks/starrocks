@@ -1,0 +1,22 @@
+-- name: test_not_in_constant_correlated
+create table l_${uuid0} (k int not null, a int, b int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+create table r_${uuid0} (k int not null, a int, b int) duplicate key(k) distributed by hash(k) buckets 2 properties("replication_num" = "1");
+insert into l_${uuid0} values (1, 1, 2), (2, 1, null), (3, 2, 2), (4, 2, 3), (5, 3, 2), (6, 3, null), (7, 4, 2), (8, null, 2), (9, null, null);
+insert into r_${uuid0} values (1, 1, 2), (2, 1, 5), (3, 2, null), (4, 3, 5), (5, null, 2);
+select k from l_${uuid0} where 2 not in (select b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
+select l_${uuid0}.k from l_${uuid0} left anti join r_${uuid0} on r_${uuid0}.a = l_${uuid0}.a and (r_${uuid0}.b = 2 or r_${uuid0}.b is null) order by k;
+select k from l_${uuid0} where 2 not in (select b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a and r_${uuid0}.k > l_${uuid0}.k) order by k;
+select k from (select 2 c, a, k from l_${uuid0}) t where c not in (select b from r_${uuid0} where r_${uuid0}.a = t.a) order by k;
+select k from l_${uuid0} where b not in (select 2 from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
+select l_${uuid0}.k from l_${uuid0} left anti join r_${uuid0} on r_${uuid0}.a = l_${uuid0}.a and (l_${uuid0}.b = 2 or l_${uuid0}.b is null) order by k;
+select k from l_${uuid0} where null not in (select b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
+select k from l_${uuid0} where b not in (select null from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
+select k from l_${uuid0} where 2 not in (select 2 from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
+select k from l_${uuid0} where 2 not in (select 3 from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
+select k from l_${uuid0} where (2, 2) not in (select b, a from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
+select k from l_${uuid0} where (k, 2) not in (select k, b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
+select l_${uuid0}.k from l_${uuid0} left anti join r_${uuid0} on r_${uuid0}.a = l_${uuid0}.a and l_${uuid0}.k = r_${uuid0}.k and (r_${uuid0}.b = 2 or r_${uuid0}.b is null) order by k;
+select k from l_${uuid0} where 2 in (select b from r_${uuid0} where r_${uuid0}.a = l_${uuid0}.a) order by k;
+select k from l_${uuid0} where true not in (select r_${uuid0}.a = 1 and r_${uuid0}.b = 2 from r_${uuid0} where r_${uuid0}.k = l_${uuid0}.k) order by k;
+select l_${uuid0}.k from l_${uuid0} left anti join r_${uuid0} on r_${uuid0}.k = l_${uuid0}.k and (r_${uuid0}.a = 1 or r_${uuid0}.a is null) and (r_${uuid0}.b = 2 or r_${uuid0}.b is null) order by k;
+select k from l_${uuid0} where true not in (select r_${uuid0}.a = 1 and r_${uuid0}.b = 2 from r_${uuid0} where r_${uuid0}.k > 2) order by k;

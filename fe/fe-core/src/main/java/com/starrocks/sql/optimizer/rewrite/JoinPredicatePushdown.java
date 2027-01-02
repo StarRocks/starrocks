@@ -74,8 +74,58 @@ public class JoinPredicatePushdown {
 
     public OptExpression pushdown(ScalarOperator predicateToPush) {
         Preconditions.checkState(joinOptExpression.getOp() instanceof LogicalJoinOperator);
+        if (isOnPredicate) {
+            predicateToPush = rewriteNullAwareAntiJoin(predicateToPush);
+        }
         ScalarOperator derivedPredicate = predicateDerive(predicateToPush);
         return pushDownPredicate(derivedPredicate);
+    }
+
+    /**
+     * A null aware left anti join needs an equality of NOT IN that uses both children as join key. The comparison uses
+     * only one child, or none, if one side of it is a constant: 2 NOT IN (select b from r where r.k = l.k).
+     * <p>
+     * A row of the subquery removes the outer row if no comparison is false for it. So a comparison `p` that is not a
+     * key is replaced by `p OR p IS NULL`. If no key is left, the correlated equalities are the keys of an ordinary
+     * left anti join. Without them it stays a null aware nested loop join.
+     */
+    private ScalarOperator rewriteNullAwareAntiJoin(ScalarOperator onPredicate) {
+        LogicalJoinOperator join = joinOptExpression.getOp().cast();
+        if (!join.getJoinType().isNullAwareLeftAntiJoin()) {
+            return onPredicate;
+        }
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(onPredicate);
+        List<BinaryPredicateOperator> equalities = JoinHelper.getEqualsPredicate(
+                joinOptExpression.inputAt(0).getOutputColumns(), joinOptExpression.inputAt(1).getOutputColumns(), conjuncts);
+        if (equalities.isEmpty()) {
+            return onPredicate;
+        }
+
+        boolean hasNullAwareKey = equalities.stream().anyMatch(p -> !p.isCorrelated());
+        ScalarOperatorRewriter rewriter = new ScalarOperatorRewriter();
+        List<ScalarOperator> newConjuncts = Lists.newArrayList();
+        for (ScalarOperator conjunct : conjuncts) {
+            if (conjunct.isJoinDerived() && !equalities.contains(conjunct)) {
+                ScalarOperator notFalse = rewriter.rewrite(
+                        Utils.compoundOr(conjunct, new IsNullPredicateOperator(false, conjunct.clone())),
+                        ScalarOperatorRewriter.DEFAULT_REWRITE_RULES);
+                if (!notFalse.isConstantTrue()) {
+                    newConjuncts.add(notFalse);
+                }
+            } else if (!hasNullAwareKey && conjunct.isCorrelated()) {
+                ScalarOperator key = conjunct.clone();
+                key.setCorrelated(false);
+                newConjuncts.add(key);
+            } else {
+                newConjuncts.add(conjunct);
+            }
+        }
+        ScalarOperator newOnPredicate = Utils.compoundAnd(newConjuncts);
+        joinOptExpression = OptExpression.create(new LogicalJoinOperator.Builder().withOperator(join)
+                .setJoinType(hasNullAwareKey ? join.getJoinType() : JoinOperator.LEFT_ANTI_JOIN)
+                .setOnPredicate(newOnPredicate)
+                .build(), joinOptExpression.getInputs());
+        return newOnPredicate;
     }
 
     private void getJoinPushdownOnPredicates(
