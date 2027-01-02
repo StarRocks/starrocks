@@ -14,7 +14,9 @@
 
 #include "service/service_be/internal_service.h"
 
+#include <brpc/channel.h>
 #include <brpc/controller.h>
+#include <brpc/server.h>
 #include <google/protobuf/descriptor.h>
 #include <gtest/gtest.h>
 
@@ -484,6 +486,27 @@ TEST_F(InternalServiceTest, test_fetch_datacache_via_brpc) {
     }
 }
 #endif
+
+// A transmit_chunk served by a bRPC server reports how long the request waited before the handler started.
+TEST_F(InternalServiceTest, test_transmit_chunk_reports_receiver_queue_time) {
+    BackendInternalServiceImpl<PInternalService> service(ExecEnv::GetInstance(), nullptr, _load_channel_mgr.get());
+    brpc::Server server;
+    brpc::ServerOptions options;
+    options.num_threads = 2;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, &options));
+    brpc::Channel channel;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), nullptr));
+    PInternalService_Stub stub(&channel);
+
+    // No receiver is registered for the request, so it is dropped and the RPC succeeds.
+    brpc::Controller cntl;
+    PTransmitChunkParams request;
+    PTransmitChunkResult response;
+    stub.transmit_chunk(&cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ASSERT_TRUE(response.has_receiver_queue_time());
+}
 
 TEST_F(InternalServiceTest, test_call_method_records_rpc_payload_bytes) {
     // The process-wide ServiceMetrics is shared with the other metric tests, so install the very
