@@ -27,11 +27,13 @@ public:
                                           int32_t plan_node_id, int32_t driver_sequence,
                                           std::atomic<int64_t>& shared_limit_countdown,
                                           Observable& shared_limit_observable,
+                                          Observable& shared_limit_progress_observable,
                                           const char* name = "aggregate_distinct_blocking_sink")
             : Operator(factory, id, name, plan_node_id, false, driver_sequence),
               _aggregator(std::move(aggregator)),
               _shared_limit_countdown(shared_limit_countdown),
-              _shared_limit_observable(shared_limit_observable) {
+              _shared_limit_observable(shared_limit_observable),
+              _shared_limit_progress_observable(shared_limit_progress_observable) {
         _aggregator->set_aggr_phase(AggrPhase2);
         _aggregator->ref();
     }
@@ -81,6 +83,8 @@ private:
     std::atomic<int64_t>& _shared_limit_countdown;
     // The other sinks sharing _shared_limit_countdown, woken when it runs out (see push_chunk).
     Observable& _shared_limit_observable;
+    // Whoever waits for _shared_limit_countdown to go down without being used up (see push_chunk).
+    Observable& _shared_limit_progress_observable;
     // Set by the factory when the plan allows outputting keys while consuming input (see may_output_new_keys).
     bool _may_output_new_keys = false;
     // Each new key goes to the aggregator's chunk buffer as soon as it is inserted; the source reads that buffer
@@ -108,7 +112,8 @@ public:
     OperatorPtr create(int32_t degree_of_parallelism, int32_t driver_sequence) override {
         auto op = std::make_shared<AggregateDistinctBlockingSinkOperator>(
                 _aggregator_factory->get_or_create(driver_sequence), this, _id, _plan_node_id, driver_sequence,
-                _aggregator_factory->get_shared_limit_countdown(), _aggregator_factory->shared_limit_observable());
+                _aggregator_factory->get_shared_limit_countdown(), _aggregator_factory->shared_limit_observable(),
+                _aggregator_factory->shared_limit_progress_observable());
         op->set_may_output_new_keys(_may_output_new_keys);
         return op;
     }

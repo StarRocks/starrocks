@@ -77,6 +77,16 @@ public:
     bool need_input() const;
     bool is_finished() const;
 
+    // Rows pushed but not yet ready to pull.
+    size_t pending_rows() const { return _in_chunk != nullptr ? _in_chunk->num_rows() : 0; }
+    // Makes the pending rows ready to pull now, if nothing else is.
+    void flush() {
+        if (_out_chunk == nullptr && _in_chunk != nullptr) {
+            _out_chunk = std::move(_in_chunk);
+            _mem_usage = 0;
+        }
+    }
+
 private:
     static bool _check_json_schema_equallity(const Chunk* one, const Chunk* two);
 

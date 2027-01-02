@@ -356,6 +356,7 @@ StatusOr<pipeline::OpFactories> UnionNode::decompose_to_pipeline(pipeline::Pipel
     size_t i = 0;
     // UnionPassthroughOperator is used for the passthrough sub-node.
     for (; i < _first_materialized_child_idx; i++) {
+        context->pass_row_demand(id(), child(i)->id());
         ASSIGN_OR_RETURN(auto child_ops, child(i)->decompose_to_pipeline(context));
         if (!_local_partition_by_exprs.empty()) {
             child_ops = ::starrocks::pipeline::builder::maybe_interpolate_local_bucket_shuffle_exchange(
@@ -387,6 +388,7 @@ StatusOr<pipeline::OpFactories> UnionNode::decompose_to_pipeline(pipeline::Pipel
 
     // ProjectOperatorFactory is used for the materialized sub-node.
     for (; i < _children.size(); i++) {
+        context->pass_row_demand(id(), child(i)->id());
         ASSIGN_OR_RETURN(auto child_ops, child(i)->decompose_to_pipeline(context));
         std::vector<ExprContext*> partition_by_exprs;
         child_ops = ::starrocks::pipeline::builder::maybe_interpolate_grouped_exchange(context, _id, child_ops);

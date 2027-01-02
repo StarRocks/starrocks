@@ -81,6 +81,7 @@ void DictDecodeNode::close(RuntimeState* state) {
 
 StatusOr<pipeline::OpFactories> DictDecodeNode::decompose_to_pipeline(pipeline::PipelineBuilderContext* context) {
     using namespace pipeline;
+    context->pass_row_demand(id(), _children[0]->id());
     ASSIGN_OR_RETURN(auto operators, _children[0]->decompose_to_pipeline(context));
     operators.emplace_back(std::make_shared<DictDecodeOperatorFactory>(
             context->next_operator_id(), id(), std::move(_encode_column_cids), std::move(_decode_column_cids),

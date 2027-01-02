@@ -104,6 +104,11 @@ public:
     // Whether we could pull chunk from this operator
     virtual bool has_output() const = 0;
 
+    // Whether state shared with other drivers gave this operator output while its driver was blocked, e.g. rows it
+    // held are released (see RowDemand). The driver checks it for the operators between its source and its sink,
+    // whose output it otherwise only looks at while running.
+    virtual bool has_output_released_by_others() const { return false; }
+
     // return true if operator should ignore eos chunk
     virtual bool ignore_empty_eos() const { return true; }
 

@@ -38,6 +38,7 @@
 #include "exec/pipeline/aggregate/spillable_aggregate_distinct_blocking_operator.h"
 #include "exec/pipeline/aggregate/spillable_partitionwise_distinct_operator.h"
 #include "exec/pipeline/bucket_process_operator.h"
+#include "exec/pipeline/row_demand.h"
 #include "exec/pipeline/spill_process_channel.h"
 #include "exec/query_cache/conjugate_operator.h"
 #include "exec/runtime/query_context.h"
@@ -100,6 +101,17 @@ protected:
     static ChunkPtr chunk_of(int64_t key, size_t rows) {
         auto column = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), false);
         for (size_t i = 0; i < rows; ++i) {
+            column->append_datum(Datum(key));
+        }
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(std::move(column), 0);
+        return chunk;
+    }
+
+    // A chunk with one row per key, in order.
+    static ChunkPtr chunk_of_keys(const std::vector<int64_t>& keys) {
+        auto column = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), false);
+        for (int64_t key : keys) {
             column->append_datum(Datum(key));
         }
         auto chunk = std::make_shared<Chunk>();
@@ -505,6 +517,90 @@ TEST_F(AggregateDistinctLimitTest, WithoutTheSharedLimitAnIdleBlockingSinkKeepsW
 
     EXPECT_TRUE(filler->is_finished());
     EXPECT_FALSE(idle->is_finished());
+}
+
+namespace {
+class RescheduleCountingObserver final : public PipelineObserver {
+public:
+    void source_trigger() override {}
+    void sink_trigger() override {}
+    void cancel_trigger() override {}
+    void all_trigger() override {}
+    void runtime_filter_timeout_trigger() override {}
+    void reschedule_trigger() override { ++reschedules; }
+    std::string debug_string() const override { return "distinct-limit-test-observer"; }
+
+    size_t reschedules = 0;
+};
+} // namespace
+
+// Under a LIMIT the streaming pre-aggregation holds its keys until it has LIMIT of them or its input ends, so with
+// a selective filter the keys the merge waits for stay in a driver that sees no more input. When the merge needs only
+// a few more keys (a bound RowDemand), the sink outputs every key the moment it is new instead. Each key still goes
+// out once only.
+TEST_F(AggregateDistinctLimitTest, StreamingSinkOutputsEachKeyOnceItIsNewUnderARowDemand) {
+    std::atomic<int64_t> remaining{5};
+    Observable changed;
+    auto demand = std::make_shared<RowDemand>();
+    demand->bind(&remaining, &changed);
+    auto aggregators = std::make_shared<AggregatorFactory>(node(/*limit=*/5));
+    auto factory = std::make_shared<AggregateDistinctStreamingSinkOperatorFactory>(2, 1, aggregators);
+    factory->set_row_demand(demand);
+    _factories.emplace_back(factory);
+    auto sink = prepared(factory->create(1, 0));
+    auto aggregator = aggregators->get_or_create(0);
+
+    ASSERT_OK(sink->push_chunk(_state, chunk_of_keys({1, 1, 2})));
+    ASSERT_FALSE(aggregator->is_chunk_buffer_empty());
+    EXPECT_EQ(2, aggregator->poll_chunk_buffer()->num_rows());
+
+    ASSERT_OK(sink->push_chunk(_state, chunk_of_keys({2, 3})));
+    ASSERT_FALSE(aggregator->is_chunk_buffer_empty());
+    auto keys = aggregator->poll_chunk_buffer();
+    ASSERT_EQ(1, keys->num_rows());
+    EXPECT_EQ(3, keys->get_column_by_index(0)->get(0).get_int64());
+
+    ASSERT_OK(sink->push_chunk(_state, chunk_of_keys({3, 1})));
+    EXPECT_TRUE(aggregator->is_chunk_buffer_empty()) << "no new key";
+
+    // Every key is out already: at the end of input the source has nothing more to read from the hash set.
+    ASSERT_OK(sink->set_finishing(_state));
+    EXPECT_TRUE(aggregator->is_ht_eos());
+}
+
+// Without a bound demand the streaming sink holds its keys as before.
+TEST_F(AggregateDistinctLimitTest, StreamingSinkHoldsItsKeysWithoutARowDemand) {
+    auto aggregators = std::make_shared<AggregatorFactory>(node(/*limit=*/5));
+    auto factory = std::make_shared<AggregateDistinctStreamingSinkOperatorFactory>(2, 1, aggregators);
+    factory->set_row_demand(std::make_shared<RowDemand>());
+    _factories.emplace_back(factory);
+    auto sink = prepared(factory->create(1, 0));
+
+    ASSERT_OK(sink->push_chunk(_state, chunk_of_keys({1, 1, 2})));
+    EXPECT_TRUE(aggregators->get_or_create(0)->is_chunk_buffer_empty());
+}
+
+// Rows held below the merge are released once they could fill what the merge still needs, so each key the merge sinks
+// count against the shared LIMIT may release rows held elsewhere: the sink wakes the holders whenever fewer keys are
+// needed. Once the LIMIT is filled the sinks finish instead.
+TEST_F(AggregateDistinctLimitTest, BlockingSinkWakesTheRowHoldersWhenItNeedsFewerKeys) {
+    _state->set_enable_event_scheduler(true);
+    auto factory = blocking_sink_factory(/*limit=*/3, /*share_limit=*/true);
+    auto blocking = std::static_pointer_cast<AggregateDistinctBlockingSinkOperatorFactory>(factory);
+    RescheduleCountingObserver holder;
+    blocking->aggregator_factory()->shared_limit_progress_observable().add_observer(_state, &holder);
+    RescheduleCountingObserver sink_observer;
+    auto sink = factory->create(1, 0);
+    sink->set_observer(&sink_observer);
+    prepared(sink);
+
+    ASSERT_OK(sink->push_chunk(_state, chunk_of_keys({1, 1})));
+    EXPECT_EQ(1, holder.reschedules);
+    ASSERT_OK(sink->push_chunk(_state, chunk_of_keys({1})));
+    EXPECT_EQ(1, holder.reschedules) << "no new key, as many keys needed as before";
+    ASSERT_OK(sink->push_chunk(_state, chunk_of_keys({2, 3})));
+    EXPECT_EQ(1, holder.reschedules) << "the LIMIT is filled: the sinks finish, nothing more is needed";
+    EXPECT_TRUE(sink->is_finished());
 }
 
 } // namespace starrocks::pipeline

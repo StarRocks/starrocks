@@ -18,6 +18,7 @@
 
 #include "column/vectorized_fwd.h"
 #include "exec/aggregator.h"
+#include "exec/pipeline/row_demand.h"
 #include "exec_primitive/pipeline/operator_factory.h"
 
 namespace starrocks::pipeline {
@@ -47,6 +48,7 @@ public:
     StatusOr<ChunkPtr> pull_chunk(RuntimeState* state) override;
     Status push_chunk(RuntimeState* state, const ChunkPtr& chunk) override;
     Status reset_state(RuntimeState* state, const std::vector<ChunkPtr>& refill_chunks) override;
+    void set_row_demand(RowDemand* row_demand) { _row_demand = row_demand; }
 
     bool releaseable() const override { return true; }
     void set_execute_mode(int performance_level) override;
@@ -82,6 +84,11 @@ private:
     AggregatorPtr _aggregator = nullptr;
     // Whether prev operator has no output
     bool _is_finished = false;
+    // An operator downstream finishes once it has seen a few more rows (see RowDemand). The sink then outputs every
+    // key the moment it is new instead of holding the keys until the input ends: the keys it would hold may be
+    // exactly the ones downstream waits for.
+    RowDemand* _row_demand = nullptr;
+    bool _output_new_keys() const { return _row_demand != nullptr && _row_demand->bound(); }
     LimitedMemAggState _limited_mem_state;
     // Hash table memory usage measured right before the table was last handed to the source.
     int64_t _handed_off_hash_table_memory_usage = 0;
@@ -104,11 +111,16 @@ public:
     bool support_event_scheduler() const override { return true; }
 
     OperatorPtr create(int32_t degree_of_parallelism, int32_t driver_sequence) override {
-        return std::make_shared<AggregateDistinctStreamingSinkOperator>(
+        auto op = std::make_shared<AggregateDistinctStreamingSinkOperator>(
                 this, _id, _plan_node_id, driver_sequence, _aggregator_factory->get_or_create(driver_sequence));
+        op->set_row_demand(_row_demand.get());
+        return op;
     }
+
+    void set_row_demand(std::shared_ptr<RowDemand> row_demand) { _row_demand = std::move(row_demand); }
 
 private:
     AggregatorFactoryPtr _aggregator_factory = nullptr;
+    std::shared_ptr<RowDemand> _row_demand;
 };
 } // namespace starrocks::pipeline

@@ -29,6 +29,8 @@ StatusOr<pipeline::OpFactories> DistinctStreamingNode::decompose_to_pipeline(
         pipeline::PipelineBuilderContext* context) {
     using namespace pipeline;
 
+    // A key reaches the output once at most, and only keys already seen are dropped.
+    context->pass_row_demand(id(), _children[0]->id());
     ASSIGN_OR_RETURN(auto ops_with_sink, _children[0]->decompose_to_pipeline(context));
     size_t degree_of_parallelism = context->source_operator(ops_with_sink)->degree_of_parallelism();
     auto should_cache =
@@ -50,6 +52,9 @@ StatusOr<pipeline::OpFactories> DistinctStreamingNode::decompose_to_pipeline(
         aggregator_factory->set_aggr_mode(aggr_mode);
         auto sink_operator = std::make_shared<AggregateDistinctStreamingSinkOperatorFactory>(
                 context->next_operator_id(), id(), aggregator_factory);
+        if (!should_cache) {
+            sink_operator->set_row_demand(context->row_demand(id()));
+        }
         auto source_operator = std::make_shared<AggregateDistinctStreamingSourceOperatorFactory>(
                 context->next_operator_id(), id(), aggregator_factory);
         context->inherit_upstream_source_properties(source_operator.get(), upstream_source_op);

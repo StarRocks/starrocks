@@ -745,6 +745,10 @@ public:
     // its driver sleeps until something notifies it. See AggregateDistinctBlockingSinkOperator.
     pipeline::Observable& shared_limit_observable() { return _shared_limit_observable; }
 
+    // Notified whenever the sinks take keys off _shared_limit_countdown and it is not used up yet: the operators below
+    // that release held rows once they could fill the rest of the LIMIT (see RowDemand) re-check then.
+    pipeline::Observable& shared_limit_progress_observable() { return _shared_limit_progress_observable; }
+
 private:
     const TPlanNode& _tnode;
     AggregatorParamsPtr _aggregator_param;
@@ -752,6 +756,7 @@ private:
     AggrMode _aggr_mode = AggrMode::AM_DEFAULT;
     std::atomic<int64_t> _shared_limit_countdown;
     pipeline::Observable _shared_limit_observable;
+    pipeline::Observable _shared_limit_progress_observable;
 };
 
 } // namespace starrocks

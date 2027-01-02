@@ -28,6 +28,7 @@
 #include "common/runtime_profile.h"
 #include "compute_env/pipeline/pipeline_timer.h"
 #include "exec/exec_env.h"
+#include "exec/pipeline/chunk_accumulate_operator.h"
 #include "exec/pipeline/empty_set_operator.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/fragment_context_cancel.h"
@@ -35,6 +36,7 @@
 #include "exec/pipeline/noop_sink_operator.h"
 #include "exec/pipeline/pipeline_driver_queue.h"
 #include "exec/pipeline/query_context.h"
+#include "exec/pipeline/row_demand.h"
 #include "exec/runtime/group_execution/execution_group.h"
 #include "exec/runtime/pipeline.h"
 #include "exec/runtime/pipeline_driver.h"
@@ -426,6 +428,48 @@ TEST_F(PipelineObserverTest, driver_waiting_for_input_runs_once_another_driver_u
     ASSERT_OK(taken.status());
     EXPECT_EQ(driver.get(), taken.value());
     // The poller, which asks every blocked driver, finds it ready too.
+    driver->set_driver_state(DriverState::INPUT_EMPTY);
+    EXPECT_TRUE(driver->is_not_blocked().value());
+}
+
+// ChunkAccumulate holds rows between a driver's source and its sink. When the rows held by every driver together
+// could fill what a DISTINCT ... LIMIT above still needs, another driver releases them: the driver waiting on an
+// empty source must then run to pass its rows on, though neither its source nor its sink changed.
+TEST_F(PipelineObserverTest, driver_waiting_for_input_runs_once_another_driver_releases_the_rows_it_holds) {
+    _runtime_state->set_enable_event_scheduler(true);
+    // ChunkAccumulate batches up to a chunk.
+    _runtime_state->set_chunk_size(4096);
+    std::atomic<int64_t> remaining{2};
+    Observable demand_changed;
+    auto demand = std::make_shared<RowDemand>();
+    demand->bind(&remaining, &demand_changed);
+
+    OpFactories factories;
+    factories.emplace_back(std::make_shared<PendingSourceOperatorFactory>(0, 1));
+    auto accumulate_factory = std::make_shared<ChunkAccumulateOperatorFactory>(1, 2);
+    accumulate_factory->set_row_demand(demand);
+    factories.emplace_back(accumulate_factory);
+    factories.emplace_back(std::make_shared<NoopSinkOperatorFactory>(2, 3));
+
+    SimpleTestContext tx(factories, _exec_group.get(), _dummy_fragment_ctx.get(), _dummy_query_ctx.get());
+    ASSERT_OK(tx.driver->prepare(_runtime_state.get()));
+    ASSERT_OK(tx.driver->prepare_local_state(_runtime_state.get()));
+    const auto& driver = tx.driver;
+    // The driver ran and left one row in its ChunkAccumulate.
+    ASSERT_OK(driver->_operators[1]->push_chunk(_runtime_state.get(), one_row_chunk()));
+    driver->set_driver_state(DriverState::INPUT_EMPTY);
+    ASSERT_FALSE(driver->check_is_ready()) << "1 row of the 2 still needed";
+    driver->set_in_blocked(true);
+
+    IgnoringObserver other_observer;
+    auto other_accumulate = accumulate_factory->create(2, 1);
+    other_accumulate->set_observer(&other_observer);
+    ASSERT_OK(other_accumulate->prepare(_runtime_state.get()));
+    ASSERT_OK(other_accumulate->push_chunk(_runtime_state.get(), one_row_chunk()));
+
+    auto taken = tx.driver_queue->take(false);
+    ASSERT_OK(taken.status());
+    EXPECT_EQ(driver.get(), taken.value());
     driver->set_driver_state(DriverState::INPUT_EMPTY);
     EXPECT_TRUE(driver->is_not_blocked().value());
 }

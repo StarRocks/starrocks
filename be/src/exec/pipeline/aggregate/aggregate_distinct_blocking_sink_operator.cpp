@@ -138,6 +138,10 @@ Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, co
                 // them. They report finished (is_finished) and end, and once every sink has ended the local exchange
                 // feeding them stops its producer, which otherwise reads to the end of its input.
                 _shared_limit_observable.notify_sink_observers();
+            } else if (inserted > 0 && before > inserted) {
+                // Fewer keys are still needed now, so rows an upstream local exchange buffers may already be enough
+                // to fill the LIMIT.
+                _shared_limit_progress_observable.notify_reschedule_observers();
             }
         }
         TRY_CATCH_BAD_ALLOC(_aggregator->try_convert_to_two_level_set());

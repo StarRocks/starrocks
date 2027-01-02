@@ -77,7 +77,9 @@ Status AggregateDistinctStreamingSinkOperator::set_finishing(RuntimeState* state
     }
 
     // While the source owns the hash set it sets ht_eos itself once the set is drained.
-    if (!_aggregator->is_streaming_all_states() && _aggregator->hash_set_variant().size() == 0) {
+    // With _output_new_keys() every key has been output already.
+    if (!_aggregator->is_streaming_all_states() &&
+        (_output_new_keys() || _aggregator->hash_set_variant().size() == 0)) {
         _aggregator->set_ht_eos();
     }
 
@@ -125,7 +127,16 @@ Status AggregateDistinctStreamingSinkOperator::push_chunk(RuntimeState* state, c
     }
     RETURN_IF_ERROR(_aggregator->evaluate_groupby_exprs(chunk.get()));
 
-    if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::FORCE_STREAMING) {
+    if (_output_new_keys()) {
+        SCOPED_TIMER(_aggregator->agg_compute_timer());
+        TRY_CATCH_BAD_ALLOC(_aggregator->build_hash_set_with_new_keys(chunk_size));
+        ChunkPtr res;
+        RETURN_IF_ERROR(_aggregator->output_new_distinct_keys(&res));
+        if (!res->is_empty()) {
+            _aggregator->offer_chunk_to_buffer(res);
+        }
+        TRY_CATCH_BAD_ALLOC(_aggregator->try_convert_to_two_level_set());
+    } else if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::FORCE_STREAMING) {
         RETURN_IF_ERROR(_push_chunk_by_force_streaming(chunk));
     } else if (_aggregator->streaming_preaggregation_mode() == TStreamingPreaggregationMode::FORCE_PREAGGREGATION) {
         if (_bound_force_preaggregation) {

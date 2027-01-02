@@ -55,6 +55,15 @@ void LocalExchangeSourceOperator::_notify_chunk_buffered() {
     }
 }
 
+Status LocalExchangeSourceOperator::prepare(RuntimeState* state) {
+    RETURN_IF_ERROR(SourceOperator::prepare(state));
+    auto* factory = down_cast<LocalExchangeSourceOperatorFactory*>(_factory);
+    if (auto* demand = factory != nullptr ? factory->row_demand() : nullptr; demand != nullptr && demand->changed()) {
+        demand->changed()->add_observer(state, observer());
+    }
+    return Status::OK();
+}
+
 // Used for PassthroughExchanger.
 // The input chunk is most likely full, so we don't merge it to avoid copying chunk data.
 void LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk) {
@@ -79,6 +88,15 @@ void LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk) {
 Status LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk, const std::shared_ptr<std::vector<uint32_t>>& indexes,
                                               uint32_t from, uint32_t size,
                                               std::shared_ptr<ChunkBufferMemoryEntry> memory_entry) {
+    auto* factory = down_cast<LocalExchangeSourceOperatorFactory*>(_factory);
+    auto* demand = factory != nullptr ? factory->row_demand() : nullptr;
+    bool wake_holders = false;
+    // Runs after _chunk_lock is released.
+    DeferOp notify_holders([demand, &wake_holders]() {
+        if (wake_holders) {
+            demand->notify_holders();
+        }
+    });
     auto notify = defer_notify();
     std::lock_guard<std::mutex> l(_chunk_lock);
     if (_is_finished) {
@@ -88,6 +106,8 @@ Status LocalExchangeSourceOperator::add_chunk(ChunkPtr chunk, const std::shared_
 
     _partition_chunk_queue.emplace(std::move(chunk), indexes, from, size, std::move(memory_entry));
     _partition_rows_num += size;
+    // The rows that meet the consumer's demand may be held by other sources and other holders: wake them all.
+    wake_holders = demand != nullptr && demand->add_held(size);
 
     return Status::OK();
 }
@@ -148,6 +168,12 @@ bool LocalExchangeSourceOperator::has_output() const {
         ((_is_finished || _memory_manager->is_full()) && _partition_rows_num > 0)) {
         return true;
     }
+    if (auto* demand = _partition_rows_num > 0 && _factory != nullptr
+                               ? down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->row_demand()
+                               : nullptr;
+        demand != nullptr && demand->met()) {
+        return true;
+    }
     return !_partition_key2partial_chunks.empty() && (_is_finished || _is_memory_pressure_high());
 }
 
@@ -167,6 +193,9 @@ Status LocalExchangeSourceOperator::set_finished(RuntimeState* state) {
     _partition_chunk_queue = {};
     _ready_key_partitions = {};
     _partition_key2partial_chunks.clear();
+    if (auto* demand = down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->row_demand()) {
+        demand->add_held(-static_cast<int64_t>(_partition_rows_num));
+    }
     _partition_rows_num = 0;
     return Status::OK();
 }
@@ -249,6 +278,9 @@ ChunkPtr LocalExchangeSourceOperator::_pull_shuffle_chunk(RuntimeState* state) {
             _partition_chunk_queue.pop();
         }
         _partition_rows_num -= num_rows;
+        if (auto* demand = down_cast<LocalExchangeSourceOperatorFactory*>(_factory)->row_demand()) {
+            demand->add_held(-static_cast<int64_t>(num_rows));
+        }
     }
     if (selected_partition_chunks.empty()) {
         throw std::runtime_error("local exchange gets empty shuffled chunk.");
