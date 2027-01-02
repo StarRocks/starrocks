@@ -29,12 +29,13 @@ using Field = Slice;
 
 CSVReader::CSVReader(const CSVParseOptions& parse_options, const size_t bufferSize)
         : _parse_options(parse_options),
+          _row_delimiter_length(parse_options.row_delimiter.size()),
+          _column_delimiter_length(parse_options.column_delimiter.size()),
+          _row_delimiter_searcher(parse_options.row_delimiter),
+          _column_delimiter_searcher(parse_options.column_delimiter),
           _storage(bufferSize),
           _buff(_storage.data(), _storage.size()),
-          _simd_csv_enabled(config::enable_simd_csv) {
-    _row_delimiter_length = parse_options.row_delimiter.size();
-    _column_delimiter_length = parse_options.column_delimiter.size();
-}
+          _simd_csv_enabled(config::enable_simd_csv) {}
 
 inline bool CSVReader::is_column_delimiter(bool expandBuffer) {
     if (LIKELY(_column_delimiter_length == 1)) {
@@ -692,12 +693,13 @@ Status CSVReader::next_record(Record* record) {
         }
         // fill_buffer does a memory copy: it reads the data from the file and writes it to _buff
         RETURN_IF_ERROR(_fill_buffer());
-        // When _row_delimiter_length larger than 1, for example $$$
-        // we may read $$ first and _buff.find will return nullptr, after
-        // filling buffer we read $, however we will find from $ and skip $$
-        // so we may get wrong result here. we can always set pos = 0, but
-        // for single char _row_delimiter we keep the same logic as before.
-        pos = _row_delimiter_length > 1 ? 0 : pos;
+        // When _row_delimiter_length > 1, a partial delimiter may straddle the previous
+        // buffer end (e.g., "$$" before refill and "$" after). Back up by at most
+        // (_row_delimiter_length - 1) bytes instead of resetting to 0 so straddling
+        // delimiters are still found without O(N^2) re-scanning.
+        if (_row_delimiter_length > 1) {
+            pos = pos > (_row_delimiter_length - 1) ? pos - (_row_delimiter_length - 1) : 0;
+        }
     }
     size_t l = d - _buff.position();
     *record = Record(_buff.position(), l);
@@ -822,11 +824,10 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
         add_field(value, end);
         _last_record_fields = columns->size() - fields_before;
     } else {
-        const auto* const base = ptr;
+        const char* const end = record.data + size;
 
         do {
-            ptr = static_cast<char*>(memmem(value, size - (value - base), _parse_options.column_delimiter.data(),
-                                            _column_delimiter_length));
+            ptr = _column_delimiter_searcher.find(value, static_cast<size_t>(end - value));
             if (ptr != nullptr) {
                 if (_parse_options.trim_space) {
                     std::string_view field = trim_spaces({value, static_cast<size_t>(ptr - value)});
@@ -838,14 +839,12 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
             }
         } while (ptr != nullptr);
 
-        ptr = record.data + size;
-
         // Add the last field for multi-character delimiter case
         if (_parse_options.trim_space) {
-            std::string_view field = trim_spaces({value, static_cast<size_t>(ptr - value)});
+            std::string_view field = trim_spaces({value, static_cast<size_t>(end - value)});
             columns->emplace_back(field.data(), field.size());
         } else {
-            columns->emplace_back(value, ptr - value);
+            columns->emplace_back(value, end - value);
         }
     }
 }
