@@ -1904,7 +1904,8 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
     }
 
     auto fetch_values_from_segment = [&](const FileInfo& segment_info, uint32_t segment_id,
-                                         const TabletSchemaCSPtr& tablet_schema, const std::vector<uint32_t>& rowids,
+                                         const TabletSchemaCSPtr& open_schema, const TabletSchemaCSPtr& tablet_schema,
+                                         const std::vector<uint32_t>& rowids,
                                          const std::vector<uint32_t>& read_column_ids) -> Status {
         FileInfo file_info{.path = params.tablet->segment_location(segment_info.path),
                            .encryption_meta = segment_info.encryption_meta};
@@ -1916,7 +1917,7 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
         }
         // Column reads may be served from the page cache, so the footer must fill the data cache itself.
         const LakeIOOptions segment_io_opts{.fill_data_cache = true};
-        auto segment = Segment::open(fs, file_info, segment_id, tablet_schema, nullptr, nullptr, segment_io_opts);
+        auto segment = Segment::open(fs, file_info, segment_id, open_schema, nullptr, nullptr, segment_io_opts);
         if (!segment.ok()) {
             LOG(WARNING) << "Fail to open rssid: " << segment_id << " path: " << file_info.path << " : "
                          << segment.status();
@@ -1981,6 +1982,9 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
         return Status::OK();
     };
 
+    // GlobalTabletSchemaMap holds weak references. Keep the schema of the last segment until the next one has
+    // looked up its own, so that the segments written with one schema do not each build it again.
+    TabletSchemaPtr rowset_schema;
     for (const auto& [rssid, rowids] : rowids_by_rssid) {
         if (fs == nullptr) {
             auto root_path = params.tablet->metadata_root_location();
@@ -1992,8 +1996,11 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
             return Status::Cancelled(fmt::format("tablet id {} version {} rowset_segment_id {} no exist",
                                                  params.metadata->id(), params.metadata->version(), rssid));
         }
+        // Open the segment with the schema its rowset was written with, and keep the current schema for
+        // read ordinals, DCG lookup and casts.
+        rowset_schema = base_rowset_schema(params, params.container.rssid_to_rowid().at(rssid));
         // pass the actual segment_id to properly handle DCG reading
-        RETURN_IF_ERROR(fetch_values_from_segment(params.container.rssid_to_file().at(rssid), rssid,
+        RETURN_IF_ERROR(fetch_values_from_segment(params.container.rssid_to_file().at(rssid), rssid, rowset_schema,
                                                   params.tablet_schema, rowids, column_ids));
     }
     if (auto_increment_state != nullptr && with_default) {
@@ -2023,7 +2030,7 @@ Status UpdateManager::get_column_values(const RowsetUpdateStateParams& params, c
         if (segment_meta.has_encryption_meta()) {
             info.encryption_meta = segment_meta.encryption_meta();
         }
-        RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id,
+        RETURN_IF_ERROR(fetch_values_from_segment(info, segment_id, auto_increment_state->schema,
                                                   // use partial segment column offset id to get the column
                                                   auto_increment_state->schema, *rowids,
                                                   auto_increment_col_partial_id));

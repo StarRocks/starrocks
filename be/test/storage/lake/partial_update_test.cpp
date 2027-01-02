@@ -1918,6 +1918,170 @@ protected:
     Chunk::SlotHashMap _slot_cid_map;
 };
 
+// c2 is a STRUCT column that gains or loses a field after the base rowset was written, so its sub-columns are at
+// other positions in the base segment than in the schema of the partial update that follows.
+class LakeStructFieldPartialUpdateTest : public LakePartialUpdateTestBase,
+                                         public testing::WithParamInterface<std::tuple<PartialUpdateMode, bool>> {
+public:
+    LakeStructFieldPartialUpdateTest() : LakePartialUpdateTestBase("test_lake_struct_field_partial_update") {
+        _tablet_metadata->set_enable_persistent_index(true);
+        _tablet_metadata->set_persistent_index_type(PersistentIndexTypePB::CLOUD_NATIVE);
+        auto* c2 = _tablet_metadata->mutable_schema()->mutable_column(2);
+        c2->set_type("STRUCT");
+        c2->clear_default_value();
+        // The fields that CREATE TABLE declares have no id of their own, only the ones that ADD FIELD adds do.
+        add_field(c2, "a", -1);
+        add_field(c2, "b", -1);
+        add_field(c2, "c", -1);
+        _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+    }
+
+protected:
+    static void add_field(ColumnPB* column, const std::string& name, int32_t unique_id) {
+        auto* field = column->add_children_columns();
+        field->set_unique_id(unique_id);
+        field->set_name(name);
+        field->set_type("INT");
+        field->set_is_nullable(true);
+    }
+
+    // The value of |field| of c2 in the row of |key|. c1 has the value of field "a".
+    static int32_t value_of(int32_t key, std::string_view field) { return key * 10 + (field[0] - 'a'); }
+
+    // Writes columns c0 and |value_columns| of the rows with keys [1, num_rows] and publishes them as |version|. The
+    // values are the ones of value_of() times |factor|.
+    void write_and_publish(const TabletSchemaCSPtr& tablet_schema, const std::vector<uint32_t>& value_columns,
+                           int num_rows, int factor, PartialUpdateMode mode, int64_t version) {
+        std::vector<uint32_t> column_ids{0};
+        column_ids.insert(column_ids.end(), value_columns.begin(), value_columns.end());
+        auto chunk = ChunkHelper::new_chunk(ChunkHelper::convert_schema(tablet_schema, column_ids), num_rows);
+        std::vector<SlotDescriptor> slots;
+        for (size_t i = 0; i < column_ids.size(); ++i) {
+            const auto& column = tablet_schema->column(column_ids[i]);
+            TypeDescriptor type = TYPE_INT_DESC;
+            if (column.type() == TYPE_STRUCT) {
+                std::vector<std::string> names;
+                for (int j = 0; j < column.subcolumn_count(); ++j) {
+                    names.emplace_back(column.subcolumn(j).name());
+                }
+                type = TypeDescriptor::create_struct_type(names,
+                                                          std::vector<TypeDescriptor>(names.size(), TYPE_INT_DESC));
+            }
+            slots.emplace_back(i, std::string(column.name()), type);
+            chunk->set_slot_id_to_index(i, i);
+            auto* values = chunk->get_column_raw_ptr_by_index(i);
+            for (int key = 1; key <= num_rows; ++key) {
+                if (column.type() == TYPE_STRUCT) {
+                    DatumStruct fields;
+                    for (const auto& name : type.field_names) {
+                        fields.emplace_back(value_of(key, name) * factor);
+                    }
+                    values->append_datum(fields);
+                } else {
+                    values->append_datum(Datum(column.is_key() ? key : value_of(key, "a") * factor));
+                }
+            }
+        }
+        std::vector<SlotDescriptor*> slot_pointers;
+        for (auto& slot : slots) {
+            slot_pointers.emplace_back(&slot);
+        }
+        std::vector<uint32_t> indexes(num_rows);
+        std::iota(indexes.begin(), indexes.end(), 0);
+        const auto tablet_id = _tablet_metadata->id();
+        const auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
+                                             .set_tablet_manager(_tablet_mgr.get())
+                                             .set_tablet_id(tablet_id)
+                                             .set_txn_id(txn_id)
+                                             .set_partition_id(_partition_id)
+                                             .set_mem_tracker(_mem_tracker.get())
+                                             .set_schema_id(tablet_schema->id())
+                                             .set_slot_descriptors(&slot_pointers)
+                                             .set_partial_update_mode(mode)
+                                             .build());
+        ASSERT_OK(writer->open());
+        ASSERT_OK(writer->write(*chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(writer->finish_with_txnlog());
+        writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version, txn_id).status());
+    }
+};
+
+TEST_P(LakeStructFieldPartialUpdateTest, publish_reads_segment_written_before_field_change) {
+    const auto mode = std::get<0>(GetParam());
+    const bool is_add_field = std::get<1>(GetParam());
+    const auto tablet_id = _tablet_metadata->id();
+    ASSERT_NO_FATAL_FAILURE(
+            write_and_publish(_tablet_schema, {1, 2}, kChunkSize, /*factor=*/1, PartialUpdateMode::ROW_MODE, 2));
+
+    TabletSchemaPB new_schema_pb = _tablet_metadata->schema();
+    new_schema_pb.set_id(next_id());
+    new_schema_pb.set_schema_version(new_schema_pb.schema_version() + 1);
+    if (is_add_field) {
+        add_field(new_schema_pb.mutable_column(2), "d", next_id());
+    } else {
+        new_schema_pb.mutable_column(2)->mutable_children_columns()->DeleteSubrange(/*start=*/1, /*num=*/1);
+    }
+    ASSERT_OK(_tablet_mgr->create_schema_file(tablet_id, new_schema_pb));
+    const TabletSchemaCSPtr new_schema = TabletSchema::create(new_schema_pb);
+
+    // The update sets the column that makes its publish read the old values of c2: row mode reads the columns that the
+    // update does not set, for the rows it updates, and column mode the columns it sets, for the rows it leaves alone.
+    const uint32_t updated_column = mode == PartialUpdateMode::ROW_MODE ? 1 : 2;
+    const int updated_rows = kChunkSize / 2;
+    ASSERT_NO_FATAL_FAILURE(write_and_publish(new_schema, {updated_column}, updated_rows, /*factor=*/-1, mode, 3));
+
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, 3));
+    ASSERT_EQ(new_schema->id(), metadata->schema().id());
+    ASSERT_EQ(_tablet_schema->id(), metadata->rowset_to_schema().at(metadata->rowsets(0).id()));
+    const auto read_schema = ChunkHelper::convert_schema(new_schema);
+    auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, read_schema);
+    ASSERT_OK(reader->prepare());
+    ASSERT_OK(reader->open(TabletReaderParams()));
+    auto chunk = ChunkHelper::new_chunk(read_schema, kChunkSize);
+    int rows = 0;
+    while (true) {
+        const auto status = reader->get_next(chunk.get());
+        if (status.is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(status);
+        for (size_t row = 0; row < chunk->num_rows(); ++row, ++rows) {
+            const auto key = chunk->get_column_by_index(0)->get(row).get_int32();
+            const auto factor_of = [&](uint32_t column) {
+                return column == updated_column && key <= updated_rows ? -1 : 1;
+            };
+            EXPECT_EQ(value_of(key, "a") * factor_of(1), chunk->get_column_by_index(1)->get(row).get_int32());
+            const auto fields = chunk->get_column_by_index(2)->get(row).get_struct();
+            ASSERT_EQ(new_schema->column(2).subcolumn_count(), fields.size());
+            for (size_t i = 0; i < fields.size(); ++i) {
+                const auto name = new_schema->column(2).subcolumn(i).name();
+                if (name == "d" && factor_of(2) == 1) {
+                    EXPECT_TRUE(fields[i].is_null()) << "key " << key;
+                } else {
+                    ASSERT_FALSE(fields[i].is_null()) << "key " << key << " field " << name;
+                    EXPECT_EQ(value_of(key, name) * factor_of(2), fields[i].get_int32())
+                            << "key " << key << " field " << name;
+                }
+            }
+        }
+        chunk->reset();
+    }
+    EXPECT_EQ(kChunkSize, rows);
+    reader->close();
+}
+
+INSTANTIATE_TEST_SUITE_P(LakeStructFieldPartialUpdateTest, LakeStructFieldPartialUpdateTest,
+                         ::testing::Combine(::testing::Values(PartialUpdateMode::ROW_MODE,
+                                                              PartialUpdateMode::COLUMN_UPDATE_MODE),
+                                            ::testing::Bool()),
+                         [](const testing::TestParamInfo<std::tuple<PartialUpdateMode, bool>>& info) {
+                             return std::string(std::get<0>(info.param) == PartialUpdateMode::ROW_MODE ? "row"
+                                                                                                       : "column") +
+                                    (std::get<1>(info.param) ? "_mode_add_field" : "_mode_drop_field");
+                         });
+
 // `ORDER BY` may put value columns into a primary key table's sort key while still keeping a key
 // column in it, e.g. PRIMARY KEY(c0) ORDER BY(c1, c0). A DELETE on such a table reaches the writer
 // as a "partial update" (its write schema is just the key columns), and its publish must not try to
