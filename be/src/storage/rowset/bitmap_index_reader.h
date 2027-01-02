@@ -168,6 +168,15 @@ public:
     // Returns other error status otherwise.
     Status seek_dictionary(const void* value, bool* exact_match);
 
+    // The ordinals of the words of a string dictionary that stand for |term|, empty if there is none: |term| itself and,
+    // if the words are padded (IndexReadOptions::padded_length), |term| followed by a zero byte. A scan cuts a CHAR
+    // value at its first zero byte, while the dictionary holds the value as the segment stores it: padded with zero
+    // bytes to the length of the column by most writes, not padded by some, and both can meet in one segment. These
+    // words are next to each other in the dictionary, and no row has two of them. A |term| as long as the column has no
+    // padding, and one that holds a zero byte is a value with its padding, which `=` and IN look up: either stands for
+    // that one word, and is looked up once.
+    StatusOr<Range<>> find_term(const Slice& term);
+
     StatusOr<Buffer<rowid_t>> seek_dictionary_by_predicate(const DictPredicate& predicate, const Slice& from_value,
                                                            size_t search_size);
 
@@ -206,14 +215,43 @@ public:
         return 0;
     }
 
+<<<<<<< HEAD
     rowid_t current_ordinal() const { return _current_rowid; }
+=======
+    rowid_t current_ordinal() const override { return _current_rowid; }
+
+    // The type that the dictionary is stored with. BitmapIndexReader::type_info() is VARCHAR for a CHAR column as well.
+    LogicalType dict_type() const { return _reader->_dict_column_reader->type_info()->type(); }
+
+    // Fetches the pages through |file|, which must be the file the iterator reads, ahead of the reads. A page the memory
+    // page cache holds is not fetched when |use_page_cache| is set, since the read takes it from there. Not set by
+    // default: the iterator then prefetches nothing.
+    // Whether prefetch_dictionary_page() and prefetch_bitmap_pages() may ask for anything.
+    bool prefetch_enabled() const { return _prefetch_file != nullptr && !_prefetch_disabled; }
+
+    void enable_prefetch(io::SeekableInputStream* file, bool use_page_cache, OlapReaderStatistics* stats) {
+        _prefetch_file = file;
+        _prefetch_use_page_cache = use_page_cache;
+        _prefetch_stats = stats;
+    }
+    void prefetch_dictionary_page(const void* value) override;
+    void prefetch_bitmap_pages(const SparseRange<>& ordinals) override;
+>>>>>>> 8a49a70 ([BugFix] Fix MATCH and LIKE missing rows on a CHAR column with an untokenized builtin inverted index (#89329))
 
 private:
     BitmapIndexReader* _reader;
     std::unique_ptr<IndexedColumnIterator> _dict_column_iter;
     std::unique_ptr<IndexedColumnIterator> _bitmap_column_iter;
+<<<<<<< HEAD
     std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
     std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
+=======
+    // Created by find_term().
+    std::unique_ptr<IndexedColumnIterator> _term_end_iter;
+    // Created by _init_ngram_iterators().
+    mutable std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
+    mutable std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
+>>>>>>> 8a49a70 ([BugFix] Fix MATCH and LIKE missing rows on a CHAR column with an untokenized builtin inverted index (#89329))
     bool _has_null;
     rowid_t _num_bitmap;
     rowid_t _current_rowid{0};

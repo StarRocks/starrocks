@@ -377,6 +377,205 @@ TEST_F(BuiltinInvertedIndexTest, test_prefix_bounds_between_dictionary_pages) {
     check("z%", {});
 }
 
+// An index without a parser, whose dictionary holds every value whole, as the segment stores it.
+struct UntokenizedGin {
+    void open(MemoryFileSystem* fs, const std::string& file_name, LogicalType type, int32_t gram_num,
+              const std::vector<std::optional<std::string>>& values, const IndexReadOptions& read_opts) {
+        index = std::make_shared<TabletIndex>();
+        index->add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+        if (gram_num > 0) {
+            index->add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
+        }
+        ColumnMetaPB meta;
+        {
+            ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(file_name));
+            std::unique_ptr<InvertedWriter> writer;
+            ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(type), index.get(), &writer));
+            ASSERT_OK(writer->init());
+            for (const auto& value : values) {
+                if (value.has_value()) {
+                    Slice slice(*value);
+                    writer->add_values(&slice, 1);
+                } else {
+                    writer->add_nulls(1);
+                }
+            }
+            ASSERT_OK(writer->finish(wfile.get(), &meta));
+            ASSERT_OK(wfile->close());
+        }
+        ASSIGN_OR_ABORT(file, fs->new_random_access_file(file_name));
+        opts = read_opts;
+        opts.read_file = file.get();
+        opts.segment_rows = values.size();
+        std::unique_ptr<InvertedReader> base_reader;
+        ASSERT_OK(BuiltinInvertedReader::create(index, type, &base_reader));
+        auto builtin_meta = meta.indexes(0).builtin_inverted_index();
+        ASSERT_OK(base_reader->load(opts, &builtin_meta));
+        reader.reset(down_cast<BuiltinInvertedReader*>(base_reader.release()));
+        new_iterator();
+    }
+
+    void new_iterator() {
+        InvertedIndexIterator* raw_iter = nullptr;
+        ASSERT_OK(reader->new_iterator(index, &raw_iter, opts));
+        iter.reset(raw_iter);
+    }
+
+    uint64_t page_of(const std::string& word) const {
+        PagePointer page;
+        Slice slice(word);
+        EXPECT_TRUE(reader->_bitmap_index->_dict_column_reader->data_page_at_or_after(&slice, &page));
+        return page.offset;
+    }
+
+    roaring::Roaring rows(const std::string& query, InvertedIndexQueryType type) {
+        roaring::Roaring bitmap;
+        Slice slice(query);
+        EXPECT_OK(iter->read_from_inverted_index("c0", &slice, type, &bitmap));
+        return bitmap;
+    }
+
+    IndexReadOptions opts;
+    std::shared_ptr<TabletIndex> index;
+    std::unique_ptr<RandomAccessFile> file;
+    std::unique_ptr<BuiltinInvertedReader> reader;
+    std::unique_ptr<InvertedIndexIterator> iter;
+};
+
+static std::string zero_padded(std::string value, size_t length) {
+    value.resize(length, '\0');
+    return value;
+}
+
+// A scan cuts a CHAR value at its first zero byte, while the index holds the value as the segment stores it. Most writes
+// pad a value with zero bytes to the length of the column and some do not, so that a value can have several words in one
+// segment. A MATCH or a LIKE comes without the padding and has to find the rows of all of them.
+TEST_F(BuiltinInvertedIndexTest, test_char_value_with_several_words) {
+    constexpr size_t kLength = 8;
+    const std::vector<std::optional<std::string>> values = {
+            zero_padded("paid", kLength),
+            zero_padded("open", kLength), // the first word of the dictionary
+            "paid",
+            "partsize", // as long as the column, and the last word of the dictionary
+            std::nullopt,
+            std::string("paid\0\0xy", kLength), // a scan does not read what follows the zero byte
+            // The neighbors of the words of "paid".
+            zero_padded("pai", kLength),
+            zero_padded("paid\x01", kLength),
+            zero_padded("paidx", kLength),
+    };
+    for (auto type : {TYPE_CHAR, TYPE_VARCHAR}) {
+        for (int32_t gram_num : {0, 2}) {
+            SCOPED_TRACE(std::string(logical_type_to_string(type)) + ", gram_num " + std::to_string(gram_num));
+            _opts.padded_length = type == TYPE_CHAR ? kLength : 0;
+            UntokenizedGin gin;
+            gin.open(_fs.get(), kTestDir + "/words_" + logical_type_to_string(type) + std::to_string(gram_num), type,
+                     gram_num, values, _opts);
+            ASSERT_FALSE(HasFatalFailure());
+
+            // The zero bytes belong to a VARCHAR value.
+            const bool is_char = type == TYPE_CHAR;
+            const auto paid = is_char ? roaring::Roaring::bitmapOf(3, 0, 2, 5) : roaring::Roaring::bitmapOf(1, 2);
+            const auto open = is_char ? roaring::Roaring::bitmapOf(1, 1) : roaring::Roaring();
+            const auto partsize = roaring::Roaring::bitmapOf(1, 3);
+            for (auto match : {InvertedIndexQueryType::MATCH_ANY_QUERY, InvertedIndexQueryType::MATCH_ALL_QUERY,
+                               InvertedIndexQueryType::EQUAL_QUERY}) {
+                EXPECT_EQ(paid, gin.rows("paid", match));
+                EXPECT_EQ(open, gin.rows("open", match));
+                EXPECT_EQ(partsize, gin.rows("partsize", match));
+                // No value, but the beginning of the last word, and past the last word.
+                EXPECT_TRUE(gin.rows("parts", match).isEmpty());
+                EXPECT_TRUE(gin.rows("zero", match).isEmpty());
+            }
+            // An equality predicate comes with the padding.
+            EXPECT_EQ(roaring::Roaring::bitmapOf(1, 0),
+                      gin.rows(zero_padded("paid", kLength), InvertedIndexQueryType::EQUAL_QUERY));
+
+            EXPECT_EQ(open, gin.rows("%en", InvertedIndexQueryType::MATCH_WILDCARD_QUERY));
+            EXPECT_EQ(paid, gin.rows("%id", InvertedIndexQueryType::MATCH_WILDCARD_QUERY));
+            EXPECT_EQ(paid, gin.rows("p%d", InvertedIndexQueryType::MATCH_WILDCARD_QUERY));
+            EXPECT_EQ(roaring::Roaring::bitmapOf(7, 0, 2, 3, 5, 6, 7, 8),
+                      gin.rows("pa%", InvertedIndexQueryType::MATCH_WILDCARD_QUERY));
+
+            // A scan reads no zero byte out of a CHAR column, so that a query with one finds nothing.
+            const std::string zero_byte("paid\0", 5);
+            EXPECT_TRUE(gin.rows(zero_byte, InvertedIndexQueryType::EQUAL_QUERY).isEmpty());
+            EXPECT_TRUE(gin.rows(zero_byte, InvertedIndexQueryType::MATCH_ANY_QUERY).isEmpty());
+            const auto with_zero_byte = is_char ? roaring::Roaring() : roaring::Roaring::bitmapOf(2, 0, 5);
+            EXPECT_EQ(with_zero_byte, gin.rows(zero_byte + "%", InvertedIndexQueryType::MATCH_WILDCARD_QUERY));
+            EXPECT_EQ(with_zero_byte, gin.rows("%" + zero_byte + "%", InvertedIndexQueryType::MATCH_WILDCARD_QUERY));
+        }
+    }
+}
+
+// The words of one value can lie on several pages of the dictionary.
+TEST_F(BuiltinInvertedIndexTest, test_char_words_across_dictionary_pages) {
+    // The word that fills a page is its last one: "paid" fills the first page, and its padded form a page of its own.
+    const size_t page_size = PageBuilderOptions().data_page_size;
+    const std::string filler(page_size - 20, 'a');
+    const std::string padded = zero_padded("paid", page_size);
+    const std::string longer("paid\0x", 6);
+    _opts.padded_length = page_size;
+    UntokenizedGin gin;
+    gin.open(_fs.get(), kTestDir + "/words_across_pages", TYPE_CHAR, 0, {filler, "paid", padded, longer, "paidx"},
+             _opts);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(gin.page_of(filler), gin.page_of("paid"));
+    ASSERT_NE(gin.page_of("paid"), gin.page_of(padded));
+    ASSERT_NE(gin.page_of(padded), gin.page_of(longer));
+
+    const auto paid = roaring::Roaring::bitmapOf(3, 1, 2, 3);
+    EXPECT_EQ(paid, gin.rows("paid", InvertedIndexQueryType::MATCH_ANY_QUERY));
+    EXPECT_EQ(paid, gin.rows("paid", InvertedIndexQueryType::MATCH_ALL_QUERY));
+    EXPECT_EQ(paid, gin.rows("%id", InvertedIndexQueryType::MATCH_WILDCARD_QUERY));
+    EXPECT_EQ(roaring::Roaring::bitmapOf(1, 4), gin.rows("paidx", InvertedIndexQueryType::MATCH_ANY_QUERY));
+}
+
+// The predicates on one column share an iterator. What a lookup finds must not depend on where the one before it left
+// the iterator: on the last word that it read, or past the last word of the dictionary.
+TEST_F(BuiltinInvertedIndexTest, test_lookups_with_one_iterator) {
+    struct Lookup {
+        std::string query;
+        InvertedIndexQueryType type;
+        roaring::Roaring rows;
+    };
+    const std::vector<Lookup> lookups = {
+            {"open", InvertedIndexQueryType::MATCH_ANY_QUERY, roaring::Roaring::bitmapOf(1, 1)},
+            {"paid", InvertedIndexQueryType::EQUAL_QUERY, roaring::Roaring::bitmapOf(1, 2)},
+            {"zoom", InvertedIndexQueryType::MATCH_ALL_QUERY, roaring::Roaring::bitmapOf(1, 3)}, // the last word
+            {"zzzz", InvertedIndexQueryType::MATCH_ANY_QUERY, roaring::Roaring()},               // past the last word
+            {"op%", InvertedIndexQueryType::MATCH_WILDCARD_QUERY, roaring::Roaring::bitmapOf(1, 1)},
+            {"%aa", InvertedIndexQueryType::MATCH_WILDCARD_QUERY, roaring::Roaring::bitmapOf(1, 0)},
+            {"%en", InvertedIndexQueryType::MATCH_WILDCARD_QUERY, roaring::Roaring::bitmapOf(1, 1)},
+            {"%id", InvertedIndexQueryType::MATCH_WILDCARD_QUERY, roaring::Roaring::bitmapOf(1, 2)},
+            {"%om", InvertedIndexQueryType::MATCH_WILDCARD_QUERY, roaring::Roaring::bitmapOf(1, 3)},
+    };
+    const size_t page_size = PageBuilderOptions().data_page_size;
+    for (auto type : {TYPE_CHAR, TYPE_VARCHAR}) {
+        _opts.padded_length = type == TYPE_CHAR ? page_size : 0;
+        // All words on one page of the dictionary, or two on each of two pages.
+        for (size_t first_length : {size_t{4}, page_size - 20}) {
+            const std::string name = std::string(logical_type_to_string(type)) + "_" + std::to_string(first_length);
+            // Only a dictionary with ngrams is read at the ordinals of the candidates.
+            UntokenizedGin gin;
+            gin.open(_fs.get(), kTestDir + "/lookups_" + name, type, /*gram_num=*/2,
+                     {std::string(first_length, 'a'), "open", "paid", "zoom"}, _opts);
+            ASSERT_FALSE(HasFatalFailure());
+            ASSERT_EQ(first_length == 4, gin.page_of("open") == gin.page_of("paid"));
+            ASSERT_EQ(gin.page_of("paid"), gin.page_of("zoom"));
+            for (const auto& before : lookups) {
+                for (const auto& lookup : lookups) {
+                    gin.new_iterator();
+                    ASSERT_FALSE(HasFatalFailure());
+                    EXPECT_EQ(before.rows, gin.rows(before.query, before.type)) << name << ": " << before.query;
+                    EXPECT_EQ(lookup.rows, gin.rows(lookup.query, lookup.type))
+                            << name << ": " << lookup.query << " after " << before.query;
+                }
+            }
+        }
+    }
+}
+
 // Test MATCH_ANY and MATCH_ALL semantics for english parser, with and without wildcard tokens.
 TEST_F(BuiltinInvertedIndexTest, test_english_parser_match_any_all_queries) {
     // Values:

@@ -122,9 +122,182 @@ Status BuiltinInvertedIndexIterator::_equal_query(const Slice* search_query, roa
     } else if (!st.ok() && !st.is_not_found()) {
         return st;
     }
+<<<<<<< HEAD
     return Status::OK();
 }
 
+=======
+    return std::optional<rowid_t>();
+}
+
+void BuiltinInvertedIndexIterator::_prefetch_bitmaps(const Buffer<rowid_t>& ordinals) {
+    if (ordinals.size() <= 1 || !_bitmap_itr->prefetch_enabled()) {
+        // A single bitmap is read right away: there is nothing to overlap its read with.
+        return;
+    }
+    // The ordinals of the terms of a MATCH come in query order. SparseRange::add() is linear only in ascending order.
+    std::vector<rowid_t> sorted(ordinals.begin(), ordinals.end());
+    if (!std::is_sorted(sorted.begin(), sorted.end())) {
+        std::sort(sorted.begin(), sorted.end());
+    }
+    // Runs of consecutive ordinals, such as those of a prefix, make one range each; a repeated term adds nothing.
+    SparseRange<> ranges;
+    rowid_t begin = sorted[0];
+    rowid_t end = begin + 1;
+    for (size_t i = 1; i < sorted.size(); i++) {
+        if (sorted[i] < end) {
+            continue;
+        }
+        if (sorted[i] == end) {
+            end++;
+        } else {
+            ranges.add(Range<>(begin, end));
+            begin = sorted[i];
+            end = begin + 1;
+        }
+    }
+    ranges.add(Range<>(begin, end));
+    _bitmap_itr->prefetch_bitmap_pages(ranges);
+}
+
+Status BuiltinInvertedIndexIterator::_term_query(const std::vector<std::string>& terms, bool match_all,
+                                                 roaring::Roaring* bitmap) {
+    if (terms.size() == 1) {
+        // All that a query without a parser has, and only without one a term can be several words of the dictionary.
+        const Slice term(terms[0]);
+        return _equal_query(&term, bitmap);
+    }
+    // The dictionary pages of all the terms, then the bitmap pages of all the terms found, are asked for at once (if
+    // the iterator prefetches at all), so that a cold lookup waits for two rounds of reads, not two per term.
+    if (terms.size() > 1 && _bitmap_itr->prefetch_enabled()) {
+        for (const auto& term : terms) {
+            Slice s(term);
+            _bitmap_itr->prefetch_dictionary_page(&s);
+        }
+    }
+    Buffer<rowid_t> ordinals;
+    ordinals.reserve(terms.size());
+    for (const auto& term : terms) {
+        ASSIGN_OR_RETURN(auto ordinal, _seek_term(Slice(term)));
+        if (ordinal.has_value()) {
+            ordinals.push_back(*ordinal);
+        } else if (match_all) {
+            // A term no row has: no row has all of them.
+            return Status::OK();
+        }
+    }
+    _prefetch_bitmaps(ordinals);
+    bool first = true;
+    roaring::Roaring roaring;
+    for (rowid_t ordinal : ordinals) {
+        roaring.clear();
+        RETURN_IF_ERROR(_bitmap_itr->read_bitmap(ordinal, &roaring));
+        if (first) {
+            *bitmap = std::move(roaring);
+            first = false;
+        } else if (match_all) {
+            *bitmap &= roaring;
+        } else {
+            *bitmap |= roaring;
+        }
+    }
+    return Status::OK();
+}
+
+Status BuiltinInvertedIndexIterator::_equal_query(const Slice* search_query, roaring::Roaring* bitmap) {
+    ASSIGN_OR_RETURN(auto words, _bitmap_itr->find_term(*search_query));
+    if (words.span_size() == 1) {
+        return _bitmap_itr->read_bitmap(words.begin(), bitmap);
+    }
+    return _bitmap_itr->read_union_bitmap(words.begin(), words.end(), bitmap);
+}
+
+StatusOr<rowid_t> BuiltinInvertedIndexIterator::_seek_dict_ordinal(const Slice& bound, rowid_t end) {
+    bool exact_match = false;
+    auto st = _bitmap_itr->seek_dictionary(&bound, &exact_match);
+    if (st.is_not_found()) {
+        return end;
+    }
+    RETURN_IF_ERROR(st);
+    return _bitmap_itr->current_ordinal();
+}
+
+Status BuiltinInvertedIndexIterator::_single_char_wildcard_query(const Slice* search_query, roaring::Roaring* bitmap) {
+    const rowid_t num_dicts = _bitmap_itr->num_dictionaries();
+    _stats->gin_dict_count = num_dicts;
+    _stats->gin_ngram_dict_count = _bitmap_itr->ngram_bitmap_nums();
+    size_t prefix_size = 0;
+    while (prefix_size < search_query->size && (*search_query)[prefix_size] != '%' &&
+           (*search_query)[prefix_size] != '_') {
+        ++prefix_size;
+    }
+    roaring::Roaring candidates;
+    if (prefix_size > 0) {
+        // The terms that can match lie in the dictionary range of the literal prefix.
+        SCOPED_RAW_TIMER(&_stats->gin_prefix_filter_ns);
+        Slice prefix(search_query->data, prefix_size);
+        ASSIGN_OR_RETURN(rowid_t lower, _seek_dict_ordinal(prefix, num_dicts));
+        rowid_t upper = num_dicts;
+        if (std::string next_prefix = get_next_prefix(prefix); !next_prefix.empty()) {
+            ASSIGN_OR_RETURN(upper, _seek_dict_ordinal(Slice(next_prefix), num_dicts));
+        }
+        if (lower < upper) {
+            candidates.addRange(lower, upper);
+        }
+    } else {
+        candidates.addRange(0, num_dicts);
+    }
+    if (!candidates.isEmpty() && _bitmap_itr->ngram_bitmap_nums() > 0) {
+        // The ngrams of every literal fragment narrow the terms before each is matched. The fragments of the many
+        // patterns of one query repeat (the patterns of an edit-distance ball share most of the word), so the terms
+        // of a fragment are looked up once per iterator.
+        SCOPED_RAW_TIMER(&_stats->gin_ngram_filter_dict_ns);
+        for (size_t i = prefix_size; i < search_query->size && !candidates.isEmpty();) {
+            while (i < search_query->size && ((*search_query)[i] == '%' || (*search_query)[i] == '_')) {
+                ++i;
+            }
+            size_t j = i;
+            while (j < search_query->size && (*search_query)[j] != '%' && (*search_query)[j] != '_') {
+                ++j;
+            }
+            if (j > i) {
+                std::string fragment(search_query->data + i, j - i);
+                auto it = _ngram_terms_cache.find(fragment);
+                if (it == _ngram_terms_cache.end()) {
+                    roaring::Roaring terms;
+                    Slice fragment_slice(fragment);
+                    auto st = _bitmap_itr->seek_dict_by_ngram(&fragment_slice, &terms);
+                    if (st.is_not_found()) {
+                        // An ngram past the end of the ngram dictionary: no term holds all of them.
+                        terms.clear();
+                    } else if (!st.ok()) {
+                        return st;
+                    }
+                    it = _ngram_terms_cache.emplace(std::move(fragment), std::move(terms)).first;
+                }
+                candidates &= it->second;
+            }
+            i = j;
+        }
+    }
+    _stats->gin_ngram_dict_filtered = num_dicts - candidates.cardinality();
+    if (candidates.isEmpty()) {
+        // Also covers a dictionary without terms, which filter_dict_by_predicate may not seek.
+        return Status::OK();
+    }
+    Buffer<rowid_t> hit_rowids;
+    {
+        SCOPED_RAW_TIMER(&_stats->gin_predicate_filter_dict_ns);
+        ASSIGN_OR_RETURN(hit_rowids,
+                         _bitmap_itr->filter_dict_by_predicate(&candidates, [search_query](const Slice* term) {
+                             return builtin_gin_single_char_match(*term, *search_query);
+                         }));
+        _stats->gin_predicate_dict_filtered = candidates.cardinality() - hit_rowids.size();
+    }
+    return _bitmap_itr->read_union_bitmap(hit_rowids, bitmap);
+}
+
+>>>>>>> 8a49a70 ([BugFix] Fix MATCH and LIKE missing rows on a CHAR column with an untokenized builtin inverted index (#89329))
 Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, roaring::Roaring* bitmap) {
     if (_stats == nullptr) {
         return Status::InternalError("stats is null for builtin inverted index");
@@ -148,6 +321,10 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         SCOPED_RAW_TIMER(&_stats->gin_prefix_filter_ns);
         // optimize for pure prefix query
         Slice prefix_s(search_query->data, wildcard_pos);
+        if (_bitmap_itr->dict_type() == TYPE_CHAR && prefix_s.find('\0') != -1) {
+            // A CHAR value ends before its first zero byte. The words with this prefix only have it in their padding.
+            return Status::OK();
+        }
         std::string next_prefix = get_next_prefix(prefix_s);
 
         rowid_t lower_rowid = 0;
