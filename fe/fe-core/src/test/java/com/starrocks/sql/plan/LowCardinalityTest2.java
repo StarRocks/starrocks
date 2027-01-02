@@ -32,6 +32,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 public class LowCardinalityTest2 extends PlanTestBase {
     @BeforeAll
@@ -1202,6 +1203,18 @@ public class LowCardinalityTest2 extends PlanTestBase {
         assertContains(plan, plan, "Decode");
         plan = getThriftPlan(sql);
         assertNotContains(plan.split("\n")[1], "query_global_dicts");
+    }
+
+    @Test
+    public void testCorrelatedPredicateOfNotInIsNotJoinKey() throws Exception {
+        String sql = "select count(*) from supplier l where S_SUPPKEY not in " +
+                "(select S_SUPPKEY from supplier r where r.S_ADDRESS = l.S_ADDRESS)";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "join op: NULL AWARE LEFT ANTI JOIN");
+        // the predicate is encoded, but it is still not a join key
+        Assertions.assertTrue(Pattern.compile("other join predicates: \\[\\d+: S_ADDRESS, INT, false] = " +
+                "\\[\\d+: S_ADDRESS, INT, false]\n").matcher(plan).find(), plan);
+        Assertions.assertFalse(Pattern.compile("equal join conjunct: \\[\\d+: S_ADDRESS").matcher(plan).find(), plan);
     }
 
     @Test
