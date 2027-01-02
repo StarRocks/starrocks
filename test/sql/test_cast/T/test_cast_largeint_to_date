@@ -1,0 +1,6 @@
+-- name: test_cast_largeint_to_date
+CREATE TABLE largeint_date (id INT NOT NULL, l LARGEINT)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- Rows 2 and 3 are 20240105 plus or minus 2^64.
+INSERT INTO largeint_date VALUES (1, 20240105), (2, 18446744073729791721), (3, -18446744073689311511), (4, 20240105112233);
+SELECT id, cast(l AS DATE), cast(l AS DATETIME) FROM largeint_date ORDER BY id;

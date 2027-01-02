@@ -104,6 +104,25 @@ TEST_F(VectorizedCastExprTest, IntCastToDate) {
     }
 }
 
+// The literal functions take 64 bits: a larger value must be NULL, not the date of its low 64 bits.
+TEST_F(VectorizedCastExprTest, LargeIntCastToDateAndDatetimeOverflow) {
+    const int128_t wrap = static_cast<int128_t>(1) << 64;
+    for (auto to : {TPrimitiveType::DATE, TPrimitiveType::DATETIME}) {
+        for (const auto& [value, is_null] : std::vector<std::pair<int128_t, bool>>{
+                     {20240105, false}, {wrap + 20240105, true}, {-wrap + 20240105, true}}) {
+            expr_node.child_type = TPrimitiveType::LARGEINT;
+            expr_node.type = gen_type_desc(to);
+            std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+            expr_node.type = gen_type_desc(expr_node.child_type);
+            MockVectorizedExpr<TYPE_LARGEINT> col(expr_node, 1, value);
+            expr->_children.push_back(&col);
+            ColumnPtr result = expr->evaluate(nullptr, nullptr);
+            ASSERT_EQ(1, result->size());
+            ASSERT_EQ(is_null, result->is_null(0));
+        }
+    }
+}
+
 TEST_F(VectorizedCastExprTest, BigIntCastToTimestamp) {
     expr_node.child_type = TPrimitiveType::BIGINT;
     expr_node.type = gen_type_desc(TPrimitiveType::DATETIME);
