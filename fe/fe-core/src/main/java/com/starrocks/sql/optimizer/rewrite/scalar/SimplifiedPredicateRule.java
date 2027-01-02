@@ -602,96 +602,27 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
         return null;
     }
 
-    private static boolean canRewriteToDatetimeInput(ScalarOperator arg) {
-        // Inspect the source of an implicit integer widening, but keep the BIGINT cast in the plan.
-        if (arg instanceof CastOperator && ((CastOperator) arg).isImplicit() &&
-                arg.getType().isBigint() && arg.getChild(0).getType().isIntegerType()) {
-            arg = arg.getChild(0);
-        }
-        if (arg.isColumnRef()) {
-            return true;
-        }
-        // Only accept a computed input if it is the bounded result of the built-in unix_timestamp.
-        if (!(arg instanceof CallOperator)) {
-            return false;
-        }
-        Function fn = ((CallOperator) arg).getFunction();
-        return fn != null && !fn.isUdf() && FunctionSet.UNIX_TIMESTAMP.equalsIgnoreCase(fn.functionName());
-    }
-
-    // Simplify hour(from_unixtime(ts)) and eligible hour(to_datetime(ts[, scale])) calls.
+    // Simplify hour(from_unixtime(ts)) to hour_from_unixtime(ts).
     // Only a direct argument of hour() qualifies: hour(convert_tz(from_unixtime(ts), 'UTC', 'Asia/Seoul')) must keep
     // the convert_tz.
+    // hour(to_datetime(ts)) must not be rewritten: hour_from_unixtime returns NULL for negative seconds and for seconds
+    // after 9999-12-31 07:59:59 UTC, as from_unixtime does, but to_datetime returns a valid DATETIME for them.
     private static ScalarOperator simplifiedHourFromUnixTime(CallOperator call) {
         if (call.getChildren().size() != 1) {
             return call;
         }
 
-        // Case 1: hour(from_unixtime(ts)) -> hour_from_unixtime(ts)
         CallOperator fromUnixTime = directCallArgument(call, FunctionSet.FROM_UNIXTIME);
-        if (fromUnixTime != null) {
-            // Keep original behavior: only succeeds when argument list matches hour_from_unixtime signature
-            Type[] argTypes = fromUnixTime.getChildren().stream().map(ScalarOperator::getType).toArray(Type[]::new);
-            Function fn =
-                    ExprUtils.getBuiltinFunction(FunctionSet.HOUR_FROM_UNIXTIME, argTypes,
-                            Function.CompareMode.IS_IDENTICAL);
-            if (fn == null) {
-                return call;
-            }
-            return new CallOperator(FunctionSet.HOUR_FROM_UNIXTIME, call.getType(), fromUnixTime.getChildren(), fn);
+        if (fromUnixTime == null) {
+            return call;
         }
-
-        // Case 2: hour(to_datetime(ts[, scale])) -> hour_from_unixtime(seconds)
-        CallOperator toDatetime = directCallArgument(call, FunctionSet.TO_DATETIME);
-        if (toDatetime != null) {
-            List<ScalarOperator> args = toDatetime.getChildren();
-            if (args.size() != 1 && args.size() != 2) {
-                return call;
-            }
-            ScalarOperator tsArg = args.get(0);
-            // Arithmetic can exceed the range of hour_from_unixtime, and dividing a negative
-            // subsecond timestamp can truncate it to zero. Check before converting to seconds.
-            if (!canRewriteToDatetimeInput(tsArg)) {
-                return call;
-            }
-
-            ScalarOperator unixtimeArgForHour = tsArg;
-            if (args.size() == 2) {
-                ScalarOperator scaleOp = args.get(1);
-                if (!(scaleOp instanceof ConstantOperator)) {
-                    return call;
-                }
-                ConstantOperator scale = (ConstantOperator) scaleOp;
-                if (!IntegerType.INT.equals(scale.getType()) || scale.isNull()) {
-                    return call;
-                }
-                int scaleVal = scale.getInt();
-                if (scaleVal == 3) {
-                    // milliseconds -> seconds
-                    unixtimeArgForHour = new CallOperator(FunctionSet.DIVIDE, IntegerType.BIGINT,
-                            Lists.newArrayList(tsArg, ConstantOperator.createInt(1000)), null);
-                } else if (scaleVal == 6) {
-                    // microseconds -> seconds
-                    unixtimeArgForHour = new CallOperator(FunctionSet.DIVIDE, IntegerType.BIGINT,
-                            Lists.newArrayList(tsArg, ConstantOperator.createInt(1_000_000)), null);
-                } else if (scaleVal != 0) {
-                    return call;
-                }
-            }
-
-            // Build hour_from_unixtime(...) with the converted unix time argument
-            Type[] argTypes = new Type[] { unixtimeArgForHour.getType() };
-            Function fn =
-                    ExprUtils.getBuiltinFunction(FunctionSet.HOUR_FROM_UNIXTIME, argTypes, Function.CompareMode.IS_IDENTICAL);
-
-            if (fn == null) {
-                return call;
-            }
-
-            return new CallOperator(FunctionSet.HOUR_FROM_UNIXTIME, call.getType(),
-                    Lists.newArrayList(unixtimeArgForHour), fn);
+        // Only succeeds when the argument list matches the hour_from_unixtime signature
+        Type[] argTypes = fromUnixTime.getChildren().stream().map(ScalarOperator::getType).toArray(Type[]::new);
+        Function fn = ExprUtils.getBuiltinFunction(FunctionSet.HOUR_FROM_UNIXTIME, argTypes,
+                Function.CompareMode.IS_IDENTICAL);
+        if (fn == null) {
+            return call;
         }
-
-        return call;
+        return new CallOperator(FunctionSet.HOUR_FROM_UNIXTIME, call.getType(), fromUnixTime.getChildren(), fn);
     }
 }
