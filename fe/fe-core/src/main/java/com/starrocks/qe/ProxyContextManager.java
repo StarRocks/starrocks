@@ -38,7 +38,6 @@ public class ProxyContextManager {
         final Map<Integer, ConnectContext> contextMap =
                 connectionMaps.computeIfAbsent(hostname, (String host) -> Maps.newConcurrentMap());
         contextMap.put(connectionId, context);
-        contextMap.computeIfAbsent(connectionId, cid -> context);
     }
 
     public ConnectContext getContext(String hostname, Integer connectionId) {
@@ -64,6 +63,14 @@ public class ProxyContextManager {
         }
     }
 
+    // A timed-out RPC may finish after a retry or the next statement has reused this connection.
+    // Keep the identity check and removal under the same lock as addContext.
+    private synchronized void removeIfCurrent(String hostname, int connectionId, ConnectContext context) {
+        if (getContext(hostname, connectionId) == context) {
+            remove(hostname, connectionId);
+        }
+    }
+
     public int getTotalConnCount() {
         return connectionMaps.size();
     }
@@ -73,9 +80,11 @@ public class ProxyContextManager {
         private boolean set = false;
         private String hostName;
         private int connectionId;
+        private final ConnectContext context;
 
         public ScopeGuard(ProxyContextManager manager, String hostName, int connectionId, ConnectContext context,
                           boolean set) {
+            this.context = context;
             if (set) {
                 this.manager = manager;
                 this.hostName = hostName;
@@ -88,7 +97,7 @@ public class ProxyContextManager {
         @Override
         public void close() throws Exception {
             if (set) {
-                manager.remove(hostName, connectionId);
+                manager.removeIfCurrent(hostName, connectionId, context);
             }
         }
     }
