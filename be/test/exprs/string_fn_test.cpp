@@ -877,6 +877,67 @@ PARALLEL_TEST(VecStringFunctionsTest, str_to_map_v1) {
     }
 }
 
+// split_part with a negative part number searches views of the string, not copies; every row must be what the
+// search over std::string copies gave, for one- and multi-byte delimiters, delimiters that overlap themselves,
+// and part numbers past the number of pieces.
+PARALLEL_TEST(VecStringFunctionsTest, split_part_negative_matches_string_copies) {
+    // The previous implementation of a negative part number, over std::string copies.
+    auto expected_part = [](const std::string& haystack, const std::string& delimiter,
+                            int32_t part_number) -> std::string {
+        part_number = -part_number;
+        std::string substr = haystack;
+        int32_t offset = haystack.size();
+        int32_t pre_offset = offset;
+        int32_t num = 0;
+        while (num <= part_number && offset >= 0) {
+            offset = (int)substr.rfind(delimiter, offset);
+            if (offset != -1) {
+                if (++num == part_number) {
+                    break;
+                }
+                pre_offset = offset;
+                offset = offset - 1;
+                substr = haystack.substr(0, pre_offset);
+            } else {
+                break;
+            }
+        }
+        num = (offset == -1 && num != 0) ? num + 1 : num;
+        if (num == part_number) {
+            return offset == -1 ? haystack.substr(0, pre_offset)
+                                : haystack.substr(offset + delimiter.size(), pre_offset - offset - delimiter.size());
+        }
+        return part_number == 1 ? haystack : "";
+    };
+
+    std::mt19937_64 rng(20261228);
+    for (const std::string delimiter : {",", "aa", "ab", "/x/"}) {
+        for (int32_t part_number : {-1, -2, -3, -5}) {
+            auto strs = BinaryColumn::create();
+            std::vector<std::string> texts;
+            for (int i = 0; i < 2000; ++i) {
+                std::string text;
+                const int n = rng() % 14;
+                for (int j = 0; j < n; ++j) {
+                    text += ",ab/x"[rng() % 5];
+                }
+                texts.push_back(text);
+                strs->append(text);
+            }
+            const size_t rows = strs->size();
+            std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+            Columns columns{strs, ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(delimiter), rows),
+                            ColumnHelper::create_const_column<TYPE_INT>(part_number, rows)};
+            ColumnPtr result = StringFunctions::split_part(ctx.get(), columns).value();
+            ASSERT_EQ(rows, result->size());
+            for (size_t i = 0; i < rows; ++i) {
+                ASSERT_EQ(expected_part(texts[i], delimiter, part_number), result->get(i).get_slice().to_string())
+                        << delimiter << " " << part_number << " " << texts[i];
+            }
+        }
+    }
+}
+
 PARALLEL_TEST(VecStringFunctionsTest, splitPart) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;

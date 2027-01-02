@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <string_view>
 
 #include "base/string/utf8.h"
 #include "column/binary_column.h"
@@ -81,14 +82,15 @@ static bool split_index(const Slice& haystack, const Slice& delimiter, int32_t p
         }
     } else {
         part_number = -part_number;
-        auto haystack_str = haystack.to_string();
+        // Views, not copies: each search looks for the last delimiter that ends before the previous one.
+        const std::string_view haystack_str(haystack.data, haystack.size);
+        const std::string_view delimiter_str(delimiter.data, delimiter.size);
         int32_t offset = haystack.size;
         int32_t pre_offset = offset;
         int32_t num = 0;
-        auto substr = haystack_str;
+        std::string_view substr = haystack_str;
         while (num <= part_number && offset >= 0) {
-            // TODO benchmarking rfind vs memrchr.
-            offset = (int)substr.rfind(delimiter, offset);
+            offset = (int)substr.rfind(delimiter_str, offset);
             if (offset != -1) {
                 if (++num == part_number) {
                     break;
