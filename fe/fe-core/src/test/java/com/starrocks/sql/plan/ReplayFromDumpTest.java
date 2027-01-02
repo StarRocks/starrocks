@@ -1399,8 +1399,15 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         // The smaller of the two limits applies, so raise both.
         dump.getSessionVariable().setOptimizerMaterializedViewTimeLimitMillis(120 * 1000);
         dump.getSessionVariable().setOptimizerExecuteTimeout(120 * 1000);
-        // Preserve the dump's aggregate-pushdown setting; getPlanFragment() overrides it.
-        return UtFrameUtils.getNewPlanAndFragmentFromDump(connectContext, dump).second;
+        // The replay replaces the session of the shared context. Restore it, so that settings of the dump such as
+        // forced CTE reuse do not reach other tests.
+        SessionVariable originalSession = connectContext.getSessionVariable();
+        try {
+            // Preserve the dump's aggregate-pushdown setting; getPlanFragment() overrides it.
+            return UtFrameUtils.getNewPlanAndFragmentFromDump(connectContext, dump).second;
+        } finally {
+            connectContext.setSessionVariable(originalSession);
+        }
     }
 
     private static List<OptExpression> viewRewritePlanNodes(OptExpression root) {
