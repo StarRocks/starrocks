@@ -1,0 +1,51 @@
+-- name: test_constant_distinct_with_column_distinct
+create table t (k int, v int) duplicate key(k) distributed by hash(k) buckets 3 properties("replication_num" = "1");
+-- result:
+-- !result
+create table t_empty (k int, v int) duplicate key(k) distributed by hash(k) buckets 3 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t select x % 2, x from table(generate_series(1, 20)) g(x);
+-- result:
+-- !result
+set new_planner_agg_stage = 3;
+-- result:
+-- !result
+select count(distinct 0), count(distinct v) from t;
+-- result:
+1	20
+-- !result
+select k, count(distinct 0), count(distinct null), avg(distinct 1), count(distinct v) from t group by k order by 1;
+-- result:
+0	1	0	1.0	10
+1	1	0	1.0	10
+-- !result
+select count(distinct 0), count(distinct v) from t_empty;
+-- result:
+0	0
+-- !result
+set new_planner_agg_stage = 4;
+-- result:
+-- !result
+select count(distinct 0), count(distinct v) from t;
+-- result:
+1	20
+-- !result
+select k, count(distinct 0), count(distinct null), avg(distinct 1), count(distinct v) from t group by k order by 1;
+-- result:
+0	1	0	1.0	10
+1	1	0	1.0	10
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+select count(distinct 0), count(distinct v) from t;
+-- result:
+1	20
+-- !result
+select k, count(distinct 'c'), count(distinct v) from t group by cube(k) order by 1;
+-- result:
+None	1	20
+0	1	10
+1	1	10
+-- !result
