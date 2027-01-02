@@ -38,6 +38,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import java.util.HashMap;
 import java.util.List;
@@ -148,6 +149,88 @@ public class RoutineLoadJobEditLogTest {
         RoutineLoadDesc reparsed = CreateRoutineLoadStmt.getLoadDesc(job.getOrigStmt(), null);
         Assertions.assertNotNull(reparsed.getMetadata());
         Assertions.assertEquals(2, reparsed.getMetadata().getItems().size());
+    }
+
+    // A paused job on which another ALTER applies just before modifyJob gets the write lock. Only what modifyJob checks
+    // under that lock sees the other ALTER.
+    private static class JobAlteredMeanwhile extends KafkaRoutineLoadJob {
+        private Executable otherAlter;
+        private int dataSourceChecks;
+
+        JobAlteredMeanwhile(String name) {
+            super(20121L, name, 20122L, 20123L, "localhost:9092", "test_topic");
+            setOrigStmt(new OriginStatementInfo("CREATE ROUTINE LOAD " + name + " ON test_table FROM KAFKA", 0));
+            state = JobState.PAUSED;
+        }
+
+        @Override
+        protected void writeLock() {
+            Executable alter = otherAlter;
+            if (alter != null) {
+                otherAlter = null; // it applies only once, and may take this lock itself
+                Assertions.assertDoesNotThrow(alter);
+            }
+            super.writeLock();
+        }
+
+        // the step that may ask the broker
+        @Override
+        protected void checkDataSourceProperties(RoutineLoadDataSourceProperties dataSourceProperties) {
+            dataSourceChecks++;
+        }
+    }
+
+    // ALTER checks the COLUMNS / INCLUDE METADATA pair it leaves the job with, taking the clause it omits from the job.
+    // Another ALTER can replace that clause after the check, for example while this one asks the broker for the topic's
+    // partitions. The pair is checked again under the job's write lock, so the two cannot both apply and leave the job
+    // with a pair that either order rejects.
+    @Test
+    public void testModifyJobChecksIncludeMetadataAgainstColumnsAlteredMeanwhile() throws Exception {
+        RoutineLoadJob job = alterWithAnotherAlterInBetween("INCLUDE METADATA(PARTITION AS p)", "COLUMNS(p, v = p)");
+        Assertions.assertNull(job.getMetadata());
+        Assertions.assertEquals(2, job.getColumnDescs().size());
+    }
+
+    @Test
+    public void testModifyJobChecksColumnsAgainstIncludeMetadataAlteredMeanwhile() throws Exception {
+        RoutineLoadJob job = alterWithAnotherAlterInBetween("COLUMNS(p, v = p)", "INCLUDE METADATA(PARTITION AS p)");
+        Assertions.assertNull(job.getColumnDescs());
+        Assertions.assertEquals("p", job.getMetadata().getItems().get(0).getAlias());
+    }
+
+    // Runs the ALTER of `clause` on a paused job. The ALTER of `otherClause` applies just before the first one gets the
+    // write lock. Checks that the first one fails on the pair without writing an edit log.
+    private RoutineLoadJob alterWithAnotherAlterInBetween(String clause, String otherClause) throws Exception {
+        String jobName = "test_modify_meta_race_job";
+        OriginStatementInfo statement = new OriginStatementInfo("ALTER ROUTINE LOAD FOR " + jobName + " " + clause, 0);
+        OriginStatementInfo otherStatement =
+                new OriginStatementInfo("ALTER ROUTINE LOAD FOR " + jobName + " " + otherClause, 0);
+        RoutineLoadDesc desc = CreateRoutineLoadStmt.getLoadDesc(statement, null);
+        RoutineLoadDesc otherDesc = CreateRoutineLoadStmt.getLoadDesc(otherStatement, null);
+        Assertions.assertNotNull(desc);
+        Assertions.assertNotNull(otherDesc);
+        JobAlteredMeanwhile job = new JobAlteredMeanwhile(jobName);
+        job.jobProperties.put(CreateRoutineLoadStmt.FORMAT, "json");
+        job.otherAlter = () -> job.modifyJob(otherDesc, null, null, otherStatement);
+        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+
+        DdlException e = Assertions.assertThrows(DdlException.class,
+                () -> job.modifyJob(desc, null, new RoutineLoadDataSourceProperties(), statement));
+        Assertions.assertTrue(e.getMessage().contains("INCLUDE METADATA alias 'p' collides with a COLUMNS field"),
+                e.getMessage());
+        Assertions.assertEquals(1, job.dataSourceChecks);
+        // now the job has the other clause: the first check rejects this ALTER before the step that may ask the broker
+        Assertions.assertThrows(DdlException.class,
+                () -> job.modifyJob(desc, null, new RoutineLoadDataSourceProperties(), statement));
+        Assertions.assertEquals(1, job.dataSourceChecks);
+        // only the other ALTER reaches the journal, once, so followers and a restart see the same job
+        List<AlterRoutineLoadJobOperationLog> alterLogs = UtFrameUtils.PseudoJournalReplayer.drainFollowerJournal().stream()
+                .filter(entity -> entity.opCode() == OperationType.OP_ALTER_ROUTINE_LOAD_JOB)
+                .map(entity -> (AlterRoutineLoadJobOperationLog) entity.data())
+                .toList();
+        Assertions.assertEquals(1, alterLogs.size());
+        Assertions.assertEquals(otherStatement.originStmt, alterLogs.get(0).getOriginStatement().originStmt);
+        return job;
     }
 
     @Test
@@ -601,6 +684,53 @@ public class RoutineLoadJobEditLogTest {
 
     // ==================== modifyJob tests for Kafka ====================
 
+<<<<<<< HEAD
+=======
+    // ALTER checks that the job is paused before it validates the change, and a RESUME may come in between, after which
+    // the scheduler creates tasks with the properties as they were, such as the execution mode: modifyJob checks the
+    // state again under the job's lock and leaves the job as it was.
+    @Test
+    public void testModifyJobFailsOnceTheJobIsNoLongerPaused() throws Exception {
+        RoutineLoadJob job = createRoutineLoadJob(20101L, "test_modify_resumed_job", 20102L, 20103L);
+        masterRoutineLoadMgr.addRoutineLoadJob(job, "test_db_modify_resumed");
+        Assertions.assertEquals(RoutineLoadJob.JobState.NEED_SCHEDULE, job.getState());
+        int desiredBefore = Deencapsulation.getField(job, "desireTaskConcurrentNum");
+        Map<String, String> jobProperties = new HashMap<>();
+        jobProperties.put(CreateRoutineLoadStmt.DESIRED_CONCURRENT_NUMBER_PROPERTY, String.valueOf(desiredBefore + 2));
+        jobProperties.put(RoutineLoadExecutionMode.PROPERTY, "coordinated");
+        OriginStatementInfo originStatement = new OriginStatementInfo(
+                "ALTER ROUTINE LOAD test_modify_resumed_job PROPERTIES (\"execution_mode\"=\"coordinated\")", 0);
+
+        DdlException e = Assertions.assertThrows(DdlException.class,
+                () -> job.modifyJob(null, jobProperties, null, originStatement));
+        Assertions.assertTrue(e.getMessage().contains("PAUSED"), e.getMessage());
+        Assertions.assertEquals(desiredBefore, (int) Deencapsulation.getField(job, "desireTaskConcurrentNum"));
+        Assertions.assertEquals(RoutineLoadExecutionMode.CLASSIC, job.getExecutionMode());
+    }
+
+    // ALTER checks the interval against the execution mode the job has after the change. Another ALTER may switch the
+    // job to the classic mode before this one gets the job's write lock: the check runs under that lock, against the mode
+    // the job has then.
+    @Test
+    public void testModifyJobChecksTheIntervalAgainstTheModeUnderTheLock() throws Exception {
+        JobAlteredMeanwhile job = new JobAlteredMeanwhile("test_modify_mode_race_job");
+        job.jobProperties.put(RoutineLoadExecutionMode.PROPERTY, "coordinated");
+        job.otherAlter = () -> job.jobProperties.put(RoutineLoadExecutionMode.PROPERTY, "classic");
+        long intervalBefore = job.getTaskSchedIntervalS();
+        Map<String, String> jobProperties = new HashMap<>();
+        jobProperties.put(RoutineLoadPropertyNames.LOAD_INTERVAL, "200ms");
+        jobProperties.put(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY, "1");
+        OriginStatementInfo originStatement = new OriginStatementInfo(
+                "ALTER ROUTINE LOAD test_modify_mode_race_job PROPERTIES (\"load_interval\"=\"200ms\")", 0);
+
+        DdlException e = Assertions.assertThrows(DdlException.class,
+                () -> job.modifyJob(null, jobProperties, null, originStatement));
+        Assertions.assertTrue(e.getMessage().contains("classic execution mode"), e.getMessage());
+        Assertions.assertEquals(intervalBefore, job.getTaskSchedIntervalS());
+        Assertions.assertEquals(RoutineLoadExecutionMode.CLASSIC, job.getExecutionMode());
+    }
+
+>>>>>>> 7bb47ac ([BugFix] Check COLUMNS and INCLUDE METADATA of an ALTER ROUTINE LOAD under the lock of the job (#89422))
     @Test
     public void testModifyJobKafkaJobPropertiesNormalCase() throws Exception {
         // 1. Prepare test data

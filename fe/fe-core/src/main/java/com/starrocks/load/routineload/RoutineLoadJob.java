@@ -1957,13 +1957,10 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         return false;
     }
 
-    public void modifyJob(RoutineLoadDesc routineLoadDesc,
-                          Map<String, String> jobProperties,
-                          RoutineLoadDataSourceProperties dataSourceProperties,
-                          OriginStatementInfo originStatement) throws DdlException {
-        // ALTER can replace the COLUMNS / INCLUDE METADATA clauses, so re-validate the metadata against
-        // this job's source and format. A clause omitted by the ALTER keeps the job's existing one, so
-        // collisions are checked against the effective pair. CREATE is validated in CreateRoutineLoadAnalyzer.
+    // ALTER can replace the COLUMNS / INCLUDE METADATA clauses, so re-validate the metadata against
+    // this job's source and format. A clause omitted by the ALTER keeps the job's existing one, so
+    // collisions are checked against the effective pair. CREATE is validated in CreateRoutineLoadAnalyzer.
+    private void checkIncludeMetadataAfterAlter(RoutineLoadDesc routineLoadDesc) throws DdlException {
         List<ImportColumnDesc> columnDescsForCheck =
                 (routineLoadDesc != null && routineLoadDesc.getColumnsInfo() != null)
                         ? routineLoadDesc.getColumnsInfo().getColumns()
@@ -1982,15 +1979,45 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
                     GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), tableId),
                     metadataForCheck);
         }
+    }
+
+    public void modifyJob(RoutineLoadDesc routineLoadDesc,
+                          Map<String, String> jobProperties,
+                          RoutineLoadDataSourceProperties dataSourceProperties,
+                          OriginStatementInfo originStatement) throws DdlException {
+        // rejects a conflict before the broker is asked below; the check that counts is the one under the write lock
+        readLock();
+        try {
+            checkIncludeMetadataAfterAlter(routineLoadDesc);
+        } finally {
+            readUnlock();
+        }
         if (jobProperties != null) {
             checkCommonJobProperties(jobProperties);
         }
         if (dataSourceProperties != null) {
+            // may ask the broker for the topic's partitions, so it stays out of the job's lock
             checkDataSourceProperties(dataSourceProperties);
         }
 
         writeLock();
         try {
+<<<<<<< HEAD
+=======
+            // A RESUME since the caller checked the state may have created tasks already, which would keep what this
+            // ALTER changes, such as the execution mode, while SHOW reports the new values.
+            if (state != JobState.PAUSED) {
+                throw new DdlException("Only supports modification of PAUSED jobs");
+            }
+            // again: another ALTER may have replaced the clause that this one leaves out since the check above
+            checkIncludeMetadataAfterAlter(routineLoadDesc);
+            if (jobProperties != null) {
+                // under the lock, so that another ALTER cannot change the execution mode after the check
+                checkAgainstExecutionMode(jobProperties);
+            }
+            final RoutineLoadDataSourceProperties completedProperties =
+                    dataSourceProperties == null ? null : completeDataSourceProperties(dataSourceProperties);
+>>>>>>> 7bb47ac ([BugFix] Check COLUMNS and INCLUDE METADATA of an ALTER ROUTINE LOAD under the lock of the job (#89422))
             AlterRoutineLoadJobOperationLog log = new AlterRoutineLoadJobOperationLog(id,
                     jobProperties, dataSourceProperties, originStatement);
             GlobalStateMgr.getCurrentState().getEditLog().logAlterRoutineLoadJob(log,
