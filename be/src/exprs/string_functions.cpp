@@ -2032,16 +2032,76 @@ DEFINE_UNARY_FN_WITH_IMPL(lengthImpl, str) {
     return str.size;
 }
 
+static ColumnPtr length_binary_column(const BinaryColumn* bin_col) {
+    const size_t num_rows = bin_col->size();
+    auto result_data = Int32Column::create();
+    result_data->resize_uninitialized(num_rows);
+    auto* __restrict dst = result_data->get_data().data();
+
+    const auto& offsets = bin_col->get_offset();
+    offsets.visit_storage([&](const auto& off_buf) {
+        const auto* __restrict off_ptr = off_buf.data();
+        for (size_t i = 0; i < num_rows; ++i) {
+            dst[i] = static_cast<int32_t>(off_ptr[i + 1] - off_ptr[i]);
+        }
+    });
+    return result_data;
+}
+
+struct LengthVectorizedFunction {
+    template <LogicalType Type, LogicalType ResultType>
+    static ColumnPtr evaluate(const ColumnPtr& column) {
+        if (column->is_binary() && !column->is_view()) {
+            return length_binary_column(down_cast<const BinaryColumn*>(column.get()));
+        }
+        return UnaryFunction<lengthImpl>::evaluate<Type, ResultType>(column);
+    }
+};
+
 StatusOr<ColumnPtr> StringFunctions::length(FunctionContext* context, const Columns& columns) {
-    return VectorizedStrictUnaryFunction<lengthImpl>::evaluate<TYPE_VARCHAR, TYPE_INT>(columns[0]);
+    if (columns.empty() || columns[0] == nullptr) {
+        return Status::InvalidArgument("first column is null or empty");
+    }
+    return VectorizedUnaryFunction<LengthVectorizedFunction>::evaluate<TYPE_VARCHAR, TYPE_INT>(columns[0]);
 }
 
 DEFINE_UNARY_FN_WITH_IMPL(utf8LengthImpl, str) {
     return utf8_len(str.data, str.data + str.size);
 }
 
+struct Utf8LengthVectorizedFunction {
+    template <LogicalType Type, LogicalType ResultType>
+    static ColumnPtr evaluate(const ColumnPtr& column) {
+        if (column->is_binary() && !column->is_view()) {
+            const auto* bin_col = down_cast<const BinaryColumn*>(column.get());
+            const auto bytes = bin_col->get_immutable_bytes();
+            const char* raw_ptr = reinterpret_cast<const char*>(bytes.data());
+            const size_t total_bytes = bytes.size();
+            if (total_bytes == 0) {
+                return length_binary_column(bin_col);
+            }
+            // For large buffers (> 4096 bytes), probe 64-byte windows at the midpoint and tail first
+            // so columns with late or periodic UTF-8 characters bail out in O(1) without a full-buffer double scan.
+            constexpr size_t kAsciiProbeThreshold = 4096;
+            constexpr size_t kAsciiProbeWindow = 64;
+            bool probe_ok = true;
+            if (total_bytes > kAsciiProbeThreshold) {
+                probe_ok = validate_ascii_fast(raw_ptr + (total_bytes / 2), kAsciiProbeWindow) &&
+                           validate_ascii_fast(raw_ptr + (total_bytes - kAsciiProbeWindow), kAsciiProbeWindow);
+            }
+            if (probe_ok && validate_ascii_fast(raw_ptr, total_bytes)) {
+                return length_binary_column(bin_col);
+            }
+        }
+        return UnaryFunction<utf8LengthImpl>::evaluate<Type, ResultType>(column);
+    }
+};
+
 StatusOr<ColumnPtr> StringFunctions::utf8_length(FunctionContext* context, const starrocks::Columns& columns) {
-    return VectorizedStrictUnaryFunction<utf8LengthImpl>::evaluate<TYPE_VARCHAR, TYPE_INT>(columns[0]);
+    if (columns.empty() || columns[0] == nullptr) {
+        return Status::InvalidArgument("first column is null or empty");
+    }
+    return VectorizedUnaryFunction<Utf8LengthVectorizedFunction>::evaluate<TYPE_VARCHAR, TYPE_INT>(columns[0]);
 }
 
 template <char CA, char CZ>
