@@ -658,6 +658,20 @@ FROM test;
 * 默认值：true
 * 引入版本：v2.5
 
+### enable_connector_sink_skew_rebalance
+
+* 描述：是否对 Hive 或 Iceberg 分区表写入专用的全局 Hash Exchange 开启自适应倾斜分区重均衡（`ADAPTIVE_HASH_PARTITIONED`）。开启后，小分区继续收敛在单个 BE 上写入，热点分区则动态扩写到更多 BE。若该 Exchange 同时被上游聚合、窗口等算子复用，则保持 `HASH_PARTITIONED` 不变。
+* 默认值：false
+* 数据类型：Boolean
+* 引入版本：-
+
+### enable_connector_sink_skew_rebalance_backpressure
+
+* 描述：是否基于 `SinkBuffer` 目标 BE 级阻塞状态对自适应倾斜分区重均衡进行反压门控，并在持续阻塞达到 `connector_sink_skew_rebalance_backpressure_ms` 时提前触发检查。关闭后退回纯字节触发（`connector_sink_skew_rebalance_min_data_processed`）。仅在开启 `enable_connector_sink_skew_rebalance` 时生效。
+* 默认值：true
+* 数据类型：Boolean
+* 引入版本：-
+
 ### enable_datacache_async_populate_mode
 
 * 描述：是否使用异步方式进行 Data Cache 填充。系统默认使用同步方式进行填充，即在查询数据时同步填充进行缓存填充。

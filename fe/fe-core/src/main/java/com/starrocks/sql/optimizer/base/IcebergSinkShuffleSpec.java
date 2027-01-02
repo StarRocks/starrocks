@@ -24,6 +24,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.connector.ConnectorSinkShuffleMode;
 import com.starrocks.connector.ConnectorSinkSortScope;
 import com.starrocks.connector.iceberg.IcebergPartitionTransform;
+import com.starrocks.planner.DataSink;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.InsertPartitionEstimator;
 import com.starrocks.sql.ast.InsertStmt;
@@ -36,6 +37,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.type.Type;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionField;
@@ -146,6 +148,11 @@ public class IcebergSinkShuffleSpec implements ConnectorSinkShuffleSpec {
         }
         OptExpression newRoot = OptExpression.create(new LogicalProjectOperator(projectionMap), root);
         return new PreOptimizeResult(newRoot, requiredColumns, result.first);
+    }
+
+    @Override
+    public void applyToExecPlan(ExecPlan plan, DataSink sink) {
+        ConnectorSinkShuffleSpec.applyAdaptiveHashPartitioning(plan);
     }
 
     @Override

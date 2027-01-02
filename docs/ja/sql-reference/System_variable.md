@@ -643,6 +643,20 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **デフォルト**: true
 * **導入バージョン**: v2.5
 
+### enable_connector_sink_skew_rebalance
+
+* **説明**: パーティション化された Hive または Iceberg テーブルシンク向けの専用グローバルハッシュエクスチェンジに対して、適応型スキューパーティションリバランシング（`ADAPTIVE_HASH_PARTITIONED`）を有効にするかどうか。有効にすると、小さなパーティションは単一の BE に集約されたままになり、ホットなパーティションは追加の BE に動的に分散されます。上流の集約やウィンドウ関数などのステートフル演算子と共有されるエクスチェンジは `HASH_PARTITIONED` のまま維持されます。
+* **デフォルト**: false
+* **データ型**: Boolean
+* **導入バージョン**: -
+
+### enable_connector_sink_skew_rebalance_backpressure
+
+* **説明**: 宛先ごとの `SinkBuffer` 輻輳状態に基づいて適応型スキューパーティションリバランシングをゲートし、連続輻輳（`connector_sink_skew_rebalance_backpressure_ms`）時に早期チェックをトリガーするかどうか。無効にすると、バイト量ベースのみのトリガー（`connector_sink_skew_rebalance_min_data_processed`）にフォールバックします。`enable_connector_sink_skew_rebalance` が有効な場合にのみ適用されます。
+* **デフォルト**: true
+* **データ型**: Boolean
+* **導入バージョン**: -
+
 ### enable_datacache_async_populate_mode
 
 * **説明**: データキャッシュを非同期モードでポピュレートするかどうか。デフォルトでは、システムは同期モードを使用してデータキャッシュをポピュレートします。つまり、データをクエリしながらキャッシュをポピュレートします。

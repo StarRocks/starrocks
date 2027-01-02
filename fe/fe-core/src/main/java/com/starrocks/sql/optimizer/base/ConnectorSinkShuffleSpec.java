@@ -19,7 +19,14 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.connector.ConnectorSinkShuffleMode;
+import com.starrocks.planner.DataPartition;
 import com.starrocks.planner.DataSink;
+import com.starrocks.planner.DataStreamSink;
+import com.starrocks.planner.ExchangeNode;
+import com.starrocks.planner.PlanFragment;
+import com.starrocks.planner.PlanNode;
+import com.starrocks.planner.ProjectNode;
+import com.starrocks.planner.SortNode;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.InsertPartitionEstimator;
@@ -28,6 +35,7 @@ import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TPartitionType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -79,6 +87,74 @@ public interface ConnectorSinkShuffleSpec {
 
     /** Complete the write distribution once the physical plan and sink are available. */
     default void applyToExecPlan(ExecPlan plan, DataSink sink) {
+    }
+
+    /**
+     * Rewrites a dedicated sink-only {@code HASH_PARTITIONED} exchange feeding the top sink fragment
+     * to {@code ADAPTIVE_HASH_PARTITIONED} when {@code enable_connector_sink_skew_rebalance} is enabled.
+     *
+     * <p>Safety guard: if any stateful operator (e.g. Aggregation, HashJoin, Analytic/Window, SetOperation)
+     * sits in the sink fragment above the exchange, that exchange satisfies an upstream strict-hash
+     * distribution requirement and MUST remain {@code HASH_PARTITIONED}. Only pure passthrough
+     * {@link ProjectNode} and non-limit local {@link SortNode} wrappers are allowed above the exchange.
+     */
+    static boolean applyAdaptiveHashPartitioning(ExecPlan plan) {
+        if (plan == null || plan.getConnectContext() == null || plan.getFragments().isEmpty()) {
+            return false;
+        }
+        SessionVariable sv = plan.getConnectContext().getSessionVariable();
+        if (!sv.isEnableConnectorSinkSkewRebalance() || !sv.isEnablePipelineEngine()) {
+            return false;
+        }
+        PlanFragment sinkFragment = plan.getTopFragment();
+        if (sinkFragment == null || sinkFragment.getChildren().size() != 1) {
+            return false;
+        }
+        PlanNode cur = sinkFragment.getPlanRoot();
+        while (cur != null) {
+            if (cur instanceof ExchangeNode) {
+                break;
+            }
+            if (cur instanceof ProjectNode && !cur.hasLimit() && cur.getChildren().size() == 1) {
+                cur = cur.getChild(0);
+                continue;
+            }
+            if (cur instanceof SortNode sortNode
+                    && !sortNode.hasLimit() && !sortNode.isUseTopN() && sortNode.getOffset() == 0
+                    && sortNode.getChildren().size() == 1) {
+                cur = sortNode.getChild(0);
+                continue;
+            }
+            // Any other operator (Agg, Join, Window, SetOp, Limit, etc.) may depend on strict hash co-location.
+            return false;
+        }
+        if (!(cur instanceof ExchangeNode exchangeNode) || exchangeNode.isMerge() || exchangeNode.hasLimit()) {
+            return false;
+        }
+
+        PlanFragment childFragment = sinkFragment.getChild(0);
+        if (childFragment == null || childFragment.getDestNode() != exchangeNode) {
+            return false;
+        }
+        DataSink childSink = childFragment.getSink();
+        if (childSink != null && !(childSink instanceof DataStreamSink)) {
+            return false;
+        }
+        DataPartition outputPartition = childFragment.getOutputPartition();
+        if (outputPartition == null
+                || outputPartition.getType() != TPartitionType.HASH_PARTITIONED
+                || outputPartition.getPartitionExprs().isEmpty()) {
+            return false;
+        }
+
+        DataPartition adaptivePartition = DataPartition.adaptiveHashPartitioned(outputPartition.getPartitionExprs());
+        childFragment.setOutputPartition(adaptivePartition);
+        if (childSink instanceof DataStreamSink dataStreamSink) {
+            dataStreamSink.setPartition(adaptivePartition);
+        }
+        exchangeNode.setDataPartition(adaptivePartition);
+        sinkFragment.setDataPartition(adaptivePartition);
+        return true;
     }
 
     /**

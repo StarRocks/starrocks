@@ -435,6 +435,10 @@ struct TQueryOptions {
 
   // When false, sleep() returns at once without sleeping (session variable enable_sleep_function).
   228: optional bool enable_sleep_function = true;
+
+  // When true, adaptive hash exchange sinks gate skew rebalancing on destination SinkBuffer congestion
+  // and trigger early rebalance passes under sustained congestion. When false, rebalancing is purely byte-driven.
+  229: optional bool enable_connector_sink_skew_rebalance_backpressure = true;
 }
 
 // A scan range plus the parameters needed to execute that scan.

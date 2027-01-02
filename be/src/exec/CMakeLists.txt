@@ -131,6 +131,8 @@ set(PIPELINE_OPERATORS_BATCH_SRCS
     pipeline/exchange/split_local_exchange.cpp
     pipeline/exchange/row_delta_file_shuffle_exchanger.cpp
     pipeline/exchange/sink_buffer.cpp
+    pipeline/exchange/skewed_partition_rebalancer.cpp
+    pipeline/exchange/skewed_partition_shuffler.cpp
     pipeline/limit_operator.cpp
     pipeline/offset_operator.cpp
     pipeline/project_operator.cpp

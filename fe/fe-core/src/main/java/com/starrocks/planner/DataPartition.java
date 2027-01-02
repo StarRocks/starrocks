@@ -78,8 +78,9 @@ public class DataPartition {
             Preconditions.checkState(!exprs.isEmpty());
             Preconditions.checkState(
                     type == TPartitionType.HASH_PARTITIONED || type == TPartitionType.RANGE_PARTITIONED
-                            || type == TPartitionType.BUCKET_SHUFFLE_HASH_PARTITIONED ||
-                            type == TPartitionType.HYBRID_HASH_PARTITIONED);
+                            || type == TPartitionType.BUCKET_SHUFFLE_HASH_PARTITIONED
+                            || type == TPartitionType.HYBRID_HASH_PARTITIONED
+                            || type == TPartitionType.ADAPTIVE_HASH_PARTITIONED);
             this.type = type;
             this.partitionExprs = ImmutableList.copyOf(exprs);
         } else {
@@ -109,6 +110,10 @@ public class DataPartition {
 
     public static DataPartition hashPartitioned(List<Expr> exprs) {
         return new DataPartition(TPartitionType.HASH_PARTITIONED, exprs);
+    }
+
+    public static DataPartition adaptiveHashPartitioned(List<Expr> exprs) {
+        return new DataPartition(TPartitionType.ADAPTIVE_HASH_PARTITIONED, exprs);
     }
 
     public boolean isPartitioned() {

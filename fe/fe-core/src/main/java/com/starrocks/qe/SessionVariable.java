@@ -802,6 +802,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // Default is 2.0 (i.e., enable shuffle when partitions >= backends * 2).
     public static final String CONNECTOR_SINK_SHUFFLE_PARTITION_NODE_RATIO = "connector_sink_shuffle_partition_node_ratio";
 
+    // Enable adaptive skewed-partition rebalancing on dedicated Hive/Iceberg sink global hash exchanges.
+    public static final String ENABLE_CONNECTOR_SINK_SKEW_REBALANCE = "enable_connector_sink_skew_rebalance";
+
+    // Gate adaptive skewed-partition rebalancing on per-destination SinkBuffer congestion and sustained-congestion
+    // early checks. Disable to fall back to purely byte-driven rebalancing.
+    public static final String ENABLE_CONNECTOR_SINK_SKEW_REBALANCE_BACKPRESSURE =
+            "enable_connector_sink_skew_rebalance_backpressure";
+
     public static final String ENABLE_CONNECTOR_SINK_SPILL = "enable_connector_sink_spill";
     public static final String CONNECTOR_SINK_SPILL_MEM_LIMIT_THRESHOLD = "connector_sink_spill_mem_limit_threshold";
     public static final String CONNECTOR_SINK_SORT_SCOPE = "connector_sink_sort_scope";
@@ -1853,6 +1861,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VariableMgr.VarAttr(name = CONNECTOR_SINK_SHUFFLE_PARTITION_NODE_RATIO, flag = VariableMgr.INVISIBLE)
     private double connectorSinkShufflePartitionNodeRatio = 2.0;
+
+    @VariableMgr.VarAttr(name = ENABLE_CONNECTOR_SINK_SKEW_REBALANCE)
+    private boolean enableConnectorSinkSkewRebalance = false;
+
+    @VariableMgr.VarAttr(name = ENABLE_CONNECTOR_SINK_SKEW_REBALANCE_BACKPRESSURE)
+    private boolean enableConnectorSinkSkewRebalanceBackpressure = true;
 
     @VariableMgr.VarAttr(name = ENABLE_CONNECTOR_SINK_SPILL, flag = VariableMgr.INVISIBLE)
     private boolean enableConnectorSinkSpill = true;
@@ -5599,6 +5613,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return enableConnectorSinkGlobalShuffle;
     }
 
+    public boolean isEnableConnectorSinkSkewRebalance() {
+        return enableConnectorSinkSkewRebalance;
+    }
+
+    public void setEnableConnectorSinkSkewRebalance(boolean enableConnectorSinkSkewRebalance) {
+        this.enableConnectorSinkSkewRebalance = enableConnectorSinkSkewRebalance;
+    }
+
+    public boolean isEnableConnectorSinkSkewRebalanceBackpressure() {
+        return enableConnectorSinkSkewRebalanceBackpressure;
+    }
+
+    public void setEnableConnectorSinkSkewRebalanceBackpressure(boolean enableConnectorSinkSkewRebalanceBackpressure) {
+        this.enableConnectorSinkSkewRebalanceBackpressure = enableConnectorSinkSkewRebalanceBackpressure;
+    }
+
     public ConnectorSinkShuffleMode getConnectorSinkShuffleMode() {
         return ConnectorSinkShuffleMode.fromName(this.connectorSinkShuffleMode);
     }
@@ -7617,6 +7647,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         tResult.setJit_level(jitLevel);
         tResult.setEnable_result_sink_accumulate(enableResultSinkAccumulate);
         tResult.setEnable_connector_sink_writer_scaling(enableConnectorSinkWriterScaling);
+        tResult.setEnable_connector_sink_skew_rebalance_backpressure(enableConnectorSinkSkewRebalanceBackpressure);
         tResult.setEnable_wait_dependent_event(enableWaitDependentEvent);
         tResult.setConnector_max_split_size(connectorMaxSplitSize);
         tResult.setOrc_use_column_names(orcUseColumnNames);

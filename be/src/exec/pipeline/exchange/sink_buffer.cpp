@@ -197,6 +197,55 @@ void SinkBuffer::update_memory_limit(size_t mem_limit) {
     _memory_limit = mem_limit;
 }
 
+int64_t SinkBuffer::dest_queue_congested_duration_ns(int64_t dest_instance_id_lo, int64_t now_ns) const {
+    auto it = _sink_ctxs.find(dest_instance_id_lo);
+    if (it == _sink_ctxs.end()) {
+        return 0;
+    }
+    const int64_t since_ns = it->second->congested_since_ns.load(std::memory_order_acquire);
+    if (since_ns <= 0) {
+        return 0;
+    }
+    return now_ns > since_ns ? (now_ns - since_ns) : 1;
+}
+
+int64_t SinkBuffer::dest_queue_congested_duration_ns(int64_t dest_instance_id_lo) const {
+    return dest_queue_congested_duration_ns(dest_instance_id_lo, MonotonicNanos());
+}
+
+bool SinkBuffer::has_congested_dest_queue(int64_t threshold_ns, int64_t now_ns) const {
+    for (const auto& [_, context] : _sink_ctxs) {
+        const int64_t since_ns = context->congested_since_ns.load(std::memory_order_acquire);
+        if (since_ns <= 0) {
+            continue;
+        }
+        if (threshold_ns <= 0 || (now_ns - since_ns) >= threshold_ns) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SinkBuffer::has_congested_dest_queue(int64_t threshold_ns) const {
+    int64_t now_ns = 0;
+    for (const auto& [_, context] : _sink_ctxs) {
+        const int64_t since_ns = context->congested_since_ns.load(std::memory_order_acquire);
+        if (since_ns <= 0) {
+            continue;
+        }
+        if (threshold_ns <= 0) {
+            return true;
+        }
+        if (now_ns == 0) {
+            now_ns = MonotonicNanos();
+        }
+        if ((now_ns - since_ns) >= threshold_ns) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string SinkBuffer::to_string() const {
     size_t buffer_size = 0;
     for (auto& [_, context] : _sink_ctxs) {
@@ -368,6 +417,16 @@ void SinkBuffer::_process_send_window(const TUniqueId& instance_id, const int64_
 Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::function<void()>& pre_works) {
     auto& context = sink_ctx(instance_id.lo);
     std::lock_guard guard(context.mutex);
+    DeferOp update_congestion([this, &context]() {
+        if (!_is_finishing.load(std::memory_order_relaxed) && !context.buffer.empty() &&
+            context.num_finished_rpcs.load(std::memory_order_relaxed) > 0) {
+            if (context.congested_since_ns.load(std::memory_order_relaxed) == 0) {
+                context.congested_since_ns.store(MonotonicNanos(), std::memory_order_release);
+            }
+        } else if (context.congested_since_ns.load(std::memory_order_relaxed) != 0) {
+            context.congested_since_ns.store(0, std::memory_order_release);
+        }
+    });
     pre_works();
 
     DeferOp decrease_defer([this]() { --_num_sending_rpc; });

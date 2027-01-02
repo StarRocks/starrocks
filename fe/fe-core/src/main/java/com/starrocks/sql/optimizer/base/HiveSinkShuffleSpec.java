@@ -19,9 +19,11 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.planner.DataSink;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.plan.ExecPlan;
 
 import java.util.List;
 
@@ -59,5 +61,10 @@ public class HiveSinkShuffleSpec implements ConnectorSinkShuffleSpec {
         }
         // No plan rewrite for Hive (identity-only partition columns).
         return new PreOptimizeResult(root, requiredColumns, partitionColumnIds);
+    }
+
+    @Override
+    public void applyToExecPlan(ExecPlan plan, DataSink sink) {
+        ConnectorSinkShuffleSpec.applyAdaptiveHashPartitioning(plan);
     }
 }
