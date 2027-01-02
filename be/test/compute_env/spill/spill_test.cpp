@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -56,6 +57,8 @@
 #include "common/statusor.h"
 #include "common/storage_define.h"
 #include "compute_env/sorting/merge.h"
+#include "compute_env/spill/file_block_manager.h"
+#include "compute_env/spill/hybird_block_manager.h"
 #include "compute_env/spill/input_stream_internal.h"
 #include "compute_env/spill/log_block_manager.h"
 #include "compute_env/spill/mem_table.h"
@@ -1775,6 +1778,105 @@ private:
     spill::BlockManager* _delegate;
     std::vector<spill::AcquireBlockOptions> _seen;
 };
+
+// The local directory reaches its capacity while a block is being written: the rest of the run must go to a remote
+// block, and the run must still be restored in order.
+TEST_F(SpillTest, local_dir_full_in_the_middle_of_a_block) {
+    ObjectPool pool;
+    TExprBuilder order_by_slots_builder;
+    order_by_slots_builder << TYPE_INT;
+    auto order_by_slots = order_by_slots_builder.get_res();
+    std::vector<bool> nullables = {false, false};
+    TExprBuilder tuple_slots_builder;
+    tuple_slots_builder << TYPE_INT << TYPE_SMALLINT;
+    auto tuple_slots = tuple_slots_builder.get_res();
+    auto ctx_st = no_partition_context(&pool, &dummy_rt_st, order_by_slots, tuple_slots);
+    ASSERT_OK(ctx_st.status());
+    auto ctx = ctx_st.value();
+    auto& tuple = ctx->sort_exprs.sort_tuple_slot_expr_ctxs();
+
+    TUniqueId query_id = generate_uuid();
+    const std::string root = config::storage_root_path + "/spill_test_data/" + print_id(query_id);
+    std::shared_ptr<FileSystem> fs(FileSystem::Default(), [](FileSystem*) {});
+    ASSERT_OK(fs->create_dir_recursive(root + "/local"));
+    ASSERT_OK(fs->create_dir_recursive(root + "/remote"));
+    // One serialized chunk is about 24KB and a run has several of them.
+    constexpr int64_t kLocalCapacity = 100 * 1024;
+    auto local_dir = std::make_shared<spill::Dir>(root + "/local", fs, kLocalCapacity);
+    auto remote_dir = std::make_shared<spill::RemoteDir>(root + "/remote", fs, nullptr, INT64_MAX);
+    spill::DirManager local_dir_mgr(std::vector<spill::DirPtr>{local_dir});
+    spill::DirManager remote_dir_mgr(std::vector<spill::DirPtr>{remote_dir});
+
+    SpilledOptions spill_options(&ctx->sort_exprs, &ctx->sort_descs);
+    spill_options.mem_table_pool_size = 2;
+    spill_options.spill_mem_table_bytes_size = 1024 * 1024;
+    spill_options.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
+    auto factory = spill::make_spilled_factory();
+    RandomChunkBuilder chunk_builder;
+    constexpr size_t kChunks = 16;
+
+    // With no remote storage the query still fails.
+    {
+        spill::LogBlockManager block_mgr(query_id, &local_dir_mgr);
+        spill_options.block_manager = &block_mgr;
+        auto spiller = factory->create(spill_options);
+        spiller->set_metrics(metrics);
+        SpillerCaller<spill::RawSpillerWriter*, spill::SpillerReader*> caller(spiller.get());
+        ASSERT_OK(spiller->prepare(&dummy_rt_st));
+        for (size_t i = 0; i < kChunks; ++i) {
+            ASSERT_OK(caller.spill<SyncExecutor>(&dummy_rt_st, chunk_builder.gen(tuple, nullables), EmptyMemGuard{}));
+        }
+        (void)caller.flush<SyncExecutor>(&dummy_rt_st, EmptyMemGuard{});
+        ASSERT_FALSE(spiller->_spilled_task_status.ok());
+    }
+    ASSERT_EQ(0, local_dir->get_current_size());
+
+    {
+        spill::HyBirdBlockManager block_mgr(query_id,
+                                            std::make_unique<spill::LogBlockManager>(query_id, &local_dir_mgr),
+                                            std::make_unique<spill::FileBlockManager>(query_id, &remote_dir_mgr));
+        spill_options.block_manager = &block_mgr;
+        auto spiller = factory->create(spill_options);
+        spiller->set_metrics(metrics);
+        SpillerCaller<spill::RawSpillerWriter*, spill::SpillerReader*> caller(spiller.get());
+        ASSERT_OK(spiller->prepare(&dummy_rt_st));
+        size_t rows = 0;
+        for (size_t i = 0; i < kChunks; ++i) {
+            auto chunk = chunk_builder.gen(tuple, nullables);
+            rows += chunk->num_rows();
+            ASSERT_OK(caller.spill<SyncExecutor>(&dummy_rt_st, chunk, EmptyMemGuard{}));
+        }
+        ASSERT_OK(caller.flush<SyncExecutor>(&dummy_rt_st, EmptyMemGuard{}));
+        ASSERT_OK(spiller->_spilled_task_status);
+        ASSERT_GT(local_dir->get_current_size(), 0);
+        ASSERT_LE(local_dir->get_current_size(), kLocalCapacity);
+        ASSERT_GT(remote_dir->get_current_size(), 0);
+
+        ASSERT_OK(caller.trigger_restore<SyncExecutor>(&dummy_rt_st, EmptyMemGuard{}));
+        size_t restored_rows = 0;
+        int32_t last = std::numeric_limits<int32_t>::min();
+        while (true) {
+            ASSERT_TRUE(spiller->has_output_data());
+            auto chunk_st = caller.restore<SyncExecutor>(&dummy_rt_st, EmptyMemGuard{});
+            if (chunk_st.status().is_end_of_file()) {
+                break;
+            }
+            ASSERT_OK(chunk_st.status());
+            ASSERT_OK(spiller->_spilled_task_status);
+            if (chunk_st.value() == nullptr) {
+                continue;
+            }
+            const auto* column = down_cast<const Int32Column*>(chunk_st.value()->get_column_by_index(0).get());
+            for (int32_t value : column->immutable_data()) {
+                ASSERT_LE(last, value);
+                last = value;
+            }
+            restored_rows += column->size();
+        }
+        ASSERT_EQ(rows, restored_rows);
+    }
+    ASSERT_EQ(0, local_dir->get_current_size());
+}
 
 // spill_enable_direct_io used to stop at the output stream: AcquireBlockOptions.direct_io was
 // never assigned, so the container opened the file buffered no matter what the session asked

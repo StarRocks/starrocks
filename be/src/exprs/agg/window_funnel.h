@@ -217,32 +217,43 @@ struct WindowFunnelState {
             TimestampVector events_timestamp(events_size);
             auto begin = ordered_events_list.begin();
             while (begin != ordered_events_list.end()) {
-                TimestampType timestamp = (*begin).first;
-                uint8_t event_idx = (*begin).second;
-
-                if (event_idx == 0) {
-                    ++begin;
-                    continue;
-                }
-
-                event_idx -= 1;
-                if (event_idx == 0) {
-                    events_timestamp[0].start_timestamp = timestamp;
-                    events_timestamp[0].last_timestamp = timestamp;
-                } else if (events_timestamp[event_idx - 1].start_timestamp >= 0) {
-                    bool matched = timestamp <= events_timestamp[event_idx - 1].start_timestamp + window_size;
-                    if (increase) {
-                        matched = matched && events_timestamp[event_idx - 1].last_timestamp < timestamp;
+                // INCREASE: an event only follows events of earlier timestamps. Take the events of one timestamp from
+                // the last level to the first, so that none of them overwrites the previous level before it is read.
+                auto end = std::next(begin);
+                if (increase) {
+                    while (end != ordered_events_list.end() && end->first == begin->first) {
+                        ++end;
                     }
-                    if (matched) {
-                        events_timestamp[event_idx].start_timestamp = events_timestamp[event_idx - 1].start_timestamp;
-                        events_timestamp[event_idx].last_timestamp = timestamp;
-                        if (event_idx + 1 == events_size) {
-                            return events_size;
+                }
+                for (auto it = end; it != begin;) {
+                    --it;
+                    TimestampType timestamp = it->first;
+                    uint8_t event_idx = it->second;
+
+                    if (event_idx == 0) {
+                        continue;
+                    }
+
+                    event_idx -= 1;
+                    if (event_idx == 0) {
+                        events_timestamp[0].start_timestamp = timestamp;
+                        events_timestamp[0].last_timestamp = timestamp;
+                    } else if (events_timestamp[event_idx - 1].start_timestamp >= 0) {
+                        bool matched = timestamp <= events_timestamp[event_idx - 1].start_timestamp + window_size;
+                        if (increase) {
+                            matched = matched && events_timestamp[event_idx - 1].last_timestamp < timestamp;
+                        }
+                        if (matched) {
+                            events_timestamp[event_idx].start_timestamp =
+                                    events_timestamp[event_idx - 1].start_timestamp;
+                            events_timestamp[event_idx].last_timestamp = timestamp;
+                            if (event_idx + 1 == events_size) {
+                                return events_size;
+                            }
                         }
                     }
                 }
-                ++begin;
+                begin = end;
             }
 
             for (size_t event = events_timestamp.size(); event > 0; --event) {
