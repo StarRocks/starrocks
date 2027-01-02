@@ -41,12 +41,7 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.parser.NodePosition;
-import com.starrocks.sql.parser.SqlParser;
-import com.starrocks.thrift.TAIProvider;
->>>>>>> 36cc164 ([BugFix] Fix PREPARE ... FROM <query> ignoring the hints of the query (#87811))
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
