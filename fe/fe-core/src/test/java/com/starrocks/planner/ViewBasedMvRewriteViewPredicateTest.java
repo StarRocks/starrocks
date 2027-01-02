@@ -54,13 +54,14 @@ public class ViewBasedMvRewriteViewPredicateTest extends MaterializedViewTestBas
     @Test
     public void testKeepViewWhere() {
         assertReplacedPlanContains(MV_BRANCH + "UNION ALL SELECT k, v FROM v_vp_where WHERE k = 1",
-                "PREDICATES: 7: v > 10, 6: k = 1");
+                "PREDICATES: 6: k = 1, 7: v > 10\n");
     }
 
     @Test
     public void testKeepViewHaving() {
         assertReplacedPlanContains("SELECT k, c FROM (SELECT k, count(1) c FROM v_vp_having GROUP BY k) a " +
-                "UNION ALL SELECT k, s FROM v_vp_having WHERE k = 1", "having: 9: sum > 10, 7: k = 1");
+                "UNION ALL SELECT k, s FROM v_vp_having WHERE k = 1",
+                "having: 9: sum > 10\n", "PREDICATES: 7: k = 1\n");
     }
 
     @Test
