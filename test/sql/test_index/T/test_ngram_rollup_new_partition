@@ -1,0 +1,12 @@
+-- name: test_ngram_rollup_new_partition
+-- description: a rollup without the indexed column does not stop new partitions from being created
+create table n1 (d date not null, c varchar(20) not null, v int not null, index i0 (c) using ngrambf ('gram_num' = '2', 'bloom_filter_fpp' = '0.05')) duplicate key (d) partition by date_trunc('year', d) distributed by random buckets 1 properties ('replication_num' = '1');
+insert into n1 values ('2014-01-01', 'abc', 1);
+alter table n1 add rollup r0 (d, v);
+function: wait_alter_table_finish("ROLLUP", 8)
+insert into n1 values ('2016-01-01', 'abcd', 3);
+truncate table n1 partition (p2014);
+insert into n1 values ('2014-01-02', 'xyz', 5);
+select * from n1 order by d;
+select d, sum(v) from n1 group by d order by d;
+select * from n1 where c like '%bcd%';

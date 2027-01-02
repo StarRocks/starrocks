@@ -1,0 +1,37 @@
+-- name: test_ngram_rollup_new_partition
+create table n1 (d date not null, c varchar(20) not null, v int not null, index i0 (c) using ngrambf ('gram_num' = '2', 'bloom_filter_fpp' = '0.05')) duplicate key (d) partition by date_trunc('year', d) distributed by random buckets 1 properties ('replication_num' = '1');
+-- result:
+-- !result
+insert into n1 values ('2014-01-01', 'abc', 1);
+-- result:
+-- !result
+alter table n1 add rollup r0 (d, v);
+-- result:
+-- !result
+function: wait_alter_table_finish("ROLLUP", 8)
+-- result:
+None
+-- !result
+insert into n1 values ('2016-01-01', 'abcd', 3);
+-- result:
+-- !result
+truncate table n1 partition (p2014);
+-- result:
+-- !result
+insert into n1 values ('2014-01-02', 'xyz', 5);
+-- result:
+-- !result
+select * from n1 order by d;
+-- result:
+2014-01-02	xyz	5
+2016-01-01	abcd	3
+-- !result
+select d, sum(v) from n1 group by d order by d;
+-- result:
+2014-01-02	5
+2016-01-01	3
+-- !result
+select * from n1 where c like '%bcd%';
+-- result:
+2016-01-01	abcd	3
+-- !result

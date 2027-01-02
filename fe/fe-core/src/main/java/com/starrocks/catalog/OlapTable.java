@@ -418,6 +418,16 @@ public class OlapTable extends Table {
         return hitIndexes;
     }
 
+    /**
+     * The indexes that the tablets of a materialized index hold: all of them for the base index, and for a rollup only
+     * those whose columns it has. BE rejects a tablet schema with an index on a column that the schema lacks.
+     */
+    public List<Index> getIndexesByMetaId(long indexMetaId) {
+        List<Index> allIndexes = getCopiedIndexes();
+        return indexMetaId == getBaseIndexMetaId() ? allIndexes :
+                getIndexesBySchema(allIndexes, getIndexMetaByMetaId(indexMetaId).getSchema());
+    }
+
     @Override
     public synchronized Optional<Long> mayGetDatabaseId() {
         return Optional.ofNullable(dbId);

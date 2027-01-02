@@ -985,7 +985,7 @@ public class TabletSchedCtx implements Comparable<TabletSchedCtx> {
                     .setBloomFilterFpp(olapTable.getBfFpp())
                     .setZstdCompressionColumns(olapTable.getZstdCompressionColumnIds(),
                             olapTable.getZstdCompressionPageSizes())
-                    .setIndexes(olapTable.getCopiedIndexes())
+                    .setIndexes(olapTable.getIndexesByMetaId(indexMetaId))
                     .setSortKeyIndexes(indexMeta.getSortKeyIdxes())
                     .setSortKeyUniqueIds(indexMeta.getSortKeyUniqueIds())
                     .setPrimaryKeyEncodingType(olapTable.getPrimaryKeyEncodingType())
