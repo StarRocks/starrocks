@@ -69,6 +69,13 @@ public abstract class QueryRelation extends Relation {
         return sortClause != null && !sortClause.isEmpty();
     }
 
+    /**
+     * Leaves the ORDER BY out of the plan because it changes nothing without a LIMIT.
+     */
+    public void dropOrderBy() {
+        this.sortClause = new ArrayList<>();
+    }
+
     public void clearOrder() {
         if (sortClause != null) {
             sortClause.clear();

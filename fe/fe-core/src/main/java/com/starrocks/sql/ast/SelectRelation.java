@@ -52,6 +52,15 @@ public class SelectRelation extends QueryRelation {
     private Expr having;
     private List<Expr> groupingFunctionCallExprs;
 
+    /**
+     * orderByClause and limitClause are created by parser
+     * and will be converted to sortClause and limit in Analyzer, which replaces a user variable in the limit by its
+     * current value. When that is no limit, the ORDER BY of a subquery is dropped.
+     * Every EXECUTE of a prepared statement analyzes this same relation, and the variable may have another value then.
+     */
+    private List<OrderByElement> orderByClause;
+    private LimitElement limitClause;
+
     private boolean isDistinct;
 
     private List<AnalyticExpr> outputAnalytic;
@@ -111,7 +120,7 @@ public class SelectRelation extends QueryRelation {
         this.orderScope = orderScope;
         this.relation = relation;
         this.predicate = predicate;
-        this.limit = limit;
+        setLimit(limit);
 
         this.groupBy = groupBy;
         this.aggregate = aggregate;
@@ -119,13 +128,46 @@ public class SelectRelation extends QueryRelation {
         this.having = having;
         this.groupingFunctionCallExprs = groupingFunctionCallExprs;
 
-        this.sortClause = orderBy;
+        setOrderBy(orderBy);
         this.orderSourceExpressions = orderSourceExpressions;
 
         this.outputAnalytic = outputAnalytic;
         this.orderByAnalytic = orderByAnalytic;
 
         this.columnReferences = columnReferences;
+    }
+
+    @Override
+    public void setOrderBy(List<OrderByElement> sortClause) {
+        super.setOrderBy(sortClause);
+        this.orderByClause = sortClause;
+    }
+
+    public List<OrderByElement> getOrderByClause() {
+        return orderByClause;
+    }
+
+    @Override
+    public void clearOrder() {
+        super.clearOrder();
+        this.orderByClause = sortClause;
+    }
+
+    @Override
+    public void setLimit(LimitElement limit) {
+        super.setLimit(limit);
+        this.limitClause = limit;
+    }
+
+    public LimitElement getLimitClause() {
+        return limitClause;
+    }
+
+    /**
+     * hasLimit() is about the current value: LIMIT @v is no limit while @v is -1.
+     */
+    public boolean hasLimitClause() {
+        return limitClause != null;
     }
 
     public void fillResolvedAST(AnalyzeState analyzeState) {

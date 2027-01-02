@@ -99,7 +99,7 @@ public class SubqueryUtils {
                                              ExpressionMapping outer) {
         // For in subQuery, the order by is meaningless
         if (!relation.hasLimit()) {
-            relation.getOrderBy().clear();
+            relation.dropOrderBy();
         }
 
         return new RelationTransformer(columnRefFactory, session, outer, cteContext,
