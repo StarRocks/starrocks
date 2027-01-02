@@ -930,6 +930,7 @@ Currently, StarRocks supports modifying the following table properties:
 - `enable_persistent_index`
 - `bloom_filter_columns`
 - `colocate_with`
+- `binlog_enable` controls binary logging. Only Duplicate Key tables in shared-nothing clusters accept `"binlog_enable" = "true"`. This restriction does not apply when you disable binlog (`"binlog_enable" = "false"`) or change only the retention period (`binlog_ttl_second`) or size limit (`binlog_max_size`).
 - `bucket_size` (supported since 3.2)
 - `base_compaction_forbidden_time_ranges` (supported since v3.2.13)
 - `enable_statistic_auto_collect`

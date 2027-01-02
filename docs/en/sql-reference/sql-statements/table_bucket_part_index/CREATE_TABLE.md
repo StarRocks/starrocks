@@ -836,6 +836,10 @@ ALTER TABLE example_db.my_table
 SET ("replicated_storage" = "false");
 ```
 
+### Binary logging
+
+To enable binary logging (binlog), set `"binlog_enable" = "true"` in `PROPERTIES`. Only Duplicate Key tables in shared-nothing clusters support this setting. For other tables, omit `binlog_enable` or set it to `false`.
+
 ### Delta Join unique and foreign key constraints
 
 To enable query rewrite in the View Delta Join scenario, you must define the Unique Key constraints `unique_constraints` and Foreign Key constraints `foreign_key_constraints` for the table to be joined in the Delta Join. See [Asynchronous materialized view - Rewrite queries in View Delta Join scenario](../../../using_starrocks/async_mv/use_cases/query_rewrite_with_materialized_views.md#query-delta-join-rewrite) for further information.

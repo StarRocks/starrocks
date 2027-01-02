@@ -830,6 +830,10 @@ ALTER TABLE example_db.my_table
 SET ("replicated_storage" = "false");
 ```
 
+### 二进制日志
+
+要开启二进制日志（Binlog），请在 `PROPERTIES` 中设置 `"binlog_enable" = "true"`。仅存算一体集群中的明细表（Duplicate Key）支持此设置。对于其他表，请省略 `binlog_enable` 或将其设为 `false`。
+
 ### Delta Join 唯一键和外键约束
 
 要在 View Delta Join 场景中启用查询重写，您必须为 Delta Join 中要连接的表定义唯一键约束 `unique_constraints` 和外键约束 `foreign_key_constraints`。请参见[异步物化视图 - 在 View Delta Join 场景中重写查询](../../../using_starrocks/async_mv/use_cases/query_rewrite_with_materialized_views.md#query-delta-join-rewrite)以获取更多信息。

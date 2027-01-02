@@ -930,6 +930,7 @@ SET ("key" = "value")
 - `enable_persistent_index`
 - `bloom_filter_columns`
 - `colocate_with`
+- `binlog_enable` はバイナリログ（Binlog）の有効・無効を切り替えます。`"binlog_enable" = "true"` を指定できるのは、shared-nothing クラスターの Duplicate Key テーブルのみです。Binlog を無効にする場合（`"binlog_enable" = "false"`）や、保持期間（`binlog_ttl_second`）や保持容量（`binlog_max_size`）のみを変更する場合、この制限は適用されません。
 - `bucket_size` (v3.2 以降でサポート)
 - `base_compaction_forbidden_time_ranges` (v3.2.13 以降でサポート)
 - `enable_statistic_auto_collect`
