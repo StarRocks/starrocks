@@ -426,10 +426,14 @@ public class ScalarOperatorFunctions {
         }
     }
 
+    // IsoFields.QUARTER_YEARS adds the years first and then the remaining quarters, so the day can be cut to the end of a
+    // month twice: 2024-02-29 plus 5 quarters would be 2025-05-28. The BE adds months: 2025-05-29.
+    private static final long MONTHS_PER_QUARTER = 3;
+
     @ConstantFunction(name = "quarters_add", argTypes = {DATETIME, INT}, returnType = DATETIME, isMonotonic = true)
     public static ConstantOperator quartersAdd(ConstantOperator date, ConstantOperator quarter) {
         return ConstantOperator.createDatetimeOrNull(
-                date.getDatetime().plus(quarter.getInt(), IsoFields.QUARTER_YEARS));
+                date.getDatetime().plusMonths(MONTHS_PER_QUARTER * quarter.getInt()));
     }
 
     @ConstantFunction.List(list = {
@@ -708,7 +712,7 @@ public class ScalarOperatorFunctions {
     @ConstantFunction(name = "quarters_sub", argTypes = {DATETIME, INT}, returnType = DATETIME, isMonotonic = true)
     public static ConstantOperator quartersSub(ConstantOperator date, ConstantOperator quarter) {
         return ConstantOperator.createDatetimeOrNull(
-                date.getDatetime().minus(quarter.getInt(), IsoFields.QUARTER_YEARS));
+                date.getDatetime().minusMonths(MONTHS_PER_QUARTER * quarter.getInt()));
     }
 
     @ConstantFunction(name = "months_sub", argTypes = {DATETIME, INT}, returnType = DATETIME, isMonotonic = true)
