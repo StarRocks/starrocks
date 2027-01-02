@@ -18,6 +18,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalValuesOperator;
@@ -55,7 +56,14 @@ public class PruneEmptyDirectRule extends TransformationRule {
     @Override
     public List<OptExpression> transform(OptExpression input, OptimizerContext context) {
         Preconditions.checkState(input.getOp().getProjection() == null);
-        List<ColumnRefOperator> refs = input.getOutputColumns().getColumnRefOperators(context.getColumnRefFactory());
+        ColumnRefSet outputColumns = new ColumnRefSet();
+        outputColumns.union(input.getOutputColumns());
+        if (OperatorType.LOGICAL_REPEAT.equals(input.getOp().getOpType())) {
+            // the output columns of a repeat are only the grouping columns, but it passes on the columns of its child,
+            // and the operators above use them, e.g. as arguments of aggregate functions
+            outputColumns.union(input.inputAt(0).getOutputColumns());
+        }
+        List<ColumnRefOperator> refs = outputColumns.getColumnRefOperators(context.getColumnRefFactory());
         return Lists.newArrayList(OptExpression.create(new LogicalValuesOperator(refs)));
     }
 }
