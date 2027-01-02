@@ -143,6 +143,7 @@ public class LancePlanTest extends PlanTestBase {
         Assertions.assertFalse(scan.getDesc().getSlots().get(0).toThrift().isIsNullable());
         TPlanNode thrift = scan.treeToThrift().getNodes().get(0);
         Assertions.assertEquals(1, thrift.getConjunctsSize());
+        Assertions.assertEquals("`id` > 10", thrift.getHdfs_scan_node().getLance_filter());
         Assertions.assertEquals(3, thrift.getLimit());
         Assertions.assertEquals(TCloudType.AWS, thrift.getHdfs_scan_node().getCloud_configuration().getCloud_type());
         Map<String, String> cloud = thrift.getHdfs_scan_node().getCloud_configuration().getCloud_properties();
@@ -150,6 +151,25 @@ public class LancePlanTest extends PlanTestBase {
         Assertions.assertEquals("test-secret", cloud.get("aws.s3.secret_key"));
         Assertions.assertEquals("test-session", cloud.get("aws.s3.session_token"));
         Assertions.assertFalse(getFragmentPlan("SELECT id FROM lance_catalog.db1.vectors_table").contains("test-secret"));
+    }
+
+    @Test
+    public void testLanceFilterNeverReplacesResiduals() throws Exception {
+        String query = "SELECT id FROM lance_catalog.db1.vectors_table WHERE ";
+        String residual = "array_length(embedding) > 2";
+        ExecPlan plan = getExecPlan(query + "id > 10 AND " + residual + " LIMIT 3");
+        TPlanNode thrift = plan.getScanNodes().get(0).treeToThrift().getNodes().get(0);
+        Assertions.assertEquals("`id` > 10", thrift.getHdfs_scan_node().getLance_filter());
+        Assertions.assertEquals(2, thrift.getConjunctsSize());
+        Assertions.assertEquals(3, thrift.getLimit());
+
+        for (String sql : List.of(query + residual, query + "id > 10 OR " + residual,
+                "SELECT id FROM lance_catalog.db1.events WHERE id > 10")) {
+            // Untranslatable predicates and legacy (unpinned) tables rely on StarRocks evaluation.
+            TPlanNode node = getExecPlan(sql).getScanNodes().get(0).treeToThrift().getNodes().get(0);
+            Assertions.assertFalse(node.getHdfs_scan_node().isSetLance_filter());
+            Assertions.assertFalse(node.getConjuncts().isEmpty());
+        }
     }
 
     @Test

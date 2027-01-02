@@ -21,13 +21,20 @@
 
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
+#include "column/column_helper.h"
 #include "column/fixed_length_column.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/query/fragment_runtime_state.h"
 #include "connector/lance/lance_native_reader.h"
+#include "exprs/column_ref.h"
+#include "exprs/expr_context.h"
+#include "exprs/in_const_predicate.hpp"
+#include "exprs/literal.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors_ext.h"
+#include "runtime/runtime_filter.h"
 #include "runtime/runtime_state.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks::connector {
 
@@ -35,11 +42,12 @@ namespace starrocks::connector {
 class StubLanceScanner final : public LanceNativeReader {
 public:
     explicit StubLanceScanner(int* close_count) : _close_count(close_count) {}
-    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri,
-                const TCloudConfiguration& cloud) override {
+    Status open(RuntimeState*, const TupleDescriptor* tuple, const std::string& uri, const TCloudConfiguration& cloud,
+                std::string_view filter) override {
         this->tuple = tuple;
         this->uri = uri;
         this->cloud = cloud;
+        this->filter = filter;
         return open_status;
     }
     Status get_next(RuntimeState*, ChunkPtr* chunk) override {
@@ -53,6 +61,7 @@ public:
     void close() override { ++*_close_count; }
     const TupleDescriptor* tuple = nullptr;
     std::string uri;
+    std::string filter;
     TCloudConfiguration cloud;
     Status open_status;
     Status read_status;
@@ -64,8 +73,9 @@ private:
 class LanceConnectorTest : public ::testing::Test {
 public:
     void SetUp() override {
-        _state = std::make_unique<RuntimeState>(TUniqueId(), TQueryOptions(), TQueryGlobals(),
-                                                static_cast<ExecEnv*>(nullptr));
+        TQueryOptions options;
+        options.__set_enable_join_runtime_filter_pushdown(true);
+        _state = std::make_unique<RuntimeState>(TUniqueId(), options, TQueryGlobals(), static_cast<ExecEnv*>(nullptr));
         _state->init_instance_mem_tracker();
         _state->set_fragment_runtime_state(&_fragment_state);
         _state->set_fragment_dict_state(&_dict_state);
@@ -108,6 +118,27 @@ public:
     }
 
 protected:
+    void pin_snapshot() {
+        TTableDescriptor table;
+        table.__set_id(7);
+        table.__set_tableType(TTableType::LANCE_TABLE);
+        TLanceTable lance;
+        lance.__set_lance_dataset_uri(LANCE_TEST_DATASET);
+        lance.__set_lance_dataset_version(1);
+        table.__set_lanceTable(lance);
+        _tuple->set_table_desc(_state->obj_pool()->add(new LanceTableDescriptor(table)));
+    }
+
+    TRuntimeFilterDescription join_probe() {
+        TRuntimeFilterDescription desc;
+        desc.__set_filter_id(7);
+        desc.__set_build_join_mode(TRuntimeFilterBuildJoinMode::BROADCAST);
+        desc.__set_filter_type(TRuntimeFilterBuildType::JOIN_FILTER);
+        desc.__set_plan_node_id_to_target_expr(
+                {{11, ExprsTestHelper::create_column_ref_t_expr<TYPE_INT>(_tuple->slots()[0]->id(), true)}});
+        return desc;
+    }
+
     const TupleDescriptor* tuple_for_type(const TypeDescriptor& type, const std::string& name = "id",
                                           bool nullable = true) {
         TDescriptorTableBuilder builder;
@@ -143,6 +174,7 @@ TEST_F(LanceConnectorTest, ProviderAndFullDatasetScan) {
     source->close(_state.get());
     ASSERT_OK(source->open(_state.get()));
     EXPECT_EQ("abfss://data@account.dfs.core.windows.net/rows.lance", _scanner->uri);
+    EXPECT_TRUE(_scanner->filter.empty());
     EXPECT_EQ(TCloudType::DEFAULT, _scanner->cloud.cloud_type);
     EXPECT_EQ(_tuple, _scanner->tuple);
     EXPECT_EQ(0, source->num_rows_read());
@@ -165,6 +197,139 @@ TEST_F(LanceConnectorTest, ProviderAndFullDatasetScan) {
     source->close(_state.get());
     source->close(_state.get());
     EXPECT_EQ(1, _close_count);
+}
+
+TEST_F(LanceConnectorTest, ReaderFilterDoesNotReplaceResidualEvaluation) {
+    _plan.hdfs_scan_node.__set_lance_filter("`id` > 10");
+    LanceDataSourceProvider provider(nullptr, _plan);
+    auto source = provider.create_data_source(_range);
+    VectorizedLiteral reject(ColumnHelper::create_const_column<TYPE_BOOLEAN>(false, 1), TypeDescriptor(TYPE_BOOLEAN));
+    ExprContext residual(&reject);
+    ASSERT_OK(residual.prepare(_state.get()));
+    ASSERT_OK(residual.open(_state.get()));
+    source->set_predicates({&residual});
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_EQ("`id` > 10", _scanner->filter);
+    ChunkPtr chunk;
+    ASSERT_OK(source->get_next(_state.get(), &chunk));
+    EXPECT_EQ(0, chunk->num_rows());
+    EXPECT_EQ(1, source->raw_rows_read());
+    EXPECT_EQ(0, source->num_rows_read());
+    source->close(_state.get());
+    residual.close(_state.get());
+}
+
+TEST_F(LanceConnectorTest, CombinesJoinInWithStaticFilterAndRechecksResidual) {
+    pin_snapshot();
+    _plan.hdfs_scan_node.__set_lance_filter("`id` > 0 OR `id` IS NULL");
+    LanceDataSourceProvider provider(nullptr, _plan);
+    ColumnRef key(_tuple->slots()[0]);
+    VectorizedInConstPredicateBuilder builder(_state.get(), _state->obj_pool(), &key);
+    builder.use_as_join_runtime_filter();
+    ASSERT_OK(builder.create());
+    auto values = Int32Column::create();
+    values->append(7);
+    values->append(3);
+    ColumnPtr keys = std::move(values);
+    builder.add_values(keys, 0);
+    auto* predicate = builder.get_in_const_predicate();
+    ASSERT_OK(predicate->prepare(_state.get()));
+    ASSERT_OK(predicate->open(_state.get()));
+    auto source = provider.create_data_source(_range);
+    source->set_predicates({predicate});
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_EQ("(`id` > 0 OR `id` IS NULL) AND (`id` IN (3, 7))", _scanner->filter);
+    // The stub ignores the hint and returns 42, so the residual must still reject it.
+    ChunkPtr chunk;
+    ASSERT_OK(source->get_next(_state.get(), &chunk));
+    EXPECT_EQ(1, source->raw_rows_read());
+    EXPECT_EQ(0, source->num_rows_read());
+    source->close(_state.get());
+    source->set_read_limit(1);
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_EQ("`id` > 0 OR `id` IS NULL", _scanner->filter);
+    source->close(_state.get());
+    predicate->close(_state.get());
+}
+
+TEST_F(LanceConnectorTest, OnlyCompleteJoinFiltersAvailableAtOpenArePushed) {
+    pin_snapshot();
+    LanceDataSourceProvider provider(nullptr, _plan);
+    for (auto mode : {TRuntimeFilterBuildJoinMode::BROADCAST, TRuntimeFilterBuildJoinMode::REPLICATED,
+                      TRuntimeFilterBuildJoinMode::PARTITIONED}) {
+        auto thrift = join_probe();
+        thrift.__set_build_join_mode(mode);
+        RuntimeFilterProbeDescriptor probe;
+        ASSERT_OK(probe.init(_state->obj_pool(), thrift, 11, _state.get()));
+        RuntimeFilterProbeCollector collector;
+        collector.add_descriptor(&probe);
+        auto source = provider.create_data_source(_range);
+        source->set_runtime_filters(&collector);
+        source->set_driver_sequence(0);
+        ASSERT_OK(source->open(_state.get()));
+        EXPECT_TRUE(_scanner->filter.empty());
+        source->close(_state.get());
+        auto* filter = _state->obj_pool()->add(new ComposedRuntimeBloomFilter<TYPE_INT>());
+        filter->insert(3);
+        filter->insert(7);
+        probe.set_runtime_filter(filter);
+        ASSERT_OK(source->open(_state.get()));
+        EXPECT_EQ(mode == TRuntimeFilterBuildJoinMode::PARTITIONED ? "" : "(`id` >= 3 AND `id` <= 7)",
+                  _scanner->filter);
+        EXPECT_FALSE(probe.has_push_down_to_storage());
+        source->close(_state.get());
+        filter->insert_null();
+        ASSERT_OK(source->open(_state.get()));
+        EXPECT_TRUE(_scanner->filter.empty());
+        source->close(_state.get());
+    }
+}
+
+TEST_F(LanceConnectorTest, CompleteBitsetKeepsHolesAndRequiresPinnedVersion) {
+    RuntimeFilterProbeDescriptor probe;
+    ASSERT_OK(probe.init(_state->obj_pool(), join_probe(), 11, _state.get()));
+    RuntimeFilterProbeCollector collector;
+    collector.add_descriptor(&probe);
+    auto* filter = _state->obj_pool()->add(new ComposedRuntimeBitsetFilter<TYPE_INT>());
+    filter->membership_filter().set_min_max(3, 7);
+    filter->membership_filter().init(2);
+    filter->insert(3);
+    filter->insert(7);
+    probe.set_runtime_filter(filter);
+    LanceDataSourceProvider provider(nullptr, _plan);
+    auto source = provider.create_data_source(_range);
+    source->set_runtime_filters(&collector);
+    source->set_driver_sequence(0);
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_TRUE(_scanner->filter.empty());
+    source->close(_state.get());
+    pin_snapshot();
+    ASSERT_OK(source->open(_state.get()));
+    EXPECT_EQ("`id` IN (3, 7)", _scanner->filter);
+    source->close(_state.get());
+}
+
+TEST_F(LanceConnectorTest, RejectsEntireRuntimeInForUnsafeValuesAndNonJoinPredicates) {
+    pin_snapshot();
+    LanceDataSourceProvider provider(nullptr, _plan);
+    ColumnRef key(_tuple->slots()[0]);
+    for (int mode = 0; mode < 4; ++mode) {
+        VectorizedInConstPredicateBuilder builder(_state.get(), _state->obj_pool(), &key);
+        if (mode != 0) builder.use_as_join_runtime_filter();
+        if (mode == 1) builder.set_is_not_in(true);
+        if (mode == 2) builder.set_null_in_set(true);
+        ASSERT_OK(builder.create());
+        auto values = Int32Column::create();
+        values->append(1);
+        values->append(mode == 3 ? 65536 : 7);
+        ColumnPtr keys = std::move(values);
+        builder.add_values(keys, 0);
+        auto source = provider.create_data_source(_range);
+        source->set_predicates({builder.get_in_const_predicate()});
+        ASSERT_OK(source->open(_state.get()));
+        EXPECT_TRUE(_scanner->filter.empty());
+        source->close(_state.get());
+    }
 }
 
 TEST_F(LanceConnectorTest, ForwardsCatalogCloudProperties) {
@@ -767,6 +932,38 @@ TEST_F(LanceConnectorTest, ReadsNativeDatasetAcrossEveryFragment) {
     EXPECT_EQ((std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6}), ids);
     EXPECT_EQ(7, source->raw_rows_read());
     EXPECT_EQ(7, source->num_rows_read());
+}
+
+TEST_F(LanceConnectorTest, NativeReaderAppliesFilterWhenSupported) {
+    TTableDescriptor table;
+    table.__set_id(7);
+    table.__set_tableType(TTableType::LANCE_TABLE);
+    TLanceTable lance;
+    lance.__set_lance_dataset_uri(LANCE_TEST_DATASET);
+    lance.__set_lance_dataset_version(1);
+    table.__set_lanceTable(lance);
+    _tuple->set_table_desc(_state->obj_pool()->add(new LanceTableDescriptor(table)));
+    TCloudConfiguration cloud;
+    cloud.__set_cloud_type(TCloudType::DEFAULT);
+    LanceNativeReader reader;
+    ASSERT_OK(reader.open(_state.get(), _tuple, LANCE_TEST_DATASET, cloud, "`id` IN (1, 5)"));
+    std::vector<int32_t> ids;
+    while (true) {
+        ChunkPtr chunk;
+        auto status = reader.get_next(_state.get(), &chunk);
+        if (status.is_end_of_file()) break;
+        ASSERT_OK(status);
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            ids.push_back(chunk->get_column_by_index(0)->get(i).get_int32());
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+#ifdef SR_LANCE_HAS_SCAN_OPTIONS
+    EXPECT_EQ((std::vector<int32_t>{1, 5}), ids);
+#else
+    // The older ABI returns the entire dataset for StarRocks to filter.
+    EXPECT_EQ((std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6}), ids);
+#endif
 }
 
 TEST_F(LanceConnectorTest, NativeReaderUsesDescriptorVersionWithoutLatestFallback) {

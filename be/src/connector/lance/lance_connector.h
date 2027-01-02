@@ -68,6 +68,8 @@ public:
     int64_t io_time_spent() const override;
 
 private:
+    std::string _snapshot_runtime_filters() const;
+
     const LanceDataSourceProvider* _provider;
     THdfsScanRange _scan_range;
     std::unique_ptr<LanceNativeReader> _scanner;

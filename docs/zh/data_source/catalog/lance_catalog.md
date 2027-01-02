@@ -71,7 +71,7 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 ## 查询行为和限制
 
 - 在 Warehouse 中放置多个 Lance 数据集，即可执行 Join、聚合、过滤和投影。Schema 在解析表时读取，不需要在 Catalog 参数中维护。
-- 每次表扫描使用一个覆盖数据集全部 Fragment 的 Scan Range。尚未实现 Fragment 级并行扫描或向 Lance 下推谓词。StarRocks 在解码后的行上计算 SQL 谓词。
+- 每次表扫描使用一个覆盖数据集全部 Fragment 的 Scan Range。
 - 列裁剪会读取投影列和谓词所需的列。`COUNT(*)` 在存在标量列时保留一个标量列。
 - 支持 Arrow Large String 和 Large Binary，其类型从数据集 Schema 推断。无符号整数通过扩宽类型避免溢出：`uint8` → `SMALLINT`、`uint16` → `INT`、`uint32` → `BIGINT`、`uint64` → `DECIMAL(20,0)`。
 - 当 `enable_decimal_v3=false` 时，Decimal Schema 必须符合 DecimalV2 的范围：最多 18 位整数和 9 位小数。超出范围的 Schema（包括 `uint64`）会在扫描前被拒绝；请使用 DecimalV3 保留其完整取值范围。
@@ -79,6 +79,20 @@ SAS Token 和临时 S3 凭据属于静态 Catalog 配置，Connector 不会从�
 - Catalog 为只读。本地文件 URI 必须在 FE 和执行扫描的 BE 上以相同路径可访问。
 
 同一查询中对同一个表的所有引用（包括自连接）使用一致的数据集版本。如果该版本已不可用，查询会失败。后续查询会发现新的版本。
+
+### 谓词下推
+
+查询固定版本的数据集时，StarRocks 可以请求 Lance 在解码前过滤行。例如，在 `WHERE id > 10 AND label LIKE 'a%'` 中，如果 `id` 为 `INT` 类型，Lance 可以执行 `id > 10`。StarRocks 会在应用 `LIMIT` 前对返回的行重新检查两个条件。
+
+可下推的谓词包括顶层标量列的 `IS NULL` 和 `IS NOT NULL`、与同类型布尔或整数常量的比较，以及最多包含 256 个这类常量的 `IN` 或 `NOT IN`。为兼容扩宽后的无符号整数字段，`SMALLINT`、`INT` 和 `BIGINT` 对应的常量范围分别为 0–255、0–65535 和 0–4294967295。字符串比较等其他表达式由 StarRocks 执行。
+
+当 FE 发送过滤条件时，`EXPLAIN VERBOSE` 显示 `LANCE FILTER: requested`。原生过滤需要 StarRocksLance 0.1.4。使用 0.1.2 时，BE 在解码后计算完整谓词。
+
+### Join 运行时过滤
+
+启用 `enable_join_runtime_filter_push_down` 后，BE 打开已固定数据集版本的 Lance 扫描时，可以将此时已就绪的 Join 过滤条件与 FE 下发的谓词合并。BE 不等待尚未到达的过滤条件。扫描已下推行数限制时，跳过此优化。
+
+布尔列和整数列上较小的精确值集合可以转换为 `IN` 条件。对于广播和复制 Join，完整的位图过滤器可提供精确值，Bloom Filter 仅提供整数上下界。上文的常量范围限制同样适用。即使原生 Reader 无法应用这些条件，StarRocks 仍会执行原始谓词和 Join 运行时过滤。
 
 ## 部署
 
