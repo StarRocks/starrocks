@@ -150,6 +150,11 @@ Status IndexedColumnIterator::seek_to_ordinal(ordinal_t idx) {
 
     ordinal_t offset_in_page = idx - _data_page->first_ordinal();
     RETURN_IF_ERROR(_data_page->seek(offset_in_page));
+    // The page does nothing when it is at |offset_in_page| already, but its decoder can be one value behind:
+    // BinaryPrefixPageDecoder stays at the last value that it read, where the page goes past it.
+    if (auto* decoder = _data_page->data_decoder(); decoder->current_index() != offset_in_page) {
+        RETURN_IF_ERROR(decoder->seek_to_position_in_page(offset_in_page));
+    }
     _current_ordinal = idx;
     _seeked = true;
     return Status::OK();
@@ -163,6 +168,13 @@ Status IndexedColumnIterator::seek_at_or_after(const void* key, bool* exact_matc
     if (_reader->num_values() == 0) {
         return Status::NotFound("value index is empty ");
     }
+
+    // To the caller NotFound means that |key| is past the last value. A page that the storage misses says nothing about
+    // |key|: it is an I/O error.
+    const auto read_data_page = [this](const PagePointer& pp) {
+        Status st = _read_data_page(pp);
+        return st.is_not_found() ? Status::IOError(st.to_string()) : st;
+    };
 
     bool load_data_page = false;
     PagePointer data_page_pp;
@@ -184,14 +196,14 @@ Status IndexedColumnIterator::seek_at_or_after(const void* key, bool* exact_matc
     }
 
     if (load_data_page) {
-        RETURN_IF_ERROR(_read_data_page(data_page_pp));
+        RETURN_IF_ERROR(read_data_page(data_page_pp));
     }
 
     // The value index stores each page's first key. If the key falls in the gap
     // between pages, the lower bound is the first entry of the next page.
     auto st = _data_page->data_decoder()->seek_at_or_after_value(key, exact_match);
     if (st.is_not_found() && _reader->_has_index_page && _value_iter.move_next()) {
-        st = _read_data_page(_value_iter.current_page_pointer());
+        st = read_data_page(_value_iter.current_page_pointer());
         *exact_match = false;
     }
     if (!st.ok()) {
