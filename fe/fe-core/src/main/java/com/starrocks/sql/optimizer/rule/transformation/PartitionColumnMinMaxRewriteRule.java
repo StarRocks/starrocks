@@ -321,14 +321,10 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
                                                               BiFunction<Long, PartitionInfo, ScalarOperator>>
                                                               minMaxFunction) {
         PartitionInfo partitionInfo = table.getPartitionInfo();
-<<<<<<< HEAD
         List<Partition> nonEmpty = table.getNonEmptyPartitions();
         Set<Long> nonEmptyPartitionIds = nonEmpty.stream().map(Partition::getId).collect(Collectors.toSet());
-=======
-        Set<Long> candidates = table.getNonEmptyPartitions().stream().map(Partition::getId).collect(Collectors.toSet());
-        // Rows with NULL are in the partition of the smallest value. An integer column is checked to be not nullable.
-        Set<Long> nullPartitions = integerRange ? Set.of() : partitionInfo.getNullValuePartitions();
->>>>>>> 41eb9f5 ([BugFix] Do not take the bound of the NULL partition as MIN of a date partition column (#89158))
+        // Rows with NULL are in the partition of the smallest value, so its bound cannot prove MIN or MAX.
+        Set<Long> nullPartitions = partitionInfo.getNullValuePartitions();
 
         List<ScalarOperator> valueRow = Lists.newArrayList();
         List<ColumnRefOperator> columns = Lists.newArrayList();
@@ -336,7 +332,7 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
             if (isMin(entry.getValue())) {
                 List<Long> sorted = partitionInfo.getSortedPartitions(true);
                 sorted.retainAll(nonEmptyPartitionIds);
-                if (CollectionUtils.isEmpty(sorted)) {
+                if (CollectionUtils.isEmpty(sorted) || nullPartitions.contains(sorted.get(0))) {
                     return null;
                 }
                 valueRow.add(minMaxFunction.first.apply(sorted.get(0), partitionInfo));
@@ -344,24 +340,12 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
             } else if (isMax(entry.getValue())) {
                 List<Long> sorted = partitionInfo.getSortedPartitions(false);
                 sorted.retainAll(nonEmptyPartitionIds);
-                if (CollectionUtils.isEmpty(sorted)) {
+                if (CollectionUtils.isEmpty(sorted) || nullPartitions.contains(sorted.get(0))) {
                     return null;
                 }
                 valueRow.add(minMaxFunction.second.apply(sorted.get(0), partitionInfo));
                 columns.add(entry.getKey());
             }
-<<<<<<< HEAD
-=======
-            long extreme = sorted.get(0);
-            if (nullPartitions.contains(extreme)) {
-                return null;
-            }
-            if (integerRange && !hasProvenRow(table, table.getPartition(extreme))) {
-                return null;
-            }
-            valueRow.add(getRangePartitionValue(extreme, partitionInfo));
-            columns.add(entry.getKey());
->>>>>>> 41eb9f5 ([BugFix] Do not take the bound of the NULL partition as MIN of a date partition column (#89158))
         }
         LogicalValuesOperator values = new LogicalValuesOperator.Builder()
                 .setRows(List.of(valueRow))
