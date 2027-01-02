@@ -458,6 +458,11 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
      * once a physical partition is gone from FE, all the tablets of its directory go in one request, and wait
      * together while one of their groups is retained.
      *
+     * <p>That request removes the whole directory, as the recycle bin does for a partition it erases. Deleting by
+     * tablets leaves files behind: CN keeps the data files of range-distributed tablets, because the tablets of a
+     * reshard may share them, and the files that belong to no tablet. Only a directory that may have tablets of
+     * another partition is left to the deletion by tablets.
+     *
      * <p>While the partition is alive, its shared files stay anyway, and the unused indexes may have been dropped at
      * different versions. CN starts from the newest metadata file that has any tablet of the request, and skips the
      * tablets that are not in it. So there each group has its own request, and waits for no other group.
@@ -479,7 +484,10 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
         long start = System.currentTimeMillis();
         // The shards of the partitions that are gone, by directory.
         Map<String, Set<Long>> directoryToShards = new HashMap<>();
-        // One element per shard group and directory of the live partitions.
+        // The directories that may have tablets of another partition.
+        Set<String> sharedDirectories = new HashSet<>();
+        // The shards to delete by tablets. One element per shard group and directory of the live partitions, and one
+        // per shared directory of the partitions that are gone.
         List<Set<Long>> requests = new ArrayList<>();
         boolean isComplete = true;
         for (ShardGroupInfo group : expiredGroups) {
@@ -512,9 +520,13 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                     for (ShardInfo shard : shards) {
                         String partitionId = shard.getShardPropertiesMap().get(LakeTablet.PROPERTY_KEY_PARTITION_ID);
                         boolean isLive = partitionId != null && livePartitionIds.contains(Long.parseLong(partitionId));
+                        String directory = shard.getFilePath().getFullPath();
                         (isLive ? liveDirectoryToShards : directoryToShards)
-                                .computeIfAbsent(shard.getFilePath().getFullPath(), k -> new HashSet<>())
-                                .add(shard.getShardId());
+                                .computeIfAbsent(directory, k -> new HashSet<>()).add(shard.getShardId());
+                        if (isLive || partitionId == null
+                                || LakeTableHelper.isSharedDirectory(directory, Long.parseLong(partitionId))) {
+                            sharedDirectories.add(directory);
+                        }
                     }
                     requests.addAll(liveDirectoryToShards.values());
                 }
@@ -547,9 +559,23 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
             directoryToShards.clear();
         }
         int numDeferred = numDirectories - directoryToShards.size();
-        requests.addAll(directoryToShards.values());
-        if (requests.isEmpty() && numDeferred == 0) {
+        if (requests.isEmpty() && numDirectories == 0) {
             return;
+        }
+
+        int numRemovedDirectories = 0;
+        for (Map.Entry<String, Set<Long>> entry : directoryToShards.entrySet()) {
+            if (sharedDirectories.contains(entry.getKey())) {
+                requests.add(entry.getValue());
+                continue;
+            }
+            try {
+                if (removeDirectoryAndDeleteShards(computeResource, entry.getValue(), starOSAgent)) {
+                    numRemovedDirectories++;
+                }
+            } catch (Exception e) {
+                LOG.warn("Failed to remove directory {}, {}", entry.getKey(), e.getMessage());
+            }
         }
 
         for (Set<Long> shardIds : requests) {
@@ -559,23 +585,38 @@ public class StarMgrMetaSyncer extends LeaderDaemon {
                 // Here, even for tables without file bundle enabled,
                 // the tablet deletion can still be performed by a single node.
                 //
-                // Not range-distributed as far as this path is concerned, which is also what it did
-                // before: a reshard's output index keeps the parent's shard group and the superseded
-                // index stays installed on a live partition until the recycle bin erases it (see
-                // TabletReshardJob#recycleOldMaterializedIndexes), so the group always has a live owner
-                // and the parent's leftover shards are reaped by syncTableMetaInternal instead. What
-                // reaches here are groups whose table or partition is gone for good, and refusing to
-                // delete their data would strand it forever -- this is the only path that removes it.
+                // Not range-distributed as far as FE can tell here; CN takes it from the metadata of the tablets.
+                // What reaches here are the unused indexes of live partitions, and the directories that may have
+                // tablets of another partition. Any other directory of a partition that is gone is removed above.
                 dropTabletAndDeleteShard(computeResource, new ArrayList<>(shardIds), starOSAgent, true, false);
             } catch (Exception e) {
                 LOG.warn("Failed to delete shards {}, {}", shardIds, e.getMessage());
             }
         }
-        LOG.info("Cleaned unused shard groups of table {}: requested deletion of {} shards in {} requests, " +
-                        "deferred {} directories whose shard groups can't all be cleaned yet, cost: {} ms",
-                expiredGroups.get(0).getLabelsOrDefault("tableId", ""),
+        LOG.info("Cleaned unused shard groups of table {}: removed {} directories, requested deletion of {} shards " +
+                        "in {} requests, deferred {} directories whose shard groups can't all be cleaned yet, cost: {} ms",
+                expiredGroups.get(0).getLabelsOrDefault("tableId", ""), numRemovedDirectories,
                 requests.stream().mapToInt(Set::size).sum(), requests.size(), numDeferred,
                 System.currentTimeMillis() - start);
+    }
+
+    /**
+     * Remove the directory that |shardIds| share, then delete the shards from StarMgr. If the directory can't be
+     * removed, the shards stay in StarMgr, so that the next round tries it again.
+     *
+     * @return whether the directory is removed
+     */
+    private static boolean removeDirectoryAndDeleteShards(ComputeResource computeResource, Set<Long> shardIds,
+                                                          StarOSAgent starOSAgent)
+            throws StarClientException, DdlException {
+        // The listed shards have no replicas, which choose the CN.
+        ShardInfo shardInfo = starOSAgent.getShardInfo(shardIds.iterator().next(), computeResource.getWorkerGroupId());
+        if (!LakeTableHelper.removeShardRootDirectory(shardInfo)) {
+            return false;
+        }
+        starOSAgent.deleteShards(shardIds);
+        SHARD_DELETE_COUNTER.increase((long) shardIds.size());
+        return true;
     }
 
     private static void forceDeleteShards(long groupId, StarOSAgent starOSAgent, List<Long> shardIds)

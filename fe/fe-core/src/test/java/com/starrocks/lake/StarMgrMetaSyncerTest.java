@@ -61,6 +61,8 @@ import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.EditLog;
 import com.starrocks.proto.DeleteTabletRequest;
 import com.starrocks.proto.DeleteTabletResponse;
+import com.starrocks.proto.DropTableRequest;
+import com.starrocks.proto.DropTableResponse;
 import com.starrocks.proto.StatusPB;
 import com.starrocks.pseudocluster.PseudoBackend;
 import com.starrocks.rpc.BrpcProxy;
@@ -75,6 +77,7 @@ import com.starrocks.sql.ast.KeysType;
 import com.starrocks.system.Backend;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.transaction.GtidGenerator;
@@ -2410,12 +2413,14 @@ public class StarMgrMetaSyncerTest {
     }
 
     /**
-     * StarMgr with one shard group per page, and a CN that records the tablets of every deleteTablet request.
+     * StarMgr with one shard group per page, and a CN that records the tablets of every deleteTablet request and the
+     * directory of every dropTable request.
      */
     private class OrphanShardGroups {
         final TreeMap<Long, ShardGroupInfo> groups = new TreeMap<>();
         final Map<Long, List<ShardInfo>> shards = new HashMap<>();
         final List<Set<Long>> requests = new ArrayList<>();
+        final List<String> removedDirectories = new ArrayList<>();
         long failToListPage = -1;
         final Set<Long> failToListGroups = new HashSet<>();
         TStatusCode deleteStatus = TStatusCode.OK;
@@ -2451,6 +2456,17 @@ public class StarMgrMetaSyncerTest {
                 }
 
                 @Mock
+                public ShardInfo getShardInfo(long shardId, long workerGroupId) {
+                    return shards.values().stream().flatMap(List::stream).filter(s -> s.getShardId() == shardId)
+                            .findFirst().orElseThrow();
+                }
+
+                @Mock
+                public long getPrimaryComputeNodeIdByShard(ShardInfo shardInfo) {
+                    return 1;
+                }
+
+                @Mock
                 public void deleteShards(Set<Long> shardIds) {
                     shards.values().forEach(list -> list.removeIf(shard -> shardIds.contains(shard.getShardId())));
                 }
@@ -2482,6 +2498,11 @@ public class StarMgrMetaSyncerTest {
                 public LakeService getLakeService(String host, int port) {
                     return new PseudoBackend.PseudoLakeService();
                 }
+
+                @Mock
+                public LakeService getLakeService(TNetworkAddress address) {
+                    return new PseudoBackend.PseudoLakeService();
+                }
             };
             new MockUp<PseudoBackend.PseudoLakeService>() {
                 @Mock
@@ -2493,6 +2514,15 @@ public class StarMgrMetaSyncerTest {
                     if (deleteStatus != TStatusCode.OK) {
                         resp.failedTablets = new ArrayList<>(request.tabletIds);
                     }
+                    return CompletableFuture.completedFuture(resp);
+                }
+
+                @Mock
+                public Future<DropTableResponse> dropTable(DropTableRequest request) {
+                    removedDirectories.add(request.path);
+                    DropTableResponse resp = new DropTableResponse();
+                    resp.status = new StatusPB();
+                    resp.status.statusCode = deleteStatus.getValue();
                     return CompletableFuture.completedFuture(resp);
                 }
             };
@@ -2511,8 +2541,17 @@ public class StarMgrMetaSyncerTest {
             shards.get(groupId).addAll(toShardInfos(List.of(shardIds), directory));
         }
 
+        // shards whose StarMgr properties have the physical partition they belong to
+        void addShardsOfPartition(long groupId, String directory, long physicalPartitionId, Long... shardIds) {
+            for (ShardInfo shard : toShardInfos(List.of(shardIds), directory)) {
+                shards.get(groupId).add(shard.toBuilder().putShardProperties(LakeTablet.PROPERTY_KEY_PARTITION_ID,
+                        String.valueOf(physicalPartitionId)).build());
+            }
+        }
+
         Set<Set<Long>> runOneRound() {
             requests.clear();
+            removedDirectories.clear();
             Deencapsulation.invoke(starMgrMetaSyncer, "deleteUnusedShardAndShardGroup");
             Set<Set<Long>> result = new HashSet<>(requests);
             // never ask for the same tablets twice in one round
@@ -2560,9 +2599,58 @@ public class StarMgrMetaSyncerTest {
             }
         }
         Assertions.assertEquals(Set.of(Set.of(1014L), Set.of(1024L)), orphans.runOneRound());
+        Assertions.assertEquals(List.of(), orphans.removedDirectories);
 
         orphans.addGroup(103L, PlacementPolicy.SPREAD, 3L, 7200);
-        Assertions.assertEquals(Set.of(Set.of(1034L), Set.of(1015L, 1025L, 1035L)), orphans.runOneRound());
+        Assertions.assertEquals(Set.of(Set.of(1034L)), orphans.runOneRound());
+        Assertions.assertEquals(List.of("s3://bucket/6/5"), orphans.removedDirectories);
+    }
+
+    // CN never deletes the data files of range-distributed tablets, so the deletion by tablets would leak them.
+    @Test
+    public void testDirectoryOfGonePartitionIsRemoved() {
+        OrphanShardGroups orphans = new OrphanShardGroups();
+        orphans.addGroup(101L, PlacementPolicy.SPREAD, 666L, 7200);
+        orphans.addGroup(102L, PlacementPolicy.SPREAD, 666L, 0);
+        orphans.addShardsOfPartition(101L, "s3://bucket/6/7", 7L, 1L, 2L);
+        orphans.addShardsOfPartition(101L, "s3://bucket/6/8", 8L, 3L);
+        orphans.addShardsOfPartition(102L, "s3://bucket/6/7", 7L, 11L);
+
+        // The directory of partition 7 waits for the young group.
+        Assertions.assertEquals(Set.of(), orphans.runOneRound());
+        Assertions.assertEquals(List.of("s3://bucket/6/8"), orphans.removedDirectories);
+
+        // The shards stay in StarMgr until the directory is removed.
+        orphans.addGroup(102L, PlacementPolicy.SPREAD, 666L, 7200);
+        orphans.deleteStatus = TStatusCode.INTERNAL_ERROR;
+        Assertions.assertEquals(Set.of(), orphans.runOneRound());
+        Assertions.assertEquals(List.of("s3://bucket/6/7"), orphans.removedDirectories);
+        Assertions.assertEquals(2, orphans.shards.get(101L).size());
+        Assertions.assertEquals(1, orphans.shards.get(102L).size());
+
+        orphans.deleteStatus = TStatusCode.OK;
+        Assertions.assertEquals(Set.of(), orphans.runOneRound());
+        Assertions.assertEquals(List.of("s3://bucket/6/7"), orphans.removedDirectories);
+        Assertions.assertTrue(orphans.shards.values().stream().allMatch(List::isEmpty));
+    }
+
+    @Test
+    public void testDirectoryThatMayBeSharedIsNotRemoved() {
+        OrphanShardGroups orphans = new OrphanShardGroups();
+        orphans.addGroup(101L, PlacementPolicy.SPREAD, 666L, 7200);
+        // the directory does not have the name of the partition
+        orphans.addShardsOfPartition(101L, "s3://bucket/6", 7L, 1L);
+        // one of the shards belongs to another partition, or to an unknown one
+        orphans.addShardsOfPartition(101L, "s3://bucket/6/8", 8L, 2L);
+        orphans.addShardsOfPartition(101L, "s3://bucket/6/8", 9L, 3L);
+        orphans.addShardsOfPartition(101L, "s3://bucket/6/10", 10L, 4L);
+        orphans.addShards(101L, "s3://bucket/6/10", 5L);
+        // 4 is the physical partition FE references
+        orphans.addShardsOfPartition(101L, "s3://bucket/6/11", 11L, 6L);
+        orphans.addShardsOfPartition(101L, "s3://bucket/6/11", 4L, 7L);
+        Assertions.assertEquals(Set.of(Set.of(1L), Set.of(2L, 3L), Set.of(4L, 5L), Set.of(6L), Set.of(7L)),
+                orphans.runOneRound());
+        Assertions.assertEquals(List.of(), orphans.removedDirectories);
     }
 
     @Test
