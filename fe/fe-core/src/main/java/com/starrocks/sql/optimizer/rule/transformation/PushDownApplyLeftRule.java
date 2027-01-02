@@ -17,12 +17,14 @@ package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.SubqueryUtils;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.logical.LogicalApplyOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.rule.RuleType;
 
@@ -85,7 +87,7 @@ public class PushDownApplyLeftRule extends TransformationRule {
             }
         }
 
-        if (index >= left.getInputs().size()) {
+        if (index >= left.getInputs().size() || isNullExtendedChild(left, index)) {
             return Collections.emptyList();
         }
 
@@ -93,5 +95,15 @@ public class PushDownApplyLeftRule extends TransformationRule {
         List<OptExpression> newChildren = Lists.newArrayList(left.getInputs());
         newChildren.set(index, newApply);
         return Lists.newArrayList(OptExpression.create(left.getOp(), newChildren));
+    }
+
+    // An outer join fills the unmatched rows of this child with NULL. If the subquery is evaluated below the join, its
+    // value becomes NULL in these rows too, and `ifnull(b.v, 0) < (subquery)` or `b.v <=> (subquery)` is wrong.
+    private static boolean isNullExtendedChild(OptExpression opt, int index) {
+        if (!(opt.getOp() instanceof LogicalJoinOperator join)) {
+            return false;
+        }
+        JoinOperator type = join.getJoinType();
+        return type.isFullOuterJoin() || (index == 0 ? type.isRightOuterJoin() : type.isAnyLeftOuterJoin());
     }
 }

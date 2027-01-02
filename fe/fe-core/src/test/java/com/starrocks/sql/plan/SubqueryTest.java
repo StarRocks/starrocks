@@ -22,6 +22,9 @@ import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -2220,5 +2223,28 @@ public class SubqueryTest extends PlanTestBase {
         String plan = getFragmentPlan("select v1 from t0 union all " +
                 "select v4 from t1 where exists (select 1 from t2 where t2.v7 = t1.v4)");
         assertContains(plan, "LEFT SEMI JOIN");
+    }
+
+    // The subquery must be joined above an outer join that fills the compared column with NULL. Below it, the value of
+    // the subquery is NULL in the unmatched rows as well.
+    @Test
+    public void testScalarSubqueryAboveOuterJoin() throws Exception {
+        String[] predicates = {"ifnull(t1.v5, 0) < (select max(v8) from t2)", "t1.v5 <=> (select max(v8) from t2)",
+                "coalesce(t1.v5, (select max(v8) from t2)) = 3"};
+        String[] nullExtended = {"t0 left join t1", "t1 right join t0", "t0 full join t1", "t1 full join t0"};
+        // the condition that reads the result of the subquery, in a hash join, a nested loop join or a filter
+        Pattern condition = Pattern.compile("(conjunct|predicates|PREDICATES): .*: max");
+        for (String predicate : predicates) {
+            for (String join : nullExtended) {
+                String plan = getFragmentPlan("select count(*) from " + join + " on t0.v1 = t1.v4 where " + predicate);
+                Matcher matcher = condition.matcher(plan);
+                Assertions.assertTrue(matcher.find() && matcher.start() < plan.indexOf("OUTER JOIN"), plan);
+            }
+            // the side that is kept
+            for (String join : new String[] {"t1 left join t0", "t0 right join t1"}) {
+                String plan = getFragmentPlan("select count(*) from " + join + " on t0.v1 = t1.v4 where " + predicate);
+                assertContains(plan, "OUTER JOIN");
+            }
+        }
     }
 }
