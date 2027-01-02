@@ -1,0 +1,88 @@
+-- name: test_mv_rewrite_non_deterministic_column
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (id INT NOT NULL, k INT NOT NULL, v INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE t2 (id INT NOT NULL, k INT NOT NULL, v INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE d (id INT NOT NULL, n INT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t SELECT x, x % 20, 0 FROM TABLE(generate_series(0, 19999)) AS g(x);
+-- result:
+-- !result
+INSERT INTO t2 SELECT * FROM t;
+-- result:
+-- !result
+INSERT INTO d SELECT id, 1 FROM t;
+-- result:
+-- !result
+INSERT INTO d SELECT id, 2 FROM t;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_join DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES ("replication_num" = "1") AS SELECT t.id, t.k, d.n FROM t JOIN d ON t.id = d.id;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_agg DISTRIBUTED BY HASH(k) BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES ("replication_num" = "1") AS SELECT k, sum(v + 1) AS s FROM t GROUP BY k;
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mv_join WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mv_agg WITH SYNC MODE;
+CREATE MATERIALIZED VIEW mv_sync AS SELECT k, sum(v + 1) AS s FROM t2 GROUP BY k;
+-- result:
+-- !result
+function: wait_materialized_view_finish()
+-- result:
+None
+-- !result
+function: print_hit_materialized_view("SELECT t.id, d.n FROM t JOIN d ON t.id = d.id", "mv_join")
+-- result:
+True
+-- !result
+function: print_hit_materialized_view("SELECT k, sum(v + 1) FROM t GROUP BY k", "mv_agg")
+-- result:
+True
+-- !result
+function: assert_explain_contains("SELECT k, sum(v + 1) FROM t2 GROUP BY k", "mv_sync")
+-- result:
+None
+-- !result
+SET enable_materialized_view_multi_stages_rewrite = true;
+-- result:
+-- !result
+SELECT count(*) FROM (SELECT id FROM (SELECT x.id, x.r, d.n FROM (SELECT id, random() AS r FROM t) x JOIN d ON x.id = d.id) y GROUP BY id HAVING count(DISTINCT r) > 1) z;
+-- result:
+0
+-- !result
+SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, r < 0.5, sum(v + 1) AS s FROM (SELECT k, v, random() AS r FROM t) x GROUP BY k, r < 0.5) y;
+-- result:
+40	1	1
+-- !result
+SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, r < 0.5, sum(v + 1) AS s FROM (SELECT k, v, random() AS r FROM t2) x GROUP BY k, r < 0.5) y;
+-- result:
+40	1	1
+-- !result
+SET enable_materialized_view_multi_stages_rewrite = false;
+-- result:
+-- !result
+SELECT count(*) FROM (SELECT id FROM (SELECT x.id, x.r, d.n FROM (SELECT id, random() AS r FROM t) x JOIN d ON x.id = d.id) y GROUP BY id HAVING count(DISTINCT r) > 1) z;
+-- result:
+0
+-- !result
+SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, r < 0.5, sum(v + 1) AS s FROM (SELECT k, v, random() AS r FROM t) x GROUP BY k, r < 0.5) y;
+-- result:
+40	1	1
+-- !result
+SELECT count(*), min(s) > 0, max(s) < 1000 FROM (SELECT k, r < 0.5, sum(v + 1) AS s FROM (SELECT k, v, random() AS r FROM t2) x GROUP BY k, r < 0.5) y;
+-- result:
+40	1	1
+-- !result
+CLEANUP {
+DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
+} END CLEANUP
