@@ -835,7 +835,13 @@ inline Status DeltaWriterImpl::init_tablet_schema() {
 
 inline Status DeltaWriterImpl::manual_flush() {
     SCOPED_THREAD_LOCAL_MEM_SETTER(_mem_tracker, false);
-    return flush_async();
+    auto st = flush_async();
+    if (!st.ok()) {
+        // The rows of the memtable are gone, and nobody waits for this flush. So the next write or the finish has to
+        // fail.
+        cancel(st);
+    }
+    return st;
 }
 
 inline Status DeltaWriterImpl::flush() {

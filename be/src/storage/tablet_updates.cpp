@@ -1605,9 +1605,11 @@ Status TabletUpdates::_apply_normal_rowset_commit(const EditVersionInfo& version
                         }
                     }
                 }
+                // Release the segment that has just been applied. Its slot is `loaded_upsert`: `i` also counts the delete
+                // files, and the keys at `i` may belong to a segment that is not applied yet.
+                state.release_upserts(loaded_upsert);
                 i++;
                 loaded_upsert++;
-                state.release_upserts(i);
             }
             if (loaded_delfile < delfile_num) {
                 DCHECK(i == del_idx);
