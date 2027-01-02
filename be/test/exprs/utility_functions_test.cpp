@@ -515,4 +515,58 @@ TEST_F(UtilityFunctionsTest, assertTrueOnlyNullMessage) {
     }
 }
 
+// A NULL gives NULL, whatever value is stored behind it: -1 is out of the range [10, 100].
+TEST_F(UtilityFunctionsTest, barAndEquiwidthBucketNull) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto make_columns = [](ColumnPtr size, ColumnPtr min) {
+        Columns columns;
+        columns.emplace_back(std::move(size));
+        columns.emplace_back(std::move(min));
+        columns.emplace_back(ColumnHelper::create_const_column<TYPE_BIGINT>(100, 3));
+        columns.emplace_back(ColumnHelper::create_const_column<TYPE_BIGINT>(9, 3));
+        return columns;
+    };
+    auto data = Int64Column::create();
+    auto nulls = NullColumn::create();
+    for (auto [value, is_null] : std::vector<std::pair<int64_t, uint8_t>>{{20, 0}, {-1, 1}, {100, 0}}) {
+        data->append(value);
+        nulls->append(is_null);
+    }
+    ColumnPtr size = NullableColumn::create(std::move(data), std::move(nulls));
+    ColumnPtr min = ColumnHelper::create_const_column<TYPE_BIGINT>(10, 3);
+
+    ASSIGN_OR_ASSERT_FAIL(ColumnPtr bar, UtilityFunctions::bar(ctx.get(), make_columns(size, min)));
+    ASSERT_EQ(3, bar->size());
+    ColumnViewer<TYPE_VARCHAR> bar_viewer(bar);
+    ASSERT_FALSE(bar_viewer.is_null(0));
+    ASSERT_EQ("\u2593", bar_viewer.value(0).to_string());
+    ASSERT_TRUE(bar_viewer.is_null(1));
+    ASSERT_FALSE(bar_viewer.is_null(2));
+    ASSERT_EQ(9 * strlen("\u2593"), bar_viewer.value(2).size);
+
+    ASSIGN_OR_ASSERT_FAIL(ColumnPtr bucket, UtilityFunctions::equiwidth_bucket(ctx.get(), make_columns(size, min)));
+    ASSERT_EQ(3, bucket->size());
+    ColumnViewer<TYPE_BIGINT> bucket_viewer(bucket);
+    ASSERT_FALSE(bucket_viewer.is_null(0));
+    ASSERT_EQ(1, bucket_viewer.value(0));
+    ASSERT_TRUE(bucket_viewer.is_null(1));
+    ASSERT_FALSE(bucket_viewer.is_null(2));
+    ASSERT_EQ(9, bucket_viewer.value(2));
+
+    // a NULL column or a NULL bound
+    ColumnPtr only_null = ColumnHelper::create_const_null_column(3);
+    for (const auto& columns : {make_columns(only_null, min), make_columns(size, only_null)}) {
+        ASSIGN_OR_ASSERT_FAIL(bar, UtilityFunctions::bar(ctx.get(), columns));
+        ASSERT_TRUE(bar->only_null());
+        ASSIGN_OR_ASSERT_FAIL(bucket, UtilityFunctions::equiwidth_bucket(ctx.get(), columns));
+        ASSERT_TRUE(bucket->only_null());
+    }
+
+    // a value out of the range is still an error
+    ColumnPtr small = ColumnHelper::create_const_column<TYPE_BIGINT>(1, 3);
+    ASSERT_FALSE(UtilityFunctions::bar(ctx.get(), make_columns(small, min)).ok());
+    ASSERT_FALSE(UtilityFunctions::equiwidth_bucket(ctx.get(), make_columns(small, min)).ok());
+}
+
 } // namespace starrocks

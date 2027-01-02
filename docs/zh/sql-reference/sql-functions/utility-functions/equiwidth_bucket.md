@@ -21,6 +21,10 @@ equiwidth_bucket(value, min, max, buckets)
 - `max`: 直方图的最大值
 - `buckets`: 直方图的桶数
 
+## 返回值
+
+任一参数为 NULL 时，返回 NULL。
+
 
 ## 示例
 

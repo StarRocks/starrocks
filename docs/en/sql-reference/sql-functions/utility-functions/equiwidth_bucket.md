@@ -21,6 +21,10 @@ equiwidth_bucket(value, min, max, buckets)
 - `max`: max value of the histogram
 - `buckets`: number of histogram buckets
 
+## Return value
+
+Returns NULL if any of the arguments is NULL.
+
 
 ## Example
 

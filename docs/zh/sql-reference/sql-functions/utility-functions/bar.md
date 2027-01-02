@@ -21,6 +21,10 @@ bar(size, min, max, width)
 - `max`: 条形的最大值
 - `width`: 条形的宽度
 
+## 返回值
+
+任一参数为 NULL 时，返回 NULL。
+
 ## 示例
 
 ```sql
