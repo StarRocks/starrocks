@@ -685,6 +685,13 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: true (v4.2.0 and earlier: false)
 * **Introduced in**: v2.5
 
+### enable_arrow_flight_multi_endpoint
+
+* **Description**: Whether an Arrow Flight SQL query returns one endpoint per result-producing BE or CN node instead of a single endpoint, so that the client can read the result from these nodes in parallel. It requires the Arrow Flight proxy to be disabled (`arrow_flight_proxy_enabled = false`). Queries whose result is produced on a single node still return one endpoint. See [Interact with StarRocks via Arrow Flight SQL](../unloading/arrow_flight.md#parallel-result-retrieval-from-multiple-nodes).
+* **Default**: false
+* **Data Type**: Boolean
+* **Introduced in**: v26.3
+
 ### enable_bounded_force_preaggregation
 
 * **Description**: Whether a `force_preaggregation` streaming pre-aggregation may send its partially aggregated results downstream and start a new hash table once the table exceeds 128 MB and reduces the data too little, or the BE is under memory pressure. When it is `false`, the hash table keeps growing until the pre-aggregation finishes, which can run the BE out of memory when the group keys are scattered.

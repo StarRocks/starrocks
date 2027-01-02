@@ -52,6 +52,7 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.thrift.TDescriptorTable;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TQueryGlobals;
+import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TWorkGroup;
 import org.apache.commons.lang3.StringUtils;
@@ -330,9 +331,17 @@ public class CoordinatorPreprocessor {
     }
 
     private void validateExecutionDAG() throws StarRocksPlannerException {
+        // A multi-instance ResultSink is only legal for Arrow Flight when the client actually opted
+        // into multi-endpoint retrieval; otherwise the extra sinks would be silently unread, so keep
+        // the guard on for every other case (including an Arrow Flight sink with the flag off).
+        boolean arrowFlightMultiEndpoint = connectContext != null
+                && connectContext.getSessionVariable().isEnableArrowFlightMultiEndpoint();
         for (ExecutionFragment execFragment : executionDAG.getFragmentsInPreorder()) {
             DataSink sink = execFragment.getPlanFragment().getSink();
-            if (sink instanceof ResultSink && execFragment.getInstances().size() > 1) {
+            boolean isArrowFlightResultSink = sink instanceof ResultSink
+                    && ((ResultSink) sink).getSinkType() == TResultSinkType.ARROW_FLIGHT_PROTOCAL;
+            if (sink instanceof ResultSink && execFragment.getInstances().size() > 1
+                    && !(isArrowFlightResultSink && arrowFlightMultiEndpoint)) {
                 throw new StarRocksPlannerException("This sql plan has multi result sinks", ErrorType.INTERNAL_ERROR);
             }
 
