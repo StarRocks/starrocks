@@ -951,6 +951,11 @@ public class QueryOptimizer extends Optimizer {
                 if (!isRewrittenSuccess) {
                     MvUtils.replaceLogicalViewScanOperator(tree);
                     needsInlinedViewPruning = true;
+                    // Expanded views carry explicit Projects, but the MV rewrite rules that follow expect projections
+                    // attached to their operators. Merge them so that column pruning there keeps the input columns.
+                    deriveLogicalProperty(tree);
+                    scheduler.rewriteIterative(tree, rootTaskContext, new MergeTwoProjectRule());
+                    scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule());
                 }
             }
             OptimizerTraceUtil.logMVRewriteRule("VIEW_BASED_MV_REWRITE", "original view scans size: {}, " +
