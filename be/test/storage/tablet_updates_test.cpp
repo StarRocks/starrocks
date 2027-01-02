@@ -35,6 +35,7 @@
 #include "runtime/runtime_state.h"
 #include "script/script.h"
 #include "storage/chunk_helper.h"
+#include "storage/delta_column_group.h"
 #include "storage/delta_writer.h"
 #include "storage/local_primary_key_recover.h"
 #include "storage/manual_compaction.h"
@@ -461,6 +462,125 @@ TEST_F(TabletUpdatesTest, native_geo_primary_key_lifecycle) {
     ASSERT_NO_FATAL_FAILURE(publish(version + 1, {{data.kUpdated}}, false));
     ASSERT_NO_FATAL_FAILURE(read(version + 1, data.final_rows(data.kUpdated)));
 }
+
+class NativeGeoPartialUpdateTest : public TabletUpdatesTest, public testing::WithParamInterface<PartialUpdateMode> {};
+
+TEST_P(NativeGeoPartialUpdateTest, publish) {
+    using Data = PrimaryKeyGeoTestData;
+    Data data;
+    TCreateTabletReq request;
+    request.tablet_id = next_id();
+    request.__set_version(1);
+    request.tablet_schema.schema_hash = 1;
+    request.tablet_schema.short_key_column_count = 1;
+    request.tablet_schema.keys_type = TKeysType::PRIMARY_KEYS;
+    request.tablet_schema.storage_type = TStorageType::COLUMN;
+    request.tablet_schema.columns = data.columns();
+    auto* engine = StorageEngine::instance();
+    ASSERT_OK(engine->create_tablet(request));
+    _tablet = engine->tablet_manager()->get_tablet(request.tablet_id);
+    ASSERT_NE(nullptr, _tablet);
+    _tablet->set_enable_persistent_index(true);
+
+    auto schema = ChunkHelper::convert_schema(_tablet->tablet_schema());
+    auto descriptors = data.slots();
+    auto publish = [&](int version, const Data::Batches& batches, const Data::ColumnIds& ids, PartialUpdateMode mode) {
+        SCOPED_TRACE(version);
+        auto slots = data.select_slots(descriptors, ids);
+        DeltaWriterOptions options{};
+        options.tablet_id = request.tablet_id;
+        options.schema_hash = request.tablet_schema.schema_hash;
+        options.txn_id = next_id();
+        options.partition_id = request.tablet_id;
+        options.slots = &slots;
+        options.replica_state = ReplicaState::Primary;
+        options.partial_update_mode = mode;
+        ASSIGN_OR_ABORT(auto writer, DeltaWriter::open(options, _compaction_mem_tracker.get()));
+        for (size_t i = 0; i < batches.size(); ++i) {
+            auto chunk = data.partial_chunk(schema, batches[i], ids);
+            std::vector<uint32_t> indexes(chunk->num_rows());
+            std::iota(indexes.begin(), indexes.end(), 0);
+            ASSERT_OK(writer->write(*chunk, indexes.data(), 0, indexes.size()));
+            if (i == 1 && batches.size() == 3) ASSERT_OK(writer->manual_flush());
+        }
+        ASSERT_OK(writer->close());
+        ASSERT_OK(writer->commit());
+        const auto& rowset = writer->committed_rowset();
+        if (mode != PartialUpdateMode::UNKNOWN_MODE) {
+            EXPECT_EQ(mode, rowset->rowset_meta()->txn_meta().partial_update_mode());
+            const auto files = batches.size() == 3 ? 2 : 1;
+            EXPECT_EQ(files, data.is_column_mode(mode) ? rowset->num_update_files() : rowset->num_segments());
+        }
+        std::map<TabletInfo, std::pair<RowsetSharedPtr, bool>> committed;
+        engine->txn_manager()->get_txn_related_tablets(options.txn_id, options.partition_id, &committed);
+        ASSERT_EQ(1, committed.size());
+        ASSERT_OK(engine->txn_manager()->publish_txn(options.partition_id, _tablet, options.txn_id, version,
+                                                     committed.begin()->second.first));
+        _tablet->updates()->wait_apply_done();
+    };
+    auto read = [&](int version, const Data::PartialExpected& expected) {
+        SCOPED_TRACE(version);
+        ASSERT_NO_FATAL_FAILURE(data.check_schema(*_tablet->tablet_schema()));
+        TabletReader reader(_tablet, Version(0, version), schema);
+        auto iter = create_tablet_iterator(reader, schema);
+        ASSERT_NE(nullptr, iter);
+        DeferOp close([&] { iter->close(); });
+        auto result = ChunkFactory::new_chunk(schema, expected.size());
+        auto chunk = ChunkFactory::new_chunk(schema, expected.size());
+        for (auto status = iter->get_next(chunk.get()); !status.is_end_of_file();
+             chunk->reset(), status = iter->get_next(chunk.get())) {
+            ASSERT_OK(status);
+            result->append(*chunk);
+        }
+        data.check_partial_rows(*result, expected);
+    };
+    auto verify = [&](int version, const Data::ColumnIds& geo) {
+        std::vector<RowsetSharedPtr> original;
+        ASSERT_OK(_tablet->updates()->get_applied_rowsets(2, &original));
+        ASSERT_EQ(1, original.size());
+        TabletSegmentId segment{request.tablet_id, original.front()->rowset_meta()->get_rowset_seg_id()};
+        auto* meta = _tablet->data_dir()->get_meta();
+        DelVectorPtr deleted;
+        ASSERT_OK(engine->update_manager()->get_del_vec(meta, segment, version, &deleted));
+        ASSERT_GT(deleted->cardinality(), 0);
+        EXPECT_TRUE(deleted->roaring()->contains(0));
+        if (data.is_column_mode(GetParam())) {
+            DeltaColumnGroupList groups;
+            ASSERT_OK(engine->update_manager()->get_delta_column_group(meta, segment, version - 1, &groups));
+            EXPECT_GE(groups.size(), 2);
+            auto latest =
+                    std::ranges::find_if(groups, [&](const auto& group) { return group->version() == version - 1; });
+            ASSERT_NE(groups.end(), latest);
+            std::set<int> uids;
+            for (const auto& ids : (*latest)->column_ids()) uids.insert(ids.begin(), ids.end());
+            EXPECT_EQ(std::set<int>(geo.begin() + 1, geo.end()), uids);
+            EXPECT_FALSE((*latest)->relative_column_files().empty());
+        }
+    };
+    auto compact = [&](int version, const Data::PartialExpected& expected) {
+        std::vector<RowsetSharedPtr> inputs, output;
+        ASSERT_OK(_tablet->updates()->get_applied_rowsets(version, &inputs));
+        std::vector<uint32_t> ids;
+        for (const auto& rowset : inputs) ids.push_back(rowset->rowset_meta()->get_rowset_seg_id());
+        ASSERT_GT(ids.size(), 1);
+        ASSERT_OK(_tablet->updates()->compaction(_compaction_mem_tracker.get(), ids));
+        _tablet->updates()->wait_apply_done();
+        ASSERT_OK(_tablet->updates()->get_applied_rowsets(version, &output));
+        ASSERT_EQ(1, output.size());
+        EXPECT_EQ(ids.end(), std::ranges::find(ids, output.front()->rowset_meta()->get_rowset_seg_id()));
+        _tablet->save_meta();
+        auto reopened = load_same_tablet_from_store(_tablet);
+        ASSERT_NE(nullptr, reopened);
+        _tablet.swap(reopened);
+        read(version, expected);
+        _tablet.swap(reopened);
+    };
+    data.write_partial_history(GetParam(), publish, read, verify, compact, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(NativeGeo, NativeGeoPartialUpdateTest,
+                         testing::Values(PartialUpdateMode::ROW_MODE, PartialUpdateMode::AUTO_MODE,
+                                         PartialUpdateMode::COLUMN_UPSERT_MODE, PartialUpdateMode::COLUMN_UPDATE_MODE));
 
 void TabletUpdatesTest::test_writeread(bool enable_persistent_index) {
     srand(GetCurrentTimeMicros());
