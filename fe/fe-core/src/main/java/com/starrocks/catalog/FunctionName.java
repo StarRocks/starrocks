@@ -19,6 +19,7 @@ import com.starrocks.common.io.Writable;
 import com.starrocks.persist.proto.FunctionNamePB;
 import com.starrocks.thrift.TFunctionName;
 
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -38,12 +39,12 @@ public class FunctionName implements Writable {
 
     public FunctionName(String db, String fn) {
         this.db = db;
-        this.fn = fn.toLowerCase();
+        this.fn = fn.toLowerCase(Locale.ROOT);
     }
 
     public FunctionName(String fn) {
         db = null;
-        this.fn = fn.toLowerCase();
+        this.fn = fn.toLowerCase(Locale.ROOT);
     }
 
     public FunctionNamePB toProto() {
