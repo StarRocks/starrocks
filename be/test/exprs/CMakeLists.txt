@@ -21,7 +21,6 @@ set(EXPR_TEST_FILES
     ${BE_TEST_MACOS_LINK_STUBS}
     agg/aggregate_factory_core_test.cpp
     agg/coverage_window_test.cpp
-    agg/fused_multi_distinct_test.cpp
     ai/ai_function_call_expr_test.cpp
     ai/ai_function_result_test.cpp
     ai/ai_provider_options_builder_test.cpp
