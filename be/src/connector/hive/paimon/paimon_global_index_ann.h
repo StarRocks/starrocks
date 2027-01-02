@@ -14,10 +14,12 @@
 
 #pragma once
 
+#include <fmt/format.h>
 #include <paimon/global_index/global_index_result.h>
 #include <rapidjson/document.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -31,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/coding.h"
 #include "base/statusor.h"
 #include "connector/hive/paimon/paimon_query_allocator.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -221,7 +224,8 @@ inline StatusOr<ParsedAnnMetadata> parse_and_validate_ann_metadata(std::string_v
 
 inline StatusOr<std::string> serialize_ann_result(const std::shared_ptr<paimon::ScoredGlobalIndexResult>& result,
                                                   int32_t k, int64_t from, int64_t to, bool inner_product,
-                                                  int64_t byte_limit, const std::function<Status()>& check) {
+                                                  int64_t byte_limit, const std::function<Status()>& check,
+                                                  const AnnCandidateRanges* membership = nullptr) {
     if (result == nullptr) return Status::InternalError("Paimon ANN returned a null scored result");
     if (k <= 0 || from < 0 || to < from || to == std::numeric_limits<int64_t>::max() || 4 + 12LL * k > byte_limit) {
         return Status::InvalidArgument("Invalid Paimon ANN result bounds");
@@ -229,34 +233,32 @@ inline StatusOr<std::string> serialize_ann_result(const std::shared_ptr<paimon::
     auto iterator = result->CreateScoredIterator();
     if (!iterator.ok()) return Status::InternalError(iterator.status().ToString());
     if (iterator.value() == nullptr) return Status::InternalError("Paimon ANN returned a null scored iterator");
-    std::vector<std::pair<int64_t, float>> hits;
+    // The FE selects the global Top-K by score and row ID, regardless of the order within each shard.
+    const uint64_t limit = std::min<int64_t>(k, to - from + 1);
+    const auto expected = membership == nullptr ? limit : std::min(limit, membership->count());
+    std::string bytes(sizeof(uint32_t), '\0');
+    bytes.reserve(4 + 12 * expected);
     std::set<int64_t> ids;
     while (iterator.value()->HasNext()) {
         RETURN_IF_ERROR(check());
         auto [local, score] = iterator.value()->NextWithScore();
-        if (hits.size() >= static_cast<size_t>(k) || local < 0 || local > to - from || !std::isfinite(score) ||
+        if (ids.size() >= limit || local < 0 || local > to - from || !std::isfinite(score) ||
             !ids.insert(local).second) {
             return Status::InternalError("Invalid Paimon ANN scored row");
         }
-        hits.emplace_back(from + local, inner_product ? -score : score);
-    }
-    std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
-        return a.second == b.second ? a.first < b.first : a.second < b.second;
-    });
-    std::string bytes;
-    bytes.reserve(4 + 12 * hits.size());
-    auto append_le = [&](uint64_t value, int length) {
-        for (int i = 0; i < length; ++i) bytes.push_back(static_cast<char>((value >> (8 * i)) & 0xff));
-    };
-    append_le(hits.size(), 4);
-    for (const auto& [id, score] : hits) {
-        append_le(static_cast<uint64_t>(id), 8);
-        uint32_t bits;
-        static_assert(sizeof(bits) == sizeof(score));
-        std::memcpy(&bits, &score, sizeof(bits));
-        append_le(bits, 4);
+        if (membership != nullptr && !membership->allows_local(local, from, to)) {
+            return Status::InternalError("ANN provider returned a row outside the scalar candidates");
+        }
+        put_fixed64_le(&bytes, from + local);
+        put_fixed32_le(&bytes, std::bit_cast<uint32_t>(inner_product ? -score : score));
     }
     RETURN_IF_ERROR(check());
+    // A filtered graph search can succeed with too few hits. The final Top-N cannot recover missing candidates.
+    if (membership != nullptr && ids.size() < expected) {
+        return Status::NotSupported(fmt::format("Filtered Paimon ANN returned {} hits, expected {} (k={}, eligible={})",
+                                                ids.size(), expected, limit, membership->count()));
+    }
+    encode_fixed32_le(reinterpret_cast<uint8_t*>(bytes.data()), static_cast<uint32_t>(ids.size()));
     return bytes;
 }
 
