@@ -19,14 +19,14 @@ import com.starrocks.sql.ast.MVColumnItem;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.Type;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
-import java.util.TreeSet;
 import javax.annotation.Nullable;
 
 /**
@@ -106,28 +106,63 @@ public class SyncMvResolution {
      * Items without a column are ignored.
      */
     public Mapping mapTo(List<Column> mvSchema, List<Column> sourceSchema) {
-        Set<String> sourceNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        sourceSchema.forEach(column -> sourceNames.add(Column.removeNamePrefix(column.getName())));
+        Map<String, Column> sources = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        sourceSchema.forEach(column -> sources.put(Column.removeNamePrefix(column.getName()), column));
         Map<String, MVColumnItem> itemsByName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         items.forEach(item -> itemsByName.put(item.getName(), item));
 
         Map<String, Expr> exprs = new HashMap<>();
         List<String> hiddenColumns = new ArrayList<>();
-        List<String> missingColumns = new ArrayList<>();
         for (Column column : mvSchema) {
             String name = Column.removeNamePrefix(column.getName());
             MVColumnItem item = itemsByName.get(name);
-            if (sourceNames.contains(name)) {
-                if (item != null && !isColumnReference(item)) {
+            Column source = sources.get(name);
+            boolean direct = item != null && isColumnReference(item);
+            if (column.getType().isGeoType() || (direct && source != null && source.getType().isGeoType())) {
+                String error = geoProjectionError(name, column, source, item);
+                if (error != null) {
+                    return new Mapping(Map.of(), List.of(), error);
+                }
+            }
+            if (source != null) {
+                if (item != null && !direct) {
                     hiddenColumns.add(column.getName());
                 }
             } else if (item != null) {
                 exprs.put(column.getName(), item.getDefineExpr());
             } else {
-                missingColumns.add(column.getName());
+                return new Mapping(Map.of(), List.of(), missingExpressionReason(name));
             }
         }
-        return new Mapping(exprs, hiddenColumns, missingColumns);
+        return new Mapping(exprs, hiddenColumns, null);
+    }
+
+    public static String missingExpressionReason(String columnName) {
+        return "the definition gives no expression for column " + Column.removeNamePrefix(columnName);
+    }
+
+    @Nullable
+    private static String geoProjectionError(String name, Column column, @Nullable Column source,
+                                             @Nullable MVColumnItem item) {
+        String reason;
+        if (source == null || item == null || !isColumnReference(item)
+                || !name.equalsIgnoreCase(((SlotRef) item.getDefineExpr()).getColumnName())) {
+            reason = "no direct source column in the definition";
+        } else if (!column.getColumnId().equals(source.getColumnId()) || column.getUniqueId() != source.getUniqueId()) {
+            reason = "source column identity no longer matches";
+        } else if (!column.getType().equals(source.getType()) || !column.getType().equals(item.getType())) {
+            reason = String.format("stored descriptor %s, source %s, definition %s",
+                    geoDescriptor(column.getType()), geoDescriptor(source.getType()), geoDescriptor(item.getType()));
+        } else if (column.isAllowNull() != source.isAllowNull() || column.isAllowNull() != item.isAllowNull()) {
+            reason = "source nullability no longer matches";
+        } else {
+            return null;
+        }
+        return String.format("native GEO column %s: %s; rebuild the materialized view", name, reason);
+    }
+
+    private static Object geoDescriptor(Type type) {
+        return type instanceof GeoType geo ? geo.getGeoDescriptor() : type;
     }
 
     // A non-aggregate item that projects a source column as it is.
@@ -158,13 +193,13 @@ public class SyncMvResolution {
         private final Map<String, Expr> exprs;
         // MV columns whose derived item is hidden by a source column of the same name
         private final List<String> hiddenColumns;
-        // MV columns that need an expression and got none
-        private final List<String> missingColumns;
+        @Nullable
+        private final String definitionError;
 
-        private Mapping(Map<String, Expr> exprs, List<String> hiddenColumns, List<String> missingColumns) {
+        private Mapping(Map<String, Expr> exprs, List<String> hiddenColumns, @Nullable String definitionError) {
             this.exprs = exprs;
             this.hiddenColumns = hiddenColumns;
-            this.missingColumns = missingColumns;
+            this.definitionError = definitionError;
         }
 
         public Map<String, Expr> getExprs() {
@@ -175,8 +210,10 @@ public class SyncMvResolution {
             return hiddenColumns;
         }
 
-        public List<String> getMissingColumns() {
-            return missingColumns;
+        // A column cannot be populated from this definition and source schema.
+        @Nullable
+        public String getDefinitionError() {
+            return definitionError;
         }
     }
 }

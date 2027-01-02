@@ -81,6 +81,7 @@ import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.type.AggStateDesc;
 import com.starrocks.type.BitmapType;
 import com.starrocks.type.FloatType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PercentileType;
@@ -550,8 +551,8 @@ public class CreateSyncMVStmtAnalyzer {
             return null;
         }
         SyncMvResolution.Mapping mapping = resolution.mapTo(mvSchema, sourceSchema);
-        if (!mapping.getMissingColumns().isEmpty()) {
-            errors.add(label + ": no definition for columns " + mapping.getMissingColumns());
+        if (mapping.getDefinitionError() != null) {
+            errors.add(label + ": " + mapping.getDefinitionError());
             return null;
         }
         Map<String, MVColumnItem> itemsByName = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
@@ -664,6 +665,7 @@ public class CreateSyncMVStmtAnalyzer {
         List<MVColumnItem> mvColumnItemList = Lists.newArrayList();
 
         boolean meetAggregate = false;
+        boolean hasGeoProjection = false;
         // Column names are case-insensitive.
         Set<String> mvColumnNameSet = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
         int beginIndexOfAggregation = -1;
@@ -682,11 +684,14 @@ public class CreateSyncMVStmtAnalyzer {
             }
             Expr selectListItemExpr = selectListItem.getExpr();
             Type outputType = selectListItemExpr.getType();
-            if (outputType.isGeoType() || outputType.hasNestedGeoType()) {
+            if (outputType.hasNestedGeoType() || (outputType.isGeoType()
+                    && (!(outputType instanceof GeoType) || !isColumnReference(selectListItemExpr)
+                            || selectListItem.getAlias() != null))) {
                 throw new SemanticException(
                         "GEOGRAPHY/GEOMETRY types are not supported as synchronous materialized view columns",
                         selectListItemExpr.getPos());
             }
+            hasGeoProjection |= outputType.isGeoType();
             List<SlotRef> slots = Lists.newArrayList();
             selectListItemExpr.collect(SlotRef.class, slots);
             if (!stmt.isReplay()) {
@@ -782,6 +787,19 @@ public class CreateSyncMVStmtAnalyzer {
                                     + "table's full schema as %s %s; use another alias", mvColumnItem.getName(),
                             existed.getName(), SyncMvDefinitionRecord.recordedType(existed.getType())));
                 }
+            }
+        }
+        if (hasGeoProjection && (selectRelation.hasWhereClause() || selectRelation.hasOrderByClause()
+                || selectListItems.stream().anyMatch(item -> !isColumnReference(item.getExpr())))) {
+            throw new SemanticException("Native GEO synchronous materialized views require a direct projection"
+                    + " without WHERE or ORDER BY");
+        }
+        if (hasGeoProjection) {
+            TableRelation source = (TableRelation) selectRelation.getRelation();
+            if (source.hasTableHints() || source.getSampleClause() != null
+                    || source.getGtid() > 0 || source.getQueryPeriodString() != null) {
+                throw new SemanticException("Native GEO synchronous materialized views must read the entire base table"
+                        + " without scan restrictions or snapshot clauses", source.getPos());
             }
         }
         if (beginIndexOfAggregation == 0) {

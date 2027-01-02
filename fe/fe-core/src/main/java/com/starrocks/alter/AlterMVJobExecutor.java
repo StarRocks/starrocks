@@ -1825,10 +1825,10 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
         SyncMvResolution resolution = CreateSyncMVStmtAnalyzer.resolve(meta.getDefineStmt(), meta.getViewDefineSql(),
                 meta.getSyncMvRecord(), sources, schema, db == null ? null : db.getFullName());
         SyncMvResolution.Mapping mapping = resolution.isResolvable() ? resolution.mapTo(schema, sources) : null;
-        if (mapping == null || !mapping.getMissingColumns().isEmpty()) {
+        if (mapping == null || mapping.getDefinitionError() != null) {
             LOG.warn("Synchronous materialized view {} on table {} would no longer analyze after {}: {}", mvName,
                     table.getName(), operation, mapping == null ? LogUtil.desensitizeText(resolution.getError())
-                            : "no definition for columns " + mapping.getMissingColumns());
+                            : mapping.getDefinitionError());
             throw new DdlException(String.format("Can not %s: synchronous materialized view %s on table %s would no "
                     + "longer analyze. Drop the materialized view first.", operation, mvName, table.getName()));
         }
