@@ -15,24 +15,47 @@
 package com.starrocks.analysis;
 
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
+import com.starrocks.common.Pair;
+import com.starrocks.common.Status;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.StmtExecutor;
+import com.starrocks.server.RunMode;
+import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.PrepareStmtPlanner;
+import com.starrocks.sql.StatementPlanner;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.UserVariable;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.sql.plan.ExecPlan;
+import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.thrift.TResultBatch;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.cngroup.ComputeResource;
+import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -175,4 +198,228 @@ public class PreparedStmtTest{
                 ((SelectRelation) queryStmt.getQueryRelation()).getPredicate().getChild(1));
     }
 
+    private static void run(String sql) throws Exception {
+        StatementBase stmt = SqlParser.parse(sql, ctx.getSessionVariable()).get(0);
+        ctx.getState().reset();
+        ctx.setQueryId(UUIDUtil.genUUID());
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(ctx.getQueryId()));
+        new StmtExecutor(ctx, stmt).execute();
+    }
+
+    @Test
+    public void testExecuteAppliesQueryScopeHints() throws Exception {
+        ctx.setThreadLocalInfo();
+        int sessionTimeout = ctx.getSessionVariable().getQueryTimeoutS();
+        Assertions.assertNotEquals(7, sessionTimeout);
+        // What EXECUTE saw while it planned: the hinted session variable and the hinted user variable.
+        List<String> plannedWith = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                plannedWith.add(session.getSessionVariable().getQueryTimeoutS() + " "
+                        + session.getUserVariables().containsKey("hinted"));
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        String hint = "/*+ SET_VAR(query_timeout=7) */ /*+ SET_USER_VARIABLE(@hinted = 1) */";
+        String plain = "select " + hint + " * from demo.prepare_stmt";
+        String withParameter = plain + " where c1 = ?";
+        run("set @x = 1");
+        // The text of the statement and its quoted form are two ways to write the same PREPARE.
+        for (String prepare : List.of(plain, "'" + plain + "'", withParameter, "'" + withParameter + "'")) {
+            plannedWith.clear();
+            run("PREPARE stmt_hint FROM " + prepare);
+            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
+
+            // Each EXECUTE applies the hints, and only to itself.
+            for (int i = 0; i < 2; i++) {
+                run("EXECUTE stmt_hint" + (prepare.contains("?") ? " USING @x" : ""));
+                Assertions.assertEquals(sessionTimeout, ctx.getSessionVariable().getQueryTimeoutS(), prepare);
+                Assertions.assertFalse(ctx.getUserVariables().containsKey("hinted"), prepare);
+            }
+            Assertions.assertEquals(List.of("7 true", "7 true"), plannedWith, prepare);
+        }
+    }
+
+    @Test
+    public void testExecuteComputesTheSubqueryOfAHint() throws Exception {
+        ctx.setThreadLocalInfo();
+        AtomicInteger subqueries = new AtomicInteger();
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public Pair<List<TResultBatch>, Status> executeStmtWithExecPlan(ConnectContext context, ExecPlan plan) {
+                // One row in the text protocol: how many times the subquery has run.
+                byte count = (byte) ('0' + subqueries.incrementAndGet());
+                return Pair.create(List.of(new TResultBatch(List.of(ByteBuffer.wrap(new byte[] {1, count})), false, 0)),
+                        new Status());
+            }
+        };
+        List<String> plannedWith = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                UserVariable variable = session.getUserVariables().get("v");
+                plannedWith.add(((LiteralExpr) variable.getEvaluatedExpression()).getStringValue());
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        String query = "select /*+ SET_USER_VARIABLE(@v = (select count(*) from demo.prepare_stmt)) */ @v";
+        for (String prepare : List.of(query, "'" + query + "'")) {
+            plannedWith.clear();
+            run("PREPARE stmt_subquery FROM " + prepare);
+            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
+            Assertions.assertFalse(ctx.getState().isQuery(), prepare);
+
+            subqueries.set(0);
+            for (int i = 0; i < 2; i++) {
+                run("EXECUTE stmt_subquery");
+                Assertions.assertTrue(ctx.getState().isQuery(), prepare);
+            }
+            Assertions.assertEquals(List.of("1", "2"), plannedWith, prepare);
+        }
+
+        for (String quote : List.of("", "'")) {
+            plannedWith.clear();
+            run("PREPARE stmt_typeof FROM " + quote + "select /*+ SET_USER_VARIABLE(@v = typeof(1)) */ @v" + quote);
+            run("EXECUTE stmt_typeof");
+            run("EXECUTE stmt_typeof");
+            Assertions.assertEquals(List.of("tinyint", "tinyint"), plannedWith, quote);
+        }
+    }
+
+    @Test
+    public void testHintedWarehouseOfPreparedStatement() throws Exception {
+        ctx.setThreadLocalInfo();
+        new MockUp<RunMode>() {
+            @Mock
+            boolean isSharedDataMode() {
+                return true;
+            }
+        };
+        new MockUp<ConnectContext>() {
+            @Mock
+            public void applyWarehouseSessionVariable(String warehouse, SessionVariable sv) {
+                sv.setWarehouseName(warehouse);
+                ctx.resetComputeResource();
+            }
+        };
+        List<String> plannedWith = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                plannedWith.add(session.getCurrentWarehouseName());
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        String sessionWarehouse = ctx.getCurrentWarehouseName();
+        ComputeResource sessionResource = WarehouseComputeResource.of(WarehouseManager.DEFAULT_WAREHOUSE_ID);
+        boolean collectQueryDetail = Config.enable_collect_query_detail_info;
+        Config.enable_collect_query_detail_info = true;
+        try {
+            for (String sql : List.of(
+                    "PREPARE stmt_wh FROM select /*+ SET_VAR(warehouse='hinted_wh') */ c0 from demo.prepare_stmt",
+                    "EXECUTE stmt_wh")) {
+                ctx.setCurrentComputeResource(sessionResource);
+                StatementBase stmt = SqlParser.parse(sql, ctx.getSessionVariable()).get(0);
+                new StmtExecutor(ctx, stmt).addRunningQueryDetail(stmt);
+                Assertions.assertEquals("hinted_wh", ctx.getQueryDetail().getWarehouse(), sql);
+
+                run(sql);
+                Assertions.assertEquals("hinted_wh", ctx.getAuditEventBuilder().build().warehouse, sql);
+                Assertions.assertEquals(sessionWarehouse, ctx.getCurrentWarehouseName(), sql);
+                Assertions.assertEquals(sessionResource, ctx.getCurrentComputeResourceNoAcquire(), sql);
+            }
+        } finally {
+            Config.enable_collect_query_detail_info = collectQueryDetail;
+            ctx.resetComputeResource();
+        }
+        Assertions.assertEquals(List.of("hinted_wh"), plannedWith);
+    }
+
+    @Test
+    public void testPrepareAndExecuteAnalyzeWithTheHints() throws Exception {
+        ctx.setThreadLocalInfo();
+        List<String> plans = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                plans.add(StatementPlanner.plan(stmt, session).getExplainString(TExplainLevel.NORMAL));
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        // The analyzer rejects both queries without their hints. The second one runs on the value that PREPARE has put
+        // into LIMIT, so it also passed when EXECUTE had no hints: it guards PREPARE.
+        for (String query : List.of(
+                "select %s c1, c2, count(*) from demo.prepare_stmt group by c1",
+                "select %s c0 from demo.prepare_stmt limit @v")) {
+            String hinted = String.format(query, "/*+ SET_VAR(sql_mode=0) */ /*+ SET_USER_VARIABLE(@v = 3) */");
+            plans.clear();
+            run("PREPARE stmt_analyze FROM " + hinted);
+            Assertions.assertFalse(ctx.getState().isError(), hinted + ": " + ctx.getState().getErrorMessage());
+            run("EXECUTE stmt_analyze");
+            run("EXECUTE stmt_analyze");
+            Assertions.assertEquals(2, plans.size(), hinted + ": " + ctx.getState().getErrorMessage());
+            Assertions.assertEquals(plans.get(0), plans.get(1), hinted);
+
+            run("PREPARE stmt_analyze FROM " + String.format(query, ""));
+            Assertions.assertTrue(ctx.getState().isError(), query);
+        }
+    }
+
+    // Every EXECUTE has to plan the query as it is planned when it runs directly now.
+    @Test
+    public void testExecuteReadsTheCurrentValueOfAWindowArgument() throws Exception {
+        String query = "select lead(c0, @n) over (order by c0), lag(c1, 1, @n) over (order by c0), "
+                + "ntile(@n) over (order by c0) from demo.prepare_stmt";
+        List<String> sets = List.of("set @n = 1", "set @n = 2", "set @n = 3");
+        ctx.setThreadLocalInfo();
+        List<String> plans = new ArrayList<>();
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                plans.add(StatementPlanner.plan(stmt, session).getExplainString(TExplainLevel.NORMAL));
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        for (String prepare : List.of(query, "'" + query + "'")) {
+            plans.clear();
+            run(sets.get(0));
+            run("PREPARE stmt_current FROM " + prepare);
+            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
+            List<String> direct = new ArrayList<>();
+            for (String set : sets) {
+                run(set);
+                run("EXECUTE stmt_current");
+                StatementBase stmt = SqlParser.parse(query, ctx.getSessionVariable()).get(0);
+                direct.add(StatementPlanner.plan(stmt, ctx).getExplainString(TExplainLevel.NORMAL));
+            }
+            Assertions.assertEquals(direct, plans, prepare);
+            Assertions.assertEquals(sets.size(), direct.stream().distinct().count(), prepare);
+        }
+    }
+
+    // PREPARE of a quoted text and COM_STMT_PREPARE do not compute the variables of the hints, and reject a query that
+    // cannot be analyzed without them. A JDBC driver then prepares on its own side and the result is right. Accepted, a
+    // LIMIT @v would keep the value of PREPARE in the statement that every EXECUTE shares.
+    @Test
+    public void testPrepareOfTextRejectsAHintedVariableTheAnalyzerNeeds() throws Exception {
+        ctx.setThreadLocalInfo();
+        for (String query : List.of(
+                "select /*+ SET_USER_VARIABLE(@v = 1) */ c0 from demo.prepare_stmt limit @v",
+                "select /*+ SET_USER_VARIABLE(@v = 1) */ lead(c1, @v) over (order by c0) from demo.prepare_stmt",
+                "select /*+ SET_USER_VARIABLE(@v = 1) */ percentile_approx(c1, @v) from demo.prepare_stmt")) {
+            run("PREPARE stmt_rejected FROM '" + query + "'");
+            Assertions.assertTrue(ctx.getState().isError(), query);
+        }
+    }
 }

@@ -1800,6 +1800,47 @@ public class MvTransparentRewriteWithOlapTableTest extends MVTestBase {
         });
     }
 
+    // rewrites the defining query of the mv without text match or transparent rewrite, after a change of day_a
+    private void checkRewriteAfterBaseChange(String query, String change, boolean isRewritten) {
+        withDayTables(() -> {
+            cluster.runSql("test", "insert into day_a partition(p2) values ('2024-01-02', 2)");
+            String ddl = "CREATE MATERIALIZED VIEW day_mv PARTITION BY (dt) DISTRIBUTED BY HASH(dt) " +
+                    "REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1') AS " + query;
+            starRocksAssert.withMaterializedView(ddl, () -> {
+                starRocksAssert.refreshMV("REFRESH MATERIALIZED VIEW day_mv with sync mode");
+                boolean textMatch = connectContext.getSessionVariable().isEnableMaterializedViewTextMatchRewrite();
+                connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(false);
+                try {
+                    PlanTestBase.assertContains(getFragmentPlan(query), ": day_mv");
+                    cluster.runSql("test", change);
+                    String plan = getFragmentPlan(query);
+                    Assertions.assertEquals(isRewritten, plan.contains(": day_mv"), change + "\n" + plan);
+                } finally {
+                    connectContext.getSessionVariable().setEnableMaterializedViewTextMatchRewrite(textMatch);
+                }
+            });
+        });
+    }
+
+    @Test
+    public void testNoRewriteAfterDropPartitionOfNullSuppliedTable() {
+        // the rows of no_part that matched the dropped partition have a null dt now, which the mv does not hold
+        checkRewriteAfterBaseChange("SELECT a.dt, c.v FROM no_part c LEFT JOIN day_a a ON a.dt = c.dt",
+                "ALTER TABLE day_a DROP PARTITION p1 FORCE", false);
+    }
+
+    @Test
+    public void testNoRewriteAfterTruncatePartitionOfNullSuppliedTable() {
+        checkRewriteAfterBaseChange("SELECT a.dt, c.v FROM no_part c LEFT JOIN day_a a ON a.dt = c.dt",
+                "TRUNCATE TABLE day_a PARTITION(p1)", false);
+    }
+
+    @Test
+    public void testRewriteAfterDropPartitionOfPreservedTable() {
+        checkRewriteAfterBaseChange("SELECT a.dt, a.v, c.v AS w FROM day_a a LEFT JOIN no_part c ON a.dt = c.dt",
+                "ALTER TABLE day_a DROP PARTITION p1 FORCE", true);
+    }
+
     @Test
     public void testOuterJoinWithoutStalePartitionsOnPreservedSideIsNotCompensated() {
         withDayTables(() -> withDayMv("SELECT b.dt, b.v, a.v AS w FROM day_b b LEFT JOIN day_a a ON a.dt = b.dt", () -> {

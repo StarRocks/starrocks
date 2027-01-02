@@ -1,0 +1,34 @@
+-- name: test_iceberg_limit_incremental_scan_ranges
+-- FE delivers the files of a scan in rounds, and stops when a BE has read enough rows for the limit. The scan instances
+-- that have read all their files must then finish. With more than one BE, they used to wait until the query timed out.
+
+function: create_catalog("iceberg_limit_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+
+create database iceberg_limit_${uuid0}.db_${uuid0};
+set catalog iceberg_limit_${uuid0};
+use db_${uuid0};
+
+-- 200 files with 100 rows each, and 10 rows of each file pass the filter below
+create table t1_${uuid0} (c1 bigint, p int) partition by (p);
+insert into t1_${uuid0} select generate_series, cast(generate_series div 100 as int) from table(generate_series(0, 19999));
+select count(*), count(distinct p) from t1_${uuid0};
+
+set connector_incremental_scan_ranges_size = 5;
+set query_timeout = 60;
+
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 50) x;
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 50) x;
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 50) x;
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 500) x;
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 500) x;
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 500) x;
+-- the limit is never reached
+select count(*) from (select c1 from t1_${uuid0} where c1 % 10 = 3 limit 5000) x;
+select count(*) from ((select c1 from t1_${uuid0} where c1 % 10 = 3 limit 50) union all (select c1 from t1_${uuid0} where c1 % 10 = 7 limit 50)) x;
+
+CLEANUP {
+set catalog default_catalog;
+drop table if exists iceberg_limit_${uuid0}.db_${uuid0}.t1_${uuid0} force;
+drop database if exists iceberg_limit_${uuid0}.db_${uuid0} force;
+drop catalog if exists iceberg_limit_${uuid0};
+} END CLEANUP

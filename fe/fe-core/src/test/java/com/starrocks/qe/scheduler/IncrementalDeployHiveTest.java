@@ -14,16 +14,21 @@
 
 package com.starrocks.qe.scheduler;
 
+import com.starrocks.proto.PExecPlanFragmentResult;
+import com.starrocks.proto.StatusPB;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
 import com.starrocks.qe.scheduler.slot.DeployState;
+import com.starrocks.rpc.PExecPlanFragmentRequest;
 import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.THdfsScanRange;
 import com.starrocks.thrift.TPlanFragmentExecParams;
 import com.starrocks.thrift.TScanRangeParams;
 import com.starrocks.thrift.TUniqueId;
+import com.starrocks.utframe.MockedBackend.MockPBackendService;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -32,6 +37,10 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Future;
 
 public class IncrementalDeployHiveTest extends SchedulerConnectorTestBase {
 
@@ -51,6 +60,77 @@ public class IncrementalDeployHiveTest extends SchedulerConnectorTestBase {
             connectContext.getSessionVariable().setConnectorIncrementalScanRangeNumber(20);
             connectContext.getSessionVariable().setEnablePhasedScheduler(true);
             runSchedule();
+        }
+    }
+
+    private static List<TScanRangeParams> scanRangesOf(TExecPlanFragmentParams request) {
+        List<TScanRangeParams> scanRanges = new ArrayList<>();
+        request.params.getPer_node_scan_ranges().values().forEach(scanRanges::addAll);
+        request.params.getNode_to_per_driver_seq_scan_ranges().values()
+                .forEach(perDriver -> perDriver.values().forEach(scanRanges::addAll));
+        return scanRanges;
+    }
+
+    // When a BE reports that a scan has reached its limit, one more round tells every instance that no more files come.
+    // Without it the instances that have read all their files wait until the query times out.
+    private void checkInstancesAreToldToStopAtLimit(boolean phasedScheduler) throws Exception {
+        connectContext.getSessionVariable().setEnableConnectorIncrementalScanRanges(true);
+        connectContext.getSessionVariable().setConnectorIncrementalScanRangeNumber(5);
+        connectContext.getSessionVariable().setEnablePhasedScheduler(phasedScheduler);
+
+        Map<TUniqueId, List<TExecPlanFragmentParams>> requests = new ConcurrentHashMap<>();
+        setBackendService(address -> new MockPBackendService() {
+            @Override
+            public Future<PExecPlanFragmentResult> execPlanFragmentAsync(PExecPlanFragmentRequest request) {
+                TExecPlanFragmentParams params = new TExecPlanFragmentParams();
+                try {
+                    request.getRequest(params);
+                } catch (TException e) {
+                    throw new RuntimeException(e);
+                }
+                if (!scanRangesOf(params).isEmpty()) {
+                    requests.computeIfAbsent(params.params.getFragment_instance_id(),
+                            k -> new CopyOnWriteArrayList<>()).add(params);
+                }
+                PExecPlanFragmentResult result = new PExecPlanFragmentResult();
+                result.status = new StatusPB();
+                result.status.statusCode = 0;
+                // The BE can report the limit only in the response to a later round, which has no plan.
+                if (!params.isSetFragment()) {
+                    result.closedScanNodes = new ArrayList<>(params.params.getPer_node_scan_ranges().keySet());
+                }
+                return CompletableFuture.completedFuture(result);
+            }
+        });
+
+        startScheduling("select * from hive0.file_split_db.file_split_tbl limit 10");
+
+        Assertions.assertEquals(3, requests.size());
+        for (List<TExecPlanFragmentParams> rounds : requests.values()) {
+            // the deployment, the round whose response reports the limit, and the round that ends the delivery
+            Assertions.assertEquals(3, rounds.size());
+            for (int i = 0; i < 2; i++) {
+                List<TScanRangeParams> scanRanges = scanRangesOf(rounds.get(i));
+                Assertions.assertTrue(scanRanges.get(scanRanges.size() - 1).isHas_more());
+            }
+            for (TScanRangeParams scanRange : scanRangesOf(rounds.get(2))) {
+                Assertions.assertTrue(scanRange.isEmpty(), "the last round must not have files");
+                Assertions.assertFalse(scanRange.isHas_more());
+            }
+        }
+    }
+
+    @Test
+    public void testInstancesAreToldToStopAtLimit() throws Exception {
+        checkInstancesAreToldToStopAtLimit(false);
+    }
+
+    @Test
+    public void testInstancesAreToldToStopAtLimitWithPhasedScheduler() throws Exception {
+        try {
+            checkInstancesAreToldToStopAtLimit(true);
+        } finally {
+            connectContext.getSessionVariable().setEnablePhasedScheduler(false);
         }
     }
 

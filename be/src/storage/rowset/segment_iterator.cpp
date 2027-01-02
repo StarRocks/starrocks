@@ -357,6 +357,10 @@ private:
                            rowid_t* rowid);
     Status _seek_columns(const Schema& schema, rowid_t pos);
     Status _read_columns(const Schema& schema, Chunk* chunk, size_t nrows);
+    // Narrows a key search over [*start, *end) in rounds of probes whose pages are warmed at once (see
+    // _lookup_ordinal()). |go_right(row, &right)| says whether the search moves past |row|.
+    template <typename GoRight>
+    Status _narrow_key_search(const Schema& schema, const GoRight& go_right, rowid_t* start, rowid_t* end);
 
     StatusOr<uint16_t> _filter_by_non_expr_predicates(Chunk* chunk, vector<rowid_t>* rowid, uint16_t from, uint16_t to);
     StatusOr<uint16_t> _filter_by_expr_predicates(Chunk* chunk, vector<rowid_t>* rowid);
@@ -463,6 +467,8 @@ private:
     // Remote I/O scheduler only: (re)creates the cache read-ahead window of the current scan context, starting at
     // `start_row`.
     void _init_prefetch_window(rowid_t start_row);
+    // The column |cid| as SegmentPrefetchWindow warms it: a scalar column with data pages, read from a file.
+    bool _prefetch_column(ColumnId cid, SegmentPrefetchWindow::Column* out) const;
     // How many cache blocks this reader reads ahead through SegmentPrefetchWindow; zero for none.
     int32_t _read_ahead_blocks() const;
     // lake_scan_warm_index: whether the bitmap index lookups ask for the pages they read ahead of the reads.
@@ -527,6 +533,15 @@ private:
     std::unique_ptr<SegmentPrefetchWindow> _prefetch_window;
     // Late-materialized columns, warmed per chunk for the rows that survived the predicates.
     std::vector<SegmentPrefetchWindow::Column> _prefetch_late_columns;
+    // Key searches (_lookup_ordinal()): whether they narrow their range in rounds of warmed probes. The first round of
+    // the segment decides (_key_search_decided): if it submits no remote block (its probes are cached) or the file
+    // cannot be warmed, the searches go back to the plain binary search for good; otherwise they keep warming.
+#ifdef USE_STAROS
+    bool _key_search_warm = true;
+#else
+    bool _key_search_warm = false;
+#endif
+    bool _key_search_decided = false;
     std::vector<int> _io_coalesce_column_index;
     ColumnDecoders _column_decoders;
     BitmapIndexEvaluator _bitmap_index_evaluator;
@@ -1202,6 +1217,28 @@ bool SegmentIterator::_should_prefetch_bitmap_index_pages() const {
 #endif // USE_STAROS
 }
 
+bool SegmentIterator::_prefetch_column(ColumnId cid, SegmentPrefetchWindow::Column* out) const {
+    if (cid >= _column_iterators.size() || _column_iterators[cid] == nullptr) {
+        return false;
+    }
+    auto* scalar = dynamic_cast<ScalarColumnIterator*>(_column_iterators[cid].get());
+    auto file = _column_files.find(cid);
+    if (scalar == nullptr || file == _column_files.end() || file->second == nullptr) {
+        return false;
+    }
+    ColumnReader* reader = scalar->get_column_reader();
+    if (reader == nullptr || reader->num_data_pages() == 0) {
+        return false;
+    }
+    out->reader = reader;
+    out->file = file->second.get();
+    // A delta column group overlay reads a file of its own, so each column takes its own stream's offset.
+    out->object_offset = out->file->bundle_offset();
+    // As the column's data page reads do (ColumnReader::read_page()).
+    out->use_page_cache = _opts.use_page_cache;
+    return true;
+}
+
 void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
     if (_prefetch_window != nullptr && _prefetch_window->idle()) {
         // The segment is cached (see SegmentPrefetchWindow::idle()): on a context switch or a narrowed scan range, keep
@@ -1222,27 +1259,7 @@ void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
     }
     // Scalar columns, read from the segment file or from a delta column group file; the others (complex types,
     // default values) are read on demand as before.
-    auto column_of = [&](ColumnId cid, SegmentPrefetchWindow::Column* out) {
-        if (cid >= _column_iterators.size() || _column_iterators[cid] == nullptr) {
-            return false;
-        }
-        auto* scalar = dynamic_cast<ScalarColumnIterator*>(_column_iterators[cid].get());
-        auto file = _column_files.find(cid);
-        if (scalar == nullptr || file == _column_files.end() || file->second == nullptr) {
-            return false;
-        }
-        ColumnReader* reader = scalar->get_column_reader();
-        if (reader == nullptr || reader->num_data_pages() == 0) {
-            return false;
-        }
-        out->reader = reader;
-        out->file = file->second.get();
-        // A delta column group overlay reads a file of its own, so each column takes its own stream's offset.
-        out->object_offset = out->file->bundle_offset();
-        // As the column's data page reads do (ColumnReader::read_page()).
-        out->use_page_cache = _opts.use_page_cache;
-        return true;
-    };
+    auto column_of = [&](ColumnId cid, SegmentPrefetchWindow::Column* out) { return _prefetch_column(cid, out); };
     const size_t num_fields = _schema.num_fields();
     // With late materialization the read loop reads the predicate columns over the scan range and the other columns
     // only for the surviving rows of each chunk.
@@ -2705,32 +2722,105 @@ Status SegmentIterator::_lookup_ordinal(const SeekTuple& key, bool lower, rowid_
 
     // binary search to find the exact key
     ChunkPtr chunk = ChunkFactory::new_chunk(key.schema(), 1);
-    if (lower) {
-        while (start < end) {
-            chunk->reset();
-            rowid_t mid = start + (end - start) / 2;
-            RETURN_IF_ERROR(_seek_columns(key.schema(), mid));
-            RETURN_IF_ERROR(_read_columns(key.schema(), chunk.get(), 1));
-            if (compare(key, *chunk) > 0) {
-                start = mid + 1;
-            } else {
-                end = mid;
+    // Whether the search moves past |row|: its key sorts before the first row looked for.
+    auto go_right = [&](rowid_t row, bool* right) -> Status {
+        chunk->reset();
+        RETURN_IF_ERROR(_seek_columns(key.schema(), row));
+        RETURN_IF_ERROR(_read_columns(key.schema(), chunk.get(), 1));
+        const int c = compare(key, *chunk);
+        *right = lower ? c > 0 : c >= 0;
+        return Status::OK();
+    };
+    // On a cold cache each probe may read a page of its own, one after another. The searches narrow their range in rounds
+    // of probes whose pages are warmed at once, and so wait for far fewer reads one after another (see
+    // _narrow_key_search()).
+#ifdef BE_TEST
+    TEST_SYNC_POINT_CALLBACK("SegmentIterator::_lookup_ordinal::key_search_warm", &_key_search_warm);
+#endif
+    while (start < end) {
+        if (_key_search_warm) {
+            RETURN_IF_ERROR(_narrow_key_search(key.schema(), go_right, &start, &end));
+            if (start >= end) {
+                break;
             }
         }
-    } else {
-        while (start < end) {
-            chunk->reset();
-            rowid_t mid = start + (end - start) / 2;
-            RETURN_IF_ERROR(_seek_columns(key.schema(), mid));
-            RETURN_IF_ERROR(_read_columns(key.schema(), chunk.get(), 1));
-            if (compare(key, *chunk) < 0) {
-                end = mid;
-            } else {
-                start = mid + 1;
-            }
+        const rowid_t mid = start + (end - start) / 2;
+        bool right = false;
+        RETURN_IF_ERROR(go_right(mid, &right));
+        if (right) {
+            start = mid + 1;
+        } else {
+            end = mid;
         }
     }
     *rowid = start;
+    return Status::OK();
+}
+
+template <typename GoRight>
+Status SegmentIterator::_narrow_key_search(const Schema& schema, const GoRight& go_right, rowid_t* start,
+                                           rowid_t* end) {
+#ifdef USE_STAROS
+    // Each round probes kProbes rows spread evenly over the range, after asking for their pages at once, and keeps the
+    // part between the last probe the search moves past and the first it does not.
+    constexpr rowid_t kProbes = 15;
+    std::vector<SegmentPrefetchWindow::Column> columns;
+    for (const FieldPtr& f : schema.fields()) {
+        SegmentPrefetchWindow::Column c;
+        if (_prefetch_column(f->id(), &c)) {
+            columns.push_back(c);
+        }
+    }
+    if (columns.empty()) {
+        // Nothing to warm: the plain binary search reads as it would.
+        _key_search_warm = false;
+        _key_search_decided = true;
+        return Status::OK();
+    }
+    const SparseRange<> range(*start, *end);
+    // No column is read ahead, and warm_rows() never turns into reading ahead: only the probed pages are asked for.
+    SegmentPrefetchWindow window({}, &range, *start, 0, std::numeric_limits<double>::infinity(),
+                                 config::starlet_star_cache_block_size_bytes, _opts.stats, nullptr);
+    std::vector<rowid_t> probes;
+    while (*end - *start > kProbes) {
+        const rowid_t step = (*end - *start) / (kProbes + 1);
+        probes.clear();
+        for (rowid_t i = 1; i <= kProbes; ++i) {
+            probes.push_back(*start + step * i);
+        }
+        window.warm_rows(columns, probes.data(), probes.size());
+        TEST_SYNC_POINT_CALLBACK("SegmentIterator::_narrow_key_search::round", &probes);
+        // A round whose probes were all cached (in the page cache or the data cache) submits no remote block. The probe
+        // warms are urgent, so the remote I/O scheduler never refuses them.
+        const bool first_round_idle = !_key_search_decided && window.warmed_rows_submitted_blocks() == 0;
+        _key_search_decided = true;
+        size_t lo = 0;
+        size_t hi = probes.size();
+        while (lo < hi) {
+            const size_t m = lo + (hi - lo) / 2;
+            bool right = false;
+            RETURN_IF_ERROR(go_right(probes[m], &right));
+            if (right) {
+                lo = m + 1;
+            } else {
+                hi = m;
+            }
+        }
+        if (lo > 0) {
+            *start = probes[lo - 1] + 1;
+        }
+        if (lo < probes.size()) {
+            *end = probes[lo];
+        }
+        if (first_round_idle || window.disabled()) {
+            // The key pages are cached, so warming them costs lookups and saves no remote read; or the file cannot be
+            // warmed at all.
+            _key_search_warm = false;
+            TEST_SYNC_POINT_CALLBACK("SegmentIterator::_narrow_key_search::stop", nullptr);
+            break;
+        }
+    }
+#endif
     return Status::OK();
 }
 
@@ -2760,29 +2850,32 @@ Status SegmentIterator::_lookup_ordinal(const Slice& index_key, const Schema& sh
 
     // binary search to find the exact key
     ChunkPtr chunk = ChunkFactory::new_chunk(short_key_schema, 1);
-    if (lower) {
-        while (start < end) {
-            chunk->reset();
-            rowid_t mid = start + (end - start) / 2;
-            RETURN_IF_ERROR(_seek_columns(short_key_schema, mid));
-            RETURN_IF_ERROR(_read_columns(short_key_schema, chunk.get(), 1));
-            if (compare(index_key, *chunk, short_key_schema) > 0) {
-                start = mid + 1;
-            } else {
-                end = mid;
+    auto go_right = [&](rowid_t row, bool* right) -> Status {
+        chunk->reset();
+        RETURN_IF_ERROR(_seek_columns(short_key_schema, row));
+        RETURN_IF_ERROR(_read_columns(short_key_schema, chunk.get(), 1));
+        const int c = compare(index_key, *chunk, short_key_schema);
+        *right = lower ? c > 0 : c >= 0;
+        return Status::OK();
+    };
+    // As the other _lookup_ordinal() does.
+#ifdef BE_TEST
+    TEST_SYNC_POINT_CALLBACK("SegmentIterator::_lookup_ordinal::key_search_warm", &_key_search_warm);
+#endif
+    while (start < end) {
+        if (_key_search_warm) {
+            RETURN_IF_ERROR(_narrow_key_search(short_key_schema, go_right, &start, &end));
+            if (start >= end) {
+                break;
             }
         }
-    } else {
-        while (start < end) {
-            chunk->reset();
-            rowid_t mid = start + (end - start) / 2;
-            RETURN_IF_ERROR(_seek_columns(short_key_schema, mid));
-            RETURN_IF_ERROR(_read_columns(short_key_schema, chunk.get(), 1));
-            if (compare(index_key, *chunk, short_key_schema) < 0) {
-                end = mid;
-            } else {
-                start = mid + 1;
-            }
+        const rowid_t mid = start + (end - start) / 2;
+        bool right = false;
+        RETURN_IF_ERROR(go_right(mid, &right));
+        if (right) {
+            start = mid + 1;
+        } else {
+            end = mid;
         }
     }
     *rowid = start;

@@ -15,6 +15,7 @@
 #include "exprs/udf/udf_call_stub.h"
 
 #include <arrow/memory_pool.h>
+#include <arrow/util/byte_size.h>
 #include <fmt/format.h>
 
 #include <memory>
@@ -116,85 +117,106 @@ static Status build_arrow_to_sr_convert_tree(const arrow::DataType& arrow_type, 
 }
 
 StatusOr<ColumnPtr> AbstractArrowFuncCallStub::evaluate(const Columns& columns, size_t row_num) {
-    // convert to columns to arrow record batch
     RETURN_IF_DCHECK_EQ_FAILED(_arg_types.size(), columns.size());
+    ASSIGN_OR_RETURN(auto batch, _convert_to_arrow(columns, row_num));
 
-    // build input schema
-    SchemaNameGenerator name_generator;
-    arrow::SchemaBuilder schema_builder;
-
-    size_t num_columns = columns.size();
-    const auto& arg_types = _arg_types;
-    for (size_t i = 0; i < num_columns; ++i) {
-        std::shared_ptr<arrow::Field> field;
-        RETURN_IF_ERROR(
-                convert_to_arrow_field(arg_types[i], name_generator.generate(), columns[i]->is_nullable(), &field));
-        RETURN_IF_ERROR(to_status(schema_builder.AddField(field)));
-    }
-
-    std::shared_ptr<arrow::Schema> schema;
-    auto result = schema_builder.Finish();
-    RETURN_IF_ERROR(to_status(std::move(result).Value(&schema)));
-
-    // convert column to arrow array
-    std::shared_ptr<arrow::RecordBatch> record_batch;
-    RETURN_IF_ERROR(convert_columns_to_arrow_batch(row_num, columns, arrow::default_memory_pool(), arg_types.data(),
-                                                   schema, &record_batch));
-
-    ASSIGN_OR_RETURN(auto result_batch, do_evaluate(std::move(*record_batch)));
-
-    // convert arrow result batch to starrocks column
-    if (result_batch->num_columns() != 1) {
-        return Status::InternalError(
-                fmt::format("Invalid result batch expect 1 but found {}", result_batch->num_columns()));
-    }
-    auto awColArray = result_batch->column(0);
-    const auto& f = result_batch->schema()->field(0);
-    return _convert_arrow_to_native(*awColArray, *f);
+    auto result = FunctionHelper::create_column(_return_type, true);
+    result->reserve(row_num);
+    size_t start = 0;
+    do {
+        // A call that cannot take the whole batch takes a slice of its rows, which shares the batch's buffers.
+        ASSIGN_OR_RETURN(const size_t size, _rows_of_next_call(*batch, start));
+        ASSIGN_OR_RETURN(auto output,
+                         do_evaluate(size == row_num ? std::move(*batch) : std::move(*batch->Slice(start, size))));
+        RETURN_IF_ERROR(_append_result(*output, size, result.get()));
+        start += size;
+    } while (start < row_num);
+    return result;
 }
 
-StatusOr<ColumnPtr> AbstractArrowFuncCallStub::_convert_arrow_to_native(const arrowArray& result_ary,
-                                                                        const arrowField& field_type) {
-    size_t result_num_rows = result_ary.length();
-    const TypeDescriptor& return_type = _return_type;
+StatusOr<size_t> AbstractArrowFuncCallStub::_rows_of_next_call(const RecordBatch& batch, size_t start) const {
+    const size_t limit = max_batch_bytes();
+    size_t size = batch.num_rows() - start;
+    if (limit == 0) {
+        return size;
+    }
+    while (size > 1) {
+        // The bytes of the buffers that the slice refers to, as they are passed.
+        auto bytes = arrow::util::ReferencedBufferSize(*batch.Slice(start, size));
+        if (!bytes.ok()) {
+            return to_status(bytes.status());
+        }
+        if (static_cast<size_t>(*bytes) <= limit) {
+            break;
+        }
+        size = (size + 1) / 2;
+    }
+    return size;
+}
+
+StatusOr<std::shared_ptr<arrow::RecordBatch>> AbstractArrowFuncCallStub::_convert_to_arrow(const Columns& columns,
+                                                                                           size_t row_num) const {
+    SchemaNameGenerator name_generator;
+    arrow::SchemaBuilder schema_builder;
+    for (size_t i = 0; i < columns.size(); ++i) {
+        std::shared_ptr<arrow::Field> field;
+        RETURN_IF_ERROR(
+                convert_to_arrow_field(_arg_types[i], name_generator.generate(), columns[i]->is_nullable(), &field));
+        RETURN_IF_ERROR(to_status(schema_builder.AddField(field)));
+    }
+    std::shared_ptr<arrow::Schema> schema;
+    RETURN_IF_ERROR(to_status(schema_builder.Finish().Value(&schema)));
+
+    std::shared_ptr<arrow::RecordBatch> batch;
+    RETURN_IF_ERROR(convert_columns_to_arrow_batch(row_num, columns, arrow::default_memory_pool(), _arg_types.data(),
+                                                   schema, &batch));
+    return batch;
+}
+
+Status AbstractArrowFuncCallStub::_append_result(const RecordBatch& output, size_t num_rows, Column* result) const {
+    if (output.num_columns() != 1) {
+        return Status::InternalError(fmt::format("Invalid result batch expect 1 but found {}", output.num_columns()));
+    }
+    if (output.num_rows() != num_rows) {
+        return Status::InternalError(
+                fmt::format("Invalid result batch expect {} rows but found {}", num_rows, output.num_rows()));
+    }
+    const arrowArray& array = *output.column(0);
+    const arrowField& field = *output.schema()->field(0);
 
     // Build a recursive converter tree so that ARRAY / MAP / STRUCT (and arbitrarily
     // nested combinations) dispatch into the correct child converters.
     ConvertFuncTree tree;
-    RETURN_IF_ERROR(build_arrow_to_sr_convert_tree(*field_type.type(), return_type, field_type.nullable(), &tree));
+    RETURN_IF_ERROR(build_arrow_to_sr_convert_tree(*field.type(), _return_type, field.nullable(), &tree));
 
-    // UDF return result is always nullable
-    auto native_column = FunctionHelper::create_column(return_type, true);
-    auto nullable_column = down_cast<NullableColumn*>(native_column.get());
-    auto null_column = nullable_column->null_column_raw_ptr();
-
-    auto data_column = nullable_column->data_column_raw_ptr();
-
-    native_column->reserve(result_num_rows);
-
-    size_t null_count = fill_null_column(&result_ary, 0, result_num_rows, null_column, 0);
-    nullable_column->set_has_null(null_count != 0);
+    // UDF return result is always nullable. The rows are appended at `start`.
+    auto* nullable_column = down_cast<NullableColumn*>(result);
+    auto* null_column = nullable_column->null_column_raw_ptr();
+    const size_t start = result->size();
+    if (fill_null_column(&array, 0, num_rows, null_column, start) != 0) {
+        nullable_column->set_has_null(true);
+    }
     // Only now: fill_null_column sized the null column, which may have moved its data.
-    auto null_data = null_column->get_data().data();
+    uint8_t* null_data = null_column->get_data().data() + start;
 
     // A converter clears the filter of a row whose value the result column cannot hold, such as a string longer
-    // than the longest VARCHAR, and appends a default value for it; such a row is NULL below.
-    Filter filter(result_num_rows, 1);
+    // than the longest VARCHAR, and appends a default value for it; such a row is NULL below. Converters index the
+    // filter by row of the result column.
+    Filter filter(start + num_rows, 1);
     // Pass nullptr ctx to match the legacy primitive path. Some primitive
     // converters (e.g. the BINARY/STRING specialization) check `ctx != nullptr`
     // but then unconditionally deref `ctx->current_slot`, so a stub context
     // with a null slot would crash. UDF flow has no SlotDescriptor and never
     // hits the timestamp / non-nullable branches that need a real ctx.
-    auto status = tree.func(&result_ary, 0, result_num_rows, data_column, 0, null_data, &filter, nullptr, &tree);
-    RETURN_IF_ERROR(status);
-    for (size_t i = 0; i < result_num_rows; ++i) {
-        if (filter[i] == 0) {
+    RETURN_IF_ERROR(tree.func(&array, 0, num_rows, nullable_column->data_column_raw_ptr(), start, null_data, &filter,
+                              nullptr, &tree));
+    for (size_t i = 0; i < num_rows; ++i) {
+        if (filter[start + i] == 0) {
             null_data[i] = DATUM_NULL;
         }
     }
     nullable_column->update_has_null();
-
-    return native_column;
+    return Status::OK();
 }
 
 class ErrorArrowFuncCallStub : public UDFCallStub {

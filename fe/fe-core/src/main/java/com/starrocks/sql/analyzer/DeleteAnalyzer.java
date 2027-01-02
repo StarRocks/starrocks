@@ -297,6 +297,12 @@ public class DeleteAnalyzer {
         deleteStatement.setQueryStatement(queryStatement);
     }
 
+    // Whether the rows a DELETE sends to the sink of primary key table |table| carry |column|: the sink finds the row by
+    // the key columns and its partition by the partition columns, which are key columns or generated ones.
+    public static boolean isDeleteColumn(OlapTable table, Column column) {
+        return column.isKey() || column.isNameWithPrefix(FeConstants.GENERATED_PARTITION_COLUMN_PREFIX)
+                || (column.isGeneratedColumn() && table.getPartitionColumnNames().contains(column.getName()));
+    }
     private static void analyzePaimonTable(DeleteStmt deleteStatement, PaimonTable paimonTable,
                                            ConnectContext session) {
         PaimonTable writeTarget = PaimonUtils.prepareDmlWriteTarget(
@@ -408,7 +414,7 @@ public class DeleteAnalyzer {
         SelectList selectList = new SelectList();
         for (Column col : table.getBaseSchema()) {
             SelectListItem item;
-            if (col.isKey() || col.isNameWithPrefix(FeConstants.GENERATED_PARTITION_COLUMN_PREFIX)) {
+            if (isDeleteColumn((OlapTable) table, col)) {
                 item = new SelectListItem(new SlotRef(tableName, col.getName()), col.getName());
             } else {
                 continue;

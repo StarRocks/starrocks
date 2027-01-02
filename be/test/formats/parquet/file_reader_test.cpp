@@ -25,6 +25,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <random>
 #include <set>
 
@@ -187,6 +188,9 @@ protected:
     void _create_string_conjunct_ctxs(TExprOpcode::type opcode, SlotId slot_id, const std::string& value,
                                       std::vector<ExprContext*>* conjunct_ctxs);
 
+    void _append_struct_subfield_predicate_nodes(TExprOpcode::type opcode, SlotId slot_id, const TypeDescriptor& type,
+                                                 const std::vector<std::string>& subfiled_path,
+                                                 const std::string& value, std::vector<TExprNode>* nodes);
     void _create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode::type opcode, SlotId slot_id,
                                                          const TypeDescriptor& type,
                                                          const std::vector<std::string>& subfiled_path,
@@ -1117,16 +1121,13 @@ void FileReaderTest::_create_string_conjunct_ctxs(TExprOpcode::type opcode, Slot
     ASSERT_OK(ExprExecutor::open(*conjunct_ctxs, _runtime_state));
 }
 
-void FileReaderTest::_create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode::type opcode, SlotId slot_id,
-                                                                     const TypeDescriptor& type,
-                                                                     const std::vector<std::string>& subfiled_path,
-                                                                     const std::string& value,
-                                                                     std::vector<ExprContext*>* conjunct_ctxs) {
-    std::vector<TExprNode> nodes;
-
+void FileReaderTest::_append_struct_subfield_predicate_nodes(TExprOpcode::type opcode, SlotId slot_id,
+                                                             const TypeDescriptor& type,
+                                                             const std::vector<std::string>& subfiled_path,
+                                                             const std::string& value, std::vector<TExprNode>* nodes) {
     TExprNode node0 = ExprsTestHelper::create_binary_pred_node(TPrimitiveType::VARCHAR, opcode);
     node0.__set_is_monotonic(true);
-    nodes.emplace_back(node0);
+    nodes->emplace_back(node0);
 
     TExprNode node1;
     node1.node_type = TExprNodeType::SUBFIELD_EXPR;
@@ -1136,7 +1137,7 @@ void FileReaderTest::_create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode
     node1.used_subfield_names = subfiled_path;
     node1.__isset.used_subfield_names = true;
     node1.__set_is_monotonic(true);
-    nodes.emplace_back(node1);
+    nodes->emplace_back(node1);
 
     TExprNode node2;
     node2.node_type = TExprNodeType::SLOT_REF;
@@ -1148,7 +1149,7 @@ void FileReaderTest::_create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode
     node2.__set_slot_ref(t_slot_ref);
     node2.is_nullable = true;
     node2.__set_is_monotonic(true);
-    nodes.emplace_back(node2);
+    nodes->emplace_back(node2);
 
     TExprNode node3;
     node3.node_type = TExprNodeType::STRING_LITERAL;
@@ -1159,7 +1160,16 @@ void FileReaderTest::_create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode
     node3.__set_string_literal(string_literal);
     node3.is_nullable = false;
     node3.__set_is_monotonic(true);
-    nodes.emplace_back(node3);
+    nodes->emplace_back(node3);
+}
+
+void FileReaderTest::_create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode::type opcode, SlotId slot_id,
+                                                                     const TypeDescriptor& type,
+                                                                     const std::vector<std::string>& subfiled_path,
+                                                                     const std::string& value,
+                                                                     std::vector<ExprContext*>* conjunct_ctxs) {
+    std::vector<TExprNode> nodes;
+    _append_struct_subfield_predicate_nodes(opcode, slot_id, type, subfiled_path, value, &nodes);
 
     TExpr t_expr;
     t_expr.nodes = nodes;
@@ -3348,6 +3358,48 @@ TEST_F(FileReaderTest, StructSubfieldStringBloomFilter) {
     scan("a0500", &total_rows, &bloom_filtered_row_groups);
     EXPECT_EQ(0, total_rows);
     EXPECT_EQ(1, bloom_filtered_row_groups);
+}
+
+// c_struct.c1 = 'a0500' OR (c0 = 400 AND c_struct.c1 = 'a0400') over the file above. The bloom filter rules the first
+// branch out and says nothing about the second one, so row group 0, which holds the matching row, must not be pruned.
+TEST_F(FileReaderTest, BloomFilterOrWithUndecidedBranch) {
+    const std::string file_path = "./be/test/formats/parquet/test_data/struct_subfield_bloom_filter.parquet";
+    TypeDescriptor type_struct = TypeDescriptor::create_struct_type({"c0", "c1"}, {TYPE_INT_DESC, TYPE_VARCHAR_DESC});
+    Utils::SlotDesc slot_descs[] = {{"c0", TYPE_INT_DESC}, {"c_struct", type_struct}, {""}};
+    TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+
+    auto compound_node = [](TExprOpcode::type opcode) {
+        TExprNode node;
+        node.node_type = TExprNodeType::COMPOUND_PRED;
+        node.num_children = 2;
+        node.__set_opcode(opcode);
+        node.__set_child_type(TPrimitiveType::BOOLEAN);
+        node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+        return node;
+    };
+    std::vector<TExprNode> nodes = {compound_node(TExprOpcode::COMPOUND_OR)};
+    _append_struct_subfield_predicate_nodes(TExprOpcode::EQ, 1, type_struct, {"c1"}, "a0500", &nodes);
+    nodes.emplace_back(compound_node(TExprOpcode::COMPOUND_AND));
+    std::vector<TExpr> c0_conjuncts;
+    ParquetUTBase::append_int_conjunct(TExprOpcode::EQ, 0, 400, &c0_conjuncts);
+    nodes.insert(nodes.end(), c0_conjuncts[0].nodes.begin(), c0_conjuncts[0].nodes.end());
+    _append_struct_subfield_predicate_nodes(TExprOpcode::EQ, 1, type_struct, {"c1"}, "a0400", &nodes);
+    TExpr t_expr;
+    t_expr.nodes = nodes;
+    std::vector<TExpr> t_conjuncts = {t_expr};
+    std::vector<ExprContext*> conjunct_ctxs;
+    ParquetUTBase::create_conjunct_ctxs(&_pool, _runtime_state, &t_conjuncts, &conjunct_ctxs);
+
+    auto* ctx = _create_scan_context(slot_descs, file_path);
+    ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
+    FormatScannerStats stats;
+    ctx->format_scan_context.stats = &stats;
+    auto file_reader = _create_file_reader(file_path);
+    ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+
+    EXPECT_GT(stats.bloom_filter_tried_counter, 0);
+    // Row group 1 is pruned by its min/max.
+    EXPECT_EQ(1, file_reader->row_group_size());
 }
 
 TEST_F(FileReaderTest, read_parquet_bloom_filter_by_parquet_hadoop) {
@@ -6606,6 +6658,51 @@ TEST_F(FileReaderTest, test_lookup_row_ids_reads_only_requested_rows) {
             EXPECT_EQ(static_cast<int64_t>(positions.size()), g_hdfs_stats.raw_rows_read - raw_rows_before);
         }
         EXPECT_EQ(param.use_page_cache, g_hdfs_stats.page_cache_read_counter > cache_hits_before);
+    }
+}
+
+// An empty row group has no data page and its offsets start from 0. It must not become a split task, whose range would
+// select the row group at the head of the file again.
+TEST_F(FileReaderTest, TestSplitTasksWithEmptyRowGroup) {
+    std::vector<int32_t> expected(40);
+    std::iota(expected.begin(), expected.end(), 0);
+
+    for (const std::string position : {"head", "middle", "tail"}) {
+        SCOPED_TRACE(position);
+        const std::string path = "./be/test/formats/parquet/test_data/empty_row_group_" + position + ".parquet";
+        Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, {""}};
+
+        auto* ctx = _create_scan_context(slot_descs, path);
+        ctx->format_scan_context.options.enable_split_tasks = true;
+        // one split task per row group
+        ctx->format_scan_context.options.connector_max_split_size = 1;
+        auto file_reader = _create_file_reader(path);
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+        const auto& split_tasks = ctx->format_scan_context.split.split_tasks;
+        EXPECT_EQ(4, split_tasks.size());
+
+        std::vector<int32_t> actual;
+        for (const auto& split_task : split_tasks) {
+            auto* split_ctx = _create_scan_context(slot_descs, path);
+            split_ctx->format_scan_context.options.enable_split_tasks = true;
+            split_ctx->format_scan_context.split_context = split_task.get();
+            split_ctx->format_scan_context.scan_range_offset = split_task->start_offset;
+            split_ctx->format_scan_context.scan_range_length = split_task->end_offset - split_task->start_offset;
+            auto split_reader = _create_file_reader(path);
+            ASSERT_OK(split_reader->init(&split_ctx->format_scan_context));
+            while (true) {
+                auto chunk = std::make_shared<Chunk>();
+                chunk->append_column(ColumnHelper::create_column(TYPE_INT_DESC, true), 0);
+                Status status = split_reader->get_next(&chunk);
+                if (status.is_end_of_file()) break;
+                ASSERT_OK(status);
+                for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                    actual.push_back(chunk->get_column_by_slot_id(0)->get(i).get_int32());
+                }
+            }
+        }
+        std::sort(actual.begin(), actual.end());
+        EXPECT_EQ(expected, actual);
     }
 }
 

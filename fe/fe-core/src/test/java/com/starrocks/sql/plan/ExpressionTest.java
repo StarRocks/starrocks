@@ -1194,6 +1194,23 @@ public class ExpressionTest extends PlanTestBase {
         assertNotContains(planFragment, "PREDICATES: 1: v1 = ");
     }
 
+    // The shifted constant does not fit the type of the subtraction or the addition: the BE would wrap it around
+    @Test
+    public void testArithmeticCommutativeOverflow() throws Exception {
+        String[][] cases = {
+                {"v1 - 1 < 9223372036854775807", "1: v1 - 1 < 9223372036854775807"},
+                {"v1 + 1 > -9223372036854775808", "1: v1 + 1 > -9223372036854775808"},
+                {"1 + v1 > -9223372036854775808", "1 + 1: v1 > -9223372036854775808"},
+                {"-2 - v1 < 9223372036854775807", "-2 - 1: v1 < 9223372036854775807"},
+                {"v1 - 1 < 9223372036854775806", "1: v1 < 9223372036854775807"},
+        };
+        for (String[] c : cases) {
+            assertContains(getFragmentPlan("select v1 from t0 where " + c[0]), "PREDICATES: " + c[1]);
+        }
+        assertContains(getFragmentPlan("select k1 from (select cast(v1 as tinyint) k1 from t0) t where k1 - 1 < 32767"),
+                "- 1 < 32767");
+    }
+
     @Test
     public void testNotExpr() throws Exception {
         String sql = "select v1 from t0 where not (v1 in (1, 2))";

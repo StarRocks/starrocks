@@ -166,6 +166,8 @@ Status HashJoiner::prepare_prober(RuntimeState* state, RuntimeProfile* runtime_p
 
 void HashJoiner::_init_hash_table_param(HashTableParam* param, RuntimeState* state) {
     param->with_other_conjunct = !_other_join_conjunct_ctxs.empty();
+    param->only_null_aware_key_conjuncts =
+            _hash_join_node.__isset.only_null_aware_key_conjuncts && _hash_join_node.only_null_aware_key_conjuncts;
     param->join_type = _join_type;
     param->build_record_desc = &_build_record_descriptor;
     param->probe_record_desc = &_probe_record_descriptor;

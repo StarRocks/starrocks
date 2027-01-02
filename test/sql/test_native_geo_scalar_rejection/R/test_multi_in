@@ -44,6 +44,7 @@ SELECT id FROM multi_in_geography_${uuid0} WHERE (id, wkt) IN (SELECT id, wkt FR
 -- !result
 SELECT id FROM multi_in_geography_${uuid0} WHERE (id, wkt) NOT IN (SELECT id, wkt FROM multi_in_geography_${uuid0} WHERE id < 3) ORDER BY id;
 -- result:
+3
 -- !result
 DROP TABLE multi_in_geography_${uuid0};
 -- result:
@@ -94,6 +95,7 @@ SELECT id FROM multi_in_geometry_${uuid0} WHERE (id, wkt) IN (SELECT id, wkt FRO
 -- !result
 SELECT id FROM multi_in_geometry_${uuid0} WHERE (id, wkt) NOT IN (SELECT id, wkt FROM multi_in_geometry_${uuid0} WHERE id < 3) ORDER BY id;
 -- result:
+3
 -- !result
 DROP TABLE multi_in_geometry_${uuid0};
 -- result:

@@ -43,6 +43,7 @@ target_link_libraries(ExecSchemaScannerCore PUBLIC
 
 set(EXEC_JOIN_CORE_FILES
     join/join_hash_table_descriptor.cpp
+    join/null_aware_key_index.cpp
     join/join_key_constructor.cpp
     join/join_hash_table.cpp
     join/join_hash_map_factory.cpp

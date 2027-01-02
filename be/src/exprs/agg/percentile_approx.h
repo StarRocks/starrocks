@@ -41,8 +41,6 @@ public:
         compression_initialized = true;
     }
 
-    int64_t mem_usage() const { return percentile->mem_usage(); }
-
     std::unique_ptr<PercentileValue> percentile;
     bool compression_initialized = false; // Flag to track if compression has been initialized from FunctionContext
     std::vector<double>
@@ -72,31 +70,66 @@ protected:
     // context of <fn>_state_merge/_state_union.
     virtual std::optional<double> compression_argument(FunctionContext* ctx) const = 0;
 
-    // A serialized PercentileValue is a one-byte type tag followed by a TDigest whose first field is its compression.
-    static double serialized_compression(const char* serialized) {
-        Value compression;
-        memcpy(&compression, serialized + 1, sizeof(compression));
-        return compression;
+    // These two run once per state and account for its fixed memory. The digest's buffers are accounted as they grow.
+    static void init_digest(FunctionContext* ctx, AggDataPtr __restrict state, double compression) {
+        data(state).reinit_with_compression(compression);
+        ctx->add_mem_usage(sizeof(PercentileValue));
     }
 
-    void merge_serialized_digest(FunctionContext* ctx, AggDataPtr __restrict state, const char* serialized) const {
+    // `quantiles` may be unaligned.
+    static void init_quantiles(FunctionContext* ctx, AggDataPtr __restrict state, const void* quantiles, size_t count) {
+        auto& target = data(state).targetQuantiles;
+        target.resize(count);
+        if (count > 0) {
+            memcpy(target.data(), quantiles, count * sizeof(double));
+        }
+        ctx->add_mem_usage(target.capacity() * sizeof(double));
+    }
+
+    void merge_serialized_digest(FunctionContext* ctx, AggDataPtr __restrict state, const Slice& serialized) const {
+        PercentileValue src_percentile;
+        if (UNLIKELY(!src_percentile.deserialize(serialized.data, serialized.size))) {
+            ctx->set_error("Corrupted percentile_approx intermediate state: invalid digest", false);
+            return;
+        }
         if (UNLIKELY(!data(state).compression_initialized)) {
             // Prefer the call's argument: a never-updated state, or a digest from an older BE's streaming
             // path, carries TDigest's default compression.
-            data(state).reinit_with_compression(compression_argument(ctx).value_or(serialized_compression(serialized)));
+            init_digest(ctx, state, compression_argument(ctx).value_or(src_percentile.compression()));
         }
-        PercentileValue src_percentile;
-        src_percentile.deserialize(serialized);
-        int64_t prev_memory = data(state).percentile->mem_usage();
+        int64_t prev_memory = data(state).percentile->heap_usage();
         data(state).percentile->merge(&src_percentile);
-        ctx->add_mem_usage(data(state).percentile->mem_usage() - prev_memory);
+        ctx->add_mem_usage(data(state).percentile->heap_usage() - prev_memory);
     }
 
     void add_values(FunctionContext* ctx, AggDataPtr __restrict state, const double* values, size_t count) const {
         auto& percentile = *data(state).percentile;
-        int64_t prev_memory = percentile.mem_usage();
+        int64_t prev_memory = percentile.heap_usage();
         percentile.add_batch(values, count);
-        ctx->add_mem_usage(percentile.mem_usage() - prev_memory);
+        ctx->add_mem_usage(percentile.heap_usage() - prev_memory);
+    }
+
+    // Array mode serializes as [count(4 bytes), q1...qn(8*n bytes), TDigest_data].
+    void merge_array_state(FunctionContext* ctx, const Column* column, AggDataPtr __restrict state,
+                           size_t row_num) const {
+        Slice src = down_cast<const BinaryColumn*>(column)->get_slice(row_num);
+        uint32_t count = 0;
+        if (LIKELY(src.size >= sizeof(count))) {
+            memcpy(&count, src.data, sizeof(count));
+        }
+        if (UNLIKELY(src.size < sizeof(count) || count > (src.size - sizeof(count)) / sizeof(double))) {
+            ctx->set_error("Corrupted percentile_approx intermediate state: invalid quantiles", false);
+            return;
+        }
+        src.remove_prefix(sizeof(count));
+
+        // Initialize targetQuantiles if empty (first merge without prior update)
+        if (UNLIKELY(data(state).targetQuantiles.empty())) {
+            init_quantiles(ctx, state, src.data, count);
+        }
+        src.remove_prefix(count * sizeof(double));
+
+        merge_serialized_digest(ctx, state, src);
     }
 
 public:
@@ -108,11 +141,16 @@ public:
         const auto* binary_column = down_cast<const BinaryColumn*>(column);
         Slice src = binary_column->get_slice(row_num);
         double quantile;
-        memcpy(&quantile, src.data, sizeof(double));
+        if (UNLIKELY(src.size < sizeof(quantile))) {
+            ctx->set_error("Corrupted percentile_approx intermediate state: invalid quantile", false);
+            return;
+        }
+        memcpy(&quantile, src.data, sizeof(quantile));
+        src.remove_prefix(sizeof(quantile));
 
-        merge_serialized_digest(ctx, state, src.data + sizeof(double));
+        merge_serialized_digest(ctx, state, src);
         if (data(state).targetQuantiles.empty()) {
-            data(state).targetQuantiles.push_back(quantile);
+            init_quantiles(ctx, state, &quantile, 1);
         }
     }
 
@@ -217,12 +255,13 @@ protected:
 
     virtual void init_state(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state) const {
         if (UNLIKELY(!data(state).compression_initialized)) {
-            data(state).reinit_with_compression(get_compression_factor(ctx));
+            init_digest(ctx, state, get_compression_factor(ctx));
         }
         DCHECK(columns[1]->is_constant());
         DCHECK(!columns[1]->is_null(0));
         if (UNLIKELY(data(state).targetQuantiles.empty())) {
-            data(state).targetQuantiles.push_back(columns[1]->get(0).get_double());
+            const double quantile = columns[1]->get(0).get_double();
+            init_quantiles(ctx, state, &quantile, 1);
         }
     }
 };
@@ -251,7 +290,7 @@ public:
         // Lazy initialization of compression factor on first update
         if (UNLIKELY(!data(state).compression_initialized)) {
             double compression = get_compression_factor(ctx);
-            data(state).reinit_with_compression(compression);
+            init_digest(ctx, state, compression);
         }
         // argument 0
         const auto* data_column = down_cast<const DoubleColumn*>(columns[0]);
@@ -262,16 +301,17 @@ public:
         DCHECK(columns[2]->is_constant());
         DCHECK(!columns[2]->is_null(0));
         if (UNLIKELY(data(state).targetQuantiles.empty())) {
-            data(state).targetQuantiles.push_back(columns[2]->get(0).get_double());
+            const double quantile = columns[2]->get(0).get_double();
+            init_quantiles(ctx, state, &quantile, 1);
         }
 
         double column_value = data_column->immutable_data()[row_num];
-        int64_t prev_memory = data(state).percentile->mem_usage();
-        // add value with weight
-        if (LIKELY(weight != 0)) {
+        int64_t prev_memory = data(state).percentile->heap_usage();
+        // add value with weight, a non-positive weight contributes nothing
+        if (LIKELY(weight > 0)) {
             data(state).percentile->add(implicit_cast<float>(column_value), weight);
         }
-        ctx->add_mem_usage(data(state).percentile->mem_usage() - prev_memory);
+        ctx->add_mem_usage(data(state).percentile->heap_usage() - prev_memory);
     }
 
     void convert_to_serialize_format(FunctionContext* ctx, const Columns& src, size_t chunk_size,
@@ -293,7 +333,7 @@ public:
         size_t old_size = bytes.size();
         if (src[1]->is_constant()) {
             int64_t weight = src[1]->get(0).get_int64();
-            if (LIKELY(weight != 0)) {
+            if (LIKELY(weight > 0)) {
                 for (size_t i = 0; i < chunk_size; ++i) {
                     PercentileValue percentile(compression);
                     double value = data_column->immutable_data()[i];
@@ -324,7 +364,7 @@ public:
                 int64_t weight = weight_column->immutable_data()[i];
                 PercentileValue percentile(compression);
                 double value = data_column->immutable_data()[i];
-                if (LIKELY(weight != 0)) {
+                if (LIKELY(weight > 0)) {
                     percentile.add(implicit_cast<float>(value), weight);
                 }
                 size_t new_size = old_size + sizeof(double) + percentile.serialize_size();
@@ -348,7 +388,7 @@ protected:
         DCHECK(columns[1]->is_constant());
         if (UNLIKELY(!data(state).compression_initialized)) {
             double compression = get_compression_factor(ctx);
-            data(state).reinit_with_compression(compression);
+            init_digest(ctx, state, compression);
 
             const auto* array_column = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(columns[1]));
             const auto* elements = down_cast<const DoubleColumn*>(
@@ -358,28 +398,14 @@ protected:
             size_t end = offsets[1];
             DCHECK(end > start) << "Array length cannot be 0";
             auto elements_data = elements->immutable_data();
-            auto sub = elements_data.subspan(start, end - start);
-            data(state).targetQuantiles.assign(sub.begin(), sub.end());
+            init_quantiles(ctx, state, elements_data.data() + start, end - start);
         }
     }
 
 public:
     // Override merge method, deserialize using new format: [count(4 bytes), q1...qn(8*n bytes), TDigest_data]
     void merge(FunctionContext* ctx, const Column* column, AggDataPtr __restrict state, size_t row_num) const override {
-        const auto* binary_column = down_cast<const BinaryColumn*>(column);
-        Slice src = binary_column->get_slice(row_num);
-
-        // Read quantile count
-        uint32_t count;
-        memcpy(&count, src.data, sizeof(uint32_t));
-
-        // Initialize targetQuantiles if empty (first merge without prior update)
-        if (UNLIKELY(data(state).targetQuantiles.empty())) {
-            data(state).targetQuantiles.resize(count);
-            memcpy(data(state).targetQuantiles.data(), (char*)src.data + sizeof(uint32_t), count * sizeof(double));
-        }
-
-        merge_serialized_digest(ctx, state, src.data + sizeof(uint32_t) + count * sizeof(double));
+        merge_array_state(ctx, column, state, row_num);
     }
 
     // Override serialize_to_column method, serialize using new format: [count(4 bytes), q1...qn(8*n bytes), TDigest_data]
@@ -481,7 +507,7 @@ public:
         // Lazy initialization of compression factor on first update
         if (UNLIKELY(!data(state).compression_initialized)) {
             double compression = get_compression_factor(ctx);
-            data(state).reinit_with_compression(compression);
+            init_digest(ctx, state, compression);
 
             const auto* array_column = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(columns[2]));
             const auto* elements = down_cast<const DoubleColumn*>(
@@ -491,8 +517,7 @@ public:
             size_t end = offsets[1];
             DCHECK(end > start) << "Array length cannot be 0";
             auto elements_data = elements->immutable_data();
-            auto sub = elements_data.subspan(start, end - start);
-            data(state).targetQuantiles.assign(sub.begin(), sub.end());
+            init_quantiles(ctx, state, elements_data.data() + start, end - start);
         }
 
         // argument 0
@@ -502,30 +527,17 @@ public:
         int64_t weight = columns[1]->get(real_row_num).get_int64();
 
         double column_value = data_column->immutable_data()[row_num];
-        int64_t prev_memory = data(state).percentile->mem_usage();
-        // add value with weight
-        if (LIKELY(weight != 0)) {
+        int64_t prev_memory = data(state).percentile->heap_usage();
+        // add value with weight, a non-positive weight contributes nothing
+        if (LIKELY(weight > 0)) {
             data(state).percentile->add(implicit_cast<float>(column_value), weight);
         }
-        ctx->add_mem_usage(data(state).percentile->mem_usage() - prev_memory);
+        ctx->add_mem_usage(data(state).percentile->heap_usage() - prev_memory);
     }
 
     // Override merge method, deserialize using new format: [count(4 bytes), q1...qn(8*n bytes), TDigest_data]
     void merge(FunctionContext* ctx, const Column* column, AggDataPtr __restrict state, size_t row_num) const override {
-        const auto* binary_column = down_cast<const BinaryColumn*>(column);
-        Slice src = binary_column->get_slice(row_num);
-
-        // Read quantile count
-        uint32_t count;
-        memcpy(&count, src.data, sizeof(uint32_t));
-
-        // Initialize targetQuantiles if empty (first merge without prior update)
-        if (UNLIKELY(data(state).targetQuantiles.empty())) {
-            data(state).targetQuantiles.resize(count);
-            memcpy(data(state).targetQuantiles.data(), (char*)src.data + sizeof(uint32_t), count * sizeof(double));
-        }
-
-        merge_serialized_digest(ctx, state, src.data + sizeof(uint32_t) + count * sizeof(double));
+        merge_array_state(ctx, column, state, row_num);
     }
 
     // Override serialize_to_column method, serialize using new format: [count(4 bytes), q1...qn(8*n bytes), TDigest_data]
@@ -600,7 +612,7 @@ public:
         size_t old_size = bytes.size();
         if (src[1]->is_constant()) {
             int64_t weight = src[1]->get(0).get_int64();
-            if (LIKELY(weight != 0)) {
+            if (LIKELY(weight > 0)) {
                 for (size_t i = 0; i < chunk_size; ++i) {
                     PercentileValue percentile(compression);
                     double value = data_column->immutable_data()[i];
@@ -645,7 +657,7 @@ public:
                 int64_t weight = weight_column->immutable_data()[i];
                 PercentileValue percentile(compression);
                 double value = data_column->immutable_data()[i];
-                if (LIKELY(weight != 0)) {
+                if (LIKELY(weight > 0)) {
                     percentile.add(implicit_cast<float>(value), weight);
                 }
 

@@ -1,0 +1,36 @@
+-- name: test_delete_generated_partition_column
+CREATE TABLE t_del_${uuid0} (
+    k INT NOT NULL,
+    dt DATETIME NOT NULL,
+    v BIGINT,
+    week_start DATETIME AS (date_trunc('week', dt)),
+    v2 BIGINT AS (v + 1)
+) PRIMARY KEY(k, dt)
+PARTITION BY (week_start)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_del_${uuid0} VALUES (1, '2026-01-01 00:00:00', 1), (2, '2026-01-01 00:00:00', 2), (3, '2026-02-01 00:00:00', 3), (4, '2026-02-01 00:00:00', 4);
+-- result:
+-- !result
+DELETE FROM t_del_${uuid0} WHERE k = 1 AND dt = '2026-01-01 00:00:00';
+-- result:
+-- !result
+SELECT * FROM t_del_${uuid0} ORDER BY k;
+-- result:
+2	2026-01-01 00:00:00	2	2025-12-29 00:00:00	3
+3	2026-02-01 00:00:00	3	2026-01-26 00:00:00	4
+4	2026-02-01 00:00:00	4	2026-01-26 00:00:00	5
+-- !result
+DELETE FROM t_del_${uuid0} WHERE v2 = 4;
+-- result:
+-- !result
+SELECT * FROM t_del_${uuid0} ORDER BY k;
+-- result:
+2	2026-01-01 00:00:00	2	2025-12-29 00:00:00	3
+4	2026-02-01 00:00:00	4	2026-01-26 00:00:00	5
+-- !result
+CLEANUP {
+    DROP TABLE IF EXISTS t_del_${uuid0} FORCE;
+} END CLEANUP
