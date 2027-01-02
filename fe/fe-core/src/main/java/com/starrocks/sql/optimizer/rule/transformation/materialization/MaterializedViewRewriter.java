@@ -1990,8 +1990,10 @@ public class MaterializedViewRewriter implements IMaterializedViewRewriter {
     public OptExpression doQueryBasedRewrite(RewriteContext rewriteContext,
                                              ScalarOperator compensationPredicates,
                                              OptExpression queryExpression) {
-        queryExpression = MvUtils.replaceLogicalViewScanOperator(queryExpression);
-        if (queryExpression == null) {
+        // Expanding a view here can leave a Project, a UNION or a window as the root or a join child. They do not
+        // evaluate a predicate attached to them, so the compensation would be lost and the query would return the rows
+        // of the MV twice. See the TODO in tryUnionRewrite, which already skips MVs with view scans.
+        if (MvUtils.getScanOperator(queryExpression).stream().anyMatch(scan -> scan instanceof LogicalViewScanOperator)) {
             return null;
         }
         // query predicate and (not viewToQueryCompensationPredicate) is the final query compensation predicate
