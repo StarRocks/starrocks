@@ -14,6 +14,7 @@
 
 #include "exec/pipeline/sink/export_sink_operator.h"
 
+#include "base/testutil/sync_point.h"
 #include "base/uid_util.h"
 #include "compute_env/workgroup/pipeline_executor_set.h"
 #include "compute_env/workgroup/work_group.h"
@@ -62,7 +63,14 @@ private:
 
 void ExportSinkIOBuffer::close(RuntimeState* state) {
     if (_file_builder != nullptr) {
-        set_io_status(_file_builder->finish());
+        // The last data is written here, and the operators do not read the IO status any more, so fail the fragment.
+        Status status = _file_builder->finish();
+        TEST_SYNC_POINT_CALLBACK("ExportSinkIOBuffer::close:finish", &status);
+        if (!status.ok()) {
+            LOG(WARNING) << "finish export file failed, error: " << status.to_string();
+            set_io_status(status);
+            cancel_fragment_context(_fragment_ctx, status);
+        }
         _file_builder.reset();
     }
     SinkIOBuffer::close(state);
