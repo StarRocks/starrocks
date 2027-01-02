@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.OperatorType;
+import com.starrocks.sql.optimizer.operator.TopNType;
 import com.starrocks.sql.optimizer.operator.logical.LogicalLimitOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
@@ -32,13 +33,24 @@ public class MergeLimitWithSortRule extends TransformationRule {
                 .addChildren(Pattern.create(OperatorType.LOGICAL_TOPN, OperatorType.PATTERN_LEAF)));
     }
 
+    @Override
     public boolean check(final OptExpression input, OptimizerContext context) {
         LogicalTopNOperator topN = (LogicalTopNOperator) input.getInputs().get(0).getOp();
         LogicalLimitOperator limit = ((LogicalLimitOperator) input.getOp());
+        LogicalTopNOperator sort = (LogicalTopNOperator) input.getInputs().get(0).getOp();
 
         // Merge Init-Limit/Local-limit and Sort
         // Local-limit may be generate at MergeLimitWithLimitRule
-        return limit.isInit() || limit.isLocal();
+        if (!limit.isInit() && !limit.isLocal()) {
+            return false;
+        }
+        // only a plain top-N keeps the first rows of one ordering, which the limit can be folded into
+        if ((sort.getPartitionByColumns() != null && !sort.getPartitionByColumns().isEmpty())
+                || sort.getTopNType() != TopNType.ROW_NUMBER || sort.getPredicate() != null) {
+            return false;
+        }
+        // the limit skips every row the top-N keeps: leave it to the limit rules
+        return mergedLimit(limit, sort) > 0;
     }
 
     @Override
@@ -47,13 +59,21 @@ public class MergeLimitWithSortRule extends TransformationRule {
         LogicalLimitOperator limit = (LogicalLimitOperator) input.getOp();
         LogicalTopNOperator sort = (LogicalTopNOperator) input.getInputs().get(0).getOp();
 
-        long minLimit = limit.getLimit();
-        if (sort.hasLimit()) {
-            minLimit = Math.min(minLimit, sort.getLimit());
-        }
-        OptExpression result = new OptExpression(
-                new LogicalTopNOperator(sort.getOrderByElements(), limit.getLimit(), limit.getOffset()));
+        // The top-N keeps rows [sortOffset, sortOffset + sortLimit) of its ordering and the limit takes
+        // rows [limitOffset, limitOffset + limitLimit) of those.
+        LogicalTopNOperator merged = LogicalTopNOperator.builder().withOperator(sort)
+                .setLimit(mergedLimit(limit, sort))
+                .setOffset(sort.getOffset() + limit.getOffset())
+                .build();
+        OptExpression result = new OptExpression(merged);
         result.getInputs().addAll(input.getInputs().get(0).getInputs());
         return Lists.newArrayList(result);
+    }
+
+    private static long mergedLimit(LogicalLimitOperator limit, LogicalTopNOperator sort) {
+        if (!sort.hasLimit()) {
+            return limit.getLimit();
+        }
+        return Math.min(limit.getLimit(), sort.getLimit() - limit.getOffset());
     }
 }
