@@ -270,3 +270,90 @@ select count(*) from ss;
 -- result:
 2
 -- !result
+
+-- name: test_partition_retention_condition_deadlock_fix @native
+-- This test verifies the fix for issue #87686: ALTER TABLE deadlock when
+-- partition_retention_condition uses non-FE-evaluable functions on list-partitioned tables.
+-- The deadlock occurs because ALTER TABLE holds a WRITE lock while the validation
+-- queries information_schema.partitions_meta which requires a READ lock.
+-- The fix uses validatePartitionRetentionCondition() which validates WITHOUT executing
+-- backend queries, making it safe to call under EXISTING WRITE lock.
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+
+-- Create a list-partitioned table with an FE-evaluable initial partition_retention_condition.
+-- Both conditions retain the partition. A single partition keeps SHOW CREATE output deterministic.
+CREATE TABLE list_partition_ttl_test (
+    id BIGINT,
+    name VARCHAR(100),
+    dt VARCHAR(10)
+)
+DUPLICATE KEY(id)
+PARTITION BY LIST (dt) (
+    PARTITION p20240101 VALUES IN ("20240101")
+)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES (
+    "replication_num" = "1",
+    "partition_retention_condition" = "dt != '99999999'"
+);
+-- result:
+-- !result
+
+show create table list_partition_ttl_test;
+-- result:
+list_partition_ttl_test	CREATE TABLE `list_partition_ttl_test` (
+  `id` bigint(20) NULL COMMENT "",
+  `name` varchar(100) NULL COMMENT "",
+  `dt` varchar(10) NULL COMMENT ""
+) ENGINE=OLAP 
+DUPLICATE KEY(`id`)
+PARTITION BY LIST(`dt`)(
+  PARTITION p20240101 VALUES IN ('20240101')
+)
+DISTRIBUTED BY HASH(`id`) BUCKETS 1
+PROPERTIES (
+"compression" = "LZ4",
+"fast_schema_evolution" = "true",
+"partition_retention_condition" = "dt != '99999999'",
+"replicated_storage" = "true",
+"replication_num" = "1"
+);
+-- !result
+
+-- Test altering partition_retention_condition to use a non-FE-evaluable function (length).
+-- validatePartitionRetentionCondition() validates without executing backend queries,
+-- making it safe to call under EXISTING WRITE lock. No deadlock occurs.
+ALTER TABLE list_partition_ttl_test SET ("partition_retention_condition" = "length(dt) >= 8");
+-- result:
+-- !result
+
+show create table list_partition_ttl_test;
+-- result:
+list_partition_ttl_test	CREATE TABLE `list_partition_ttl_test` (
+  `id` bigint(20) NULL COMMENT "",
+  `name` varchar(100) NULL COMMENT "",
+  `dt` varchar(10) NULL COMMENT ""
+) ENGINE=OLAP 
+DUPLICATE KEY(`id`)
+PARTITION BY LIST(`dt`)(
+  PARTITION p20240101 VALUES IN ('20240101')
+)
+DISTRIBUTED BY HASH(`id`) BUCKETS 1
+PROPERTIES (
+"compression" = "LZ4",
+"fast_schema_evolution" = "true",
+"partition_retention_condition" = "length(dt) >= 8",
+"replicated_storage" = "true",
+"replication_num" = "1"
+);
+-- !result
+
+CLEANUP {
+    DROP TABLE IF EXISTS default_catalog.db_${uuid0}.list_partition_ttl_test FORCE;
+    DROP DATABASE IF EXISTS default_catalog.db_${uuid0} FORCE;
+} END CLEANUP

@@ -523,6 +523,20 @@ public class PropertyAnalyzer {
         return value;
     }
 
+    /**
+     * Analyzes and validates partition retention condition.
+     * This method performs validation without calling {@link PartitionSelector#getPartitionIdsByExpr}
+     * which may query information_schema.partitions_meta for list-partitioned tables with non-FE-evaluable functions.
+     * Validation is done under the existing WRITE lock without executing backend queries to avoid deadlock.
+     * See StarRocks issue #87686.
+     *
+     * @param db database containing the table
+     * @param olapTable the table to analyze
+     * @param properties properties map containing the partition retention condition
+     * @param removeProperties whether to remove the property from the map after validation
+     * @param exprToAdjustMap optional map to adjust expressions
+     * @return the partition retention condition string
+     */
     public static String analyzePartitionRetentionCondition(Database db,
                                                             OlapTable olapTable,
                                                             Map<String, String> properties,
@@ -547,12 +561,15 @@ public class PropertyAnalyzer {
             } catch (Exception e) {
                 throw new SemanticException("Failed to parse retention condition: " + partitionRetentionCondition);
             }
-            // validate retention condition
+            // validate retention condition without calling getPartitionIdsByExpr to avoid deadlock
+            // for list-partitioned tables with non-FE-evaluable functions (e.g., length()).
+            // See StarRocks issue #87686.
             TableName tableName = new TableName(db.getFullName(), olapTable.getName());
             ConnectContext connectContext = ConnectContext.get() == null ? new ConnectContext(null) : ConnectContext.get();
 
             try {
-                PartitionSelector.getPartitionIdsByExpr(connectContext, tableName, olapTable, whereExpr, false, exprToAdjustMap);
+                PartitionSelector.validatePartitionRetentionCondition(connectContext, tableName, olapTable,
+                        whereExpr, false, exprToAdjustMap);
             } catch (Exception e) {
                 throw new SemanticException("Failed to validate retention condition: " + e.getMessage());
             }
