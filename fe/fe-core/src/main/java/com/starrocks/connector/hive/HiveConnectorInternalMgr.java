@@ -28,6 +28,7 @@ import com.starrocks.connector.RemoteFileIO;
 import com.starrocks.sql.analyzer.SemanticException;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executor;
@@ -85,7 +86,7 @@ public class HiveConnectorInternalMgr {
         this.enableBackgroundRefreshHiveMetadata = Boolean.parseBoolean(properties.getOrDefault(
                 "enable_background_refresh_connector_metadata", "true"));
 
-        String hiveMetastoreType = properties.getOrDefault(HIVE_METASTORE_TYPE, "hive").toLowerCase();
+        String hiveMetastoreType = properties.getOrDefault(HIVE_METASTORE_TYPE, "hive").toLowerCase(Locale.ROOT);
         if (!SUPPORTED_METASTORE_TYPE.contains(hiveMetastoreType)) {
             throw new SemanticException("hive metastore type [%s] is not supported", hiveMetastoreType);
         }
