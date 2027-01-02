@@ -17,6 +17,7 @@ package com.starrocks.mysql.ssl;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.security.cert.X509Certificate;
 
 public interface SSLChannel {
     boolean init() throws IOException;
@@ -26,4 +27,10 @@ public interface SSLChannel {
     void write(ByteBuffer buffer) throws IOException;
 
     SSLDecoder createDecoder();
+
+    /**
+     * The certificate the client presented and the truststore verified during the handshake, or null if the client
+     * presented none.
+     */
+    X509Certificate getPeerCertificate();
 }

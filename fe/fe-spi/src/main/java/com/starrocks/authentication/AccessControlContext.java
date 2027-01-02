@@ -16,6 +16,7 @@ package com.starrocks.authentication;
 
 import com.starrocks.catalog.UserIdentity;
 
+import java.security.cert.X509Certificate;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -66,6 +67,10 @@ public class AccessControlContext {
 
     // Auth Data salt generated at mysql negotiate used for password salting
     private byte[] authDataSalt = null;
+
+    // The client certificate that the TLS handshake of this connection verified, or null when the
+    // client presented none. Only the MySQL channel sets it.
+    private X509Certificate peerCertificate = null;
 
     // The session's effective group set: the union of every source enabled at login. Two things it
     // is NOT: it is not filtered by `permitted_groups` (that is a login gate - an admitted user
@@ -161,6 +166,14 @@ public class AccessControlContext {
 
     public void setAuthDataSalt(byte[] authDataSalt) {
         this.authDataSalt = authDataSalt;
+    }
+
+    public X509Certificate getPeerCertificate() {
+        return peerCertificate;
+    }
+
+    public void setPeerCertificate(X509Certificate peerCertificate) {
+        this.peerCertificate = peerCertificate;
     }
 
     public String getSecurityIntegration() {

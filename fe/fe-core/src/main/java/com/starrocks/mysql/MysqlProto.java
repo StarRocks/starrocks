@@ -63,6 +63,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
@@ -125,7 +126,13 @@ public class MysqlProto {
                 sendResponsePacket(context);
                 return new NegotiateResult(authPacket, NegotiateState.ENABLE_SSL_FAILED);
             } else {
-                LOG.info("enable ssl connection successfully");
+                X509Certificate peerCertificate = context.getAccessControlContext().getPeerCertificate();
+                if (peerCertificate == null) {
+                    LOG.info("enable ssl connection successfully");
+                } else {
+                    LOG.info("enable ssl connection successfully, client certificate subject: {}",
+                            peerCertificate.getSubjectX500Principal().getName());
+                }
             }
 
             // read the authentication package again from client

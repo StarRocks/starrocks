@@ -28,6 +28,7 @@ StarRocks で SSL 認証を有効にするには、FE 構成ファイル **fe.co
 - `ssl_security_provider_name`：期待される provider 名。このパラメータは任意です。
 - `ssl_security_provider_path`：provider JAR のパス。このパラメータは任意です。provider JAR がすでに FE classpath に追加されている場合、このパラメータを設定する必要はありません。
 - `ssl_force_secure_transport`: SSL 認証を強制するかどうか。デフォルト値：`FALSE`。この項目を `TRUE` に設定すると、SSL で暗号化されていない接続はシステムによって拒否されます。
+- `ssl_client_auth`：FE がクライアントに証明書を要求するかどうか。有効な値：`none`、`want`、`need`。デフォルト値：`none`。[クライアント証明書の検証](#verify-client-certificates) を参照してください。
 
 例：
 
@@ -87,6 +88,23 @@ JDBC 接続の場合は、以下のオプションを追加します：
 useSSL=true
 verifyServerCertificate=false
 ```
+
+## クライアント証明書の検証 {/* #verify-client-certificates */}
+
+デフォルトでは、FE はクライアントに証明書を要求しません。MySQL プロトコルポートへの TLS 接続で FE にクライアント証明書を検証させるには、`ssl_client_auth` と、クライアント証明書に署名する CA 証明書を格納したトラストストアを設定します：
+
+```Properties
+ssl_client_auth = need
+ssl_truststore_location = // クライアント CA 証明書を格納したトラストストアファイルへのパス
+ssl_truststore_password = // トラストストアファイルのパスワード
+```
+
+- `want`：FE は証明書を要求します。証明書を提示しないクライアントも接続できます。トラストストアで検証できない証明書を提示したクライアントは拒否されます。
+- `need`：FE は、証明書を提示しない、またはトラストストアで検証できない証明書を提示したクライアントの TLS 接続を拒否します。
+
+`ssl_client_auth` は TLS 接続にのみ適用されます。TLS を使用しない MySQL 接続を拒否するには、`ssl_force_secure_transport` も `true` に設定します。
+
+`ssl_client_auth` を `want` または `need` に設定し、`ssl_keystore_location` または `ssl_truststore_location` が空の場合、FE は起動しません。変更を反映するには FE の再起動が必要です。
 
 ## TLS 鍵交換の設定 {/* #configure-tls-key-exchange */}
 
