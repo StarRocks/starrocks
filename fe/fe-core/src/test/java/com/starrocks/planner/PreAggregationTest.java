@@ -400,4 +400,99 @@ public class PreAggregationTest extends StarRocksTestBase {
             connectContext.getSessionVariable().setEnablePredicateExprReuse(oldPredicateReuse);
         }
     }
+
+    @Test
+    public void testPreAggregationJoinAndCteBranchIsolation() throws Exception {
+        createTicketTables();
+
+        String joinOff = "PREAGGREGATION: OFF. Reason: Has can not pre-aggregation Join";
+        String noneAggOff = "PREAGGREGATION: OFF. Reason: None aggregate function";
+
+        boolean oldDisableJoinReorder = connectContext.getSessionVariable().isDisableJoinReorder();
+        double oldCteReuseRatio = connectContext.getSessionVariable().getCboCTERuseRatio();
+        connectContext.getSessionVariable().disableJoinReorder();
+        connectContext.getSessionVariable().setCboCTERuseRatio(0);
+        try {
+            // Cross join below an outer equijoin on the right branch's value column: an aggregate in the
+            // left branch must not clear inherited predicates or leak its aggregate context to the right scan.
+            String crossBelowEquiUniqPlan = getFragmentPlan(
+                    "select max(l.s) from (" +
+                            "select sum(case when ticket_id > 0 then null else cast(0 as int) end) as s " +
+                            "from test_agg_tickets" +
+                            ") l cross join test_uniq_tickets r " +
+                            "left join test_agg_tickets o on o.team = r.note");
+            assertContains(crossBelowEquiUniqPlan, "NESTLOOP JOIN", "HASH JOIN",
+                    "TABLE: test_uniq_tickets\n     " + joinOff);
+
+            String crossBelowEquiAggPlan = getFragmentPlan(
+                    "select max(l.s) from (" +
+                            "select sum(case when ticket_id > 0 then null else cast(0 as int) end) as s " +
+                            "from test_uniq_tickets" +
+                            ") l cross join test_agg_tickets r " +
+                            "left join test_uniq_tickets o on o.hours = r.hours");
+            assertContains(crossBelowEquiAggPlan, "NESTLOOP JOIN", "HASH JOIN",
+                    "TABLE: test_agg_tickets\n     " + joinOff);
+
+            // Non-equi join below an outer equijoin on the right branch's value column.
+            String nonEquiBelowEquiPlan = getFragmentPlan(
+                    "select max(l.s) from (" +
+                            "select sum(case when ticket_id > 0 then null else cast(0 as int) end) as s " +
+                            "from test_agg_tickets" +
+                            ") l left join test_uniq_tickets r on l.s < r.ticket_id " +
+                            "left join test_agg_tickets o on o.team = r.note");
+            assertContains(nonEquiBelowEquiPlan, "NESTLOOP JOIN", "HASH JOIN",
+                    "TABLE: test_uniq_tickets\n     " + joinOff);
+
+            // Direct cross join: an aggregate in the left branch must not turn pre-aggregation on for the right scan.
+            String directCrossPlan = getFragmentPlan(
+                    "select l.s, r.note from (" +
+                            "select sum(case when ticket_id > 0 then null else cast(0 as int) end) as s " +
+                            "from test_agg_tickets" +
+                            ") l cross join test_uniq_tickets r");
+            assertContains(directCrossPlan, "NESTLOOP JOIN",
+                    "TABLE: test_agg_tickets\n     PREAGGREGATION: ON",
+                    "TABLE: test_uniq_tickets\n     " + joinOff);
+
+            // Equijoin whose outer aggregation spans both children disables both sides independently.
+            String equiBothDisabledPlan = getFragmentPlan(
+                    "select sum(l.s + r.hours) from (" +
+                            "select sum(case when ticket_id > 0 then null else cast(0 as int) end) as s " +
+                            "from test_agg_tickets" +
+                            ") l left join test_uniq_tickets r on l.s = r.ticket_id");
+            assertContains(equiBothDisabledPlan, "HASH JOIN",
+                    "TABLE: test_agg_tickets\n     PREAGGREGATION: ON",
+                    "TABLE: test_uniq_tickets\n     " + joinOff);
+
+            // CTEAnchor: outer aggregation must not leak into a materialized CTE producer scan.
+            String cteProducerPlan = getFragmentPlan(
+                    "select sum(case when ticket_id > 0 then null else cast(0 as int) end) from (" +
+                            "with c as (select ticket_id, note from test_uniq_tickets) " +
+                            "select c1.ticket_id from c c1 left join c c2 on c1.note = c2.note" +
+                            ") t");
+            assertContains(cteProducerPlan, "MultiCastDataSinks",
+                    "TABLE: test_uniq_tickets\n     " + noneAggOff);
+
+            // CTEAnchor: an aggregate inside a materialized CTE producer must not clear outer value filters
+            // protecting the consumer scan.
+            String cteConsumerFilterPlan = getFragmentPlan(
+                    "select team, sum(hours) from (" +
+                            "with c as (" +
+                            "select sum(case when ticket_id > 0 then null else cast(0 as int) end) as s " +
+                            "from test_uniq_tickets" +
+                            ") select a.team, a.note, a.hours, assert_true(a.ticket_id > 0) as ok " +
+                            "from test_agg_tickets a " +
+                            "left join c c1 on a.ticket_id = c1.s " +
+                            "left join c c2 on a.ticket_id = c2.s" +
+                            ") t where ok and concat(team, note) = 'opsurgent' group by team");
+            assertContains(cteConsumerFilterPlan, "MultiCastDataSinks", "SELECT",
+                    "TABLE: test_agg_tickets\n     PREAGGREGATION: OFF. Reason: Predicates include the value column");
+        } finally {
+            if (oldDisableJoinReorder) {
+                connectContext.getSessionVariable().disableJoinReorder();
+            } else {
+                connectContext.getSessionVariable().enableJoinReorder();
+            }
+            connectContext.getSessionVariable().setCboCTERuseRatio(oldCteReuseRatio);
+        }
+    }
 }

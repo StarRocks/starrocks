@@ -101,6 +101,16 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             return null;
         }
 
+        // input(0) is the materialized CTE producer, which may be consumed in joins, filters, or multiple places
+        // inside input(1). Start the producer from an empty context so outer state only flows to input(1) and
+        // inner aggregates in the producer cannot leak into the consumer subtree.
+        @Override
+        public Void visitPhysicalCTEAnchor(OptExpression optExpression, PreAggregationContext context) {
+            process(optExpression.inputAt(0), new PreAggregationContext());
+            process(optExpression.inputAt(1), context);
+            return null;
+        }
+
         // The aggregate above a set operation refers to the set operation's own output columns, so nothing
         // it records applies to the scans of a branch. All branches also used to share the one mutable
         // context: an aggregate in one branch ("Only save the recently aggregate") stayed in it for the next
@@ -168,17 +178,14 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
         @Override
         public Void visitPhysicalHashAggregate(OptExpression optExpression, PreAggregationContext context) {
             PhysicalHashAggregateOperator aggregate = (PhysicalHashAggregateOperator) optExpression.getOp();
-            // Only save the recently aggregate
-            context.aggregations =
+            // Only save the recently aggregate in a fresh branch-local context
+            PreAggregationContext aggContext = new PreAggregationContext();
+            aggContext.aggregations =
                     aggregate.getAggregations().values().stream().map(CallOperator::clone).collect(Collectors.toList());
-            context.groupings =
+            aggContext.groupings =
                     aggregate.getGroupBys().stream().map(ScalarOperator::clone).collect(Collectors.toList());
-            context.notPreAggregationJoin = false;
-            context.notPreAggregationReason = null;
-            context.joinPredicates.clear();
-            context.filterPredicates.clear();
 
-            return process(optExpression.inputAt(0), context);
+            return process(optExpression.inputAt(0), aggContext);
         }
 
         // A filter between the aggregation and the scan (e.g. a predicate pulled out of the scan by
@@ -507,6 +514,12 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
             return visitPhysicalJoin(optExpr, context);
         }
 
+        private PreAggregationContext createDisableJoinContext() {
+            PreAggregationContext disableContext = new PreAggregationContext();
+            disableContext.notPreAggregationJoin = true;
+            return disableContext;
+        }
+
         public Void visitPhysicalJoin(OptExpression optExpression, PreAggregationContext context) {
             PhysicalJoinOperator joinOperator = (PhysicalJoinOperator) optExpression.getOp();
             OptExpression leftChild = optExpression.getInputs().get(0);
@@ -519,12 +532,8 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
                     rightOutputColumns, Utils.extractConjuncts(joinOperator.getOnPredicate()));
             // cross join can not do pre-aggregation
             if (joinOperator.getJoinType().isCrossJoin() || eqOnPredicates.isEmpty()) {
-                context.notPreAggregationJoin = true;
-                context.groupings.clear();
-                context.aggregations.clear();
-                process(optExpression.inputAt(0), context);
-                // Avoid left child modify context will effect right child
-                process(optExpression.inputAt(1), context);
+                process(leftChild, createDisableJoinContext());
+                process(rightChild, createDisableJoinContext());
                 return null;
             }
 
@@ -561,20 +570,17 @@ public class PreAggregateTurnOnRule implements TreeRewriteRule {
                 context.filterPredicates.clear();
             }
 
-            PreAggregationContext disableContext = new PreAggregationContext();
-            disableContext.notPreAggregationJoin = true;
-
             if (checkLeft) {
                 context.groupings = leftGroupOperator;
                 process(leftChild, context);
-                process(rightChild, disableContext);
+                process(rightChild, createDisableJoinContext());
             } else if (checkRight) {
                 context.groupings = rightGroupOperator;
                 process(rightChild, context);
-                process(leftChild, disableContext);
+                process(leftChild, createDisableJoinContext());
             } else {
-                process(leftChild, disableContext);
-                process(rightChild, disableContext);
+                process(leftChild, createDisableJoinContext());
+                process(rightChild, createDisableJoinContext());
             }
             return null;
         }
