@@ -29,6 +29,7 @@ import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.SinglePartitionInfo;
+import com.starrocks.catalog.mv.ExternalBaseSnapshot;
 import com.starrocks.common.Config;
 import com.starrocks.common.io.Text;
 import com.starrocks.persist.gson.GsonUtils;
@@ -124,6 +125,41 @@ public class ChangeMaterializedViewRefreshSchemeLogTest {
                 .replayChangeMaterializedViewRefreshScheme(changeLog);
 
         Assertions.assertEquals(materializedView.getRefreshScheme().getMoment(), MaterializedView.RefreshMoment.DEFERRED);
+    }
+
+    @Test
+    public void test_log_round_trips_external_baselines() throws IOException {
+        // Given a refresh scheme log carrying the baseline of one external base table
+        // CASE WHEN it is written and read back THEN the read log carries the same baseline
+
+        MaterializedView mv = new MaterializedView(1000, 100, "mv_name", new LinkedList<>(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new RandomDistributionInfo(10), new MaterializedView.MvRefreshScheme());
+        ExternalBaseSnapshot expected = GsonUtils.GSON.fromJson("{\"metadataVersion\":7,\"fingerprint\":\"abc\"}",
+                ExternalBaseSnapshot.class);
+        ChangeMaterializedViewRefreshSchemeLog log = new ChangeMaterializedViewRefreshSchemeLog(mv);
+        log.setExternalBaselines(Map.of("t:uuid", expected));
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+
+        Text.writeString(new DataOutputStream(bytes), GsonUtils.GSON.toJson(log));
+        ChangeMaterializedViewRefreshSchemeLog actualLog = ChangeMaterializedViewRefreshSchemeLog.read(
+                new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+
+        ExternalBaseSnapshot actual = actualLog.getExternalBaselines().get("t:uuid");
+        Assertions.assertEquals(expected.getMetadataVersion(), actual.getMetadataVersion());
+        Assertions.assertEquals(expected.getFingerprint(), actual.getFingerprint());
+    }
+
+    @Test
+    public void test_log_without_external_baselines_reads_null() {
+        // Given a refresh scheme log written by a version that did not journal external baselines
+        // CASE WHEN it is read back THEN it carries none, so replay keeps the MV's current ones
+
+        String oldLogJson = "{\"id\":1000,\"dbId\":100,\"refreshType\":\"ASYNC\"}";
+
+        ChangeMaterializedViewRefreshSchemeLog actualLog =
+                GsonUtils.GSON.fromJson(oldLogJson, ChangeMaterializedViewRefreshSchemeLog.class);
+
+        Assertions.assertNull(actualLog.getExternalBaselines());
     }
 
     @Test

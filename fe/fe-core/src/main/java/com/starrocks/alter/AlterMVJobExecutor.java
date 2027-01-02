@@ -34,6 +34,8 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.constraint.ForeignKeyConstraint;
 import com.starrocks.catalog.constraint.UniqueConstraint;
+import com.starrocks.catalog.mv.ExternalBaseSnapshot;
+import com.starrocks.catalog.mv.ExternalBaseTableChangeDetector;
 import com.starrocks.catalog.mv.PreResolvedBaseTables;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
@@ -1449,10 +1451,15 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                 // Captured before the rebuild so a failed journal write can restore exactly the state the
                 // statement started from.
                 String inactiveReasonBeforeActivate = materializedView.getInactiveReason();
+                Map<String, ExternalBaseSnapshot> externalBaselinesBeforeActivate =
+                        materializedView.getExternalBaselines();
                 // The rebuild resolves every base table again, several times each; the external ones are
                 // answered from what resolveBeforeLock resolved. It runs synchronously on this thread, inside
                 // the scope.
                 try (PreResolvedBaseTables.Scope ignored = activate.baseTables().enter()) {
+                    // Before the rebuild publishes the MV as active, so that no staleness check compares the
+                    // external base tables it now reads with the baselines it was inactivated with.
+                    ExternalBaseTableChangeDetector.captureBaselines(materializedView, statusContext.baseTableInfos());
                     alterJobMgr.rebuildRelationshipForActivate(materializedView, statusContext);
                 }
                 if (!materializedView.isActive()) {
@@ -1464,6 +1471,8 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                 // Journal the base tables the activation settled on, so replay can adopt them instead of
                 // re-analyzing the define query under the MV lock, see replayAlterMaterializedViewStatus.
                 log.setBaseTableInfos(Lists.newArrayList(statusContext.baseTableInfos()));
+                // And the baselines captured above, which replay restores instead of resolving the tables again.
+                log.setExternalBaselines(materializedView.getExternalBaselines());
                 try {
                     GlobalStateMgr.getCurrentState().getEditLog().logAlterMvStatus(log, wal ->
                             alterJobMgr.resumeTaskForActivate(statusContext, false));
@@ -1474,6 +1483,7 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                     // active in memory only, and whose refresh task was never resumed either -- so it
                     // would never be refreshed again. setInactiveAndReason evicts the rewrite cache.
                     materializedView.setInactiveAndReason(inactiveReasonBeforeActivate);
+                    materializedView.setExternalBaselines(externalBaselinesBeforeActivate);
                     throw t;
                 }
                 // The rebuild relinked the base tables holding this MV's lock only. A DROP of a base table in
@@ -2001,6 +2011,15 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                 }
             }
         }
+    }
+
+    /**
+     * Inactivates {@code mv}, clearing its version map, and the MVs above it, because an external base table it reads
+     * changed upstream: its refreshed data no longer matches what its definition reads. Journals the inactivations.
+     * Caller holds the mv's write lock, as an ALTER MATERIALIZED VIEW ... INACTIVE does.
+     */
+    public static void inactiveMaterializedViewForExternalBaseChange(MaterializedView mv, String reason) {
+        doInactiveMaterializedViewRecursive(mv, reason, true, Sets.newHashSet(), false);
     }
 
     /**

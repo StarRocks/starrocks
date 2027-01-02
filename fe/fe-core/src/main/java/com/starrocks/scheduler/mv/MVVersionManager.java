@@ -22,6 +22,8 @@ import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvRefreshArbiter;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.mv.ExternalBaseSnapshot;
+import com.starrocks.catalog.mv.ExternalBaseTableChangeDetector;
 import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -57,6 +59,8 @@ public class MVVersionManager {
     private final Logger logger;
     private final MaterializedView mv;
     private final MvTaskRunContext mvTaskRunContext;
+    // Set by updateMVVersionInfo, journaled with the refresh scheme it publishes, see logRefreshScheme.
+    private Map<String, ExternalBaseSnapshot> pendingExternalBaselines;
 
     public MVVersionManager(MaterializedView mv,
                             MvTaskRunContext mvTaskRunContext) {
@@ -105,6 +109,7 @@ public class MVVersionManager {
         if (!isOlapTableRefreshed && !isExternalTableRefreshed) {
             return;
         }
+        pendingExternalBaselines = externalBaselinesAfterRefresh(snapshotBaseTables);
         if (tvrDeltaToPromote != null) {
             // update the tvr version range map in mv context
             final Map<BaseTableInfo, TvrVersionRange> mvTvrVersionRangeMap =
@@ -233,8 +238,33 @@ public class MVVersionManager {
     private void logRefreshScheme(MaterializedView.MvRefreshScheme scheme) {
         ChangeMaterializedViewRefreshSchemeLog changeRefreshSchemeLog =
                 new ChangeMaterializedViewRefreshSchemeLog(mv, scheme);
+        // Published with the first refresh scheme of this run only: a later one carries no change to them.
+        Map<String, ExternalBaseSnapshot> externalBaselines = pendingExternalBaselines;
+        pendingExternalBaselines = null;
+        changeRefreshSchemeLog.setExternalBaselines(externalBaselines);
         GlobalStateMgr.getCurrentState().getEditLog().logMvChangeRefreshScheme(changeRefreshSchemeLog,
-                wal -> mv.setRefreshScheme(scheme));
+                wal -> {
+                    mv.setRefreshScheme(scheme);
+                    if (externalBaselines != null) {
+                        mv.setExternalBaselines(externalBaselines);
+                    }
+                });
+    }
+
+    // The external base table baselines this refresh adds or drops, or null if it leaves them as they are. Computed
+    // from the snapshots the refresh read, without a connector call, since the caller holds the mv write lock.
+    private Map<String, ExternalBaseSnapshot> externalBaselinesAfterRefresh(
+            Map<Long, BaseTableSnapshotInfo> snapshotBaseTables) {
+        try {
+            Map<BaseTableInfo, Table> refreshedBaseTables = snapshotBaseTables.values().stream()
+                    .collect(Collectors.toMap(BaseTableSnapshotInfo::getBaseTableInfo,
+                            BaseTableSnapshotInfo::getBaseTable, (first, second) -> first));
+            return ExternalBaseTableChangeDetector.baselinesAfterRefresh(mv, refreshedBaseTables).orElse(null);
+        } catch (Exception e) {
+            logger.warn("Failed to capture the external base table baselines of materialized view {} after refresh",
+                    mv.getName(), e);
+            return null;
+        }
     }
 
     // The batch's first-run start time, propagated across batch runs via MV_FRESHNESS_BASELINE_TIME. A single-run
