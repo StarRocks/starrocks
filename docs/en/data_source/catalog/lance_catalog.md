@@ -80,6 +80,16 @@ SAS tokens and temporary S3 credentials are static catalog configuration; the co
 
 A query uses a consistent dataset version across all references to the same table, including self-joins. If that version is no longer available, the query fails. Later queries discover fresh versions.
 
+## Inspect indexes
+
+Use `SHOW INDEX` to list the logical indexes in the selected Lance dataset.
+
+```sql
+SHOW INDEX FROM lance_data.datasets.vectors;
+```
+
+Each row shows the index name, columns, type, and the number of physical segments in `Comment`. Multiple segments of one index share a row. An empty result means that there are no user indexes. Use the query plan to check whether a scan uses an index.
+
 ## Deployment
 
 Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN packages on supported Linux hosts:

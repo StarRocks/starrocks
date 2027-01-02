@@ -20,11 +20,15 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LanceTable;
 import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.lance.LanceApiConverter;
+import com.starrocks.connector.lance.LanceIndex;
 import com.starrocks.connector.lance.LanceMetadata;
 import com.starrocks.planner.LanceScanNode;
+import com.starrocks.qe.ShowExecutor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.ShowIndexStmt;
 import com.starrocks.thrift.TCloudType;
 import com.starrocks.thrift.TPlanNode;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -72,12 +76,26 @@ public class LancePlanTest extends PlanTestBase {
                 new Column("embedding", LanceApiConverter.parseType("fixed_size_list<float32, 128>"))
         );
         LanceTable table = new LanceTable(20001, catalogName, "db1", "vectors_table",
-                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration());
+                columns, "s3://bucket/vectors", 7, metadata.getCloudConfiguration(),
+                () -> List.of(new LanceIndex("by_vector", "IVF_FLAT", List.of("embedding"), "L2",
+                        List.of(new LanceIndex.Segment("a", List.of(0L)), new LanceIndex.Segment("b", List.of(2L))))));
         metadata.addTable("db1", table);
         metadata.addTable("db1", new LanceTable(20002, catalogName, "db1", "events",
                 columns, "s3://bucket/events", 0, metadata.getCloudConfiguration()));
 
         metadataMgr.registerMockedMetadata(catalogName, metadata);
+    }
+
+    @Test
+    public void testShowLogicalIndexes() throws Exception {
+        var statement = (ShowIndexStmt) UtFrameUtils.parseStmtWithNewParser(
+                "SHOW INDEX FROM lance_catalog.db1.vectors_table", connectContext);
+        var rows = ShowExecutor.execute(statement, connectContext).getResultRows();
+        Assertions.assertEquals(1, rows.size());
+        Assertions.assertEquals("by_vector", rows.get(0).get(2));
+        Assertions.assertEquals("embedding", rows.get(0).get(4));
+        Assertions.assertEquals("IVF_FLAT", rows.get(0).get(10));
+        Assertions.assertEquals("segments=2", rows.get(0).get(11));
     }
 
     @Test
