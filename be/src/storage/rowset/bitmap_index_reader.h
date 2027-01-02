@@ -133,11 +133,14 @@ class BitmapIndexIterator {
 public:
     using DictPredicate = std::function<StatusOr<ColumnPtr>(const Column&)>;
 
-    BitmapIndexIterator(BitmapIndexReader* reader, std::unique_ptr<IndexedColumnIterator> dict_iter,
+    // |opts| are the options that find_term() creates an iterator with, on the first lookup that needs it.
+    BitmapIndexIterator(BitmapIndexReader* reader, const IndexReadOptions& opts,
+                        std::unique_ptr<IndexedColumnIterator> dict_iter,
                         std::unique_ptr<IndexedColumnIterator> bitmap_iter,
                         std::unique_ptr<IndexedColumnIterator> ngram_dict_iter,
                         std::unique_ptr<IndexedColumnIterator> ngram_bitmap_iter, bool has_null, rowid_t num_bitmap)
             : _reader(reader),
+              _opts(opts),
               _dict_column_iter(std::move(dict_iter)),
               _bitmap_column_iter(std::move(bitmap_iter)),
               _ngram_dict_column_iter(std::move(ngram_dict_iter)),
@@ -215,43 +218,20 @@ public:
         return 0;
     }
 
-<<<<<<< HEAD
     rowid_t current_ordinal() const { return _current_rowid; }
-=======
-    rowid_t current_ordinal() const override { return _current_rowid; }
 
     // The type that the dictionary is stored with. BitmapIndexReader::type_info() is VARCHAR for a CHAR column as well.
     LogicalType dict_type() const { return _reader->_dict_column_reader->type_info()->type(); }
 
-    // Fetches the pages through |file|, which must be the file the iterator reads, ahead of the reads. A page the memory
-    // page cache holds is not fetched when |use_page_cache| is set, since the read takes it from there. Not set by
-    // default: the iterator then prefetches nothing.
-    // Whether prefetch_dictionary_page() and prefetch_bitmap_pages() may ask for anything.
-    bool prefetch_enabled() const { return _prefetch_file != nullptr && !_prefetch_disabled; }
-
-    void enable_prefetch(io::SeekableInputStream* file, bool use_page_cache, OlapReaderStatistics* stats) {
-        _prefetch_file = file;
-        _prefetch_use_page_cache = use_page_cache;
-        _prefetch_stats = stats;
-    }
-    void prefetch_dictionary_page(const void* value) override;
-    void prefetch_bitmap_pages(const SparseRange<>& ordinals) override;
->>>>>>> 8a49a70 ([BugFix] Fix MATCH and LIKE missing rows on a CHAR column with an untokenized builtin inverted index (#89329))
-
 private:
     BitmapIndexReader* _reader;
+    IndexReadOptions _opts;
     std::unique_ptr<IndexedColumnIterator> _dict_column_iter;
     std::unique_ptr<IndexedColumnIterator> _bitmap_column_iter;
-<<<<<<< HEAD
     std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
     std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
-=======
     // Created by find_term().
     std::unique_ptr<IndexedColumnIterator> _term_end_iter;
-    // Created by _init_ngram_iterators().
-    mutable std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
-    mutable std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
->>>>>>> 8a49a70 ([BugFix] Fix MATCH and LIKE missing rows on a CHAR column with an untokenized builtin inverted index (#89329))
     bool _has_null;
     rowid_t _num_bitmap;
     rowid_t _current_rowid{0};

@@ -124,8 +124,9 @@ Status BitmapIndexReader::new_iterator(const IndexReadOptions& opts, BitmapIndex
         RETURN_IF_ERROR(_ngram_dict_column_reader->new_iterator(opts, &ngram_dict_iter));
         RETURN_IF_ERROR(_ngram_bitmap_column_reader->new_iterator(opts, &ngram_bitmap_iter));
     }
-    *iterator = new BitmapIndexIterator(this, std::move(dict_iter), std::move(bitmap_iter), std::move(ngram_dict_iter),
-                                        std::move(ngram_bitmap_iter), _has_null, bitmap_nums());
+    *iterator =
+            new BitmapIndexIterator(this, opts, std::move(dict_iter), std::move(bitmap_iter),
+                                    std::move(ngram_dict_iter), std::move(ngram_bitmap_iter), _has_null, bitmap_nums());
     return Status::OK();
 }
 
@@ -318,10 +319,7 @@ Status BitmapIndexIterator::seek_dictionary(const void* value, bool* exact_match
     return Status::OK();
 }
 
-<<<<<<< HEAD
-Status BitmapIndexIterator::next_batch_dictionary(size_t* n, Column* column) {
-=======
-StatusOr<Range<>> SegmentBitmapIndexIterator::find_term(const Slice& term) {
+StatusOr<Range<>> BitmapIndexIterator::find_term(const Slice& term) {
     bool exact_match = false;
     Status st = seek_dictionary(&term, &exact_match);
     if (st.is_not_found()) {
@@ -349,8 +347,7 @@ StatusOr<Range<>> SegmentBitmapIndexIterator::find_term(const Slice& term) {
     return Range<>(begin, _term_end_iter->get_current_ordinal());
 }
 
-Status SegmentBitmapIndexIterator::next_batch_dictionary(size_t* n, Column* column) {
->>>>>>> 8a49a70 ([BugFix] Fix MATCH and LIKE missing rows on a CHAR column with an untokenized builtin inverted index (#89329))
+Status BitmapIndexIterator::next_batch_dictionary(size_t* n, Column* column) {
     RETURN_IF_ERROR(_dict_column_iter->next_batch(n, column));
     _current_rowid += *n;
     return Status::OK();

@@ -3,6 +3,7 @@
 -- zero bytes to the length of the column. A load that updates rows of a primary key table and omits its AUTO_INCREMENT
 -- column, like the second one below, does not. The operand of a MATCH or a LIKE comes without the padding and has to
 -- find the rows of both loads: every query returns the matching rows, and how many of them only the first load wrote.
+ADMIN SET FRONTEND CONFIG("enable_experimental_gin" = "true");
 create database db_${uuid0};
 use db_${uuid0};
 create table t (
@@ -32,13 +33,14 @@ select count(*), count(if(k < 2048, 1, null)) from t where c like 'p%d';
 select count(*), count(if(k < 2048, 1, null)) from t where not (c match 'paid');
 select count(*), count(if(k < 2048, 1, null)) from t where c not like '%en';
 -- The predicates on one column share an iterator. What the ngrams of a pattern find must not depend on where the other
--- predicate left it: at the last word of the dictionary, past it, or at the word before the one that comes next.
+-- predicate left it: at the last word of the dictionary, past it, or at the word before the one that comes next. MATCH
+-- does not work under OR in this version, so the last four queries negate both predicates.
 select count(*), count(if(k < 2048, 1, null)) from t where g match 'partsize' and g match '%size';
 select count(*), count(if(k < 2048, 1, null)) from t where g match '%size' and g match 'partsize';
-select count(*), count(if(k < 2048, 1, null)) from t where g match 'zzz' or g like '%en';
-select count(*), count(if(k < 2048, 1, null)) from t where h match 'zzz' or h like '%en';
-select count(*), count(if(k < 2048, 1, null)) from t where g match 'op%' or g like '%size';
-select count(*), count(if(k < 2048, 1, null)) from t where h match 'op%' or h like '%size';
+select count(*), count(if(k < 2048, 1, null)) from t where not (g match 'zzz') and g not like '%en';
+select count(*), count(if(k < 2048, 1, null)) from t where not (h match 'zzz') and h not like '%en';
+select count(*), count(if(k < 2048, 1, null)) from t where not (g match 'op%') and g not like '%size';
+select count(*), count(if(k < 2048, 1, null)) from t where not (h match 'op%') and h not like '%size';
 -- A VARCHAR column and a tokenized index hold no padding.
 select count(*), count(if(k < 2048, 1, null)) from t where v match 'paid';
 select count(*), count(if(k < 2048, 1, null)) from t where v like '%en';

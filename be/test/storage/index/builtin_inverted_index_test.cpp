@@ -422,10 +422,13 @@ struct UntokenizedGin {
     }
 
     uint64_t page_of(const std::string& word) const {
-        PagePointer page;
+        std::unique_ptr<IndexedColumnIterator> dict_iter;
+        CHECK_OK(reader->_bitmap_index->_dict_column_reader->new_iterator(opts, &dict_iter));
         Slice slice(word);
-        EXPECT_TRUE(reader->_bitmap_index->_dict_column_reader->data_page_at_or_after(&slice, &page));
-        return page.offset;
+        bool exact_match = false;
+        CHECK_OK(dict_iter->seek_at_or_after(&slice, &exact_match));
+        EXPECT_TRUE(exact_match);
+        return dict_iter->_data_page->page_pointer().offset;
     }
 
     roaring::Roaring rows(const std::string& query, InvertedIndexQueryType type) {

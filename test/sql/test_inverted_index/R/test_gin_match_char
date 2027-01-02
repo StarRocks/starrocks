@@ -1,4 +1,7 @@
 -- name: test_gin_match_char
+ADMIN SET FRONTEND CONFIG("enable_experimental_gin" = "true");
+-- result:
+-- !result
 create database db_${uuid0};
 -- result:
 -- !result
@@ -74,21 +77,21 @@ select count(*), count(if(k < 2048, 1, null)) from t where g match '%size' and g
 -- result:
 1024	512
 -- !result
-select count(*), count(if(k < 2048, 1, null)) from t where g match 'zzz' or g like '%en';
+select count(*), count(if(k < 2048, 1, null)) from t where not (g match 'zzz') and g not like '%en';
 -- result:
-1024	511
+2048	1024
 -- !result
-select count(*), count(if(k < 2048, 1, null)) from t where h match 'zzz' or h like '%en';
+select count(*), count(if(k < 2048, 1, null)) from t where not (h match 'zzz') and h not like '%en';
 -- result:
-1024	511
+2048	1024
 -- !result
-select count(*), count(if(k < 2048, 1, null)) from t where g match 'op%' or g like '%size';
+select count(*), count(if(k < 2048, 1, null)) from t where not (g match 'op%') and g not like '%size';
 -- result:
-2048	1023
+1024	512
 -- !result
-select count(*), count(if(k < 2048, 1, null)) from t where h match 'op%' or h like '%size';
+select count(*), count(if(k < 2048, 1, null)) from t where not (h match 'op%') and h not like '%size';
 -- result:
-2048	1023
+1024	512
 -- !result
 select count(*), count(if(k < 2048, 1, null)) from t where v match 'paid';
 -- result:

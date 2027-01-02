@@ -35,6 +35,7 @@
 #include <gtest/gtest.h>
 
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -54,6 +55,29 @@
 #include "util/utf8.h"
 
 namespace starrocks {
+
+// Fail an actual lazy page read after BitmapIndexReader::load/new_iterator succeeded.
+// A local unlink would not model an object deleted behind an already-open cloud stream.
+class FaultingBitmapInputStream final : public io::SeekableInputStreamWrapper {
+public:
+    explicit FaultingBitmapInputStream(std::shared_ptr<io::SeekableInputStream> stream)
+            : SeekableInputStreamWrapper(stream.get(), kDontTakeOwnership), _stream(std::move(stream)) {}
+
+    Status read_at_fully(int64_t offset, void* out, int64_t count) override {
+        if (!failure.ok() && (!failure_offset.has_value() || offset == *failure_offset)) {
+            ++failed_reads;
+            return failure;
+        }
+        return SeekableInputStreamWrapper::read_at_fully(offset, out, count);
+    }
+
+    Status failure;
+    std::optional<int64_t> failure_offset;
+    int failed_reads = 0;
+
+private:
+    std::shared_ptr<io::SeekableInputStream> _stream;
+};
 
 class BitmapIndexTest : public testing::Test {
 public:
@@ -114,57 +138,21 @@ protected:
         ASSERT_TRUE(wfile->close().ok());
     }
 
+    // The offset of the dictionary page that |word| lies on.
+    uint64_t dictionary_page(const BitmapIndexReader& reader, const Slice& word) const {
+        std::unique_ptr<IndexedColumnIterator> dict_iter;
+        CHECK_OK(reader._dict_column_reader->new_iterator(_opts, &dict_iter));
+        bool exact_match = false;
+        CHECK_OK(dict_iter->seek_at_or_after(&word, &exact_match));
+        EXPECT_TRUE(exact_match);
+        return dict_iter->_data_page->page_pointer().offset;
+    }
+
     std::shared_ptr<MemoryFileSystem> _fs = nullptr;
     MemPool _pool;
     IndexReadOptions _opts;
     OlapReaderStatistics _stats;
 };
-
-<<<<<<< HEAD
-=======
-TEST_F(BitmapIndexTest, optional_idg_missing_dictionary_page_keeps_range_and_predicates) {
-    check_optional_bitmap_late_failure(false, Status::NotFound("deleted IDG dictionary"));
-}
-
-TEST_F(BitmapIndexTest, optional_idg_missing_bitmap_page_keeps_range_and_predicates) {
-    check_optional_bitmap_late_failure(true, Status::NotFound("deleted IDG bitmap"));
-}
-
-TEST_F(BitmapIndexTest, optional_idg_non_missing_errors_still_fail) {
-    check_optional_bitmap_late_failure(false, Status::IOError("dictionary read failed"));
-    check_optional_bitmap_late_failure(true, Status::Corruption("bitmap page is corrupt"));
-}
-
-TEST_F(BitmapIndexTest, optional_idg_absent_dictionary_key_is_not_a_missing_file) {
-    int values[] = {1, 2, 3};
-    std::string filename = kTestDir + "/optional_bitmap_absent_key";
-    ColumnIndexMetaPB meta;
-    write_index_file<TYPE_INT>(filename, values, 3, 0, &meta);
-    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(filename));
-    _opts.read_file = rfile.get();
-    _opts.use_page_cache = false;
-    _opts.idg_bitmap_file_missing = std::make_shared<bool>(false);
-    BitmapIndexReader reader;
-    ASSIGN_OR_ABORT(auto first_load, reader.load(_opts, meta.bitmap_index()));
-    ASSERT_TRUE(first_load);
-    Schema schema({std::make_shared<Field>(0, "indexed", TYPE_INT, false)});
-    std::unique_ptr<ColumnPredicate> predicate(new_column_eq_predicate(get_type_info(TYPE_INT), 0, "99"));
-    PredicateAndNode root;
-    root.add_child(PredicateColumnNode{predicate.get()});
-    auto tree = PredicateTree::create(std::move(root));
-    BitmapIndexEvaluator evaluator(schema, tree);
-    ASSERT_OK(evaluator.init([&](ColumnId) -> StatusOr<BitmapIndexIterator*> {
-        BitmapIndexIterator* iter = nullptr;
-        RETURN_IF_ERROR(reader.new_iterator(_opts, &iter));
-        return iter;
-    }));
-    const auto missing_before = StorageMetrics::instance()->lake_idg_files_missing_total.value();
-    SparseRange<> ranges(0, 3);
-    ASSERT_OK(evaluator.evaluate(ranges, tree));
-    EXPECT_TRUE(ranges.empty());
-    EXPECT_FALSE(*_opts.idg_bitmap_file_missing);
-    EXPECT_EQ(missing_before, StorageMetrics::instance()->lake_idg_files_missing_total.value());
-}
 
 // A term as long as the column has no padding, and `=` and IN come with theirs: one lookup finds either.
 TEST_F(BitmapIndexTest, find_term_looks_up_a_full_length_term_once) {
@@ -179,9 +167,9 @@ TEST_F(BitmapIndexTest, find_term_looks_up_a_full_length_term_once) {
     BitmapIndexReader reader;
     ASSIGN_OR_ABORT(auto first_load, reader.load(_opts, meta.bitmap_index()));
     ASSERT_TRUE(first_load);
-    SegmentBitmapIndexIterator* raw_iter = nullptr;
+    BitmapIndexIterator* raw_iter = nullptr;
     ASSERT_OK(reader.new_iterator(_opts, &raw_iter));
-    std::unique_ptr<SegmentBitmapIndexIterator> iter(raw_iter);
+    std::unique_ptr<BitmapIndexIterator> iter(raw_iter);
 
     const auto pages_before = _stats.total_pages_num;
     ASSIGN_OR_ABORT(auto window, iter->find_term(Slice("window")));
@@ -215,23 +203,21 @@ TEST_F(BitmapIndexTest, find_term_fails_on_a_missing_dictionary_page) {
     BitmapIndexReader reader;
     ASSIGN_OR_ABORT(auto first_load, reader.load(_opts, meta.bitmap_index()));
     ASSERT_TRUE(first_load);
-    PagePointer first_page;
-    PagePointer second_page;
-    ASSERT_TRUE(reader._dict_column_reader->data_page_at_or_after(&words[1], &first_page));
-    ASSERT_TRUE(reader._dict_column_reader->data_page_at_or_after(&words[2], &second_page));
-    ASSERT_NE(first_page.offset, second_page.offset);
+    const uint64_t first_page = dictionary_page(reader, words[1]);
+    const uint64_t second_page = dictionary_page(reader, words[2]);
+    ASSERT_NE(first_page, second_page);
 
-    SegmentBitmapIndexIterator* raw_iter = nullptr;
+    BitmapIndexIterator* raw_iter = nullptr;
     ASSERT_OK(reader.new_iterator(_opts, &raw_iter));
-    std::unique_ptr<SegmentBitmapIndexIterator> iter(raw_iter);
+    std::unique_ptr<BitmapIndexIterator> iter(raw_iter);
     stream.failure = Status::NotFound("deleted segment file");
-    stream.failure_offset = second_page.offset;
+    stream.failure_offset = second_page;
     EXPECT_TRUE(iter->find_term(Slice("pear")).status().is_io_error());
     EXPECT_TRUE(iter->find_term(Slice("paid")).status().is_io_error()); // the word after it is on the second page
     EXPECT_EQ(2, stream.failed_reads);
 
     stream.failure = Status::OK();
-    auto column = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
+    auto column = ChunkHelper::column_from_field_type(TYPE_VARCHAR, false);
     size_t n = 2;
     ASSERT_OK(iter->next_batch_dictionary(&n, column.get()));
     EXPECT_EQ("['paid', 'pear']", column->debug_string());
@@ -242,7 +228,6 @@ TEST_F(BitmapIndexTest, find_term_fails_on_a_missing_dictionary_page) {
     EXPECT_EQ(Range<>(2, 3), pear);
 }
 
->>>>>>> 8a49a70 ([BugFix] Fix MATCH and LIKE missing rows on a CHAR column with an untokenized builtin inverted index (#89329))
 TEST_F(BitmapIndexTest, test_invert) {
     size_t num_uint8_rows = 1024 * 10;
     int* val = new int[num_uint8_rows];
