@@ -775,13 +775,8 @@ template <LogicalType LT, LogicalType SumLT, int compute_bits,
           template <LogicalType X, LogicalType Y, bool, typename = guard::Guard> class TDistinctAggState,
           typename T = RunTimeCppType<LT>>
 struct TFusedMultiDistinctFunction final
-<<<<<<< HEAD
         : public AggregateFunctionBatchHelper<
-                  TDistinctAggState<LT, SumLT, lt_is_numeric<LT> && compute_bits != 0>,
-=======
-        : public UnaryAggregateFunctionBatchHelper<
-                  LT, TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>,
->>>>>>> 83a4e48 ([BugFix] Return count 0 from the fused distinct window function for a frame without non-NULL input (#89306))
+                  TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>,
                   TFusedMultiDistinctFunction<LT, SumLT, compute_bits, TDistinctAggState, T>> {
     using State = TDistinctAggState<LT, SumLT, is_fused_distinct_summable<LT> && compute_bits != 0>;
     using InputColumn = RunTimeColumnType<LT>;
