@@ -58,7 +58,7 @@ public class Frontend extends JsonWriter {
     @SerializedName(value = "n")
     private String nodeName;
     @SerializedName(value = "h")
-    private String host;
+    private volatile String host;
     @SerializedName(value = "e")
     private int editLogPort;
     @SerializedName(value = "fid")
@@ -71,7 +71,7 @@ public class Frontend extends JsonWriter {
 
     private long replayedJournalId;
     private long lastUpdateTime;
-    private long startTime;
+    private volatile long startTime;
     private String heartbeatErrMsg = "";
     private String feVersion;
 

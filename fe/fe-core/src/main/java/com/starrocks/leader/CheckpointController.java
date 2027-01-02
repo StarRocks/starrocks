@@ -54,6 +54,7 @@ import com.starrocks.persist.Storage;
 import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LeaderLease;
 import com.starrocks.staros.StarMgrServer;
 import com.starrocks.system.Frontend;
 import com.starrocks.thrift.TNetworkAddress;
@@ -71,7 +72,6 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -105,8 +105,11 @@ public class CheckpointController extends LeaderDaemon {
 
     // Package-private so same-package tests can assert on the cleared-on-demotion contract
     // without reflection.
-    final Set<String> nodesToPushImage;
     final Map<String, Long> lastFailedTime = new HashMap<>();
+
+    // Only an image created in this leader session may authorize cleanup. A successful push
+    // remains valid while a later /journal_id request is retried.
+    private PendingImage pendingImage;
 
     private volatile String workerNodeName;
     private volatile long workerSelectedTime;
@@ -134,7 +137,6 @@ public class CheckpointController extends LeaderDaemon {
         this.subDir = subDir;
         this.belongToGlobalStateMgr = Strings.isNullOrEmpty(subDir);
         this.journalType = belongToGlobalStateMgr ? JournalType.FE_META : JournalType.STAR_MGR;
-        nodesToPushImage = new HashSet<>();
         this.clusterSnapshotInfo = null;
     }
 
@@ -188,18 +190,17 @@ public class CheckpointController extends LeaderDaemon {
 
     @Override
     protected void onStopped() {
-        // Leader-session bookkeeping: nodesToPushImage tracks pending pushes from the
-        // last createImage round; lastFailedTime drives worker-selection ordering for
-        // the next round. Both must reset so a re-elected leader does not inherit
-        // stale targets. workerNodeName / workerSelectedTime / journalId / result /
+        // pendingImage tracks propagation and cleanup for the last successful checkpoint.
+        // lastFailedTime drives worker selection in the next round. Reset both on demotion.
+        // workerNodeName / workerSelectedTime / journalId / result /
         // clusterSnapshotInfo are per-round volatile fields naturally overwritten by
         // the next createImage() call - no need to clear here.
-        // Under RW_LOCK like every other accessor of these plain collections: the cluster-snapshot
+        // Under RW_LOCK like every other accessor of this state: the cluster-snapshot
         // scheduler drives this controller inline from its own worker thread, which can run
         // concurrently with this daemon's onStopped.
         RW_LOCK.writeLock().lock();
         try {
-            nodesToPushImage.clear();
+            pendingImage = null;
             lastFailedTime.clear();
         } finally {
             RW_LOCK.writeLock().unlock();
@@ -247,56 +248,34 @@ public class CheckpointController extends LeaderDaemon {
                                                                 boolean needClusterSnapshotInfo) {
         LOG.info("checkpoint imageJournalId {}, logJournalId {}", imageJournalId, maxJournalId);
 
-        // Step 1: create image
+        GlobalStateMgr state = GlobalStateMgr.getServingState();
         Pair<Boolean, String> createImageRet = Pair.create(false, "");
         if (imageJournalId < maxJournalId) {
+            LeaderLease lease = state.captureLeaderLease();
+            Set<Peer> peers = otherFrontends(state);
             this.journalId = maxJournalId;
             createImageRet = createImage(needClusterSnapshotInfo, maxJournalId - imageJournalId);
+            if (createImageRet.first) {
+                pendingImage = new PendingImage(maxJournalId, lease);
+                // The worker already has the image. If it restarted during creation, push it again.
+                for (Peer peer : peers) {
+                    if (peer.name().equals(createImageRet.second)) {
+                        pendingImage.acknowledged.add(peer);
+                    }
+                }
+                lastFailedTime.clear();
+            } else if (!Strings.isNullOrEmpty(createImageRet.second)) {
+                lastFailedTime.put(createImageRet.second, System.currentTimeMillis());
+            }
         } else {
             // Nothing to checkpoint, so nothing to wait for.
             clearWaiting();
             journalCountAtFirstTry = -1;
         }
-        if (createImageRet.first) {
-            // Push the image file to all other nodes
-            // NOTE: Do not get other nodes from HaProtocol, because the node may not be in bdbje replication group yet.
-            for (Frontend frontend : GlobalStateMgr.getServingState().getNodeMgr().getOtherFrontends()) {
-                if (isStopRequested()) {
-                    return createImageRet;
-                }
-                // do not push to the worker node
-                if (!frontend.getNodeName().equals(createImageRet.second)) {
-                    nodesToPushImage.add(frontend.getNodeName());
-                }
-            }
-            lastFailedTime.clear();
-        } else if (!Strings.isNullOrEmpty(createImageRet.second)) {
-            lastFailedTime.put(createImageRet.second, System.currentTimeMillis());
-        }
 
-        // Step2: push image
-        int needToPushCnt = nodesToPushImage.size();
-        long newImageVersion = createImageRet.first ? maxJournalId : imageJournalId;
-        if (needToPushCnt > 0) {
-            if (isStopRequested()) {
-                return createImageRet;
-            }
-            pushImage(newImageVersion);
+        if (pendingImage != null && !isStopRequested()) {
+            finishPendingImage(state, createImageRet.first ? maxJournalId : imageJournalId);
         }
-
-        // Step3: Delete old journals
-        // conditions: 1. new image created and no others node to push, this means there is only one FE in the cluster,
-        //                delete the old journals immediately.
-        //             2. needToPushCnt > 0 means there are other nodes in the cluster,
-        //                we must make sure all the other nodes have got the new image and then delete old journals.
-        if ((createImageRet.first && needToPushCnt == 0)
-                || (needToPushCnt > 0 && nodesToPushImage.isEmpty())) {
-            if (isStopRequested()) {
-                return createImageRet;
-            }
-            deleteOldJournals(newImageVersion);
-        }
-
         return createImageRet;
     }
 
@@ -657,37 +636,100 @@ public class CheckpointController extends LeaderDaemon {
         }
     }
 
-    private void deleteOldJournals(long imageVersion) {
-        // To ensure that all nodes will not lose data,
-        // deleteVersion should be the minimum value of imageVersion and replayedJournalId.
-        long minReplayedJournalId = getMinReplayedJournalId();
-        long deleteVersion = Math.min(imageVersion, minReplayedJournalId);
-        long minJournalId = journal.deleteJournalsAndGetMinJournalId(deleteVersion + 1);
-        MetricRepo.updateEditLogRetainedMinJournalId(journalType, minJournalId);
-        LOG.info("journals <= {} with prefix [{}] are deleted. image version {}, other nodes min version {}",
-                deleteVersion, journal.getPrefix(), imageVersion, minReplayedJournalId);
-
+    private record Peer(String name, String host, long startTime) {
     }
 
-    private void pushImage(long imageVersion) {
-        Iterator<String> iterator = nodesToPushImage.iterator();
-        int needToPushCnt = nodesToPushImage.size();
+    private static final class PendingImage {
+        final long version;
+        final LeaderLease lease;
+        final Set<Peer> acknowledged = new HashSet<>();
+        long deletedThrough;
+
+        PendingImage(long version, LeaderLease lease) {
+            this.version = version;
+            this.lease = lease;
+        }
+    }
+
+    private static Set<Peer> otherFrontends(GlobalStateMgr state) {
+        // Include observers and FEs that have not yet joined the replication group.
+        Set<Peer> peers = new HashSet<>();
+        for (Frontend fe : state.getNodeMgr().getOtherFrontends()) {
+            peers.add(new Peer(fe.getNodeName(), fe.getHost(), fe.getStartTime()));
+        }
+        return peers;
+    }
+
+    private void finishPendingImage(GlobalStateMgr state, long imageVersion) {
+        PendingImage image = pendingImage;
+        if (!state.isLeaderLeaseValid(image.lease) || imageVersion > image.version) {
+            pendingImage = null;
+            return;
+        }
+        if (imageVersion != image.version) {
+            return;
+        }
+
+        Set<Peer> peers = otherFrontends(state);
+        image.acknowledged.retainAll(peers);
+        if (!image.acknowledged.containsAll(peers)) {
+            pushImage(image, peers);
+            if (!image.acknowledged.containsAll(peers)) {
+                return;
+            }
+        }
+
+        long minReplayedJournalId = Long.MAX_VALUE;
+        for (Peer peer : peers) {
+            if (isStopRequested()) {
+                return;
+            }
+            try {
+                minReplayedJournalId = Math.min(minReplayedJournalId, getReplayedJournalId(peer));
+            } catch (IOException | NumberFormatException e) {
+                LOG.warn("Defer journal cleanup for image {} prefix [{}], cannot read replay ID from {}: {}",
+                        image.version, journal.getPrefix(), peer.name(), e.getMessage());
+                return;
+            }
+        }
+
+        // A slow FE may advance even when no new image is created. Recheck only the remaining range.
+        long deleteVersion = Math.min(image.version, minReplayedJournalId);
+        if (deleteVersion <= image.deletedThrough || deleteVersion == Long.MAX_VALUE) {
+            return;
+        }
+        // The membership and leader lease can both change while awaiting HTTP responses.
+        if (!peers.equals(otherFrontends(state)) || isStopRequested() || !state.isLeaderLeaseValid(image.lease)) {
+            return;
+        }
+        deleteOldJournals(deleteVersion);
+        image.deletedThrough = deleteVersion;
+        LOG.info("journals <= {} with prefix [{}] are deleted. image version {}, other nodes min version {}",
+                deleteVersion, journal.getPrefix(), image.version, minReplayedJournalId);
+        if (deleteVersion == image.version) {
+            pendingImage = null;
+        }
+    }
+
+    private void deleteOldJournals(long deleteVersion) {
+        long minJournalId = journal.deleteJournalsAndGetMinJournalId(deleteVersion + 1);
+        MetricRepo.updateEditLogRetainedMinJournalId(journalType, minJournalId);
+    }
+
+    private void pushImage(PendingImage image, Set<Peer> peers) {
+        long imageVersion = image.version;
+        int needToPushCnt = peers.size() - image.acknowledged.size();
         int successPushedCnt = 0;
-        while (iterator.hasNext()) {
+        for (Peer peer : peers) {
             if (isStopRequested()) {
                 break;
             }
-            String nodeName = iterator.next();
-
-            Frontend frontend = GlobalStateMgr.getServingState().getNodeMgr().getFeByName(nodeName);
-            if (frontend == null) {
-                iterator.remove();
+            if (image.acknowledged.contains(peer)) {
                 continue;
             }
 
-            boolean pushSuccess = true;
             ImageFormatVersion formatVersion = belongToGlobalStateMgr ? ImageFormatVersion.v2 : ImageFormatVersion.v1;
-            String url = "http://" + NetUtils.getHostPortInAccessibleFormat(frontend.getHost(), Config.http_port)
+            String url = "http://" + NetUtils.getHostPortInAccessibleFormat(peer.host(), Config.http_port)
                     + "/put?version=" + imageVersion
                     + "&port=" + Config.http_port
                     + "&subdir=" + subDir
@@ -710,63 +752,48 @@ public class CheckpointController extends LeaderDaemon {
                     MetricRepo.COUNTER_IMAGE_PUSH.increase(1L);
                 }
             } catch (IOException e) {
-                pushSuccess = false;
                 LOG.error("Exception when pushing image file. url = {}", url, e);
+                continue;
             } finally {
                 inFlightConnection = null;
             }
-            if (pushSuccess) {
-                iterator.remove();
-                successPushedCnt++;
-            }
+            image.acknowledged.add(peer);
+            successPushedCnt++;
         }
 
         LOG.info("push image.{} from subdir [{}] to other nodes. totally {} nodes, push succeeded {} nodes",
                 imageVersion, subDir, needToPushCnt, successPushedCnt);
     }
 
-    private long getMinReplayedJournalId() {
-        long minReplayedJournalId = Long.MAX_VALUE;
-        for (Frontend fe : GlobalStateMgr.getServingState().getNodeMgr().getOtherFrontends()) {
-            String host = fe.getHost();
-            int port = Config.http_port;
-            URL idURL;
-            HttpURLConnection conn = null;
-            try {
-                /*
-                 * get current replayed journal id of each non-master nodes.
-                 * when we delete bdb database, we cannot delete db newer than
-                 * any non-master node's current replayed journal id. otherwise,
-                 * this lagging node can never get the deleted journal.
-                 */
-                idURL = new URL("http://" + NetUtils.getHostPortInAccessibleFormat(host, port) + "/journal_id?prefix=" + journal.getPrefix());
-                conn = (HttpURLConnection) idURL.openConnection();
-                inFlightConnection = conn;
-                if (isStopRequested()) {
-                    // Publish-point self-check, same as downloadImage/pushImage.
-                    conn.disconnect();
-                }
-                conn.setConnectTimeout(CONNECT_TIMEOUT_SECOND * 1000);
-                conn.setReadTimeout(READ_TIMEOUT_SECOND * 1000);
-                String idString = conn.getHeaderField("id");
-                long id = Long.parseLong(idString);
-                if (minReplayedJournalId > id) {
-                    minReplayedJournalId = id;
-                }
-            } catch (IOException e) {
-                LOG.error("Exception when getting current replayed journal id. host={}, port={}",
-                        host, port, e);
-                minReplayedJournalId = 0;
-                break;
-            } finally {
-                inFlightConnection = null;
-                if (conn != null) {
-                    conn.disconnect();
-                }
+    private long getReplayedJournalId(Peer peer) throws IOException {
+        URL url = new URL("http://" + NetUtils.getHostPortInAccessibleFormat(peer.host(), Config.http_port)
+                + "/journal_id?prefix=" + journal.getPrefix());
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        try {
+            inFlightConnection = conn;
+            if (isStopRequested()) {
+                // Publish-point self-check, same as downloadImage/pushImage.
+                throw new IOException("checkpoint controller is stopping");
             }
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_SECOND * 1000);
+            conn.setReadTimeout(READ_TIMEOUT_SECOND * 1000);
+            // getHeaderField alone can hide a connection failure and return null.
+            int status = conn.getResponseCode();
+            if (status != HttpURLConnection.HTTP_OK) {
+                throw new IOException("Unexpected /journal_id HTTP status " + status);
+            }
+            List<String> ids = conn.getHeaderFields().entrySet().stream()
+                    .filter(entry -> "id".equalsIgnoreCase(entry.getKey()))
+                    .flatMap(entry -> entry.getValue().stream()).toList();
+            if (ids.size() != 1 || !ids.get(0).matches("[0-9]{1,19}")) {
+                throw new IOException("Expected one unsigned decimal id header from /journal_id");
+            }
+            return Long.parseLong(ids.get(0));
+        } finally {
+            inFlightConnection = null;
+            conn.disconnect();
         }
-
-        return minReplayedJournalId;
     }
 
     public void finishCheckpoint(long journalId, String nodeName,

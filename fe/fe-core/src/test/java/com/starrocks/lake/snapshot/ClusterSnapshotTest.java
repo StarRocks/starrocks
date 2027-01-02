@@ -52,6 +52,7 @@ import com.starrocks.sql.ast.UnitIdentifier;
 import com.starrocks.sql.ast.expression.IntervalLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.thrift.TBrokerFD;
+import com.starrocks.utframe.MockJournal;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -800,9 +801,14 @@ public class ClusterSnapshotTest {
     @Test
     public void testGetClusterSnapshotInfoFromCheckpoint() throws Exception {
         final ClusterSnapshotMgr localClusterSnapshotMgr = new ClusterSnapshotMgr();
-        final CheckpointController feController = new CheckpointController("fe", new BDBJEJournal(null, ""), "");
-        final CheckpointController starMgrController = new CheckpointController("starMgr", new BDBJEJournal(null, ""),
-                "");
+        final MockJournal journal = new MockJournal() {
+            @Override
+            public long getMaxJournalId() {
+                return 1L;
+            }
+        };
+        final CheckpointController feController = new CheckpointController("fe", journal, "");
+        final CheckpointController starMgrController = new CheckpointController("starMgr", journal, "");
         final ClusterSnapshotInfo info = new ClusterSnapshotInfo(new HashMap<>());
         ClusterSnapshotJob job = localClusterSnapshotMgr.createAutomatedSnapshotJob();
         Assertions.assertTrue(!job.needClusterSnapshotInfo());
@@ -824,7 +830,7 @@ public class ClusterSnapshotTest {
             new MockUp<CheckpointController>() {
                 @Mock
                 public long getImageJournalId() {
-                    return -10L;
+                    return 0L;
                 }
             };
 
@@ -832,8 +838,11 @@ public class ClusterSnapshotTest {
                 @Mock
                 public void setNextCheckpoint(long epoch, long journalId, boolean needClusterSnapshotInfo,
                         boolean ignoreNodeBusy) throws CheckpointException {
-                    Deencapsulation.setField(feController, "workerNodeName", "workerNodeName");
-                    feController.finishCheckpoint(-1L, "workerNodeName", new ClusterSnapshotInfo(new HashMap<>()));
+                    // Each controller waits on its own queue. Only the FE task requests snapshot info.
+                    CheckpointController controller = needClusterSnapshotInfo ? feController : starMgrController;
+                    String name = GlobalStateMgr.getCurrentState().getNodeMgr().getNodeName();
+                    Deencapsulation.setField(controller, "workerNodeName", name);
+                    controller.finishCheckpoint(journalId, name, needClusterSnapshotInfo ? info : null);
                 }
             };
 
@@ -846,13 +855,10 @@ public class ClusterSnapshotTest {
 
             ClusterSnapshotJobScheduler scheduler = new ClusterSnapshotJobScheduler(feController,
                     starMgrController);
-            Assertions.assertTrue(feController != null);
-            try {
-                job.run(scheduler);
-            } catch (Exception ignore) {
-            }
-
-            Assertions.assertTrue(feController.getClusterSnapshotInfo() != null);
+            job.runInitializingJob(scheduler);
+            job.runSnapshottingJob(scheduler);
+            Assertions.assertSame(info, feController.getClusterSnapshotInfo());
+            Assertions.assertEquals(ClusterSnapshotJobState.UPLOADING, job.getState());
         }
 
         new MockUp<BDBJEJournal>() {

@@ -1,0 +1,45 @@
+-- name: test_checkpoint_journal_cleanup @multi_fe @sequential
+create database checkpoint_${uuid0};
+-- result:
+-- !result
+[UC]before_roll=select max(`value`) from information_schema.fe_metrics where name = 'max_journal_id';
+[UC]fe_count=select count(distinct fe_id) from information_schema.fe_metrics where name = 'max_journal_id';
+-- CREATE IMAGE requests a roll on the next journal write.
+alter system create image;
+-- result:
+-- !result
+create view checkpoint_${uuid0}.marker as select 42 as k;
+-- result:
+-- !result
+observer: sync;
+-- result:
+-- !result
+
+-- Each FE reports its journal head minus its image version as meta_log_count.
+-- Only the leader reports a nonzero retained count. Wait for the rolled segment to be removed.
+LOOP {
+  PROPERTY: {"timeout": 240, "interval": 5, "desc": "wait for image propagation and FE journal cleanup"}
+  progress=select count(head_id - image_gap) = ${fe_count}
+                 and min(head_id - image_gap) > ${before_roll}
+                 and max(head_id) - max(retained) > ${before_roll}
+           from (
+               select fe_id,
+                      max(if(name = 'max_journal_id', `value`, null)) as head_id,
+                      max(if(name = 'meta_log_count', `value`, null)) as image_gap,
+                      max(if(name = 'edit_log_retained' and get_json_string(labels, '$.journal') = 'fe_meta',
+                             `value`, null)) as retained
+               from information_schema.fe_metrics
+               where name in ('max_journal_id', 'meta_log_count', 'edit_log_retained')
+               group by fe_id
+           ) fe_progress;
+  CHECK: int(${progress}[-1][0]) == 1
+} END LOOP
+
+observer: select k from checkpoint_${uuid0}.marker;
+-- result:
+42
+-- !result
+
+CLEANUP {
+drop database if exists default_catalog.checkpoint_${uuid0} force;
+} END CLEANUP

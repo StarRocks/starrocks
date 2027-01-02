@@ -278,19 +278,10 @@ public class CheckpointControllerTest {
 
     @Test
     public void testOnStoppedClearsLeaderSessionBookkeeping() {
-        // onStopped must drop the previous leader's pending-push set and last-failed-worker
-        // map so a re-elected leader does not (a) try to push to nodes that already have
-        // the new image and (b) inherit stale worker-selection bias. Per-round volatile
-        // fields (workerNodeName / journalId / result / clusterSnapshotInfo) are naturally
-        // overwritten by the next createImage() call, so onStopped does not touch them.
-        controller.nodesToPushImage.add("follower1");
-        controller.nodesToPushImage.add("follower2");
         controller.setLastFailedTime("follower1", System.currentTimeMillis());
 
         controller.onStopped();
 
-        Assertions.assertTrue(controller.nodesToPushImage.isEmpty(),
-                "nodesToPushImage must be cleared on demotion");
         Assertions.assertTrue(controller.lastFailedTime.isEmpty(),
                 "lastFailedTime must be cleared on demotion");
     }
@@ -337,9 +328,6 @@ public class CheckpointControllerTest {
 
     @Test
     public void testPartialCleanupUpdatesRetainedMetrics() {
-        GlobalStateMgr globalStateMgr = GlobalStateMgr.getServingState();
-        Mockito.when(globalStateMgr.getNodeMgr()).thenReturn(new NodeMgr());
-
         Journal journal = Mockito.mock(Journal.class);
         Mockito.when(journal.deleteJournalsAndGetMinJournalId(36L)).thenReturn(21L);
         CheckpointController cleanupController = new CheckpointController("cleanup", journal, "");
