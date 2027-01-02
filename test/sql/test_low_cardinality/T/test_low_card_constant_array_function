@@ -1,0 +1,9 @@
+-- name: test_low_card_constant_array_function
+-- description: an array function over constants inside a dict expression keeps its own value
+create table t (k int, s varchar(1) not null) duplicate key (k) distributed by hash (k) buckets 4 properties ('replication_num' = '1');
+insert into t select n, if(n % 4 = 0, 'q', 'a') from table(generate_series(1, 40)) g(n);
+analyze full table t with sync mode;
+function: wait_global_dict_ready('s', 't')
+select min(case when s = 'q' then 'x' when array_contains_seq([1,2],[3]) then 'y' end) x from t;
+select case when s = 'q' then 'x' when array_contains_seq([1,2],[2]) then 'y' end x, count(*) from t group by x order by x;
+select case when s = 'q' then 'x' else ['a','b'][2] end x, count(*) from t group by x order by x;

@@ -1259,6 +1259,21 @@ public class LowCardinalityArrayTest extends PlanTestBase {
                 "array_remove(15: S_ADDRESS, dict_encode('A', 15)))"), plan);
     }
 
+    // A function over constant arrays has no dict column. It must stay as it is in the dict expression around it, not
+    // fold to its first argument, which has another type.
+    @Test
+    public void testConstantArrayFunctionInDictExpr() throws Exception {
+        String sql = "select x, count(*) from (select case when S_COMMENT = 'q' then 'x' "
+                + "when array_contains_seq([1,2],[3]) then 'y' "
+                + "else ['a','b'][1] end x from supplier_nullable) t group by x";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "Global Dict Exprs:");
+        String dictExprs = plan.substring(plan.indexOf("Global Dict Exprs:"));
+        assertContains(dictExprs, "array_contains_seq");
+        assertContains(dictExprs, "['a','b'][1]");
+        assertNotContains(dictExprs, "WHEN [1,2] THEN");
+    }
+
     @Test
     public void testArrayFunctionsWithConstantDerivedDict() throws Exception {
         String sql = """

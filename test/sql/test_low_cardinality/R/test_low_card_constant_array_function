@@ -1,0 +1,26 @@
+-- name: test_low_card_constant_array_function
+create table t (k int, s varchar(1) not null) duplicate key (k) distributed by hash (k) buckets 4 properties ('replication_num' = '1');
+-- result:
+-- !result
+insert into t select n, if(n % 4 = 0, 'q', 'a') from table(generate_series(1, 40)) g(n);
+-- result:
+-- !result
+analyze full table t with sync mode;
+function: wait_global_dict_ready('s', 't')
+-- result:
+
+-- !result
+select min(case when s = 'q' then 'x' when array_contains_seq([1,2],[3]) then 'y' end) x from t;
+-- result:
+x
+-- !result
+select case when s = 'q' then 'x' when array_contains_seq([1,2],[2]) then 'y' end x, count(*) from t group by x order by x;
+-- result:
+x	10
+y	30
+-- !result
+select case when s = 'q' then 'x' else ['a','b'][2] end x, count(*) from t group by x order by x;
+-- result:
+b	30
+x	10
+-- !result
